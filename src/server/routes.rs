@@ -337,6 +337,21 @@ pub(crate) fn extract_supplied_api_key(
 /// Shared by external HTTP listeners (`handle_request` / `handle_request_with_policy`) and
 /// Multi-Raft leader admission (`MultiRaftCmd::ApplyLocalHttpWrite`), so OIDC JWTs and API keys
 /// are verified identically before proposing to Raft.
+/// Read-only role lookup for pre-proposal Multi-Raft checks before taking `catalog_order`,
+/// without emitting an `auth.success` audit record. Returns `None` for anonymous/superuser
+/// callers or when credentials cannot be resolved yet.
+pub(crate) fn peek_http_request_role(db: &TrajectDb, req: &HttpRequest) -> Option<String> {
+    let is_clickhouse_sql = req.path == "/"
+        && (req.method == "POST"
+            || (req.method == "GET" && parse_query_param(&req.query, "query").is_some()));
+    let supplied_key = extract_supplied_api_key(req, is_clickhouse_sql);
+    let principal = db.authenticate_http_bearer(supplied_key.as_deref()).ok()?;
+    if principal.is_superuser {
+        return None;
+    }
+    principal.resolved_role
+}
+
 pub fn authenticate_http_request(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -15683,8 +15698,8 @@ fn handle_promote_dataset(
             .filter_map(JsonValue::as_str)
             .map(TraceId::parse_lossless);
         return match db.promote_dataset_with_ids(name, tids, desc) {
-            Ok(mut snap) => {
-                if !principal.is_superuser
+            Ok(snap) => {
+                let body = if !principal.is_superuser
                     && crate::cluster::apply_level::apply_semantics_at_least(
                         crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY,
                     )
@@ -15694,15 +15709,11 @@ fn handle_promote_dataset(
                     )
                     && !policies.is_empty()
                 {
-                    let qctx = db.default_query_ctx(None);
-                    crate::query::executor::trim_promoted_snapshot_for_reply(
-                        db,
-                        &mut snap,
-                        &policies,
-                        &qctx,
-                    );
-                }
-                HttpResponse::json(201, snap.to_json().to_canonical_string())
+                    snap.to_summary_json().to_canonical_string()
+                } else {
+                    snap.to_json().to_canonical_string()
+                };
+                HttpResponse::json(201, body)
             }
             Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
         };
@@ -15813,26 +15824,11 @@ fn handle_promote_dataset(
     let role = (!principal.is_superuser)
         .then_some(principal.resolved_role.as_deref())
         .flatten();
-    let (mut snap, policies) = loop {
-        let chk = match crate::query::executor::check_promote_target(db, name, role, true, &qctx) {
-            Ok(c) => c,
-            Err(e) => return db_err_to_http_resp(e),
-        };
-        let expected_ver = (!chk.policies.is_empty()).then_some(chk.version);
-        match db.promote_dataset_with_ids_if_version(
-            name,
-            tids.iter().cloned(),
-            desc,
-            expected_ver,
-        ) {
-            Ok(Some(snap)) => break (snap, chk.policies),
-            Ok(None) => {
-                if let Err(e) = qctx.check() {
-                    return db_err_to_http_resp(e);
-                }
-            }
-            Err(e) => return db_err_to_http_resp(e),
-        }
+    let (mut snap, policies) = match crate::query::executor::promote_dataset_checked_single_server(
+        db, name, &tids, desc, role, &qctx,
+    ) {
+        Ok(res) => res,
+        Err(e) => return db_err_to_http_resp(e),
     };
     crate::query::executor::trim_promoted_snapshot_for_reply(db, &mut snap, &policies, &qctx);
     HttpResponse::json(201, snap.to_json().to_canonical_string())

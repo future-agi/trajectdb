@@ -1365,6 +1365,11 @@ struct ClassifiedProposal {
 /// earlier (`ShardRaftGroup::wait_catalog_changes_applied`).
 const CATALOG_CHANGE_NOT_APPLIED_MSG: &str =
     "the leader has not yet applied an earlier schema change";
+/// Text of the refusal a leader returns when a dataset promotion pre-check must be retried
+/// (for example because dataset state, policies, grants, leadership, or pending dataset writes
+/// changed before the proposal could be appended).
+const PROMOTE_PRECHECK_RETRY_MSG: &str =
+    "dataset promotion pre-check invalidated before append; retry promote";
 /// Text of the refusal a leader returns, without a class, while its apply is halted before a
 /// schema change it appended (`ShardRaftGroup::leader_apply_halted_refusal`).
 const LEADER_APPLY_HALTED_MSG: &str = "apply on the leader is halted";
@@ -1426,6 +1431,7 @@ impl ProposeRefusalClass {
             Some(Self::FeatureNotFinalized)
         } else if msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG)
             || msg.contains(OP_SUPPORT_UNCONFIRMED_MSG)
+            || msg.contains(PROMOTE_PRECHECK_RETRY_MSG)
         {
             Some(Self::Unavailable)
         } else {
@@ -13302,30 +13308,46 @@ impl ShardRaftGroup {
             .iter()
             .filter(|e| e.index > rt.node.last_applied)
         {
-            match MultiRaftCmd::from_bytes(&entry.command) {
-                Ok(MultiRaftCmd::ExecuteDdl {
+            if !log_entry_may_touch_datasets(&entry.command) {
+                continue;
+            }
+            let Ok((cmd, env)) = MultiRaftCmd::decode_log_entry(&entry.command) else {
+                continue;
+            };
+            let entry_level = env.semantics_level;
+            match cmd {
+                MultiRaftCmd::ExecuteDdl {
                     sql, caller_role, ..
-                }) => {
+                } => {
+                    if !contains_ascii_ci(sql.as_bytes(), b"promote")
+                        && !contains_ascii_ci(sql.as_bytes(), b"execute")
+                    {
+                        continue;
+                    }
                     if count_sql_promotes_for_dataset(&sql, target_name) > 0 {
                         return true;
                     }
-                    if crate::query::parser::parse_query(&sql)
-                        .ok()
-                        .and_then(|s| {
-                            extract_stmt_promote_target(
-                                &self.db,
-                                &s,
-                                caller_role.as_deref(),
-                                0,
-                            )
-                        })
-                        .as_deref()
-                        == Some(target_name)
-                    {
-                        return true;
+                    let parsed = {
+                        let _level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(entry_level);
+                        crate::query::parser::parse_query(&sql)
+                    };
+                    if let Ok(stmt) = parsed {
+                        match extract_stmt_promote_target(
+                            &self.db,
+                            &stmt,
+                            caller_role.as_deref(),
+                            entry_level,
+                        ) {
+                            PromoteTargetResolution::Target { name, .. } if name == target_name => {
+                                return true;
+                            }
+                            PromoteTargetResolution::Unresolvable(_) => return true,
+                            _ => {}
+                        }
                     }
                 }
-                Ok(MultiRaftCmd::ApplyLocalHttpWrite {
+                MultiRaftCmd::ApplyLocalHttpWrite {
                     method,
                     path: pending_path,
                     query: pending_query,
@@ -13333,11 +13355,16 @@ impl ShardRaftGroup {
                     headers: pending_headers,
                     principal: pending_principal,
                     ..
-                }) => {
+                } => {
                     if !method.eq_ignore_ascii_case("POST") {
                         continue;
                     }
-                    if pending_path == "/api/v1/datasets" && !pending_body_b64.is_empty() {
+                    let norm_path = if pending_path == "/" {
+                        "/"
+                    } else {
+                        pending_path.trim_end_matches('/')
+                    };
+                    if norm_path == "/api/v1/datasets" && !pending_body_b64.is_empty() {
                         if let Ok(raw) = crate::codec::base64::base64_decode(&pending_body_b64)
                             && let Ok(text) = std::str::from_utf8(&raw)
                             && let Ok(val) = json::parse(text)
@@ -13347,52 +13374,51 @@ impl ShardRaftGroup {
                         {
                             return true;
                         }
-                    } else if pending_path == "/api/v1/datasets/promote"
+                    } else if norm_path == "/api/v1/admin/migrations/record"
                         && !pending_body_b64.is_empty()
                     {
                         if let Ok(raw) = crate::codec::base64::base64_decode(&pending_body_b64)
+                            && (contains_ascii_ci(&raw, b"promote")
+                                || contains_ascii_ci(&raw, b"execute"))
                             && let Ok(text) = std::str::from_utf8(&raw)
                             && let Ok(val) = json::parse(text)
                         {
-                            let ds = val
-                                .get("name")
-                                .or_else(|| val.get("dataset_name"))
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("golden");
-                            if ds == target_name {
-                                return true;
-                            }
-                        }
-                    } else if pending_path == "/api/v1/admin/migrations/record"
-                        && !pending_body_b64.is_empty()
-                    {
-                        if let Ok(raw) = crate::codec::base64::base64_decode(&pending_body_b64)
-                            && let Ok(text) = std::str::from_utf8(&raw)
-                            && let Ok(val) = json::parse(text)
-                        {
-                            if let Some(stmts) =
-                                val.get("statements").and_then(|x| x.as_array())
+                            if let Some(stmts) = val.get("statements").and_then(|x| x.as_array())
                                 && stmts.iter().filter_map(|s| s.as_str()).any(|sql| {
                                     count_sql_promotes_for_dataset(sql, target_name) > 0
+                                        || contains_ascii_ci(sql.as_bytes(), b"execute")
                                 })
                             {
                                 return true;
                             }
                             if let Some(sql) = val.get("sql").and_then(|x| x.as_str())
-                                && count_sql_promotes_for_dataset(sql, target_name) > 0
+                                && (count_sql_promotes_for_dataset(sql, target_name) > 0
+                                    || contains_ascii_ci(sql.as_bytes(), b"execute"))
                             {
                                 return true;
                             }
                         }
-                    } else if matches!(pending_path.as_str(), "/api/v1/query" | "/" | "/mcp") {
+                    } else if matches!(
+                        norm_path,
+                        "/api/v1/datasets/promote" | "/api/v1/query" | "/" | "/mcp"
+                    ) {
                         let body = if pending_body_b64.is_empty() {
                             Vec::new()
                         } else {
                             crate::codec::base64::base64_decode(&pending_body_b64)
                                 .unwrap_or_default()
                         };
+                        if norm_path != "/api/v1/datasets/promote"
+                            && !contains_ascii_ci(&body, b"promote")
+                            && !contains_ascii_ci(&body, b"execute")
+                            && !contains_ascii_ci(pending_query.as_bytes(), b"promote")
+                            && !contains_ascii_ci(pending_query.as_bytes(), b"execute")
+                            && !pending_headers
+                                .keys()
+                                .any(|k| k.eq_ignore_ascii_case("content-encoding"))
+                        {
+                            continue;
+                        }
                         let pending_req = HttpRequest {
                             method,
                             path: pending_path,
@@ -13403,11 +13429,17 @@ impl ShardRaftGroup {
                         let pending_role = pending_principal
                             .as_ref()
                             .and_then(|p| p.resolved_role.as_deref());
-                        if extract_http_promote_target(&self.db, &pending_req, pending_role)
-                            .as_deref()
-                            == Some(target_name)
-                        {
-                            return true;
+                        match extract_http_promote_target(
+                            &self.db,
+                            &pending_req,
+                            pending_role,
+                            entry_level,
+                        ) {
+                            PromoteTargetResolution::Target { name, .. } if name == target_name => {
+                                return true;
+                            }
+                            PromoteTargetResolution::Unresolvable(_) => return true,
+                            _ => {}
                         }
                     }
                 }
@@ -13415,6 +13447,244 @@ impl ShardRaftGroup {
             }
         }
         false
+    }
+
+    /// Run dataset-promotion ownership scan BEFORE `catalog_order` is acquired, bounded by
+    /// `catalog_deadline`, so long span scans never block concurrent SQL writes or DDL.
+    fn pre_scan_promote_before_catalog_order(
+        &self,
+        cmd: &MultiRaftCmd,
+        catalog_deadline: Instant,
+    ) -> Result<PromotePrecheckState> {
+        let mut qctx = self.db.default_query_ctx(None);
+        qctx.deadline = Some(match qctx.deadline {
+            Some(d) => d.min(catalog_deadline),
+            None => catalog_deadline,
+        });
+        match cmd {
+            MultiRaftCmd::ExecuteDdl {
+                sql, caller_role, ..
+            } => {
+                let Some(role_name) = caller_role.as_deref() else {
+                    return Ok(PromotePrecheckState::None);
+                };
+                if role_name.trim().is_empty() {
+                    return Ok(PromotePrecheckState::None);
+                }
+                let Ok(Some(_scope)) =
+                    crate::query::executor::role_promote_scope(&self.db, Some(role_name))
+                else {
+                    return Ok(PromotePrecheckState::None);
+                };
+                let level = self.effective_apply_level_snapshot();
+                let parsed = {
+                    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                    crate::query::parser::parse_query(sql)
+                };
+                let Ok(stmt) = parsed else {
+                    return Ok(PromotePrecheckState::None);
+                };
+                let res = extract_stmt_promote_target(&self.db, &stmt, Some(role_name), level);
+                self.finish_pre_scan_promote(role_name, res, level, &qctx)
+            }
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                method,
+                path,
+                query,
+                body_b64,
+                headers,
+                auth_token,
+                ..
+            } => {
+                if !method.eq_ignore_ascii_case("POST") {
+                    return Ok(PromotePrecheckState::None);
+                }
+                let norm_path = if path == "/" {
+                    "/"
+                } else {
+                    path.trim_end_matches('/')
+                };
+                if !matches!(
+                    norm_path,
+                    "/api/v1/datasets/promote" | "/api/v1/query" | "/" | "/mcp"
+                ) {
+                    return Ok(PromotePrecheckState::None);
+                }
+                let body = if body_b64.is_empty() {
+                    Vec::new()
+                } else {
+                    match crate::codec::base64::base64_decode(body_b64) {
+                        Ok(b) => b,
+                        Err(_) => return Ok(PromotePrecheckState::None),
+                    }
+                };
+                if norm_path != "/api/v1/datasets/promote"
+                    && !contains_ascii_ci(&body, b"promote")
+                    && !contains_ascii_ci(&body, b"execute")
+                    && !contains_ascii_ci(query.as_bytes(), b"promote")
+                    && !contains_ascii_ci(query.as_bytes(), b"execute")
+                    && !headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("content-encoding"))
+                {
+                    return Ok(PromotePrecheckState::None);
+                }
+                let mut peek_headers: HashMap<String, String> = headers
+                    .iter()
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                    .collect();
+                peek_headers.remove("x-trajectdb-coord-verified-admin");
+                let query_creds =
+                    crate::server::routes::split_query_string_credentials(query.as_str());
+                let effective_tok = auth_token.as_deref().or(query_creds.password.as_deref());
+                if let Some(ref qu) = query_creds.user
+                    && !peek_headers.contains_key("x-clickhouse-user")
+                {
+                    peek_headers.insert("x-clickhouse-user".into(), qu.clone());
+                }
+                if let Some(tok) = effective_tok
+                    && !tok.is_empty()
+                {
+                    peek_headers.insert("authorization".into(), format!("Bearer {tok}"));
+                }
+                let peek_req = HttpRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    query: query.clone(),
+                    headers: peek_headers,
+                    body,
+                };
+                let Some(role_name) =
+                    crate::server::routes::peek_http_request_role(&self.db, &peek_req)
+                else {
+                    return Ok(PromotePrecheckState::None);
+                };
+                let Ok(Some(_scope)) =
+                    crate::query::executor::role_promote_scope(&self.db, Some(&role_name))
+                else {
+                    return Ok(PromotePrecheckState::None);
+                };
+                let level = self.effective_apply_level_snapshot();
+                let res = extract_http_promote_target(&self.db, &peek_req, Some(&role_name), level);
+                self.finish_pre_scan_promote(&role_name, res, level, &qctx)
+            }
+            _ => Ok(PromotePrecheckState::None),
+        }
+    }
+
+    fn finish_pre_scan_promote(
+        &self,
+        role_name: &str,
+        resolution: PromoteTargetResolution,
+        level: u32,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> Result<PromotePrecheckState> {
+        match resolution {
+            PromoteTargetResolution::NotPromote => Ok(PromotePrecheckState::None),
+            PromoteTargetResolution::Unresolvable(reason) => {
+                if !self.leader_ready_for_catalog_check()? {
+                    return Ok(PromotePrecheckState::DeferredNotLeader);
+                }
+                Err(DbError::PermissionDenied(format!(
+                    "cannot verify dataset ownership: {reason}"
+                )))
+            }
+            PromoteTargetResolution::Target {
+                name,
+                used_prepared,
+            } => {
+                if !self.leader_ready_for_catalog_check()? {
+                    return Ok(PromotePrecheckState::DeferredNotLeader);
+                }
+                let grant_ok = level >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY;
+                let chk = crate::query::executor::check_promote_target(
+                    &self.db,
+                    &name,
+                    Some(role_name),
+                    grant_ok,
+                    qctx,
+                )?;
+                if chk.policies.is_empty() {
+                    return Ok(PromotePrecheckState::None);
+                }
+                Ok(PromotePrecheckState::Checked(PromoteCheckedSnapshot {
+                    dataset_name: name,
+                    role_name: role_name.to_string(),
+                    policies: chk.policies,
+                    has_explicit_datasets_write: chk.has_explicit_datasets_write,
+                    version: chk.version,
+                    used_grant: chk.used_grant,
+                    used_prepared,
+                    checked_level: level,
+                }))
+            }
+        }
+    }
+
+    /// Compare the off-lock promote pre-scan against current policies, grant, target, and
+    /// key-only dataset version after `catalog_order` has been acquired — performing ZERO
+    /// span scans while holding `catalog_order`.
+    fn verify_promote_under_catalog_order(
+        &self,
+        pre_scanned: PromotePrecheckState,
+        role_name: Option<&str>,
+        resolution: PromoteTargetResolution,
+        effective_level: u32,
+        pre_check_apply_level: &mut Option<u32>,
+    ) -> Result<PromotePrecheckState> {
+        let Some(role_name) = role_name else {
+            return Ok(PromotePrecheckState::None);
+        };
+        let Some(scope) = crate::query::executor::role_promote_scope(&self.db, Some(role_name))?
+        else {
+            return Ok(PromotePrecheckState::None);
+        };
+        match resolution {
+            PromoteTargetResolution::NotPromote => Ok(PromotePrecheckState::None),
+            PromoteTargetResolution::Unresolvable(reason) => {
+                if !self.leader_ready_for_catalog_check()? {
+                    return Ok(PromotePrecheckState::DeferredNotLeader);
+                }
+                Err(DbError::PermissionDenied(format!(
+                    "cannot verify dataset ownership: {reason}"
+                )))
+            }
+            PromoteTargetResolution::Target {
+                name,
+                used_prepared,
+            } => {
+                if !self.leader_ready_for_catalog_check()? {
+                    return Ok(PromotePrecheckState::DeferredNotLeader);
+                }
+                let PromotePrecheckState::Checked(snap) = pre_scanned else {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
+                        self.shard_id
+                    )));
+                };
+                let level_ok = (!snap.used_grant
+                    || effective_level >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY)
+                    && (!(snap.used_prepared || used_prepared)
+                        || snap.checked_level == effective_level);
+                let cur_ver = self.db.latest_dataset_version(&name)?;
+                if snap.dataset_name != name
+                    || snap.role_name != role_name
+                    || snap.policies != scope.policies
+                    || snap.has_explicit_datasets_write != scope.has_explicit_datasets_write
+                    || cur_ver != snap.version
+                    || !level_ok
+                {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
+                        self.shard_id
+                    )));
+                }
+                if snap.used_grant || snap.used_prepared || used_prepared {
+                    *pre_check_apply_level = Some(effective_level);
+                }
+                Ok(PromotePrecheckState::Checked(snap))
+            }
+        }
     }
 
     fn normalize_dataset_http_command(
@@ -15463,6 +15733,10 @@ impl ShardRaftGroup {
                 return Ok(LocalProposeResult::NotLeader(nl));
             }
         }
+        // Run any dataset-promotion span scan BEFORE taking `catalog_order` so slow scans
+        // never block concurrent SQL writes or DDL, using only the remaining request time budget.
+        let pre_scanned_promote =
+            self.pre_scan_promote_before_catalog_order(&cmd, catalog_deadline)?;
         // Order this proposal against schema changes (`CatalogEffect`): hold `catalog_order` from
         // here until the entry is appended, and first wait until every schema change appended
         // before it has applied here, so the pre-checks below read the catalog this entry will
@@ -15562,7 +15836,7 @@ impl ShardRaftGroup {
         // `rt.effective_apply_level()` before appending so an adoption or truncation between
         // pre-check and stamp fails retryably instead of mis-stamping the entry.
         let mut pre_check_apply_level: Option<u32> = None;
-        let mut promote_target_check: Option<(String, Option<u32>)> = None;
+        let mut promote_target_check = PromotePrecheckState::None;
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
@@ -15624,29 +15898,22 @@ impl ShardRaftGroup {
                         caller_role.as_deref(),
                     )?;
                 }
-                if let Some(ds_name) = extract_stmt_promote_target(
-                    &self.db,
-                    &stmt,
-                    caller_role.as_deref(),
-                    0,
-                ) && self.leader_ready_for_catalog_check()?
+                if crate::query::executor::role_promote_scope(&self.db, caller_role.as_deref())?
+                    .is_some()
                 {
-                    let qctx = self.db.default_query_ctx(None);
-                    let grant_ok =
-                        kms_level >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY;
-                    let chk = crate::query::executor::check_promote_target(
+                    let res = extract_stmt_promote_target(
                         &self.db,
-                        &ds_name,
+                        &stmt,
                         caller_role.as_deref(),
-                        grant_ok,
-                        &qctx,
+                        kms_level,
+                    );
+                    promote_target_check = self.verify_promote_under_catalog_order(
+                        pre_scanned_promote,
+                        caller_role.as_deref(),
+                        res,
+                        kms_level,
+                        &mut pre_check_apply_level,
                     )?;
-                    if !chk.policies.is_empty() {
-                        promote_target_check = Some((ds_name, chk.version));
-                        if chk.used_grant {
-                            pre_check_apply_level = Some(kms_level);
-                        }
-                    }
                 }
                 crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
                 // Every replica runs this SQL itself at apply, so a volatile call that the rewrite
@@ -16136,26 +16403,20 @@ impl ShardRaftGroup {
                 let promote_role = (!verified.is_superuser)
                     .then_some(verified.resolved_role.as_deref())
                     .flatten();
-                if let Some(ds_name) =
-                    extract_http_promote_target(&self.db, &auth_req, promote_role)
-                    && self.leader_ready_for_catalog_check()?
-                {
-                    let qctx = self.db.default_query_ctx(None);
-                    let grant_ok =
-                        effective_level >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY;
-                    let chk = crate::query::executor::check_promote_target(
+                if crate::query::executor::role_promote_scope(&self.db, promote_role)?.is_some() {
+                    let res = extract_http_promote_target(
                         &self.db,
-                        &ds_name,
+                        &auth_req,
                         promote_role,
-                        grant_ok,
-                        &qctx,
+                        effective_level,
+                    );
+                    promote_target_check = self.verify_promote_under_catalog_order(
+                        pre_scanned_promote,
+                        promote_role,
+                        res,
+                        effective_level,
+                        &mut pre_check_apply_level,
                     )?;
-                    if !chk.policies.is_empty() {
-                        promote_target_check = Some((ds_name, chk.version));
-                        if chk.used_grant {
-                            pre_check_apply_level = Some(effective_level);
-                        }
-                    }
                 }
                 let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
                 if method.eq_ignore_ascii_case("POST")
@@ -17107,13 +17368,32 @@ impl ShardRaftGroup {
                 }
             }
             self.normalize_dataset_http_command(&mut cmd, &rt)?;
-            if let Some((ref ds_name, expected_ver)) = promote_target_check {
-                let cur_ver = self.db.get_dataset(ds_name, None)?.map(|s| s.version);
-                if cur_ver != expected_ver || self.has_pending_dataset_write(&rt, ds_name) {
+            match promote_target_check {
+                PromotePrecheckState::None => {}
+                PromotePrecheckState::DeferredNotLeader => {
                     return Err(DbError::ResourceExhausted(format!(
-                        "shard {}: dataset state changed or has a pending write before proposal; retry promote",
+                        "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
                         self.shard_id
                     )));
+                }
+                PromotePrecheckState::Checked(ref chk) => {
+                    let scope_ok =
+                        crate::query::executor::role_promote_scope(&self.db, Some(&chk.role_name))?
+                            .is_some_and(|scope| {
+                                scope.policies == chk.policies
+                                    && scope.has_explicit_datasets_write
+                                        == chk.has_explicit_datasets_write
+                            });
+                    let cur_ver = self.db.latest_dataset_version(&chk.dataset_name)?;
+                    if !scope_ok
+                        || cur_ver != chk.version
+                        || self.has_pending_dataset_write(&rt, &chk.dataset_name)
+                    {
+                        return Err(DbError::ResourceExhausted(format!(
+                            "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
+                            self.shard_id
+                        )));
+                    }
                 }
             }
             // Span batches with `parts`: keep them once `span_parts_v1` is active, or activate it
@@ -24771,40 +25051,155 @@ fn allocates_dataset_version(cmd: &MultiRaftCmd) -> bool {
     )
 }
 
+const MAX_PROMOTE_EXECUTE_CHAIN_DEPTH: usize = 16;
+
+enum PromoteTargetResolution {
+    NotPromote,
+    Target { name: String, used_prepared: bool },
+    Unresolvable(String),
+}
+
+struct PromoteCheckedSnapshot {
+    dataset_name: String,
+    role_name: String,
+    policies: Vec<crate::security::RlsPolicy>,
+    has_explicit_datasets_write: bool,
+    version: Option<u32>,
+    used_grant: bool,
+    used_prepared: bool,
+    checked_level: u32,
+}
+
+enum PromotePrecheckState {
+    None,
+    Checked(PromoteCheckedSnapshot),
+    DeferredNotLeader,
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Fast byte prefilter for unapplied Raft log entries in `has_pending_dataset_write`.
+/// Skips span/score/custom-row ingest batches and non-dataset commands without JSON decoding.
+fn log_entry_may_touch_datasets(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(512)];
+    if contains_bytes(head, br#""op":"ingest_span_batch""#)
+        || contains_bytes(head, br#""op":"ingest_score_batch""#)
+        || contains_bytes(head, br#""op":"insert_custom_rows""#)
+        || contains_bytes(head, br#""op":"no_op""#)
+        || contains_bytes(head, br#""op":"adopt_apply_level""#)
+    {
+        return false;
+    }
+    if contains_bytes(bytes, br#""op":"execute_ddl"#) {
+        let sql_slice = bytes
+            .windows(7)
+            .position(|w| w == br#""sql":""#)
+            .map(|pos| &bytes[pos + 7..])
+            .unwrap_or(bytes);
+        return contains_ascii_ci(sql_slice, b"datasets")
+            || contains_ascii_ci(sql_slice, b"promote")
+            || contains_ascii_ci(sql_slice, b"execute");
+    }
+    if contains_bytes(bytes, br#""op":"apply_local_http_write"#) {
+        return contains_ascii_ci(bytes, b"datasets")
+            || contains_ascii_ci(bytes, b"promote")
+            || contains_ascii_ci(bytes, b"execute")
+            || contains_bytes(bytes, b"/api/v1/query")
+            || contains_bytes(bytes, b"/mcp")
+            || contains_bytes(bytes, b"/api/v1/admin/migrations/record")
+            || contains_bytes(bytes, br#""path":"/""#);
+    }
+    false
+}
+
 fn extract_stmt_promote_target(
     db: &TrajectDb,
     stmt: &crate::query::ast::Statement,
     active_role: Option<&str>,
-    depth: usize,
-) -> Option<String> {
-    if depth >= 8 {
-        return None;
-    }
-    match stmt {
-        crate::query::ast::Statement::PromoteDataset { dataset_name, .. } => {
-            Some(dataset_name.clone())
+    effective_level: u32,
+) -> PromoteTargetResolution {
+    let mut owned_stmt: Option<crate::query::ast::Statement> = None;
+    let mut exec_depth = 0usize;
+    let mut used_prepared = false;
+    loop {
+        let mut cur = owned_stmt.as_ref().unwrap_or(stmt);
+        while let crate::query::ast::Statement::ExplainAnalyze(inner) = cur {
+            cur = inner.as_ref();
         }
-        crate::query::ast::Statement::ExplainAnalyze(inner) => {
-            extract_stmt_promote_target(db, inner, active_role, depth + 1)
+        match cur {
+            crate::query::ast::Statement::PromoteDataset { dataset_name, .. } => {
+                return PromoteTargetResolution::Target {
+                    name: dataset_name.clone(),
+                    used_prepared,
+                };
+            }
+            crate::query::ast::Statement::ExecutePrepared { name, params } => {
+                used_prepared = true;
+                if exec_depth >= MAX_PROMOTE_EXECUTE_CHAIN_DEPTH {
+                    return PromoteTargetResolution::Unresolvable(
+                        "prepared statement nesting depth exceeded".into(),
+                    );
+                }
+                exec_depth += 1;
+                let (template, stored_dialect) =
+                    match db.get_prepared_statement_with_dialect(active_role, name) {
+                        Ok(Some(pair)) => pair,
+                        Ok(None) => {
+                            return PromoteTargetResolution::Unresolvable(format!(
+                                "prepared statement '{name}' could not be resolved"
+                            ));
+                        }
+                        Err(e) => {
+                            return PromoteTargetResolution::Unresolvable(format!(
+                                "failed to look up prepared statement '{name}': {e}"
+                            ));
+                        }
+                    };
+                let bound = match crate::security::bind_prepared_params(&template, params) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return PromoteTargetResolution::Unresolvable(format!(
+                            "failed to bind prepared statement '{name}': {e}"
+                        ));
+                    }
+                };
+                let dialect = if effective_level
+                    < crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT
+                {
+                    crate::query::lexer::SqlDialect::Standard
+                } else {
+                    stored_dialect
+                };
+                let parsed = {
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                    crate::query::parser::parse_query_with_dialect(bound.trim(), dialect)
+                };
+                match parsed {
+                    Ok(p) => owned_stmt = Some(p),
+                    Err(e) => {
+                        return PromoteTargetResolution::Unresolvable(format!(
+                            "failed to parse prepared statement '{name}': {e}"
+                        ));
+                    }
+                }
+            }
+            _ => return PromoteTargetResolution::NotPromote,
         }
-        crate::query::ast::Statement::ExecutePrepared { name, params } => {
-            let template = db.get_prepared_statement(active_role, name).ok().flatten()?;
-            let bound = crate::security::bind_prepared_params(&template, params).ok()?;
-            let bound_trimmed = bound.trim();
-            let parsed = crate::query::parser::parse_query_with_dialect(
-                bound_trimmed,
-                crate::query::lexer::SqlDialect::Standard,
-            )
-            .or_else(|_| {
-                crate::query::parser::parse_query_with_dialect(
-                    bound_trimmed,
-                    crate::query::lexer::SqlDialect::ClickHouse,
-                )
-            })
-            .ok()?;
-            extract_stmt_promote_target(db, &parsed, active_role, depth + 1)
-        }
-        _ => None,
     }
 }
 
@@ -24812,60 +25207,170 @@ fn extract_http_promote_target(
     db: &TrajectDb,
     req: &HttpRequest,
     active_role: Option<&str>,
-) -> Option<String> {
+    effective_level: u32,
+) -> PromoteTargetResolution {
     if !req.method.eq_ignore_ascii_case("POST") {
-        return None;
+        return PromoteTargetResolution::NotPromote;
     }
-    match req.path.as_str() {
+    let norm_path = if req.path == "/" {
+        "/"
+    } else {
+        req.path.trim_end_matches('/')
+    };
+    match norm_path {
         "/api/v1/datasets/promote" => {
-            let text = std::str::from_utf8(&req.body).ok()?;
-            let val = json::parse(text).ok()?;
-            val.as_object()?;
-            let name = val
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("golden");
-            Some(name.to_string())
+            let Ok(text) = std::str::from_utf8(&req.body) else {
+                return PromoteTargetResolution::Unresolvable(
+                    "invalid UTF-8 in dataset promote body".into(),
+                );
+            };
+            let Ok(val) = json::parse(text) else {
+                return PromoteTargetResolution::Unresolvable(
+                    "invalid JSON in dataset promote body".into(),
+                );
+            };
+            if val.as_object().is_none() {
+                return PromoteTargetResolution::Unresolvable(
+                    "dataset promote body must be a JSON object".into(),
+                );
+            }
+            let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("golden");
+            PromoteTargetResolution::Target {
+                name: name.to_string(),
+                used_prepared: false,
+            }
         }
         "/api/v1/query" => {
-            let (sql_str, dialect) = replicated_query_body_sql(req)?;
-            let stmt =
-                crate::query::parser::parse_query_with_dialect(sql_str.trim(), dialect).ok()?;
-            extract_stmt_promote_target(db, &stmt, active_role, 0)
+            let Some((sql_str, dialect)) = replicated_query_body_sql(req) else {
+                if contains_ascii_ci(&req.body, b"promote")
+                    || contains_ascii_ci(&req.body, b"execute")
+                {
+                    return PromoteTargetResolution::Unresolvable(
+                        "cannot extract SQL from /api/v1/query body".into(),
+                    );
+                }
+                return PromoteTargetResolution::NotPromote;
+            };
+            let parsed = {
+                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                crate::query::parser::parse_query_with_dialect(sql_str.trim(), dialect)
+            };
+            match parsed {
+                Ok(stmt) => extract_stmt_promote_target(db, &stmt, active_role, effective_level),
+                Err(e) => {
+                    if contains_ascii_ci(sql_str.as_bytes(), b"promote")
+                        || contains_ascii_ci(sql_str.as_bytes(), b"execute")
+                    {
+                        PromoteTargetResolution::Unresolvable(format!(
+                            "cannot parse /api/v1/query SQL: {e}"
+                        ))
+                    } else {
+                        PromoteTargetResolution::NotPromote
+                    }
+                }
+            }
         }
         "/" => {
-            let (raw_sql, prepared) = crate::server::routes::clickhouse_http_request_sql(req)?;
+            let Some((raw_sql, prepared)) = crate::server::routes::clickhouse_http_request_sql(req)
+            else {
+                if req
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("content-encoding"))
+                    || std::str::from_utf8(&req.body).is_err()
+                {
+                    return PromoteTargetResolution::Unresolvable(
+                        "cannot decode ClickHouse HTTP request".into(),
+                    );
+                }
+                return PromoteTargetResolution::NotPromote;
+            };
             let sql_to_parse = prepared.as_deref().unwrap_or(raw_sql.as_str()).trim();
-            let stmt = crate::query::parser::parse_query_with_dialect(
-                sql_to_parse,
-                crate::query::lexer::SqlDialect::ClickHouse,
-            )
-            .ok()?;
-            extract_stmt_promote_target(db, &stmt, active_role, 0)
+            if sql_to_parse.is_empty() {
+                return PromoteTargetResolution::NotPromote;
+            }
+            let parsed = {
+                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                crate::query::parser::parse_query_with_dialect(
+                    sql_to_parse,
+                    crate::query::lexer::SqlDialect::ClickHouse,
+                )
+            };
+            match parsed {
+                Ok(stmt) => extract_stmt_promote_target(db, &stmt, active_role, effective_level),
+                Err(e) => {
+                    if contains_ascii_ci(sql_to_parse.as_bytes(), b"promote")
+                        || contains_ascii_ci(sql_to_parse.as_bytes(), b"execute")
+                    {
+                        PromoteTargetResolution::Unresolvable(format!(
+                            "cannot parse ClickHouse HTTP SQL: {e}"
+                        ))
+                    } else {
+                        PromoteTargetResolution::NotPromote
+                    }
+                }
+            }
         }
         "/mcp" => {
-            let text = std::str::from_utf8(&req.body).ok()?;
-            let val = json::parse(text).ok()?;
+            let Ok(text) = std::str::from_utf8(&req.body) else {
+                return PromoteTargetResolution::Unresolvable("invalid UTF-8 in /mcp body".into());
+            };
+            let Ok(val) = json::parse(text) else {
+                if contains_ascii_ci(&req.body, b"promote")
+                    || contains_ascii_ci(&req.body, b"execute")
+                {
+                    return PromoteTargetResolution::Unresolvable(
+                        "invalid JSON in /mcp body".into(),
+                    );
+                }
+                return PromoteTargetResolution::NotPromote;
+            };
             if val.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
-                return None;
+                return PromoteTargetResolution::NotPromote;
             }
-            let params = val.get("params")?;
+            let Some(params) = val.get("params") else {
+                return PromoteTargetResolution::NotPromote;
+            };
             if params.get("name").and_then(|v| v.as_str()) != Some("trajectdb_query_sql") {
-                return None;
+                return PromoteTargetResolution::NotPromote;
             }
-            let args = params.get("arguments")?;
-            let sql = args
+            let Some(args) = params.get("arguments") else {
+                return PromoteTargetResolution::Unresolvable(
+                    "missing arguments in MCP trajectdb_query_sql".into(),
+                );
+            };
+            let Some(sql) = args
                 .get("query")
                 .or_else(|| args.get("sql"))
-                .and_then(|v| v.as_str())?;
-            let stmt = crate::query::parser::parse_query_with_dialect(
-                sql.trim(),
-                crate::query::lexer::SqlDialect::Standard,
-            )
-            .ok()?;
-            extract_stmt_promote_target(db, &stmt, active_role, 0)
+                .and_then(|v| v.as_str())
+            else {
+                return PromoteTargetResolution::Unresolvable(
+                    "missing SQL in MCP trajectdb_query_sql".into(),
+                );
+            };
+            let parsed = {
+                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                crate::query::parser::parse_query_with_dialect(
+                    sql.trim(),
+                    crate::query::lexer::SqlDialect::Standard,
+                )
+            };
+            match parsed {
+                Ok(stmt) => extract_stmt_promote_target(db, &stmt, active_role, effective_level),
+                Err(e) => {
+                    if contains_ascii_ci(sql.as_bytes(), b"promote")
+                        || contains_ascii_ci(sql.as_bytes(), b"execute")
+                    {
+                        PromoteTargetResolution::Unresolvable(format!(
+                            "cannot parse MCP trajectdb_query_sql SQL: {e}"
+                        ))
+                    } else {
+                        PromoteTargetResolution::NotPromote
+                    }
+                }
+            }
         }
-        _ => None,
+        _ => PromoteTargetResolution::NotPromote,
     }
 }
 
@@ -83030,6 +83535,8 @@ mod routed_replication_tests {
 
         let _ = fs::remove_dir_all(&root);
 
+    }
+
     #[test]
     fn promote_refused_before_log() {
         use crate::security::{hash_api_key, RoleDef};
@@ -83079,6 +83586,22 @@ mod routed_replication_tests {
                 Some("tenant_b"),
             )
             .unwrap();
+            // Prepared in ClickHouse dialect: `'gold\x65n'` decodes to `golden` at apply level >= 2.
+            db.prepare_statement_as_role_with_dialect(
+                "p_ch_hex",
+                "PROMOTE TO DATASET 'gold\\x65n' FROM TRACES WHERE trace_id = 'none'",
+                Some("tenant_b"),
+                crate::query::lexer::SqlDialect::ClickHouse,
+                false,
+            )
+            .unwrap();
+            // Dataset with an item without source_trace_id.
+            let manual_ds = json::parse(
+                r#"{"name":"manual_ds","items":[{"item_id":"m1","input":"manual_secret"}]}"#,
+            )
+            .unwrap();
+            db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&manual_ds).unwrap())
+                .unwrap();
             db.create_role(RoleDef {
                 role_name: "scoped_admin".into(),
                 is_superuser: false,
@@ -83199,7 +83722,117 @@ mod routed_replication_tests {
                         principal: None,
                     },
                 ),
+                (
+                    "execute_ddl_ch_hex_prepared",
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "EXECUTE p_ch_hex".into(),
+                        Some("tenant_b".into()),
+                    ),
+                ),
+                (
+                    "http_query_ch_hex_prepared",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(br#"{"query":"EXECUTE p_ch_hex"}"#),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "ch_http_ch_hex_prepared",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(b"EXECUTE p_ch_hex"),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "execute_ddl_unresolvable_prepared",
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "EXECUTE missing_stmt_never_defined".into(),
+                        Some("tenant_b".into()),
+                    ),
+                ),
+                (
+                    "http_query_unresolvable_prepared",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(br#"{"query":"EXECUTE missing_stmt_never_defined"}"#),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "execute_ddl_no_source_trace",
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "PROMOTE TO DATASET 'manual_ds' FROM TRACES WHERE trace_id = 'none'".into(),
+                        Some("tenant_b".into()),
+                    ),
+                ),
             ];
+            // 7, 8, and 9 EXPLAIN ANALYZE wrappers in front of PROMOTE and ClickHouse-prepared EXECUTE.
+            let mut proposals = proposals;
+            for n in [7usize, 8, 9] {
+                let prefix = "EXPLAIN ANALYZE ".repeat(n);
+                let prom_sql = format!(
+                    "{prefix}PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"
+                );
+                let exec_sql = format!("{prefix}EXECUTE p_ch_hex");
+                proposals.push((
+                    "explain_analyze_promote_ddl",
+                    MultiRaftCmd::execute_ddl(0, prom_sql.clone(), Some("tenant_b".into())),
+                ));
+                proposals.push((
+                    "explain_analyze_promote_http",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            format!(r#"{{"query":"{}"}}"#, prom_sql).as_bytes(),
+                        ),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ));
+                proposals.push((
+                    "explain_analyze_exec_ch_ddl",
+                    MultiRaftCmd::execute_ddl(0, exec_sql.clone(), Some("tenant_b".into())),
+                ));
+                proposals.push((
+                    "explain_analyze_exec_ch_http",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            format!(r#"{{"query":"{}"}}"#, exec_sql).as_bytes(),
+                        ),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ));
+            }
 
             for (label, cmd) in proposals {
                 let err = leader
@@ -83215,6 +83848,28 @@ mod routed_replication_tests {
                     "lvl={max_lvl} {label}: log_len must remain unchanged"
                 );
             }
+
+            // GRANT SELECT ON datasets alone must STILL be refused (403) before log at both levels 2 & 3.
+            db.query_as_role("GRANT SELECT ON datasets TO tenant_b", Some("owner_su"))
+                .unwrap();
+            let select_only_err = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
+                        Some("tenant_b".into()),
+                    ),
+                    None,
+                )
+                .expect_err("GRANT SELECT ON datasets alone must still return 403 on Raft leader");
+            assert!(
+                matches!(select_only_err, DbError::PermissionDenied(_)),
+                "lvl={max_lvl}: expected PermissionDenied for SELECT-only grant, got {select_only_err:?}"
+            );
+            assert_eq!(
+                leader.runtime.lock().unwrap().node.log.len(),
+                log_len_before
+            );
 
             // Explicit GRANT WRITE ON datasets: refused below level 3, accepted at level 3.
             db.query_as_role("GRANT WRITE ON datasets TO tenant_b", Some("owner_su"))
@@ -83318,11 +83973,267 @@ mod routed_replication_tests {
             matches!(err, DbError::ResourceExhausted(_)),
             "expected retryable ResourceExhausted, got {err:?}"
         );
-        assert_eq!(leader.runtime.lock().unwrap().node.log.len(), log_len_before);
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&err.to_string()),
+            Some(ProposeRefusalClass::Unavailable),
+            "retryable refusal must carry Unavailable class for router failover: {err}"
+        );
+        assert_eq!(
+            leader.runtime.lock().unwrap().node.log.len(),
+            log_len_before
+        );
+
+        // Apply the pending write so log is clean, then test byte prefilter and `extract_http_promote_target` parity.
+        leader.apply_committed().unwrap();
+        let tid_b = TraceId([0xb2; 16]);
+        let mut sp_b = Span {
+            trace_id: tid_b,
+            span_id: SpanId([2; 8]),
+            name: "span_b".into(),
+            ..Span::default()
+        };
+        sp_b.attributes
+            .insert("project_id".into(), JsonValue::String("proj_b".into()));
+        db.ingest_spans(vec![sp_b]).unwrap();
+        let own_ds = json::parse(&format!(
+            r#"{{"name":"own_ds","items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+            tid_b.to_hex()
+        ))
+        .unwrap();
+        db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&own_ds).unwrap())
+            .unwrap();
+
+        // Pending IngestSpanBatch (even containing "datasets" text) and pending promote whose
+        // `name` is `"other"` (with ignored `dataset_name: "own_ds"`) must NOT block `own_ds`.
+        let span_batch = MultiRaftCmd::IngestSpanBatch {
+            fencing_term: 0,
+            spans_json: r#"[{"name":"mentions datasets promote execute"}]"#.into(),
+            omitted_start_hints: Vec::new(),
+        };
+        let other_promote = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/datasets/promote".into(),
+            query: String::new(),
+            body_b64: base64_encode(br#"{"name":"other","dataset_name":"own_ds","trace_ids":[]}"#),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let _ = rt.node.propose(span_batch.to_bytes()).unwrap();
+            let _ = rt.node.propose(other_promote.to_bytes()).unwrap();
+            assert!(!leader.has_pending_dataset_write(&rt, "own_ds"));
+            assert!(leader.has_pending_dataset_write(&rt, "other"));
+        }
+
+        // Pending promote omitting `name` defaults to `"golden"` (matching handler, ignoring `dataset_name`).
+        let default_promote = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/datasets/promote".into(),
+            query: String::new(),
+            body_b64: base64_encode(br#"{"dataset_name":"other","trace_ids":[]}"#),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let _ = rt.node.propose(default_promote.to_bytes()).unwrap();
+            assert!(leader.has_pending_dataset_write(&rt, "golden"));
+            assert!(!leader.has_pending_dataset_write(&rt, "own_ds"));
+        }
 
         drop(leader);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_version_moved_and_deferred_not_leader_retryable() {
+        // Part A: pre-scan runs BEFORE `catalog_order`; if dataset version moves while waiting
+        // on `catalog_order`, leader refuses retryably with Unavailable class and untouched log.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_mr_promote_ver_moved_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut db_cfg = DbConfig::new(dir.join("db"));
+            db_cfg.auth_required = true;
+            let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+            let tid_b = TraceId([0xb3; 16]);
+            let mut sp_b = Span {
+                trace_id: tid_b,
+                span_id: SpanId([3; 8]),
+                name: "span_b".into(),
+                ..Span::default()
+            };
+            sp_b.attributes
+                .insert("project_id".into(), JsonValue::String("proj_b".into()));
+            db.ingest_spans(vec![sp_b]).unwrap();
+            let ds_v1 = json::parse(&format!(
+                r#"{{"name":"golden","items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+                tid_b.to_hex()
+            ))
+            .unwrap();
+            db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_v1).unwrap())
+                .unwrap();
+
+            db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+                .unwrap();
+            for sql in [
+                "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+                "GRANT SELECT ON traces TO tenant_b",
+                "GRANT SELECT ON spans TO tenant_b",
+                "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+            ] {
+                db.query_as_role(sql, Some("owner_su")).unwrap();
+            }
+
+            let leader = Arc::new(
+                ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dir.join("raft"),
+                    db.clone(),
+                ))
+                .unwrap(),
+            );
+            assert!(leader.trigger_election().unwrap().is_none());
+            leader.apply_committed().unwrap();
+            let log_len_before = leader.runtime.lock().unwrap().node.log.len();
+
+            // Hold catalog_order exclusively while spawned thread completes off-lock pre-scan at v1.
+            let hold = leader.catalog_order.write().unwrap();
+            let l2 = Arc::clone(&leader);
+            let t = std::thread::spawn(move || {
+                l2.propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
+                        Some("tenant_b".into()),
+                    ),
+                    None,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            // Advance dataset to v2 while proposer is parked before `catalog_order`.
+            let ds_v2 = json::parse(
+                r#"{"name":"golden","version":2,"items":[{"item_id":"f1","input":"foreign"}]}"#,
+            )
+            .unwrap();
+            db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_v2).unwrap())
+                .unwrap();
+            drop(hold);
+
+            let err = t
+                .join()
+                .unwrap()
+                .expect_err("version move must refuse retryably before append");
+            assert!(
+                matches!(err, DbError::ResourceExhausted(_)),
+                "expected ResourceExhausted when version moved, got {err:?}"
+            );
+            assert_eq!(
+                ProposeRefusalClass::of_refusal(&err.to_string()),
+                Some(ProposeRefusalClass::Unavailable),
+                "version-moved refusal must map to Unavailable: {err}"
+            );
+            assert_eq!(
+                leader.runtime.lock().unwrap().node.log.len(),
+                log_len_before
+            );
+
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Part B: node is NOT leader during pre-scan, becomes leader before append ->
+        // must refuse with retryable Unavailable error instead of appending unchecked.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_mr_promote_deferred_leader_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut db_cfg = DbConfig::new(dir.join("db"));
+            db_cfg.auth_required = true;
+            let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+            let ds_v1 =
+                json::parse(r#"{"name":"golden","items":[{"item_id":"f1","input":"foreign"}]}"#)
+                    .unwrap();
+            db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_v1).unwrap())
+                .unwrap();
+            db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+                .unwrap();
+            for sql in [
+                "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+                "GRANT SELECT ON traces TO tenant_b",
+                "GRANT SELECT ON spans TO tenant_b",
+                "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+            ] {
+                db.query_as_role(sql, Some("owner_su")).unwrap();
+            }
+
+            let node = Arc::new(
+                ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dir.join("raft"),
+                    db.clone(),
+                ))
+                .unwrap(),
+            );
+            // Node starts as Follower (not yet elected). Hold catalog_order while pre-scan runs.
+            let hold = node.catalog_order.write().unwrap();
+            let n2 = Arc::clone(&node);
+            let t = std::thread::spawn(move || {
+                n2.propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
+                        Some("tenant_b".into()),
+                    ),
+                    None,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            // Elect node as leader while the proposal is parked between pre-scan and catalog_order.
+            assert!(node.trigger_election().unwrap().is_none());
+            node.apply_committed().unwrap();
+            let log_len_before = node.runtime.lock().unwrap().node.log.len();
+            drop(hold);
+
+            let err = t
+                .join()
+                .unwrap()
+                .expect_err("deferred not-leader promote must refuse retryably once elected");
+            assert!(
+                matches!(err, DbError::ResourceExhausted(_)),
+                "expected ResourceExhausted for deferred not-leader promote, got {err:?}"
+            );
+            assert_eq!(
+                ProposeRefusalClass::of_refusal(&err.to_string()),
+                Some(ProposeRefusalClass::Unavailable),
+                "deferred not-leader refusal must map to Unavailable: {err}"
+            );
+            assert_eq!(node.runtime.lock().unwrap().node.log.len(), log_len_before);
+
+            drop(node);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -83349,11 +84260,21 @@ mod routed_replication_tests {
             };
             sp_a.attributes
                 .insert("project_id".into(), JsonValue::String("proj_a".into()));
-            db.ingest_spans(vec![sp_a]).unwrap();
+            let tid_b = TraceId([0xe2; 16]);
+            let mut sp_b = Span {
+                trace_id: tid_b,
+                span_id: SpanId([2; 8]),
+                name: "span_b".into(),
+                ..Span::default()
+            };
+            sp_b.attributes
+                .insert("project_id".into(), JsonValue::String("proj_b".into()));
+            db.ingest_spans(vec![sp_a, sp_b]).unwrap();
             for ds_name in ["golden_sql", "golden_rest"] {
                 let ds_json = json::parse(&format!(
-                    r#"{{"name":"{ds_name}","items":[{{"item_id":"item-a","input":"alpha_prompt_payload","source_trace_id":"{}"}}]}}"#,
-                    tid_a.to_hex()
+                    r#"{{"name":"{ds_name}","items":[{{"item_id":"item-a","input":"alpha_prompt_payload","source_trace_id":"{}"}},{{"item_id":"item-b","input":"beta_prompt_payload","source_trace_id":"{}"}}]}}"#,
+                    tid_a.to_hex(),
+                    tid_b.to_hex()
                 ))
                 .unwrap();
                 db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_json).unwrap())
@@ -83491,12 +84412,59 @@ mod routed_replication_tests {
             let rest_body = String::from_utf8_lossy(&rest_body_bytes);
             assert_eq!(sql_status, 200, "lvl={lvl}: {sql_body}");
             assert_eq!(rest_status, 201, "lvl={lvl}: {rest_body}");
+            let sql_doc = json::parse(&sql_body).unwrap();
+            let rest_doc = json::parse(&rest_body).unwrap();
             if lvl < crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY {
-                assert!(sql_body.contains("alpha_prompt_payload"), "lvl={lvl}: {sql_body}");
-                assert!(rest_body.contains("alpha_prompt_payload"), "lvl={lvl}: {rest_body}");
+                assert!(
+                    sql_body.contains("alpha_prompt_payload"),
+                    "lvl={lvl}: {sql_body}"
+                );
+                assert!(
+                    rest_body.contains("alpha_prompt_payload"),
+                    "lvl={lvl}: {rest_body}"
+                );
+                assert!(sql_doc.get("detail").and_then(|d| d.get("items")).is_some());
+                assert!(rest_doc.get("items").is_some());
             } else {
-                assert!(!sql_body.contains("alpha_prompt_payload"), "lvl={lvl}: {sql_body}");
-                assert!(!rest_body.contains("alpha_prompt_payload"), "lvl={lvl}: {rest_body}");
+                // At level 3, replicated promote by a policy-bound role returns name, version,
+                // and item_count with NO `items` field (zero span scan inside apply).
+                assert!(
+                    !sql_body.contains("alpha_prompt_payload"),
+                    "lvl={lvl}: {sql_body}"
+                );
+                assert!(
+                    !sql_body.contains("beta_prompt_payload"),
+                    "lvl={lvl}: {sql_body}"
+                );
+                assert!(
+                    !rest_body.contains("alpha_prompt_payload"),
+                    "lvl={lvl}: {rest_body}"
+                );
+                assert!(
+                    !rest_body.contains("beta_prompt_payload"),
+                    "lvl={lvl}: {rest_body}"
+                );
+                let detail = sql_doc.get("detail").expect("detail object");
+                assert_eq!(
+                    detail.get("name").and_then(|v| v.as_str()),
+                    Some("golden_sql")
+                );
+                assert_eq!(detail.get("version").and_then(|v| v.as_u64()), Some(2));
+                assert_eq!(detail.get("item_count").and_then(|v| v.as_u64()), Some(2));
+                assert!(
+                    detail.get("items").is_none(),
+                    "lvl=3 SQL detail must omit items: {sql_body}"
+                );
+                assert_eq!(
+                    rest_doc.get("name").and_then(|v| v.as_str()),
+                    Some("golden_rest")
+                );
+                assert_eq!(rest_doc.get("version").and_then(|v| v.as_u64()), Some(2));
+                assert_eq!(rest_doc.get("item_count").and_then(|v| v.as_u64()), Some(2));
+                assert!(
+                    rest_doc.get("items").is_none(),
+                    "lvl=3 REST reply must omit items: {rest_body}"
+                );
             }
 
             drop(follower);

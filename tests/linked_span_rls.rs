@@ -1766,11 +1766,33 @@ fn promote_with_datasets_grant() -> Result<()> {
             "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
             "GRANT SELECT ON traces TO tenant_b",
             "GRANT SELECT ON spans TO tenant_b",
-            "GRANT WRITE ON datasets TO tenant_b",
+            "GRANT SELECT ON datasets TO tenant_b",
             "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
         ] {
             db.query_as_role(sql, Some("owner_su"))?;
         }
+
+        // GRANT SELECT ON datasets alone (even on a WRITE role) must NOT switch off the check.
+        let select_only_resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES"}"#.to_vec(),
+            },
+        );
+        assert_eq!(
+            select_only_resp.status,
+            403,
+            "remote={remote}: GRANT SELECT ON datasets alone must return 403: {}",
+            String::from_utf8_lossy(&select_only_resp.body)
+        );
+        assert_eq!(db.get_dataset("golden", None)?.unwrap().version, 1);
+
+        // Explicit GRANT WRITE ON datasets opens append access.
+        db.query_as_role("GRANT WRITE ON datasets TO tenant_b", Some("owner_su"))?;
 
         let resp = handle_request(
             &db,
@@ -1805,6 +1827,109 @@ fn promote_with_datasets_grant() -> Result<()> {
         let stored = db.get_dataset("golden", None)?.unwrap();
         assert_eq!(stored.version, 2, "remote={remote}");
         assert_eq!(stored.items.len(), 2, "remote={remote}");
+
+        // Revoking WRITE ON datasets restores the 403 refusal.
+        db.query_as_role("REVOKE WRITE ON datasets FROM tenant_b", Some("owner_su"))?;
+        let revoked_resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES"}"#.to_vec(),
+            },
+        );
+        assert_eq!(
+            revoked_resp.status,
+            403,
+            "remote={remote}: REVOKE WRITE ON datasets must return 403: {}",
+            String::from_utf8_lossy(&revoked_resp.body)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn promote_refuses_no_source_trace_and_vanished_spans() -> Result<()> {
+    use std::collections::HashMap;
+    let dir = Dir::default();
+    let db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+    let tid_b = TraceId([0xe3; 16]);
+    db.ingest_spans(vec![span(tid_b, 1, "proj_b")])?;
+    db.flush()?;
+
+    // 1. Dataset with an item that has NO source_trace_id (manually uploaded).
+    let no_src_json = json::parse(
+        r#"{"name":"manual_ds","items":[{"item_id":"manual-1","input":"manual_payload"}]}"#,
+    )?;
+    db.put_dataset(DatasetSnapshot::from_json(&no_src_json)?)?;
+
+    // 2. Dataset whose source spans are all gone (Unknown trace ID not present in store).
+    let vanished_tid = TraceId([0xe4; 16]);
+    let vanished_json = json::parse(&format!(
+        r#"{{"name":"vanished_ds","items":[{{"item_id":"gone-1","input":"gone_payload","source_trace_id":"{}"}}]}}"#,
+        vanished_tid.to_hex()
+    ))?;
+    db.put_dataset(DatasetSnapshot::from_json(&vanished_json)?)?;
+
+    db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+    for sql in [
+        "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+        "GRANT SELECT ON traces TO tenant_b",
+        "GRANT SELECT ON spans TO tenant_b",
+        "GRANT SELECT ON datasets TO tenant_b",
+        "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+    ] {
+        db.query_as_role(sql, Some("owner_su"))?;
+    }
+
+    for ds in ["manual_ds", "vanished_ds"] {
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: format!(r#"{{"query":"PROMOTE TO DATASET '{ds}' FROM TRACES"}}"#)
+                    .into_bytes(),
+            },
+        );
+        let body = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 403, "{ds}: expected 403, got {body}");
+        assert!(
+            body.contains("live visible source spans") && body.contains("GRANT WRITE ON datasets"),
+            "{ds}: error message should explain missing live visible source spans: {body}"
+        );
+        assert!(
+            !body.contains(ds),
+            "{ds}: error message must omit dataset name: {body}"
+        );
+        assert_eq!(db.get_dataset(ds, None)?.unwrap().version, 1);
+    }
+
+    // Explicit GRANT WRITE ON datasets allows appending to both.
+    db.query_as_role("GRANT WRITE ON datasets TO tenant_b", Some("owner_su"))?;
+    for ds in ["manual_ds", "vanished_ds"] {
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: format!(r#"{{"query":"PROMOTE TO DATASET '{ds}' FROM TRACES"}}"#)
+                    .into_bytes(),
+            },
+        );
+        let body = String::from_utf8_lossy(&resp.body);
+        assert_eq!(
+            resp.status, 200,
+            "{ds}: expected 200 with grant, got {body}"
+        );
+        assert!(!body.contains("manual_payload") && !body.contains("gone_payload"));
+        assert_eq!(db.get_dataset(ds, None)?.unwrap().version, 2);
     }
     Ok(())
 }

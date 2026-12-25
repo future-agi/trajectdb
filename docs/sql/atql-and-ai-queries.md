@@ -247,7 +247,7 @@ LIMIT 20;
 | Statement | Purpose |
 | :--- | :--- |
 | **`DIFF EXPERIMENTS '<exp_a>' VS '<exp_b>' [METRIC '<m>'];`** | Statistical comparison (Welch's t-test, McNemar test, 2,000-iteration bootstrap CI, `pass_rate`, `pass_pow_3`, mean cost, P95 latency). Default metric: `'correctness'`. |
-| **`PROMOTE TO DATASET '<name>' FROM TRACES [WHERE <pred>];`** | Zero-copy snapshot of matching traces into a versioned evaluation dataset (queryable via `SELECT * FROM dataset('<name>' [, version])`). Roles with `spans` row policies may append only to new/empty datasets or datasets whose items match their span row policies unless granted explicit `GRANT WRITE ON datasets`; returned `detail.items` includes only fully visible items. |
+| **`PROMOTE TO DATASET '<name>' FROM TRACES [WHERE <pred>];`** | Zero-copy snapshot of matching traces into a versioned evaluation dataset (queryable via `SELECT * FROM dataset('<name>' [, version])`). On direct server requests, roles with `spans` row policies may append only to new/empty datasets or datasets whose items match their `spans` row policies (datasets containing items without a source trace or whose source spans are all gone due to retention or erasure are also refused) unless granted explicit `GRANT WRITE ON datasets` — which opens **all** datasets on the server, and their names, for that role. Direct single-server replies include only fully visible items in `detail.items`; replicated Multi-Raft promotes by a policy-bound role return metadata (`name`, `version`, `item_count`) and no `items` at apply level 3+, while below apply level 3 the reply of a new promote is not trimmed yet. |
 | **`SELECT * FROM experiment('<exp_id>');`** | Scoped trace view for a registered experiment. |
 
 <!-- test -->

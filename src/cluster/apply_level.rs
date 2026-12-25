@@ -666,12 +666,12 @@ pub const LEVEL_ICEBERG_GZIP_METADATA: u32 = 3;
 /// and unscoped scan/stats behavior so rolling upgrades never diverge or halt.
 pub const LEVEL_ANALYZE_TABLE_SCOPED_ROLE: u32 = 3;
 
-/// First level at which Multi-Raft apply filters promoted dataset reply items to spans visible
-/// under the caller's row policies (and allows policy-bound roles with an explicit
-/// `GRANT WRITE ON datasets` to append to datasets containing items outside their row policies).
-/// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 full reply items so
-/// mixed-version replicas stay consistent, and the leader refuses grant-based cross-policy
-/// appends before logging.
+/// First level at which Multi-Raft apply omits `items` from replicated dataset promote replies
+/// for policy-bound roles (returning `name`, `version`, and `item_count` with no span scan inside
+/// apply) and allows policy-bound roles with an explicit `GRANT WRITE ON datasets` to append to
+/// datasets containing items outside their row policies. Below this level (levels 1 and 2),
+/// replicated apply keeps the v1.13.2 full reply items so mixed-version replicas stay consistent,
+/// and the leader refuses grant-based cross-policy appends before logging.
 pub const LEVEL_DATASET_PROMOTE_REPLY: u32 = 3;
 
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:

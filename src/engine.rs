@@ -31527,6 +31527,14 @@ impl TrajectDb {
         db.eval_lsm.get_dataset(name, version)
     }
 
+    pub(crate) fn latest_dataset_version(&self, name: &str) -> Result<Option<u32>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.latest_dataset_version(name)
+    }
+
     pub fn resolve_dataset_item_messages(&self, item: &DatasetItem) -> Result<Vec<ChatMessage>> {
         let Some(tid) = item.source_trace_id else {
             return Ok(Vec::new());
@@ -77608,6 +77616,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tomb_bak);
     }
 
+    #[test]
     fn promote_expected_version_moved() {
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_promote_ver_{}",
@@ -77647,6 +77656,32 @@ mod tests {
             .expect("matching version must succeed");
         assert_eq!(snap.version, 2);
         assert_eq!(db.get_dataset("ver_ds", None).unwrap().unwrap().version, 2);
+        assert_eq!(db.latest_dataset_version("ver_ds").unwrap(), Some(2));
+        assert_eq!(db.latest_dataset_version("missing_ds").unwrap(), None);
+
+        // Sibling dataset name sharing the `ver_ds:v` key prefix must not affect `ver_ds` version.
+        let sib_json = crate::codec::json::parse(&format!(
+            r#"{{"name":"ver_ds:variant","version":9,"items":[{{"item_id":"s1","source_trace_id":"{}"}}]}}"#,
+            tid.to_hex()
+        ))
+        .unwrap();
+        db.put_dataset(DatasetSnapshot::from_json(&sib_json).unwrap())
+            .unwrap();
+        assert_eq!(db.latest_dataset_version("ver_ds").unwrap(), Some(2));
+        assert_eq!(
+            db.latest_dataset_version("ver_ds:variant").unwrap(),
+            Some(9)
+        );
+
+        // Flush to SST and add v3 in memtable -> key-only version matches across SST + memtable.
+        db.flush().unwrap();
+        assert_eq!(db.latest_dataset_version("ver_ds").unwrap(), Some(2));
+        let snap3 = db
+            .promote_dataset_with_ids_if_version("ver_ds", Vec::new(), "d3", Some(Some(2)))
+            .unwrap()
+            .expect("v3 after flush must succeed");
+        assert_eq!(snap3.version, 3);
+        assert_eq!(db.latest_dataset_version("ver_ds").unwrap(), Some(3));
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);

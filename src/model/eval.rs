@@ -1135,6 +1135,24 @@ impl DatasetSnapshot {
         JsonValue::Object(m)
     }
 
+    /// Metadata-only JSON representation (`name`, `version`, optional `parent_version`,
+    /// `description`, `created_ns`, `item_count`) without `items`.
+    pub fn to_summary_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("name".into(), JsonValue::String(self.name.clone()));
+        m.insert("version".into(), JsonValue::Int(self.version as i64));
+        if let Some(pv) = self.parent_version {
+            m.insert("parent_version".into(), JsonValue::Int(pv as i64));
+        }
+        m.insert(
+            "description".into(),
+            JsonValue::String(self.description.clone()),
+        );
+        m.insert("created_ns".into(), JsonValue::Int(self.created_ns as i64));
+        m.insert("item_count".into(), JsonValue::Int(self.items.len() as i64));
+        JsonValue::Object(m)
+    }
+
     pub fn from_json(v: &JsonValue) -> Result<Self> {
         #[cfg(feature = "full")]
         if crate::cluster::multi_raft::current_raft_apply_entry().is_some() {
