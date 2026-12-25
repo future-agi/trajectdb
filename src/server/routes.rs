@@ -9726,14 +9726,23 @@ pub(crate) fn substitute_clickhouse_params_with_max_bytes(
     params: &BTreeMap<String, String>,
     max_out_bytes: Option<usize>,
 ) -> std::result::Result<String, String> {
+    let legacy_param_binding = crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING,
+    );
+    substitute_clickhouse_params_with_options(sql, params, max_out_bytes, legacy_param_binding)
+}
+
+fn substitute_clickhouse_params_with_options(
+    sql: &str,
+    params: &BTreeMap<String, String>,
+    max_out_bytes: Option<usize>,
+    legacy_param_binding: bool,
+) -> std::result::Result<String, String> {
     if let Some(limit) = max_out_bytes
         && sql.len() > limit
     {
         return Err(format!("SQL query exceeds {limit} byte limit"));
     }
-    let legacy_param_binding = crate::cluster::apply_level::replicated_apply_below(
-        crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING,
-    );
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let cap = match max_out_bytes {
@@ -11376,6 +11385,23 @@ pub(crate) fn clickhouse_http_handler_sql(req: &HttpRequest) -> Option<String> {
     let body_str = std::str::from_utf8(&body).ok()?;
     let sql = join_clickhouse_http_sql(q_param, body_str);
     Some(strip_trailing_clickhouse_format(&sql).0)
+}
+
+/// Return the ClickHouse HTTP SQL text after applying `?param_*` substitution using the exact
+/// `legacy_param_binding` mode that replicas will use at apply time. Returns `None` for non-SQL
+/// (`FORMAT Native` / `JSONEachRow`) inserts or bodies that fail decompression / UTF-8 decoding.
+pub(crate) fn clickhouse_http_substituted_sql(
+    req: &HttpRequest,
+    legacy_param_binding: bool,
+) -> Option<std::result::Result<String, String>> {
+    let stripped = clickhouse_http_handler_sql(req)?;
+    let ch_params = extract_clickhouse_query_params(&req.query);
+    Some(substitute_clickhouse_params_with_options(
+        &stripped,
+        &ch_params,
+        Some(MAX_EXPANDED_SQL_BYTES),
+        legacy_param_binding,
+    ))
 }
 
 /// Extracted LWW span batch from an HTTP write request for Multi-Raft pre-propose gating.

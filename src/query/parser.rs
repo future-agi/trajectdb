@@ -5,7 +5,10 @@ use std::collections::HashSet;
 
 use crate::error::{DbError, Result};
 use crate::query::ast::*;
-use crate::query::lexer::{tokenize_query, tokenize_query_with_dialect, SqlDialect, Token};
+use crate::query::lexer::{
+    tokenize_query, tokenize_query_with_dialect, tokenize_query_with_dialect_and_legacy_ch,
+    SqlDialect, Token,
+};
 use crate::storage::custom_tables::ColumnEncryption;
 use crate::storage::relations::ColumnDef;
 
@@ -204,8 +207,15 @@ fn eat_header_ident(s: &str) -> Option<(String, &str)> {
     Some((s[..end].to_string(), &s[end..]))
 }
 
-/// Parse `CREATE [OR REPLACE] VIEW [IF NOT EXISTS] [db.]<name> [ON CLUSTER ...] [(c1, c2, ...)] [COMMENT '...'] AS <select>`.
-fn try_parse_create_view(sql: &str, dialect: SqlDialect) -> Option<Result<Statement>> {
+struct CreateViewHeader<'a> {
+    name: String,
+    or_replace: bool,
+    if_not_exists: bool,
+    columns: Vec<String>,
+    query_sql: &'a str,
+}
+
+fn parse_create_view_header(sql: &str) -> Option<Result<CreateViewHeader<'_>>> {
     let mut rest = eat_header_kw(sql, "CREATE")?;
     let or_replace = if let Some(r1) = eat_header_kw(rest, "OR") {
         let r2 = eat_header_kw(r1, "REPLACE")?;
@@ -322,22 +332,34 @@ fn try_parse_create_view(sql: &str, dialect: SqlDialect) -> Option<Result<Statem
             )));
         }
     };
-    let query_sql = skip_ws_and_comments(after_as)
-        .trim_end_matches(';')
-        .trim()
-        .to_string();
+    let query_sql = skip_ws_and_comments(after_as).trim_end_matches(';').trim();
     if query_sql.is_empty() {
         return Some(Err(DbError::QueryParse(
             "empty SELECT body in CREATE VIEW".into(),
         )));
     }
-    match parse_query_inner(&query_sql, false, dialect, None) {
+    Some(Ok(CreateViewHeader {
+        name,
+        or_replace,
+        if_not_exists,
+        columns,
+        query_sql,
+    }))
+}
+
+/// Parse `CREATE [OR REPLACE] VIEW [IF NOT EXISTS] [db.]<name> [ON CLUSTER ...] [(c1, c2, ...)] [COMMENT '...'] AS <select>`.
+fn try_parse_create_view(sql: &str, dialect: SqlDialect) -> Option<Result<Statement>> {
+    let hdr = match parse_create_view_header(sql)? {
+        Ok(h) => h,
+        Err(e) => return Some(Err(e)),
+    };
+    match parse_query_inner(hdr.query_sql, false, dialect, None) {
         Ok(Statement::Select(_)) | Ok(Statement::SetOp { .. }) => Some(Ok(Statement::CreateView {
-            name,
-            or_replace,
-            if_not_exists,
-            columns,
-            query_sql,
+            name: hdr.name,
+            or_replace: hdr.or_replace,
+            if_not_exists: hdr.if_not_exists,
+            columns: hdr.columns,
+            query_sql: hdr.query_sql.to_string(),
         })),
         Ok(_) => Some(Err(DbError::QueryParse(
             "CREATE VIEW body must be a SELECT or UNION query".into(),
@@ -9004,17 +9026,83 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
     Ok(item)
 }
 
-/// Single-pass token-level counter of nested `POSITION` / `SUBSTRING` / `SUBSTR` calls.
+/// Fast, infallible raw-text word counter for `position`, `substring`, and `substr`
+/// (any ASCII letter case, strings and comments included).
 ///
-/// Walks the tokenized SQL once with an explicit bracket stack and counts every
-/// `POSITION` / `SUBSTRING` / `SUBSTR` identifier (unquoted or quoted, case-insensitive,
-/// bare or prefixed with `pg_catalog.`) standing directly before `(`, with no exception
-/// for `IN` or `FROM`. Returns the maximum simultaneous nesting depth observed.
-pub(crate) fn nested_first_arg_call_depth(sql: &str, dialect: SqlDialect) -> usize {
-    let Ok(tokens) = tokenize_query_with_dialect(sql, dialect) else {
-        return 0;
-    };
+/// Every token matching one of those names in `tokenize_query_with_dialect` appears as a
+/// contiguous ASCII-letter run in `sql`, so a text with at most `N` occurrences can never
+/// contain more than `N` nested calls under any dialect, escape rule, or parser cutout.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+pub(crate) fn count_first_arg_call_words(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < len {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let word = &bytes[start..i];
+            if word.eq_ignore_ascii_case(b"position")
+                || word.eq_ignore_ascii_case(b"substring")
+                || word.eq_ignore_ascii_case(b"substr")
+            {
+                count += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
 
+/// Extract inner SQL text cut out by `parse_query_inner` before tokenization (`PREPARE`
+/// `sql_template`, `CREATE MATERIALIZED VIEW` `query_sql`, and `CREATE VIEW` `query_sql`).
+/// The boolean flag indicates whether `parse_query_inner` may cut out another layer (`PREPARE`).
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+fn extract_parser_inner_sql(sql: &str) -> Option<(&str, bool)> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("PREPARE ")
+        && let Some(as_pos) = upper.find(" AS ")
+    {
+        let header = trimmed[..as_pos].trim();
+        let sql_template = trimmed[as_pos + 4..].trim();
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() == 2
+            && parts[0].eq_ignore_ascii_case("PREPARE")
+            && !sql_template.is_empty()
+        {
+            return Some((sql_template, true));
+        }
+    }
+    if upper.starts_with("CREATE ")
+        && upper.contains("MATERIALIZED VIEW ")
+        && let Some(as_pos) = upper.find(" AS ")
+    {
+        let header = trimmed[..as_pos].trim();
+        let query_sql = trimmed[as_pos + 4..].trim();
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() == 4
+            && parts[0].eq_ignore_ascii_case("CREATE")
+            && parts[1].eq_ignore_ascii_case("MATERIALIZED")
+            && parts[2].eq_ignore_ascii_case("VIEW")
+            && !query_sql.is_empty()
+        {
+            return Some((query_sql, false));
+        }
+    }
+    if let Some(Ok(hdr)) = parse_create_view_header(trimmed) {
+        return Some((hdr.query_sql, false));
+    }
+    None
+}
+
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+fn nested_first_arg_call_depth_in_tokens(tokens: &[Token]) -> usize {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Prefix {
         None,
@@ -9042,7 +9130,7 @@ pub(crate) fn nested_first_arg_call_depth(sql: &str, dialect: SqlDialect) -> usi
     let mut max_depth: usize = 0;
     let mut prefix = Prefix::None;
 
-    for tok in &tokens {
+    for tok in tokens {
         match tok {
             Token::Eof => break,
             Token::LParen => {
@@ -9111,6 +9199,72 @@ pub(crate) fn nested_first_arg_call_depth(sql: &str, dialect: SqlDialect) -> usi
     }
 
     max_depth
+}
+
+/// Exact single-pass token-level counter of nested `POSITION` / `SUBSTRING` / `SUBSTR` calls.
+///
+/// Walks the tokenized SQL once with an explicit bracket stack and counts every
+/// `POSITION` / `SUBSTRING` / `SUBSTR` identifier (unquoted or quoted, case-insensitive,
+/// bare or prefixed with `pg_catalog.`) standing directly before `(`, with no exception
+/// for `IN` or `FROM`. Checks both the whole text and any inner SQL extracted before
+/// tokenization (`PREPARE` `sql_template`, `CREATE VIEW` / `CREATE MATERIALIZED VIEW`
+/// `query_sql`), and for `SqlDialect::ClickHouse` evaluates under both current and legacy
+/// escape rules, returning the maximum depth observed. Fails closed (`Err`) if any of those
+/// tokenizations fails.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+pub(crate) fn nested_first_arg_call_depth(sql: &str, dialect: SqlDialect) -> Result<usize> {
+    let exact_one = |text: &str| -> Result<usize> {
+        if dialect == SqlDialect::ClickHouse {
+            let cur_tokens = tokenize_query_with_dialect_and_legacy_ch(text, dialect, false)?;
+            let cur_depth = nested_first_arg_call_depth_in_tokens(&cur_tokens);
+            let leg_tokens = tokenize_query_with_dialect_and_legacy_ch(text, dialect, true)?;
+            let leg_depth = nested_first_arg_call_depth_in_tokens(&leg_tokens);
+            Ok(cur_depth.max(leg_depth))
+        } else {
+            let tokens = tokenize_query_with_dialect_and_legacy_ch(text, dialect, false)?;
+            Ok(nested_first_arg_call_depth_in_tokens(&tokens))
+        }
+    };
+
+    let mut max_depth = exact_one(sql)?;
+    let mut cur = sql;
+    let mut remaining_layers = 8usize;
+    while let Some((inner, recurse)) = extract_parser_inner_sql(cur) {
+        let inner_depth = exact_one(inner)?;
+        if inner_depth > max_depth {
+            max_depth = inner_depth;
+        }
+        if !recurse {
+            break;
+        }
+        if remaining_layers == 0 {
+            return Err(DbError::QueryParse(
+                "nested PREPARE template depth limit exceeded".into(),
+            ));
+        }
+        remaining_layers -= 1;
+        cur = inner;
+    }
+
+    Ok(max_depth)
+}
+
+/// Fast-path + fail-closed gate check for nested `POSITION` / `SUBSTRING` / `SUBSTR` calls.
+///
+/// First counts raw word occurrences of `position`, `substring`, and `substr` (any case,
+/// strings and comments included). With `<= limit` occurrences, returns `Ok(false)` without
+/// lexing. With `> limit` occurrences, runs [`nested_first_arg_call_depth`] and returns
+/// `Ok(depth > limit)`, propagating any tokenization error so callers fail closed.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+pub(crate) fn nested_first_arg_call_depth_exceeds(
+    sql: &str,
+    dialect: SqlDialect,
+    limit: usize,
+) -> Result<bool> {
+    if count_first_arg_call_words(sql) <= limit {
+        return Ok(false);
+    }
+    Ok(nested_first_arg_call_depth(sql, dialect)? > limit)
 }
 
 #[cfg(test)]
@@ -10359,21 +10513,26 @@ mod first_arg_linear_and_needle_depth_tests {
     fn nested_first_arg_call_depth_counts_all_forms() {
         // Sequential calls stay at depth 1.
         let seq = format!("SELECT {}", vec!["substring('a', 1)"; 20].join(" || "));
-        assert_eq!(nested_first_arg_call_depth(&seq, SqlDialect::Standard), 1);
+        assert_eq!(
+            nested_first_arg_call_depth(&seq, SqlDialect::Standard).unwrap(),
+            1
+        );
 
         // Bare, backtick-quoted, and `pg_catalog.`-qualified calls count; other dotted prefixes do not.
         assert_eq!(
             nested_first_arg_call_depth(
                 "SELECT pg_catalog.substring(pg_catalog.position(`SUBSTR`('a', 1), 'x'), 1)",
                 SqlDialect::Standard,
-            ),
+            )
+            .unwrap(),
             3
         );
         assert_eq!(
             nested_first_arg_call_depth(
                 "SELECT t.substring(db.pg_catalog.position('a', 'x'), 1)",
                 SqlDialect::Standard,
-            ),
+            )
+            .unwrap(),
             0
         );
 
@@ -10385,7 +10544,8 @@ mod first_arg_linear_and_needle_depth_tests {
             );
         }
         assert_eq!(
-            nested_first_arg_call_depth(&format!("SELECT {distinct_13}"), SqlDialect::Standard),
+            nested_first_arg_call_depth(&format!("SELECT {distinct_13}"), SqlDialect::Standard)
+                .unwrap(),
             13
         );
 
@@ -10396,7 +10556,8 @@ mod first_arg_linear_and_needle_depth_tests {
             );
         }
         assert_eq!(
-            nested_first_arg_call_depth(&format!("SELECT {in_list_13}"), SqlDialect::Standard),
+            nested_first_arg_call_depth(&format!("SELECT {in_list_13}"), SqlDialect::Standard)
+                .unwrap(),
             13
         );
 
@@ -10407,9 +10568,85 @@ mod first_arg_linear_and_needle_depth_tests {
             " IN 'b')".repeat(15)
         );
         assert_eq!(
-            nested_first_arg_call_depth(&in_form_15, SqlDialect::Standard),
+            nested_first_arg_call_depth(&in_form_15, SqlDialect::Standard).unwrap(),
             15
         );
+
+        // Fast path: <= 12 raw word occurrences lets text through without failing even on syntax
+        // tokens that require later binding or legacy rules.
+        assert!(!nested_first_arg_call_depth_exceeds(
+            "PREPARE p AS SELECT substring($1, 1)",
+            SqlDialect::Standard,
+            12,
+        )
+        .unwrap());
+        assert!(!nested_first_arg_call_depth_exceeds(
+            r"SELECT '\xZZ', substring('a', 1)",
+            SqlDialect::ClickHouse,
+            12,
+        )
+        .unwrap());
+
+        // Above 12 raw word occurrences: tokenization errors fail closed (never return 0).
+        let sub_13 = format!("{}'a'{}", "substring(".repeat(13), ",1)".repeat(13));
+        assert!(
+            nested_first_arg_call_depth_exceeds(
+                &format!(r"SELECT '\xZZ' || {sub_13}"),
+                SqlDialect::ClickHouse,
+                12,
+            )
+            .is_err(),
+            "ClickHouse escape that fails current rules must fail closed"
+        );
+        assert!(
+            nested_first_arg_call_depth_exceeds(
+                &format!("CREATE MATERIALIZED VIEW mv@bad AS SELECT {sub_13}"),
+                SqlDialect::Standard,
+                12,
+            )
+            .is_err(),
+            "MV name that fails whole-text lexing must fail closed"
+        );
+        assert!(
+            nested_first_arg_call_depth_exceeds(
+                &format!(r"CREATE VIEW 'v\'bad' AS SELECT {sub_13}"),
+                SqlDialect::Standard,
+                12,
+            )
+            .is_err(),
+            "CREATE VIEW header that fails whole-text lexing must fail closed"
+        );
+
+        // Commented-out MV header cuts out inner `query_sql` and takes the max depth.
+        assert_eq!(
+            nested_first_arg_call_depth(
+                &format!("CREATE MATERIALIZED VIEW mv--x AS SELECT {sub_13}"),
+                SqlDialect::Standard,
+            )
+            .unwrap(),
+            13
+        );
+        assert!(nested_first_arg_call_depth_exceeds(
+            &format!("CREATE MATERIALIZED VIEW mv--x AS SELECT {sub_13}"),
+            SqlDialect::Standard,
+            12,
+        )
+        .unwrap());
+
+        // Positive control: many occurrences inside a string literal do not exceed depth 12.
+        let long_str = "position substring substr ".repeat(20);
+        assert!(!nested_first_arg_call_depth_exceeds(
+            &format!("INSERT INTO t VALUES (1, '{long_str}')"),
+            SqlDialect::Standard,
+            12,
+        )
+        .unwrap());
+        assert!(!nested_first_arg_call_depth_exceeds(
+            &format!("INSERT INTO t VALUES (1, '{long_str}')"),
+            SqlDialect::ClickHouse,
+            12,
+        )
+        .unwrap());
     }
 
     #[test]

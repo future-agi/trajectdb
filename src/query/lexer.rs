@@ -168,12 +168,22 @@ pub fn tokenize_query(input: &str) -> Result<Vec<Token>> {
 }
 
 pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<Vec<Token>> {
+    // Earlier ClickHouse escape rules while a replicated entry is applied (`TRA-21`).
+    let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_clickhouse_escapes();
+    tokenize_query_with_dialect_and_legacy_ch(input, dialect, legacy_ch)
+}
+
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+pub(crate) fn tokenize_query_with_dialect_and_legacy_ch(
+    input: &str,
+    dialect: SqlDialect,
+    legacy_ch: bool,
+) -> Result<Vec<Token>> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut tokens = Vec::new();
-    // Earlier ClickHouse escape rules while a replicated entry is applied (`TRA-21`).
-    let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_clickhouse_escapes();
+    let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_ch;
 
     while i < len {
         let b = bytes[i];
