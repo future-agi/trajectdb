@@ -252,6 +252,8 @@ mod span_view_lww_replay;
 mod e2e_object_store_primary_manifest_refresh;
 #[path = "e2e_vector_hnsw_ivf_lww_erasure.rs"]
 mod e2e_vector_hnsw_ivf_lww_erasure;
+#[path = "iceberg_timestamp_monotonicity.rs"]
+mod iceberg_timestamp_monotonicity;
 #[path = "whole_row_lww_property.rs"]
 mod whole_row_lww_property;
 #[path = "e2e_mv_legacy_unsupported_expression_diagnostics.rs"]

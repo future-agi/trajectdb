@@ -45,6 +45,7 @@
 //! - [`LEVEL_EXPR_TO_SQL_LIKE_REGEX`]: preserving `LIKE`/`ILIKE`/regex operators in `expr_to_sql` for stored view and column definitions.
 //! - [`LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`]: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}`.
 //! - [`LEVEL_ICEBERG_GZIP_METADATA`]: unified Iceberg metadata selection and gzip metadata decoding (below level 3, metadata selection and errors are exactly those of `v1.13.2`).
+//! - [`LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS`]: clamping Iceberg `last-updated-ms` and server-generated `snapshot-log` timestamps monotonically from the replicated Raft entry timestamp (`purge_floor_ns`) rather than replica local clocks.
 //! - [`LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT`]: recursive `LowCardinality(Nullable(...))` nullability detection in the custom-table `LEFT JOIN` `COUNT(right.col)` fast path.
 //! - [`LEVEL_MERGE_COMBINATOR_CHECK`]: `*Merge` combinator state-kind validation on stored materialized view and inline `__ch_state__` partial states during replicated SQL DML.
 //! - [`LEVEL_MINMAX_SKIP_NAN`]: skipping `Float64` `NaN` in `MIN`/`MAX`/`argMin`/`argMax` accumulators.
@@ -122,6 +123,13 @@ pub const LEVEL_OTLP_OPENLLMETRY_CACHE_ALIASES: u32 = 3;
 /// Below level 3 (including rolling upgrades with level-2 replicas), replicated apply keeps
 /// `v1.13.2` default `[0; 7]` / `50.0 Hz` semantics.
 pub const LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ: u32 = 3;
+
+/// First level at which Multi-Raft apply clamps Iceberg `last-updated-ms` and server-generated
+/// `snapshot-log` timestamps to remain monotonic with existing log entries and derives server
+/// timestamps from the replicated Raft log entry (`purge_floor_ns`) rather than each replica's
+/// local clock. Below level 3 (rolling upgrades from `v1.13.2`), replicated apply preserves
+/// level-2 behavior.
+pub const LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS: u32 = 3;
 
 /// Level of a log entry or snapshot that carries no `apply_level` key, i.e. one written by a
 /// build that predates apply levels.
@@ -993,6 +1001,7 @@ std::thread_local! {
     static WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_MERGE_COMBINATOR_CHECK: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_PRE_PROJECTION_LIMIT: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -1102,6 +1111,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_optional_sensor_frame_pose_hz: bool,
     legacy_merge_combinator_check: bool,
     legacy_pre_projection_limit: bool,
+    legacy_iceberg_monotonic_timestamps: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -1149,7 +1159,22 @@ impl ApplyContextSnapshot {
             || self.legacy_optional_sensor_frame_pose_hz
             || self.legacy_merge_combinator_check
             || self.legacy_pre_projection_limit
+            || self.legacy_iceberg_monotonic_timestamps
     }
+}
+
+/// Returns `true` when Iceberg catalog and export commits must use monotonic `last-updated-ms` /
+/// `snapshot-log` timestamps and leader-stamped replicated timestamps (`apply_level >= 3` or
+/// standalone execution).
+#[inline]
+pub(crate) fn iceberg_monotonic_timestamps_active() -> bool {
+    !replicated_apply_below(LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS)
+        && !WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_iceberg_monotonic_timestamps_active() -> bool {
+    !iceberg_monotonic_timestamps_active()
 }
 
 /// Returns `true` when `ORDER BY` window evaluation must use level-1 legacy rules on this thread
@@ -1625,6 +1650,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_optional_sensor_frame_pose_hz: legacy_optional_sensor_frame_pose_hz_active(),
         legacy_merge_combinator_check: legacy_merge_combinator_check_active(),
         legacy_pre_projection_limit: legacy_pre_projection_limit_active(),
+        legacy_iceberg_monotonic_timestamps: legacy_iceberg_monotonic_timestamps_active(),
     }
 }
 
@@ -1674,6 +1700,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_optional_sensor_frame_pose_hz: bool,
         prev_merge_combinator: bool,
         prev_pre_proj_limit: bool,
+        prev_iceberg_ts: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1733,6 +1760,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
                 .with(|c| c.set(self.prev_optional_sensor_frame_pose_hz));
             WORKER_LEGACY_MERGE_COMBINATOR_CHECK.with(|c| c.set(self.prev_merge_combinator));
             WORKER_LEGACY_PRE_PROJECTION_LIMIT.with(|c| c.set(self.prev_pre_proj_limit));
+            WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS.with(|c| c.set(self.prev_iceberg_ts));
         }
     }
     let _restore = Restore {
@@ -1817,6 +1845,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_merge_combinator_check)),
         prev_pre_proj_limit: WORKER_LEGACY_PRE_PROJECTION_LIMIT
             .with(|c| c.replace(ctx.legacy_pre_projection_limit)),
+        prev_iceberg_ts: WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS
+            .with(|c| c.replace(ctx.legacy_iceberg_monotonic_timestamps)),
     };
     f()
 }

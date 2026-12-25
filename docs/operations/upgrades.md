@@ -76,6 +76,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_EXPR_TO_SQL_LIKE_REGEX`: preserving `LIKE`/`ILIKE`/regex operators in `expr_to_sql`.
 - `LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}` (keeping main-store and branch-overlay decisions separate).
 - `LEVEL_ICEBERG_GZIP_METADATA`: unified Iceberg metadata selection and gzip metadata decoding (below level 3, metadata selection and errors are exactly those of `v1.13.2`).
+- `LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS`: clamping Iceberg `last-updated-ms` and server-generated `snapshot-log` timestamps monotonically from the replicated Raft entry timestamp (`purge_floor_ns`) rather than replica local clocks.
 - `LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT`: recursive `LowCardinality(Nullable(...))` nullability detection in the custom-table `LEFT JOIN` `COUNT(right.col)` fast path.
 - `LEVEL_MERGE_COMBINATOR_CHECK`: `*Merge` combinator state-kind validation on stored materialized view and inline `__ch_state__` partial states during replicated SQL DML.
 - `LEVEL_MINMAX_SKIP_NAN`: skipping `Float64` `NaN` in `MIN`/`MAX`/`argMin`/`argMax` accumulators.
