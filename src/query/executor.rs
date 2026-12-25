@@ -43727,19 +43727,20 @@ fn execute_select_leaf_inner(
                             stmt.from_alias.as_deref(),
                         )
                     });
-                let entity_two_step_project: Option<String> = if entity_row_project_expand
+                let entity_two_step_projects: Vec<String> = if entity_row_project_expand
                     && !project_alias_shadowed
                     && plan.hints.trace_id.is_none()
                     && matches!(
                         stmt.from,
                         TableRef::Traces | TableRef::ExperimentNamed { .. }
                     ) {
-                    plan.hints
-                        .project_id
-                        .clone()
-                        .or_else(|| plan.hints.project_ids.first().cloned())
+                    if let Some(ref p) = plan.hints.project_id {
+                        vec![p.clone()]
+                    } else {
+                        plan.hints.project_ids.clone()
+                    }
                 } else {
-                    None
+                    Vec::new()
                 };
                 let mut entity_all_segs: Vec<Arc<ColumnarSegment>> = Vec::new();
                 let mut entity_project_seed_segs: Vec<Arc<ColumnarSegment>> = Vec::new();
@@ -43776,7 +43777,7 @@ fn execute_select_leaf_inner(
                             traj_all_segs.push(seg.clone());
                         }
                         if entity_row_project_expand {
-                            if let Some(ref proj) = entity_two_step_project {
+                            if !entity_two_step_projects.is_empty() {
                                 let trace_in_ok = plan.hints.trace_ids_in.is_empty()
                                     || plan
                                         .hints
@@ -43785,7 +43786,10 @@ fn execute_select_leaf_inner(
                                         .any(|t| seg.zonemap.may_match_trace(t));
                                 if trace_in_ok {
                                     entity_all_segs.push(seg.clone());
-                                    if seg.zonemap.may_match_project(proj) {
+                                    if entity_two_step_projects
+                                        .iter()
+                                        .any(|p| seg.zonemap.may_match_project(p))
+                                    {
                                         entity_project_seed_segs.push(seg.clone());
                                     }
                                 }
@@ -43887,19 +43891,28 @@ fn execute_select_leaf_inner(
                         flag.store(true, AtomicOrdering::Release);
                     }
                     matching_segs = lww_candidate_segs;
-                } else if !stmt_uses_bm25
-                    && all_hints.fulltext_queries.is_empty()
-                    && all_hints.vector_queries.is_empty()
-                    && all_hints.trajectory_patterns.is_empty()
-                    && non_main_branch.is_none()
-                {
-                    if qctx.skip_memtable {
-                        memtable_snap.clear();
+                } else {
+                    let lsn_window_eligible = !stmt_uses_bm25
+                        && all_hints.fulltext_queries.is_empty()
+                        && all_hints.vector_queries.is_empty()
+                        && all_hints.trajectory_patterns.is_empty()
+                        && non_main_branch.is_none();
+                    if lsn_window_eligible {
+                        if qctx.skip_memtable {
+                            memtable_snap.clear();
+                        }
+                        if let Some(min_lsn_ex) = qctx.min_lsn_exclusive {
+                            matching_segs.retain(|seg| {
+                                !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex)
+                            });
+                        }
+                        if let Some(max_lsn_inc) = qctx.max_lsn_inclusive {
+                            matching_segs.retain(|seg| {
+                                seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc
+                            });
+                        }
                     }
                     if let Some(min_lsn_ex) = qctx.min_lsn_exclusive {
-                        matching_segs.retain(|seg| {
-                            !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex)
-                        });
                         entity_all_segs.retain(|seg| {
                             !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex)
                         });
@@ -43908,9 +43921,6 @@ fn execute_select_leaf_inner(
                         });
                     }
                     if let Some(max_lsn_inc) = qctx.max_lsn_inclusive {
-                        matching_segs.retain(|seg| {
-                            seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc
-                        });
                         entity_all_segs.retain(|seg| {
                             seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc
                         });
@@ -43918,7 +43928,7 @@ fn execute_select_leaf_inner(
                             seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc
                         });
                     }
-                    if entity_two_step_project.is_some() {
+                    if !entity_two_step_projects.is_empty() {
                         let cand_tids = collect_candidate_trace_ids(
                             &entity_project_seed_segs,
                             &memtable_snap,
@@ -43938,36 +43948,14 @@ fn execute_select_leaf_inner(
                         plan.segments_pruned =
                             plan.segments_total.saturating_sub(matching_segs.len());
                     } else if entity_row_project_expand
-                        || qctx.min_lsn_exclusive.is_some()
-                        || qctx.max_lsn_inclusive.is_some()
+                        || (lsn_window_eligible
+                            && (qctx.min_lsn_exclusive.is_some()
+                                || qctx.max_lsn_inclusive.is_some()))
                     {
                         plan.segments_scanned = matching_segs.len();
                         plan.segments_pruned =
                             plan.segments_total.saturating_sub(matching_segs.len());
                     }
-                } else if entity_two_step_project.is_some() {
-                    let cand_tids = collect_candidate_trace_ids(
-                        &entity_project_seed_segs,
-                        &memtable_snap,
-                        qctx,
-                    )?;
-                    if cand_tids.len() <= 4096 {
-                        matching_segs = entity_all_segs
-                            .into_iter()
-                            .filter(|seg| {
-                                cand_tids.iter().any(|tid| seg.zonemap.may_match_trace(tid))
-                            })
-                            .collect();
-                    } else {
-                        matching_segs = entity_all_segs;
-                    }
-                    plan.segments_scanned = matching_segs.len();
-                    plan.segments_pruned =
-                        plan.segments_total.saturating_sub(matching_segs.len());
-                } else if entity_row_project_expand {
-                    plan.segments_scanned = matching_segs.len();
-                    plan.segments_pruned =
-                        plan.segments_total.saturating_sub(matching_segs.len());
                 }
                 let raw_id_active =
                     raw_id_bloom_hit && confirm_raw_id_active(&matching_segs, &memtable_snap);

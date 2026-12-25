@@ -570,3 +570,283 @@ fn trace_split_over_segments() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_traces_row_path_project_id_in_disjoint_segments() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_traces_proj_in_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    let base_ns = 1_730_500_000_000_000_000u64;
+
+    // Disjoint flushed segments for project p (split across seg 1 + seg 2)
+    let tid_p = TraceId::new_random();
+    let root_p_id = SpanId::new_random();
+    let mut p_attrs = BTreeMap::new();
+    p_attrs.insert("project_id".into(), JsonValue::String("p".into()));
+    db.ingest_spans(vec![Span {
+        trace_id: tid_p,
+        span_id: root_p_id,
+        parent_span_id: None,
+        user_id: "u_p".into(),
+        conversation_id: "c_p".into(),
+        session_id: "c_p".into(),
+        name: "root_p".into(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: base_ns,
+        end_ns: base_ns + 10_000_000,
+        cost_usd: 0.02,
+        status: SpanStatus::Ok,
+        attributes: p_attrs,
+        ..Default::default()
+    }])
+    .expect("ingest root_p");
+    db.flush().expect("flush seg 1");
+
+    db.ingest_spans(vec![Span {
+        trace_id: tid_p,
+        span_id: SpanId::new_random(),
+        parent_span_id: Some(root_p_id),
+        user_id: "u_p".into(),
+        conversation_id: "c_p".into(),
+        session_id: "c_p".into(),
+        name: "child_p".into(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: base_ns + 5_000_000,
+        end_ns: base_ns + 12_000_000,
+        cost_usd: 0.03,
+        status: SpanStatus::Ok,
+        ..Default::default()
+    }])
+    .expect("ingest child_p");
+    db.flush().expect("flush seg 2");
+
+    // Disjoint flushed segments for project q (split across seg 3 + seg 4)
+    let tid_q = TraceId::new_random();
+    let root_q_id = SpanId::new_random();
+    let mut q_attrs = BTreeMap::new();
+    q_attrs.insert("project_id".into(), JsonValue::String("q".into()));
+    db.ingest_spans(vec![Span {
+        trace_id: tid_q,
+        span_id: root_q_id,
+        parent_span_id: None,
+        user_id: "u_q".into(),
+        conversation_id: "c_q".into(),
+        session_id: "c_q".into(),
+        name: "root_q".into(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: base_ns + 20_000_000,
+        end_ns: base_ns + 30_000_000,
+        cost_usd: 0.04,
+        status: SpanStatus::Ok,
+        attributes: q_attrs,
+        ..Default::default()
+    }])
+    .expect("ingest root_q");
+    db.flush().expect("flush seg 3");
+
+    db.ingest_spans(vec![Span {
+        trace_id: tid_q,
+        span_id: SpanId::new_random(),
+        parent_span_id: Some(root_q_id),
+        user_id: "u_q".into(),
+        conversation_id: "c_q".into(),
+        session_id: "c_q".into(),
+        name: "child_q".into(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: base_ns + 25_000_000,
+        end_ns: base_ns + 32_000_000,
+        cost_usd: 0.05,
+        status: SpanStatus::Ok,
+        ..Default::default()
+    }])
+    .expect("ingest child_q");
+    db.flush().expect("flush seg 4");
+
+    // Unrelated project r in seg 5
+    let tid_r = TraceId::new_random();
+    let mut r_attrs = BTreeMap::new();
+    r_attrs.insert("project_id".into(), JsonValue::String("r".into()));
+    db.ingest_spans(vec![Span {
+        trace_id: tid_r,
+        span_id: SpanId::new_random(),
+        parent_span_id: None,
+        user_id: "u_r".into(),
+        conversation_id: "c_r".into(),
+        session_id: "c_r".into(),
+        name: "root_r".into(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: base_ns + 40_000_000,
+        end_ns: base_ns + 45_000_000,
+        cost_usd: 0.01,
+        status: SpanStatus::Ok,
+        attributes: r_attrs,
+        ..Default::default()
+    }])
+    .expect("ingest root_r");
+    db.flush().expect("flush seg 5");
+
+    let expected: std::collections::BTreeSet<String> =
+        [tid_p.to_hex(), tid_q.to_hex()].into_iter().collect();
+
+    let r_star = db
+        .query("SELECT * FROM traces WHERE project_id IN ('p', 'q')")
+        .expect("SELECT * WHERE project_id IN");
+    assert_eq!(r_star.rows.len(), 2, "must return both p and q traces");
+    let tid_col = r_star.columns.iter().position(|c| c == "trace_id").unwrap();
+    let sc_col = r_star.columns.iter().position(|c| c == "span_count").unwrap();
+    let got_star: std::collections::BTreeSet<String> = r_star
+        .rows
+        .iter()
+        .map(|row| row[tid_col].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(got_star, expected);
+    for row in &r_star.rows {
+        assert_eq!(
+            row[sc_col].as_i64(),
+            Some(2),
+            "each split trace must retain full span_count = 2 across disjoint segments"
+        );
+    }
+
+    let r_depth = db
+        .query("SELECT trace_id, max_depth FROM traces WHERE project_id IN ('p', 'q')")
+        .expect("SELECT trace_id, max_depth WHERE project_id IN");
+    assert_eq!(
+        r_depth.rows.len(),
+        2,
+        "must return both p and q traces for max_depth"
+    );
+    let got_depth: std::collections::BTreeSet<String> = r_depth
+        .rows
+        .iter()
+        .map(|row| row[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(got_depth, expected);
+    for row in &r_depth.rows {
+        assert!(
+            row[1].as_i64().unwrap_or(0) >= 1,
+            "split root+child trace must preserve depth across disjoint segments, got {:?}",
+            row[1]
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_traces_row_path_project_id_respects_lsn_bounds() {
+    use trajectdb::query::executor::{execute_statement_with_ctx, QueryExecutionContext};
+    use trajectdb::query::parser::parse_query;
+
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_traces_proj_lsn_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    let base_ns = 1_730_600_000_000_000_000u64;
+
+    let make_span = |tid: TraceId, start_off_ns: u64, msg: &str| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("project_id".into(), JsonValue::String("p".into()));
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            parent_span_id: None,
+            user_id: "u_lsn".into(),
+            conversation_id: "c_lsn".into(),
+            session_id: "c_lsn".into(),
+            name: "root".into(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: base_ns + start_off_ns,
+            end_ns: base_ns + start_off_ns + 5_000_000,
+            cost_usd: 0.01,
+            status: SpanStatus::Ok,
+            input_messages: vec![ChatMessage::new("user", msg)],
+            attributes: attrs,
+            ..Default::default()
+        }
+    };
+
+    let tid_1 = TraceId::new_random();
+    db.ingest_spans(vec![make_span(tid_1, 0, "alpha_lsn_token")])
+        .expect("ingest tid_1");
+    db.flush().expect("flush seg 1");
+    let lsn_1 = db.flushed_lsn();
+
+    let tid_2 = TraceId::new_random();
+    db.ingest_spans(vec![make_span(tid_2, 10_000_000, "alpha_lsn_token")])
+        .expect("ingest tid_2");
+    db.flush().expect("flush seg 2");
+    let lsn_2 = db.flushed_lsn();
+
+    let tid_3 = TraceId::new_random();
+    db.ingest_spans(vec![make_span(tid_3, 20_000_000, "alpha_lsn_token")])
+        .expect("ingest tid_3");
+    db.flush().expect("flush seg 3");
+    let lsn_3 = db.flushed_lsn();
+
+    assert!(lsn_1 > 0 && lsn_2 > lsn_1 && lsn_3 > lsn_2);
+
+    let run_window = |sql: &str,
+                      min_ex: Option<u64>,
+                      max_inc: Option<u64>|
+     -> std::collections::BTreeSet<String> {
+        let qctx = QueryExecutionContext::default()
+            .with_min_lsn_exclusive(min_ex)
+            .with_max_lsn_inclusive(max_inc);
+        let stmt = parse_query(sql).expect("parse sql");
+        let res = execute_statement_with_ctx(&db, stmt, None, "__default__", &qctx)
+            .expect("execute with lsn bounds");
+        let tid_col = res.columns.iter().position(|c| c == "trace_id").unwrap();
+        res.rows
+            .iter()
+            .map(|r| r[tid_col].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let sql = "SELECT * FROM traces WHERE project_id = 'p'";
+    assert_eq!(
+        run_window(sql, None, Some(lsn_1)),
+        [tid_1.to_hex()].into_iter().collect(),
+        "max_lsn_inclusive = lsn_1 must return only seg 1 trace"
+    );
+    assert_eq!(
+        run_window(sql, Some(lsn_1), Some(lsn_2)),
+        [tid_2.to_hex()].into_iter().collect(),
+        "window (lsn_1, lsn_2] must return only seg 2 trace"
+    );
+    assert_eq!(
+        run_window(sql, Some(lsn_2), None),
+        [tid_3.to_hex()].into_iter().collect(),
+        "min_lsn_exclusive = lsn_2 must return only seg 3 trace"
+    );
+    assert!(
+        run_window(sql, Some(lsn_3), None).is_empty(),
+        "min_lsn_exclusive = lsn_3 must return 0 traces"
+    );
+
+    // Also verify LSN bounds apply unconditionally to two-step entity pruning alongside MATCHES
+    let sql_ft = "SELECT * FROM traces WHERE project_id = 'p' AND MATCHES 'alpha_lsn_token'";
+    assert_eq!(
+        run_window(sql_ft, None, Some(lsn_1)),
+        [tid_1.to_hex()].into_iter().collect(),
+        "max_lsn_inclusive must apply to two-step entity pruning alongside MATCHES"
+    );
+    assert_eq!(
+        run_window(sql_ft, Some(lsn_1), Some(lsn_2)),
+        [tid_2.to_hex()].into_iter().collect(),
+        "min_lsn_exclusive + max_lsn_inclusive must apply alongside MATCHES"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
