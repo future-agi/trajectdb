@@ -237,3 +237,336 @@ fn test_2000_attributes_shredded_columnar_and_4_level_analytics() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn traces_filter_by_promoted_columns() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_traces_promoted_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    let base_ns = 1_740_000_000_000_000_000u64;
+
+    let keys_and_vals: &[(&str, JsonValue, &str, JsonValue)] = &[
+        ("project_id", JsonValue::String("p".into()), "'p'", JsonValue::String("q".into())),
+        ("org_id", JsonValue::String("org_p".into()), "'org_p'", JsonValue::String("org_q".into())),
+        ("workspace_id", JsonValue::String("ws_p".into()), "'ws_p'", JsonValue::String("ws_q".into())),
+        ("service_name", JsonValue::String("svc_p".into()), "'svc_p'", JsonValue::String("svc_q".into())),
+        ("environment", JsonValue::String("env_p".into()), "'env_p'", JsonValue::String("env_q".into())),
+        ("prompt_name", JsonValue::String("pmt_p".into()), "'pmt_p'", JsonValue::String("pmt_q".into())),
+        ("prompt_version", JsonValue::String("v1".into()), "'v1'", JsonValue::String("v2".into())),
+        ("trace_name", JsonValue::String("tr_p".into()), "'tr_p'", JsonValue::String("tr_q".into())),
+        ("ttft_ms", JsonValue::Float(42.5), "42.5", JsonValue::Float(99.5)),
+        ("guardrail_triggered", JsonValue::Bool(true), "true", JsonValue::Bool(false)),
+        ("guardrail_policy", JsonValue::String("pol_p".into()), "'pol_p'", JsonValue::String("pol_q".into())),
+        ("cache_hit", JsonValue::Bool(true), "true", JsonValue::Bool(false)),
+        ("fallback_used", JsonValue::Bool(true), "true", JsonValue::Bool(false)),
+    ];
+
+    let make_trace = |user_id: &str, conv_id: &str, attrs: BTreeMap<String, JsonValue>, offset: u64| -> (TraceId, Vec<Span>) {
+        let tid = TraceId::new_random();
+        let root_id = SpanId::new_random();
+        let child_id = SpanId::new_random();
+        let root = Span {
+            trace_id: tid,
+            span_id: root_id,
+            parent_span_id: None,
+            session_id: conv_id.into(),
+            conversation_id: conv_id.into(),
+            user_id: user_id.into(),
+            name: "root".into(),
+            kind: SpanKind::Llm,
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            start_ns: base_ns + offset,
+            end_ns: base_ns + offset + 10_000_000,
+            status: SpanStatus::Ok,
+            cost_usd: 0.01,
+            attributes: attrs.clone(),
+            ..Default::default()
+        };
+        let child = Span {
+            trace_id: tid,
+            span_id: child_id,
+            parent_span_id: Some(root_id),
+            session_id: conv_id.into(),
+            conversation_id: conv_id.into(),
+            user_id: user_id.into(),
+            name: "child".into(),
+            kind: SpanKind::Llm,
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            start_ns: base_ns + offset + 1_000_000,
+            end_ns: base_ns + offset + 6_000_000,
+            status: SpanStatus::Ok,
+            cost_usd: 0.02,
+            attributes: attrs,
+            ..Default::default()
+        };
+        (tid, vec![root, child])
+    };
+
+    let mut p_attrs = BTreeMap::new();
+    let mut q_attrs = BTreeMap::new();
+    for (k, pv, _, qv) in keys_and_vals {
+        p_attrs.insert((*k).to_string(), pv.clone());
+        q_attrs.insert((*k).to_string(), qv.clone());
+    }
+
+    let (tid_p, spans_p) = make_trace("u_p", "c_p", p_attrs, 0);
+    let (_tid_q, spans_q) = make_trace("u_q", "c_q", q_attrs, 100_000_000);
+    let (tid_none, spans_none) = make_trace("u_none", "c_none", BTreeMap::new(), 200_000_000);
+    db.ingest_spans(spans_p).expect("ingest p");
+    db.ingest_spans(spans_q).expect("ingest q");
+    db.ingest_spans(spans_none).expect("ingest none");
+
+    let check_all = |db: &TrajectDb, stage: &str| {
+        for (key, _, lit, _) in keys_and_vals {
+            let r_star = db
+                .query(&format!("SELECT * FROM traces WHERE {key} = {lit}"))
+                .unwrap_or_else(|e| panic!("{stage} SELECT * {key}: {e}"));
+            assert_eq!(r_star.rows.len(), 1, "{stage}: SELECT * WHERE {key} = {lit}");
+            assert_eq!(r_star.rows[0][0].as_str(), Some(tid_p.to_hex().as_str()));
+            assert!(
+                !r_star.columns.iter().any(|c| c == key),
+                "{stage}: SELECT * must not add promoted column {key} to output columns"
+            );
+
+            let r_tid = db
+                .query(&format!("SELECT trace_id FROM traces WHERE {key} = {lit}"))
+                .unwrap_or_else(|e| panic!("{stage} SELECT trace_id {key}: {e}"));
+            assert_eq!(r_tid.rows.len(), 1, "{stage}: SELECT trace_id WHERE {key} = {lit}");
+            assert_eq!(r_tid.rows[0][0].as_str(), Some(tid_p.to_hex().as_str()));
+
+            let r_depth = db
+                .query(&format!("SELECT trace_id, max_depth FROM traces WHERE {key} = {lit}"))
+                .unwrap_or_else(|e| panic!("{stage} SELECT max_depth {key}: {e}"));
+            assert_eq!(r_depth.rows.len(), 1, "{stage}: SELECT trace_id, max_depth WHERE {key} = {lit}");
+            assert_eq!(r_depth.rows[0][0].as_str(), Some(tid_p.to_hex().as_str()));
+
+            let r_alias = db
+                .query(&format!("SELECT t.trace_id FROM traces AS t WHERE t.{key} = {lit}"))
+                .unwrap_or_else(|e| panic!("{stage} SELECT alias {key}: {e}"));
+            assert_eq!(r_alias.rows.len(), 1, "{stage}: SELECT t.trace_id WHERE t.{key} = {lit}");
+            assert_eq!(r_alias.rows[0][0].as_str(), Some(tid_p.to_hex().as_str()));
+
+            let r_tbl = db
+                .query(&format!("SELECT traces.trace_id FROM traces WHERE traces.{key} = {lit}"))
+                .unwrap_or_else(|e| panic!("{stage} SELECT table qual {key}: {e}"));
+            assert_eq!(r_tbl.rows.len(), 1, "{stage}: SELECT traces.trace_id WHERE traces.{key} = {lit}");
+            assert_eq!(r_tbl.rows[0][0].as_str(), Some(tid_p.to_hex().as_str()));
+
+            let r_null = db
+                .query(&format!("SELECT * FROM traces WHERE {key} IS NULL"))
+                .unwrap_or_else(|e| panic!("{stage} IS NULL {key}: {e}"));
+            assert_eq!(r_null.rows.len(), 1, "{stage}: SELECT * WHERE {key} IS NULL");
+            assert_eq!(r_null.rows[0][0].as_str(), Some(tid_none.to_hex().as_str()));
+        }
+
+        // Also check row-path SELECT * on conversations and users
+        let r_conv = db
+            .query("SELECT * FROM conversations WHERE project_id = 'p'")
+            .expect("conversations SELECT *");
+        assert_eq!(r_conv.rows.len(), 1, "{stage}: conversations WHERE project_id = 'p'");
+        assert_eq!(r_conv.rows[0][0].as_str(), Some("c_p"));
+        let r_user = db
+            .query("SELECT * FROM users WHERE project_id = 'p'")
+            .expect("users SELECT *");
+        assert_eq!(r_user.rows.len(), 1, "{stage}: users WHERE project_id = 'p'");
+        assert_eq!(r_user.rows[0][0].as_str(), Some("u_p"));
+    };
+
+    check_all(&db, "memory");
+    db.flush().expect("flush");
+    check_all(&db, "flushed");
+    drop(db);
+    let db2 = TrajectDb::open_path(&dir).expect("reopen db");
+    check_all(&db2, "reopened");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn trace_split_over_segments() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_trace_split_segs_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    let base_ns = 1_741_000_000_000_000_000u64;
+
+    let tid_split = TraceId::new_random();
+    let root_id = SpanId::new_random();
+    let child_id = SpanId::new_random();
+
+    // Segment 1: only the root span carries project_id = 'p'.
+    let mut root_attrs = BTreeMap::new();
+    root_attrs.insert("project_id".into(), JsonValue::String("p".into()));
+    let root = Span {
+        trace_id: tid_split,
+        span_id: root_id,
+        parent_span_id: None,
+        user_id: "u_split".into(),
+        conversation_id: "c_split".into(),
+        session_id: "c_split".into(),
+        name: "root".into(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: base_ns,
+        end_ns: base_ns + 10_000_000,
+        cost_usd: 0.05,
+        status: SpanStatus::Ok,
+        attributes: root_attrs,
+        ..Default::default()
+    };
+    db.ingest_spans(vec![root]).expect("ingest root");
+    db.flush().expect("flush seg 1");
+
+    // Segment 2: child span of the same trace has NO project_id, plus an unrelated trace q.
+    let child = Span {
+        trace_id: tid_split,
+        span_id: child_id,
+        parent_span_id: Some(root_id),
+        user_id: "u_split".into(),
+        conversation_id: "c_split".into(),
+        session_id: "c_split".into(),
+        name: "child".into(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: base_ns + 5_000_000,
+        end_ns: base_ns + 15_000_000,
+        cost_usd: 0.07,
+        status: SpanStatus::Ok,
+        ..Default::default()
+    };
+    let tid_other = TraceId::new_random();
+    let mut q_attrs = BTreeMap::new();
+    q_attrs.insert("project_id".into(), JsonValue::String("q".into()));
+    let other_root = Span {
+        trace_id: tid_other,
+        span_id: SpanId::new_random(),
+        user_id: "u_other".into(),
+        conversation_id: "c_other".into(),
+        session_id: "c_other".into(),
+        name: "other".into(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: base_ns + 20_000_000,
+        end_ns: base_ns + 25_000_000,
+        cost_usd: 0.03,
+        status: SpanStatus::Ok,
+        attributes: q_attrs.clone(),
+        ..Default::default()
+    };
+    db.ingest_spans(vec![child, other_root])
+        .expect("ingest child + other");
+    db.flush().expect("flush seg 2");
+
+    // SELECT * must collect BOTH segments of tid_split so span_count == 2!
+    let r = db
+        .query("SELECT * FROM traces WHERE project_id = 'p'")
+        .expect("SELECT * split trace");
+    assert_eq!(r.rows.len(), 1, "split trace must match project_id = 'p'");
+    let tid_col = r.columns.iter().position(|c| c == "trace_id").unwrap();
+    let sc_col = r.columns.iter().position(|c| c == "span_count").unwrap();
+    assert_eq!(r.rows[0][tid_col].as_str(), Some(tid_split.to_hex().as_str()));
+    assert_eq!(
+        r.rows[0][sc_col].as_i64(),
+        Some(2),
+        "split trace must keep full span_count = 2 across segments"
+    );
+
+    // Row-path SELECT alias taking a promoted name from another column must not be shadowed.
+    let r_alias = db
+        .query("SELECT user_id AS service_name, max_depth FROM traces WHERE service_name = 'u_split'")
+        .expect("select alias shadowing on row path");
+    assert_eq!(r_alias.rows.len(), 1);
+    assert_eq!(r_alias.rows[0][0].as_str(), Some("u_split"));
+    let r_alias_proj = db
+        .query("SELECT user_id AS project_id, max_depth FROM traces WHERE project_id = 'u_split'")
+        .expect("select alias shadowing project_id in WHERE on row path");
+    assert_eq!(r_alias_proj.rows.len(), 1);
+    assert_eq!(r_alias_proj.rows[0][0].as_str(), Some("u_split"));
+    let r_alias_ord = db
+        .query("SELECT user_id AS project_id, max_depth FROM traces ORDER BY project_id")
+        .expect("select alias shadowing project_id in ORDER BY");
+    assert_eq!(r_alias_ord.rows.len(), 2);
+    assert_eq!(r_alias_ord.rows[0][0].as_str(), Some("u_other"));
+    assert_eq!(r_alias_ord.rows[1][0].as_str(), Some("u_split"));
+
+    // Qualified table-name reference in ORDER BY / LIMIT BY without FROM alias.
+    let r_ord = db
+        .query("SELECT trace_id FROM traces ORDER BY traces.project_id LIMIT 1 BY traces.project_id")
+        .expect("qualified order/limit by");
+    assert_eq!(r_ord.rows.len(), 2);
+
+    // Segment 3: later span on tid_split sets project_id = 'q'.
+    // Latest non-null value by (start_ns, span_id) is now 'q', so filter 'p' must return 0
+    // both before and after compaction!
+    let later = Span {
+        trace_id: tid_split,
+        span_id: SpanId::new_random(),
+        parent_span_id: Some(root_id),
+        user_id: "u_split".into(),
+        conversation_id: "c_split".into(),
+        session_id: "c_split".into(),
+        name: "later".into(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: base_ns + 50_000_000,
+        end_ns: base_ns + 55_000_000,
+        cost_usd: 0.02,
+        status: SpanStatus::Ok,
+        attributes: q_attrs,
+        ..Default::default()
+    };
+    db.ingest_spans(vec![later]).expect("ingest later span");
+    db.flush().expect("flush seg 3");
+
+    let before_compact_p = db
+        .query("SELECT * FROM traces WHERE project_id = 'p'")
+        .expect("filter p before compact");
+    assert_eq!(
+        before_compact_p.rows.len(),
+        0,
+        "later segment setting project_id = 'q' must make filter 'p' return 0 before compaction"
+    );
+    let before_compact_q = db
+        .query("SELECT * FROM traces WHERE project_id = 'q'")
+        .expect("filter q before compact");
+    assert_eq!(before_compact_q.rows.len(), 2);
+    let split_row = before_compact_q
+        .rows
+        .iter()
+        .find(|row| row[tid_col].as_str() == Some(tid_split.to_hex().as_str()))
+        .expect("tid_split present under q");
+    assert_eq!(split_row[sc_col].as_i64(), Some(3));
+
+    // OR group across segments must keep all segments and preserve full span_count.
+    let r_or = db
+        .query("SELECT * FROM traces WHERE project_id = 'p' OR project_id = 'q'")
+        .expect("or group filter");
+    assert_eq!(r_or.rows.len(), 2);
+
+    db.query("OPTIMIZE TABLE spans").expect("compact spans");
+
+    let after_compact_p = db
+        .query("SELECT * FROM traces WHERE project_id = 'p'")
+        .expect("filter p after compact");
+    assert_eq!(
+        after_compact_p.rows.len(),
+        0,
+        "filter 'p' must still return 0 after compaction"
+    );
+    let after_compact_q = db
+        .query("SELECT * FROM traces WHERE project_id = 'q'")
+        .expect("filter q after compact");
+    assert_eq!(after_compact_q.rows.len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -28992,6 +28992,324 @@ fn collect_col_refs_deep_select(sub: &SelectStmt, out: &mut Vec<String>) {
     }
 }
 
+/// Private row-map key holding promoted span attributes computed on the virtual entity row path
+/// until after RLS policy evaluation so policies never observe newly promoted top-level keys.
+const ROW_PROMOTED_ATTRS: &str = "__tdb_\0promoted_attrs";
+
+fn hints_has_project(hints: &crate::query::planner::PushdownHints) -> bool {
+    hints.project_id.is_some()
+        || !hints.project_ids.is_empty()
+        || hints
+            .or_groups
+            .iter()
+            .any(|grp| grp.iter().any(hints_has_project))
+}
+
+fn collect_col_refs_for_promoted_expr(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Column(c) => {
+            if c != "*" && !c.ends_with(".*") {
+                out.push(c.clone());
+            }
+        }
+        Expr::JsonExtract { column, .. } => out.push(column.clone()),
+        Expr::Binary { left, right, .. } => {
+            collect_col_refs_for_promoted_expr(left, out);
+            collect_col_refs_for_promoted_expr(right, out);
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. } => collect_col_refs_for_promoted_expr(e, out),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_col_refs_for_promoted_expr(expr, out);
+            collect_col_refs_for_promoted_expr(low, out);
+            collect_col_refs_for_promoted_expr(high, out);
+        }
+        Expr::Function { args, .. } => {
+            for a in args {
+                collect_col_refs_for_promoted_expr(a, out);
+            }
+        }
+        Expr::Lambda { params, body } => {
+            let mut inner = Vec::new();
+            collect_col_refs_for_promoted_expr(body, &mut inner);
+            for c in inner {
+                if !params.iter().any(|p| p.eq_ignore_ascii_case(&c)) {
+                    out.push(c);
+                }
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_col_refs_for_promoted_expr(op, out);
+            }
+            for (c, v) in branches {
+                collect_col_refs_for_promoted_expr(c, out);
+                collect_col_refs_for_promoted_expr(v, out);
+            }
+            if let Some(e) = else_expr {
+                collect_col_refs_for_promoted_expr(e, out);
+            }
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                collect_col_refs_for_promoted_expr(a, out);
+            }
+            for p in partition_by {
+                out.push(p.clone());
+            }
+            for pe in partition_by_exprs {
+                collect_col_refs_for_promoted_expr(pe, out);
+            }
+            for ob in order_by {
+                if let Some(ref e) = ob.expr {
+                    collect_col_refs_for_promoted_expr(e, out);
+                } else if !ob.column.is_empty() {
+                    out.push(ob.column.clone());
+                }
+            }
+        }
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            collect_col_refs_for_promoted_expr(expr, out);
+            let sub_inner = collect_stmt_table_aliases(subquery);
+            let mut sub_refs = Vec::new();
+            collect_col_refs_for_promoted_select(subquery, &mut sub_refs);
+            for r in sub_refs {
+                if let Some((pfx, _)) = r.split_once('.') {
+                    if !sub_inner.contains(&pfx.to_ascii_lowercase()) {
+                        out.push(r);
+                    }
+                } else {
+                    out.push(r);
+                }
+            }
+        }
+        Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
+            let sub_inner = collect_stmt_table_aliases(subquery);
+            let mut sub_refs = Vec::new();
+            collect_col_refs_for_promoted_select(subquery, &mut sub_refs);
+            for r in sub_refs {
+                if let Some((pfx, _)) = r.split_once('.') {
+                    if !sub_inner.contains(&pfx.to_ascii_lowercase()) {
+                        out.push(r);
+                    }
+                } else {
+                    out.push(r);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_col_refs_for_promoted_select(sub: &SelectStmt, out: &mut Vec<String>) {
+    for p in &sub.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            collect_col_refs_for_promoted_expr(expr, out);
+        }
+    }
+    if let Some(ref w) = sub.where_clause {
+        collect_col_refs_for_promoted_expr(w, out);
+    }
+    for j in &sub.joins {
+        if let Some(ref on_e) = j.on {
+            collect_col_refs_for_promoted_expr(on_e, out);
+        }
+        for u in &j.using_cols {
+            if !u.is_empty() {
+                out.push(u.clone());
+            }
+        }
+    }
+    for aj in &sub.array_joins {
+        collect_col_refs_for_promoted_expr(&aj.expr, out);
+    }
+    for g in &sub.group_by {
+        if !g.is_empty() {
+            out.push(g.clone());
+        }
+    }
+    for ge in &sub.group_by_exprs {
+        collect_col_refs_for_promoted_expr(ge, out);
+    }
+    if let Some(ref h) = sub.having {
+        collect_col_refs_for_promoted_expr(h, out);
+    }
+    for ob in &sub.order_by {
+        if let Some(ref e) = ob.expr {
+            collect_col_refs_for_promoted_expr(e, out);
+        } else if !ob.column.is_empty() {
+            out.push(ob.column.clone());
+        }
+    }
+    if let Some((_, ref by_exprs)) = sub.limit_by {
+        for be in by_exprs {
+            collect_col_refs_for_promoted_expr(be, out);
+        }
+    }
+    for (_, right) in &sub.set_ops {
+        collect_col_refs_for_promoted_select(right, out);
+    }
+}
+
+fn entity_source_qualifiers(
+    source: &TableRef,
+    raw_name: Option<&str>,
+    alias: Option<&str>,
+) -> HashSet<String> {
+    let mut quals = HashSet::new();
+    if let Some(al) = alias.filter(|a| !a.is_empty()) {
+        quals.insert(al.to_ascii_lowercase());
+        return quals;
+    }
+    if let Some(rn) = raw_name.filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("__dual__")) {
+        quals.insert(rn.to_ascii_lowercase());
+        quals.insert(implicit_alias(rn).to_ascii_lowercase());
+    }
+    let tbl = table_ref_name_lower(source);
+    if !tbl.is_empty() && tbl != "__dual__" && !tbl.starts_with("__subq_") {
+        quals.insert(tbl);
+    }
+    if matches!(source, TableRef::Conversations) {
+        quals.insert("sessions".to_string());
+    }
+    if matches!(source, TableRef::ExperimentNamed { .. }) {
+        quals.insert("traces".to_string());
+    }
+    quals
+}
+
+fn promoted_refs(
+    stmt: &SelectStmt,
+    source: &TableRef,
+    raw_name: Option<&str>,
+    alias: Option<&str>,
+) -> Vec<String> {
+    let mut raw_refs = Vec::new();
+    collect_col_refs_for_promoted_select(stmt, &mut raw_refs);
+    let quals = entity_source_qualifiers(source, raw_name, alias);
+    let mut out = Vec::new();
+    for r in raw_refs {
+        if let Some((pfx, bare)) = r.rsplit_once('.') {
+            let first = r.split('.').next().unwrap_or("");
+            if first.eq_ignore_ascii_case("attributes") {
+                continue;
+            }
+            let pfx_low = pfx.to_ascii_lowercase();
+            let pfx_imp = implicit_alias(pfx).to_ascii_lowercase();
+            if (quals.contains(&pfx_low) || quals.contains(&pfx_imp)) && is_promoted_span_attr(bare)
+            {
+                out.push(bare.to_ascii_lowercase());
+            }
+        } else if is_promoted_span_attr(&r) {
+            out.push(r.to_ascii_lowercase());
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn select_alias_shadows_promoted(
+    stmt: &SelectStmt,
+    key: &str,
+    source: &TableRef,
+    raw_name: Option<&str>,
+    alias: Option<&str>,
+) -> bool {
+    let quals = entity_source_qualifiers(source, raw_name, alias);
+    for p in &stmt.projections {
+        if let SelectItem::Expr {
+            expr,
+            alias: Some(al),
+        } = p
+            && al.eq_ignore_ascii_case(key)
+        {
+            let mut refs = Vec::new();
+            collect_col_refs_for_promoted_expr(expr, &mut refs);
+            let references_self = refs.iter().any(|r| {
+                if let Some((pfx, bare)) = r.rsplit_once('.') {
+                    let first = r.split('.').next().unwrap_or("");
+                    if first.eq_ignore_ascii_case("attributes") {
+                        return false;
+                    }
+                    let pfx_low = pfx.to_ascii_lowercase();
+                    let pfx_imp = implicit_alias(pfx).to_ascii_lowercase();
+                    (quals.contains(&pfx_low) || quals.contains(&pfx_imp))
+                        && bare.eq_ignore_ascii_case(key)
+                } else {
+                    r.eq_ignore_ascii_case(key)
+                }
+            });
+            if !references_self {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn latest_promoted(
+    spans: &[Span],
+    keys: &[String],
+    merkle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+    qctx: &QueryExecutionContext,
+) -> Result<BTreeMap<String, JsonValue>> {
+    let mut out = BTreeMap::new();
+    if keys.is_empty() || spans.is_empty() {
+        return Ok(out);
+    }
+    for key in keys {
+        let mut best: Option<((u64, [u8; 8]), &JsonValue)> = None;
+        for sp in spans {
+            if let Some(v) = sp.attributes.get(key.as_str())
+                && !matches!(v, JsonValue::Null)
+            {
+                let rank = (sp.start_ns, sp.span_id.0);
+                if best.is_none_or(|(b_rank, b_val)| {
+                    rank > b_rank
+                        || (rank == b_rank && v.to_canonical_string() > b_val.to_canonical_string())
+                }) {
+                    best = Some((rank, v));
+                }
+            }
+        }
+        if let Some((_, raw_val)) = best {
+            let mut val = raw_val.clone();
+            let hydrated_bytes = if let Some(mh) = merkle {
+                crate::engine::hydrate_attr_value(&mut val, mh)?
+            } else {
+                0
+            };
+            if !matches!(val, JsonValue::Null) {
+                let bytes = key
+                    .len()
+                    .saturating_add(json_value_mem_bytes(&val).max(hydrated_bytes))
+                    .saturating_add(std::mem::size_of::<(String, JsonValue)>());
+                qctx.reserve_memory(bytes)?;
+                out.insert(key.clone(), val);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn subquery_is_correlated(db: &TrajectDb, sub: &SelectStmt, ctes: &CteMap) -> bool {
     let inner_aliases = collect_stmt_table_aliases(sub);
     let inner_cols = resolve_known_inner_cols(db, sub, ctes);
@@ -31239,6 +31557,9 @@ fn rename_rowmaps_with_column_aliases(
         // distance must survive until its post-join predicates have run.
         if let Some((key, scores)) = row.remove_entry(similarity::ROW_SCORES) {
             renamed.insert(key, scores);
+        }
+        if let Some((key, promoted_attrs)) = row.remove_entry(ROW_PROMOTED_ATTRS) {
+            renamed.insert(key, promoted_attrs);
         }
         *row = renamed;
     }
@@ -43380,6 +43701,49 @@ fn execute_select_leaf_inner(
                 ) && !span_rls_policies.is_empty()
                     && needs_scores_for_entity;
 
+                let is_virtual_entity_from = matches!(
+                    stmt.from,
+                    TableRef::Traces
+                        | TableRef::ExperimentNamed { .. }
+                        | TableRef::Conversations
+                        | TableRef::Users
+                );
+                let entity_row_project_expand =
+                    !crate::cluster::apply_level::legacy_entity_promoted_columns_active()
+                        && is_virtual_entity_from
+                        && !entity_fast_eligible
+                        && !eff_lww_active
+                        && !stmt_uses_bm25
+                        && non_main_branch.is_none()
+                        && !preserve_mixed_tenant_segs
+                        && hints_has_project(&plan.hints);
+                let project_alias_shadowed = entity_row_project_expand
+                    && ["project_id", "org_id", "workspace_id"].iter().any(|k| {
+                        select_alias_shadows_promoted(
+                            &stmt,
+                            k,
+                            &stmt.from,
+                            stmt.from_raw_name.as_deref(),
+                            stmt.from_alias.as_deref(),
+                        )
+                    });
+                let entity_two_step_project: Option<String> = if entity_row_project_expand
+                    && !project_alias_shadowed
+                    && plan.hints.trace_id.is_none()
+                    && matches!(
+                        stmt.from,
+                        TableRef::Traces | TableRef::ExperimentNamed { .. }
+                    ) {
+                    plan.hints
+                        .project_id
+                        .clone()
+                        .or_else(|| plan.hints.project_ids.first().cloned())
+                } else {
+                    None
+                };
+                let mut entity_all_segs: Vec<Arc<ColumnarSegment>> = Vec::new();
+                let mut entity_project_seed_segs: Vec<Arc<ColumnarSegment>> = Vec::new();
+
                 let collect_traj_segs = !all_hints.trajectory_patterns.is_empty();
                 let mut traj_all_segs: Vec<Arc<ColumnarSegment>> = Vec::new();
                 let span_seg_prune = is_span_table
@@ -43411,6 +43775,31 @@ fn execute_select_leaf_inner(
                         {
                             traj_all_segs.push(seg.clone());
                         }
+                        if entity_row_project_expand {
+                            if let Some(ref proj) = entity_two_step_project {
+                                let trace_in_ok = plan.hints.trace_ids_in.is_empty()
+                                    || plan
+                                        .hints
+                                        .trace_ids_in
+                                        .iter()
+                                        .any(|t| seg.zonemap.may_match_trace(t));
+                                if trace_in_ok {
+                                    entity_all_segs.push(seg.clone());
+                                    if seg.zonemap.may_match_project(proj) {
+                                        entity_project_seed_segs.push(seg.clone());
+                                    }
+                                }
+                                continue;
+                            } else if let Some(ref tid) = plan.hints.trace_id {
+                                if seg.zonemap.may_match_trace(tid) {
+                                    kept.push(seg.clone());
+                                }
+                                continue;
+                            } else {
+                                kept.push(seg.clone());
+                                continue;
+                            }
+                        }
                         let keep = if stmt_uses_bm25 || non_main_branch.is_some() {
                             true
                         } else if preserve_mixed_tenant_segs {
@@ -43432,8 +43821,16 @@ fn execute_select_leaf_inner(
                 {
                     if tid_set.is_empty() {
                         matching_segs.clear();
+                        entity_all_segs.clear();
+                        entity_project_seed_segs.clear();
                     } else if tid_set.len() <= 4096 {
                         matching_segs.retain(|seg| {
+                            tid_set.iter().any(|tid| seg.zonemap.may_match_trace(tid))
+                        });
+                        entity_all_segs.retain(|seg| {
+                            tid_set.iter().any(|tid| seg.zonemap.may_match_trace(tid))
+                        });
+                        entity_project_seed_segs.retain(|seg| {
                             tid_set.iter().any(|tid| seg.zonemap.may_match_trace(tid))
                         });
                     }
@@ -43503,17 +43900,74 @@ fn execute_select_leaf_inner(
                         matching_segs.retain(|seg| {
                             !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex)
                         });
+                        entity_all_segs.retain(|seg| {
+                            !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex)
+                        });
+                        entity_project_seed_segs.retain(|seg| {
+                            !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex)
+                        });
                     }
                     if let Some(max_lsn_inc) = qctx.max_lsn_inclusive {
                         matching_segs.retain(|seg| {
                             seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc
                         });
+                        entity_all_segs.retain(|seg| {
+                            seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc
+                        });
+                        entity_project_seed_segs.retain(|seg| {
+                            seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc
+                        });
                     }
-                    if qctx.min_lsn_exclusive.is_some() || qctx.max_lsn_inclusive.is_some() {
+                    if entity_two_step_project.is_some() {
+                        let cand_tids = collect_candidate_trace_ids(
+                            &entity_project_seed_segs,
+                            &memtable_snap,
+                            qctx,
+                        )?;
+                        if cand_tids.len() <= 4096 {
+                            matching_segs = entity_all_segs
+                                .into_iter()
+                                .filter(|seg| {
+                                    cand_tids.iter().any(|tid| seg.zonemap.may_match_trace(tid))
+                                })
+                                .collect();
+                        } else {
+                            matching_segs = entity_all_segs;
+                        }
+                        plan.segments_scanned = matching_segs.len();
+                        plan.segments_pruned =
+                            plan.segments_total.saturating_sub(matching_segs.len());
+                    } else if entity_row_project_expand
+                        || qctx.min_lsn_exclusive.is_some()
+                        || qctx.max_lsn_inclusive.is_some()
+                    {
                         plan.segments_scanned = matching_segs.len();
                         plan.segments_pruned =
                             plan.segments_total.saturating_sub(matching_segs.len());
                     }
+                } else if entity_two_step_project.is_some() {
+                    let cand_tids = collect_candidate_trace_ids(
+                        &entity_project_seed_segs,
+                        &memtable_snap,
+                        qctx,
+                    )?;
+                    if cand_tids.len() <= 4096 {
+                        matching_segs = entity_all_segs
+                            .into_iter()
+                            .filter(|seg| {
+                                cand_tids.iter().any(|tid| seg.zonemap.may_match_trace(tid))
+                            })
+                            .collect();
+                    } else {
+                        matching_segs = entity_all_segs;
+                    }
+                    plan.segments_scanned = matching_segs.len();
+                    plan.segments_pruned =
+                        plan.segments_total.saturating_sub(matching_segs.len());
+                } else if entity_row_project_expand {
+                    plan.segments_scanned = matching_segs.len();
+                    plan.segments_pruned =
+                        plan.segments_total.saturating_sub(matching_segs.len());
                 }
                 let raw_id_active =
                     raw_id_bloom_hit && confirm_raw_id_active(&matching_segs, &memtable_snap);
@@ -45758,13 +46212,32 @@ fn execute_select_leaf_inner(
                     promoted.sort_unstable();
                     promoted.dedup();
                 }
-                let rows = by_trace
-                    .into_iter()
-                    .map(|((tid, _disp), sps)| {
-                        let t_scores = scores_by_trace.get(&tid).map(|v| v.as_slice()).unwrap_or(&[]);
-                        trace_to_row(tid, sps, t_scores, &promoted)
-                    })
-                    .collect();
+                let row_promoted = if !crate::cluster::apply_level::legacy_entity_promoted_columns_active()
+                    && deferred_where.is_none()
+                {
+                    promoted_refs(
+                        &stmt,
+                        &stmt.from,
+                        stmt.from_raw_name.as_deref(),
+                        stmt.from_alias.as_deref(),
+                    )
+                } else {
+                    Vec::new()
+                };
+                let mut rows = Vec::with_capacity(by_trace.len());
+                for ((tid, _disp), sps) in by_trace {
+                    let t_scores = scores_by_trace.get(&tid).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let pmap = if !row_promoted.is_empty() {
+                        latest_promoted(&sps, &row_promoted, merkle_handle_opt.as_ref(), qctx)?
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let mut row = trace_to_row(tid, sps, t_scores, &promoted);
+                    if !pmap.is_empty() {
+                        row.insert(ROW_PROMOTED_ATTRS.into(), JsonValue::Object(pmap));
+                    }
+                    rows.push(row);
+                }
                 (cols, rows)
             }
             TableRef::Conversations => {
@@ -45795,10 +46268,31 @@ fn execute_select_leaf_inner(
                     "error_count".into(),
                     "avg_score".into(),
                 ];
-                let rows = by_conv
-                    .into_iter()
-                    .map(|(cid, sps)| conversation_to_row(cid, &sps, &scores_by_trace))
-                    .collect();
+                let row_promoted = if !crate::cluster::apply_level::legacy_entity_promoted_columns_active()
+                    && deferred_where.is_none()
+                {
+                    promoted_refs(
+                        &stmt,
+                        &stmt.from,
+                        stmt.from_raw_name.as_deref(),
+                        stmt.from_alias.as_deref(),
+                    )
+                } else {
+                    Vec::new()
+                };
+                let mut rows = Vec::with_capacity(by_conv.len());
+                for (cid, sps) in by_conv {
+                    let pmap = if !row_promoted.is_empty() {
+                        latest_promoted(&sps, &row_promoted, merkle_handle_opt.as_ref(), qctx)?
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let mut row = conversation_to_row(cid, &sps, &scores_by_trace);
+                    if !pmap.is_empty() {
+                        row.insert(ROW_PROMOTED_ATTRS.into(), JsonValue::Object(pmap));
+                    }
+                    rows.push(row);
+                }
                 (cols, rows)
             }
             TableRef::Users => {
@@ -45827,10 +46321,31 @@ fn execute_select_leaf_inner(
                     "pass_rate".into(),
                     "avg_score".into(),
                 ];
-                let rows = by_user
-                    .into_iter()
-                    .map(|(uid, sps)| user_to_row(uid, &sps, &scores_by_trace))
-                    .collect();
+                let row_promoted = if !crate::cluster::apply_level::legacy_entity_promoted_columns_active()
+                    && deferred_where.is_none()
+                {
+                    promoted_refs(
+                        &stmt,
+                        &stmt.from,
+                        stmt.from_raw_name.as_deref(),
+                        stmt.from_alias.as_deref(),
+                    )
+                } else {
+                    Vec::new()
+                };
+                let mut rows = Vec::with_capacity(by_user.len());
+                for (uid, sps) in by_user {
+                    let pmap = if !row_promoted.is_empty() {
+                        latest_promoted(&sps, &row_promoted, merkle_handle_opt.as_ref(), qctx)?
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let mut row = user_to_row(uid, &sps, &scores_by_trace);
+                    if !pmap.is_empty() {
+                        row.insert(ROW_PROMOTED_ATTRS.into(), JsonValue::Object(pmap));
+                    }
+                    rows.push(row);
+                }
                 (cols, rows)
             }
             TableRef::PromptCacheStats => {
@@ -49449,6 +49964,25 @@ fn execute_select_leaf_inner(
         }
     }
 
+    // Move virtual-entity promoted span attributes from their private carrier onto the row
+    // AFTER RLS policies have evaluated so policy checks remain identical.
+    let mut promoted_entity_keys: Vec<String> = Vec::new();
+    let legacy_entity_promoted =
+        crate::cluster::apply_level::legacy_entity_promoted_columns_active();
+    if !legacy_entity_promoted && deferred_where.is_none() {
+        let mut seen_pk: HashSet<String> = HashSet::new();
+        for r in &mut source_rows {
+            if let Some(JsonValue::Object(pmap)) = r.remove(ROW_PROMOTED_ATTRS) {
+                for (k, v) in pmap {
+                    if seen_pk.insert(k.clone()) {
+                        promoted_entity_keys.push(k.clone());
+                    }
+                    r.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+
     // Apply `from_alias` qualification (e.g. `s.trace_id`) while preserving bare column names.
     // P0-3: Whenever a `FROM` table or `WITH` CTE has `from_alias: None`, also register its bare
     // table/CTE name as a valid qualifier prefix whenever the statement has JOINs, correlated
@@ -49457,7 +49991,11 @@ fn execute_select_leaf_inner(
         || ctx.has_correlated_subqueries
         || {
             let mut refs = Vec::new();
-            collect_col_refs_deep_select(&stmt, &mut refs);
+            if !legacy_entity_promoted {
+                collect_col_refs_for_promoted_select(&stmt, &mut refs);
+            } else {
+                collect_col_refs_deep_select(&stmt, &mut refs);
+            }
             refs.iter().any(|c| c.contains('.'))
         };
     let effective_from_alias: Option<String> = stmt
@@ -49519,6 +50057,41 @@ fn execute_select_leaf_inner(
         && let Some(left_where) = extract_alias_only_where(stmt.where_clause.as_ref(), l_alias)
     {
         source_rows.retain(|row| eval_bool(&left_where, row, &ctx));
+    }
+
+    // Remove bare promoted keys from virtual entity FROM rows AFTER the left-only WHERE
+    // prefilter (which strips `l_alias.` to bare column names) and BEFORE JOIN execution when
+    // joins are present (except USING keys) or a SELECT alias takes that name from other columns;
+    // qualified `alias.key` stays intact, and missing bare keys are filled back after the join
+    // loop if no joined table owns them.
+    let mut deferred_promoted_bare: Vec<(String, String)> = Vec::new();
+    if !legacy_entity_promoted && deferred_where.is_none() && !promoted_entity_keys.is_empty() {
+        let has_joins = !stmt.joins.is_empty();
+        for k in &promoted_entity_keys {
+            let is_using_key = stmt
+                .joins
+                .iter()
+                .any(|jc| jc.using_cols.iter().any(|u| u.eq_ignore_ascii_case(k)));
+            let shadowed_by_alias = select_alias_shadows_promoted(
+                &stmt,
+                k,
+                &stmt.from,
+                stmt.from_raw_name.as_deref(),
+                stmt.from_alias.as_deref(),
+            );
+            if (has_joins && !is_using_key) || shadowed_by_alias {
+                for r in &mut source_rows {
+                    r.remove(k.as_str());
+                }
+                if has_joins
+                    && !is_using_key
+                    && !shadowed_by_alias
+                    && let Some(ref alias) = effective_from_alias
+                {
+                    deferred_promoted_bare.push((alias.clone(), k.clone()));
+                }
+            }
+        }
     }
 
     // Cost-Based Multi-Table INNER JOIN Reordering (DPccp <= 12 tables, greedy fallback > 12)
@@ -50183,7 +50756,15 @@ fn execute_select_leaf_inner(
         }
 
         // 1. Projection pushdown: request ONLY columns referenced on `jc.alias` instead of `*`!
-        let pushed_projections: Vec<SelectItem> = if !jc.using_cols.is_empty() {
+        let is_virtual_entity_join = matches!(
+            jc.table,
+            TableRef::Traces
+                | TableRef::ExperimentNamed { .. }
+                | TableRef::Conversations
+                | TableRef::Users
+        );
+        let mut r_extra_promoted: Vec<String> = Vec::new();
+        let mut pushed_projections: Vec<SelectItem> = if !jc.using_cols.is_empty() {
             vec![SelectItem::Wildcard]
         } else {
             jc.alias
@@ -50200,6 +50781,38 @@ fn execute_select_leaf_inner(
                 })
                 .unwrap_or_else(|| vec![SelectItem::Wildcard])
         };
+        let is_span_join = matches!(jc.table, TableRef::Spans);
+        if !legacy_entity_promoted
+            && (is_virtual_entity_join || is_span_join)
+            && jc.column_aliases.is_empty()
+            && pushed_projections.len() == 1
+            && matches!(pushed_projections[0], SelectItem::Wildcard)
+        {
+            let span_star_cols: Option<Vec<String>> = if is_span_join {
+                let exts = db.builtin_table_extensions("spans");
+                Some(builtin_wildcard_columns("spans", &exts))
+            } else {
+                None
+            };
+            for k in promoted_refs(
+                &stmt,
+                &jc.table,
+                jc.table_raw_name.as_deref(),
+                jc.alias.as_deref(),
+            ) {
+                if span_star_cols
+                    .as_ref()
+                    .is_some_and(|cols| cols.iter().any(|c| c.eq_ignore_ascii_case(&k)))
+                {
+                    continue;
+                }
+                pushed_projections.push(SelectItem::Expr {
+                    expr: Expr::Column(k.clone()),
+                    alias: None,
+                });
+                r_extra_promoted.push(k);
+            }
+        }
 
         // 2. Right-side WHERE predicate pushdown (INNER JOIN) + Trace/ID Semi-Join pushdown!
         let mut right_where_conjuncts: Vec<Expr> = Vec::new();
@@ -50461,8 +51074,35 @@ fn execute_select_leaf_inner(
                 m
             })
             .collect();
+        let r_cols_for_star: Vec<String> = if r_extra_promoted.is_empty() {
+            r_cols.clone()
+        } else {
+            r_cols
+                .iter()
+                .filter(|c| !r_extra_promoted.iter().any(|p| p.eq_ignore_ascii_case(c)))
+                .cloned()
+                .collect()
+        };
+        let r_strip_promoted: Vec<String> = if !legacy_entity_promoted && is_virtual_entity_join {
+            r_cols
+                .iter()
+                .filter(|c| {
+                    is_promoted_span_attr(c)
+                        && !c.contains('.')
+                        && !jc.using_cols.iter().any(|u| u.eq_ignore_ascii_case(c))
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let bare_present_before: HashSet<String> = r_strip_promoted
+            .iter()
+            .filter(|k| source_rows.iter().any(|r| r.contains_key(k.as_str())))
+            .cloned()
+            .collect();
         let l_pad_cols = default_cols.clone();
-        merge_join_default_cols(&mut default_cols, &r_cols, jc);
+        merge_join_default_cols(&mut default_cols, &r_cols_for_star, jc);
         source_rows = execute_join(
             source_rows,
             r_rows,
@@ -50473,6 +51113,51 @@ fn execute_select_leaf_inner(
             effective_from_alias.as_deref(),
             &r_cols,
         )?;
+        if !r_strip_promoted.is_empty() {
+            let eff_r_alias: Option<String> = jc.alias.clone().or_else(|| {
+                jc.table_raw_name
+                    .as_deref()
+                    .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("__dual__"))
+                    .map(|name| implicit_alias(name).to_string())
+                    .or_else(|| {
+                        let rn = table_ref_name_lower(&jc.table);
+                        (!rn.is_empty() && rn != "__dual__" && !rn.starts_with("__subq_"))
+                            .then_some(rn)
+                    })
+            });
+            for k in &r_strip_promoted {
+                if !bare_present_before.contains(k) {
+                    for r in &mut source_rows {
+                        r.remove(k.as_str());
+                    }
+                    if let Some(ref ral) = eff_r_alias {
+                        deferred_promoted_bare.push((ral.clone(), k.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    if !legacy_entity_promoted && !deferred_promoted_bare.is_empty() {
+        for (qual, bare) in &deferred_promoted_bare {
+            if select_alias_shadows_promoted(
+                &stmt,
+                bare,
+                &stmt.from,
+                stmt.from_raw_name.as_deref(),
+                stmt.from_alias.as_deref(),
+            ) {
+                continue;
+            }
+            let qk = format!("{qual}.{bare}");
+            for r in &mut source_rows {
+                if !r.contains_key(bare.as_str())
+                    && let Some(val) = r.get(qk.as_str()).cloned()
+                {
+                    r.insert(bare.clone(), val);
+                }
+            }
+        }
     }
 
     // ClickHouse `[LEFT] ARRAY JOIN <expr> [AS <alias>]` clause row expansion!
@@ -50560,7 +51245,7 @@ fn qualify_source_row(row: &mut RowMap, alias: &str) {
         .or_else(|| alias.strip_prefix("INFORMATION_SCHEMA."));
     let pairs: Vec<_> = row
         .iter()
-        .filter(|(k, _)| k.as_str() != similarity::ROW_SCORES)
+        .filter(|(k, _)| k.as_str() != similarity::ROW_SCORES && k.as_str() != ROW_PROMOTED_ATTRS)
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     for (k, v) in pairs {
@@ -116320,6 +117005,18 @@ fn try_vectorized_entity_rollup(
     if heavy {
         return Ok(None);
     }
+    if !crate::cluster::apply_level::legacy_entity_promoted_columns_active() {
+        for pk in promoted_refs(
+            stmt,
+            &stmt.from,
+            stmt.from_raw_name.as_deref(),
+            stmt.from_alias.as_deref(),
+        ) {
+            if !needed_attrs.contains(&pk) {
+                needed_attrs.push(pk);
+            }
+        }
+    }
 
     // Collect direct table-level RLS policies (`ON traces/users/conversations`) early and ensure
     // any attribute `filter_column` keys they reference are populated in `needed_attrs` (Finding #4)!
@@ -118022,15 +118719,33 @@ fn try_vectorized_entity_rollup(
         });
     }
 
-    if let Some(ref alias) = stmt.from_alias {
-        for r in &mut source_rows {
-            let pairs: Vec<(String, JsonValue)> = r
-                .iter()
-                .map(|(k, v)| (format!("{alias}.{k}"), v.clone()))
-                .collect();
-            for (k, v) in pairs {
-                r.entry(k).or_insert(v);
+    let effective_rollup_alias: Option<String> = stmt
+        .from_alias
+        .as_deref()
+        .or_else(|| {
+            if crate::cluster::apply_level::legacy_entity_promoted_columns_active() {
+                return None;
             }
+            let mut refs = Vec::new();
+            collect_col_refs_for_promoted_select(stmt, &mut refs);
+            if !refs.iter().any(|c| c.contains('.')) {
+                return None;
+            }
+            stmt.from_raw_name
+                .as_deref()
+                .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("__dual__"))
+                .map(implicit_alias)
+                .or_else(|| {
+                    (!table_name_lower.is_empty()
+                        && table_name_lower != "__dual__"
+                        && !table_name_lower.starts_with("__subq_"))
+                        .then_some(table_name_lower)
+                })
+        })
+        .map(str::to_string);
+    if let Some(ref alias) = effective_rollup_alias {
+        for r in &mut source_rows {
+            qualify_source_row(r, alias);
         }
     }
 
@@ -125958,17 +126673,30 @@ pub fn extract_shuffle_table_rows_with_exclude(
             parse_shuffle_table_ref(bare)
         }
     };
+    let allow_promoted = matches!(
+        tref,
+        TableRef::Spans | TableRef::Traces | TableRef::ExperimentNamed { .. }
+    );
     let projections: Vec<SelectItem> = match (shuffle_known_table_cols(&tref), requested_cols) {
         (Some(known), Some(req)) if !req.is_empty() => {
             let mut matched: Vec<SelectItem> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
             for rc in req {
                 let rl = rc.to_ascii_lowercase();
-                if let Some(&kcol) = known.iter().find(|&&k| k.eq_ignore_ascii_case(&rl))
-                    && seen.insert(kcol.to_string())
+                if let Some(&kcol) = known.iter().find(|&&k| k.eq_ignore_ascii_case(&rl)) {
+                    if seen.insert(kcol.to_string()) {
+                        matched.push(SelectItem::Expr {
+                            expr: Expr::Column(kcol.to_string()),
+                            alias: None,
+                        });
+                    }
+                } else if allow_promoted
+                    && !rl.contains('.')
+                    && is_promoted_span_attr(&rl)
+                    && seen.insert(rl.clone())
                 {
                     matched.push(SelectItem::Expr {
-                        expr: Expr::Column(kcol.to_string()),
+                        expr: Expr::Column(rl),
                         alias: None,
                     });
                 }

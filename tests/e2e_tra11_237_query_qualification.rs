@@ -268,3 +268,131 @@ fn tra11_visible_lww_child_can_match_an_earlier_trace_start() {
         }
     });
 }
+
+
+#[test]
+fn traces_join_promoted() {
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+
+    database(|db| {
+        let seed_trace = |trace_byte: u8, proj: Option<&str>, root_svc: Option<&str>, child_svc: Option<&str>, score_name: &str| -> TraceId {
+            let mut root = span(u64::from(trace_byte) * 10 + 1, trace_byte);
+            let mut child = span(u64::from(trace_byte) * 10 + 2, trace_byte);
+            child.parent_span_id = Some(root.span_id);
+            if let Some(p) = proj {
+                root.attributes.insert("project_id".into(), JsonValue::String(p.into()));
+                child.attributes.insert("project_id".into(), JsonValue::String(p.into()));
+            }
+            if let Some(s) = root_svc {
+                root.attributes.insert("service_name".into(), JsonValue::String(s.into()));
+            }
+            if let Some(s) = child_svc {
+                child.attributes.insert("service_name".into(), JsonValue::String(s.into()));
+            }
+            let tid = root.trace_id;
+            db.ingest_spans(vec![root, child]).unwrap();
+            db.put_score(EvalScore {
+                score_id: format!("sc_{trace_byte}"),
+                trace_id: tid,
+                span_id: None,
+                name: score_name.into(),
+                value_num: Some(0.9),
+                value_bool: Some(true),
+                value_cat: None,
+                source: ScoreSource::LlmJudge,
+                evaluator_version: "v1".into(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: START,
+                version_ns: START,
+            })
+            .unwrap();
+            tid
+        };
+
+        let tid_p = seed_trace(1, Some("p"), Some("svc_root_p"), Some("svc_child_p"), "score_p");
+        let _tid_q = seed_trace(2, Some("q"), Some("svc_root_q"), Some("svc_child_q"), "score_q");
+        let _tid_none = seed_trace(3, None, None, None, "score_none");
+        db.flush().unwrap();
+
+        let p_hex = tid_p.to_hex();
+
+        // Traces on LEFT of scores: both SELECT * and named columns.
+        let r_left_star = db
+            .query("SELECT * FROM traces t JOIN scores sc ON t.trace_id = sc.trace_id WHERE t.project_id = 'p'")
+            .unwrap();
+        assert_eq!(r_left_star.rows.len(), 1, "traces left SELECT * WHERE t.project_id = 'p'");
+        assert_eq!(r_left_star.rows[0][0].as_str(), Some(p_hex.as_str()));
+
+        let r_left_unaliased = db
+            .query("SELECT * FROM traces JOIN scores sc ON traces.trace_id = sc.trace_id WHERE traces.project_id = 'p'")
+            .unwrap();
+        assert_eq!(r_left_unaliased.rows.len(), 1, "traces left unaliased WHERE traces.project_id = 'p'");
+        assert_eq!(r_left_unaliased.rows[0][0].as_str(), Some(p_hex.as_str()));
+
+        let r_left_named = rows(
+            db,
+            "SELECT t.trace_id, sc.name FROM traces t JOIN scores sc ON t.trace_id = sc.trace_id WHERE t.project_id = 'p'",
+        );
+        assert_eq!(
+            r_left_named,
+            vec![vec![
+                JsonValue::String(p_hex.clone()),
+                JsonValue::String("score_p".into()),
+            ]]
+        );
+
+        // Traces on RIGHT of scores: both SELECT * and named columns, aliased and unaliased.
+        let r_right_star = db
+            .query("SELECT * FROM scores sc JOIN traces t ON sc.trace_id = t.trace_id WHERE t.project_id = 'p'")
+            .unwrap();
+        assert_eq!(r_right_star.rows.len(), 1, "traces right SELECT * WHERE t.project_id = 'p'");
+        assert!(
+            !r_right_star.columns.iter().any(|c| c == "service_name"),
+            "right join wildcard must not add promoted columns to SELECT *"
+        );
+
+        let r_right_named = rows(
+            db,
+            "SELECT sc.name, t.trace_id FROM scores sc JOIN traces t ON sc.trace_id = t.trace_id WHERE t.project_id = 'p'",
+        );
+        assert_eq!(
+            r_right_named,
+            vec![vec![
+                JsonValue::String("score_p".into()),
+                JsonValue::String(p_hex.clone()),
+            ]]
+        );
+
+        let r_right_unaliased = db
+            .query("SELECT * FROM scores sc JOIN traces ON sc.trace_id = traces.trace_id WHERE traces.project_id = 'p'")
+            .unwrap();
+        assert_eq!(r_right_unaliased.rows.len(), 1, "traces right unaliased WHERE traces.project_id = 'p'");
+
+        // Unqualified promoted key present only on traces resolves after join loop.
+        let r_unqual_trace_only = rows(
+            db,
+            "SELECT sc.name FROM scores sc JOIN traces t ON sc.trace_id = t.trace_id WHERE service_name = 'svc_child_p'",
+        );
+        assert_eq!(
+            r_unqual_trace_only,
+            vec![vec![JsonValue::String("score_p".into())]]
+        );
+
+        // Control: scores JOIN traces JOIN spans with unqualified `service_name` MUST still read
+        // from `spans` (root span has 'svc_root_p', whereas trace rollup has latest 'svc_child_p').
+        let r_ctrl = rows(
+            db,
+            "SELECT sp.name, service_name FROM scores sc JOIN traces t ON sc.trace_id = t.trace_id JOIN spans sp ON sc.trace_id = sp.trace_id WHERE service_name = 'svc_root_p'",
+        );
+        assert_eq!(
+            r_ctrl,
+            vec![vec![
+                JsonValue::String("step11".into()),
+                JsonValue::String("svc_root_p".into()),
+            ]],
+            "control: unqualified service_name in scores JOIN traces JOIN spans must read spans"
+        );
+    });
+}

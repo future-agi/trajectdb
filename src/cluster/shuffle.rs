@@ -2174,19 +2174,30 @@ fn collect_expr_attr_keys(expr: &Expr, out: &mut Vec<String>) {
             }
         }
         Expr::Column(c) => {
-            let cl = c.to_ascii_lowercase();
-            if matches!(
-                cl.as_str(),
-                "project_id"
-                    | "org_id"
-                    | "workspace_id"
-                    | "environment"
-                    | "prompt_name"
-                    | "prompt_version"
-                    | "trace_name"
-            ) && !out.contains(&cl)
-            {
-                out.push(cl);
+            let is_attr_dot = c
+                .split_once('.')
+                .is_some_and(|(pfx, _)| pfx.eq_ignore_ascii_case("attributes"));
+            if !is_attr_dot {
+                let bare = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
+                if matches!(
+                    bare.as_str(),
+                    "project_id"
+                        | "org_id"
+                        | "workspace_id"
+                        | "service_name"
+                        | "environment"
+                        | "prompt_name"
+                        | "prompt_version"
+                        | "trace_name"
+                        | "ttft_ms"
+                        | "guardrail_triggered"
+                        | "guardrail_policy"
+                        | "cache_hit"
+                        | "fallback_used"
+                ) && !out.contains(&bare)
+                {
+                    out.push(bare);
+                }
             }
         }
         Expr::Binary { left, right, .. } => {
@@ -2242,6 +2253,20 @@ fn collect_stmt_attr_keys(stmt: &SelectStmt, out: &mut Vec<String>) {
     if let Some(ref w) = stmt.where_clause {
         collect_expr_attr_keys(w, out);
     }
+    for jc in &stmt.joins {
+        if let Some(ref on) = jc.on {
+            collect_expr_attr_keys(on, out);
+        }
+        for u in &jc.using_cols {
+            collect_expr_attr_keys(&Expr::Column(u.clone()), out);
+        }
+    }
+    for aj in &stmt.array_joins {
+        collect_expr_attr_keys(&aj.expr, out);
+    }
+    for g in &stmt.group_by {
+        collect_expr_attr_keys(&Expr::Column(g.clone()), out);
+    }
     for ge in &stmt.group_by_exprs {
         collect_expr_attr_keys(ge, out);
     }
@@ -2250,6 +2275,13 @@ fn collect_stmt_attr_keys(stmt: &SelectStmt, out: &mut Vec<String>) {
     }
     for ob in &stmt.order_by {
         if let Some(ref e) = ob.expr {
+            collect_expr_attr_keys(e, out);
+        } else if !ob.column.is_empty() {
+            collect_expr_attr_keys(&Expr::Column(ob.column.clone()), out);
+        }
+    }
+    if let Some((_, ref by_exprs)) = stmt.limit_by {
+        for e in by_exprs {
             collect_expr_attr_keys(e, out);
         }
     }

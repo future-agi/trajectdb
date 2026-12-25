@@ -2841,3 +2841,178 @@ fn http_shard_rebalance_export_import_handles_level1_target_and_skewed_clear_epo
 
     drop(db_src);
 }
+
+
+#[test]
+fn replicated_delete_by_trace_project() {
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::Barrier;
+    use trajectdb::cluster::apply_level::{
+        encode_apply_level_state, ApplyLevelScope, APPLY_LEVEL_STATE_FILE,
+        LEVEL_ENTITY_PROMOTED_COLUMNS,
+    };
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+
+    let t0 = now_unix_nanos().saturating_sub(10_000_000_000);
+
+    for (level, expected_remaining) in [(1u32, 3i64), (2u32, 3i64), (LEVEL_ENTITY_PROMOTED_COLUMNS, 2i64)] {
+        let dir = TempDirGuard::new(&format!("repl_del_trace_proj_l{level}"));
+        let db_dir = dir.0.join("db");
+        let rdir = dir.0.join("raft");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+        let shard_dir = rdir.join("multi_raft").join("shard_0");
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        std::fs::write(
+            shard_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(level),
+        )
+        .unwrap();
+
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &rdir,
+            db.clone(),
+        );
+        cfg.apply_level_max_override = Some(level);
+        cfg.preserve_downgrade = false;
+        let group = ShardRaftGroup::open(cfg).unwrap();
+        assert!(group.trigger_election().unwrap().is_none());
+
+        let propose = |cmd: MultiRaftCmd| {
+            let (idx, term, n) = group
+                .propose_cmd_local(cmd, None)
+                .unwrap()
+                .expect("leader must accept proposal");
+            group
+                .wait_for_commit(idx, term, n, Duration::from_secs(10))
+                .unwrap();
+        };
+
+        let seed_pair = |proj: Option<&str>, offset: u64| -> (TraceId, Vec<Span>) {
+            let tid = TraceId::new_random();
+            let root_sid = SpanId::new_random();
+            let child_sid = SpanId::new_random();
+            let mut root = mk_span(tid, 0, t0 + offset, SpanKind::Agent);
+            root.span_id = root_sid;
+            root.end_ns = t0 + offset + 1_000;
+            let mut child = mk_span(tid, 1, t0 + offset + 2_000, SpanKind::Llm);
+            child.span_id = child_sid;
+            child.parent_span_id = Some(root_sid);
+            child.end_ns = t0 + offset + 3_000;
+            if let Some(p) = proj {
+                root.attributes.insert("project_id".into(), JsonValue::String(p.into()));
+                child.attributes.insert("project_id".into(), JsonValue::String(p.into()));
+            }
+            (tid, vec![root, child])
+        };
+
+        let (tid_p, sp_p) = seed_pair(Some("p"), 0);
+        let (tid_q, sp_q) = seed_pair(Some("q"), 10_000);
+        let (tid_none, sp_none) = seed_pair(None, 20_000);
+        let mut all_spans = Vec::new();
+        all_spans.extend(sp_p);
+        all_spans.extend(sp_q);
+        all_spans.extend(sp_none);
+        propose(MultiRaftCmd::from_spans(0, &all_spans));
+        db.flush().unwrap();
+
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            "CREATE TABLE del_targets (tid String) ENGINE = MergeTree ORDER BY tid".into(),
+            None,
+        ));
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            format!(
+                "INSERT INTO del_targets VALUES ('{}'), ('{}'), ('{}')",
+                tid_p.to_hex(),
+                tid_q.to_hex(),
+                tid_none.to_hex()
+            ),
+            None,
+        ));
+
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            "DELETE FROM del_targets WHERE tid IN (SELECT trace_id FROM traces WHERE project_id = 'p' AND max_depth >= 1)".into(),
+            None,
+        ));
+
+        assert_eq!(
+            query_count(&db, "SELECT count() FROM del_targets"),
+            expected_remaining,
+            "apply level {level}: DELETE by traces project_id + max_depth must leave {expected_remaining} rows"
+        );
+        if level >= LEVEL_ENTITY_PROMOTED_COLUMNS {
+            assert_eq!(
+                query_count(
+                    &db,
+                    &format!("SELECT count() FROM del_targets WHERE tid = '{}'", tid_p.to_hex())
+                ),
+                0,
+                "apply level {level} must delete trace p"
+            );
+        }
+
+        // Pool-worker gate parity: executing the exact same trace query on a ScopedWorkerPool
+        // helper thread under ApplyLevelScope(level) must match level 1/2 (0 rows) vs level 3 (1 row).
+        let caller_tid = std::thread::current().id();
+        let worker_checked = AtomicBool::new(false);
+        {
+            let _scope = ApplyLevelScope::enter(level);
+            let barrier = Barrier::new(2);
+            trajectdb::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                let cnt = query_count(
+                    &db,
+                    "SELECT count() FROM traces WHERE project_id = 'p' AND max_depth >= 1",
+                );
+                let expected_cnt = if level < LEVEL_ENTITY_PROMOTED_COLUMNS { 0 } else { 1 };
+                assert_eq!(
+                    cnt, expected_cnt,
+                    "pool worker at apply level {level} must see {expected_cnt} matching traces"
+                );
+                if std::thread::current().id() != caller_tid {
+                    worker_checked.store(true, AtomicOrdering::SeqCst);
+                }
+            });
+        }
+        assert!(
+            worker_checked.load(AtomicOrdering::SeqCst),
+            "pool-worker gate check must execute on a ScopedWorkerPool helper thread"
+        );
+    }
+
+    // Standalone single-node migration outside Multi-Raft uses level-3 semantics.
+    let dir = TempDirGuard::new("standalone_mig_trace_proj");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let tid_p = TraceId::new_random();
+    let root_sid = SpanId::new_random();
+    let child_sid = SpanId::new_random();
+    let mut root = mk_span(tid_p, 0, t0, SpanKind::Agent);
+    root.span_id = root_sid;
+    root.attributes.insert("project_id".into(), JsonValue::String("p".into()));
+    let mut child = mk_span(tid_p, 1, t0 + 1_000, SpanKind::Llm);
+    child.span_id = child_sid;
+    child.parent_span_id = Some(root_sid);
+    child.attributes.insert("project_id".into(), JsonValue::String("p".into()));
+    db.ingest_spans(vec![root, child]).unwrap();
+    db.query("CREATE TABLE mig_targets (tid String) ENGINE = MergeTree ORDER BY tid").unwrap();
+    db.query(&format!("INSERT INTO mig_targets VALUES ('{}')", tid_p.to_hex())).unwrap();
+    let mig_dir = dir.0.join("migs");
+    std::fs::create_dir_all(&mig_dir).unwrap();
+    std::fs::write(
+        mig_dir.join("001_delete_by_trace_project.sql"),
+        "DELETE FROM mig_targets WHERE tid IN (SELECT trace_id FROM traces WHERE project_id = 'p' AND max_depth >= 1);",
+    )
+    .unwrap();
+    db.apply_migrations_dir(&mig_dir, None).unwrap();
+    assert_eq!(
+        query_count(&db, "SELECT count() FROM mig_targets"),
+        0,
+        "standalone migration outside Multi-Raft must use level-3 entity promoted column semantics"
+    );
+}
