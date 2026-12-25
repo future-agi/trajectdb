@@ -1900,3 +1900,441 @@ fn test_07_wave3_tdv_export_pagination_cold_tape_archival_and_catalog_masking() 
 
     let _ = fs::remove_dir_all(&base);
 }
+
+
+// ── Cross-shard JOIN full column & alias coverage tests ──────────────────────────────────────
+
+struct TwoShardJoinFixture {
+    base: PathBuf,
+    dbs: Vec<Arc<TrajectDb>>,
+    servers: Vec<trajectdb::server::http::ServerHandle>,
+    coord: Option<trajectdb::cluster::coordinator::CoordinatorHandle>,
+    coord_addr: String,
+    tid1: TraceId,
+    sid1: SpanId,
+}
+
+impl Drop for TwoShardJoinFixture {
+    fn drop(&mut self) {
+        if let Some(c) = self.coord.take() {
+            c.stop();
+        }
+        for s in self.servers.drain(..) {
+            s.stop();
+        }
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn join_cell<'a>(cols: &[String], row: &'a JsonValue, idx: usize) -> &'a JsonValue {
+    match row {
+        JsonValue::Object(map) => cols
+            .get(idx)
+            .and_then(|c| map.get(c))
+            .unwrap_or(&JsonValue::Null),
+        _ => panic!("expected object row, got {row:?}"),
+    }
+}
+
+fn setup_two_shard_join_fixture(name: &str, api_keys: &[&str]) -> TwoShardJoinFixture {
+    let base = make_temp_dir(name);
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    let mut ring = ConsistentHashRing::new(64);
+    for sid in 0..2u32 {
+        let mut cfg = DbConfig::new(base.join(format!("shard_{sid}")));
+        cfg.node_id = format!("shard-{sid}");
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(cfg).expect("open shard db"));
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).expect("spawn shard http");
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        dbs.push(db);
+        servers.push(srv);
+    }
+
+    let mut coord_cfg = CoordinatorConfig::new("127.0.0.1:0");
+    if !api_keys.is_empty() {
+        let keys: Vec<String> = api_keys.iter().map(|s| (*s).to_string()).collect();
+        coord_cfg = coord_cfg.with_api_keys(&keys);
+    }
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coordinator");
+
+    let tid1 = TraceId::new_random();
+    let sid1 = SpanId::new_random();
+    let mut attrs = BTreeMap::new();
+    attrs.insert("input".into(), JsonValue::String("hello".into()));
+    attrs.insert("service_name".into(), JsonValue::String("api".into()));
+    attrs.insert("plan".into(), JsonValue::String("pro".into()));
+    attrs.insert("project_id".into(), JsonValue::String("p1".into()));
+
+    dbs[0]
+        .ingest_span(Span {
+            trace_id: tid1,
+            span_id: sid1,
+            name: "op1".into(),
+            kind: SpanKind::Llm,
+            model: "m1".into(),
+            user_id: "u1".into(),
+            start_ns: 1_000_000_000,
+            end_ns: 3_000_000_000,
+            status: SpanStatus::Ok,
+            embedding: Some(vec![0.5, 0.25]),
+            attributes: attrs,
+            ..Span::default()
+        })
+        .unwrap();
+    dbs[0].flush().unwrap();
+
+    let mut mem_attrs = BTreeMap::new();
+    mem_attrs.insert("project_id".into(), JsonValue::String("p1".into()));
+    dbs[1]
+        .put_memory(MemoryRecord {
+            memory_id: "mem_u1".into(),
+            tier: MemoryTier::Episodic,
+            user_id: "u1".into(),
+            agent_name: "agent1".into(),
+            conversation_id: "conv1".into(),
+            content: "remembered".into(),
+            edges: Vec::new(),
+            salience: 0.8,
+            confidence: 0.9,
+            source_trace_id: Some(tid1),
+            source_span_id: Some(sid1),
+            valid_from_ns: 1_000_000_000,
+            valid_until_ns: None,
+            recorded_ns: 1_000_000_000,
+            superseded_by: None,
+            tags: Vec::new(),
+            attributes: mem_attrs,
+        })
+        .unwrap();
+    dbs[1].flush().unwrap();
+
+    let coord_addr = coord.addr.clone();
+    TwoShardJoinFixture {
+        base,
+        dbs,
+        servers,
+        coord: Some(coord),
+        coord_addr,
+        tid1,
+        sid1,
+    }
+}
+
+fn coord_sql(addr: &str, sql: &str, headers: &[(&str, &str)]) -> (Vec<String>, Vec<JsonValue>) {
+    let mut req_obj = BTreeMap::new();
+    req_obj.insert("query".into(), JsonValue::String(sql.to_string()));
+    let body = JsonValue::Object(req_obj).to_canonical_string().into_bytes();
+    let (st, resp) = http_call_headers(addr, "POST", "/api/v1/query", headers, Some(&body));
+    assert_eq!(
+        st,
+        200,
+        "coordinator SQL failed ({st}) for `{sql}`: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    let doc = json::parse(std::str::from_utf8(&resp).unwrap()).unwrap();
+    extract_cols_rows(&doc)
+}
+
+#[test]
+fn cluster_join_span_columns() {
+    let fx = setup_two_shard_join_fixture("join_span_cols", &[]);
+    let (cols, rows) = coord_sql(
+        &fx.coord_addr,
+        "SELECT s.input_text, s.start_time, s.latency_ms, s.service_name, s.embedding FROM spans s JOIN memories m ON s.user_id = m.user_id",
+        &[],
+    );
+    assert_eq!(rows.len(), 1, "expected 1 joined row, got {rows:?}");
+    assert_eq!(join_cell(&cols, &rows[0], 0), &JsonValue::String("hello".into()));
+    assert_eq!(join_cell(&cols, &rows[0], 1), &JsonValue::Int(1_000_000_000));
+    assert_eq!(
+        join_cell(&cols, &rows[0], 2).as_f64(),
+        Some(2000.0),
+        "expected latency_ms = 2000, got {:?}",
+        join_cell(&cols, &rows[0], 2)
+    );
+    assert_eq!(join_cell(&cols, &rows[0], 3), &JsonValue::String("api".into()));
+    assert_eq!(
+        join_cell(&cols, &rows[0], 4),
+        &JsonValue::Array(vec![JsonValue::Float(0.5), JsonValue::Float(0.25)])
+    );
+
+    let (cols2, rows2) = coord_sql(
+        &fx.coord_addr,
+        "SELECT s.span_id FROM spans s JOIN memories m ON s.user_id = m.user_id WHERE s.latency_ms > 1000",
+        &[],
+    );
+    assert_eq!(rows2.len(), 1, "WHERE s.latency_ms > 1000 must return 1 row");
+    assert_eq!(
+        join_cell(&cols2, &rows2[0], 0),
+        &JsonValue::String(fx.sid1.to_hex())
+    );
+
+    // Non-aggregated spans JOIN scores over 2 shards must also preserve aliases & input_text.
+    fx.dbs[1]
+        .put_score(EvalScore {
+            score_id: "sc_join_1".into(),
+            trace_id: fx.tid1,
+            span_id: Some(fx.sid1),
+            name: "accuracy".into(),
+            value_num: Some(0.875),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: String::new(),
+            created_ns: 1_000_000_000,
+            version_ns: 1_000_000_000,
+        })
+        .unwrap();
+    fx.dbs[1].flush().unwrap();
+
+    let (cols3, rows3) = coord_sql(
+        &fx.coord_addr,
+        "SELECT s.span_id, s.start_time, s.latency_ms, s.input_text, sc.score FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id",
+        &[],
+    );
+    assert_eq!(rows3.len(), 1, "spans JOIN scores must return 1 row");
+    assert_eq!(join_cell(&cols3, &rows3[0], 0), &JsonValue::String(fx.sid1.to_hex()));
+    assert_eq!(join_cell(&cols3, &rows3[0], 1), &JsonValue::Int(1_000_000_000));
+    assert_eq!(join_cell(&cols3, &rows3[0], 2).as_f64(), Some(2000.0));
+    assert_eq!(join_cell(&cols3, &rows3[0], 3), &JsonValue::String("hello".into()));
+    assert_eq!(join_cell(&cols3, &rows3[0], 4).as_f64(), Some(0.875));
+
+    let (cols4, rows4) = coord_sql(
+        &fx.coord_addr,
+        "SELECT s.span_id, s.start_time, s.latency_ms, s.input_text, sc.score FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id WHERE s.latency_ms > 0",
+        &[],
+    );
+    assert_eq!(rows4.len(), 1, "spans JOIN scores WHERE s.latency_ms > 0 must return 1 row");
+    assert_eq!(join_cell(&cols4, &rows4[0], 0), &JsonValue::String(fx.sid1.to_hex()));
+    assert_eq!(join_cell(&cols4, &rows4[0], 3), &JsonValue::String("hello".into()));
+    assert_eq!(join_cell(&cols4, &rows4[0], 4).as_f64(), Some(0.875));
+}
+
+#[test]
+fn cluster_join_added_column() {
+    let fx = setup_two_shard_join_fixture("join_added_col", &[]);
+    for db in &fx.dbs {
+        db.query("ALTER TABLE spans ADD COLUMN cc Int64 DEFAULT 7")
+            .unwrap();
+    }
+    let (cols, rows) = coord_sql(
+        &fx.coord_addr,
+        "SELECT s.cc FROM spans s JOIN memories m ON s.user_id = m.user_id",
+        &[],
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(join_cell(&cols, &rows[0], 0), &JsonValue::Int(7));
+}
+
+#[test]
+fn cluster_join_traces_columns() {
+    let fx = setup_two_shard_join_fixture("join_traces_cols", &[]);
+    let (cols1, rows1) = coord_sql(
+        &fx.coord_addr,
+        "SELECT t.project_id, t.critical_path_ms FROM traces t JOIN memories m ON t.user_id = m.user_id WHERE t.attributes->'plan' = 'pro'",
+        &[],
+    );
+    assert_eq!(rows1.len(), 1, "expected 1 trace row matching attributes->plan = pro");
+    assert_eq!(join_cell(&cols1, &rows1[0], 0), &JsonValue::String("p1".into()));
+    assert_eq!(join_cell(&cols1, &rows1[0], 1).as_f64(), Some(2000.0));
+
+    let (cols2, rows2) = coord_sql(
+        &fx.coord_addr,
+        "SELECT t.project_id, t.max_depth FROM traces t JOIN memories m ON t.user_id = m.user_id",
+        &[],
+    );
+    assert_eq!(rows2.len(), 1);
+    assert_eq!(join_cell(&cols2, &rows2[0], 0), &JsonValue::String("p1".into()));
+    assert_eq!(join_cell(&cols2, &rows2[0], 1), &JsonValue::Int(0));
+}
+
+#[test]
+fn cluster_join_wildcard_with_extra_columns() {
+    let fx = setup_two_shard_join_fixture("join_wildcard_extra", &[]);
+    let (base_cols, base_rows) = coord_sql(
+        &fx.coord_addr,
+        "SELECT s.* FROM spans s JOIN memories m ON s.user_id = m.user_id",
+        &[],
+    );
+    assert_eq!(base_rows.len(), 1);
+
+    let (where_cols, where_rows) = coord_sql(
+        &fx.coord_addr,
+        "SELECT s.* FROM spans s JOIN memories m ON s.user_id = m.user_id WHERE s.input_text = 'hello'",
+        &[],
+    );
+    assert_eq!(where_rows.len(), 1, "WHERE s.input_text = 'hello' must return 1 row");
+    assert_eq!(
+        where_cols, base_cols,
+        "extra column used only in WHERE must not change SELECT s.* column list"
+    );
+
+    let (cte_cols, cte_rows) = coord_sql(
+        &fx.coord_addr,
+        "WITH c AS (SELECT * FROM spans) SELECT c.embedding FROM c JOIN memories m ON c.user_id = m.user_id",
+        &[],
+    );
+    assert_eq!(cte_rows.len(), 1);
+    assert_eq!(
+        join_cell(&cte_cols, &cte_rows[0], 0),
+        &JsonValue::Array(vec![JsonValue::Float(0.5), JsonValue::Float(0.25)])
+    );
+}
+
+#[test]
+fn cluster_join_hidden_bare_names() {
+    let fx = setup_two_shard_join_fixture("join_hidden_names", &[]);
+    fx.dbs[1]
+        .put_score(EvalScore {
+            score_id: "sc_meta_1".into(),
+            trace_id: fx.tid1,
+            span_id: Some(fx.sid1),
+            name: "quality".into(),
+            value_num: Some(0.95),
+            value_bool: Some(true),
+            value_cat: None,
+            source: ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: r#"{"target_type":"span"}"#.into(),
+            created_ns: 1_000_000_000,
+            version_ns: 1_000_000_000,
+        })
+        .unwrap();
+    fx.dbs[1]
+        .put_voice_session(trajectdb::multimodal::voice::VoiceSession {
+            session_id: "vs_1".into(),
+            trace_id: fx.tid1,
+            user_id: "u1".into(),
+            ..trajectdb::multimodal::voice::VoiceSession::default()
+        })
+        .unwrap();
+    fx.dbs[1].flush().unwrap();
+
+    let (cols1, rows1) = coord_sql(
+        &fx.coord_addr,
+        "SELECT sc.target_type, project_id FROM scores sc JOIN spans s ON sc.trace_id = s.trace_id",
+        &[],
+    );
+    assert_eq!(rows1.len(), 1);
+    assert_eq!(join_cell(&cols1, &rows1[0], 0), &JsonValue::String("span".into()));
+    assert_eq!(join_cell(&cols1, &rows1[0], 1), &JsonValue::String("p1".into()));
+
+    let (cols2, rows2) = coord_sql(
+        &fx.coord_addr,
+        "SELECT model FROM voice_sessions v JOIN spans s ON v.trace_id = s.trace_id",
+        &[],
+    );
+    assert_eq!(rows2.len(), 1);
+    assert_eq!(join_cell(&cols2, &rows2[0], 0), &JsonValue::String("m1".into()));
+}
+
+#[test]
+fn cluster_join_rls_policy_columns() {
+    let fx = setup_two_shard_join_fixture("join_rls_cols", &["key_p1"]);
+
+    // Add a second trace/span for project p2 on Shard 0.
+    let tid2 = TraceId::new_random();
+    let sid2 = SpanId::new_random();
+    let mut attrs2 = BTreeMap::new();
+    attrs2.insert("input".into(), JsonValue::String("other_input".into()));
+    attrs2.insert("service_name".into(), JsonValue::String("api2".into()));
+    attrs2.insert("plan".into(), JsonValue::String("pro".into()));
+    attrs2.insert("project_id".into(), JsonValue::String("p2".into()));
+    fx.dbs[0]
+        .ingest_span(Span {
+            trace_id: tid2,
+            span_id: sid2,
+            name: "op2".into(),
+            kind: SpanKind::Llm,
+            model: "m2".into(),
+            user_id: "u1".into(),
+            start_ns: 1_000_000_000,
+            end_ns: 4_000_000_000,
+            status: SpanStatus::Ok,
+            embedding: Some(vec![0.9, 0.1]),
+            attributes: attrs2,
+            ..Span::default()
+        })
+        .unwrap();
+    fx.dbs[0].flush().unwrap();
+    let mut mem_attrs_p2 = BTreeMap::new();
+    mem_attrs_p2.insert("project_id".into(), JsonValue::String("p2".into()));
+    fx.dbs[1]
+        .put_memory(MemoryRecord {
+            memory_id: "mem_u1_p2".into(),
+            tier: MemoryTier::Episodic,
+            user_id: "u1".into(),
+            agent_name: "agent2".into(),
+            conversation_id: "conv2".into(),
+            content: "p2_memory".into(),
+            edges: Vec::new(),
+            salience: 0.8,
+            confidence: 0.9,
+            source_trace_id: Some(tid2),
+            source_span_id: Some(sid2),
+            valid_from_ns: 1_000_000_000,
+            valid_until_ns: None,
+            recorded_ns: 1_000_000_000,
+            superseded_by: None,
+            tags: Vec::new(),
+            attributes: mem_attrs_p2,
+        })
+        .unwrap();
+    fx.dbs[1].flush().unwrap();
+
+    for db in &fx.dbs {
+        db.create_role(RoleDef {
+            role_name: "role_p1".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_p1".into()),
+            created_ns: 1_000_000_000,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "rls_spans_p1".into(),
+            table_name: "spans".into(),
+            role_name: "role_p1".into(),
+            filter_column: "project_id".into(),
+            filter_value: "p1".into(),
+            created_ns: 1_000_000_000,
+        })
+        .unwrap();
+    }
+
+    let hdrs = [("X-Api-Key", "key_p1")];
+    let (cols1, rows1) = coord_sql(
+        &fx.coord_addr,
+        "SELECT s.input_text, s.start_time, s.latency_ms, s.service_name, s.embedding FROM spans s JOIN memories m ON s.user_id = m.user_id",
+        &hdrs,
+    );
+    assert_eq!(rows1.len(), 1, "RLS role must see only the p1 span row");
+    assert_eq!(join_cell(&cols1, &rows1[0], 0), &JsonValue::String("hello".into()));
+    assert_eq!(join_cell(&cols1, &rows1[0], 1), &JsonValue::Int(1_000_000_000));
+    assert_eq!(join_cell(&cols1, &rows1[0], 2).as_f64(), Some(2000.0));
+    assert_eq!(join_cell(&cols1, &rows1[0], 3), &JsonValue::String("api".into()));
+    assert_eq!(
+        join_cell(&cols1, &rows1[0], 4),
+        &JsonValue::Array(vec![JsonValue::Float(0.5), JsonValue::Float(0.25)])
+    );
+
+    let (cols2, rows2) = coord_sql(
+        &fx.coord_addr,
+        "SELECT t.project_id, t.critical_path_ms FROM traces t JOIN memories m ON t.user_id = m.user_id WHERE t.attributes->'plan' = 'pro'",
+        &hdrs,
+    );
+    assert_eq!(rows2.len(), 1, "RLS role must see only the p1 trace row");
+    assert_eq!(join_cell(&cols2, &rows2[0], 0), &JsonValue::String("p1".into()));
+    assert_eq!(join_cell(&cols2, &rows2[0], 1).as_f64(), Some(2000.0));
+}

@@ -833,17 +833,30 @@ impl ShuffleExchange {
             .find(|(k, _)| k.eq_ignore_ascii_case("x-clickhouse-database"))
             .map_or("default", |(_, v)| v.as_str());
         let mut physical_tables = Vec::new();
-        collect_stmt_table_names(sel, &HashSet::new(), active, &mut physical_tables)?;
+        let mut non_physical_qualifiers = HashSet::new();
+        collect_stmt_table_names_with_qualifiers(
+            sel,
+            &HashSet::new(),
+            active,
+            &mut physical_tables,
+            &mut non_physical_qualifiers,
+        )?;
         if physical_tables.is_empty() {
             return Err((400, "shuffle join query references no physical tables".into()));
         }
 
         let has_wildcard = stmt_has_wildcard(sel);
+        let mut col_uses = Vec::new();
+        collect_stmt_col_uses(sel, &mut col_uses);
         let needed_cols: Option<Vec<String>> = if has_wildcard {
             None
         } else {
             let mut cols = Vec::new();
-            collect_stmt_col_names(sel, &mut cols);
+            for u in &col_uses {
+                if !cols.iter().any(|x: &String| x.eq_ignore_ascii_case(&u.name)) {
+                    cols.push(u.name.clone());
+                }
+            }
             if cols.is_empty() {
                 None
             } else {
@@ -854,18 +867,21 @@ impl ShuffleExchange {
         collect_stmt_attr_keys(sel, &mut needed_attrs);
 
         let mut tables: ShuffleTableMap = HashMap::new();
-        for ShuffleSource { key: tbl, database, bare } in physical_tables {
+        for src in &physical_tables {
+            let tbl = src.key.as_str();
+            let database = src.database;
+            let bare = src.bare;
             let is_default = database.eq_ignore_ascii_case("default");
             let fetched = if is_default && (tbl == "users" || tbl == "conversations")
-                && !self.is_broadcast_dimension_table_in_db(&tbl, "default")
+                && !self.is_broadcast_dimension_table_in_db(tbl, "default")
             {
-                self.fetch_and_merge_entity_rows_with(&tbl, &needed_attrs, fetcher)?
+                self.fetch_and_merge_entity_rows_with(tbl, &needed_attrs, fetcher)?
             } else {
                 // Preserve primary-key deduplication columns alongside query-referenced columns
                 // so live-rebalance duplicate elimination stays 100% lossless!
                 let req_cols = needed_cols.as_ref().map(|cols| {
                     let mut c = cols.clone();
-                    match tbl.as_str() {
+                    match tbl {
                         "spans" => {
                             if !c.iter().any(|x| x.eq_ignore_ascii_case("trace_id")) {
                                 c.push("trace_id".into());
@@ -893,26 +909,49 @@ impl ShuffleExchange {
                     }
                     c
                 });
+                let mut extra_cols: Vec<String> = Vec::new();
+                if is_default {
+                    for u in &col_uses {
+                        if let Some(ref q) = u.qualifier
+                            && !non_physical_qualifiers.contains(q)
+                            && !src.aliases.contains(q)
+                            && physical_tables
+                                .iter()
+                                .any(|other| other.key != src.key && other.aliases.contains(q))
+                        {
+                            continue;
+                        }
+                        if let Some(extra) = crate::query::executor::shuffle_row_only_col(tbl, &u.name)
+                            && !extra_cols.iter().any(|c| c.eq_ignore_ascii_case(extra))
+                        {
+                            extra_cols.push(extra.to_string());
+                        }
+                    }
+                }
                 // The merge map uses canonical keys, but shards need the original
                 // physical target to bind a non-default source before scanning.
                 if is_default {
-                    self.fetch_table_from_shards_with_db(
-                        &tbl,
+                    self.fetch_table_from_shards_with_db_and_extra(
+                        tbl,
                         "default",
                         req_cols.as_deref(),
+                        &extra_cols,
+                        has_wildcard,
                         fetcher,
                     )?
                 } else {
-                    let target = format!("{database}.{}", bare.unwrap_or(&tbl));
-                    self.fetch_table_from_shards_with_db(
+                    let target = format!("{database}.{}", bare.unwrap_or(tbl));
+                    self.fetch_table_from_shards_with_db_and_extra(
                         &target,
                         database,
                         req_cols.as_deref(),
+                        &[],
+                        has_wildcard,
                         fetcher,
                     )?
                 }
             };
-            tables.insert(tbl, fetched);
+            tables.insert(src.key.clone(), fetched);
         }
 
         let join_cfg = self.build_join_config();
@@ -938,6 +977,25 @@ impl ShuffleExchange {
         requested_cols: Option<&[String]>,
         fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<ShuffleTableData, (u16, String)> {
+        self.fetch_table_from_shards_with_db_and_extra(
+            table_name,
+            default_db,
+            requested_cols,
+            &[],
+            false,
+            fetcher,
+        )
+    }
+
+    fn fetch_table_from_shards_with_db_and_extra(
+        &self,
+        table_name: &str,
+        default_db: &str,
+        requested_cols: Option<&[String]>,
+        extra_cols: &[String],
+        has_wildcard: bool,
+        fetcher: Option<ShuffleShardFetcher<'_>>,
+    ) -> std::result::Result<ShuffleTableData, (u16, String)> {
         let mut req_map = BTreeMap::new();
         req_map.insert("mode".into(), JsonValue::String("table_scan".into()));
         req_map.insert("table".into(), JsonValue::String(table_name.to_string()));
@@ -947,6 +1005,12 @@ impl ShuffleExchange {
             req_map.insert(
                 "columns".into(),
                 JsonValue::Array(cols.iter().cloned().map(JsonValue::String).collect()),
+            );
+        }
+        if !extra_cols.is_empty() {
+            req_map.insert(
+                "extra_columns".into(),
+                JsonValue::Array(extra_cols.iter().cloned().map(JsonValue::String).collect()),
             );
         }
         let body = JsonValue::Object(req_map)
@@ -989,6 +1053,9 @@ impl ShuffleExchange {
             for row in rows {
                 let mut map = BTreeMap::new();
                 for (c, v) in cols.iter().zip(row) {
+                    if matches!(v, JsonValue::Null) && shuffle_omit_null_col(table_name, c) {
+                        continue;
+                    }
                     map.insert(c.clone(), v);
                 }
                 let keep = match table_name {
@@ -1023,6 +1090,13 @@ impl ShuffleExchange {
                     all_row_maps.push(map);
                 }
             }
+        }
+
+        if has_wildcard && !extra_cols.is_empty() {
+            merged_cols.retain(|c| {
+                c.eq_ignore_ascii_case("embedding")
+                    || !extra_cols.iter().any(|e| e.eq_ignore_ascii_case(c))
+            });
         }
 
         Ok((merged_cols, all_row_maps))
@@ -1938,34 +2012,99 @@ fn read_http_response_bounded(
     Ok((status_code, body))
 }
 
+fn shuffle_omit_null_col(table_name: &str, col: &str) -> bool {
+    if table_name == "scores" {
+        return matches!(
+            col.to_ascii_lowercase().as_str(),
+            "project_id"
+                | "session_id"
+                | "target_type"
+                | "custom_eval_config_id"
+                | "annotator_id"
+                | "_version"
+                | "is_deleted"
+        );
+    }
+    if table_name == "traces" || table_name.starts_with("experiment:") {
+        return col.eq_ignore_ascii_case("pass");
+    }
+    false
+}
+
 struct ShuffleSource<'a> {
     key: String,
     database: &'a str,
     bare: Option<&'a str>,
+    aliases: HashSet<String>,
 }
 
+#[allow(dead_code)]
 fn collect_stmt_table_names<'a>(
     stmt: &'a SelectStmt,
     cte_names: &HashSet<String>,
     active: &'a str,
     out: &mut Vec<ShuffleSource<'a>>,
 ) -> std::result::Result<(), (u16, String)> {
+    let mut non_physical = HashSet::new();
+    collect_stmt_table_names_with_qualifiers(stmt, cte_names, active, out, &mut non_physical)
+}
+
+fn collect_stmt_table_names_with_qualifiers<'a>(
+    stmt: &'a SelectStmt,
+    cte_names: &HashSet<String>,
+    active: &'a str,
+    out: &mut Vec<ShuffleSource<'a>>,
+    non_physical_qualifiers: &mut HashSet<String>,
+) -> std::result::Result<(), (u16, String)> {
     let mut local_ctes = cte_names.clone();
     for cte in &stmt.ctes {
-        collect_stmt_table_names(&cte.query, &local_ctes, active, out)?;
-        local_ctes.insert(cte.name.to_ascii_lowercase());
+        collect_stmt_table_names_with_qualifiers(
+            &cte.query,
+            &local_ctes,
+            active,
+            out,
+            non_physical_qualifiers,
+        )?;
+        let cname = cte.name.to_ascii_lowercase();
+        non_physical_qualifiers.insert(cname.clone());
+        local_ctes.insert(cname);
     }
-    let sources = std::iter::once((&stmt.from, stmt.from_raw_name.as_deref()))
-        .chain(stmt.joins.iter().map(|j| (&j.table, j.table_raw_name.as_deref())));
-    for (tref, raw) in sources {
+    let sources = std::iter::once((
+        &stmt.from,
+        stmt.from_raw_name.as_deref(),
+        stmt.from_alias.as_deref(),
+    ))
+    .chain(
+        stmt.joins
+            .iter()
+            .map(|j| (&j.table, j.table_raw_name.as_deref(), j.alias.as_deref())),
+    );
+    for (tref, raw, alias) in sources {
         if let TableRef::Subquery(sub) = tref {
-            collect_stmt_table_names(sub, &local_ctes, active, out)?;
+            if let Some(a) = alias
+                && !a.trim().is_empty()
+            {
+                non_physical_qualifiers.insert(a.trim().to_ascii_lowercase());
+            }
+            collect_stmt_table_names_with_qualifiers(
+                sub,
+                &local_ctes,
+                active,
+                out,
+                non_physical_qualifiers,
+            )?;
             continue;
         }
         let key = table_ref_canonical_name(tref);
-        if key.is_empty() || key == "__dual__"
-            || crate::query::namespace::references_cte(raw, &local_ctes)
-        {
+        if key.is_empty() || key == "__dual__" {
+            continue;
+        }
+        if crate::query::namespace::references_cte(raw, &local_ctes) {
+            if let Some(a) = alias
+                && !a.trim().is_empty()
+            {
+                non_physical_qualifiers.insert(a.trim().to_ascii_lowercase());
+            }
             continue;
         }
         let (database, bare) = match raw {
@@ -1975,14 +2114,42 @@ fn collect_stmt_table_names<'a>(
             }
             _ => ("default", None),
         };
-        if let Some(previous) = out.iter().find(|s| s.key == key) {
+        let mut src_aliases = HashSet::new();
+        if let Some(a) = alias
+            && !a.trim().is_empty()
+        {
+            src_aliases.insert(a.trim().to_ascii_lowercase());
+        } else {
+            if let Some(b) = bare
+                && !b.trim().is_empty()
+            {
+                src_aliases.insert(b.trim().to_ascii_lowercase());
+            }
+            src_aliases.insert(key.to_ascii_lowercase());
+        }
+        if let Some(previous) = out.iter_mut().find(|s| s.key == key) {
             // Never merge two different namespaces under one canonical key.
             if !previous.database.eq_ignore_ascii_case(database) {
                 return Err((404, format!("table '{key}' not found in both databases")));
             }
+            previous.aliases.extend(src_aliases);
         } else {
-            out.push(ShuffleSource { key, database, bare });
+            out.push(ShuffleSource {
+                key,
+                database,
+                bare,
+                aliases: src_aliases,
+            });
         }
+    }
+    for (_, s) in &stmt.set_ops {
+        collect_stmt_table_names_with_qualifiers(
+            s,
+            &local_ctes,
+            active,
+            out,
+            non_physical_qualifiers,
+        )?;
     }
     Ok(())
 }
@@ -2016,52 +2183,107 @@ fn stmt_has_wildcard(stmt: &SelectStmt) -> bool {
     stmt.set_ops.iter().any(|(_, s)| stmt_has_wildcard(s))
 }
 
-fn push_col_ident(raw: &str, out: &mut Vec<String>) {
+#[derive(Debug, Clone)]
+struct ColUse {
+    qualifier: Option<String>,
+    name: String,
+}
+
+fn push_col_use_item(qualifier: Option<String>, name: String, out: &mut Vec<ColUse>) {
+    if name.is_empty() || name == "*" {
+        return;
+    }
+    let exists = out
+        .iter()
+        .any(|u| u.qualifier == qualifier && u.name.eq_ignore_ascii_case(&name));
+    if !exists {
+        out.push(ColUse { qualifier, name });
+    }
+}
+
+fn push_col_use(
+    raw: &str,
+    lambda_params: &HashSet<String>,
+    skip_bare_aliases: Option<&HashSet<String>>,
+    out: &mut Vec<ColUse>,
+) {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "*" {
         return;
     }
-    if trimmed
-        .split('.')
-        .any(|seg| seg.eq_ignore_ascii_case("attributes"))
-        && !out.iter().any(|x| x.eq_ignore_ascii_case("attributes"))
-    {
-        out.push("attributes".to_string());
+    let segs: Vec<&str> = trimmed.split('.').collect();
+    if lambda_params.contains(&segs[0].to_ascii_lowercase()) {
+        return;
     }
-    let bare = trimmed
-        .rsplit_once('.')
-        .map(|(_, c)| c)
-        .unwrap_or(trimmed);
-    if !bare.is_empty() && bare != "*" && !out.iter().any(|x| x.eq_ignore_ascii_case(bare)) {
-        out.push(bare.to_string());
+    if segs.len() == 1 {
+        if skip_bare_aliases.is_some_and(|al| al.contains(&segs[0].to_ascii_lowercase())) {
+            return;
+        }
+        push_col_use_item(None, segs[0].to_string(), out);
+        return;
+    }
+    if segs[0].eq_ignore_ascii_case("attributes") {
+        push_col_use_item(None, "attributes".to_string(), out);
+    } else if segs[1].eq_ignore_ascii_case("attributes") {
+        push_col_use_item(
+            Some(segs[0].to_ascii_lowercase()),
+            "attributes".to_string(),
+            out,
+        );
+    } else if segs.iter().any(|s| s.eq_ignore_ascii_case("attributes")) {
+        push_col_use_item(None, "attributes".to_string(), out);
+    }
+    let bare = *segs.last().unwrap_or(&"");
+    if !bare.is_empty() && bare != "*" {
+        let qualifier = if (segs.len() == 2 && !segs[0].eq_ignore_ascii_case("attributes"))
+            || (segs.len() == 3 && segs[1].eq_ignore_ascii_case("attributes"))
+        {
+            Some(segs[0].to_ascii_lowercase())
+        } else {
+            None
+        };
+        push_col_use_item(qualifier, bare.to_string(), out);
     }
 }
 
-fn collect_expr_col_names(expr: &Expr, out: &mut Vec<String>) {
+fn collect_expr_col_uses(
+    expr: &Expr,
+    lambda_params: &HashSet<String>,
+    skip_bare_aliases: Option<&HashSet<String>>,
+    out: &mut Vec<ColUse>,
+) {
     match expr {
-        Expr::Column(c) => push_col_ident(c, out),
-        Expr::JsonExtract { column, .. } => push_col_ident(column, out),
+        Expr::Column(c) => push_col_use(c, lambda_params, skip_bare_aliases, out),
+        Expr::JsonExtract { column, .. } => {
+            push_col_use(column, lambda_params, skip_bare_aliases, out);
+        }
         Expr::Binary { left, right, .. } => {
-            collect_expr_col_names(left, out);
-            collect_expr_col_names(right, out);
+            collect_expr_col_uses(left, lambda_params, skip_bare_aliases, out);
+            collect_expr_col_uses(right, lambda_params, skip_bare_aliases, out);
         }
         Expr::Not(x)
         | Expr::UnaryNeg(x)
         | Expr::Cast { expr: x, .. }
         | Expr::IsNull { expr: x, .. }
-        | Expr::CountDistinct(x) => collect_expr_col_names(x, out),
-        Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
-            collect_expr_col_names(expr, out);
+        | Expr::CountDistinct(x) => {
+            collect_expr_col_uses(x, lambda_params, skip_bare_aliases, out);
         }
-        Expr::InSubquery { expr, .. } | Expr::NotInSubquery { expr, .. } => {
-            collect_expr_col_names(expr, out);
+        Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
+            collect_expr_col_uses(expr, lambda_params, skip_bare_aliases, out);
+        }
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            collect_expr_col_uses(expr, lambda_params, skip_bare_aliases, out);
+            collect_stmt_col_uses(subquery, out);
+        }
+        Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
+            collect_stmt_col_uses(subquery, out);
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            collect_expr_col_names(expr, out);
-            collect_expr_col_names(low, out);
-            collect_expr_col_names(high, out);
+            collect_expr_col_uses(expr, lambda_params, skip_bare_aliases, out);
+            collect_expr_col_uses(low, lambda_params, skip_bare_aliases, out);
+            collect_expr_col_uses(high, lambda_params, skip_bare_aliases, out);
         }
         Expr::Case {
             operand,
@@ -2069,20 +2291,27 @@ fn collect_expr_col_names(expr: &Expr, out: &mut Vec<String>) {
             else_expr,
         } => {
             if let Some(op) = operand {
-                collect_expr_col_names(op, out);
+                collect_expr_col_uses(op, lambda_params, skip_bare_aliases, out);
             }
             for (c, v) in branches {
-                collect_expr_col_names(c, out);
-                collect_expr_col_names(v, out);
+                collect_expr_col_uses(c, lambda_params, skip_bare_aliases, out);
+                collect_expr_col_uses(v, lambda_params, skip_bare_aliases, out);
             }
             if let Some(e) = else_expr {
-                collect_expr_col_names(e, out);
+                collect_expr_col_uses(e, lambda_params, skip_bare_aliases, out);
             }
         }
         Expr::Function { args, .. } => {
             for a in args {
-                collect_expr_col_names(a, out);
+                collect_expr_col_uses(a, lambda_params, skip_bare_aliases, out);
             }
+        }
+        Expr::Lambda { params, body } => {
+            let mut inner_params = lambda_params.clone();
+            for p in params {
+                inner_params.insert(p.to_ascii_lowercase());
+            }
+            collect_expr_col_uses(body, &inner_params, skip_bare_aliases, out);
         }
         Expr::Window {
             args,
@@ -2092,18 +2321,18 @@ fn collect_expr_col_names(expr: &Expr, out: &mut Vec<String>) {
             ..
         } => {
             for a in args {
-                collect_expr_col_names(a, out);
+                collect_expr_col_uses(a, lambda_params, skip_bare_aliases, out);
             }
             for p in partition_by {
-                push_col_ident(p, out);
+                push_col_use(p, lambda_params, skip_bare_aliases, out);
             }
             for pe in partition_by_exprs {
-                collect_expr_col_names(pe, out);
+                collect_expr_col_uses(pe, lambda_params, skip_bare_aliases, out);
             }
             for ob in order_by {
-                push_col_ident(&ob.column, out);
+                push_col_use(&ob.column, lambda_params, skip_bare_aliases, out);
                 if let Some(ref e) = ob.expr {
-                    collect_expr_col_names(e, out);
+                    collect_expr_col_uses(e, lambda_params, skip_bare_aliases, out);
                 }
             }
         }
@@ -2111,57 +2340,83 @@ fn collect_expr_col_names(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
-fn collect_stmt_col_names(stmt: &SelectStmt, out: &mut Vec<String>) {
+fn collect_stmt_col_uses(stmt: &SelectStmt, out: &mut Vec<ColUse>) {
+    let no_lambda = HashSet::new();
+    let mut select_aliases = HashSet::new();
+    for p in &stmt.projections {
+        if let SelectItem::Expr {
+            alias: Some(a), ..
+        } = p
+        {
+            select_aliases.insert(a.to_ascii_lowercase());
+        }
+    }
+    let alias_opt = if select_aliases.is_empty() {
+        None
+    } else {
+        Some(&select_aliases)
+    };
     for cte in &stmt.ctes {
-        collect_stmt_col_names(&cte.query, out);
+        collect_stmt_col_uses(&cte.query, out);
     }
     for p in &stmt.projections {
         if let SelectItem::Expr { expr, .. } = p {
-            collect_expr_col_names(expr, out);
+            collect_expr_col_uses(expr, &no_lambda, None, out);
         }
     }
     if let Some(ref w) = stmt.where_clause {
-        collect_expr_col_names(w, out);
+        collect_expr_col_uses(w, &no_lambda, None, out);
     }
     for jc in &stmt.joins {
         if let Some(ref on) = jc.on {
-            collect_expr_col_names(on, out);
+            collect_expr_col_uses(on, &no_lambda, None, out);
         }
         for uc in &jc.using_cols {
-            push_col_ident(uc, out);
+            push_col_use(uc, &no_lambda, None, out);
         }
         if let TableRef::Subquery(sub) = &jc.table {
-            collect_stmt_col_names(sub, out);
+            collect_stmt_col_uses(sub, out);
         }
     }
     for aj in &stmt.array_joins {
-        collect_expr_col_names(&aj.expr, out);
+        collect_expr_col_uses(&aj.expr, &no_lambda, None, out);
     }
     if let TableRef::Subquery(sub) = &stmt.from {
-        collect_stmt_col_names(sub, out);
+        collect_stmt_col_uses(sub, out);
     }
     for g in &stmt.group_by {
-        push_col_ident(g, out);
+        push_col_use(g, &no_lambda, alias_opt, out);
     }
     for ge in &stmt.group_by_exprs {
-        collect_expr_col_names(ge, out);
+        collect_expr_col_uses(ge, &no_lambda, alias_opt, out);
     }
     if let Some(ref h) = stmt.having {
-        collect_expr_col_names(h, out);
+        collect_expr_col_uses(h, &no_lambda, alias_opt, out);
     }
     for ob in &stmt.order_by {
-        push_col_ident(&ob.column, out);
+        push_col_use(&ob.column, &no_lambda, alias_opt, out);
         if let Some(ref e) = ob.expr {
-            collect_expr_col_names(e, out);
+            collect_expr_col_uses(e, &no_lambda, alias_opt, out);
         }
     }
     if let Some((_, ref by_exprs)) = stmt.limit_by {
         for e in by_exprs {
-            collect_expr_col_names(e, out);
+            collect_expr_col_uses(e, &no_lambda, None, out);
         }
     }
     for (_, s) in &stmt.set_ops {
-        collect_stmt_col_names(s, out);
+        collect_stmt_col_uses(s, out);
+    }
+}
+
+#[allow(dead_code)]
+fn collect_stmt_col_names(stmt: &SelectStmt, out: &mut Vec<String>) {
+    let mut uses = Vec::new();
+    collect_stmt_col_uses(stmt, &mut uses);
+    for u in uses {
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&u.name)) {
+            out.push(u.name);
+        }
     }
 }
 
@@ -7431,5 +7686,108 @@ mod tests {
         sort_rows(&mut r_rows_out);
         assert_eq!(b_rows, r_rows_out);
         assert_eq!(b_rows.len(), 40); // 20 matching keys * 2 occurrences across 2000 spans
+    }
+
+
+    #[test]
+    fn shuffle_extra_columns_scoped_by_qualifier() {
+        use crate::query::ast::Statement;
+        use crate::query::parser::parse_query;
+        use std::sync::Mutex;
+
+        let ex = ShuffleExchange::new(vec![vec!["http://127.0.0.1:1".into()]]);
+        let empty_ipc = encode_rows_to_arrow_ipc(&["user_id".into()], &[]).unwrap();
+
+        let run_capture = |sql: &str| -> Vec<JsonValue> {
+            let Statement::Select(sel) = parse_query(sql).unwrap() else {
+                panic!("expected SELECT");
+            };
+            let captured: Mutex<Vec<JsonValue>> = Mutex::new(Vec::new());
+            let fetcher = |_shard: usize,
+                           body: &[u8],
+                           _excl: Option<&str>,
+                           _bytes: &AtomicU64,
+                           _cap: u64|
+             -> std::result::Result<Vec<u8>, (u16, String)> {
+                let doc = json::parse(std::str::from_utf8(body).unwrap()).unwrap();
+                captured.lock().unwrap().push(doc);
+                Ok(empty_ipc.clone())
+            };
+            let _ = ex
+                .execute_join_shuffle_query_with_fetcher(&sel, Instant::now(), &fetcher)
+                .unwrap();
+            captured.into_inner().unwrap()
+        };
+
+        let spans_extra = |reqs: &[JsonValue]| -> Vec<String> {
+            reqs.iter()
+                .find(|r| r.get("table").and_then(|v| v.as_str()) == Some("spans"))
+                .and_then(|r| r.get("extra_columns"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Qualified to another table (`d.embedding`) must NOT request `embedding` from `spans`.
+        let reqs_qual = run_capture(
+            "SELECT d.embedding FROM docs d JOIN spans s ON d.k = s.user_id",
+        );
+        assert!(
+            !spans_extra(&reqs_qual)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("embedding")),
+            "d.embedding must not send embedding to spans: {reqs_qual:?}"
+        );
+
+        // Bare `embedding` must request `embedding` in `extra_columns` from `spans`.
+        let reqs_bare = run_capture(
+            "SELECT embedding FROM docs d JOIN spans s ON d.k = s.user_id",
+        );
+        assert!(
+            spans_extra(&reqs_bare)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("embedding")),
+            "bare embedding must send embedding in extra_columns to spans: {reqs_bare:?}"
+        );
+
+        // Lambda parameters are excluded while outer column references inside lambda bodies are collected.
+        let reqs_lambda = run_capture(
+            "SELECT arrayExists(embedding -> embedding > 0, s.tags), arrayExists(x -> x = s.input_text, s.tags) FROM spans s JOIN memories m ON s.user_id = m.user_id",
+        );
+        let lambda_extra = spans_extra(&reqs_lambda);
+        assert!(
+            lambda_extra.iter().any(|c| c.eq_ignore_ascii_case("input_text")),
+            "lambda body column reference must send input_text to spans: {reqs_lambda:?}"
+        );
+        assert!(
+            !lambda_extra.iter().any(|c| c.eq_ignore_ascii_case("embedding")),
+            "lambda parameter name must not send embedding to spans: {reqs_lambda:?}"
+        );
+
+        // Bare ORDER BY name equal to a SELECT alias is not treated as a column use.
+        let reqs_alias = run_capture(
+            "SELECT s.cost_usd AS embedding FROM spans s JOIN memories m ON s.user_id = m.user_id ORDER BY embedding",
+        );
+        assert!(
+            !spans_extra(&reqs_alias)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("embedding")),
+            "bare ORDER BY select alias must not send embedding to spans: {reqs_alias:?}"
+        );
+
+        // CTE qualifier must send `embedding` to underlying `spans`.
+        let reqs_cte = run_capture(
+            "WITH c AS (SELECT * FROM spans) SELECT c.embedding FROM c JOIN memories m ON c.user_id = m.user_id",
+        );
+        assert!(
+            spans_extra(&reqs_cte)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("embedding")),
+            "CTE qualifier must send embedding to spans: {reqs_cte:?}"
+        );
     }
 }

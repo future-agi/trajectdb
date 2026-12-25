@@ -18029,10 +18029,19 @@ fn handle_internal_shuffle(
                     .filter_map(|x| x.as_str().map(|s| s.to_string()))
                     .collect()
             });
-            crate::query::executor::extract_shuffle_table_rows_with_exclude(
+            let extra_cols: Option<Vec<String>> = val
+                .get("extra_columns")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                });
+            crate::query::executor::extract_shuffle_table_rows_with_exclude_and_extra(
                 db,
                 table,
                 cols.as_deref(),
+                extra_cols.as_deref(),
                 active_role,
                 exclude_migrated,
             )
