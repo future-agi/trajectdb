@@ -3144,3 +3144,354 @@ fn rebalance_from_stateless_shards_is_refused() {
     srv2.stop();
     let _ = fs::remove_dir_all(&base_dir);
 }
+
+/// A role with a row policy on `spans` must see an experiment whose only visible span is on the
+/// second server, and deduplicate by `experiment_id` when both servers hold visible spans:
+/// plain SELECT, count(*), and JOIN must all return exactly 1 row.
+#[test]
+fn test_coordinator_spans_rls_sees_experiment_on_second_shard_deduped() {
+    use std::collections::HashSet;
+    use trajectdb::model::eval::Experiment;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "tdb_cluster_exp_rls_dedup_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+    fs::create_dir_all(&base_dir).unwrap();
+
+    let mut tmp_ring = ConsistentHashRing::new(128);
+    tmp_ring.add_shard(0, vec!["http://127.0.0.1:18100".into()]);
+    tmp_ring.add_shard(1, vec!["http://127.0.0.1:18101".into()]);
+    let tids = pick_trace_ids_per_shard(&tmp_ring, 2, 1); // [s0_tid, s1_tid]
+    assert_eq!(tids.len(), 2);
+
+    let mut shard_handles = Vec::new();
+    let mut shard_addrs = Vec::new();
+    let mut dbs = Vec::new();
+    for sid in 0..2usize {
+        let db = TrajectDb::open(DbConfig::new(base_dir.join(format!("shard_{sid}"))))
+            .expect("open shard db");
+        db.create_role(RoleDef {
+            role_name: "r_spans".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_r_spans".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_spans_proj_a".into(),
+            table_name: "spans".into(),
+            role_name: "r_spans".into(),
+            filter_column: "project_id".into(),
+            filter_value: "proj_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        // Broadcast built-in experiment exists identically on both shards.
+        db.put_experiment(Experiment {
+            experiment_id: "exp_remote".into(),
+            name: "remote_run".into(),
+            dataset_name: "ds1".into(),
+            dataset_version: 1,
+            agent_name: "ag".into(),
+            agent_version: "1.0".into(),
+            model: "gpt-4".into(),
+            prompt_hash: String::new(),
+            config: std::collections::BTreeMap::new(),
+            created_ns: 1_000,
+        })
+        .unwrap();
+        // Seed the ONLY visible span strictly on shard 1 (second server).
+        if sid == 1 {
+            db.ingest_spans(vec![Span {
+                trace_id: tids[1],
+                span_id: SpanId([0, 0, 0, 0, 0, 0, 0, 1]),
+                name: "s1_visible".into(),
+                attributes: std::collections::BTreeMap::from([("project_id".into(), JsonValue::String("proj_a".into()))]),
+                experiment_id: "exp_remote".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_000,
+                end_ns: 2_000,
+                ..Span::default()
+            }])
+            .unwrap();
+        }
+        dbs.push(db.clone());
+        let h = spawn_server(db, "127.0.0.1:0", 4).expect("spawn shard http");
+        shard_addrs.push(h.addr.clone());
+        shard_handles.push(h);
+    }
+
+    let mut ring = ConsistentHashRing::new(128);
+    for (sid, addr) in shard_addrs.iter().enumerate() {
+        ring.add_shard(sid as u32, vec![format!("http://{addr}")]);
+    }
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coordinator");
+    let hdrs = [("X-API-Key", "key_r_spans")];
+
+    let query_rows = |sql: &str| -> Vec<JsonValue> {
+        let payload = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.to_string()).to_canonical_string()
+        );
+        let (st, body) =
+            http_req_headers(&coord.addr, "POST", "/api/v1/query", &hdrs, payload.as_bytes());
+        assert_eq!(st, 200, "SQL `{sql}` failed ({st}): {body}");
+        json::parse(&body)
+            .unwrap()
+            .get("rows")
+            .and_then(|r| r.as_array())
+            .map(|a| a.to_vec())
+            .unwrap_or_default()
+    };
+
+    // Only shard 1 has a visible span for `exp_remote`: plain SELECT, count(*), and JOIN all give 1 row.
+    for tbl in ["experiments", "experiment", "dataset_runs"] {
+        let r_sel = query_rows(&format!("SELECT experiment_id FROM {tbl}"));
+        assert_eq!(r_sel.len(), 1, "plain SELECT on {tbl}: {r_sel:?}");
+        let r_cnt = query_rows(&format!("SELECT count(*) AS c FROM {tbl}"));
+        assert_eq!(r_cnt.len(), 1, "count(*) rows on {tbl}: {r_cnt:?}");
+        assert_eq!(
+            r_cnt[0].get("c").and_then(|v| v.as_i64()),
+            Some(1),
+            "count(*) value on {tbl}: {r_cnt:?}"
+        );
+        let r_join = query_rows(&format!(
+            "SELECT e.experiment_id FROM spans s JOIN {tbl} e ON s.experiment_id = e.experiment_id"
+        ));
+        assert_eq!(r_join.len(), 1, "JOIN on {tbl}: {r_join:?}");
+    }
+
+    // Add a visible span for `exp_remote` on shard 0 as well: deduplication by `experiment_id`
+    // must still produce exactly 1 row for plain SELECT and count(*) (never 2).
+    dbs[0]
+        .ingest_spans(vec![Span {
+            trace_id: tids[0],
+            span_id: SpanId([0, 0, 0, 0, 0, 0, 0, 2]),
+            name: "s0_visible".into(),
+            attributes: std::collections::BTreeMap::from([("project_id".into(), JsonValue::String("proj_a".into()))]),
+            experiment_id: "exp_remote".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 3_000,
+            end_ns: 4_000,
+            ..Span::default()
+        }])
+        .unwrap();
+
+    for tbl in ["experiments", "experiment", "dataset_runs"] {
+        let r_sel = query_rows(&format!("SELECT experiment_id FROM {tbl}"));
+        assert_eq!(r_sel.len(), 1, "deduped plain SELECT on {tbl}: {r_sel:?}");
+        let r_cnt = query_rows(&format!("SELECT count(*) AS c FROM {tbl}"));
+        assert_eq!(
+            r_cnt[0].get("c").and_then(|v| v.as_i64()),
+            Some(1),
+            "deduped count(*) on {tbl}: {r_cnt:?}"
+        );
+    }
+
+    coord.stop();
+    for h in shard_handles {
+        h.stop();
+    }
+    drop(dbs);
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+/// When a customer table shadows `dataset_runs` or `experiment`, a role lacking read access on
+/// the custom table (including one granted built-in `experiments` or wildcard grants in another
+/// tenant) must receive HTTP 403 on cross-shard JOINs and plain SELECTs rather than HTTP 200.
+#[test]
+fn test_coordinator_unauthorized_join_on_shadowed_dataset_runs_and_experiment_returns_403() {
+    use std::collections::HashSet;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "tdb_cluster_shadow_403_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+    fs::create_dir_all(&base_dir).unwrap();
+
+    let mut tmp_ring = ConsistentHashRing::new(128);
+    tmp_ring.add_shard(0, vec!["http://127.0.0.1:18200".into()]);
+    tmp_ring.add_shard(1, vec!["http://127.0.0.1:18201".into()]);
+    let tids = pick_trace_ids_per_shard(&tmp_ring, 2, 1);
+
+    let mut shard_handles = Vec::new();
+    let mut shard_addrs = Vec::new();
+    for (sid, &tid) in tids.iter().enumerate().take(2) {
+        let db = TrajectDb::open(DbConfig::new(base_dir.join(format!("shard_{sid}"))))
+            .expect("open shard db");
+        db.create_role(RoleDef {
+            role_name: "owner_a".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_owner_a".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_owner_a".into(),
+            table_name: "*".into(),
+            role_name: "owner_a".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_role(RoleDef {
+            role_name: "other_b".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".into(), "experiments".into()]),
+            api_key: Some("key_other_b".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_role(RoleDef {
+            role_name: "other_wild".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_other_wild".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_other_wild".into(),
+            table_name: "*".into(),
+            role_name: "other_wild".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_b".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert(
+            "tenant_id".into(),
+            JsonValue::String(if sid == 0 { "tenant_a" } else { "tenant_b" }.into()),
+        );
+        db.ingest_spans(vec![Span {
+            trace_id: tid,
+            span_id: SpanId([0, 0, 0, 0, 0, 0, 0, (sid as u8) + 1]),
+            name: format!("sp_{sid}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            attributes: attrs,
+            start_ns: 1_000,
+            end_ns: 2_000,
+            ..Span::default()
+        }])
+        .unwrap();
+
+        // `owner_a` creates custom tables shadowing `dataset_runs` and `experiment` on every shard.
+        db.query_as_role(
+            "CREATE TABLE dataset_runs (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY id",
+            Some("owner_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE TABLE experiment (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY id",
+            Some("owner_a"),
+        )
+        .unwrap();
+        if sid == 0 {
+            db.query_as_role(
+                "INSERT INTO dataset_runs (id, tenant_id) VALUES (42, 'tenant_a')",
+                Some("owner_a"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "INSERT INTO experiment (id, tenant_id) VALUES (77, 'tenant_a')",
+                Some("owner_a"),
+            )
+            .unwrap();
+        }
+
+        let h = spawn_server(db, "127.0.0.1:0", 4).expect("spawn shard http");
+        shard_addrs.push(h.addr.clone());
+        shard_handles.push(h);
+    }
+
+    let mut ring = ConsistentHashRing::new(128);
+    for (sid, addr) in shard_addrs.iter().enumerate() {
+        ring.add_shard(sid as u32, vec![format!("http://{addr}")]);
+    }
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coordinator");
+
+    let queries = [
+        "SELECT s.trace_id, d.id FROM spans s JOIN dataset_runs d ON 1 = 1",
+        "SELECT s.trace_id, e.id FROM spans s JOIN experiment e ON 1 = 1",
+        "SELECT id FROM dataset_runs",
+        "SELECT id FROM experiment",
+    ];
+
+    // Owner succeeds with HTTP 200 and sees its custom table rows on all 4 queries.
+    let owner_hdrs = [("X-API-Key", "key_owner_a")];
+    for sql in &queries {
+        let payload = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String((*sql).to_string()).to_canonical_string()
+        );
+        let (st, body) = http_req_headers(
+            &coord.addr,
+            "POST",
+            "/api/v1/query",
+            &owner_hdrs,
+            payload.as_bytes(),
+        );
+        assert_eq!(st, 200, "owner_a `{sql}` failed ({st}): {body}");
+        let rows = json::parse(&body)
+            .unwrap()
+            .get("rows")
+            .and_then(|r| r.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        assert!(rows > 0, "owner_a must see rows for `{sql}`: {body}");
+    }
+
+    // Both roles lacking read access MUST receive HTTP 403 (never HTTP 200).
+    for (label, key) in [
+        ("other_b", "key_other_b"),
+        ("other_wild", "key_other_wild"),
+    ] {
+        let hdrs = [("X-API-Key", key)];
+        for sql in &queries {
+            let payload = format!(
+                r#"{{"query":{}}}"#,
+                JsonValue::String((*sql).to_string()).to_canonical_string()
+            );
+            let (st, body) = http_req_headers(
+                &coord.addr,
+                "POST",
+                "/api/v1/query",
+                &hdrs,
+                payload.as_bytes(),
+            );
+            assert_eq!(
+                st, 403,
+                "{label} must receive HTTP 403 on shadowed table query `{sql}`, got {st}: {body}"
+            );
+        }
+    }
+
+    coord.stop();
+    for h in shard_handles {
+        h.stop();
+    }
+    let _ = fs::remove_dir_all(&base_dir);
+}

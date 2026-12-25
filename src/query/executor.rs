@@ -69129,31 +69129,60 @@ fn execute_aggregation(
             };
             if is_internal_key || !sort_env.contains_key(&ob_key) {
                 let val = if let Some(ref oe) = ob.expr {
-                    let rolled_up = rollup_prefix_len.is_some()
-                        && (is_rollup_key_in_range(oe, None, active_k..resolved_gb.len())
-                            || (!expr_contains_agg(oe)
-                                && !is_rollup_key_in_range(oe, None, 0..active_k)
-                                && rollup_expr_has_col_ref(oe)
-                                && !rollup_expr_retained_only(
-                                    oe,
-                                    &rollup_key_in,
-                                    active_k,
-                                    resolved_gb.len(),
-                                )));
-                    if rolled_up {
-                        JsonValue::Null
+                    // Match the spilled aggregation path: check group keys (`resolved_gb`) FIRST
+                    // so ordering by a rewritten group-key expression reads the group's base-row
+                    // value (or NULL when ROLLUP removed that key) instead of an outer projection
+                    // alias with the same name as a base column.
+                    if let Some(gi) = resolved_gb.iter().position(|ge| rollup_expr_eq_ci(oe, ge)) {
+                        if gi < active_k {
+                            group_rows
+                                .first()
+                                .map(|first| eval_expr(&resolved_gb[gi], first, ctx))
+                                .unwrap_or(JsonValue::Null)
+                        } else {
+                            JsonValue::Null
+                        }
                     } else {
-                        eval_agg_expr(oe, group_rows, out, ctx, qctx)?
+                        let rolled_up = rollup_prefix_len.is_some()
+                            && (is_rollup_key_in_range(oe, None, active_k..resolved_gb.len())
+                                || (!expr_contains_agg(oe)
+                                    && !is_rollup_key_in_range(oe, None, 0..active_k)
+                                    && rollup_expr_has_col_ref(oe)
+                                    && !rollup_expr_retained_only(
+                                        oe,
+                                        &rollup_key_in,
+                                        active_k,
+                                        resolved_gb.len(),
+                                    )));
+                        if rolled_up {
+                            JsonValue::Null
+                        } else {
+                            eval_agg_expr(oe, group_rows, out, ctx, qctx)?
+                        }
                     }
                 } else {
                     let col_e = Expr::Column(ob.column.clone());
-                    let rolled_up = rollup_prefix_len.is_some()
-                        && (is_rollup_key_in_range(&col_e, None, active_k..resolved_gb.len())
-                            || !is_rollup_key_in_range(&col_e, None, 0..active_k));
-                    if rolled_up {
-                        JsonValue::Null
+                    if let Some(gi) = resolved_gb
+                        .iter()
+                        .position(|ge| rollup_expr_eq_ci(&col_e, ge))
+                    {
+                        if gi < active_k {
+                            group_rows
+                                .first()
+                                .map(|first| eval_expr(&resolved_gb[gi], first, ctx))
+                                .unwrap_or(JsonValue::Null)
+                        } else {
+                            JsonValue::Null
+                        }
                     } else {
-                        eval_agg_expr(&col_e, group_rows, out, ctx, qctx)?
+                        let rolled_up = rollup_prefix_len.is_some()
+                            && (is_rollup_key_in_range(&col_e, None, active_k..resolved_gb.len())
+                                || !is_rollup_key_in_range(&col_e, None, 0..active_k));
+                        if rolled_up {
+                            JsonValue::Null
+                        } else {
+                            eval_agg_expr(&col_e, group_rows, out, ctx, qctx)?
+                        }
                     }
                 };
                 sort_env.insert(ob_key, val);
@@ -73497,7 +73526,7 @@ fn eval_agg_expr(
 }
 
 /// Control-byte-prefixed sort-environment key for unprojected / rewritten derived `ORDER BY`
-/// expressions in aggregation so user columns and quoted aliases cannot collide with or hijack it.
+/// expressions in aggregation so user columns and quoted aliases cannot collide with it.
 const AGG_ORD_INTERNAL_PREFIX: &str = "\x1f__agg_ord_";
 
 /// Resolve a 1-based positional index from an `ORDER BY` / `GROUP BY` / `LIMIT BY` expression.
@@ -126138,6 +126167,13 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
     };
     let is_admin = caller.is_admin;
     let caller_tenant = caller.tenant_scope.as_deref();
+    let has_span_rls_policy = match (&role_opt, active_role) {
+        (Some(role), Some(role_name)) if !role.is_superuser => guard
+            .policies_for_role_effective(role_name)?
+            .iter()
+            .any(|p| p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*"),
+        _ => false,
+    };
 
     let lake_cat = db.external_lake_catalog()?;
     let mut out = BTreeMap::new();
@@ -126223,13 +126259,17 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
         }
 
         // 2. Built-in single-shard reference tables in `default`.
+        //    When the caller has a row policy on `spans` or `*`, each shard filters `experiments`
+        //    against its local visible spans, so `experiments`/`experiment`/`dataset_runs` must
+        //    be read from all shards and deduplicated by `experiment_id` instead of `single_shard`.
         if is_default_db
             && matches!(
                 bare_low.as_str(),
                 "experiments" | "dataset_runs" | "experiment" | "generations"
             )
         {
-            let builtin_canon = if bare_low == "generations" {
+            let is_generations = bare_low == "generations";
+            let builtin_canon = if is_generations {
                 "generations"
             } else {
                 "experiments"
@@ -126237,7 +126277,15 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
             let authorized = role_opt
                 .as_ref()
                 .is_none_or(|r| r.allows_table(builtin_canon));
-            out.insert(key, if authorized { "single_shard" } else { "not_found" });
+            let single_shard_ok = authorized && (is_generations || !has_span_rls_policy);
+            out.insert(
+                key,
+                if single_shard_ok {
+                    "single_shard"
+                } else {
+                    "not_found"
+                },
+            );
             continue;
         }
 
@@ -149801,7 +149849,7 @@ mod tests {
             assert_eq!(
                 b_res.get(name).copied(),
                 Some("not_found"),
-                "role_b must receive not_found (no existence leak, no single_shard fallthrough) for `{name}`: {b_res:?}"
+                "role_b must receive not_found (not single_shard) for `{name}`: {b_res:?}"
             );
         }
 
@@ -149903,14 +149951,55 @@ mod tests {
             "role_a's private `generations` must stay not_found for another role: {a_spans_res:?}"
         );
 
+        // Built-in `experiments` / `experiment` / `dataset_runs` MUST NOT return `"single_shard"`
+        // when the caller has a row policy on `spans` or `*` (each shard filters experiments
+        // against its local visible spans), whereas a role without a `spans`/`*` policy gets
+        // `"single_shard"` for unshadowed built-in `experiments`.
+        db.create_role(RoleDef {
+            role_name: "role_no_rls".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["experiments".into()]),
+            api_key: Some("k_no_rls".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        let no_rls_p = mk_principal("role_no_rls", Some("role_no_rls"), false, vec![]);
+        let exp_only = vec!["experiments".to_string()];
+        let spans_rls_exp =
+            resolve_table_routing_kinds_for_principal(&db, &a_spans_p, "default", &exp_only)
+                .unwrap();
+        assert_eq!(
+            spans_rls_exp.get("experiments").copied(),
+            Some("not_found"),
+            "role with spans RLS policy must not route `experiments` to single_shard: {spans_rls_exp:?}"
+        );
+        let wild_rls_exp =
+            resolve_table_routing_kinds_for_principal(&db, &role_a_p, "default", &exp_only)
+                .unwrap();
+        assert_eq!(
+            wild_rls_exp.get("experiments").copied(),
+            Some("not_found"),
+            "role with `*` RLS policy must not route `experiments` to single_shard: {wild_rls_exp:?}"
+        );
+        let no_rls_exp =
+            resolve_table_routing_kinds_for_principal(&db, &no_rls_p, "default", &exp_only)
+                .unwrap();
+        assert_eq!(
+            no_rls_exp.get("experiments").copied(),
+            Some("single_shard"),
+            "role without spans/`*` policy must route unshadowed `experiments` to single_shard: {no_rls_exp:?}"
+        );
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_derived_order_by_expr_no_column_name_hijacking() {
+    fn test_derived_order_by_expr_no_column_name_collision() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_derived_ob_hijack_{}",
+            "tdb_derived_ob_collision_{}",
             SpanId::new_random().to_hex()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -149930,7 +150019,7 @@ mod tests {
         assert_eq!(
             names1,
             vec!["in_set", "not_in"],
-            "a column named `expr` must never hijack derived ORDER BY `amount IN (1, 2)`"
+            "a column named `expr` must never override derived ORDER BY `amount IN (1, 2)`"
         );
 
         // Shadowed aggregate column name: column literally named `sum(amt)` has values opposing
@@ -149945,11 +150034,114 @@ mod tests {
         assert_eq!(
             r2.rows[0][0].as_str(),
             Some("high_real"),
-            "shadowed `sum(amt)` column must never hijack unprojected ORDER BY sum(s.amt) DESC"
+            "shadowed `sum(amt)` column must never override unprojected ORDER BY sum(s.amt) DESC"
         );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_nested_group_by_order_by_alias_collision_memory_spill_and_apply_levels() {
+        let select_sql = "SELECT team, sum(amount) AS amount FROM (SELECT team, amount, amount > 100 AS big FROM payments) s GROUP BY team, big ORDER BY big DESC, team LIMIT 1";
+        let rollup_sql = "SELECT team, sum(amount) AS amount FROM (SELECT team, amount, amount > 100 AS big FROM payments) s GROUP BY team, big WITH ROLLUP ORDER BY big DESC, team";
+        let delete_sql = "DELETE FROM victims WHERE v IN (SELECT team FROM (SELECT team, sum(amount) AS amount FROM (SELECT team, amount, amount > 100 AS big FROM payments) s GROUP BY team, big ORDER BY big DESC, team LIMIT 1) t)";
+
+        for spill_limit in [None, Some(1usize)] {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_nested_gb_ob_sel_{:?}_{}",
+                spill_limit,
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.query_spill_threshold_bytes = spill_limit;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE TABLE payments (team String, amount Int64) ENGINE = MergeTree ORDER BY team")
+                .unwrap();
+            db.query("INSERT INTO payments (team, amount) VALUES ('a', 60), ('a', 60), ('b', 150)")
+                .unwrap();
+
+            let res = db.query(select_sql).unwrap();
+            assert_eq!(res.rows.len(), 1, "spill={spill_limit:?}: {:?}", res.rows);
+            assert_eq!(
+                res.rows[0][0].as_str(),
+                Some("b"),
+                "ORDER BY group key `big` must use base row value, not outer alias sum(amount) (spill={spill_limit:?}): {:?}",
+                res.rows
+            );
+            assert_eq!(res.rows[0][1].as_i64(), Some(150));
+
+            if spill_limit.is_none() {
+                let r_roll = db.query(rollup_sql).unwrap();
+                assert_eq!(
+                    r_roll.rows[0][0].as_str(),
+                    Some("b"),
+                    "WITH ROLLUP must sort group key `big = true` first: {:?}",
+                    r_roll.rows
+                );
+                assert_eq!(r_roll.rows[1][0].as_str(), Some("a"));
+            }
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Direct DELETE + replicated apply levels 1, 2, and 3 — both in memory and with tiny spill.
+        for spill_limit in [None, Some(1usize)] {
+            for mode in [None, Some(1u32), Some(2u32), Some(3u32)] {
+                let dir = std::env::temp_dir().join(format!(
+                    "tdb_nested_gb_ob_del_{:?}_{:?}_{}",
+                    spill_limit,
+                    mode,
+                    SpanId::new_random().to_hex()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let mut cfg = DbConfig::new(&dir);
+                cfg.query_spill_threshold_bytes = spill_limit;
+                let db = TrajectDb::open(cfg).unwrap();
+                db.query("CREATE TABLE payments (team String, amount Int64) ENGINE = MergeTree ORDER BY team")
+                    .unwrap();
+                db.query("INSERT INTO payments (team, amount) VALUES ('a', 60), ('a', 60), ('b', 150)")
+                    .unwrap();
+                db.query("CREATE TABLE victims (v String) ENGINE = MergeTree ORDER BY v")
+                    .unwrap();
+                db.query("INSERT INTO victims (v) VALUES ('a'), ('b')")
+                    .unwrap();
+
+                match mode {
+                    None => {
+                        db.query(delete_sql).unwrap();
+                    }
+                    Some(level) => {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                            0,
+                            500 + u64::from(level),
+                            || {
+                                let _guard =
+                                    crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                                db.query(delete_sql).unwrap();
+                            },
+                        );
+                    }
+                }
+
+                let rem = db.query("SELECT v FROM victims ORDER BY v").unwrap();
+                let teams: Vec<&str> = rem
+                    .rows
+                    .iter()
+                    .map(|r| r[0].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    teams,
+                    vec!["a"],
+                    "DELETE must delete team 'b' across all apply levels and memory/spill modes (spill={spill_limit:?}, mode={mode:?}): {teams:?}"
+                );
+
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 
     #[test]

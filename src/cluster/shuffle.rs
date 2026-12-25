@@ -583,6 +583,10 @@ pub struct ShuffleExchange {
     /// spellings) that answered `"customer"` on `/api/v1/internal/resolve-tables`; shuffle sends
     /// the written name for these instead of a canonical built-in alias.
     pub customer_tables: HashSet<String>,
+    /// True when `/api/v1/internal/resolve-tables` was answered by a shard that implements it
+    /// (not a legacy v1.13.2 fallback), so shards also understand written `dataset_runs` and
+    /// `experiment` table names on `/api/v1/internal/shuffle`.
+    pub modern_table_probe: bool,
 }
 
 impl ShuffleExchange {
@@ -603,6 +607,7 @@ impl ShuffleExchange {
             broadcast_dimension_tables: HashSet::new(),
             external_lake_tables: HashSet::new(),
             customer_tables: HashSet::new(),
+            modern_table_probe: false,
         }
     }
 
@@ -661,6 +666,12 @@ impl ShuffleExchange {
             })
             .filter(|t| !t.is_empty())
             .collect();
+        self
+    }
+
+    /// Record whether `/api/v1/internal/resolve-tables` was handled by a modern shard (not legacy fallback).
+    pub fn with_modern_table_probe(mut self, enabled: bool) -> Self {
+        self.modern_table_probe = enabled;
         self
     }
 
@@ -889,18 +900,27 @@ impl ShuffleExchange {
             let routing_probe_name = bare_clean.unwrap_or(&tbl);
             let fetched = if is_default
                 && (tbl == "users" || tbl == "conversations")
-                && !self.is_broadcast_dimension_table_in_db(routing_probe_name, "default")
+                && !self.is_broadcast_dimension_table_in_db(&tbl, "default")
             {
                 self.fetch_and_merge_entity_rows_with(&tbl, &needed_attrs, fetcher)?
             } else {
-                // Send the written name in `default` ONLY when `/api/v1/internal/resolve-tables`
-                // classified it as `"customer"` or when it parsed as a view/customer table already;
-                // built-in aliases (`annotations`, `observations`, `eval_results`, `dataset_runs`,
-                // etc.) send their canonical name so every shard (including v1.13.2) recognizes it.
-                let send_written = is_default
+                // Send the written name in `default` when `/api/v1/internal/resolve-tables`
+                // classified it as `"customer"`, when it parsed as a view/customer table already,
+                // or on modern shards when `dataset_runs`/`experiment` was not resolved as
+                // `"single_shard"` so each shard enforces local custom-table shadowing and RBAC
+                // on the written spelling instead of substituting built-in `"experiments"`.
+                let is_customer_target = is_default
                     && (is_view
                         || bare_clean.is_some_and(|b| self.customer_tables.contains(b)));
-                let dedup_canonical = if is_default && !send_written {
+                let send_written = is_customer_target
+                    || (is_default
+                        && self.modern_table_probe
+                        && bare_clean.is_some_and(|b| {
+                            b.eq_ignore_ascii_case("dataset_runs")
+                                || b.eq_ignore_ascii_case("experiment")
+                        })
+                        && !self.external_lake_tables.contains(routing_probe_name));
+                let dedup_canonical = if is_default && !is_customer_target {
                     Some(tbl.as_str())
                 } else {
                     None
@@ -955,8 +975,15 @@ impl ShuffleExchange {
                     } else {
                         &tbl
                     };
-                    let single_shard =
-                        self.is_broadcast_dimension_table_in_db(routing_probe_name, "default");
+                    // Use the written name for single-shard broadcast checks only when the written
+                    // customer table name is what is sent; built-in aliases check their canonical
+                    // name plus explicit `"single_shard"` probe answers.
+                    let single_shard = if is_customer_target {
+                        self.is_broadcast_dimension_table_in_db(target, "default")
+                    } else {
+                        self.is_broadcast_dimension_table_in_db(&tbl, "default")
+                            || self.external_lake_tables.contains(routing_probe_name)
+                    };
                     self.fetch_table_from_shards_with_db(
                         target,
                         dedup_canonical,
@@ -7589,6 +7616,91 @@ mod tests {
         );
         assert!(t_alias.iter().any(|(_, t)| t == "spans"), "{t_alias:?}");
         assert!(t_alias.iter().any(|(_, t)| t == "scores"), "{t_alias:?}");
+
+        // Modern probe (`modern_table_probe = true`) with `not_found` for `dataset_runs`/`experiment`:
+        // sends the written name to every shard so local custom-table shadowing and RBAC apply.
+        let collect_wire_targets_modern =
+            |sql: &str, single: HashSet<String>, customer: HashSet<String>, bcast: HashSet<String>| {
+                let crate::query::ast::Statement::Select(jsel) =
+                    crate::query::parser::parse_query(sql).unwrap()
+                else {
+                    panic!("expected SELECT");
+                };
+                let seen_targets: std::sync::Mutex<Vec<(usize, String, String)>> =
+                    std::sync::Mutex::new(Vec::new());
+                let fetcher = |shard_idx: usize,
+                               req_body: &[u8],
+                               _ex: Option<&str>,
+                               _fanin: &AtomicU64,
+                               _max: u64|
+                 -> std::result::Result<Vec<u8>, (u16, String)> {
+                    let v = crate::codec::json::parse(
+                        std::str::from_utf8(req_body).unwrap(),
+                    )
+                    .unwrap();
+                    let mode = v
+                        .get("mode")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let t = v
+                        .get("table")
+                        .or_else(|| v.get("entity"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    seen_targets.lock().unwrap().push((shard_idx, mode, t));
+                    encode_rows_to_arrow_ipc(&["id".to_string()], &[])
+                        .map_err(|e| (500, e.to_string()))
+                };
+                let ex2 = ShuffleExchange::new(vec![
+                    vec!["http://127.0.0.1:1".into()],
+                    vec!["http://127.0.0.1:2".into()],
+                    vec!["http://127.0.0.1:3".into()],
+                ])
+                .with_broadcast_dimension_tables(bcast)
+                .with_external_lake_tables(single)
+                .with_customer_tables(customer)
+                .with_modern_table_probe(true);
+                let _ = ex2.execute_join_shuffle_query_with_fetcher(&jsel, Instant::now(), &fetcher);
+                seen_targets.into_inner().unwrap()
+            };
+
+        let t_modern_unauth = collect_wire_targets_modern(
+            "SELECT s.trace_id, d.id FROM spans s JOIN dataset_runs d ON 1 = 1",
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+        );
+        let dr_calls: Vec<_> = t_modern_unauth
+            .iter()
+            .filter(|(_, m, t)| m == "table_scan" && t == "dataset_runs")
+            .collect();
+        assert_eq!(
+            dr_calls.len(),
+            3,
+            "modern probe not_found dataset_runs must send written `dataset_runs` to all shards: {t_modern_unauth:?}"
+        );
+
+        // `end_users` and `trace_sessions` in `--broadcast-dimension-tables` (without custom table):
+        // canonical name (`users`/`conversations`) is NOT in broadcast list, so entity accumulators
+        // are fetched from ALL 3 shards.
+        let bcast = HashSet::from(["end_users".to_string(), "trace_sessions".to_string()]);
+        let t_end_users = collect_wire_targets_modern(
+            "SELECT count(*) FROM spans s JOIN (SELECT user_id FROM end_users) u ON s.user_id = u.user_id",
+            HashSet::new(),
+            HashSet::new(),
+            bcast,
+        );
+        let ent_calls: Vec<_> = t_end_users
+            .iter()
+            .filter(|(_, m, t)| m == "entity_accumulators" && t == "users")
+            .collect();
+        assert_eq!(
+            ent_calls.len(),
+            3,
+            "unshadowed end_users must merge entity_accumulators across all 3 shards: {t_end_users:?}"
+        );
         assert!(
             !t_alias
                 .iter()
