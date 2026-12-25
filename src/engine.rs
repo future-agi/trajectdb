@@ -9966,18 +9966,10 @@ impl TrajectDb {
         self.stateless_s3().is_some()
     }
 
-    /// Access the incremental rollup view engine.
+    /// Access the incremental rollup view engine in unit tests.
+    #[cfg(test)]
     pub(crate) fn rollup_engine(&self) -> &crate::streaming::incremental_mv::IncrementalRollupEngine {
         &self.rollup_engine
-    }
-
-    /// Look up a stored live or snapshot view definition by lowercased name.
-    pub(crate) fn get_stored_materialized_view(
-        &self,
-        name_lower: &str,
-    ) -> Result<Option<crate::storage::backup::MaterializedView>> {
-        let guard = self.inner.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        guard.eval_lsm.get_materialized_view(name_lower)
     }
 
     /// Access the ClickHouse-compatible In-Memory Dictionary catalog (`dictGet`/`dictHas`).

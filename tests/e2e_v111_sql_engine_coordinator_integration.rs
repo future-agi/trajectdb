@@ -1249,5 +1249,53 @@ fn rollup_refused() {
         assert_eq!(total, Some(24), "expected summed count 24 for `{sql}`: {body_ok}");
     }
 
+    // HAVING on an alias over rollup('v') stays allowed (200), matching v1.13.2.
+    let (st_hav, body_hav) = query(
+        &coord,
+        "SELECT model, SUM(count) AS n FROM rollup('v') GROUP BY model HAVING n > 100",
+    );
+    assert_eq!(
+        st_hav, 200,
+        "rollup GROUP BY ... HAVING n > 100 must return 200, got {st_hav}: {body_hav}"
+    );
+    let hav_v = json::parse(&body_hav).unwrap();
+    let hav_rows = hav_v.get("rows").and_then(JsonValue::as_array).unwrap();
+    assert!(
+        hav_rows.is_empty(),
+        "expected 0 rows for HAVING n > 100 when total is 24: {body_hav}"
+    );
+
+    // Caller permission check runs before the multi-shard 400 refusal: an ungranted role gets 403.
+    let query_with_key = |addr: &str, key: &str, sql: &str| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.into()).to_canonical_string()
+        );
+        let (st, _, b) = http_raw(
+            addr,
+            "POST",
+            "/api/v1/query",
+            &[("X-API-Key", key)],
+            body.as_bytes(),
+        );
+        (st, String::from_utf8_lossy(&b).into_owned())
+    };
+    for sa in [&a0, &a1] {
+        let (st, b) = query(sa, "CREATE ROLE owner_su SUPERUSER API_KEY 'sk-su'");
+        assert_eq!(st, 200, "create superuser on {sa} failed ({st}): {b}");
+        let (st, b) = query_with_key(sa, "sk-su", "CREATE ROLE no_spans_reader API_KEY 'sk-denied'");
+        assert_eq!(st, 200, "create ungranted role on {sa} failed ({st}): {b}");
+    }
+    let (st_dn, body_dn) = query_with_key(&coord, "sk-denied", "SELECT * FROM rollup('v')");
+    assert_eq!(
+        st_dn, 403,
+        "ungranted role querying raw rollup('v') must get 403, got {st_dn}: {body_dn}"
+    );
+    let (st_su, body_su) = query_with_key(&coord, "sk-su", "SELECT * FROM rollup('v')");
+    assert_eq!(
+        st_su, 400,
+        "authorized role querying raw rollup('v') must still get 400, got {st_su}: {body_su}"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

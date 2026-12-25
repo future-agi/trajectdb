@@ -2277,5 +2277,50 @@ fn forest_refused() {
     let rows = parsed.get("rows").and_then(JsonValue::as_array).unwrap();
     assert_eq!(rows.len(), 2, "custom table rollout_forest must return both rows: {body_rd}");
 
+    // Caller permission check runs before the multi-shard 400 refusal: an ungranted role gets 403.
+    let query_with_key = |addr: &str, key: &str, sql: &str| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.into()).to_canonical_string()
+        );
+        let (st, _, b) = http_raw(
+            addr,
+            "POST",
+            "/api/v1/query",
+            &[("X-API-Key", key)],
+            body.as_bytes(),
+        );
+        (st, String::from_utf8_lossy(&b).into_owned())
+    };
+    for sa in [&a0, &a1] {
+        let (st, b) = http_request(
+            sa,
+            "POST",
+            "/api/v1/query",
+            r#"{"query":"CREATE ROLE owner_su SUPERUSER API_KEY 'sk-su'"}"#,
+        );
+        assert_eq!(st, 200, "create superuser on {sa} failed ({st}): {b}");
+        let (st, b) = query_with_key(sa, "sk-su", "CREATE ROLE no_spans_reader API_KEY 'sk-denied'");
+        assert_eq!(st, 200, "create ungranted role on {sa} failed ({st}): {b}");
+    }
+    let (st_dn, body_dn) = query_with_key(
+        &coord,
+        "sk-denied",
+        "SELECT * FROM ROLLOUT_FOREST(prompt_group = 'g')",
+    );
+    assert_eq!(
+        st_dn, 403,
+        "ungranted role querying ROLLOUT_FOREST(...) must get 403, got {st_dn}: {body_dn}"
+    );
+    let (st_su, body_su) = query_with_key(
+        &coord,
+        "sk-su",
+        "SELECT * FROM ROLLOUT_FOREST(prompt_group = 'g')",
+    );
+    assert_eq!(
+        st_su, 400,
+        "authorized role querying ROLLOUT_FOREST(...) must still get 400, got {st_su}: {body_su}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

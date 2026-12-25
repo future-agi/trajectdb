@@ -6165,7 +6165,7 @@ fn deferred_policy_value_with_case_folding(
     })
 }
 
-pub(crate) const LIVE_VIEW_PREFIX: &str = "/*__VIEW__*/";
+const LIVE_VIEW_PREFIX: &str = "/*__VIEW__*/";
 pub(crate) const CH_DIALECT_VIEW_PREFIX: &str = "/*__CH__*/";
 const MAX_LIVE_VIEW_DEPTH: usize = 8;
 

@@ -17768,6 +17768,25 @@ fn execute_scatter_gather_sql_cancellable(
     Ok(res)
 }
 
+fn execute_scatter_gather_sql_depth(
+    state: &CoordinatorState,
+    sql_text: &str,
+    extra_req_obj: Option<JsonValue>,
+    fwd_hdrs: &[(String, String)],
+    subquery_depth: usize,
+    allow_mv_state: bool,
+) -> std::result::Result<MergedQueryResult, (u16, String)> {
+    execute_scatter_gather_sql_depth_cancellable(
+        state,
+        sql_text,
+        extra_req_obj,
+        fwd_hdrs,
+        subquery_depth,
+        allow_mv_state,
+        None,
+    )
+}
+
 fn is_legacy_dremel_mv_state_unsupported_err(code: u16, msg: &str) -> bool {
     matches!(code, 401 | 403 | 404)
         || (code == 400
@@ -17822,7 +17841,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     allow_internal_mv_state_merge: bool,
     cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
-    execute_scatter_gather_sql_depth_cancellable_with_use(
+    execute_scatter_gather_sql_depth_cancellable_with_reagg(
         state,
         sql_text,
         extra_req_obj,
@@ -17831,26 +17850,23 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         allow_mv_state,
         allow_internal_mv_state_merge,
         cancelled,
-        None,
+        false,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_scatter_gather_sql_depth_cancellable_with_use(
+fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
     state: &CoordinatorState,
     sql_text: &str,
-    mut extra_req_obj: Option<JsonValue>,
+    extra_req_obj: Option<JsonValue>,
     fwd_hdrs: &[(String, String)],
     subquery_depth: usize,
     allow_mv_state: bool,
     allow_internal_mv_state_merge: bool,
     cancelled: Option<&AtomicBool>,
-    inherited_use: Option<crate::query::cross_shard_sources::SourceUse>,
+    outer_rollup_reagg: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     const MAX_DERIVED_SUBQUERY_DEPTH: usize = 8;
-    if let Some(ref mut req_obj) = extra_req_obj {
-        crate::query::cross_shard_sources::strip_client_carrier(req_obj);
-    }
     let start = Instant::now();
     let used_cold_reader = AtomicBool::new(false);
     let _latency_guard = QueryLatencyObserveGuard {
@@ -18066,8 +18082,6 @@ fn execute_scatter_gather_sql_depth_cancellable_with_use(
         shards.truncate(1);
     }
 
-    let mut cross_shard_carrier: Option<crate::query::cross_shard_sources::CrossShardCarrier> =
-        None;
     if shards.len() > 1 {
         // A routable `SHOW TREE` was already pinned to one shard above; anything left here
         // would be answered from partial data or concatenated per-shard aggregates.
@@ -18093,7 +18107,6 @@ fn execute_scatter_gather_sql_depth_cancellable_with_use(
                 start,
                 subquery_depth,
                 allow_mv_state,
-                inherited_use,
             );
         }
         if let Some(ref mut sel) = parsed_select {
@@ -18104,11 +18117,9 @@ fn execute_scatter_gather_sql_depth_cancellable_with_use(
             if select_is_tableless_source(sel) || select_is_system_table_source(sel) {
                 return Err((400, NODE_METADATA_SHARDED_SUBQUERY_MSG.into()));
             }
-            if let Some(reason) = crate::query::cross_shard_sources::syntax_refusal_for_select(
-                sel,
-                inherited_use.as_ref(),
-            ) {
-                return Err((400, reason));
+            if let Some(reason) = syntax_refusal_for_multi_shard_select(sel, outer_rollup_reagg) {
+                verify_caller_can_read_spans_for_refusal(state, fwd_hdrs)?;
+                return Err((400, reason.into()));
             }
             // Derived-table subquery (`SELECT ... FROM (<inner SELECT>) [AS alias]`):
             // Execute the inner distributed query through Coordinator scatter-gather, then
@@ -18130,17 +18141,9 @@ fn execute_scatter_gather_sql_depth_cancellable_with_use(
                     start,
                     subquery_depth,
                     allow_mv_state,
-                    inherited_use,
+                    outer_rollup_reagg,
                 );
             }
-            // Capture the user AST's source usage BEFORE any Dremel rewrite mutates projections.
-            cross_shard_carrier = Some(
-                crate::query::cross_shard_sources::CrossShardCarrier::for_select(
-                    sel,
-                    &state.broadcast_dimension_tables,
-                    inherited_use.as_ref(),
-                ),
-            );
             // Distributed Arrow IPC Shuffle Exchange:
             // 1. Cross-shard non-colocated JOINs (`spans JOIN memories`, etc.)
             //    Trace-colocated JOINs (`spans c JOIN spans p ON c.trace_id = p.trace_id`,
@@ -18659,22 +18662,10 @@ fn execute_scatter_gather_sql_depth_cancellable_with_use(
             } else {
                 m.insert("sql".into(), JsonValue::String(final_sql.to_string()));
             }
-            if let Some(ref carrier) = cross_shard_carrier {
-                m.insert(
-                    crate::query::cross_shard_sources::CROSS_SHARD_BODY_KEY.into(),
-                    carrier.to_json(),
-                );
-            }
             JsonValue::Object(m.clone()).to_canonical_string().into_bytes()
         } else {
             let mut m = BTreeMap::new();
             m.insert("query".into(), JsonValue::String(final_sql.to_string()));
-            if let Some(ref carrier) = cross_shard_carrier {
-                m.insert(
-                    crate::query::cross_shard_sources::CROSS_SHARD_BODY_KEY.into(),
-                    carrier.to_json(),
-                );
-            }
             JsonValue::Object(m).to_canonical_string().into_bytes()
         }
     };
@@ -18994,7 +18985,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_use(
                 .is_some()
         }) {
             drop(_read_guard);
-            return execute_scatter_gather_sql_depth_cancellable_with_use(
+            return execute_scatter_gather_sql_depth_cancellable_ex(
                 state,
                 sql_text,
                 extra_req_obj,
@@ -19003,7 +18994,6 @@ fn execute_scatter_gather_sql_depth_cancellable_with_use(
                 allow_mv_state,
                 false,
                 cancelled,
-                inherited_use,
             );
         }
         if results.iter().any(|(_, _, r)| {
@@ -20753,13 +20743,10 @@ fn scatter_gather_flight_query(
     req: &HttpRequest,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    let (sql_text, mut parsed_req_obj) = match parse_sql_body(&req.body) {
+    let (sql_text, parsed_req_obj) = match parse_sql_body(&req.body) {
         Ok(x) => x,
         Err(resp) => return resp,
     };
-    if let Some(ref mut req_obj) = parsed_req_obj {
-        crate::query::cross_shard_sources::strip_client_carrier(req_obj);
-    }
     // Strictly allow ONLY read-only SELECT / HYBRID SEARCH / EXPLAIN / EXPLAIN ANALYZE / STATS
     // on Arrow IPC scatter-gather so mutating DML/DDL statements can NEVER be fanned out or retried!
     let parsed_stmt = match crate::query::parser::parse_query(&sql_text) {
@@ -20811,10 +20798,12 @@ fn scatter_gather_flight_query(
 
     if shards.len() > 1
         && let Some(ref sel) = parsed_sel
-        && let Some(reason) =
-            crate::query::cross_shard_sources::syntax_refusal_for_select(sel, None)
+        && let Some(reason) = syntax_refusal_for_multi_shard_select(sel, false)
     {
-        return HttpResponse::error_json(400, &reason);
+        if let Err((code, msg)) = verify_caller_can_read_spans_for_refusal(state, fwd_hdrs) {
+            return HttpResponse::error_json(code, &msg);
+        }
+        return HttpResponse::error_json(400, reason);
     }
 
     let needs_two_phase_merge = force_coord_merge
@@ -20899,31 +20888,6 @@ fn scatter_gather_flight_query(
     }
 
     // Pure scan/filter: fan out native Arrow IPC directly across all shards and concatenate RecordBatches!
-    let fanout_body: Vec<u8> = {
-        let mut obj = match parsed_req_obj {
-            Some(JsonValue::Object(m)) => m,
-            _ => {
-                let mut m = BTreeMap::new();
-                m.insert("query".into(), JsonValue::String(sql_text.clone()));
-                m
-            }
-        };
-        if shards.len() > 1
-            && let Some(ref sel) = parsed_sel
-        {
-            let carrier = crate::query::cross_shard_sources::CrossShardCarrier::for_select(
-                sel,
-                &state.broadcast_dimension_tables,
-                None,
-            );
-            obj.insert(
-                crate::query::cross_shard_sources::CROSS_SHARD_BODY_KEY.into(),
-                carrier.to_json(),
-            );
-        }
-        JsonValue::Object(obj).to_canonical_string().into_bytes()
-    };
-    let fanout_body_ref = fanout_body.as_slice();
     state.scatter_queries.fetch_add(1, Ordering::Relaxed);
     let max_fanin = state.max_fanin_bytes as u64;
     let total_bytes = AtomicU64::new(0);
@@ -20946,7 +20910,7 @@ fn scatter_gather_flight_query(
                         eps,
                         "POST",
                         "/api/v1/flight/query",
-                        fanout_body_ref,
+                        &req.body,
                         &sh_hdrs,
                         sql_scope,
                         arrow_use_readers,
@@ -27920,6 +27884,358 @@ fn having_expr_supported_strict(e: &crate::query::ast::Expr, allow_mv_state: boo
 /// Returns true if `e` contains ANY aggregate or `*State` function known to the SQL engine.
 /// Consulting `executor::is_known_agg_function` + `executor::is_mv_state_function` guarantees
 /// fail-closed behavior: no aggregate can silently fall through to raw per-shard concatenation.
+/// Returns true when `TableRef::RolloutForest` carries any explicit argument.
+/// A bare `rollout_forest` without arguments may refer to a user custom table of that name.
+pub(crate) fn rollout_forest_has_args(tref: &crate::query::ast::TableRef) -> bool {
+    matches!(
+        tref,
+        crate::query::ast::TableRef::RolloutForest {
+            prompt_group: Some(_),
+            ..
+        } | crate::query::ast::TableRef::RolloutForest {
+            project_id: Some(_),
+            ..
+        } | crate::query::ast::TableRef::RolloutForest { gamma: Some(_), .. }
+            | crate::query::ast::TableRef::RolloutForest {
+                gae_lambda: Some(_),
+                ..
+            }
+            | crate::query::ast::TableRef::RolloutForest {
+                method: Some(_),
+                ..
+            }
+            | crate::query::ast::TableRef::RolloutForest {
+                hydrate_top_k: Some(_),
+                ..
+            }
+    )
+}
+
+fn expr_contains_rollout_forest_with_args(e: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    match e {
+        Expr::ScalarSubquery(sub)
+        | Expr::Exists(sub) => select_contains_rollout_forest_with_args(sub),
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            expr_contains_rollout_forest_with_args(expr)
+                || select_contains_rollout_forest_with_args(subquery)
+        }
+        Expr::Function { args, .. } => args.iter().any(expr_contains_rollout_forest_with_args),
+        Expr::Lambda { body, .. }
+        | Expr::CountDistinct(body)
+        | Expr::UnaryNeg(body)
+        | Expr::Not(body)
+        | Expr::Cast { expr: body, .. }
+        | Expr::IsNull { expr: body, .. }
+        | Expr::InList { expr: body, .. }
+        | Expr::NotInList { expr: body, .. } => expr_contains_rollout_forest_with_args(body),
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_contains_rollout_forest_with_args)
+                || partition_by_exprs
+                    .iter()
+                    .any(expr_contains_rollout_forest_with_args)
+                || order_by
+                    .iter()
+                    .any(|o| o.expr.as_ref().is_some_and(expr_contains_rollout_forest_with_args))
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_rollout_forest_with_args(left)
+                || expr_contains_rollout_forest_with_args(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_rollout_forest_with_args(expr)
+                || expr_contains_rollout_forest_with_args(low)
+                || expr_contains_rollout_forest_with_args(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(expr_contains_rollout_forest_with_args)
+                || branches.iter().any(|(c, t)| {
+                    expr_contains_rollout_forest_with_args(c)
+                        || expr_contains_rollout_forest_with_args(t)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_contains_rollout_forest_with_args)
+        }
+        _ => false,
+    }
+}
+
+fn table_ref_contains_rollout_forest_with_args(tref: &crate::query::ast::TableRef) -> bool {
+    if rollout_forest_has_args(tref) {
+        return true;
+    }
+    if let crate::query::ast::TableRef::Subquery(sub) = tref {
+        return select_contains_rollout_forest_with_args(sub);
+    }
+    false
+}
+
+fn select_contains_rollout_forest_with_args(sel: &crate::query::ast::SelectStmt) -> bool {
+    if table_ref_contains_rollout_forest_with_args(&sel.from)
+        || sel
+            .joins
+            .iter()
+            .any(|j| table_ref_contains_rollout_forest_with_args(&j.table))
+        || sel
+            .ctes
+            .iter()
+            .any(|c| select_contains_rollout_forest_with_args(&c.query))
+        || sel
+            .set_ops
+            .iter()
+            .any(|(_, rhs)| select_contains_rollout_forest_with_args(rhs))
+    {
+        return true;
+    }
+    sel.projections.iter().any(|p| match p {
+        crate::query::ast::SelectItem::Expr { expr, .. } => {
+            expr_contains_rollout_forest_with_args(expr)
+        }
+        _ => false,
+    }) || sel
+        .where_clause
+        .as_ref()
+        .is_some_and(expr_contains_rollout_forest_with_args)
+        || sel
+            .having
+            .as_ref()
+            .is_some_and(expr_contains_rollout_forest_with_args)
+        || sel.joins.iter().any(|j| {
+            j.on.as_ref()
+                .is_some_and(expr_contains_rollout_forest_with_args)
+        })
+        || sel
+            .group_by_exprs
+            .iter()
+            .any(expr_contains_rollout_forest_with_args)
+        || sel
+            .order_by
+            .iter()
+            .any(|o| o.expr.as_ref().is_some_and(expr_contains_rollout_forest_with_args))
+        || sel
+            .limit_by
+            .as_ref()
+            .is_some_and(|(_, exprs)| exprs.iter().any(expr_contains_rollout_forest_with_args))
+}
+
+fn expr_contains_rollup_agg(e: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    match e {
+        Expr::CountDistinct(_) => true,
+        Expr::Window { .. } => false,
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            crate::query::executor::is_known_agg_function(up.as_str())
+                || crate::query::executor::is_mv_state_function(up.as_str())
+                || crate::query::executor::is_internal_dremel_agg_function(up.as_str())
+                || is_dremel_leaf_agg_name(up.as_str())
+                || args.iter().any(expr_contains_rollup_agg)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_rollup_agg(left) || expr_contains_rollup_agg(right)
+        }
+        Expr::UnaryNeg(x)
+        | Expr::Not(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. }
+        | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. }
+        | Expr::InSubquery { expr: x, .. }
+        | Expr::NotInSubquery { expr: x, .. }
+        | Expr::Lambda { body: x, .. } => expr_contains_rollup_agg(x),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_rollup_agg(expr)
+                || expr_contains_rollup_agg(low)
+                || expr_contains_rollup_agg(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_rollup_agg)
+                || branches
+                    .iter()
+                    .any(|(c, t)| expr_contains_rollup_agg(c) || expr_contains_rollup_agg(t))
+                || else_expr.as_deref().is_some_and(expr_contains_rollup_agg)
+        }
+        _ => false,
+    }
+}
+
+fn select_has_outer_rollup_reagg(sel: &crate::query::ast::SelectStmt) -> bool {
+    sel.distinct
+        || !sel.group_by.is_empty()
+        || !sel.group_by_exprs.is_empty()
+        || sel.having.is_some()
+        || sel.projections.iter().any(|p| match p {
+            crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_rollup_agg(expr),
+            _ => false,
+        })
+}
+
+fn table_ref_contains_rollup_view(tref: &crate::query::ast::TableRef) -> bool {
+    match tref {
+        crate::query::ast::TableRef::RollupView { .. } => true,
+        crate::query::ast::TableRef::Subquery(sub) => select_contains_rollup_view(sub),
+        _ => false,
+    }
+}
+
+fn select_contains_rollup_view(sel: &crate::query::ast::SelectStmt) -> bool {
+    table_ref_contains_rollup_view(&sel.from)
+        || sel
+            .joins
+            .iter()
+            .any(|j| table_ref_contains_rollup_view(&j.table))
+        || sel
+            .ctes
+            .iter()
+            .any(|c| select_contains_rollup_view(&c.query))
+        || sel
+            .set_ops
+            .iter()
+            .any(|(_, rhs)| select_contains_rollup_view(rhs))
+}
+
+fn select_has_refused_rollup(sel: &crate::query::ast::SelectStmt, outer_reagg: bool) -> bool {
+    let this_reagg = outer_reagg || select_has_outer_rollup_reagg(sel);
+    if !sel.joins.is_empty() {
+        // Any JOIN reading `rollup('<name>')` (directly or through a subquery/CTE) is refused
+        // on multi-shard clusters because each shard holds only partial rollup buckets.
+        if table_ref_contains_rollup_view(&sel.from)
+            || sel
+                .joins
+                .iter()
+                .any(|j| table_ref_contains_rollup_view(&j.table))
+            || sel
+                .ctes
+                .iter()
+                .any(|c| select_contains_rollup_view(&c.query))
+        {
+            return true;
+        }
+    } else {
+        for cte in &sel.ctes {
+            if select_has_refused_rollup(&cte.query, this_reagg) {
+                return true;
+            }
+        }
+        match &sel.from {
+            crate::query::ast::TableRef::RollupView { .. } if !this_reagg => return true,
+            crate::query::ast::TableRef::Subquery(sub)
+                if select_has_refused_rollup(sub, this_reagg) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    for (op, rhs) in &sel.set_ops {
+        let rhs_reagg = match op {
+            crate::query::ast::SetOpKind::UnionAll => outer_reagg,
+            _ => true,
+        };
+        if select_has_refused_rollup(rhs, rhs_reagg) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Syntax-level multi-shard refusal for `ROLLOUT_FOREST(...)` with arguments and raw or joined
+/// `rollup('<name>')` reads.
+fn syntax_refusal_for_multi_shard_select(
+    sel: &crate::query::ast::SelectStmt,
+    outer_reagg: bool,
+) -> Option<&'static str> {
+    if select_contains_rollout_forest_with_args(sel) {
+        return Some(crate::cluster::route_classes::ROLLOUT_FOREST_REASON);
+    }
+    if select_has_refused_rollup(sel, outer_reagg) {
+        return Some(crate::cluster::route_classes::ROLLUP_QUERY_REASON);
+    }
+    None
+}
+
+/// Before returning a multi-shard `400` refusal for `ROLLOUT_FOREST(...)` or `rollup('<name>')`,
+/// check that the caller is authorized to read `spans` on a shard so unauthenticated or
+/// ungranted callers continue to receive `401` / `403`.
+fn verify_caller_can_read_spans_for_refusal(
+    state: &CoordinatorState,
+    fwd_hdrs: &[(String, String)],
+) -> std::result::Result<(), (u16, String)> {
+    let shard_endpoint_sets: Vec<Vec<String>> = {
+        let Ok(ring) = state.ring.read() else {
+            return Ok(());
+        };
+        let mut all = ring.all_shards();
+        all.sort_by_key(|s| s.shard_id);
+        all.into_iter().map(|s| s.endpoints.clone()).collect()
+    };
+    let auth_hdrs: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter(|(k, _)| {
+            let low = k.to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "authorization"
+                    | "x-api-key"
+                    | "x-trajectdb-role"
+                    | "x-clickhouse-user"
+                    | "x-clickhouse-key"
+            )
+        })
+        .cloned()
+        .collect();
+    let probe_body = br#"{"query":"SELECT 1 FROM spans LIMIT 0"}"#;
+    for endpoints in &shard_endpoint_sets {
+        if let Ok((status, resp_body)) = send_with_safe_failover(
+            state,
+            endpoints,
+            "POST",
+            "/api/v1/query",
+            probe_body,
+            &auth_hdrs,
+            true,
+            state.max_fanin_bytes,
+        ) {
+            if matches!(status, 401 | 403) {
+                let msg = String::from_utf8(resp_body)
+                    .ok()
+                    .and_then(|s| {
+                        crate::codec::json::parse(&s)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("error").and_then(|e| e.as_str()).map(str::to_string)
+                            })
+                            .or(Some(s))
+                    })
+                    .unwrap_or_else(|| "permission denied".into());
+                return Err((status, msg));
+            }
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 fn expr_contains_any_agg(e: &crate::query::ast::Expr) -> bool {
     use crate::query::ast::Expr;
     match e {
@@ -33733,13 +34049,13 @@ fn validate_coordinator_multi_shard_sql_depth(
     sql_text: &str,
     allow_mv_state: bool,
 ) -> std::result::Result<CoordinatorQueryPlanKind, String> {
-    validate_coordinator_multi_shard_sql_depth_with_use(sql_text, allow_mv_state, None)
+    validate_coordinator_multi_shard_sql_depth_with_reagg(sql_text, allow_mv_state, false)
 }
 
-fn validate_coordinator_multi_shard_sql_depth_with_use(
+fn validate_coordinator_multi_shard_sql_depth_with_reagg(
     sql_text: &str,
     allow_mv_state: bool,
-    inherited_use: Option<&crate::query::cross_shard_sources::SourceUse>,
+    outer_rollup_reagg: bool,
 ) -> std::result::Result<CoordinatorQueryPlanKind, String> {
     let stmt = crate::query::parser::parse_query(sql_text)
         .map_err(|e| format!("SQL parse error: {e}"))?;
@@ -33787,36 +34103,7 @@ fn validate_coordinator_multi_shard_sql_depth_with_use(
         crate::query::ast::Statement::Stats => {
             Ok(CoordinatorQueryPlanKind::SimpleScatterGather { distinct: false })
         }
-        crate::query::ast::Statement::SetOp {
-            op,
-            left,
-            right,
-            limit,
-            offset,
-            ..
-        } => {
-            let set_branch_use = if op == crate::query::ast::SetOpKind::UnionAll
-                && limit.is_none()
-                && offset == 0
-            {
-                inherited_use
-            } else {
-                None
-            };
-            if let Some(reason) =
-                crate::query::cross_shard_sources::syntax_refusal_for_statement(
-                    &left,
-                    set_branch_use,
-                )
-                .or_else(|| {
-                    crate::query::cross_shard_sources::syntax_refusal_for_statement(
-                        &right,
-                        set_branch_use,
-                    )
-                })
-            {
-                return Err(reason);
-            }
+        crate::query::ast::Statement::SetOp { left, right, .. } => {
             if !allow_mv_state && (stmt_contains_mv_state(&left) || stmt_contains_mv_state(&right))
             {
                 return Err(
@@ -33829,11 +34116,8 @@ fn validate_coordinator_multi_shard_sql_depth_with_use(
             if select_is_tableless_source(&sel) || select_is_system_table_source(&sel) {
                 return Err(NODE_METADATA_SHARDED_SUBQUERY_MSG.into());
             }
-            if let Some(reason) = crate::query::cross_shard_sources::syntax_refusal_for_select(
-                &sel,
-                inherited_use,
-            ) {
-                return Err(reason);
+            if let Some(reason) = syntax_refusal_for_multi_shard_select(&sel, outer_rollup_reagg) {
+                return Err(reason.into());
             }
             if can_exec_derived_subquery(&sel) {
                 if !allow_mv_state && select_contains_mv_state(&sel) {
@@ -33844,18 +34128,8 @@ fn validate_coordinator_multi_shard_sql_depth_with_use(
                 validate_derived_outer_aggs(&sel).map_err(|(_, msg)| msg)?;
                 let inner_sql = extract_derived_subquery_sql(sql_text)
                     .ok_or_else(|| "failed to extract derived-table subquery SQL".to_string())?;
-                let next_use = crate::query::parser::parse_query(&inner_sql).ok().and_then(|st| {
-                    crate::query::cross_shard_sources::derived_outer_use_for_inner_stmt(
-                        &sel,
-                        inherited_use,
-                        &st,
-                    )
-                });
-                validate_coordinator_multi_shard_sql_depth_with_use(
-                    &inner_sql,
-                    true,
-                    next_use.as_ref(),
-                )?;
+                let next_reagg = outer_rollup_reagg || select_has_outer_rollup_reagg(&sel);
+                validate_coordinator_multi_shard_sql_depth_with_reagg(&inner_sql, true, next_reagg)?;
                 return Ok(CoordinatorQueryPlanKind::DerivedSubquery);
             }
             let has_agg_or_gb = !sel.group_by.is_empty()
@@ -38135,7 +38409,6 @@ struct SetOpTrailing<'a> {
 /// Split a top-level `UNION [ALL|DISTINCT] | INTERSECT | EXCEPT` query into `(op, branch_sql)`
 /// segments ignoring quoted strings and parenthesized subqueries, then execute each branch via
 /// full Coordinator scatter-gather and combine rows with exact SQL set semantics!
-#[allow(clippy::too_many_arguments)]
 fn execute_distributed_set_op(
     state: &CoordinatorState,
     sql_text: &str,
@@ -38144,7 +38417,6 @@ fn execute_distributed_set_op(
     start: Instant,
     subquery_depth: usize,
     allow_mv_state: bool,
-    inherited_use: Option<crate::query::cross_shard_sources::SourceUse>,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     use crate::query::ast::SetOpKind;
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
@@ -38334,52 +38606,15 @@ fn execute_distributed_set_op(
     let mut total_pruned = 0i64;
     let mut any_no_cache = false;
 
-    let all_union_all = trailing.limit.is_none()
-        && trailing.offset == 0
-        && parts
-            .iter()
-            .skip(1)
-            .all(|(op, _)| *op == Some(SetOpKind::UnionAll));
-    let first_branch_sel = if all_union_all && inherited_use.is_some() {
-        parts
-            .first()
-            .and_then(|(_, sql)| crate::query::parser::parse_query_with_dialect(sql, sql_dialect).ok())
-            .and_then(|st| match st {
-                crate::query::ast::Statement::Select(s) => Some(s),
-                _ => None,
-            })
-    } else {
-        None
-    };
     let mut evaluated: Vec<(Option<SetOpKind>, Vec<JsonValue>)> = Vec::with_capacity(parts.len());
     for (idx, (op_opt, branch_sql)) in parts.into_iter().enumerate() {
-        let branch_use = if all_union_all {
-            inherited_use.as_ref().map(|u| {
-                if idx > 0
-                    && let Some(ref first_sel) = first_branch_sel
-                    && let Ok(crate::query::ast::Statement::Select(ref cur_sel)) =
-                        crate::query::parser::parse_query_with_dialect(&branch_sql, sql_dialect)
-                {
-                    crate::query::cross_shard_sources::remap_use_for_union_all_branch(
-                        u, first_sel, cur_sel,
-                    )
-                } else {
-                    u.clone()
-                }
-            })
-        } else {
-            None
-        };
-        let b_res = execute_scatter_gather_sql_depth_cancellable_with_use(
+        let b_res = execute_scatter_gather_sql_depth(
             state,
             &branch_sql,
             None,
             fwd_hdrs,
             subquery_depth + 1,
             allow_mv_state,
-            true,
-            None,
-            branch_use,
         )?;
         total_shards = total_shards.max(b_res.shards_queried);
         total_scanned += b_res.segments_scanned;
@@ -41321,7 +41556,7 @@ fn execute_derived_subquery_select(
     start: Instant,
     subquery_depth: usize,
     allow_mv_state: bool,
-    inherited_use: Option<crate::query::cross_shard_sources::SourceUse>,
+    outer_rollup_reagg: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     if select_contains_internal_dremel_agg(outer_sel) {
         return Err((400, "unknown SQL function __MV_STATE_MERGE__".into()));
@@ -41341,16 +41576,8 @@ fn execute_derived_subquery_select(
             "failed to extract derived-table subquery SQL from FROM (...)".into(),
         ));
     };
-    let inner_use = crate::query::parser::parse_query_with_dialect(&inner_sql, sql_dialect)
-        .ok()
-        .and_then(|inner_stmt| {
-            crate::query::cross_shard_sources::derived_outer_use_for_inner_stmt(
-                outer_sel,
-                inherited_use.as_ref(),
-                &inner_stmt,
-            )
-        });
-    let inner_res = execute_scatter_gather_sql_depth_cancellable_with_use(
+    let inner_reagg = outer_rollup_reagg || select_has_outer_rollup_reagg(outer_sel);
+    let inner_res = execute_scatter_gather_sql_depth_cancellable_with_reagg(
         state,
         &inner_sql,
         None,
@@ -41359,7 +41586,7 @@ fn execute_derived_subquery_select(
         true,
         true,
         None,
-        inner_use,
+        inner_reagg,
     )?;
     let inner_rows_pos =
         MergedQueryResult::take_positional_rows(&inner_res.columns, inner_res.rows);
@@ -56556,4 +56783,57 @@ mod route_fence_cutover_tests {
         assert!(!dml_subquery_reads_shard_rows(&tableless, "default", true));
     }
 
+    #[test]
+    fn multi_shard_syntax_refusal_rollout_forest_and_rollup() {
+        let parse_sel = |sql: &str| match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+
+        // ROLLOUT_FOREST with arguments is refused; bare rollout_forest is allowed for custom table shadowing.
+        assert_eq!(
+            syntax_refusal_for_multi_shard_select(
+                &parse_sel("SELECT * FROM ROLLOUT_FOREST(prompt_group = 'g')"),
+                false,
+            ),
+            Some(crate::cluster::route_classes::ROLLOUT_FOREST_REASON)
+        );
+        assert_eq!(
+            syntax_refusal_for_multi_shard_select(
+                &parse_sel("SELECT * FROM rollout_forest"),
+                false,
+            ),
+            None
+        );
+
+        // Raw rollup('v') and JOIN with rollup('v') are refused.
+        for bad in [
+            "SELECT * FROM rollup('v')",
+            "SELECT model, count FROM rollup('v') WHERE model = 'm1'",
+            "SELECT * FROM (SELECT * FROM rollup('v')) t",
+            "SELECT r.model, s.name FROM rollup('v') r JOIN spans s ON r.model = s.model",
+            "SELECT s.name, r.model FROM spans s JOIN rollup('v') r ON s.model = r.model",
+        ] {
+            assert_eq!(
+                syntax_refusal_for_multi_shard_select(&parse_sel(bad), false),
+                Some(crate::cluster::route_classes::ROLLUP_QUERY_REASON),
+                "expected refusal for: {bad}"
+            );
+        }
+
+        // Aggregated / grouped / DISTINCT / derived-table re-aggregated rollup('v') queries stay allowed.
+        for ok in [
+            "SELECT model, SUM(count) AS total FROM rollup('v') GROUP BY model",
+            "SELECT model, SUM(count) AS n FROM rollup('v') GROUP BY model HAVING n > 100",
+            "SELECT model, SUM(count) AS total FROM (SELECT * FROM rollup('v')) t GROUP BY model",
+            "SELECT DISTINCT model FROM rollup('v')",
+            "SELECT COUNT(*) FROM rollup('v')",
+        ] {
+            assert_eq!(
+                syntax_refusal_for_multi_shard_select(&parse_sel(ok), false),
+                None,
+                "expected allowed for: {ok}"
+            );
+        }
+    }
 }

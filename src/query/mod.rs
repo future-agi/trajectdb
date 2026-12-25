@@ -1,7 +1,6 @@
 pub mod ast;
 pub mod cbo;
 pub mod compaction;
-pub(crate) mod cross_shard_sources;
 pub mod dag_algebra;
 pub mod executor;
 pub mod expr_vm;
