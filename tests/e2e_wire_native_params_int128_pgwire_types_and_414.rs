@@ -126,6 +126,7 @@ fn ch_connect_v54460(addr: SocketAddr) -> (TcpStream, u64) {
 enum ChCell {
     Null,
     Int64(i64),
+    Float64Bits(u64),
     Str(String),
 }
 
@@ -230,6 +231,26 @@ fn ch_query_with_params(
                                     col_vals.push(ChCell::Int64(i64::from_le_bytes(b)));
                                 }
                             }
+                            "Float64" => {
+                                for _ in 0..nrows {
+                                    let mut b = [0u8; 8];
+                                    stream.read_exact(&mut b).unwrap();
+                                    col_vals.push(ChCell::Float64Bits(u64::from_le_bytes(b)));
+                                }
+                            }
+                            "Nullable(Float64)" => {
+                                let mut nulls = vec![0u8; nrows];
+                                stream.read_exact(&mut nulls).unwrap();
+                                for &is_null in &nulls {
+                                    let mut b = [0u8; 8];
+                                    stream.read_exact(&mut b).unwrap();
+                                    if is_null != 0 {
+                                        col_vals.push(ChCell::Null);
+                                    } else {
+                                        col_vals.push(ChCell::Float64Bits(u64::from_le_bytes(b)));
+                                    }
+                                }
+                            }
                             other => panic!("unexpected CH column type {other} for `{sql}`"),
                         }
                     }
@@ -241,6 +262,7 @@ fn ch_query_with_params(
                         .map(|c| match &c[r] {
                             ChCell::Null => ChCell::Null,
                             ChCell::Int64(v) => ChCell::Int64(*v),
+                            ChCell::Float64Bits(bits) => ChCell::Float64Bits(*bits),
                             ChCell::Str(s) => ChCell::Str(s.clone()),
                         })
                         .collect();
@@ -1264,4 +1286,93 @@ fn http_oversized_request_line_returns_414_not_empty_reply() {
     );
 
     http_srv.stop();
+}
+
+#[test]
+fn flushed_uint64_max_above_int64_max_to_float64_across_http_pg_binary_and_native_tcp() {
+    let g = DirGuard(temp_dir("u64_over_i64_wire"));
+    let mut cfg = DbConfig::new(&g.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE TABLE t_u64_wire (id Int64, d UInt64) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    let mut vals: Vec<String> = (1..=199i64)
+        .map(|id| format!("({id}, {})", 1000 + 20 * id))
+        .collect();
+    vals.push("(200, 18446744073709551615)".to_string());
+    db.query(&format!(
+        "INSERT INTO t_u64_wire VALUES {}",
+        vals.join(", ")
+    ))
+    .unwrap();
+    db.custom_tables().flush_table("t_u64_wire").unwrap();
+
+    let expected: f64 = 1.8446744073709552e19;
+    assert_eq!(expected.to_bits(), (u64::MAX as f64).to_bits());
+    let sql = "SELECT toFloat64(max(d)) FROM t_u64_wire";
+
+    // 1. HTTP (ClickHouse HTTP interface)
+    let http_srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+    let req = format!(
+        "GET /?query={} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        url_encode(sql)
+    );
+    let (_, status, _, body) = http_raw_exchange(&http_srv.addr, req.as_bytes());
+    assert_eq!(status, 200, "HTTP toFloat64(max(d)) body={body:?}");
+    let http_val: f64 = body
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("HTTP body {body:?} not f64: {e}"));
+    assert_eq!(
+        http_val.to_bits(),
+        expected.to_bits(),
+        "HTTP toFloat64(max(d)) mismatch: got {http_val:e} ({body:?})"
+    );
+    http_srv.stop();
+
+    // 2. PostgreSQL wire (extended query with binary result format)
+    let pg_srv = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0"))
+        .unwrap();
+    let mut pg_conn = pg_connect(&pg_srv.addr);
+    let (oids, rows) =
+        pg_extended_describe_and_binary_exec(&mut pg_conn, "st_u64_to_f64", sql, &[]);
+    assert_eq!(oids, vec![701], "PG OID must be FLOAT8 (701)");
+    assert_eq!(rows.len(), 1, "PG binary rows={rows:?}");
+    let pg_bytes = rows[0][0]
+        .as_ref()
+        .expect("PG binary toFloat64(max(d)) must not be NULL");
+    assert_eq!(pg_bytes.len(), 8, "PG binary float8 must be 8 bytes");
+    let pg_val = f64::from_be_bytes(pg_bytes.as_slice().try_into().unwrap());
+    assert_eq!(
+        pg_val.to_bits(),
+        expected.to_bits(),
+        "PG binary toFloat64(max(d)) mismatch: got {pg_val:e}"
+    );
+    // Also verify min(d) (<= i64::MAX) over PG binary returns exact 1020.
+    let (min_oids, min_rows) = pg_extended_describe_and_binary_exec(
+        &mut pg_conn,
+        "st_u64_min",
+        "SELECT min(d) FROM t_u64_wire",
+        &[],
+    );
+    assert_eq!(min_oids, vec![20], "PG OID for min(UInt64) is INT8 (20)");
+    assert_eq!(min_rows.len(), 1);
+    let min_bytes = min_rows[0][0].as_ref().expect("min(d) must not be NULL");
+    assert_eq!(
+        i64::from_be_bytes(min_bytes.as_slice().try_into().unwrap()),
+        1020
+    );
+    pg_srv.stop();
+
+    // 3. ClickHouse native TCP
+    let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).unwrap();
+    let (mut tcp_conn, rev) = ch_connect_v54460(tcp_srv.addr());
+    let tcp_rows = ch_query_with_params(&mut tcp_conn, rev, sql, &[]);
+    assert_eq!(
+        tcp_rows,
+        vec![vec![ChCell::Float64Bits(expected.to_bits())]],
+        "ClickHouse native TCP toFloat64(max(d)) mismatch"
+    );
+    tcp_srv.stop();
 }

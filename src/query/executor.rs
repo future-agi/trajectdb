@@ -153055,6 +153055,126 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn custom_uint_min_max_follows_apply_level() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_uint_minmax_apply_lvl_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = crate::engine::DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE TABLE t_ulvl (id Int64, tokens UInt32) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("CREATE TABLE sink_ulvl (tag String, mx UInt32) ENGINE = MergeTree ORDER BY tag")
+            .unwrap();
+        let vals: Vec<String> = (0..=200i64)
+            .map(|id| format!("({id}, {})", 1000 + 20 * id))
+            .collect();
+        db.query(&format!("INSERT INTO t_ulvl VALUES {}", vals.join(", ")))
+            .unwrap();
+        db.custom_tables().flush_table("t_ulvl").unwrap();
+        db.query("INSERT INTO t_ulvl VALUES (999, 1500)").unwrap();
+
+        let sel_sql = "SELECT max(tokens) FROM t_ulvl";
+        let caller_tid = std::thread::current().id();
+
+        let check_mode = |label: &str, expected: i64, tag: &str, mv: &str| {
+            let sel = db.query_as_role_replicated_apply(sel_sql, None).unwrap();
+            assert_eq!(sel.rows, vec![vec![JsonValue::Int(expected)]], "{label}: SELECT");
+
+            db.query(&format!("INSERT INTO sink_ulvl VALUES ('{tag}', 0)"))
+                .unwrap();
+            db.query_as_role_replicated_apply(
+                &format!("UPDATE sink_ulvl SET mx = (SELECT max(tokens) FROM t_ulvl) WHERE tag = '{tag}'"),
+                None,
+            )
+            .unwrap();
+            let got_sink = db
+                .query(&format!("SELECT mx FROM sink_ulvl WHERE tag = '{tag}'"))
+                .unwrap();
+            assert_eq!(
+                got_sink.rows,
+                vec![vec![JsonValue::Int(expected)]],
+                "{label}: UPDATE DML subquery"
+            );
+
+            db.query_as_role_replicated_apply(
+                &format!("CREATE MATERIALIZED VIEW {mv} AS SELECT max(tokens) AS mx FROM t_ulvl"),
+                None,
+            )
+            .unwrap();
+            let got_mv = db.query(&format!("SELECT mx FROM {mv}")).unwrap();
+            assert_eq!(
+                got_mv.rows,
+                vec![vec![JsonValue::Int(expected)]],
+                "{label}: CREATE MATERIALIZED VIEW"
+            );
+
+            // Verify pool workers inherit the exact same gate via `dict_effective_apply_level`.
+            let helper_ran = AtomicBool::new(false);
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                let w_sel = db.query(sel_sql).unwrap();
+                assert_eq!(
+                    w_sel.rows,
+                    vec![vec![JsonValue::Int(expected)]],
+                    "{label}: pool worker SELECT"
+                );
+                if std::thread::current().id() != caller_tid {
+                    helper_ran.store(true, Ordering::SeqCst);
+                }
+            });
+            assert!(
+                helper_ran.load(Ordering::SeqCst),
+                "{label}: must run on a ScopedWorkerPool helper thread"
+            );
+        };
+
+        // Level 1: keeps v1.13.2 behavior (1500).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 951, || {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            check_mode("level1", 1500, "l1", "mv_ulvl_l1");
+        });
+
+        // Level 2: keeps v1.13.2 behavior (1500).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 952, || {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            check_mode("level2", 1500, "l2", "mv_ulvl_l2");
+        });
+
+        // Bare ReplicatedApplyGuard (no ApplyLevelScope, e.g. standalone single-server migration):
+        // uses the current folding rule -> 5000.
+        {
+            let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+            check_mode("bare_guard", 5000, "bare", "mv_ulvl_bare");
+        }
+
+        // Level 3: folds segments + memtable -> 5000.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 953, || {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(3);
+            check_mode("level3", 5000, "l3", "mv_ulvl_l3");
+        });
+
+        // Direct query: folds segments + memtable -> 5000.
+        assert_eq!(
+            db.query(sel_sql).unwrap().rows,
+            vec![vec![JsonValue::Int(5000)]],
+            "direct SELECT"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 #[cfg(test)]
 mod policy_comparisons;

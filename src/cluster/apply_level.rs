@@ -39,6 +39,7 @@
 //! - [`LEVEL_BOOL_IDENTITY_LITERAL_FOLD`]: preserving boolean evaluation on `true AND <literal>` / `false OR <literal>` folds.
 //! - [`LEVEL_COMPACTION_ID_CAP_512`]: enforcing the 512-byte compaction identifier cap during apply.
 //! - [`LEVEL_CUSTOM_TABLE_COLLISION_GUARD`]: enforcing the `default`-database custom-table `CREATE` collision guard against existing relational tables, regular views, snapshot materialized views, and incremental materialized views.
+//! - [`LEVEL_CUSTOM_UINT_MINMAX_FOLD`]: folding flushed segment zone maps together with memtable rows in the custom-table unsigned (`UInt8`/`UInt16`/`UInt32`/`UInt64`) `MIN`/`MAX` metadata fast path for results up to `i64::MAX`.
 //! - [`LEVEL_DECIMAL_STRING_ROW_FALLBACK`]: row-path fallback for string-encoded `Decimal` column blocks.
 //! - [`LEVEL_DERIVED_JSON_NO_MERGE`]: refusing derived-subquery merges when outer clauses carry unrewritable JSON path or dotted derived references.
 //! - [`LEVEL_EXPR_TO_SQL_LIKE_REGEX`]: preserving `LIKE`/`ILIKE`/regex operators in `expr_to_sql` for stored view and column definitions.
@@ -892,6 +893,12 @@ pub const LEVEL_SPAN_PATH_TOP_N: u32 = 3;
 /// level (levels 1 and 2), replicated apply keeps the v1.13.2 order; direct queries and
 /// standalone single-node migrations outside Multi-Raft always use stored-column order.
 pub const LEVEL_RLS_BEFORE_COLUMN_ALIASES: u32 = 3;
+
+/// First level at which Multi-Raft apply folds flushed segment zone maps together with memtable
+/// rows in the custom-table unsigned (`UInt8`/`UInt16`/`UInt32`/`UInt64`) `MIN`/`MAX` metadata
+/// fast path for results up to `i64::MAX`. Below this level (levels 1 and 2), replicated apply
+/// keeps the v1.13.2 metadata fast-path behaviour.
+pub const LEVEL_CUSTOM_UINT_MINMAX_FOLD: u32 = 3;
 
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";
@@ -2171,6 +2178,14 @@ pub(crate) fn dict_replicated_apply_below(level: u32) -> bool {
         Some(l) => l < level,
         None => dict_in_replicated_apply(),
     }
+}
+
+/// `true` while the custom-table unsigned `MIN`/`MAX` metadata fast path must keep the pre-level-3
+/// behaviour (inside Multi-Raft entries stamped below [`LEVEL_CUSTOM_UINT_MINMAX_FOLD`] and scoped
+/// pool workers spawned from them; standalone migrations without an apply-level scope use the
+/// current folding rule).
+pub(crate) fn legacy_custom_uint_minmax_active() -> bool {
+    dict_effective_apply_level().is_some_and(|l| l < LEVEL_CUSTOM_UINT_MINMAX_FOLD)
 }
 
 /// `true` while a statement must keep the behaviour from before the feature that `level`

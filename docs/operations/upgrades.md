@@ -70,6 +70,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_BOOL_IDENTITY_LITERAL_FOLD`: preserving boolean evaluation on `true AND <literal>` / `false OR <literal>` folds.
 - `LEVEL_COMPACTION_ID_CAP_512`: the 512-byte compaction identifier cap during apply.
 - `LEVEL_CUSTOM_TABLE_COLLISION_GUARD`: the `default`-database custom-table `CREATE` collision guard against existing relational tables and views.
+- `LEVEL_CUSTOM_UINT_MINMAX_FOLD`: folding flushed segment zone maps together with memtable rows in the custom-table unsigned (`UInt8`/`UInt16`/`UInt32`/`UInt64`) `MIN`/`MAX` metadata fast path for results up to `i64::MAX`.
 - `LEVEL_DECIMAL_STRING_ROW_FALLBACK`: row-path fallback for string-encoded `Decimal` `.ctseg` blocks.
 - `LEVEL_DERIVED_JSON_NO_MERGE`: derived-subquery merge refusal on unrewritable outer JSON/dotted paths.
 - `LEVEL_EXPR_TO_SQL_LIKE_REGEX`: preserving `LIKE`/`ILIKE`/regex operators in `expr_to_sql`.

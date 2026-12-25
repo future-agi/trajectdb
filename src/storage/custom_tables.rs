@@ -27475,6 +27475,8 @@ impl CustomTableStore {
 
                 let mut vals = Vec::with_capacity(aggs.len());
                 let mut meta_ok = true;
+                let legacy_uint_minmax =
+                    crate::cluster::apply_level::legacy_custom_uint_minmax_active();
                 for agg in aggs {
                     match agg {
                         CustomFastAgg::CountStar => {
@@ -27666,6 +27668,14 @@ impl CustomTableStore {
                             let ci = col_idx_by_low[&c.to_ascii_lowercase()];
                             let cdef = &eff_schema.columns[ci];
                             let cid = cdef.col_id;
+                            if !legacy_uint_minmax
+                                && matches!(cdef.col_type.zone_map_kind(), Some(ZoneMapKind::UInt))
+                                && let Some(val) =
+                                    exact_uint_minmax_from_meta(state, cid, &cdef.name, false)
+                            {
+                                vals.push(val);
+                                continue;
+                            }
                             let mut min_i64: Option<i64> = None;
                             let mut min_u64: Option<u64> = None;
                             let mut min_f64: Option<f64> = None;
@@ -27751,6 +27761,14 @@ impl CustomTableStore {
                             let ci = col_idx_by_low[&c.to_ascii_lowercase()];
                             let cdef = &eff_schema.columns[ci];
                             let cid = cdef.col_id;
+                            if !legacy_uint_minmax
+                                && matches!(cdef.col_type.zone_map_kind(), Some(ZoneMapKind::UInt))
+                                && let Some(val) =
+                                    exact_uint_minmax_from_meta(state, cid, &cdef.name, true)
+                            {
+                                vals.push(val);
+                                continue;
+                            }
                             let mut max_i64: Option<i64> = None;
                             let mut max_u64: Option<u64> = None;
                             let mut max_f64: Option<f64> = None;
@@ -43241,6 +43259,72 @@ fn try_parse_ctseg_pgm_bytes(
         col_id,
         index: Arc::new(pgm),
     })
+}
+
+/// Fold flushed `ZoneMapRange::UInt` bounds and memtable cells for an unsigned custom-table column
+/// into a single `i128` accumulator so the `MIN`/`MAX` metadata fast path is independent of flush
+/// boundaries for results up to `i64::MAX`. Returns `None` when the result exceeds `i64::MAX` (or
+/// on unexpected cell/zone-map shapes) so the legacy metadata arm handles it.
+fn exact_uint_minmax_from_meta(
+    state: &TableState,
+    cid: u32,
+    col_name: &str,
+    want_max: bool,
+) -> Option<JsonValue> {
+    let mut best: Option<i128> = None;
+    let mut fold = |v: i128| {
+        best = Some(match best {
+            None => v,
+            Some(cur) => {
+                if want_max {
+                    cur.max(v)
+                } else {
+                    cur.min(v)
+                }
+            }
+        });
+    };
+    for seg in &state.segments {
+        if seg.row_count == 0 {
+            continue;
+        }
+        let Some(ent) = seg.cols_by_id.get(&cid) else {
+            continue;
+        };
+        if ent.non_null_count == 0 {
+            continue;
+        }
+        match ent.zone_map.as_ref() {
+            Some(ZoneMapRange::UInt { min, max }) => {
+                fold(i128::from(if want_max { *max } else { *min }));
+            }
+            _ => return None,
+        }
+    }
+    for row in &state.memtable {
+        match row.data.get(col_name) {
+            None | Some(JsonValue::Null) => {}
+            Some(JsonValue::Int(v)) => {
+                if *v < 0 {
+                    return None;
+                }
+                fold(i128::from(*v));
+            }
+            Some(JsonValue::UInt(u)) => {
+                fold(i128::from(*u));
+            }
+            Some(JsonValue::String(s)) => {
+                let u = s.parse::<u64>().ok()?;
+                fold(i128::from(u));
+            }
+            _ => return None,
+        }
+    }
+    match best {
+        None => Some(JsonValue::Null),
+        Some(v) if v <= i128::from(i64::MAX) => Some(JsonValue::Int(v as i64)),
+        Some(_) => None,
+    }
 }
 
 fn check_state_healthy(state: &TableState) -> Result<()> {
