@@ -11668,11 +11668,50 @@ fn execute_statement_inner_body(
             let _post_commit_qctx_guard = ActiveQueryExecCtxGuard::enter(&post_commit_qctx);
 
             if let Some(actual_name) = resolve_custom_table_name(db, &table) {
+                let mig_alter = crate::cluster::multi_raft::begin_migration_alter_table();
                 let mut affected = 0usize;
                 for (action_idx, action) in actions.into_iter().enumerate() {
                     crate::cluster::multi_raft::set_raft_apply_action_index(
                         (action_idx + 1) as u32,
                     );
+                    let mut action_catalog_changed = false;
+                    let mut resuming_this = false;
+                    if let Some(info) = mig_alter {
+                        if let Some((a_done, saved_hash)) = info.resume_action {
+                            if action_idx < a_done {
+                                continue;
+                            }
+                            if action_idx == a_done {
+                                resuming_this = true;
+                                let now_hash = migration_alter_action_catalog_hash(
+                                    db,
+                                    MigrationAlterCatalogTarget::Custom(&actual_name),
+                                    &action,
+                                );
+                                action_catalog_changed = matches!(
+                                    (saved_hash, now_hash),
+                                    (Some(a), Some(b)) if a != b
+                                );
+                            }
+                        }
+                        if !resuming_this {
+                            let hash = migration_alter_action_catalog_hash(
+                                db,
+                                MigrationAlterCatalogTarget::Custom(&actual_name),
+                                &action,
+                            );
+                            crate::cluster::multi_raft::persist_migration_alter_action(
+                                db, action_idx, hash,
+                            )?;
+                            #[cfg(test)]
+                            crate::cluster::multi_raft::fire_migration_test_hook(
+                                crate::cluster::multi_raft::MigrationTestHookPoint::AfterStateWrite {
+                                    stmt_idx: info.stmt_idx,
+                                    action_idx: Some(action_idx),
+                                },
+                            )?;
+                        }
+                    }
                     let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
                     // After action 0 commits, clear the regex deadline in both the thread hook
                     // and `ctx.extras` so a later action is never aborted as a retryable timeout.
@@ -11682,6 +11721,7 @@ fn execute_statement_inner_body(
                     if action_idx > 0 {
                         ctx.extras = eval_ctx_extras_from_qctx(action_qctx);
                     }
+                    let action_res: Result<()> = (|| -> Result<()> {
                     match action {
                         AlterTableAction::AddColumn {
                             if_not_exists,
@@ -12133,8 +12173,33 @@ fn execute_statement_inner_body(
                             affected += deleted;
                         }
                     }
+                    Ok(())
+                    })();
+                    if let Err(err) = action_res {
+                        if action_catalog_changed
+                            && crate::cluster::multi_raft::migration_alter_error_would_be_recorded(
+                                &err,
+                            )
+                        {
+                            affected += 1;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    if resuming_this {
+                        db.custom_tables().repersist_catalog_entry(&actual_name)?;
+                    }
                     if _post_commit_regex_guard.as_ref().is_some_and(|g| g.tripped()) {
                         return Err(regex_abort_error(action_qctx));
+                    }
+                    #[cfg(test)]
+                    if let Some(info) = mig_alter {
+                        crate::cluster::multi_raft::fire_migration_test_hook(
+                            crate::cluster::multi_raft::MigrationTestHookPoint::AfterEffect {
+                                stmt_idx: info.stmt_idx,
+                                action_idx: Some(action_idx),
+                            },
+                        )?;
                     }
                     alter_action_test_pause();
                 }
@@ -12144,11 +12209,50 @@ fn execute_statement_inner_body(
             }
 
             if let Some(builtin_tbl) = normalize_builtin_extensible_table(&table) {
+                let mig_alter = crate::cluster::multi_raft::begin_migration_alter_table();
                 let mut affected = 0usize;
                 for (action_idx, action) in actions.into_iter().enumerate() {
                     crate::cluster::multi_raft::set_raft_apply_action_index(
                         (action_idx + 1) as u32,
                     );
+                    let mut action_catalog_changed = false;
+                    if let Some(info) = mig_alter {
+                        let mut resuming_this = false;
+                        if let Some((a_done, saved_hash)) = info.resume_action {
+                            if action_idx < a_done {
+                                continue;
+                            }
+                            if action_idx == a_done {
+                                resuming_this = true;
+                                let now_hash = migration_alter_action_catalog_hash(
+                                    db,
+                                    MigrationAlterCatalogTarget::Builtin(builtin_tbl),
+                                    &action,
+                                );
+                                action_catalog_changed = matches!(
+                                    (saved_hash, now_hash),
+                                    (Some(a), Some(b)) if a != b
+                                );
+                            }
+                        }
+                        if !resuming_this {
+                            let hash = migration_alter_action_catalog_hash(
+                                db,
+                                MigrationAlterCatalogTarget::Builtin(builtin_tbl),
+                                &action,
+                            );
+                            crate::cluster::multi_raft::persist_migration_alter_action(
+                                db, action_idx, hash,
+                            )?;
+                            #[cfg(test)]
+                            crate::cluster::multi_raft::fire_migration_test_hook(
+                                crate::cluster::multi_raft::MigrationTestHookPoint::AfterStateWrite {
+                                    stmt_idx: info.stmt_idx,
+                                    action_idx: Some(action_idx),
+                                },
+                            )?;
+                        }
+                    }
                     let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
                     // After action 0 commits, clear the regex deadline in both the thread hook
                     // and `ctx.extras` so a later action is never aborted as a retryable timeout.
@@ -12158,6 +12262,7 @@ fn execute_statement_inner_body(
                     if action_idx > 0 {
                         ctx.extras = eval_ctx_extras_from_qctx(action_qctx);
                     }
+                    let action_res: Result<()> = (|| -> Result<()> {
                     match action {
                         AlterTableAction::AddColumn {
                             if_not_exists,
@@ -12338,8 +12443,30 @@ fn execute_statement_inner_body(
                             )));
                         }
                     }
+                    Ok(())
+                    })();
+                    if let Err(err) = action_res {
+                        if action_catalog_changed
+                            && crate::cluster::multi_raft::migration_alter_error_would_be_recorded(
+                                &err,
+                            )
+                        {
+                            affected += 1;
+                        } else {
+                            return Err(err);
+                        }
+                    }
                     if _post_commit_regex_guard.as_ref().is_some_and(|g| g.tripped()) {
                         return Err(regex_abort_error(action_qctx));
+                    }
+                    #[cfg(test)]
+                    if let Some(info) = mig_alter {
+                        crate::cluster::multi_raft::fire_migration_test_hook(
+                            crate::cluster::multi_raft::MigrationTestHookPoint::AfterEffect {
+                                stmt_idx: info.stmt_idx,
+                                action_idx: Some(action_idx),
+                            },
+                        )?;
                     }
                     alter_action_test_pause();
                 }
@@ -16044,6 +16171,10 @@ fn execute_statement_inner_body(
                 if !populate {
                     db.mv_catalog().drop_mv_checked(&name, caller.role_name.as_deref(),
                         caller.is_admin, caller.tenant_scope.as_deref())?;
+                    #[cfg(test)]
+                    crate::cluster::multi_raft::fire_migration_test_hook(
+                        crate::cluster::multi_raft::MigrationTestHookPoint::AfterOrReplaceMvDrop,
+                    )?;
                 }
             }
             // Don't publish a pre-delete POPULATE snapshot after an erasure rebuild.
@@ -24043,6 +24174,408 @@ pub(crate) fn expr_to_sql(expr: &Expr) -> String {
 
 fn resolve_custom_table_name(db: &TrajectDb, name: &str) -> Option<String> {
     db.custom_tables().sql_table_name(name)
+}
+
+fn hash_json_canonical(tag: &str, v: &JsonValue) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(tag.len() + 64);
+    buf.extend_from_slice(tag.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(v.to_canonical_string().as_bytes());
+    crate::crypto::blake3::sha256(&buf)
+}
+
+fn strip_volatile_fields(mut v: JsonValue, keys: &[&str]) -> JsonValue {
+    if let JsonValue::Object(ref mut m) = v {
+        for &k in keys {
+            m.remove(k);
+        }
+    }
+    v
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MigrationAlterCatalogTarget<'a> {
+    Custom(&'a str),
+    Builtin(&'a str),
+}
+
+/// Infallible catalog hash for a single `ALTER TABLE` action using the target already resolved
+/// by the custom or built-in ALTER loop (no second table-name lookup, no role/tenant param).
+pub(crate) fn migration_alter_action_catalog_hash(
+    db: &TrajectDb,
+    target: MigrationAlterCatalogTarget<'_>,
+    action: &AlterTableAction,
+) -> Option<[u8; 32]> {
+    let has_guard = matches!(
+        action,
+        AlterTableAction::AddColumn { if_not_exists: true, .. }
+            | AlterTableAction::DropColumn { if_exists: true, .. }
+            | AlterTableAction::ModifyColumn { if_exists: true, .. }
+            | AlterTableAction::RenameColumn { if_exists: true, .. }
+            | AlterTableAction::ClearColumn { if_exists: true, .. }
+            | AlterTableAction::AddIndex { if_not_exists: true, .. }
+            | AlterTableAction::DropIndex { if_exists: true, .. }
+            | AlterTableAction::MaterializeIndex { if_exists: true, .. }
+            | AlterTableAction::ClearIndex { if_exists: true, .. }
+            | AlterTableAction::AddProjection { if_not_exists: true, .. }
+            | AlterTableAction::DropProjection { if_exists: true, .. }
+            | AlterTableAction::MaterializeProjection { if_exists: true, .. }
+            | AlterTableAction::ClearProjection { if_exists: true, .. }
+    );
+    if has_guard {
+        return None;
+    }
+    match target {
+        MigrationAlterCatalogTarget::Builtin(canonical) => {
+            let cols = db
+                .migration_catalog_builtin_extensions_exact(canonical)
+                .ok()?;
+            let arr = JsonValue::Array(cols.iter().map(|c| c.to_json()).collect());
+            Some(hash_json_canonical("builtin_ext", &arr))
+        }
+        MigrationAlterCatalogTarget::Custom(actual_name) => {
+            let (uuid, schema_ver) = db
+                .custom_tables()
+                .table_uuid_and_schema_version_exact(actual_name)
+                .ok()??;
+            let mut m = BTreeMap::new();
+            m.insert("table_uuid".into(), JsonValue::String(uuid));
+            m.insert("schema_version".into(), JsonValue::Int(schema_ver as i64));
+            Some(hash_json_canonical("custom_alter", &JsonValue::Object(m)))
+        }
+    }
+}
+
+/// Infallible catalog hash for one migration statement.
+/// Hashes only the single catalog this statement kind writes, using sorted names and defining
+/// fields (`role` is used only to resolve `EXECUTE` prepared statements in that role's namespace).
+/// Returns `None` when inside a transaction, for relational tables, for overwriting/guarded forms
+/// (`IF EXISTS`, `IF NOT EXISTS`, `OR REPLACE`), or whenever the catalog cannot be read.
+pub(crate) fn migration_stmt_catalog_hash(
+    db: &TrajectDb,
+    stmt: &Statement,
+    role: Option<&str>,
+    in_tx: bool,
+) -> Option<[u8; 32]> {
+    if in_tx {
+        return None;
+    }
+    migration_stmt_catalog_hash_depth(db, stmt, role, 0)
+}
+
+fn migration_stmt_catalog_hash_depth(
+    db: &TrajectDb,
+    stmt: &Statement,
+    role: Option<&str>,
+    depth: usize,
+) -> Option<[u8; 32]> {
+    if depth >= 8 {
+        return None;
+    }
+    match stmt {
+        Statement::ExplainAnalyze(inner) => {
+            migration_stmt_catalog_hash_depth(db, inner, role, depth + 1)
+        }
+        Statement::ExecutePrepared { name, params } => {
+            let (template, dialect) = db.get_prepared_statement_with_dialect(role, name).ok()??;
+            let bound = crate::security::bind_prepared_params(&template, params).ok()?;
+            let inner = crate::query::parser::parse_query_with_dialect(bound.trim(), dialect)
+                .or_else(|_| crate::query::parser::parse_query(bound.trim()))
+                .ok()?;
+            migration_stmt_catalog_hash_depth(db, &inner, role, depth + 1)
+        }
+        // Customer tables (name and table_uuid only, never full schemas or relational tables).
+        Statement::CreateCustomTable {
+            if_not_exists: false,
+            ..
+        }
+        | Statement::DropTable {
+            if_exists: false, ..
+        }
+        | Statement::RenameTable { .. } => {
+            let pairs = db.custom_tables().table_name_uuids().ok()?;
+            let arr = JsonValue::Array(
+                pairs
+                    .into_iter()
+                    .map(|(n, u)| {
+                        JsonValue::Array(vec![JsonValue::String(n), JsonValue::String(u)])
+                    })
+                    .collect(),
+            );
+            Some(hash_json_canonical("custom_tables", &arr))
+        }
+        Statement::CreateTable { name, .. } if name.eq_ignore_ascii_case("traces") => {
+            let pairs = db.custom_tables().table_name_uuids().ok()?;
+            let arr = JsonValue::Array(
+                pairs
+                    .into_iter()
+                    .map(|(n, u)| {
+                        JsonValue::Array(vec![JsonValue::String(n), JsonValue::String(u)])
+                    })
+                    .collect(),
+            );
+            Some(hash_json_canonical("custom_tables", &arr))
+        }
+        // Stored views (`CREATE VIEW`): presence of the lower-case name by point lookup.
+        // Standard `CREATE MATERIALIZED VIEW` and `DROP [MATERIALIZED] VIEW` succeed on replay.
+        Statement::CreateView {
+            name,
+            or_replace: false,
+            if_not_exists: false,
+            ..
+        } => {
+            let obj = name.rsplit('.').next().unwrap_or(name);
+            let present = db.migration_catalog_stored_view(obj).ok()?.is_some();
+            Some(hash_json_canonical(
+                "stored_view_present",
+                &JsonValue::Bool(present),
+            ))
+        }
+        // ClickHouse incremental materialized views: presence of the exact MV name.
+        Statement::CreateClickHouseMv {
+            name,
+            or_replace: false,
+            if_not_exists: false,
+            ..
+        } => {
+            let obj = name.rsplit('.').next().unwrap_or(name);
+            let present = db.mv_catalog().has_mv_by_exact_name(obj).ok()?;
+            Some(hash_json_canonical(
+                "incremental_mv_present",
+                &JsonValue::Bool(present),
+            ))
+        }
+        // Dictionaries: hash only whether a dictionary of this exact name is present (never all
+        // definitions, avoiding level-1 float default formatting drift on failed DROP). At
+        // level 1 (`dict_replicated_apply_below(LEVEL_DICTIONARY_LOOKUP_ERRORS)`), a TABLE
+        // dictionary whose backing custom table exists (stripping any `<db>.` qualifier as for
+        // the dictionary name) counts only once its initial load finishes.
+        Statement::CreateDictionary {
+            name,
+            or_replace: false,
+            if_not_exists: false,
+            source,
+            ..
+        } => {
+            let obj = name.rsplit('.').next().unwrap_or(name);
+            let require_loaded = crate::cluster::apply_level::dict_replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+            ) && matches!(
+                source,
+                ClickHouseDictSourceSpec::Table(tbl)
+                    if resolve_custom_table_name(db, tbl.rsplit('.').next().unwrap_or(tbl))
+                        .is_some()
+            );
+            let present = db
+                .dictionaries()
+                .migration_dict_present(obj, require_loaded)
+                .ok()?;
+            Some(hash_json_canonical(
+                "dictionary_present",
+                &JsonValue::Bool(present),
+            ))
+        }
+        Statement::DropDictionary {
+            name,
+            if_exists: false,
+        } => {
+            let obj = name.rsplit('.').next().unwrap_or(name);
+            let present = db.dictionaries().migration_dict_present(obj, false).ok()?;
+            Some(hash_json_canonical(
+                "dictionary_present",
+                &JsonValue::Bool(present),
+            ))
+        }
+        // Databases.
+        Statement::CreateDatabase {
+            if_not_exists: false,
+            ..
+        }
+        | Statement::DropDatabase {
+            if_exists: false, ..
+        } => {
+            let dbs = db.migration_catalog_databases().ok()?;
+            let arr = JsonValue::Array(dbs.into_iter().map(JsonValue::String).collect());
+            Some(hash_json_canonical("databases", &arr))
+        }
+        // Branches (tenant, name, id).
+        Statement::CreateBranch { .. }
+        | Statement::DropBranch {
+            if_exists: false, ..
+        } => {
+            let branches = db.migration_catalog_branches().ok()?;
+            let arr = JsonValue::Array(
+                branches
+                    .into_iter()
+                    .map(|(t, n, id)| {
+                        let mut hex = String::with_capacity(32);
+                        for b in id {
+                            use std::fmt::Write;
+                            let _ = write!(&mut hex, "{b:02x}");
+                        }
+                        JsonValue::Array(vec![
+                            JsonValue::String(t),
+                            JsonValue::String(n),
+                            JsonValue::String(hex),
+                        ])
+                    })
+                    .collect(),
+            );
+            Some(hash_json_canonical("branches", &arr))
+        }
+        // Continuous alerts.
+        Statement::CreateContinuousAlert {
+            if_not_exists: false,
+            ..
+        }
+        | Statement::DropContinuousAlert {
+            if_exists: false, ..
+        } => {
+            let mut rules = db.migration_catalog_alerts().ok()?;
+            rules.sort_by(|a, b| {
+                a.tenant_id
+                    .cmp(&b.tenant_id)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            let arr = JsonValue::Array(
+                rules
+                    .iter()
+                    .map(|r| strip_volatile_fields(r.to_json(), &["created_ns"]))
+                    .collect(),
+            );
+            Some(hash_json_canonical("alerts", &arr))
+        }
+        // Geo-residency policies.
+        Statement::SetGeoResidencyPolicy { .. }
+        | Statement::DropGeoResidencyPolicy {
+            if_exists: false, ..
+        } => {
+            let mut pols = db.migration_catalog_geo_policies().ok()?;
+            pols.sort_by(|a, b| a.tenant_id.cmp(&b.tenant_id));
+            let arr = JsonValue::Array(
+                pols.iter()
+                    .map(|p| strip_volatile_fields(p.to_json(), &["created_ns", "updated_ns"]))
+                    .collect(),
+            );
+            Some(hash_json_canonical("geo_policies", &arr))
+        }
+        // External tables (both registries, read without a tenant).
+        Statement::CreateExternalTable {
+            if_not_exists: false,
+            ..
+        }
+        | Statement::DropExternalTable {
+            if_exists: false, ..
+        } => {
+            let legacy = db.external_tables().list_all_tables().ok()?;
+            let mut lake = db.migration_catalog_external_lake_tables().ok()?;
+            lake.sort_by(|a, b| {
+                a.tenant_id
+                    .cmp(&b.tenant_id)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            let mut m = BTreeMap::new();
+            m.insert(
+                "legacy".into(),
+                JsonValue::Array(
+                    legacy
+                        .iter()
+                        .map(|t| strip_volatile_fields(t.to_json(), &["created_ns"]))
+                        .collect(),
+                ),
+            );
+            m.insert(
+                "lake".into(),
+                JsonValue::Array(
+                    lake.into_iter()
+                        .map(|t| {
+                            let mut em = BTreeMap::new();
+                            em.insert("tenant_id".into(), JsonValue::String(t.tenant_id));
+                            em.insert("name".into(), JsonValue::String(t.name));
+                            em.insert(
+                                "format".into(),
+                                JsonValue::String(t.format.as_str().to_string()),
+                            );
+                            em.insert("location".into(), JsonValue::String(t.location));
+                            let props: BTreeMap<String, JsonValue> = t
+                                .properties
+                                .into_iter()
+                                .map(|(k, v)| (k, JsonValue::String(v)))
+                                .collect();
+                            em.insert("properties".into(), JsonValue::Object(props));
+                            JsonValue::Object(em)
+                        })
+                        .collect(),
+                ),
+            );
+            Some(hash_json_canonical("external_tables", &JsonValue::Object(m)))
+        }
+        // Rollup views (tenant and name from rollup_view_index only; never list_rollup_views).
+        Statement::CreateRollupView {
+            if_not_exists: false,
+            ..
+        }
+        | Statement::DropRollupView {
+            if_exists: false, ..
+        } => {
+            let keys = db.migration_catalog_rollup_views().ok()?;
+            let arr = JsonValue::Array(
+                keys.into_iter()
+                    .map(|(t, n)| {
+                        JsonValue::Array(vec![JsonValue::String(t), JsonValue::String(n)])
+                    })
+                    .collect(),
+            );
+            Some(hash_json_canonical("rollup_views", &arr))
+        }
+        // CREATE ROLE (SqlManaged roles only).
+        Statement::CreateRole { .. } => {
+            let mut roles: Vec<_> = db
+                .list_roles_with_origin()
+                .ok()?
+                .into_iter()
+                .filter(|(_, origin)| *origin == crate::security::RoleOrigin::SqlManaged)
+                .map(|(r, _)| r)
+                .collect();
+            roles.sort_by(|a, b| a.role_name.cmp(&b.role_name));
+            let arr = JsonValue::Array(
+                roles
+                    .into_iter()
+                    .map(|r| {
+                        let mut rm = BTreeMap::new();
+                        rm.insert("role_name".into(), JsonValue::String(r.role_name.clone()));
+                        rm.insert("is_superuser".into(), JsonValue::Bool(r.is_superuser));
+                        rm.insert("can_admin".into(), JsonValue::Bool(r.can_admin));
+                        rm.insert("can_write".into(), JsonValue::Bool(r.can_write));
+                        let mut allowed: Vec<String> = r.allowed_tables.iter().cloned().collect();
+                        allowed.sort();
+                        rm.insert(
+                            "allowed_tables".into(),
+                            JsonValue::Array(allowed.into_iter().map(JsonValue::String).collect()),
+                        );
+                        JsonValue::Object(rm)
+                    })
+                    .collect(),
+            );
+            Some(hash_json_canonical("sql_roles", &arr))
+        }
+        // SHRED ENCRYPTION KEY (names of the keys).
+        Statement::ShredEncryptionKey {
+            if_exists: false, ..
+        }
+        | Statement::CreateEncryptionKey { .. } => {
+            let mut names: Vec<String> = db
+                .list_named_encryption_keys()
+                .ok()?
+                .into_iter()
+                .map(|k| k.name)
+                .collect();
+            names.sort();
+            let arr = JsonValue::Array(names.into_iter().map(JsonValue::String).collect());
+            Some(hash_json_canonical("encryption_keys", &arr))
+        }
+        _ => None,
+    }
 }
 
 /// a custom table whose `catalog.json` entry failed to load is held unavailable, not
