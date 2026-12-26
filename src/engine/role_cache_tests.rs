@@ -26,16 +26,19 @@ impl Directory {
         config.wal_sync_mode = SyncMode::Buffered;
         config
     }
-    /// A database that can save an HS256 secret in its OIDC settings. Unix writes the settings
+    /// Config that can save and load an HS256 secret in OIDC settings. Unix writes the settings
     /// file owner-only (`0600`), so no key ring is needed there. Windows cannot create the file
-    /// owner-only, so saving a symmetric secret needs an encryption key ring
+    /// owner-only, so saving or loading a symmetric secret needs an encryption key ring
     /// (`oidc_settings.rs`, `Settings::save`).
-    fn open_for_symmetric_oidc(&self) -> TrajectDb {
+    fn config_for_symmetric_oidc(&self) -> DbConfig {
         let mut config = self.config();
         if cfg!(windows) {
             config.key_ring = Some(crate::crypto::aead::KeyRing::new(1, [0x69; 32]));
         }
-        TrajectDb::open(config).unwrap()
+        config
+    }
+    fn open_for_symmetric_oidc(&self) -> TrajectDb {
+        TrajectDb::open(self.config_for_symmetric_oidc()).unwrap()
     }
 }
 impl Drop for Directory {
@@ -1812,7 +1815,7 @@ fn oidc_signin_replaces_mismatched_policy_even_with_future_version_or_delete_mar
     db.flush().unwrap();
     drop(db);
 
-    let mut ro_cfg = dir.config().with_read_only(true);
+    let mut ro_cfg = dir.config_for_symmetric_oidc().with_read_only(true);
     ro_cfg.oidc_config = Some(oidc_writer_config());
     let ro_db = TrajectDb::open(ro_cfg).unwrap();
     let ro_p = ro_db.authenticate_http_bearer(Some(&viewer_tok)).unwrap();
@@ -1894,7 +1897,7 @@ fn oidc_signin_refused_when_role_has_future_delete_mark() {
     }
     drop(db);
 
-    let mut ro_cfg = dir.config().with_read_only(true);
+    let mut ro_cfg = dir.config_for_symmetric_oidc().with_read_only(true);
     ro_cfg.oidc_config = Some(oidc_writer_config());
     let ro_db = TrajectDb::open(ro_cfg).unwrap();
     let err_ro = ro_db
@@ -1902,4 +1905,329 @@ fn oidc_signin_refused_when_role_has_future_delete_mark() {
         .expect_err("read-only sign-in must be refused when durable delete mark is 1 hour ahead");
     assert!(matches!(err_ro, HttpAuthFailure::Forbidden(_)));
     assert!(!ro_db.role_exists(&viewer_role));
+}
+
+#[test]
+fn token_narrows_role_allows_reader_prepare_rehydrate_and_blocks_narrowed_prepare() {
+    use crate::server::clickhouse_tcp::{ClickHouseTcpHandler, LocalDbClickHouseHandler};
+
+    let dir = Directory::new();
+    let db = dir.open_for_symmetric_oidc();
+    db.configure_oidc(oidc_writer_config()).unwrap();
+
+    // Seed one trace with a recorded compaction head per tenant so REHYDRATE TRAJECTORY returns 200.
+    let seed_rehydrate_trace = |tenant_id: &str| -> String {
+        let trace_id = TraceId::new_random();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("tenant_id".into(), JsonValue::String(tenant_id.into()));
+        attrs.insert("project_id".into(), JsonValue::String(tenant_id.into()));
+        let now = now_unix_nanos();
+        let sp = Span {
+            trace_id,
+            span_id: SpanId::new_random(),
+            name: format!("seed_{tenant_id}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            step_index: 0,
+            start_ns: now,
+            end_ns: now + 1_000_000,
+            attributes: attrs,
+            input_messages: vec![crate::model::span::ChatMessage {
+                role: "user".into(),
+                content: format!("hello {tenant_id}"),
+                name: None,
+                tool_call_id: None,
+                parts: None,
+                tool_calls: Vec::new(),
+            }],
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sp]).unwrap();
+        let head = db
+            .get_trace_spans(&trace_id)
+            .unwrap()
+            .into_iter()
+            .find_map(|s| s.context_dag_head)
+            .expect("ingested span must carry context_dag_head")
+            .0;
+        let tid_hex = trace_id.to_hex();
+        db.record_compaction_trace_head(&tid_hex, tenant_id, head)
+            .unwrap();
+        tid_hex
+    };
+    let tid_default = seed_rehydrate_trace("default");
+    let tid_acme = seed_rehydrate_trace("acme");
+
+    // 1. Reader API key (no write grant).
+    let reader_api_key = "k-reader-api-only-key";
+    db.create_role(RoleDef {
+        role_name: "reader_api_role".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some(reader_api_key.into()),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    // 2. OIDC reader token without extra write grant.
+    let (oidc_reader_role, _) = expected_oidc_names("viewer", false, "acme");
+    let oidc_reader_tok = signed_role_token("viewer", "acme");
+
+    let ch_tcp = LocalDbClickHouseHandler::new(db.clone());
+
+    let assert_mcp_ok = |label: &str, token: &str, id: i64, sql: &str| {
+        let resp = crate::server::routes::handle_request(
+            &db,
+            &bearer_req("POST", "/mcp", token, &mcp_sql_body(id, sql)),
+        );
+        let body = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 200, "{label} MCP status for `{sql}`: {body}");
+        let parsed = crate::codec::json::parse(&body).unwrap();
+        assert_eq!(
+            parsed
+                .get("result")
+                .and_then(|v| v.get("isError"))
+                .and_then(|v| v.as_bool()),
+            Some(false),
+            "{label} MCP isError for `{sql}`: {body}"
+        );
+    };
+
+    for (label, token, tid) in [
+        ("reader_api_key", reader_api_key, tid_default.as_str()),
+        ("oidc_reader_plain", oidc_reader_tok.as_str(), tid_acme.as_str()),
+    ] {
+        let rehydrate_sql = format!("REHYDRATE TRAJECTORY '{tid}' FULL_LOSSLESS");
+        let principal = db.authenticate_http_bearer(Some(token)).unwrap();
+        assert!(!principal.can_write, "{label} must be read-only");
+        assert!(
+            !db.token_narrows_role(&principal),
+            "{label} must not trigger token_narrows_role"
+        );
+
+        // POST /api/v1/query
+        for sql in [
+            "PREPARE q_http AS SELECT COUNT(*) FROM spans",
+            "EXECUTE q_http",
+            "DEALLOCATE q_http",
+            rehydrate_sql.as_str(),
+        ] {
+            let r = crate::server::routes::handle_request(
+                &db,
+                &bearer_req("POST", "/api/v1/query", token, &sql_query_body(sql)),
+            );
+            assert_eq!(
+                r.status,
+                200,
+                "{label} POST /api/v1/query `{sql}` must return 200: {}",
+                String::from_utf8_lossy(&r.body)
+            );
+        }
+
+        // POST / (ClickHouse HTTP)
+        for sql in [
+            "PREPARE q_ch AS SELECT COUNT(*) FROM spans",
+            "EXECUTE q_ch",
+            "DEALLOCATE q_ch",
+            rehydrate_sql.as_str(),
+        ] {
+            let r = crate::server::routes::handle_request(
+                &db,
+                &bearer_req("POST", "/", token, sql),
+            );
+            assert_eq!(
+                r.status,
+                200,
+                "{label} POST / `{sql}` must return 200: {}",
+                String::from_utf8_lossy(&r.body)
+            );
+        }
+
+        // ClickHouse Native TCP (both execute_query and execute_query_in_database_cancellable)
+        for sql in [
+            "PREPARE q_tcp AS SELECT COUNT(*) FROM spans",
+            "EXECUTE q_tcp",
+            "DEALLOCATE q_tcp",
+            rehydrate_sql.as_str(),
+        ] {
+            ch_tcp
+                .execute_query(sql, &principal)
+                .unwrap_or_else(|e| panic!("{label} CH TCP `{sql}` failed: {e:?}"));
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for sql in [
+            "PREPARE q_tcp_c AS SELECT COUNT(*) FROM spans",
+            "EXECUTE q_tcp_c",
+            "DEALLOCATE q_tcp_c",
+            rehydrate_sql.as_str(),
+        ] {
+            ch_tcp
+                .execute_query_in_database_cancellable(
+                    sql,
+                    &principal,
+                    "sess-tcp-c",
+                    "default",
+                    cancel.clone(),
+                )
+                .unwrap_or_else(|e| panic!("{label} CH TCP cancellable `{sql}` failed: {e:?}"));
+        }
+
+        // POST /mcp
+        assert_mcp_ok(label, token, 1, "PREPARE q_mcp AS SELECT COUNT(*) FROM spans");
+        assert_mcp_ok(label, token, 2, "EXECUTE q_mcp");
+        assert_mcp_ok(label, token, 3, "DEALLOCATE q_mcp");
+        assert_mcp_ok(label, token, 4, &rehydrate_sql);
+    }
+
+    // 3. Grant INSERT ON spans to the OIDC reader role: token now narrows stored role.
+    // PREPARE of an INSERT and EXECUTE of an already-prepared INSERT must stay refused everywhere.
+    db.query(&format!("GRANT INSERT ON spans TO {oidc_reader_role}"))
+        .unwrap();
+    let narrowed = db
+        .authenticate_http_bearer(Some(&oidc_reader_tok))
+        .unwrap();
+    assert!(!narrowed.can_write);
+    assert!(
+        db.token_narrows_role(&narrowed),
+        "reader token whose stored role holds GRANT INSERT ON spans must trigger token_narrows_role"
+    );
+
+    let insert_sql = "INSERT INTO spans (trace_id, span_id, name, project_id) VALUES ('00000000000000000000000000000099', '0000000000000099', 'blocked_prep', 'acme')";
+    let prepare_write_sql = format!("PREPARE w_ins AS {insert_sql}");
+    // Pre-prepare an INSERT for the role directly so we also verify EXECUTE stays refused.
+    db.query_as_role(
+        &format!("PREPARE w_pre AS {insert_sql}"),
+        Some(&oidc_reader_role),
+    )
+    .unwrap();
+
+    for sql in [prepare_write_sql.as_str(), "EXECUTE w_pre"] {
+        let http_r = crate::server::routes::handle_request(
+            &db,
+            &bearer_req(
+                "POST",
+                "/api/v1/query",
+                &oidc_reader_tok,
+                &sql_query_body(sql),
+            ),
+        );
+        assert_eq!(
+            http_r.status,
+            403,
+            "narrowed reader POST /api/v1/query `{sql}` must return 403: {}",
+            String::from_utf8_lossy(&http_r.body)
+        );
+
+        let ch_r = crate::server::routes::handle_request(
+            &db,
+            &bearer_req("POST", "/", &oidc_reader_tok, sql),
+        );
+        assert_eq!(
+            ch_r.status,
+            403,
+            "narrowed reader POST / `{sql}` must return 403: {}",
+            String::from_utf8_lossy(&ch_r.body)
+        );
+
+        let tcp_err = ch_tcp
+            .execute_query(sql, &narrowed)
+            .expect_err("narrowed reader CH TCP must refuse write PREPARE/EXECUTE");
+        assert!(
+            matches!(tcp_err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied from CH TCP for `{sql}`, got {tcp_err:?}"
+        );
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tcp_c_err = ch_tcp
+            .execute_query_in_database_cancellable(
+                sql,
+                &narrowed,
+                "sess-narrowed",
+                "default",
+                cancel,
+            )
+            .expect_err("narrowed reader CH TCP cancellable must refuse write PREPARE/EXECUTE");
+        assert!(
+            matches!(tcp_c_err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied from CH TCP cancellable for `{sql}`, got {tcp_c_err:?}"
+        );
+
+        let mcp_r = crate::server::routes::handle_request(
+            &db,
+            &bearer_req("POST", "/mcp", &oidc_reader_tok, &mcp_sql_body(99, sql)),
+        );
+        let mcp_body = String::from_utf8_lossy(&mcp_r.body);
+        let mcp_json = crate::codec::json::parse(&mcp_body).unwrap();
+        assert_eq!(
+            mcp_json
+                .get("result")
+                .and_then(|v| v.get("isError"))
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "narrowed reader MCP `{sql}` must be refused: {mcp_body}"
+        );
+    }
+
+    assert_eq!(
+        db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(2),
+        "no extra span rows may be written by narrowed reader"
+    );
+}
+
+#[test]
+fn oidc_signin_trims_tenant_column_whitespace_without_rewriting_policy() {
+    let dir = Directory::new();
+    let db = dir.open_for_symmetric_oidc();
+    let mut cfg = oidc_writer_config();
+    cfg.tenant_rls_column = "project_id ".into();
+    db.configure_oidc(cfg).unwrap();
+
+    let (reader_role, pol_name) = expected_oidc_names("viewer", false, "acme");
+    let tok = signed_role_token("viewer", "acme");
+
+    let first = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/query", &tok, &sql_query_body("SELECT 1")),
+    );
+    assert_eq!(
+        first.status,
+        200,
+        "first sign-in with trailing-space tenant column must return 200: {}",
+        String::from_utf8_lossy(&first.body)
+    );
+    let lsn_after_first = db.wal_last_lsn();
+
+    let second = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/query", &tok, &sql_query_body("SELECT 1")),
+    );
+    assert_eq!(
+        second.status,
+        200,
+        "second sign-in with trailing-space tenant column must return 200: {}",
+        String::from_utf8_lossy(&second.body)
+    );
+    assert_eq!(
+        db.wal_last_lsn(),
+        lsn_after_first,
+        "second sign-in must not write another policy record"
+    );
+
+    let matching: Vec<_> = db
+        .list_policies()
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.role_name == reader_role)
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected exactly one policy record for {reader_role}, found {matching:?}"
+    );
+    assert_eq!(matching[0].policy_name, pol_name);
+    assert_eq!(matching[0].filter_column, "project_id ");
+    assert_eq!(matching[0].filter_value, "acme");
 }

@@ -8485,7 +8485,8 @@ fn handle_query_impl(
         .get("x-trajectdb-exclude-migrated-to")
         .and_then(|v| crate::query::executor::RebalanceExcludeFilter::parse_header(v))
         .map(std::sync::Arc::new);
-    let read_only = force_read_only || request_is_read_only(req) || !principal.can_write;
+    let read_only =
+        force_read_only || request_is_read_only(req) || db.token_narrows_role(principal);
     let dialect = if clickhouse_dialect {
         crate::query::lexer::SqlDialect::ClickHouse
     } else {
@@ -15290,7 +15291,8 @@ fn handle_clickhouse_http(
                 canon_fmt,
             );
         }
-        let read_only = effective_ro.is_active() || req.method == "GET" || !can_write;
+        let read_only =
+            effective_ro.is_active() || req.method == "GET" || db.token_narrows_role(principal);
         let idemp_key = receipt.key.clone();
         match crate::engine::with_http_idempotency_key(idemp_key.as_deref(), || {
             db.execute_sql_with_database_role_dialect_filter_and_read_only(
@@ -17596,7 +17598,7 @@ fn handle_mcp_rpc(
                         return mcp_tool_result(id, "missing required 'query' argument".into(), true);
                     }
                     match super::with_query_permit(sql, || {
-                        if !can_write {
+                        if db.token_narrows_role(principal) {
                             db.execute_sql_with_database_role_dialect_filter_and_read_only(
                                 sql,
                                 None,

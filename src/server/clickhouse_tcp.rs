@@ -465,7 +465,7 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
             principal.resolved_role.as_deref(),
             session_id,
             (!database.eq_ignore_ascii_case("default")).then_some(database),
-            !principal.can_write,
+            self.db.token_narrows_role(principal),
         )
     }
 
@@ -508,7 +508,7 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
             session_id,
             (!database.eq_ignore_ascii_case("default")).then_some(database),
             cancel,
-            !principal.can_write,
+            self.db.token_narrows_role(principal),
         )
     }
 

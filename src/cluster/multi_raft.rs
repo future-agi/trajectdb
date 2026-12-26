@@ -33316,6 +33316,127 @@ mod tests {
     }
 
     #[test]
+    fn leader_refuses_mcp_sql_write_without_write_privilege_before_log() {
+        let admin_token = "k-mcp-leader-admin";
+        let (dir, db, leader) = elected_leader_with_admin_key("mcp_leader_ro_guard", admin_token);
+        db.query("CREATE TABLE mcp_items (id Int64, label String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+
+        // 1. Reader API key with SELECT-only privileges.
+        let reader_key = "k-mcp-leader-reader";
+        db.create_role(crate::security::RoleDef {
+            role_name: "mcp_reader_role".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(reader_key.into()),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        // 2. Role with GRANT INSERT ON mcp_items paired with a read-only caller principal.
+        db.query("CREATE ROLE mcp_narrowed_role").unwrap();
+        db.query("GRANT INSERT ON mcp_items TO mcp_narrowed_role")
+            .unwrap();
+        let narrowed_principal = ReplicatedPrincipal {
+            actor: "oidc:viewer".into(),
+            resolved_role: Some("mcp_narrowed_role".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: false,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "oidc".into(),
+        };
+
+        let mcp_cmd = |sql: &str,
+                       token: Option<&str>,
+                       principal: Option<ReplicatedPrincipal>| {
+            let mut args = BTreeMap::new();
+            args.insert("query".to_string(), JsonValue::String(sql.to_string()));
+            let mut params = BTreeMap::new();
+            params.insert(
+                "name".to_string(),
+                JsonValue::String("trajectdb_query_sql".to_string()),
+            );
+            params.insert("arguments".to_string(), JsonValue::Object(args));
+            let mut root = BTreeMap::new();
+            root.insert("jsonrpc".to_string(), JsonValue::String("2.0".to_string()));
+            root.insert("id".to_string(), JsonValue::Int(1));
+            root.insert(
+                "method".to_string(),
+                JsonValue::String("tools/call".to_string()),
+            );
+            root.insert("params".to_string(), JsonValue::Object(params));
+            let body = JsonValue::Object(root).to_canonical_string();
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_string(), "application/json".to_string());
+            if let Some(tok) = token {
+                headers.insert("x-api-key".to_string(), tok.to_string());
+            }
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: token.map(str::to_string),
+                principal,
+            }
+        };
+
+        let parsed_insert = "INSERT INTO mcp_items VALUES (1, 'blocked')";
+        let unparseable_insert = "INSERT INTO mcp_items VALUES (";
+        let log_len_before = leader.status().unwrap().log_len;
+
+        for (case_name, cmd) in [
+            (
+                "reader_key_parsed_insert",
+                mcp_cmd(parsed_insert, Some(reader_key), None),
+            ),
+            (
+                "reader_key_unparseable_insert",
+                mcp_cmd(unparseable_insert, Some(reader_key), None),
+            ),
+            (
+                "narrowed_principal_parsed_insert",
+                mcp_cmd(parsed_insert, None, Some(narrowed_principal.clone())),
+            ),
+            (
+                "narrowed_principal_unparseable_insert",
+                mcp_cmd(unparseable_insert, None, Some(narrowed_principal)),
+            ),
+        ] {
+            let res = leader.propose_cmd_local(cmd, None);
+            assert!(
+                matches!(res, Err(DbError::PermissionDenied(_))),
+                "{case_name}: expected PermissionDenied from leader, got {res:?}"
+            );
+            assert_eq!(
+                leader.status().unwrap().log_len,
+                log_len_before,
+                "{case_name}: Raft log must not grow on refused MCP write"
+            );
+        }
+
+        // Positive control: a writable caller succeeds and appends to the Raft log.
+        let ok = leader.propose_cmd_local(mcp_cmd(parsed_insert, Some(admin_token), None), None);
+        assert!(
+            matches!(ok, Ok(Ok(_))),
+            "writable admin MCP INSERT must be accepted by leader, got {ok:?}"
+        );
+        assert!(
+            leader.status().unwrap().log_len > log_len_before,
+            "accepted MCP INSERT must grow the Raft log"
+        );
+
+        drop(leader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn replicated_purges_use_the_logged_floor_for_filter_sql_and_http() -> Result<()> {
         let tid = TraceId::new_random();
         let commands = [
@@ -96057,4 +96178,5 @@ mod routed_replication_tests {
         drop(follower_db);
         let _ = fs::remove_dir_all(&dir);
     }
+
 }

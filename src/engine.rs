@@ -26477,6 +26477,18 @@ impl TrajectDb {
             .is_none_or(|role| !role.rls_policies.is_empty()))
     }
 
+    /// The token may not write, but the stored role may: run its SQL as a read-only request.
+    pub(crate) fn token_narrows_role(&self, principal: &AuthenticatedPrincipal) -> bool {
+        !principal.can_write
+            && !self.read_only
+            && principal.resolved_role.as_deref().is_some_and(|r| {
+                match self.lookup_cached_role_by_name(r) {
+                    Ok(role) => role.is_some_and(|role| role.can_write),
+                    Err(_) => true,
+                }
+            })
+    }
+
     /// Whether callers acting as `role` may receive physical segment scan and pruning counters in
     /// query replies and plan output. Only direct unscoped calls (`None`), superusers, and admin
     /// roles with no row-level security policies on any table see these counters.
@@ -27181,7 +27193,7 @@ impl TrajectDb {
             let has_matching_policy = |policies: &[RlsPolicy]| {
                 policies.iter().any(|p| {
                     p.table_name == "*"
-                        && p.filter_column.eq_ignore_ascii_case(&col_norm)
+                        && p.filter_column.trim().eq_ignore_ascii_case(&col_norm)
                         && p.filter_value == *tenant
                 })
             };
