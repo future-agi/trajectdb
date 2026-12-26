@@ -7520,6 +7520,13 @@ pub struct HotCompactionReport {
     pub fully_reconciled: bool,
 }
 
+/// Output of [`ColumnarStore::replace_segment`]: the newly committed segment and any
+/// `(remote_key, remote_store)` handle read from the replaced segment prior to the swap.
+pub struct ReplacedSegment {
+    pub segment: Arc<ColumnarSegment>,
+    pub old_remote: Option<(String, Arc<dyn ObjectStore>)>,
+}
+
 /// Manages active local & cold ObjectStore `.tseg` files via an atomic `MANIFEST`,
 /// bounded `max_mmap_segments` cap, disk-backed `LazySegmentCatalog` (`catalog.zidx`),
 /// and performs size-tiered compaction.
@@ -9721,6 +9728,76 @@ impl ColumnarStore {
             let _ = cat.sync();
         }
         Ok(())
+    }
+
+    /// Atomically replace `old_segment_id` with a newly written segment containing `spans`
+    /// in a single `MANIFEST` commit.
+    ///
+    /// Writes the replacement `.tseg` unlisted, swaps `old_segment_id` -> new segment through
+    /// [`Self::swap_segments`], removes the unlisted replacement files if the `MANIFEST` swap
+    /// fails, and on success marks the replaced segment (including cold-remote segments) for
+    /// local unlink on drop while returning the new segment together with any
+    /// `(remote_key, remote_store)` handle read from the replaced segment before the swap.
+    pub fn replace_segment(
+        &mut self,
+        old_segment_id: u64,
+        spans: &[Span],
+        min_lsn: u64,
+        max_lsn: u64,
+        merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
+    ) -> Result<ReplacedSegment> {
+        let old_pos = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == old_segment_id)
+            .ok_or_else(|| {
+                DbError::InvalidArgument(format!(
+                    "segment {old_segment_id} not found for replacement"
+                ))
+            })?;
+        let old_remote = self.segments[old_pos]
+            .remote_key
+            .clone()
+            .zip(self.segments[old_pos].remote_store.clone());
+
+        let seg_id = self.next_segment_id;
+        let allow_mmap = self.prepare_mmap_slot();
+        let rh = merkle.map(|m| m.read_handle());
+        let seg = ColumnarSegment::write_with_options_handle_profile(
+            &self.dir,
+            seg_id,
+            min_lsn,
+            max_lsn,
+            spans,
+            self.key_ring.clone(),
+            rh.as_ref(),
+            allow_mmap,
+            self.compression_profile,
+        )?;
+        let old_seg = Arc::clone(&self.segments[old_pos]);
+        let new_path = seg.path.clone();
+        if let Err(e) = self.swap_segments(vec![seg], &[old_segment_id], max_lsn) {
+            let _ = fs::remove_file(&new_path);
+            let _ = fs::remove_file(tidx_path_for_segment(&new_path));
+            let _ = fs::remove_file(tdv_path_for_segment(&new_path));
+            let _ = fs::remove_file(staged_tdv_path_for_segment(&new_path));
+            return Err(e);
+        }
+        // `swap_segments` skips `mark_unlink_on_drop()` for cold-remote segments; retire any
+        // local sidecars (such as `.tdv`) on the replaced segment unconditionally once committed.
+        old_seg.mark_unlink_on_drop();
+        drop(old_seg);
+        let segment = self
+            .segments
+            .iter()
+            .rev()
+            .find(|s| s.zonemap.segment_id == seg_id)
+            .cloned()
+            .expect("swap_segments inserted the replacement segment");
+        Ok(ReplacedSegment {
+            segment,
+            old_remote,
+        })
     }
 
     pub fn key_ring_clone(&self) -> Option<KeyRing> {
@@ -13997,6 +14074,176 @@ mod tests {
         assert!(segment_may_match(&inverted, &range_hints, true));
 
         drop(seg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_segment_cleans_up_unlisted_file_when_manifest_swap_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_replace_seg_fail_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        let spans = vec![
+            mk_span(TraceId::new_random(), 1, Some(JsonValue::String("p1".into()))),
+            mk_span(TraceId::new_random(), 2, Some(JsonValue::String("p1".into()))),
+            mk_span(TraceId::new_random(), 3, Some(JsonValue::String("p1".into()))),
+        ];
+        let old_id = store.flush_spans(&spans, 1, 3).unwrap().zonemap.segment_id;
+        assert_eq!(old_id, 1);
+        let old_path = store.segments[0].path.clone();
+        assert!(old_path.exists());
+
+        // Block `MANIFEST` commit by turning `MANIFEST.tmp` into a directory.
+        let manifest_tmp = dir.join("MANIFEST.tmp");
+        fs::create_dir(&manifest_tmp).unwrap();
+
+        let kept = spans[1..].to_vec();
+        let err = store
+            .replace_segment(old_id, &kept, 1, 3, None)
+            .err()
+            .expect("MANIFEST swap must fail when MANIFEST.tmp is a directory");
+        let _ = err;
+
+        // Unlisted replacement `.tseg` and companion sidecars must be cleaned up, and old segment intact.
+        let failed_new_tseg = dir.join("seg_00000002.tseg");
+        assert!(
+            !failed_new_tseg.exists(),
+            "failed replace_segment must delete unlisted replacement .tseg"
+        );
+        assert!(
+            !tidx_path_for_segment(&failed_new_tseg).exists(),
+            "failed replace_segment must delete unlisted replacement .tidx"
+        );
+        assert!(old_path.exists(), "existing segment file must remain intact");
+        assert_eq!(store.segments.len(), 1);
+        assert_eq!(store.segments[0].zonemap.segment_id, old_id);
+        assert_eq!(store.next_segment_id(), 2);
+        assert_eq!(store.segments[0].read_all_spans().unwrap().len(), 3);
+
+        // Once MANIFEST commits can succeed again, replace_segment atomically swaps old -> new.
+        fs::remove_dir(&manifest_tmp).unwrap();
+        let replaced = store.replace_segment(old_id, &kept, 1, 3, None).unwrap();
+        assert_eq!(replaced.segment.zonemap.segment_id, 2);
+        assert!(replaced.old_remote.is_none());
+        assert_eq!(store.segments.len(), 1);
+        assert_eq!(store.segments[0].zonemap.segment_id, 2);
+        assert!(
+            !old_path.exists(),
+            "committed replace_segment must unlink replaced local .tseg"
+        );
+        let tseg_files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("tseg"))
+            .collect();
+        assert_eq!(tseg_files.len(), 1);
+        drop(replaced);
+        drop(store);
+
+        let reopened = ColumnarStore::open(&dir).unwrap();
+        assert_eq!(reopened.segments.len(), 1);
+        assert_eq!(reopened.segments[0].zonemap.segment_id, 2);
+        assert_eq!(reopened.segments[0].read_all_spans().unwrap().len(), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_segment_retires_cold_segment_and_returns_remote_handle() {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_replace_seg_cold_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        let spans = vec![
+            mk_span(TraceId::new_random(), 10, Some(JsonValue::String("p1".into()))),
+            mk_span(TraceId::new_random(), 11, Some(JsonValue::String("p1".into()))),
+            mk_span(TraceId::new_random(), 12, Some(JsonValue::String("p1".into()))),
+            mk_span(TraceId::new_random(), 13, Some(JsonValue::String("p1".into()))),
+        ];
+        let old_id = store.flush_spans(&spans, 10, 13).unwrap().zonemap.segment_id;
+        let old_local_path = store.segments[0].path.clone();
+        let seg_bytes = fs::read(&old_local_path).unwrap();
+
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let remote_key = "cold/seg_00000001.tseg".to_string();
+        obj_store.put(&remote_key, &seg_bytes).unwrap();
+        assert!(
+            store
+                .mark_segment_cold(old_id, remote_key.clone(), Arc::clone(&obj_store))
+                .unwrap()
+        );
+        assert!(store.segments[0].is_cold_remote());
+
+        // Create a local `.tdv` sidecar on the cold segment to verify cold retirement unlinks it.
+        store.soft_delete_rows_in_segment(old_id, &[0]).unwrap();
+        let old_tdv = tdv_path_for_segment(&old_local_path);
+        assert!(old_tdv.exists(), "cold segment should have local .tdv sidecar");
+
+        // Failure path: MANIFEST swap error must clean up unlisted file and leave cold segment intact.
+        let manifest_tmp = dir.join("MANIFEST.tmp");
+        fs::create_dir(&manifest_tmp).unwrap();
+        let kept = spans[1..].to_vec();
+        assert!(store.replace_segment(old_id, &kept, 10, 13, None).is_err());
+        assert!(!dir.join("seg_00000002.tseg").exists());
+        assert!(old_tdv.exists(), "failed swap must preserve old cold .tdv");
+        assert!(obj_store.exists(&remote_key).unwrap());
+        assert_eq!(store.segments.len(), 1);
+        assert_eq!(store.segments[0].zonemap.segment_id, old_id);
+
+        // Success path: cold segment is swapped out, local `.tdv` is unlinked, and remote handle returned.
+        fs::remove_dir(&manifest_tmp).unwrap();
+        let replaced = store.replace_segment(old_id, &kept, 10, 13, None).unwrap();
+        assert_eq!(replaced.segment.zonemap.segment_id, 2);
+        assert!(!replaced.segment.is_cold_remote());
+        assert!(
+            !old_tdv.exists(),
+            "committed replace_segment must unlink local .tdv sidecar of retired cold segment"
+        );
+        let (returned_key, returned_store) = replaced
+            .old_remote
+            .expect("replace_segment must return old remote_key and remote_store for cold segment");
+        assert_eq!(returned_key, remote_key);
+        assert!(
+            returned_store.exists(&returned_key).unwrap(),
+            "caller owns deleting the remote cold object after swap"
+        );
+        assert_eq!(store.segments.len(), 1);
+        assert_eq!(store.segments[0].zonemap.segment_id, 2);
+        drop(store);
+
+        let reopened = ColumnarStore::open(&dir).unwrap();
+        assert_eq!(reopened.segments.len(), 1);
+        assert_eq!(reopened.segments[0].zonemap.segment_id, 2);
+        assert_eq!(reopened.segments[0].read_all_spans().unwrap().len(), 3);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_segment_missing_old_id_leaves_store_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_replace_seg_missing_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        let spans = vec![mk_span(
+            TraceId::new_random(),
+            1,
+            Some(JsonValue::String("p1".into())),
+        )];
+        store.flush_spans(&spans, 1, 1).unwrap();
+        assert!(store.replace_segment(999, &spans, 1, 1, None).is_err());
+        assert_eq!(store.segments.len(), 1);
+        assert_eq!(store.next_segment_id(), 2);
+        assert!(!dir.join("seg_00000002.tseg").exists());
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 }

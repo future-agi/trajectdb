@@ -8091,6 +8091,46 @@ impl ExternalTableCatalog {
         )))
     }
 
+    /// Resolve a table named `name` owned by any tenant other than `excluded_tenant`.
+    /// Returns `Ok(None)` when no other tenant owns `name`, `Ok(Some(entry))` when a single
+    /// other tenant owns it (for admins), `PermissionDenied` for non-admins, or `InvalidArgument`
+    /// if multiple other tenants own `name`.
+    pub fn resolve_other_tenant_table(
+        &self,
+        excluded_tenant: &str,
+        is_admin: bool,
+        name: &str,
+    ) -> Result<Option<ExternalTableEntry>> {
+        validate_iceberg_ident(excluded_tenant)?;
+        validate_iceberg_ident(name)?;
+        let excl_low = excluded_tenant.to_ascii_lowercase();
+        let n_low = name.to_ascii_lowercase();
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| DbError::LockPoisoned("ExternalTableCatalog lock poisoned".into()))?;
+        let other_matches: Vec<&ExternalTableEntry> = guard
+            .entries
+            .iter()
+            .filter(|((t, tbl), _)| t != &excl_low && tbl == &n_low)
+            .map(|(_, e)| e)
+            .collect();
+        if other_matches.is_empty() {
+            return Ok(None);
+        }
+        if !is_admin {
+            return Err(DbError::PermissionDenied(format!(
+                "cross-tenant access denied: tenant '{excluded_tenant}' cannot access external table '{name}'"
+            )));
+        }
+        if other_matches.len() == 1 {
+            return Ok(Some(other_matches[0].clone()));
+        }
+        Err(DbError::InvalidArgument(format!(
+            "external table name '{name}' is ambiguous across multiple tenants; specify owner tenant explicitly"
+        )))
+    }
+
     /// Drop an external table registration with strict tenant authorization.
     pub fn drop_table(
         &self,
