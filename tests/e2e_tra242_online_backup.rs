@@ -319,6 +319,8 @@ fn online_backup_lock_order_concurrent_writes_flush_and_rollup_ddl() {
     use std::sync::mpsc;
     use std::time::Duration;
     use trajectdb::codec::json::JsonValue;
+    use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use trajectdb::storage::stateless_ingest::{StatelessDurability, StatelessS3Config};
 
     const BASE_NS: u64 = 1_760_000_100_000_000_000;
 
@@ -340,9 +342,37 @@ fn online_backup_lock_order_concurrent_writes_flush_and_rollup_ddl() {
         }
     }
 
+    fn rows_by_key(db: &TrajectDb, sql: &str) -> Vec<(String, i64, i64)> {
+        let res = db.query(sql).unwrap();
+        let mut out: Vec<(String, i64, i64)> = res
+            .rows
+            .iter()
+            .map(|r| {
+                let k = r[0]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{sql}: expected string key in {res:?}"))
+                    .to_string();
+                let c = r[1]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("{sql}: expected i64 count in {res:?}"));
+                let s = r[2]
+                    .as_i64()
+                    .or_else(|| r[2].as_f64().map(|v| v.round() as i64))
+                    .unwrap_or_else(|| panic!("{sql}: expected numeric sum in {res:?}"));
+                (k, c, s)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     let root = unique_dir("backup_rollup_lock_order");
     let data = root.join("db");
-    let mut cfg = DbConfig::new(&data);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let s3_cfg = StatelessS3Config::new("backup-lock-order", root.join("s3_cache"))
+        .with_durability(StatelessDurability::Sync)
+        .with_manifest_poll_ttl_ms(0);
+    let mut cfg = DbConfig::new(&data).with_stateless_s3(Arc::clone(&store), s3_cfg);
     cfg.copy_allowed_dir = Some(root.clone());
     let db = Arc::new(TrajectDb::open(cfg).unwrap());
 
@@ -350,12 +380,21 @@ fn online_backup_lock_order_concurrent_writes_flush_and_rollup_ddl() {
         "CREATE ROLLUP VIEW v_steady BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)",
     )
     .unwrap();
-    db.ingest_spans(
+    db.ingest_spans_lww(
         (0..16)
             .map(|i| make_span(i, 1, BASE_NS + 1_000))
             .collect(),
     )
     .unwrap();
+    db.query("CREATE TABLE events (k String, v Int64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_events ENGINE = AggregatingMergeTree ORDER BY k \
+         AS SELECT k, count() AS n, sum(v) AS total FROM events GROUP BY k",
+    )
+    .unwrap();
+    db.query("INSERT INTO events (k, v) VALUES ('a', 1), ('b', 2)")
+        .unwrap();
     db.flush().unwrap();
 
     let (done_tx, done_rx) = mpsc::channel();
@@ -363,8 +402,8 @@ fn online_backup_lock_order_concurrent_writes_flush_and_rollup_ddl() {
     let bkp_root = root.clone();
     let runner = thread::spawn(move || {
         let stop = Arc::new(AtomicBool::new(false));
-        // 4 backup workers + 1 writer + 1 flusher + 1 rollup DDL worker = 7 threads.
-        let barrier = Arc::new(Barrier::new(7));
+        // 4 backup workers + 1 span writer + 1 custom-table writer + 1 flusher + 1 rollup DDL worker = 8 threads.
+        let barrier = Arc::new(Barrier::new(8));
 
         let db_w = Arc::clone(&db_run);
         let stop_w = Arc::clone(&stop);
@@ -380,8 +419,24 @@ fn online_backup_lock_order_concurrent_writes_flush_and_rollup_ddl() {
                 } else {
                     BASE_NS + 1_000
                 };
-                db_w.ingest_spans(vec![make_span(id, ver, start_ns)])
+                db_w.ingest_spans_lww(vec![make_span(id, ver, start_ns)])
                     .expect("concurrent span write must succeed");
+                seq = seq.wrapping_add(1);
+            }
+        });
+
+        let db_ct = Arc::clone(&db_run);
+        let stop_ct = Arc::clone(&stop);
+        let b_ct = Arc::clone(&barrier);
+        let custom_writer = thread::spawn(move || {
+            b_ct.wait();
+            let mut seq = 0u64;
+            while !stop_ct.load(Ordering::Acquire) {
+                let k = if seq.is_multiple_of(2) { "a" } else { "b" };
+                let v = (seq % 5) as i64 + 1;
+                db_ct
+                    .query(&format!("INSERT INTO events (k, v) VALUES ('{k}', {v})"))
+                    .expect("concurrent custom-table insert must succeed");
                 seq = seq.wrapping_add(1);
             }
         });
@@ -406,7 +461,8 @@ fn online_backup_lock_order_concurrent_writes_flush_and_rollup_ddl() {
                 if !created {
                     db_ddl
                         .query(
-                            "CREATE ROLLUP VIEW v_churn BUCKET 60s GROUP BY model                              METRICS COUNT, SUM(cost_usd)",
+                            "CREATE ROLLUP VIEW v_churn BUCKET 60s GROUP BY model \
+                             METRICS COUNT, SUM(cost_usd)",
                         )
                         .expect("CREATE ROLLUP VIEW must succeed");
                     created = true;
@@ -441,6 +497,7 @@ fn online_backup_lock_order_concurrent_writes_flush_and_rollup_ddl() {
         }
         stop.store(true, Ordering::Release);
         writer.join().expect("writer worker panicked");
+        custom_writer.join().expect("custom-table writer panicked");
         flusher.join().expect("flusher worker panicked");
         ddl.join().expect("rollup DDL worker panicked");
         let _ = done_tx.send(());
@@ -448,21 +505,65 @@ fn online_backup_lock_order_concurrent_writes_flush_and_rollup_ddl() {
 
     done_rx
         .recv_timeout(Duration::from_secs(60))
-        .expect("20 concurrent backups beside writes, FLUSH, and CREATE/DROP ROLLUP VIEW must finish within 60s");
+        .expect(
+            "20 concurrent backups on stateless-s3 beside span writes, custom-table inserts, \
+             FLUSH, and CREATE/DROP ROLLUP VIEW must finish within 60s",
+        );
     runner.join().expect("lock-order runner panicked");
 
     let restored_dir = root.join("restored_last");
     TrajectDb::restore_from_backup(root.join("bkp_0_4"), &restored_dir).unwrap();
     let restored = TrajectDb::open_path(&restored_dir).unwrap();
-    assert!(
-        restored
-            .query("SELECT COUNT(*) FROM spans")
-            .unwrap()
-            .rows[0][0]
-            .as_i64()
-            .unwrap()
-            >= 16
+
+    // Compare the restored materialized view against its base custom table.
+    let table_rows = rows_by_key(
+        &restored,
+        "SELECT k, COUNT(*), SUM(v) FROM events GROUP BY k ORDER BY k",
     );
+    let view_rows = rows_by_key(&restored, "SELECT k, n, total FROM mv_events ORDER BY k");
+    assert_eq!(
+        view_rows, table_rows,
+        "restored mv_events must match custom table events"
+    );
+    let total_events: i64 = table_rows.iter().map(|(_, c, _)| *c).sum();
+    assert!(
+        total_events >= 2,
+        "restored events table must contain at least the 2 seeded rows, got {total_events}"
+    );
+
+    // Verify the restored rollup view snapshot is readable and internally consistent.
+    let rollup_res = restored
+        .query_rollup_view("v_steady", "", None, None)
+        .expect("restored rollup view v_steady must be readable");
+    let c_idx = rollup_res
+        .columns
+        .iter()
+        .position(|c| c == "count")
+        .unwrap();
+    let s_idx = rollup_res
+        .columns
+        .iter()
+        .position(|c| c == "sum_cost_usd")
+        .unwrap();
+    let r_count: u64 = rollup_res
+        .rows
+        .iter()
+        .filter_map(|r| r[c_idx].as_u64())
+        .sum();
+    let r_sum: f64 = rollup_res
+        .rows
+        .iter()
+        .filter_map(|r| r[s_idx].as_f64())
+        .sum();
+    assert!(
+        (16..=32).contains(&r_count),
+        "restored v_steady count must lie in 16..=32, got {r_count}"
+    );
+    assert!(
+        (r_sum - r_count as f64 * 1.5).abs() < 1e-9,
+        "restored v_steady sum must equal count * 1.5 (count={r_count}, sum={r_sum})"
+    );
+
     drop(restored);
     drop(db);
     let _ = fs::remove_dir_all(&root);

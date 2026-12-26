@@ -4327,6 +4327,11 @@ pub struct TrajectDb {
     /// `self.inner` -> `span_memtable` (`flushing` -> `stripes[0..N]`) -> `bg_flush_state` /
     /// `auth_cache`. A writer waiting for a source gate behind a waiting cut must hold none of
     /// the locks after it.
+    /// In `backup_to`, `rollup_save_lock` comes after `mv_erasure_gate` (and `kms_vault_lock`)
+    /// and before `self.inner` and `mv_catalog` (`io_lock`): an erasure holds `mv_erasure_gate`
+    /// while waiting for a background flush that saves rollups, whereas a save can wait for the
+    /// rollup engine's `save_lock` while a stateless publish holds `save_lock` and waits for
+    /// `io_lock`.
     /// Known exception: the LWW tombstone phase takes the spans source gate and then this gate
     /// for writing, and only afterwards feeds rollup views through `rollup_ingest_guard`, a
     /// read of `tde_transition_lock`. `rotate_encryption_key` holds `tde_transition_lock` for
@@ -23478,9 +23483,12 @@ impl TrajectDb {
         self.mv_catalog.flush()?;
         #[cfg(test)]
         rollup_backfill_tests::run_after_backup_flush();
-        // Lock order: `span_view_snapshot_guard` -> `kms_vault_lock` -> `inner` -> `custom_tables`
-        // -> `mv_catalog` -> `media_acl` -> `audit_logger` -> `rollup_save_lock` (matches
-        // erasure/DELETE paths, avoiding lock inversion).
+        // Lock order: `span_view_snapshot_guard` -> `kms_vault_lock` -> `rollup_save_lock` ->
+        // `inner` (read) -> `custom_tables` -> `mv_catalog` -> `media_acl` -> `audit_logger`.
+        // `rollup_save_lock` must come before the view catalog's `io_lock`, because a save can
+        // wait for the rollup engine's `save_lock` while a stateless publish holds that lock and
+        // waits for `io_lock`. It must come after the erasure gate, because an erasure holds the
+        // gate while it waits for a background flush that saves rollups.
         // Capture & pin the consistent snapshot under store locks, then stream & BLAKE3-hash the
         // pinned files completely off-lock so concurrent reads/writes are never stalled.
         let snapshot = {
@@ -23488,6 +23496,10 @@ impl TrajectDb {
             self.mv_catalog.ensure_span_views_ready()?;
             let _kms = self
                 .kms_vault_lock
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let _rollup_save = self
+                .rollup_save_lock
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let _db = self
@@ -23498,10 +23510,6 @@ impl TrajectDb {
                 self.mv_catalog.with_consistent_snapshot_lock(|| {
                     self.media_acl.with_snapshot(|| {
                         self.audit_logger.with_snapshot_lock(|| {
-                            let _rollup_save = self
-                                .rollup_save_lock
-                                .lock()
-                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                             crate::storage::backup::capture_backup(
                                 &self.storage_root,
                                 &backup_path,
