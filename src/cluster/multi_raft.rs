@@ -7796,21 +7796,101 @@ fn statement_keeps_catalog(stmt: &crate::query::ast::Statement) -> bool {
     }
 }
 
+/// `true` when `stmt` deletes rows from the built-in `spans` table (`DELETE FROM spans` or
+/// `ALTER TABLE <spans-alias> DELETE WHERE`).
+fn statement_deletes_spans(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::{AlterTableAction, Statement};
+    match stmt {
+        Statement::DeleteFrom { table, .. } => table.eq_ignore_ascii_case("spans"),
+        Statement::AlterTable { table, actions, .. } => {
+            crate::query::executor::normalize_builtin_extensible_table(table) == Some("spans")
+                && actions
+                    .iter()
+                    .any(|a| matches!(a, AlterTableAction::DeleteWhere { .. }))
+        }
+        _ => false,
+    }
+}
+
+/// `true` when `sql` starts with the keyword `INSERT` (ignoring leading whitespace and ASCII
+/// case). Such statements write rows only and are not parsed during catalog or pass-boundary
+/// classification (a ClickHouse `INSERT ... FORMAT` carries its rows inline).
+fn sql_starts_with_insert(sql: &str) -> bool {
+    sql.split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("insert"))
+}
+
+/// Extract `(sql, dialect)` from an `ApplyLocalHttpWrite` SQL request (`POST /` or
+/// `POST /api/v1/query`), or `None` for any other HTTP route.
+fn http_write_sql_and_dialect(
+    method: &str,
+    path: &str,
+    query: &str,
+    body_b64: &str,
+    headers: &BTreeMap<String, String>,
+) -> Option<(String, crate::query::lexer::SqlDialect)> {
+    let path = path.trim_end_matches('/');
+    if !(method.eq_ignore_ascii_case("POST") && (path.is_empty() || path == "/api/v1/query")) {
+        return None;
+    }
+    let body = crate::codec::base64::base64_decode(body_b64).unwrap_or_default();
+    let body = String::from_utf8_lossy(&body);
+    let body = body.trim();
+    let clickhouse = path.is_empty()
+        || headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                && v.trim().eq_ignore_ascii_case("clickhouse")
+        });
+    let sql = if path.is_empty() {
+        match crate::server::routes::parse_query_param(query, "query") {
+            Some(q) if body.is_empty() => q,
+            Some(q) => format!("{q}\n{body}"),
+            None => body.to_string(),
+        }
+    } else {
+        match json::parse(body) {
+            Ok(v) => v
+                .get("query")
+                .or_else(|| v.get("sql"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            Err(_) => body.to_string(),
+        }
+    };
+    let dialect = if clickhouse {
+        crate::query::lexer::SqlDialect::ClickHouse
+    } else {
+        crate::query::lexer::SqlDialect::Standard
+    };
+    Some((sql, dialect))
+}
+
 /// Catalog effect of SQL that the leader checks against its catalog. SQL whose first word is
 /// `INSERT` writes rows only, and is not parsed again here (a ClickHouse `INSERT ... FORMAT`
 /// carries its rows inline). Other SQL is parsed; SQL that does not parse counts as a change.
 fn sql_catalog_effect(sql: &str, dialect: crate::query::lexer::SqlDialect) -> CatalogEffect {
-    let sql = sql.trim();
-    let keeps = sql
-        .split_whitespace()
-        .next()
-        .is_some_and(|w| w.eq_ignore_ascii_case("insert"))
-        || crate::query::parser::parse_query_with_dialect(sql, dialect)
+    let keeps = sql_starts_with_insert(sql)
+        || crate::query::parser::parse_query_with_dialect(sql.trim(), dialect)
             .is_ok_and(|stmt| statement_keeps_catalog(&stmt));
     if keeps {
         CatalogEffect::Reads
     } else {
         CatalogEffect::Changes
+    }
+}
+
+/// `true` when SQL must run in its own apply pass: it may change the catalog (or fails to parse)
+/// or deletes rows from `spans` (`DELETE FROM spans` / `ALTER TABLE <spans-alias> DELETE WHERE`).
+/// SQL whose first word is `INSERT` is not parsed here.
+fn sql_ends_apply_pass(sql: &str, dialect: crate::query::lexer::SqlDialect) -> bool {
+    if sql_starts_with_insert(sql) {
+        return false;
+    }
+    match crate::query::parser::parse_query_with_dialect(sql.trim(), dialect) {
+        Ok(stmt) => !statement_keeps_catalog(&stmt) || statement_deletes_spans(&stmt),
+        Err(_) => true,
     }
 }
 
@@ -7830,67 +7910,38 @@ fn catalog_effect(cmd: &MultiRaftCmd) -> CatalogEffect {
             headers,
             ..
         } => {
+            if let Some((sql, dialect)) =
+                http_write_sql_and_dialect(method, path, query, body_b64, headers)
+            {
+                return sql_catalog_effect(&sql, dialect);
+            }
             let method = method.to_ascii_uppercase();
             let path = path.trim_end_matches('/');
-            let is_sql = method == "POST" && (path.is_empty() || path == "/api/v1/query");
-            if !is_sql {
-                let data_only = matches!(
-                    path,
-                    "/api/v1/robotics/video/ingest"
-                        | "/api/v1/robotics/spatial/ingest"
-                        | "/api/v1/training/per/priorities"
-                        | "/api/v1/compaction/record"
-                        | "/api/v1/datasets"
-                        | "/api/v1/datasets/promote"
-                        | "/api/v1/experiments"
-                        | "/api/v1/rl/generations"
-                        | "/api/v1/internal/shard/import"
-                        | "/api/v1/internal/shard/prune_traces"
-                );
-                // The leader checks a route's write grant against the roles and grants in its
-                // catalog before it proposes the request (`pre_authorize_local_http_write`), and
-                // the handler checks it again at apply. Such a route reads the catalog. A route
-                // with a role-wide grant that is not in the list above may also change it.
-                return match crate::server::routes::rest_write_route_grant(&method, path) {
-                    Some(crate::server::routes::RestWriteGrant::Global) if !data_only => {
-                        CatalogEffect::Changes
-                    }
-                    Some(_) => CatalogEffect::Reads,
-                    None if data_only => CatalogEffect::None,
-                    None => CatalogEffect::Changes,
-                };
+            let data_only = matches!(
+                path,
+                "/api/v1/robotics/video/ingest"
+                    | "/api/v1/robotics/spatial/ingest"
+                    | "/api/v1/training/per/priorities"
+                    | "/api/v1/compaction/record"
+                    | "/api/v1/datasets"
+                    | "/api/v1/datasets/promote"
+                    | "/api/v1/experiments"
+                    | "/api/v1/rl/generations"
+                    | "/api/v1/internal/shard/import"
+                    | "/api/v1/internal/shard/prune_traces"
+            );
+            // The leader checks a route's write grant against the roles and grants in its
+            // catalog before it proposes the request (`pre_authorize_local_http_write`), and
+            // the handler checks it again at apply. Such a route reads the catalog. A route
+            // with a role-wide grant that is not in the list above may also change it.
+            match crate::server::routes::rest_write_route_grant(&method, path) {
+                Some(crate::server::routes::RestWriteGrant::Global) if !data_only => {
+                    CatalogEffect::Changes
+                }
+                Some(_) => CatalogEffect::Reads,
+                None if data_only => CatalogEffect::None,
+                None => CatalogEffect::Changes,
             }
-            let body = crate::codec::base64::base64_decode(body_b64).unwrap_or_default();
-            let body = String::from_utf8_lossy(&body);
-            let body = body.trim();
-            let clickhouse = path.is_empty()
-                || headers.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
-                        && v.trim().eq_ignore_ascii_case("clickhouse")
-                });
-            let sql = if path.is_empty() {
-                match crate::server::routes::parse_query_param(query, "query") {
-                    Some(q) if body.is_empty() => q,
-                    Some(q) => format!("{q}\n{body}"),
-                    None => body.to_string(),
-                }
-            } else {
-                match json::parse(body) {
-                    Ok(v) => v
-                        .get("query")
-                        .or_else(|| v.get("sql"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    Err(_) => body.to_string(),
-                }
-            };
-            let dialect = if clickhouse {
-                crate::query::lexer::SqlDialect::ClickHouse
-            } else {
-                crate::query::lexer::SqlDialect::Standard
-            };
-            sql_catalog_effect(&sql, dialect)
         }
         // With a caller role, the leader checks the role and its write scope on `scores`
         // against its catalog before it proposes the batch.
@@ -13098,16 +13149,17 @@ impl ShardRaftGroup {
         }
     }
 
-    /// Return `true` when `raw_command` may change the catalog ([`CatalogEffect::Changes`]) or
-    /// cannot be decoded cleanly. Inspects the top-level `"op"` via [`log_command_head`] first so
-    /// non-DDL commands (such as span/score/custom-row ingest batches) never decode their payloads
-    /// twice; only `ExecuteDdl`, `ApplyLocalHttpWrite`, unknown ops, or unparseable heads invoke
-    /// [`MultiRaftCmd::decode_log_entry`].
+    /// Return `true` when `raw_command` may change the catalog ([`CatalogEffect::Changes`]),
+    /// deletes rows from `spans` (`DELETE FROM spans` or `ALTER TABLE <spans-alias> DELETE WHERE`),
+    /// or cannot be decoded cleanly. Inspects the top-level `"op"` via [`log_command_head`] first
+    /// so non-DDL commands (such as span/score/custom-row ingest batches) never decode their
+    /// payloads twice; only `ExecuteDdl`, `ApplyLocalHttpWrite`, unknown ops, or unparseable heads
+    /// invoke [`MultiRaftCmd::decode_log_entry`].
     ///
     /// Ending an apply pass both before and immediately after such an entry persists
     /// `applied_index.state` before it runs and before any subsequent log entry runs so a crash
-    /// never replays an earlier entry against catalog, role, or policy state changed by this entry
-    /// (nor replays this entry against state changed by a later entry).
+    /// never replays an earlier entry against state changed by this entry (nor replays this entry
+    /// against state changed by a later entry, such as a later span part arriving after a `DELETE`).
     fn entry_may_change_catalog(&self, raw_command: &[u8]) -> bool {
         if let Some(head) = log_command_head(raw_command) {
             match head.op {
@@ -13134,7 +13186,28 @@ impl ShardRaftGroup {
         ENTRY_CATALOG_CHECK_FULL_DECODES.with(|c| c.set(c.get() + 1));
         let _supported_levels = self.supported_apply_level_scope();
         match MultiRaftCmd::decode_log_entry(raw_command) {
-            Ok((cmd, _)) => catalog_effect(&cmd) == CatalogEffect::Changes,
+            Ok((cmd, _)) => match &cmd {
+                MultiRaftCmd::ExecuteDdl { sql, .. } => {
+                    sql_ends_apply_pass(sql, crate::query::lexer::SqlDialect::Standard)
+                }
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    method,
+                    path,
+                    query,
+                    body_b64,
+                    headers,
+                    ..
+                } => {
+                    if let Some((sql, dialect)) =
+                        http_write_sql_and_dialect(method, path, query, body_b64, headers)
+                    {
+                        sql_ends_apply_pass(&sql, dialect)
+                    } else {
+                        catalog_effect(&cmd) == CatalogEffect::Changes
+                    }
+                }
+                _ => catalog_effect(&cmd) == CatalogEffect::Changes,
+            },
             Err(_) => true,
         }
     }
@@ -13150,8 +13223,9 @@ impl ShardRaftGroup {
 
     /// Apply all committed Raft log entries `(persisted_applied_index + 1 ..= commit_index)`
     /// in exact log index order to the local `TrajectDb`, draining in one or more passes. Whenever
-    /// an entry ends a pass (a migration or an entry that may change the catalog,
-    /// [`CatalogEffect::Changes`]), the pass ends right before it and right after it so
+    /// an entry ends a pass (a migration, an entry that may change the catalog,
+    /// [`CatalogEffect::Changes`], or a `spans` delete), the pass ends right before it and right
+    /// after it so
     /// `applied_index.state` is durably persisted before it runs and before the next entry runs,
     /// and the next pass starts immediately without sleeping.
     ///
@@ -13267,7 +13341,8 @@ impl ShardRaftGroup {
 
     /// Choose the next pass-bounded slice from `rest`, returning `(slice_len, pass_is_migration)`.
     /// Ends the pass right in front of the first entry that requires its own pass (a migration
-    /// record/rollback or an entry that may change the catalog, roles, or policies) when it is not
+    /// record/rollback, an entry that may change the catalog, roles, or policies, or a `spans`
+    /// delete) when it is not
     /// already at index 0, and right behind it when it is at index 0. Cutting before
     /// `apply_results.begin_pass` ensures the next pass hashes its own entries instead of treating
     /// them as a rerun.
@@ -68183,6 +68258,191 @@ mod tests {
     }
 
     #[test]
+    fn entry_may_change_catalog_isolates_spans_deletes_without_changing_catalog_effect() {
+        let dir = temp_dir("entry_may_change_catalog_spans_deletes");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), dir.join("raft"), db.clone());
+        let group = ShardRaftGroup::open(cfg).unwrap();
+
+        let ddl = |sql: &str| MultiRaftCmd::execute_ddl(1, sql.into(), None);
+        let http = |method: &str, path: &str, query: &str, body: &str, ch_hdr: bool| {
+            let mut headers = BTreeMap::new();
+            if ch_hdr {
+                headers.insert("X-TrajectDB-Sql-Dialect".into(), "clickhouse".into());
+            }
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: method.into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers,
+                auth_token: None,
+                principal: None,
+            }
+        };
+
+        let isolated_reads = vec![
+            ("ddl delete spans where", ddl("DELETE FROM spans WHERE status = 'OK'")),
+            ("ddl delete SPANS upper", ddl("DELETE FROM SPANS WHERE name = 'chat'")),
+            ("ddl delete default.spans", ddl("DELETE FROM default.spans WHERE status = 'OK'")),
+            ("ddl delete spans bare", ddl("DELETE FROM spans")),
+            ("ddl alter spans delete", ddl("ALTER TABLE spans DELETE WHERE status = 'OK'")),
+            ("ddl alter observations delete", ddl("ALTER TABLE observations DELETE WHERE status = 'OK'")),
+            ("ddl alter OBSERVATIONS delete", ddl("ALTER TABLE OBSERVATIONS DELETE WHERE name = 'chat'")),
+            (
+                "ddl alter tracer_observation_span",
+                ddl("ALTER TABLE tracer_observation_span DELETE WHERE status = 'OK'"),
+            ),
+            (
+                "ddl alter tracer_observation_span_v2",
+                ddl("ALTER TABLE tracer_observation_span_v2 DELETE WHERE status = 'OK'"),
+            ),
+            (
+                "ddl alter default.observations",
+                ddl("ALTER TABLE default.observations DELETE WHERE status = 'OK'"),
+            ),
+            (
+                "ddl alter observations update and delete",
+                ddl("ALTER TABLE observations UPDATE name = 'x' WHERE status = 'ERROR', DELETE WHERE status = 'OK'"),
+            ),
+            (
+                "http /api/v1/query json query",
+                http("POST", "/api/v1/query", "", r#"{"query":"DELETE FROM spans WHERE status = 'OK'"}"#, false),
+            ),
+            (
+                "http /api/v1/query json sql",
+                http("POST", "/api/v1/query", "", r#"{"sql":"DELETE FROM spans WHERE name = 'chat'"}"#, false),
+            ),
+            (
+                "http /api/v1/query raw sql",
+                http("POST", "/api/v1/query", "", "DELETE FROM spans WHERE status = 'OK'", false),
+            ),
+            (
+                "http /api/v1/query/ trailing slash alter observations",
+                http("POST", "/api/v1/query/", "", r#"{"query":"ALTER TABLE observations DELETE WHERE status = 'OK'"}"#, false),
+            ),
+            (
+                "http /api/v1/query ch header alter observations",
+                http("POST", "/api/v1/query", "", r#"{"query":"ALTER TABLE observations DELETE WHERE status = 'OK'"}"#, true),
+            ),
+            (
+                "http / query param delete spans",
+                http("POST", "/", "query=DELETE%20FROM%20spans%20WHERE%20status%20%3D%20%27OK%27", "", false),
+            ),
+            (
+                "http / body alter observations",
+                http("POST", "/", "", "ALTER TABLE observations DELETE WHERE status = 'OK'", false),
+            ),
+            (
+                "http / query+body alter observations",
+                http("POST", "/", "query=ALTER%20TABLE%20observations", "DELETE WHERE status = 'OK'", false),
+            ),
+        ];
+
+        for (label, cmd) in &isolated_reads {
+            assert_eq!(
+                catalog_effect(cmd),
+                CatalogEffect::Reads,
+                "{label}: catalog_effect must remain Reads"
+            );
+            for level in [1u32, 2, 3] {
+                let raw = cmd.to_log_bytes(level);
+                assert!(
+                    group.entry_may_change_catalog(&raw),
+                    "{label} (level {level}): entry_may_change_catalog must return true"
+                );
+            }
+        }
+
+        let non_isolated_reads = vec![
+            (
+                "ddl insert spans",
+                ddl("INSERT INTO spans (trace_id, span_id, name) VALUES ('4bf92f3577b34da6a3ce929d0e0e4736', '00f067aa0ba902b7', 'chat')"),
+            ),
+            (
+                "ddl insert spans inline format unparsed",
+                ddl(r#"INSERT INTO spans FORMAT JSONEachRow {"trace_id":"not_sql"}"#),
+            ),
+            ("ddl delete custom table", ddl("DELETE FROM custom_tbl WHERE id = 1")),
+            ("ddl delete scores", ddl("DELETE FROM scores WHERE id = 1")),
+            ("ddl delete observations table", ddl("DELETE FROM observations WHERE id = 1")),
+            ("ddl alter custom table delete", ddl("ALTER TABLE custom_tbl DELETE WHERE id = 1")),
+            ("ddl alter scores delete", ddl("ALTER TABLE scores DELETE WHERE id = 1")),
+            ("ddl alter spans update only", ddl("ALTER TABLE spans UPDATE name = 'x' WHERE status = 'OK'")),
+            ("ddl select spans", ddl("SELECT count() FROM spans")),
+            (
+                "http /api/v1/query insert spans",
+                http("POST", "/api/v1/query", "", r#"{"query":"INSERT INTO spans (trace_id, span_id, name) VALUES ('a', 'b', 'c')"}"#, false),
+            ),
+            (
+                "http /api/v1/query delete custom table",
+                http("POST", "/api/v1/query", "", r#"{"query":"DELETE FROM custom_tbl WHERE id = 1"}"#, false),
+            ),
+            (
+                "http /api/v1/query alter custom table delete",
+                http("POST", "/api/v1/query", "", r#"{"query":"ALTER TABLE custom_tbl DELETE WHERE id = 1"}"#, false),
+            ),
+            (
+                "http / ch insert spans format unparsed",
+                http("POST", "/", "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow", r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736"}"#, false),
+            ),
+            (
+                "http / delete custom table",
+                http("POST", "/", "", "DELETE FROM custom_tbl WHERE id = 1", false),
+            ),
+            ("http /api/v1/spans write", http("POST", "/api/v1/spans", "", "{}", false)),
+        ];
+
+        for (label, cmd) in &non_isolated_reads {
+            assert_eq!(
+                catalog_effect(cmd),
+                CatalogEffect::Reads,
+                "{label}: catalog_effect must remain Reads"
+            );
+            let raw = cmd.to_log_bytes(3);
+            assert!(
+                !group.entry_may_change_catalog(&raw),
+                "{label}: entry_may_change_catalog must return false"
+            );
+        }
+
+        // Verify pass slicing isolates spans DELETE before and after, while non-spans DELETE stays batched.
+        let part1 = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: http("POST", "/api/v1/spans", "", "{}", false).to_log_bytes(3),
+        };
+        let del_spans = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: ddl("DELETE FROM spans WHERE status = 'OK'").to_log_bytes(3),
+        };
+        let del_custom = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: ddl("DELETE FROM custom_tbl WHERE id = 1").to_log_bytes(3),
+        };
+        let part2 = RaftLogEntry {
+            index: 3,
+            term: 1,
+            command: http("POST", "/api/v1/spans", "", "{}", false).to_log_bytes(3),
+        };
+
+        let spans_batch = vec![part1.clone(), del_spans, part2.clone()];
+        assert_eq!(group.next_apply_pass_slice(&spans_batch), (1, false));
+        assert_eq!(group.next_apply_pass_slice(&spans_batch[1..]), (1, false));
+        assert_eq!(group.next_apply_pass_slice(&spans_batch[2..]), (1, false));
+
+        let custom_batch = vec![part1, del_custom, part2];
+        assert_eq!(group.next_apply_pass_slice(&custom_batch), (3, false));
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn recorded_migration_leader_precheck_refuses_default_table_or_view_collision_below_level_3() {
         let token = "mig-collision-admin-tok";
         let (dir, db, leader) =
@@ -96253,6 +96513,288 @@ mod routed_replication_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn spans_delete_checkpoints_applied_index_before_and_after_entry() {
+        let root = std::env::temp_dir().join(format!(
+            "trajectdb_spans_delete_checkpoint_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let q = format!(
+            "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+        // Explicitly set status=UNSET on part 1 so DELETE WHERE status = 'OK' does not match it
+        // (`Span::default().status` is `SpanStatus::Ok`).
+        let part1_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"status":"UNSET"}}"#
+        );
+        let part2_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,"output":"4","status":"OK"}}"#
+        );
+
+        let make_span_cmd = |body: &str, dedup: bool| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: if dedup { "dedup_span_id=1".into() } else { String::new() },
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_rp.clone()),
+        };
+
+        let make_delete_cmds = |predicate: &str| -> Vec<(&'static str, MultiRaftCmd)> {
+            let del_sql = format!("DELETE FROM spans WHERE {predicate}");
+            let alter_sql = format!("ALTER TABLE observations DELETE WHERE {predicate}");
+            let json_headers = BTreeMap::from([("content-type".into(), "application/json".into())]);
+            vec![
+                ("ddl_delete_spans", MultiRaftCmd::execute_ddl(1, del_sql.clone(), None)),
+                (
+                    "http_query_delete_spans",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 1,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            format!(r#"{{"query":"{del_sql}"}}"#).as_bytes(),
+                        ),
+                        headers: json_headers.clone(),
+                        auth_token: None,
+                        principal: Some(admin_rp.clone()),
+                    },
+                ),
+                (
+                    "http_query_alter_observations",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 1,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            format!(r#"{{"query":"{alter_sql}"}}"#).as_bytes(),
+                        ),
+                        headers: json_headers,
+                        auth_token: None,
+                        principal: Some(admin_rp.clone()),
+                    },
+                ),
+                (
+                    "http_ch_alter_observations",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 1,
+                        method: "POST".into(),
+                        path: "/".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(alter_sql.as_bytes()),
+                        headers: BTreeMap::new(),
+                        auth_token: None,
+                        principal: Some(admin_rp.clone()),
+                    },
+                ),
+            ]
+        };
+
+        let run_crash_replay = |case_dir: &str,
+                                apply_level: u32,
+                                dedup: bool,
+                                entry2: &MultiRaftCmd,
+                                entry3: &MultiRaftCmd|
+         -> (Vec<Vec<JsonValue>>, Vec<u8>) {
+            let db_dir = root.join(format!("{case_dir}_db"));
+            let raft_dir = root.join(format!("{case_dir}_raft"));
+            let make_db_cfg = || {
+                let mut cfg = DbConfig::new(&db_dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg.enable_query_cache = false;
+                cfg.span_memtable_flush_rows = 10_000_000;
+                cfg.span_memtable_flush_bytes = usize::MAX;
+                cfg
+            };
+            let open_group = |db: Arc<TrajectDb>| {
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                    &raft_dir,
+                    db,
+                );
+                cfg.apply_level_max_override = Some(apply_level);
+                ShardRaftGroup::open(cfg).unwrap()
+            };
+
+            let watermark;
+            let saved_before_e3: Arc<Mutex<Option<Option<Vec<u8>>>>> =
+                Arc::new(Mutex::new(None));
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let group = open_group(db.clone());
+                watermark = group.persist_dir.join("applied_index.state");
+
+                let ae1 = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: make_span_cmd(&part1_body, dedup).to_log_bytes(apply_level),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae1).unwrap();
+                assert!(resp.success && should_apply);
+                group.apply_committed().unwrap();
+                assert_eq!(group.last_applied_index(), 1);
+                db.flush().unwrap();
+
+                let ae2 = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: vec![
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: entry2.to_log_bytes(apply_level),
+                        },
+                        RaftLogEntry {
+                            index: 3,
+                            term: 1,
+                            command: entry3.to_log_bytes(apply_level),
+                        },
+                    ],
+                    leader_commit: 3,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae2).unwrap();
+                assert!(resp.success && should_apply);
+
+                let saved_clone = Arc::clone(&saved_before_e3);
+                with_before_apply_entry_hook(
+                    move |idx, persist_dir| {
+                        if idx == 3 {
+                            *saved_clone.lock().unwrap() =
+                                Some(fs::read(persist_dir.join("applied_index.state")).ok());
+                        }
+                    },
+                    || group.apply_committed().unwrap(),
+                );
+                assert_eq!(group.last_applied_index(), 3);
+            }
+
+            let before_e3 = saved_before_e3
+                .lock()
+                .unwrap()
+                .take()
+                .expect("hook must observe entry 3")
+                .expect("applied_index.state must exist before entry 3");
+            fs::write(&watermark, &before_e3).unwrap();
+
+            let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+            let group = open_group(db.clone());
+            let hb = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 3,
+                prev_log_term: 1,
+                entries: Vec::new(),
+                leader_commit: 3,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&hb).unwrap();
+            assert!(resp.success && should_apply);
+            group.apply_committed().unwrap();
+            assert_eq!(group.last_applied_index(), 3);
+
+            let rows = db.query(&q).unwrap().rows;
+            (rows, before_e3)
+        };
+
+        // Test both plain `/api/v1/spans` (levels 1-3, stored part by part) and
+        // `/api/v1/spans?dedup_span_id=1` (levels 2-3, joined on write so replaying a DELETE
+        // against a merged row wipes part 1 and replaying part 2 behind a DELETE resurrects it).
+        let modes: &[(u32, bool, &str)] = &[
+            (1, false, "l1_parts"),
+            (2, false, "l2_parts"),
+            (3, false, "l3_parts"),
+            (2, true, "l2_dedup"),
+            (3, true, "l3_dedup"),
+        ];
+
+        for &(apply_level, dedup, mode_tag) in modes {
+            let part2_cmd = make_span_cmd(&part2_body, dedup);
+
+            // Case 1: DELETE WHERE status = 'OK', then part two in one batch; crash copy taken
+            // right before part two must already checkpoint past the DELETE so replay preserves
+            // ("chat", "4", "OK").
+            for (variant, del_cmd) in make_delete_cmds("status = 'OK'") {
+                let (rows, before_part2) = run_crash_replay(
+                    &format!("after_{mode_tag}_{variant}"),
+                    apply_level,
+                    dedup,
+                    &del_cmd,
+                    &part2_cmd,
+                );
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "{mode_tag} ({variant}): expected 1 span after crash replay, got {rows:?}"
+                );
+                assert_eq!(rows[0][0].as_str(), Some("chat"), "{mode_tag} ({variant}): name");
+                assert_eq!(rows[0][1].as_str(), Some("4"), "{mode_tag} ({variant}): output");
+                assert_eq!(rows[0][2].as_str(), Some("OK"), "{mode_tag} ({variant}): status");
+                assert!(
+                    String::from_utf8_lossy(&before_part2).contains("applied_index=2"),
+                    "{mode_tag} ({variant}): applied_index.state before part 2 must be 2, got {}",
+                    String::from_utf8_lossy(&before_part2)
+                );
+            }
+
+            // Case 2: part two, then DELETE WHERE name = 'chat' in one batch; crash copy taken
+            // right before the DELETE must already checkpoint part two so replay cannot re-write
+            // part two behind the completed DELETE.
+            for (variant, del_cmd) in make_delete_cmds("name = 'chat'") {
+                let (rows, before_delete) = run_crash_replay(
+                    &format!("before_{mode_tag}_{variant}"),
+                    apply_level,
+                    dedup,
+                    &part2_cmd,
+                    &del_cmd,
+                );
+                if dedup {
+                    assert!(
+                        rows.is_empty(),
+                        "{mode_tag} ({variant}): deleted span must not reappear, got {rows:?}"
+                    );
+                }
+                assert!(
+                    String::from_utf8_lossy(&before_delete).contains("applied_index=2"),
+                    "{mode_tag} ({variant}): applied_index.state before delete must be 2, got {}",
+                    String::from_utf8_lossy(&before_delete)
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
     #[test]
     fn follower_apply_allows_large_migration_savepoints_and_staged_bytes_at_levels_1_and_2() {
         let dir = temp_dir("mig_tx_limits_replicated_apply");
