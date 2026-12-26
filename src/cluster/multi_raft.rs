@@ -16913,6 +16913,21 @@ impl ShardRaftGroup {
                 {
                     pre_check_apply_level = Some(effective_level);
                 }
+                if is_iceberg_create_table_http_write(&auth_req.method, &auth_req.path) {
+                    let run_check = effective_level
+                        < crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2
+                        || self.leader_ready_for_catalog_check()?;
+                    if run_check
+                        && crate::server::routes::pre_check_local_http_write_iceberg_create_table_folder(
+                            &self.db,
+                            &auth_req,
+                            &verified,
+                            effective_level,
+                        )?
+                    {
+                        pre_check_apply_level = Some(effective_level);
+                    }
+                }
                 let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
                 if method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/admin/migrations/record"
@@ -93697,6 +93712,215 @@ mod routed_replication_tests {
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn iceberg_create_table_raw_log_entry_halts_until_blocker_removed() {
+        for level in [2u32, 3u32] {
+            let dir = temp_dir(&format!("iceberg_raw_log_halt_l{level}"));
+            let admin_rp = ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: false,
+                auth_method: "api_key".into(),
+            };
+
+            let db_dir = dir.join("node");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            assert_eq!(
+                db.iceberg_catalog().create_namespace("n", BTreeMap::new()).0,
+                200
+            );
+
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19994".to_string())]),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap();
+
+            // Place an ordinary file at `<dir>/f` so `<dir>/f/t` cannot be created even as root.
+            let blocker = dir.join("f");
+            fs::write(&blocker, b"ordinary-file").unwrap();
+            let loc = blocker.join("t").to_string_lossy().into_owned();
+            let mut body_map = BTreeMap::new();
+            body_map.insert("name".into(), JsonValue::String("t".into()));
+            body_map.insert("location".into(), JsonValue::String(loc));
+            let body = JsonValue::Object(body_map).to_canonical_string();
+
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/v1/namespaces/n/tables".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(body.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp),
+                }
+                .to_log_bytes(level),
+            };
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![entry],
+                leader_commit: 1,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+
+            let apply_err = group
+                .apply_committed()
+                .expect_err("raw log entry targeting blocked folder must halt server");
+            assert!(
+                db.is_multi_raft_apply_halted(),
+                "level {level}: replica must halt on unwritable table folder: {apply_err:?}"
+            );
+            assert_eq!(
+                group.runtime.lock().unwrap().node.last_applied,
+                0,
+                "level {level}: halted replica must not advance past failed create_table entry"
+            );
+
+            // Deleting the blocking file allows the committed entry to apply cleanly and clears halt.
+            fs::remove_file(&blocker).unwrap();
+            group
+                .apply_committed()
+                .expect("apply_committed must recover once blocker file is deleted");
+            assert!(
+                !db.is_multi_raft_apply_halted(),
+                "level {level}: replica must clear apply_halted once blocker is removed"
+            );
+            assert_eq!(
+                group.runtime.lock().unwrap().node.last_applied,
+                1,
+                "level {level}: replica must advance last_applied after recovery"
+            );
+            assert_eq!(
+                db.iceberg_catalog().load_table("n", "t").0,
+                200,
+                "level {level}: table n.t must exist after recovery"
+            );
+
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn iceberg_create_table_folder_precheck_pins_every_apply_level() {
+        let dir = temp_dir("iceberg_create_table_level_pin");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        assert_eq!(
+            db.iceberg_catalog().create_namespace("n", BTreeMap::new()).0,
+            200
+        );
+        let blocker = dir.join("f");
+        fs::write(&blocker, b"ordinary-file").unwrap();
+        let blocked_loc = blocker.join("t").to_string_lossy().into_owned();
+        let good_loc = dir.join("ok/t").to_string_lossy().into_owned();
+
+        let admin = crate::engine::AuthenticatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+        let non_admin = crate::engine::AuthenticatedPrincipal {
+            actor: "writer".into(),
+            resolved_role: None,
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: vec!["n".into()],
+            unscoped_single_tenant: false,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+
+        let make_req = |path: &str, body: &str| crate::server::http::HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: body.as_bytes().to_vec(),
+        };
+
+        let blocked_body = format!(r#"{{"name":"t","location":"{blocked_loc}"}}"#);
+        let good_body = format!(r#"{{"name":"t","location":"{good_loc}"}}"#);
+        let no_loc_body = r#"{"name":"t"}"#;
+
+        // Level 1: admin + location returns Ok(true) (pins level 1) without failing on blocked folder.
+        assert!(
+            crate::server::routes::pre_check_local_http_write_iceberg_create_table_folder(
+                &db,
+                &make_req("/v1/namespaces/n/tables", &blocked_body),
+                &admin,
+                1,
+            )
+            .unwrap()
+        );
+        // Levels 2 and 3: admin + blocked location returns InvalidArgument; good location returns Ok(true).
+        for lvl in [2u32, 3u32] {
+            let err = crate::server::routes::pre_check_local_http_write_iceberg_create_table_folder(
+                &db,
+                &make_req("/v1/namespaces/n/tables", &blocked_body),
+                &admin,
+                lvl,
+            )
+            .expect_err("blocked location must fail at level 2+");
+            assert!(matches!(err, DbError::InvalidArgument(_)), "{err:?}");
+            assert!(
+                crate::server::routes::pre_check_local_http_write_iceberg_create_table_folder(
+                    &db,
+                    &make_req("/v1/trajectdb/namespaces/n/tables", &good_body),
+                    &admin,
+                    lvl,
+                )
+                .unwrap()
+            );
+        }
+        // Non-admin or omitted location returns Ok(false) without touching the folder.
+        assert!(
+            !crate::server::routes::pre_check_local_http_write_iceberg_create_table_folder(
+                &db,
+                &make_req("/v1/namespaces/n/tables", &blocked_body),
+                &non_admin,
+                3,
+            )
+            .unwrap()
+        );
+        assert!(
+            !crate::server::routes::pre_check_local_http_write_iceberg_create_table_folder(
+                &db,
+                &make_req("/v1/namespaces/n/tables", no_loc_body),
+                &admin,
+                3,
+            )
+            .unwrap()
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn voice_session_multi_tenant_match_level2_vs_level3_parity() {
         use crate::security::{RlsPolicy, RoleDef, hash_api_key};

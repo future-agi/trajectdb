@@ -2067,6 +2067,44 @@ fn iceberg_error(code: u16, err_type: &str, message: impl Into<String>) -> (u16,
     (code, JsonValue::Object(outer))
 }
 
+fn iceberg_table_folder_bad_request_json() -> String {
+    iceberg_error(
+        400,
+        "BadRequestException",
+        "Table location directory is not writable",
+    )
+    .1
+    .to_canonical_string()
+}
+
+fn classify_table_folder_io_error(err: &std::io::Error) -> DbError {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied
+        | std::io::ErrorKind::ReadOnlyFilesystem
+        | std::io::ErrorKind::NotADirectory
+        | std::io::ErrorKind::AlreadyExists
+        | std::io::ErrorKind::NotFound
+        | std::io::ErrorKind::InvalidFilename => {
+            DbError::InvalidArgument(iceberg_table_folder_bad_request_json())
+        }
+        _ => DbError::ResourceExhausted(
+            "Iceberg table location check failed temporarily; retry".into(),
+        ),
+    }
+}
+
+fn classify_table_folder_error(err: DbError) -> DbError {
+    match err {
+        DbError::InvalidArgument(_) => {
+            DbError::InvalidArgument(iceberg_table_folder_bad_request_json())
+        }
+        DbError::Io(ref io_err) => classify_table_folder_io_error(io_err),
+        _ => DbError::ResourceExhausted(
+            "Iceberg table location check failed temporarily; retry".into(),
+        ),
+    }
+}
+
 fn string_map_to_json(props: &BTreeMap<String, String>) -> JsonValue {
     let mut m = BTreeMap::new();
     for (k, v) in props {
@@ -2791,6 +2829,110 @@ impl IcebergRestCatalog {
         *guard = next;
 
         (200, load_table_result_json(&metadata_location, &metadata_val))
+    }
+
+    /// Leader-side pre-check for Iceberg REST `create_table` with an explicit local `location`.
+    ///
+    /// Under the catalog lock, returns `Ok(())` without touching the filesystem for bucket URIs,
+    /// malformed identifiers or URIs, missing namespaces, existing tables, or overlapping table
+    /// locations, and reads the next metadata version `n`. After releasing the lock, checks that
+    /// `<location>/metadata`, `v{n}.metadata.json`, and `version-hint.text` are not blocked by a
+    /// symlink or unexpected file/directory type, then probes writability via `atomic_write_file`
+    /// on a unique hidden check file and removes it.
+    pub fn check_new_table_folder(
+        &self,
+        namespace: &str,
+        name: &str,
+        location: &str,
+    ) -> Result<()> {
+        self.check_new_table_folder_with_writer(namespace, name, location, atomic_write_file)
+    }
+
+    fn check_new_table_folder_with_writer<F>(
+        &self,
+        namespace: &str,
+        name: &str,
+        location: &str,
+        writer: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&Path, &[u8]) -> Result<()>,
+    {
+        let (meta_dir, meta_ver) = {
+            let guard = self.state.read().map_err(|_| {
+                DbError::ResourceExhausted("Iceberg catalog lock poisoned".into())
+            })?;
+            if validate_iceberg_ident(namespace).is_err()
+                || validate_iceberg_ident(name).is_err()
+                || validate_catalog_location_uri(location).is_err()
+            {
+                return Ok(());
+            }
+            let Some(local_tbl) = local_path_from_uri(location) else {
+                return Ok(());
+            };
+            let Some(ns_entry) = guard.namespaces.get(namespace) else {
+                return Ok(());
+            };
+            if ns_entry.tables.contains_key(name) {
+                return Ok(());
+            }
+            if table_overlaps_any(&guard, None, location).is_some() {
+                return Ok(());
+            }
+            let meta_dir = local_tbl.join("metadata");
+            if table_overlaps_any(&guard, None, &meta_dir.to_string_lossy()).is_some() {
+                return Ok(());
+            }
+            let meta_dir_key = self.deterministic_meta_dir_key(&meta_dir);
+            let prior_dropped = guard.dropped_metadata_versions.get(&meta_dir_key).copied();
+            let meta_ver = next_replicated_metadata_version(None, None, prior_dropped, 0)
+                .map_err(|_| {
+                    DbError::ResourceExhausted(
+                        "Iceberg table location check failed temporarily; retry".into(),
+                    )
+                })?;
+            (meta_dir, meta_ver)
+        };
+
+        match fs::symlink_metadata(&meta_dir) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.file_type().is_dir() {
+                    return Err(DbError::InvalidArgument(
+                        iceberg_table_folder_bad_request_json(),
+                    ));
+                }
+                for target_name in [
+                    format!("v{meta_ver}.metadata.json"),
+                    "version-hint.text".to_string(),
+                ] {
+                    let target_path = meta_dir.join(target_name);
+                    match fs::symlink_metadata(&target_path) {
+                        Ok(target_md) => {
+                            if target_md.file_type().is_symlink() || target_md.file_type().is_dir()
+                            {
+                                return Err(DbError::InvalidArgument(
+                                    iceberg_table_folder_bad_request_json(),
+                                ));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(classify_table_folder_io_error(&e)),
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(classify_table_folder_io_error(&e)),
+        }
+
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let check_path = meta_dir.join(format!(
+            ".v{meta_ver}.metadata.json.{}.{seq}.check",
+            std::process::id(),
+        ));
+        writer(&check_path, b"0").map_err(classify_table_folder_error)?;
+        let _ = fs::remove_file(&check_path);
+        Ok(())
     }
 
     fn create_table_local_metadata_dir(
@@ -11565,6 +11707,179 @@ mod tests {
                 "symlinked catalog_state.json must still fail open"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_new_table_folder_skips_missing_namespace_existing_table_overlap_and_classifies_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_iceberg_check_folder_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cat = IcebergRestCatalog::open(dir.join("cat"), "").unwrap();
+
+        // Missing namespace -> Ok and writes nothing.
+        let missing_ns_loc = dir.join("missing_ns_tbl");
+        cat.check_new_table_folder("no_such_ns", "t", &missing_ns_loc.to_string_lossy())
+            .expect("missing namespace must return Ok");
+        assert!(
+            !missing_ns_loc.exists(),
+            "missing namespace check must not create any directory"
+        );
+
+        assert_eq!(cat.create_namespace("n", BTreeMap::new()).0, 200);
+
+        // Bucket address and wrong form -> Ok and writes nothing.
+        cat.check_new_table_folder("n", "t", "s3://bucket/t")
+            .expect("s3 location must return Ok");
+        cat.check_new_table_folder("n", "t", "gs://bucket/t")
+            .expect("gs location must return Ok");
+        cat.check_new_table_folder("n", "t", "http://bad/t")
+            .expect("unsupported scheme must return Ok");
+        cat.check_new_table_folder("n", "t", "../escape")
+            .expect("dotdot location must return Ok");
+        cat.check_new_table_folder("n", "bad.name", &missing_ns_loc.to_string_lossy())
+            .expect("invalid table ident must return Ok");
+        assert!(!missing_ns_loc.exists());
+
+        // Create an existing table at `<dir>/existing`.
+        let existing_loc = dir.join("existing");
+        let (st, _) = cat.create_table_from_spec(
+            "n",
+            "t_existing",
+            None,
+            None,
+            None,
+            BTreeMap::new(),
+            Some(existing_loc.to_string_lossy().into_owned()),
+        );
+        assert_eq!(st, 200);
+
+        // Existing table -> Ok and writes nothing to the candidate location.
+        let dup_loc = dir.join("dup_unused");
+        cat.check_new_table_folder("n", "t_existing", &dup_loc.to_string_lossy())
+            .expect("existing table must return Ok");
+        assert!(
+            !dup_loc.exists(),
+            "existing table check must not create any directory"
+        );
+
+        // Overlapping table location (child and exact) -> Ok and writes nothing.
+        let overlap_child = existing_loc.join("sub_tbl");
+        cat.check_new_table_folder("n", "t_overlap", &overlap_child.to_string_lossy())
+            .expect("overlapping child location must return Ok");
+        assert!(
+            !overlap_child.exists(),
+            "overlap check must not create any directory"
+        );
+        cat.check_new_table_folder("n", "t_overlap_same", &existing_loc.to_string_lossy())
+            .expect("overlapping exact location must return Ok");
+
+        // StorageFull -> ResourceExhausted (503).
+        let full_loc = dir.join("disk_full_tbl");
+        let full_err = cat
+            .check_new_table_folder_with_writer(
+                "n",
+                "t_full",
+                &full_loc.to_string_lossy(),
+                |_, _| Err(DbError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull))),
+            )
+            .expect_err("StorageFull must return Err");
+        assert!(
+            matches!(full_err, DbError::ResourceExhausted(_)),
+            "StorageFull must map to ResourceExhausted, got {full_err:?}"
+        );
+
+        // All path-fault ErrorKinds -> InvalidArgument with Iceberg 400 JSON and fixed words.
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::ReadOnlyFilesystem,
+            std::io::ErrorKind::NotADirectory,
+            std::io::ErrorKind::AlreadyExists,
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::InvalidFilename,
+        ] {
+            let err = classify_table_folder_error(DbError::Io(std::io::Error::from(kind)));
+            let DbError::InvalidArgument(msg) = err else {
+                panic!("expected InvalidArgument for {kind:?}, got {err:?}");
+            };
+            let parsed = json::parse(&msg).expect("Iceberg JSON error");
+            let obj = parsed.get("error").and_then(|v| v.as_object()).unwrap();
+            assert_eq!(obj.get("code"), Some(&JsonValue::Int(400)));
+            assert_eq!(
+                obj.get("type").and_then(|v| v.as_str()),
+                Some("BadRequestException")
+            );
+            let text = obj.get("message").and_then(|v| v.as_str()).unwrap();
+            assert!(!text.is_empty());
+            assert!(!text.contains(&dir.to_string_lossy().into_owned()));
+        }
+
+        // file:// URI pointing through a blocking file -> InvalidArgument with no path.
+        let file_uri_blocker = dir.join("f_uri");
+        fs::write(&file_uri_blocker, b"file").unwrap();
+        let blocked_file_uri = format!("file://{}/t", file_uri_blocker.to_string_lossy());
+        let file_uri_err = cat
+            .check_new_table_folder("n", "t_blocked_uri", &blocked_file_uri)
+            .expect_err("file:// URI with blocking file parent must be refused");
+        assert!(
+            matches!(&file_uri_err, DbError::InvalidArgument(m) if !m.contains(&blocked_file_uri)),
+            "file:// blocked location must map to InvalidArgument without path, got {file_uri_err:?}"
+        );
+
+        // Ordinary file blocking parent -> InvalidArgument with no path.
+        let file_blocker = dir.join("f");
+        fs::write(&file_blocker, b"file").unwrap();
+        let blocked_loc = file_blocker.join("t").to_string_lossy().into_owned();
+        let err = cat
+            .check_new_table_folder("n", "t_blocked", &blocked_loc)
+            .expect_err("file parent must be refused");
+        match err {
+            DbError::InvalidArgument(msg) => {
+                assert!(!msg.contains(&blocked_loc), "must not include path: {msg}");
+                let parsed = json::parse(&msg).unwrap();
+                assert_eq!(
+                    parsed.get("error").and_then(|e| e.get("code")),
+                    Some(&JsonValue::Int(400))
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+
+        // Symlinked v0.metadata.json and version-hint.text -> InvalidArgument.
+        #[cfg(unix)]
+        {
+            let target_file = dir.join("sym_target.txt");
+            fs::write(&target_file, b"ok").unwrap();
+            for fname in ["v0.metadata.json", "version-hint.text"] {
+                let sym_loc = dir.join(format!("sym_{fname}"));
+                fs::create_dir_all(sym_loc.join("metadata")).unwrap();
+                std::os::unix::fs::symlink(&target_file, sym_loc.join("metadata").join(fname))
+                    .unwrap();
+                let err = cat
+                    .check_new_table_folder("n", "t_sym", &sym_loc.to_string_lossy())
+                    .expect_err("symlinked metadata file must be refused");
+                assert!(
+                    matches!(err, DbError::InvalidArgument(_)),
+                    "symlinked {fname} must map to InvalidArgument, got {err:?}"
+                );
+            }
+        }
+
+        // Writable folder -> Ok and probe file is deleted.
+        let good_loc = dir.join("good_tbl");
+        cat.check_new_table_folder("n", "t_good", &good_loc.to_string_lossy())
+            .expect("writable folder must return Ok");
+        let leftover: Vec<_> = fs::read_dir(good_loc.join("metadata")).unwrap().collect();
+        assert!(
+            leftover.is_empty(),
+            "probe file must be removed after check, found {leftover:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -4736,6 +4736,51 @@ pub(crate) fn pre_check_local_http_write_iceberg_export_target(
     Ok(true)
 }
 
+/// Leader-side pre-check for replicated Iceberg REST `create_table` writes
+/// (`POST /v1/[trajectdb/]namespaces/{ns}/tables`): reads the request body the same way as
+/// `handle_iceberg_rest_dynamic` for admin callers only. When an explicit `location` is present,
+/// probes the target directory at apply level 2+ (`LEVEL_ICEBERG_CATALOG_V2`) before the request
+/// enters the Multi-Raft log, and returns `Ok(true)` at every apply level so the leader pins
+/// `pre_check_apply_level` across level 1 -> 2 upgrades.
+pub(crate) fn pre_check_local_http_write_iceberg_create_table_folder(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    apply_level: u32,
+) -> crate::error::Result<bool> {
+    if !req.method.eq_ignore_ascii_case("POST") || !principal.is_admin {
+        return Ok(false);
+    }
+    let path_only = req.path.split('?').next().unwrap_or(&req.path);
+    let segs: Vec<&str> = path_only.trim_matches('/').split('/').collect();
+    let raw_ns = match segs.as_slice() {
+        ["v1", "namespaces", ns, "tables"]
+        | ["v1", "trajectdb", "namespaces", ns, "tables"] => *ns,
+        _ => return Ok(false),
+    };
+    if !principal_can_write_globally(db, principal) {
+        return Ok(false);
+    }
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return Ok(false);
+    };
+    let Ok(parsed) = json::parse(body_str) else {
+        return Ok(false);
+    };
+    let Some(tname) = parsed.get("name").and_then(|v| v.as_str()) else {
+        return Ok(false);
+    };
+    let Some(location) = parsed.get("location").and_then(|v| v.as_str()) else {
+        return Ok(false);
+    };
+    if apply_level >= crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2 {
+        let ns = url_decode_path_segment(raw_ns);
+        db.iceberg_catalog()
+            .check_new_table_folder(&ns, tname, location)?;
+    }
+    Ok(true)
+}
+
 pub(crate) fn pre_check_local_http_write_geo_residency(
     db: &TrajectDb,
     method: &str,

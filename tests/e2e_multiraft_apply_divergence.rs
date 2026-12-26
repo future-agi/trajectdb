@@ -3812,3 +3812,611 @@ fn test_delete_user_unattributed_media_bytes_level2_vs_level3() {
     run_cluster_at_level(2);
     run_cluster_at_level(3);
 }
+
+fn iceberg_folder_http_req(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    api_key: &str,
+) -> (u16, String) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect(addr).expect("connect coordinator http");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-API-Key: {api_key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).unwrap();
+    }
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header separator");
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let resp_body = String::from_utf8_lossy(&raw[split + 4..]).into_owned();
+    (status, resp_body)
+}
+
+struct ThreeNodeCoordCluster {
+    nodes: Vec<Arc<MultiRaftClusterNode>>,
+    dbs: Vec<Arc<TrajectDb>>,
+    router: Arc<ShardLeaderRouter>,
+    coord: trajectdb::cluster::coordinator::CoordinatorHandle,
+}
+
+fn spawn_three_node_shard_with_coord_at_level(
+    dir: &std::path::Path,
+    target_level: u32,
+) -> ThreeNodeCoordCluster {
+    use std::collections::HashSet;
+    use trajectdb::cluster::coordinator::{
+        CoordinatorConfig, spawn_coordinator_with_config,
+    };
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg = MultiRaftNodeConfig::new(
+            node_id,
+            "127.0.0.1:0",
+            dir.join(format!("node_{node_id}")),
+        );
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(
+                dir.join(format!("db_n{}_s0", node.node_id())),
+            ))
+            .expect("open db"),
+        );
+        let _ = db.create_role(RoleDef {
+            role_name: "admin_iceberg".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_admin_iceberg_folder".into()),
+            created_ns: now_ns,
+        });
+        let _ = db.create_role(RoleDef {
+            role_name: "writer_iceberg_n".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_writer_iceberg_folder".into()),
+            created_ns: now_ns,
+        });
+        let _ = db.create_policy(RlsPolicy {
+            policy_name: "rls_writer_iceberg_n".into(),
+            table_name: "*".into(),
+            role_name: "writer_iceberg_n".into(),
+            filter_column: "project_id".into(),
+            filter_value: "n".into(),
+            created_ns: now_ns,
+        });
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            node.node_id(),
+            node.addr().to_string(),
+            peers,
+            dir.join(format!("node_{}/shard_0", node.node_id())),
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        scfg.apply_level_max_override = Some(target_level);
+        node.add_shard_with_config(scfg).expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let tracker = Arc::new(ShardLeaderTracker::new());
+    let endpoints: Vec<ShardReplicaEndpoint> = nodes
+        .iter()
+        .map(|n| ShardReplicaEndpoint {
+            node_id: n.node_id(),
+            shard_id: 0,
+            http_addr: "http://127.0.0.1:1".into(),
+            raft_addr: n.addr().to_string(),
+        })
+        .collect();
+    tracker.register_shard(0, endpoints);
+    let transport = Arc::new(MultiRaftTransport::new(None, "localhost"));
+    let router = Arc::new(ShardLeaderRouter::new(tracker, transport));
+    let _ = router.discover_leader(0);
+
+    let settle_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let statuses: Vec<ShardGroupStatus> = nodes
+            .iter()
+            .map(|n| n.shard_status(0).expect("status"))
+            .collect();
+        let lc = statuses
+            .iter()
+            .find(|s| s.role == RaftRole::Leader)
+            .map(|s| s.commit_index);
+        if let Some(lc) = lc
+            && lc > 0
+            && statuses
+                .iter()
+                .all(|s| s.apply_level == target_level && s.last_applied >= lc)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_dl,
+            "shard did not settle at apply level {target_level}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = router.discover_leader(0);
+
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router.clone());
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coordinator");
+    ThreeNodeCoordCluster {
+        nodes,
+        dbs,
+        router,
+        coord,
+    }
+}
+
+fn iceberg_create_table_body(name: &str, location: &str) -> String {
+    let mut m = BTreeMap::new();
+    m.insert("name".into(), JsonValue::String(name.into()));
+    m.insert("location".into(), JsonValue::String(location.into()));
+    JsonValue::Object(m).to_canonical_string()
+}
+
+#[test]
+fn test_multiraft_iceberg_create_table_unwritable_folder_refused_before_log() {
+    const ADMIN_KEY: &str = "key_admin_iceberg_folder";
+    const WRITER_KEY: &str = "key_writer_iceberg_folder";
+
+    let run_at_level = |target_level: u32| {
+        let dir = make_temp_dir(&format!("iceberg_folder_precheck_l{target_level}"));
+        let dir_str = dir.to_string_lossy().into_owned();
+        // `<dir>/f` is an ordinary file so `<dir>/f/t` fails for root too.
+        std::fs::write(dir.join("f"), b"ordinary-file").expect("create ordinary file f");
+
+        let ThreeNodeCoordCluster {
+            mut nodes,
+            mut dbs,
+            mut router,
+            mut coord,
+        } = spawn_three_node_shard_with_coord_at_level(&dir, target_level);
+
+        let wait_quorum_settled = |nodes: &[Arc<MultiRaftClusterNode>]| {
+            let max_commit = nodes
+                .iter()
+                .map(|n| n.shard_status(0).unwrap().commit_index)
+                .max()
+                .unwrap();
+            wait_all_replicas_applied(nodes, max_commit, Duration::from_secs(5));
+        };
+
+        let (ns_status, ns_body) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces",
+            br#"{"namespace":["n"]}"#,
+            ADMIN_KEY,
+        );
+        assert_eq!(ns_status, 200, "create namespace n failed: {ns_body}");
+        wait_quorum_settled(&nodes);
+
+        let mut span_seq: u64 = 1;
+        let assert_refused = |nodes: &[Arc<MultiRaftClusterNode>],
+                              dbs: &[Arc<TrajectDb>],
+                              router: &ShardLeaderRouter,
+                              coord_addr: &str,
+                              path: &str,
+                              table_name: &str,
+                              location: &str,
+                              label: &str,
+                              span_seq: &mut u64| {
+            wait_quorum_settled(nodes);
+            let commit_before: Vec<u64> = nodes
+                .iter()
+                .map(|n| n.shard_status(0).unwrap().commit_index)
+                .collect();
+            let body = iceberg_create_table_body(table_name, location);
+            let (status, resp_body) =
+                iceberg_folder_http_req(coord_addr, "POST", path, body.as_bytes(), ADMIN_KEY);
+            assert_eq!(
+                status, 400,
+                "level {target_level} {label}: expected HTTP 400, got {status} body={resp_body}"
+            );
+            let parsed = trajectdb::codec::json::parse(&resp_body).unwrap_or_else(|e| {
+                panic!("level {target_level} {label}: expected JSON body, got {resp_body:?}: {e}")
+            });
+            let err_obj = parsed
+                .get("error")
+                .and_then(|v| v.as_object())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "level {target_level} {label}: expected Iceberg error object, got {resp_body}"
+                    )
+                });
+            assert_eq!(
+                err_obj.get("code"),
+                Some(&JsonValue::Int(400)),
+                "level {target_level} {label}: error.code must be 400, got {resp_body}"
+            );
+            assert_eq!(
+                err_obj.get("type").and_then(|v| v.as_str()),
+                Some("BadRequestException"),
+                "level {target_level} {label}: error.type must be BadRequestException, got {resp_body}"
+            );
+            let msg = err_obj
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            assert!(
+                !msg.is_empty(),
+                "level {target_level} {label}: error.message must not be empty"
+            );
+            assert!(
+                !msg.contains(&dir_str) && !msg.contains(location),
+                "level {target_level} {label}: error.message must not include path, got {msg:?}"
+            );
+
+            let commit_after: Vec<u64> = nodes
+                .iter()
+                .map(|n| n.shard_status(0).unwrap().commit_index)
+                .collect();
+            assert_eq!(
+                commit_after, commit_before,
+                "level {target_level} {label}: commit_index must stay unchanged"
+            );
+            for (i, db) in dbs.iter().enumerate() {
+                assert!(
+                    !db.is_multi_raft_apply_halted(),
+                    "level {target_level} {label}: replica {i} must not be halted"
+                );
+            }
+
+            let seq = *span_seq;
+            *span_seq += 1;
+            let trace_hex = format!("{seq:032x}");
+            let span_hex = format!("{seq:016x}");
+            let span_name = format!("iceberg_folder_ok_l{target_level}_{seq}");
+            propose_span_and_verify_all_three(
+                nodes, dbs, router, &trace_hex, &span_hex, &span_name,
+            );
+        };
+
+        let f_t = dir.join("f/t").to_string_lossy().into_owned();
+        // 1. `<dir>/f/t` on `/v1/namespaces/..` and `/v1/trajectdb/namespaces/..`.
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "/v1/namespaces/n/tables",
+            "t_f1",
+            &f_t,
+            "f/t on /v1/namespaces",
+            &mut span_seq,
+        );
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "/v1/trajectdb/namespaces/n/tables",
+            "t_f2",
+            &f_t,
+            "f/t on /v1/trajectdb/namespaces",
+            &mut span_seq,
+        );
+
+        // 2. Restart all three servers and verify `<dir>/f/t` is still refused on both routes.
+        drop(coord);
+        for n in &nodes {
+            n.stop();
+        }
+        drop(nodes);
+        drop(dbs);
+        let restarted = spawn_three_node_shard_with_coord_at_level(&dir, target_level);
+        nodes = restarted.nodes;
+        dbs = restarted.dbs;
+        router = restarted.router;
+        coord = restarted.coord;
+
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "/v1/namespaces/n/tables",
+            "t_f1_restart",
+            &f_t,
+            "f/t on /v1/namespaces after restart",
+            &mut span_seq,
+        );
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "/v1/trajectdb/namespaces/n/tables",
+            "t_f2_restart",
+            &f_t,
+            "f/t on /v1/trajectdb/namespaces after restart",
+            &mut span_seq,
+        );
+
+        // 3. `<dir>/g`: `metadata` is a file, or a symlink, or holds a folder `version-hint.text`.
+        let g_file = dir.join("g_file");
+        std::fs::create_dir_all(&g_file).unwrap();
+        std::fs::write(g_file.join("metadata"), b"not-a-dir").unwrap();
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "/v1/namespaces/n/tables",
+            "t_g_file",
+            &g_file.to_string_lossy(),
+            "g where metadata is a file",
+            &mut span_seq,
+        );
+
+        #[cfg(unix)]
+        {
+            let g_symlink = dir.join("g_symlink");
+            let g_symlink_target = dir.join("g_symlink_target");
+            std::fs::create_dir_all(&g_symlink).unwrap();
+            std::fs::create_dir_all(&g_symlink_target).unwrap();
+            std::os::unix::fs::symlink(&g_symlink_target, g_symlink.join("metadata")).unwrap();
+            assert_refused(
+                &nodes,
+                &dbs,
+                &router,
+                &coord.addr,
+                "/v1/namespaces/n/tables",
+                "t_g_symlink",
+                &g_symlink.to_string_lossy(),
+                "g where metadata is a symlink",
+                &mut span_seq,
+            );
+        }
+
+        let g_hint_dir = dir.join("g_hint_dir");
+        std::fs::create_dir_all(g_hint_dir.join("metadata/version-hint.text")).unwrap();
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "/v1/namespaces/n/tables",
+            "t_g_hint_dir",
+            &g_hint_dir.to_string_lossy(),
+            "g where metadata/version-hint.text is a folder",
+            &mut span_seq,
+        );
+
+        // 4. `<dir>/i`: create, drop without purge, make folder `metadata/v1.metadata.json`, create again.
+        let i_dir = dir.join("i");
+        let i_loc = i_dir.to_string_lossy().into_owned();
+        let i_body = iceberg_create_table_body("t_i", &i_loc);
+        let (st_i_create, body_i_create) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables",
+            i_body.as_bytes(),
+            ADMIN_KEY,
+        );
+        assert_eq!(
+            st_i_create, 200,
+            "level {target_level}: initial create at <i> failed: {body_i_create}"
+        );
+        wait_quorum_settled(&nodes);
+
+        let (st_i_drop, body_i_drop) = iceberg_folder_http_req(
+            &coord.addr,
+            "DELETE",
+            "/v1/namespaces/n/tables/t_i",
+            &[],
+            ADMIN_KEY,
+        );
+        assert_eq!(
+            st_i_drop, 204,
+            "level {target_level}: drop without purge at <i> failed: {body_i_drop}"
+        );
+        wait_quorum_settled(&nodes);
+
+        std::fs::create_dir_all(i_dir.join("metadata/v1.metadata.json")).unwrap();
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "/v1/namespaces/n/tables",
+            "t_i",
+            &i_loc,
+            "i after drop without purge with folder metadata/v1.metadata.json",
+            &mut span_seq,
+        );
+
+        // 5. Passing cases that must keep working:
+        //    - `<dir>/lake/t`: 200, and `metadata` holds only `v0.metadata.json` and `version-hint.text`.
+        let lake_t = dir.join("lake/t");
+        let lake_body = iceberg_create_table_body("t_lake", &lake_t.to_string_lossy());
+        let (st_lake, body_lake) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables",
+            lake_body.as_bytes(),
+            ADMIN_KEY,
+        );
+        assert_eq!(
+            st_lake, 200,
+            "level {target_level}: writable <dir>/lake/t must return 200: {body_lake}"
+        );
+        wait_quorum_settled(&nodes);
+        let mut meta_entries: Vec<String> = std::fs::read_dir(lake_t.join("metadata"))
+            .expect("read <dir>/lake/t/metadata")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        meta_entries.sort();
+        assert_eq!(
+            meta_entries,
+            vec![
+                "v0.metadata.json".to_string(),
+                "version-hint.text".to_string(),
+            ],
+            "level {target_level}: <dir>/lake/t/metadata must hold only v0.metadata.json and version-hint.text"
+        );
+
+        //    - `s3://b/t`: 200.
+        let s3_body = iceberg_create_table_body("t_s3", "s3://b/t");
+        let (st_s3, body_s3) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables",
+            s3_body.as_bytes(),
+            ADMIN_KEY,
+        );
+        assert_eq!(
+            st_s3, 200,
+            "level {target_level}: s3://b/t must return 200: {body_s3}"
+        );
+        wait_quorum_settled(&nodes);
+
+        //    - `<dir>/f/t` from a writer who is not an admin: 200 (location is ignored for non-admins).
+        let non_admin_body = iceberg_create_table_body("t_non_admin", &f_t);
+        let (st_na, body_na) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables",
+            non_admin_body.as_bytes(),
+            WRITER_KEY,
+        );
+        assert_eq!(
+            st_na, 200,
+            "level {target_level}: non-admin writer with <dir>/f/t must return 200: {body_na}"
+        );
+        wait_quorum_settled(&nodes);
+        for (i, db) in dbs.iter().enumerate() {
+            assert!(
+                !db.is_multi_raft_apply_halted(),
+                "level {target_level}: replica {i} must not be halted after passing cases"
+            );
+            for tbl in ["t_lake", "t_s3", "t_non_admin"] {
+                assert_eq!(
+                    db.iceberg_catalog().load_table("n", tbl).0,
+                    200,
+                    "level {target_level}: replica {i} must hold table n.{tbl}"
+                );
+            }
+        }
+
+        drop(coord);
+        for n in &nodes {
+            n.stop();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+
+    run_at_level(2);
+    run_at_level(3);
+}
+
+#[test]
+fn test_multiraft_iceberg_create_table_unwritable_folder_level1_succeeds() {
+    const ADMIN_KEY: &str = "key_admin_iceberg_folder";
+
+    let dir = make_temp_dir("iceberg_folder_precheck_l1");
+    std::fs::write(dir.join("f"), b"ordinary-file").expect("create ordinary file f");
+
+    let ThreeNodeCoordCluster {
+        nodes,
+        dbs,
+        router,
+        coord,
+    } = spawn_three_node_shard_with_coord_at_level(&dir, 1);
+
+    let (ns_status, ns_body) = iceberg_folder_http_req(
+        &coord.addr,
+        "POST",
+        "/v1/namespaces",
+        br#"{"namespace":["n"]}"#,
+        ADMIN_KEY,
+    );
+    assert_eq!(ns_status, 200, "level 1 create namespace n failed: {ns_body}");
+
+    let f_t = dir.join("f/t").to_string_lossy().into_owned();
+    let body = iceberg_create_table_body("t_l1", &f_t);
+    let (status, resp_body) = iceberg_folder_http_req(
+        &coord.addr,
+        "POST",
+        "/v1/namespaces/n/tables",
+        body.as_bytes(),
+        ADMIN_KEY,
+    );
+    assert_eq!(
+        status, 200,
+        "level 1 admin create with <dir>/f/t must return 200: {resp_body}"
+    );
+    let max_commit = nodes
+        .iter()
+        .map(|n| n.shard_status(0).unwrap().commit_index)
+        .max()
+        .unwrap();
+    wait_all_replicas_applied(&nodes, max_commit, Duration::from_secs(5));
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            !db.is_multi_raft_apply_halted(),
+            "level 1: replica {i} must not be halted"
+        );
+    }
+    propose_span_and_verify_all_three(
+        &nodes,
+        &dbs,
+        &router,
+        "00000000000000000000000000000771",
+        "0000000000000771",
+        "iceberg_folder_l1_next_span",
+    );
+
+    drop(coord);
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
