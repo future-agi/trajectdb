@@ -26272,9 +26272,19 @@ impl TrajectDb {
     }
 
     /// Sync pending local Merkle and WAL buffers before writing a migration checkpoint file
-    /// when `wal_sync_mode` is not `Always`. Takes `self.inner` alone (never `memtable_flush_gate`)
-    /// so lock ordering is preserved and a power cut cannot drop a statement already marked done.
+    /// when `wal_sync_mode` is not `Always`. Checks `wal_sync_mode` under `self.inner.read()`
+    /// first so `SyncMode::Always` never takes the exclusive lock, and otherwise takes
+    /// `self.inner.write()` alone (never `memtable_flush_gate`) so lock ordering is preserved.
     pub(crate) fn sync_for_migration_checkpoint(&self) -> Result<()> {
+        {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if db.config.wal_sync_mode == crate::storage::wal::SyncMode::Always {
+                return Ok(());
+            }
+        }
         let mut db = self
             .inner
             .write()
@@ -26297,6 +26307,11 @@ impl TrajectDb {
             .unwrap()
             .wal
             .fail_next_write_for_test(kind, after_partial);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_writes_since_sync_for_test(&self) -> u64 {
+        self.inner.read().unwrap().wal.writes_since_sync()
     }
 
     /// O(1) schema-only lookup for a single relational user table (never clones rows).
@@ -30379,6 +30394,102 @@ impl TrajectDb {
             .prepared_stmts
             .get(&key)
             .map(|e| (e.sql_template.clone(), e.sql_dialect)))
+    }
+
+    /// Look up a prepared statement by name without a role parameter; returns `Some` only when
+    /// exactly one role namespace holds a prepared statement with that name.
+    pub(crate) fn find_unique_prepared_statement_by_name(
+        &self,
+        name: &str,
+    ) -> Option<(String, crate::query::lexer::SqlDialect)> {
+        let db = self.inner.read().ok()?;
+        let suffix = format!("\0{}", name.to_ascii_lowercase());
+        let mut found: Option<(String, crate::query::lexer::SqlDialect)> = None;
+        for (k, entry) in &db.prepared_stmts {
+            if k.ends_with(&suffix) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((entry.sql_template.clone(), entry.sql_dialect));
+            }
+        }
+        found
+    }
+
+    /// Point lookup of a stored view by lowercase name for migration checkpoint hashing.
+    pub(crate) fn migration_catalog_stored_view(
+        &self,
+        name: &str,
+    ) -> Result<Option<MaterializedView>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.get_materialized_view(&name.to_ascii_lowercase())
+    }
+
+    /// Fallible sorted listing of persisted database names for migration checkpoint hashing.
+    pub(crate) fn migration_catalog_databases(&self) -> Result<Vec<String>> {
+        let g = self
+            .databases
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<String> = g.iter().cloned().collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Fallible read of built-in table extension columns for migration checkpoint hashing.
+    pub(crate) fn migration_catalog_builtin_extensions(
+        &self,
+        table: &str,
+    ) -> Result<Option<Vec<BuiltinColumnExtension>>> {
+        let Some(canonical) = normalize_builtin_ext_table(table) else {
+            return Ok(None);
+        };
+        let g = self
+            .builtin_extensions
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut cols = g.tables.get(canonical).cloned().unwrap_or_default();
+        cols.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Some(cols))
+    }
+
+    /// Fallible sorted listing of `(tenant_id, view_name)` from `rollup_view_index` (never calls
+    /// `list_rollup_views`, which holds counters and fails while a rebuild waits).
+    pub(crate) fn migration_catalog_rollup_views(&self) -> Result<Vec<(String, String)>> {
+        let idx = self
+            .rollup_view_index
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(idx.iter().cloned().collect())
+    }
+
+    /// Fallible listing of all geo-residency policies for migration checkpoint hashing.
+    pub(crate) fn migration_catalog_geo_policies(&self) -> Result<Vec<GeoResidencyPolicy>> {
+        let reg = self
+            .geo_residency
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        reg.list_policies()
+    }
+
+    /// Fallible listing of all external lake tables without tenant filtering.
+    pub(crate) fn migration_catalog_external_lake_tables(
+        &self,
+    ) -> Result<Vec<ExternalTableEntry>> {
+        self.external_lake_catalog()?.list_all_tables()
+    }
+
+    /// Fallible sorted listing of `(tenant_id, name, branch_id)` for all branches.
+    pub(crate) fn migration_catalog_branches(&self) -> Result<Vec<(String, String, [u8; 16])>> {
+        self.branches.try_list_all_branch_keys()
+    }
+
+    /// Fallible listing of all continuous alert rules without tenant filtering.
+    pub(crate) fn migration_catalog_alerts(&self) -> Result<Vec<AlertRule>> {
+        self.streaming_alerts.try_list_all_rules()
     }
 
     pub fn execute_prepared(&self, name: &str, params: &[String]) -> Result<QueryResult> {
@@ -53009,7 +53120,7 @@ struct ShreddedKeyRecord {
 impl ShreddedKeyRecord {
     fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
-        // Completed records use the original v1 shape.
+        // Completed records outside a cluster entry use the original v1 shape.
         if self.pending {
             m.insert("pending".into(), JsonValue::Bool(true));
         }

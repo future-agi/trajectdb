@@ -415,7 +415,7 @@ impl TrajectDb {
             memtables_zeroized: false,
             query_cache_invalidated: false,
             audit_chain_tip: [0; 32],
-            raft_apply: None,
+            raft_apply: crate::cluster::multi_raft::peek_raft_apply_step(),
         };
         self.save_retirement(guard, ring, record.clone())?;
         // Commit the smaller vault before changing the live ring. If this

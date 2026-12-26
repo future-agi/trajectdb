@@ -11635,27 +11635,27 @@ fn execute_statement_inner_body(
                     crate::cluster::multi_raft::set_raft_apply_action_index(
                         (action_idx + 1) as u32,
                     );
-                    let mut resuming_action_flag: Option<bool> = None;
+                    let mut action_catalog_changed = false;
                     if let Some(info) = mig_alter {
-                        if let Some((a_done, saved_flag)) = info.resume_action {
+                        let mut resuming_this = false;
+                        if let Some((a_done, saved_hash)) = info.resume_action {
                             if action_idx < a_done {
                                 continue;
                             }
                             if action_idx == a_done {
-                                resuming_action_flag = Some(saved_flag);
+                                resuming_this = true;
+                                let now_hash =
+                                    migration_alter_action_catalog_hash(db, &table, &action);
+                                action_catalog_changed = matches!(
+                                    (saved_hash, now_hash),
+                                    (Some(a), Some(b)) if a != b
+                                );
                             }
                         }
-                        if resuming_action_flag.is_none() {
-                            let flag = migration_end_state_there(
-                                db,
-                                MigrationEndStateTarget::AlterAction {
-                                    table: &table,
-                                    action: &action,
-                                },
-                                active_role,
-                            )?;
+                        if !resuming_this {
+                            let hash = migration_alter_action_catalog_hash(db, &table, &action);
                             crate::cluster::multi_raft::persist_migration_alter_action(
-                                db, action_idx, flag,
+                                db, action_idx, hash,
                             )?;
                             #[cfg(test)]
                             crate::cluster::multi_raft::fire_migration_test_hook(
@@ -11666,8 +11666,6 @@ fn execute_statement_inner_body(
                             )?;
                         }
                     }
-                    let action_for_replay_check =
-                        resuming_action_flag.is_some().then(|| action.clone());
                     let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
                     // After action 0 commits, clear the regex deadline in both the thread hook
                     // and `ctx.extras` so a later action is never aborted as a retryable timeout.
@@ -12132,19 +12130,10 @@ fn execute_statement_inner_body(
                     Ok(())
                     })();
                     if let Err(err) = action_res {
-                        if resuming_action_flag == Some(false)
-                            && let Some(ref replay_action) = action_for_replay_check
+                        if action_catalog_changed
                             && crate::cluster::multi_raft::migration_alter_error_would_be_recorded(
                                 &err,
                             )
-                            && migration_end_state_there(
-                                db,
-                                MigrationEndStateTarget::AlterAction {
-                                    table: &table,
-                                    action: replay_action,
-                                },
-                                active_role,
-                            )?
                         {
                             affected += 1;
                         } else {
@@ -12177,27 +12166,27 @@ fn execute_statement_inner_body(
                     crate::cluster::multi_raft::set_raft_apply_action_index(
                         (action_idx + 1) as u32,
                     );
-                    let mut resuming_action_flag: Option<bool> = None;
+                    let mut action_catalog_changed = false;
                     if let Some(info) = mig_alter {
-                        if let Some((a_done, saved_flag)) = info.resume_action {
+                        let mut resuming_this = false;
+                        if let Some((a_done, saved_hash)) = info.resume_action {
                             if action_idx < a_done {
                                 continue;
                             }
                             if action_idx == a_done {
-                                resuming_action_flag = Some(saved_flag);
+                                resuming_this = true;
+                                let now_hash =
+                                    migration_alter_action_catalog_hash(db, &table, &action);
+                                action_catalog_changed = matches!(
+                                    (saved_hash, now_hash),
+                                    (Some(a), Some(b)) if a != b
+                                );
                             }
                         }
-                        if resuming_action_flag.is_none() {
-                            let flag = migration_end_state_there(
-                                db,
-                                MigrationEndStateTarget::AlterAction {
-                                    table: &table,
-                                    action: &action,
-                                },
-                                active_role,
-                            )?;
+                        if !resuming_this {
+                            let hash = migration_alter_action_catalog_hash(db, &table, &action);
                             crate::cluster::multi_raft::persist_migration_alter_action(
-                                db, action_idx, flag,
+                                db, action_idx, hash,
                             )?;
                             #[cfg(test)]
                             crate::cluster::multi_raft::fire_migration_test_hook(
@@ -12208,8 +12197,6 @@ fn execute_statement_inner_body(
                             )?;
                         }
                     }
-                    let action_for_replay_check =
-                        resuming_action_flag.is_some().then(|| action.clone());
                     let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
                     // After action 0 commits, clear the regex deadline in both the thread hook
                     // and `ctx.extras` so a later action is never aborted as a retryable timeout.
@@ -12403,19 +12390,10 @@ fn execute_statement_inner_body(
                     Ok(())
                     })();
                     if let Err(err) = action_res {
-                        if resuming_action_flag == Some(false)
-                            && let Some(ref replay_action) = action_for_replay_check
+                        if action_catalog_changed
                             && crate::cluster::multi_raft::migration_alter_error_would_be_recorded(
                                 &err,
                             )
-                            && migration_end_state_there(
-                                db,
-                                MigrationEndStateTarget::AlterAction {
-                                    table: &table,
-                                    action: replay_action,
-                                },
-                                active_role,
-                            )?
                         {
                             affected += 1;
                         } else {
@@ -24138,403 +24116,393 @@ fn resolve_custom_table_name(db: &TrajectDb, name: &str) -> Option<String> {
     db.custom_tables().sql_table_name(name)
 }
 
-pub(crate) enum MigrationEndStateTarget<'a> {
-    Stmt(&'a Statement),
-    AlterAction {
-        table: &'a str,
-        action: &'a AlterTableAction,
-    },
+fn hash_json_canonical(tag: &str, v: &JsonValue) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(tag.len() + 64);
+    buf.extend_from_slice(tag.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(v.to_canonical_string().as_bytes());
+    crate::crypto::blake3::sha256(&buf)
 }
 
-/// Inspect the live catalog (never error text) to decide whether the catalog end state of a
-/// migration statement or `ALTER TABLE` action is currently present. Used both before executing
-/// the statement/action (stored in `migration_entry.state`) and after a recorded replay failure.
-pub(crate) fn migration_end_state_there(
-    db: &TrajectDb,
-    target: MigrationEndStateTarget<'_>,
-    active_role: Option<&str>,
-) -> Result<bool> {
-    migration_end_state_there_depth(db, target, active_role, 0)
-}
-
-fn migration_end_state_there_depth(
-    db: &TrajectDb,
-    target: MigrationEndStateTarget<'_>,
-    active_role: Option<&str>,
-    depth: usize,
-) -> Result<bool> {
-    if depth >= 4 {
-        return Ok(false);
-    }
-    let has_user_table = |name: &str| -> bool {
-        db.list_user_table_schemas()
-            .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case(name))
-    };
-    let has_any_table = |name: &str| -> bool {
-        resolve_custom_table_name(db, name).is_some() || has_user_table(name)
-    };
-    let has_sql_view_or_mv = |name: &str| -> Result<bool> {
-        let (_, obj) = crate::query::namespace::split_name(name, "default");
-        Ok(db
-            .list_materialized_views()?
-            .iter()
-            .any(|mv| mv.name.eq_ignore_ascii_case(name) || mv.name.eq_ignore_ascii_case(obj)))
-    };
-    let has_ch_mv = |name: &str| -> Result<bool> {
-        let (_, obj) = crate::query::namespace::split_name(name, "default");
-        Ok(db.mv_catalog().get_mv(name)?.is_some()
-            || db.mv_catalog().get_mv(&name.to_ascii_lowercase())?.is_some()
-            || db.mv_catalog().get_mv(obj)?.is_some()
-            || db.mv_catalog().get_mv(&obj.to_ascii_lowercase())?.is_some())
-    };
-    let has_dictionary = |name: &str| -> Result<bool> {
-        let (_, obj) = crate::query::namespace::split_name(name, "default");
-        Ok(db.dictionaries().get_dictionary(name)?.is_some()
-            || db.dictionaries().get_dictionary(obj)?.is_some())
-    };
-
-    match target {
-        MigrationEndStateTarget::AlterAction { table, action } => {
-            if let Some(actual_name) = resolve_custom_table_name(db, table) {
-                let Ok(schema) = db.custom_tables().describe_table(&actual_name) else {
-                    return Ok(false);
-                };
-                let has_col = |c: &str| schema.columns.iter().any(|col| col.name.eq_ignore_ascii_case(c));
-                return Ok(match action {
-                    AlterTableAction::AddColumn { column, .. } => has_col(&column.name),
-                    AlterTableAction::DropColumn { name, .. } => !has_col(name),
-                    AlterTableAction::RenameColumn {
-                        old_name, new_name, ..
-                    } => {
-                        if old_name.eq_ignore_ascii_case(new_name) {
-                            has_col(new_name)
-                        } else {
-                            !has_col(old_name) && has_col(new_name)
-                        }
-                    }
-                    AlterTableAction::ModifyColumn { name, ch_type, .. } => {
-                        let Ok(want_ty) = CustomColType::parse_ch_type(ch_type) else {
-                            return Ok(false);
-                        };
-                        schema
-                            .columns
-                            .iter()
-                            .any(|c| c.name.eq_ignore_ascii_case(name) && c.col_type == want_ty)
-                    }
-                    AlterTableAction::AddIndex { index, .. } => schema
-                        .indexes
-                        .iter()
-                        .any(|i| i.name.eq_ignore_ascii_case(&index.name)),
-                    AlterTableAction::DropIndex { name, .. } => !schema
-                        .indexes
-                        .iter()
-                        .any(|i| i.name.eq_ignore_ascii_case(name)),
-                    AlterTableAction::AddProjection { projection, .. } => schema
-                        .projections
-                        .iter()
-                        .any(|p| p.name.eq_ignore_ascii_case(&projection.name)),
-                    AlterTableAction::DropProjection { name, .. } => !schema
-                        .projections
-                        .iter()
-                        .any(|p| p.name.eq_ignore_ascii_case(name)),
-                    AlterTableAction::ModifyTtl { ttl } => {
-                        schema.ttl.as_deref() == Some(ttl.as_str())
-                    }
-                    AlterTableAction::RemoveTtl => schema.ttl.is_none(),
-                    AlterTableAction::ModifySetting { settings } => settings
-                        .iter()
-                        .all(|(k, v)| schema.settings.get(k).map(String::as_str) == Some(v.as_str())),
-                    AlterTableAction::ModifyComment { comment } => {
-                        schema.comment.as_deref() == Some(comment.as_str())
-                    }
-                    AlterTableAction::ClearColumn { .. }
-                    | AlterTableAction::MaterializeIndex { .. }
-                    | AlterTableAction::ClearIndex { .. }
-                    | AlterTableAction::MaterializeProjection { .. }
-                    | AlterTableAction::ClearProjection { .. }
-                    | AlterTableAction::Update { .. }
-                    | AlterTableAction::DeleteWhere { .. } => false,
-                });
-            }
-            if let Some(builtin_tbl) = normalize_builtin_extensible_table(table) {
-                let exts = db.builtin_table_extensions(builtin_tbl);
-                let has_ext = |c: &str| exts.iter().any(|e| e.name.eq_ignore_ascii_case(c));
-                return Ok(match action {
-                    AlterTableAction::AddColumn { column, .. } => has_ext(&column.name),
-                    AlterTableAction::DropColumn { name, .. } => !has_ext(name),
-                    AlterTableAction::RenameColumn {
-                        old_name, new_name, ..
-                    } => {
-                        if old_name.eq_ignore_ascii_case(new_name) {
-                            has_ext(new_name)
-                        } else {
-                            !has_ext(old_name) && has_ext(new_name)
-                        }
-                    }
-                    AlterTableAction::ModifyColumn { name, ch_type, .. } => {
-                        let Ok(want_ty) = CustomColType::parse_ch_type(ch_type) else {
-                            return Ok(false);
-                        };
-                        exts.iter()
-                            .any(|e| e.name.eq_ignore_ascii_case(name) && e.col_type == want_ty)
-                    }
-                    _ => false,
-                });
-            }
-            if let Some(cols) = db.get_user_table_schema(&table.to_ascii_lowercase()) {
-                let has_col = |c: &str| cols.iter().any(|(n, _)| n.eq_ignore_ascii_case(c));
-                return Ok(match action {
-                    AlterTableAction::AddColumn { column, .. } => has_col(&column.name),
-                    AlterTableAction::DropColumn { name, .. } => !has_col(name),
-                    AlterTableAction::RenameColumn {
-                        old_name, new_name, ..
-                    } => {
-                        if old_name.eq_ignore_ascii_case(new_name) {
-                            has_col(new_name)
-                        } else {
-                            !has_col(old_name) && has_col(new_name)
-                        }
-                    }
-                    _ => false,
-                });
-            }
-            Ok(false)
+fn strip_volatile_fields(mut v: JsonValue, keys: &[&str]) -> JsonValue {
+    if let JsonValue::Object(ref mut m) = v {
+        for &k in keys {
+            m.remove(k);
         }
-        MigrationEndStateTarget::Stmt(stmt) => match stmt {
-            Statement::CreateTable { name, .. } | Statement::CreateCustomTable { name, .. } => {
-                Ok(has_any_table(name))
-            }
-            Statement::DropTable { name, .. } => Ok(!has_any_table(name)),
-            Statement::RenameTable {
-                old_name, new_name, ..
-            } => {
-                if old_name.eq_ignore_ascii_case(new_name) {
-                    Ok(resolve_custom_table_name(db, new_name).is_some())
-                } else {
-                    Ok(resolve_custom_table_name(db, old_name).is_none()
-                        && resolve_custom_table_name(db, new_name).is_some())
+    }
+    v
+}
+
+/// Infallible catalog hash for a single `ALTER TABLE` action (no role or tenant parameter).
+/// Returns `None` when the action has `IF EXISTS`/`IF NOT EXISTS`, targets a relational or
+/// missing table, or its catalog cannot be read.
+pub(crate) fn migration_alter_action_catalog_hash(
+    db: &TrajectDb,
+    table: &str,
+    action: &AlterTableAction,
+) -> Option<[u8; 32]> {
+    let has_guard = matches!(
+        action,
+        AlterTableAction::AddColumn { if_not_exists: true, .. }
+            | AlterTableAction::DropColumn { if_exists: true, .. }
+            | AlterTableAction::ModifyColumn { if_exists: true, .. }
+            | AlterTableAction::RenameColumn { if_exists: true, .. }
+            | AlterTableAction::ClearColumn { if_exists: true, .. }
+            | AlterTableAction::AddIndex { if_not_exists: true, .. }
+            | AlterTableAction::DropIndex { if_exists: true, .. }
+            | AlterTableAction::MaterializeIndex { if_exists: true, .. }
+            | AlterTableAction::ClearIndex { if_exists: true, .. }
+            | AlterTableAction::AddProjection { if_not_exists: true, .. }
+            | AlterTableAction::DropProjection { if_exists: true, .. }
+            | AlterTableAction::MaterializeProjection { if_exists: true, .. }
+            | AlterTableAction::ClearProjection { if_exists: true, .. }
+    );
+    if has_guard {
+        return None;
+    }
+    if let Some(cols) = db.migration_catalog_builtin_extensions(table).ok()? {
+        let arr = JsonValue::Array(cols.iter().map(|c| c.to_json()).collect());
+        return Some(hash_json_canonical("builtin_ext", &arr));
+    }
+    if let Some((uuid, schema_ver)) = db
+        .custom_tables()
+        .table_uuid_and_schema_version(table)
+        .ok()?
+    {
+        let mut m = BTreeMap::new();
+        m.insert("table_uuid".into(), JsonValue::String(uuid));
+        m.insert("schema_version".into(), JsonValue::Int(schema_ver as i64));
+        return Some(hash_json_canonical("custom_alter", &JsonValue::Object(m)));
+    }
+    None
+}
+
+/// Infallible catalog hash for one migration statement (no role or tenant parameter).
+/// Hashes only the single catalog this statement kind writes, using sorted names and defining
+/// fields. Returns `None` when inside a transaction, for relational tables, for overwriting/
+/// guarded forms (`IF EXISTS`, `IF NOT EXISTS`, `OR REPLACE`), for `CREATE DICTIONARY` below
+/// apply level 2, or whenever the catalog cannot be read.
+pub(crate) fn migration_stmt_catalog_hash(
+    db: &TrajectDb,
+    stmt: &Statement,
+    in_tx: bool,
+) -> Option<[u8; 32]> {
+    if in_tx {
+        return None;
+    }
+    migration_stmt_catalog_hash_depth(db, stmt, 0)
+}
+
+fn migration_stmt_catalog_hash_depth(
+    db: &TrajectDb,
+    stmt: &Statement,
+    depth: usize,
+) -> Option<[u8; 32]> {
+    if depth >= 8 {
+        return None;
+    }
+    match stmt {
+        Statement::ExplainAnalyze(inner) => migration_stmt_catalog_hash_depth(db, inner, depth + 1),
+        Statement::ExecutePrepared { name, params } => {
+            let (template, dialect) = db.find_unique_prepared_statement_by_name(name)?;
+            let bound = crate::security::bind_prepared_params(&template, params).ok()?;
+            let inner = crate::query::parser::parse_query_with_dialect(bound.trim(), dialect)
+                .or_else(|_| crate::query::parser::parse_query(bound.trim()))
+                .ok()?;
+            migration_stmt_catalog_hash_depth(db, &inner, depth + 1)
+        }
+        // Customer tables (name and table_uuid only, never full schemas or relational tables).
+        Statement::CreateCustomTable {
+            if_not_exists: false,
+            ..
+        }
+        | Statement::DropTable {
+            if_exists: false, ..
+        }
+        | Statement::RenameTable { .. } => {
+            let pairs = db.custom_tables().table_name_uuids().ok()?;
+            let arr = JsonValue::Array(
+                pairs
+                    .into_iter()
+                    .map(|(n, u)| {
+                        JsonValue::Array(vec![JsonValue::String(n), JsonValue::String(u)])
+                    })
+                    .collect(),
+            );
+            Some(hash_json_canonical("custom_tables", &arr))
+        }
+        // Stored views and incremental materialized views (point lookup by object name).
+        Statement::CreateView {
+            name,
+            or_replace: false,
+            if_not_exists: false,
+            ..
+        }
+        | Statement::CreateMaterializedView { name, .. }
+        | Statement::CreateClickHouseMv {
+            name,
+            or_replace: false,
+            if_not_exists: false,
+            ..
+        }
+        | Statement::DropMaterializedView {
+            name,
+            if_exists: false,
+        } => {
+            let obj = name.rsplit('.').next().unwrap_or(name);
+            let stored = db.migration_catalog_stored_view(obj).ok()?;
+            let ch_mv = db.mv_catalog().get_mv_by_name(obj).ok()?;
+            let mut m = BTreeMap::new();
+            if let Some(v) = stored {
+                let mut sm = BTreeMap::new();
+                sm.insert("name".into(), JsonValue::String(v.name));
+                sm.insert("query_sql".into(), JsonValue::String(v.query_sql));
+                sm.insert(
+                    "columns".into(),
+                    JsonValue::Array(v.columns.into_iter().map(JsonValue::String).collect()),
+                );
+                if let Some(o) = v.owner_role {
+                    sm.insert("owner_role".into(), JsonValue::String(o));
                 }
+                m.insert("stored".into(), JsonValue::Object(sm));
             }
-            Statement::AlterTable { table, actions, .. } => {
-                if actions.len() == 1 {
-                    migration_end_state_there_depth(
-                        db,
-                        MigrationEndStateTarget::AlterAction {
-                            table,
-                            action: &actions[0],
-                        },
-                        active_role,
-                        depth + 1,
-                    )
-                } else {
-                    Ok(false)
-                }
+            if let Some(mv) = ch_mv {
+                m.insert(
+                    "incremental".into(),
+                    strip_volatile_fields(mv.to_json(), &["created_ns"]),
+                );
             }
-            Statement::CreateView { name, .. } | Statement::CreateMaterializedView { name, .. } => {
-                has_sql_view_or_mv(name)
+            Some(hash_json_canonical("views", &JsonValue::Object(m)))
+        }
+        // Dictionaries (below level 2 CREATE DICTIONARY saves an empty definition first).
+        Statement::CreateDictionary {
+            or_replace: false,
+            if_not_exists: false,
+            ..
+        } => {
+            if !crate::cluster::multi_raft::raft_apply_semantics_at_least(2) {
+                return None;
             }
-            Statement::CreateClickHouseMv { name, .. } => has_ch_mv(name),
-            Statement::DropMaterializedView { name, .. } => {
-                Ok(!has_ch_mv(name)? && !has_sql_view_or_mv(name)?)
-            }
-            Statement::CreateDictionary { name, .. } => has_dictionary(name),
-            Statement::DropDictionary { name, .. } => Ok(!has_dictionary(name)?),
-            Statement::CreateIndex { index_name, .. } => Ok(db
-                .list_indexes()?
-                .iter()
-                .any(|i| i.index_name.eq_ignore_ascii_case(index_name))),
-            Statement::DropIndex { index_name } => Ok(!db
-                .list_indexes()?
-                .iter()
-                .any(|i| i.index_name.eq_ignore_ascii_case(index_name))),
-            Statement::CreateRole { role_name, .. } => Ok(db.role_exists(role_name)),
-            Statement::DropRole { role_name } => Ok(!db.role_exists(role_name)),
-            Statement::CreatePolicy { policy_name, .. } => Ok(db
-                .list_policies()?
-                .iter()
-                .any(|p| p.policy_name.eq_ignore_ascii_case(policy_name))),
-            Statement::DropPolicy { policy_name } => Ok(!db
-                .list_policies()?
-                .iter()
-                .any(|p| p.policy_name.eq_ignore_ascii_case(policy_name))),
-            Statement::CreateEncryptionKey { name, .. } => {
-                let clean = crate::crypto::aead::validate_named_key_name(name)
-                    .unwrap_or_else(|_| name.to_string());
-                Ok(db
-                    .list_named_encryption_keys()?
+            let dicts = db.dictionaries().list_dictionaries().ok()?;
+            let arr = JsonValue::Array(
+                dicts
                     .iter()
-                    .any(|k| k.name.eq_ignore_ascii_case(&clean)))
-            }
-            Statement::ShredEncryptionKey { name, .. } => {
-                let clean = crate::crypto::aead::validate_named_key_name(name)
-                    .unwrap_or_else(|_| name.to_string());
-                Ok(!db
-                    .list_named_encryption_keys()?
+                    .map(|d| {
+                        strip_volatile_fields(
+                            d.to_json(),
+                            &["created_ns", "last_reloaded_ns", "last_loaded_epoch_secs"],
+                        )
+                    })
+                    .collect(),
+            );
+            Some(hash_json_canonical("dictionaries", &arr))
+        }
+        Statement::DropDictionary {
+            if_exists: false, ..
+        } => {
+            let dicts = db.dictionaries().list_dictionaries().ok()?;
+            let arr = JsonValue::Array(
+                dicts
                     .iter()
-                    .any(|k| k.name.eq_ignore_ascii_case(&clean)))
-            }
-            Statement::CreateTrigger { trigger_name, .. } => Ok(db
-                .list_triggers()?
-                .iter()
-                .any(|t| t.trigger_name.eq_ignore_ascii_case(trigger_name))),
-            Statement::DropTrigger { trigger_name } => Ok(!db
-                .list_triggers()?
-                .iter()
-                .any(|t| t.trigger_name.eq_ignore_ascii_case(trigger_name))),
-            Statement::CreateDatabase { name, .. } => Ok(db
-                .list_databases()
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(name))),
-            Statement::DropDatabase { name, .. } => Ok(!db
-                .list_databases()
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(name))),
-            Statement::CreateExternalTable {
-                name,
-                is_format_syntax,
-                tenant,
-                ..
-            } => {
-                let filter = if *is_format_syntax {
-                    Some(
-                        tenant
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("default"),
-                    )
-                } else {
-                    None
-                };
-                Ok(db.list_external_tables(filter)?.iter().any(|t| {
-                    t.get("name")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                }))
-            }
-            Statement::DropExternalTable { name, .. } => {
-                Ok(!db.list_external_tables(None)?.iter().any(|t| {
-                    t.get("name")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                }))
-            }
-            Statement::CreateBranch { name, tenant, .. } => {
-                let Ok(eff_scope) =
-                    resolve_branch_tenant_scope_required(db, tenant.as_deref(), active_role)
-                else {
-                    return Ok(false);
-                };
-                Ok(db
-                    .list_branches_scoped(Some(&eff_scope))
+                    .map(|d| {
+                        strip_volatile_fields(
+                            d.to_json(),
+                            &["created_ns", "last_reloaded_ns", "last_loaded_epoch_secs"],
+                        )
+                    })
+                    .collect(),
+            );
+            Some(hash_json_canonical("dictionaries", &arr))
+        }
+        // Databases.
+        Statement::CreateDatabase {
+            if_not_exists: false,
+            ..
+        }
+        | Statement::DropDatabase {
+            if_exists: false, ..
+        } => {
+            let dbs = db.migration_catalog_databases().ok()?;
+            let arr = JsonValue::Array(dbs.into_iter().map(JsonValue::String).collect());
+            Some(hash_json_canonical("databases", &arr))
+        }
+        // Branches (tenant, name, id).
+        Statement::CreateBranch { .. }
+        | Statement::DropBranch {
+            if_exists: false, ..
+        } => {
+            let branches = db.migration_catalog_branches().ok()?;
+            let arr = JsonValue::Array(
+                branches
+                    .into_iter()
+                    .map(|(t, n, id)| {
+                        let mut hex = String::with_capacity(32);
+                        for b in id {
+                            use std::fmt::Write;
+                            let _ = write!(&mut hex, "{b:02x}");
+                        }
+                        JsonValue::Array(vec![
+                            JsonValue::String(t),
+                            JsonValue::String(n),
+                            JsonValue::String(hex),
+                        ])
+                    })
+                    .collect(),
+            );
+            Some(hash_json_canonical("branches", &arr))
+        }
+        // Continuous alerts.
+        Statement::CreateContinuousAlert {
+            if_not_exists: false,
+            ..
+        }
+        | Statement::DropContinuousAlert {
+            if_exists: false, ..
+        } => {
+            let mut rules = db.migration_catalog_alerts().ok()?;
+            rules.sort_by(|a, b| {
+                a.tenant_id
+                    .cmp(&b.tenant_id)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            let arr = JsonValue::Array(
+                rules
                     .iter()
-                    .any(|b| b.name.eq_ignore_ascii_case(name)))
-            }
-            Statement::DropBranch { name, tenant, .. } => {
-                let Ok(eff_scope) =
-                    resolve_branch_tenant_scope_required(db, tenant.as_deref(), active_role)
-                else {
-                    return Ok(false);
-                };
-                Ok(!db
-                    .list_branches_scoped(Some(&eff_scope))
-                    .iter()
-                    .any(|b| b.name.eq_ignore_ascii_case(name)))
-            }
-            Statement::CreateContinuousAlert { name, tenant, .. } => {
-                let eff_tenant = if tenant.as_deref()
-                    == Some(crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE)
-                {
-                    crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE.to_string()
-                } else {
-                    resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string())
-                };
-                Ok(db
-                    .list_continuous_alerts(Some(&eff_tenant))
-                    .iter()
-                    .any(|a| a.name.eq_ignore_ascii_case(name)))
-            }
-            Statement::DropContinuousAlert { name, tenant, .. } => {
-                let eff_tenant = if tenant.as_deref()
-                    == Some(crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE)
-                {
-                    crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE.to_string()
-                } else {
-                    resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string())
-                };
-                Ok(!db
-                    .list_continuous_alerts(Some(&eff_tenant))
-                    .iter()
-                    .any(|a| a.name.eq_ignore_ascii_case(name)))
-            }
-            Statement::CreateRollupView { name, tenant, .. } => {
-                let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                Ok(db.list_rollup_views(Some(&eff_tenant))?.iter().any(|v| {
-                    v.get("name")
-                        .and_then(|n| n.as_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                }))
-            }
-            Statement::DropRollupView { name, tenant, .. } => {
-                let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                Ok(!db.list_rollup_views(Some(&eff_tenant))?.iter().any(|v| {
-                    v.get("name")
-                        .and_then(|n| n.as_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                }))
-            }
-            Statement::SetGeoResidencyPolicy { tenant_id, .. } => {
-                Ok(db.list_geo_residency_policies()?.iter().any(|p| {
-                    p.get("tenant_id")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|t| t.eq_ignore_ascii_case(tenant_id))
-                }))
-            }
-            Statement::DropGeoResidencyPolicy { tenant_id, .. } => {
-                Ok(!db.list_geo_residency_policies()?.iter().any(|p| {
-                    p.get("tenant_id")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|t| t.eq_ignore_ascii_case(tenant_id))
-                }))
-            }
-            Statement::ExecutePrepared { name, params } => {
-                let Some(template) = db.get_prepared_statement(active_role, name)? else {
-                    return Ok(false);
-                };
-                let Ok(bound_sql) = crate::security::bind_prepared_params(&template, params) else {
-                    return Ok(false);
-                };
-                let Ok(bound_stmt) = crate::query::parser::parse_query(&bound_sql) else {
-                    return Ok(false);
-                };
-                migration_end_state_there_depth(
-                    db,
-                    MigrationEndStateTarget::Stmt(&bound_stmt),
-                    active_role,
-                    depth + 1,
-                )
-            }
-            Statement::ExplainAnalyze(inner) => migration_end_state_there_depth(
-                db,
-                MigrationEndStateTarget::Stmt(inner),
-                active_role,
-                depth + 1,
-            ),
-            _ => Ok(false),
-        },
+                    .map(|r| strip_volatile_fields(r.to_json(), &["created_ns"]))
+                    .collect(),
+            );
+            Some(hash_json_canonical("alerts", &arr))
+        }
+        // Geo-residency policies.
+        Statement::SetGeoResidencyPolicy { .. }
+        | Statement::DropGeoResidencyPolicy {
+            if_exists: false, ..
+        } => {
+            let mut pols = db.migration_catalog_geo_policies().ok()?;
+            pols.sort_by(|a, b| a.tenant_id.cmp(&b.tenant_id));
+            let arr = JsonValue::Array(
+                pols.iter()
+                    .map(|p| strip_volatile_fields(p.to_json(), &["created_ns", "updated_ns"]))
+                    .collect(),
+            );
+            Some(hash_json_canonical("geo_policies", &arr))
+        }
+        // External tables (both registries, read without a tenant).
+        Statement::CreateExternalTable {
+            if_not_exists: false,
+            ..
+        }
+        | Statement::DropExternalTable {
+            if_exists: false, ..
+        } => {
+            let legacy = db.external_tables().list_all_tables().ok()?;
+            let mut lake = db.migration_catalog_external_lake_tables().ok()?;
+            lake.sort_by(|a, b| {
+                a.tenant_id
+                    .cmp(&b.tenant_id)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            let mut m = BTreeMap::new();
+            m.insert(
+                "legacy".into(),
+                JsonValue::Array(
+                    legacy
+                        .iter()
+                        .map(|t| strip_volatile_fields(t.to_json(), &["created_ns"]))
+                        .collect(),
+                ),
+            );
+            m.insert(
+                "lake".into(),
+                JsonValue::Array(
+                    lake.into_iter()
+                        .map(|t| {
+                            let mut em = BTreeMap::new();
+                            em.insert("tenant_id".into(), JsonValue::String(t.tenant_id));
+                            em.insert("name".into(), JsonValue::String(t.name));
+                            em.insert(
+                                "format".into(),
+                                JsonValue::String(t.format.as_str().to_string()),
+                            );
+                            em.insert("location".into(), JsonValue::String(t.location));
+                            let props: BTreeMap<String, JsonValue> = t
+                                .properties
+                                .into_iter()
+                                .map(|(k, v)| (k, JsonValue::String(v)))
+                                .collect();
+                            em.insert("properties".into(), JsonValue::Object(props));
+                            JsonValue::Object(em)
+                        })
+                        .collect(),
+                ),
+            );
+            Some(hash_json_canonical("external_tables", &JsonValue::Object(m)))
+        }
+        // Rollup views (tenant and name from rollup_view_index only; never list_rollup_views).
+        Statement::CreateRollupView {
+            if_not_exists: false,
+            ..
+        }
+        | Statement::DropRollupView {
+            if_exists: false, ..
+        } => {
+            let keys = db.migration_catalog_rollup_views().ok()?;
+            let arr = JsonValue::Array(
+                keys.into_iter()
+                    .map(|(t, n)| {
+                        JsonValue::Array(vec![JsonValue::String(t), JsonValue::String(n)])
+                    })
+                    .collect(),
+            );
+            Some(hash_json_canonical("rollup_views", &arr))
+        }
+        // CREATE ROLE (SqlManaged roles only).
+        Statement::CreateRole { .. } => {
+            let mut roles: Vec<_> = db
+                .list_roles_with_origin()
+                .ok()?
+                .into_iter()
+                .filter(|(_, origin)| *origin == crate::security::RoleOrigin::SqlManaged)
+                .map(|(r, _)| r)
+                .collect();
+            roles.sort_by(|a, b| a.role_name.cmp(&b.role_name));
+            let arr = JsonValue::Array(
+                roles
+                    .into_iter()
+                    .map(|r| {
+                        let mut rm = BTreeMap::new();
+                        rm.insert("role_name".into(), JsonValue::String(r.role_name.clone()));
+                        rm.insert("is_superuser".into(), JsonValue::Bool(r.is_superuser));
+                        rm.insert("can_admin".into(), JsonValue::Bool(r.can_admin));
+                        rm.insert("can_write".into(), JsonValue::Bool(r.can_write));
+                        let mut allowed: Vec<String> = r.allowed_tables.iter().cloned().collect();
+                        allowed.sort();
+                        rm.insert(
+                            "allowed_tables".into(),
+                            JsonValue::Array(allowed.into_iter().map(JsonValue::String).collect()),
+                        );
+                        JsonValue::Object(rm)
+                    })
+                    .collect(),
+            );
+            Some(hash_json_canonical("sql_roles", &arr))
+        }
+        // SHRED ENCRYPTION KEY (names of the keys).
+        Statement::ShredEncryptionKey {
+            if_exists: false, ..
+        }
+        | Statement::CreateEncryptionKey { .. } => {
+            let mut names: Vec<String> = db
+                .list_named_encryption_keys()
+                .ok()?
+                .into_iter()
+                .map(|k| k.name)
+                .collect();
+            names.sort();
+            let arr = JsonValue::Array(names.into_iter().map(JsonValue::String).collect());
+            Some(hash_json_canonical("encryption_keys", &arr))
+        }
+        _ => None,
     }
 }
 

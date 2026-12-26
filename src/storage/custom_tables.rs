@@ -18357,6 +18357,44 @@ impl CustomTableStore {
         Ok(out)
     }
 
+    /// Return `(name, table_uuid)` for every custom table, sorted by `(name, table_uuid)`,
+    /// without cloning full schemas.
+    pub(crate) fn table_name_uuids(&self) -> Result<Vec<(String, String)>> {
+        let guard = self
+            .tables
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<(String, String)> = guard
+            .values()
+            .map(|s| (s.schema.name.clone(), s.schema.table_uuid.clone()))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Return `(table_uuid, schema_version)` for one custom table (exact match, then ASCII
+    /// case-insensitive fallback), or `Ok(None)` if not registered.
+    pub(crate) fn table_uuid_and_schema_version(
+        &self,
+        table: &str,
+    ) -> Result<Option<(String, u64)>> {
+        let guard = self
+            .tables
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Some(st) = guard.get(table) {
+            return Ok(Some((
+                st.schema.table_uuid.clone(),
+                st.schema.schema_version,
+            )));
+        }
+        let found = guard
+            .values()
+            .find(|s| s.schema.name.eq_ignore_ascii_case(table))
+            .map(|st| (st.schema.table_uuid.clone(), st.schema.schema_version));
+        Ok(found)
+    }
+
     /// Snapshot ownership and column metadata for every custom table, keyed by lowercased table
     /// name. Used to authorize dictionary reads (source-table ownership and `ON spans` RLS
     /// column applicability) without re-entering registry locks during DML row mutation.

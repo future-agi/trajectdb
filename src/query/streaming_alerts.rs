@@ -5387,6 +5387,15 @@ impl StreamingAlertEngine {
             .collect()
     }
 
+    /// Fallible listing of all alert rules without tenant filtering.
+    pub(crate) fn try_list_all_rules(&self) -> Result<Vec<AlertRule>> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(reg.catalog.values().cloned().collect())
+    }
+
     /// Register a custom [`AlertSink`] backed by its own bounded non-blocking background worker.
     pub fn register_sink(&self, sink: Arc<dyn AlertSink>) -> Arc<BackgroundSinkDispatcher> {
         let dispatcher = Arc::new(BackgroundSinkDispatcher::spawn(
