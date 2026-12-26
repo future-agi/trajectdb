@@ -828,7 +828,7 @@ fn norm_group_part(v: &JsonValue) -> String {
     }
 }
 
-/// How much of a query's answer `verify_row_against_oracle` was able to compare (TRA-70).
+/// How much of a query's answer `verify_row_against_oracle` was able to compare.
 /// Only `Exact` may be reported as an exact oracle match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OracleCheck {
@@ -1099,7 +1099,7 @@ fn verify_row_against_oracle(
 }
 
 #[test]
-fn test_tra70_oracle_verifier_catches_mutations_and_handles_timestamps() {
+fn test_oracle_verifier_catches_mutations_and_handles_timestamps() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let oracle_path = manifest_dir.join("benchmarks/searchbench/oracle_1m.json");
     let raw = fs::read_to_string(&oracle_path).expect("read oracle_1m.json");
@@ -1166,7 +1166,7 @@ fn test_tra70_oracle_verifier_catches_mutations_and_handles_timestamps() {
             JsonValue::String("Charge request received.".into()),
         ]);
     }
-    // TRA-70: the oracle stores only the top 5 rows, so a passing top_k check is Top5, never Exact.
+    // the oracle stores only the top 5 rows, so a passing top_k check is Top5, never Exact.
     assert_eq!(
         verify_row_against_oracle("Q33", "top_k", &rows_q33, q33).unwrap(),
         OracleCheck::Top5
@@ -1174,7 +1174,7 @@ fn test_tra70_oracle_verifier_catches_mutations_and_handles_timestamps() {
     rows_q33[0][1] = JsonValue::String("wrong".into());
     assert!(verify_row_against_oracle("Q33", "top_k", &rows_q33, q33).is_err());
 
-    // TRA-70: Q76-Q83 (unordered `LIMIT 100` recent queries) have a row-count-only oracle.
+    // Q76-Q83 (unordered `LIMIT 100` recent queries) have a row-count-only oracle.
     // 100 arbitrary rows must grade RowCountOnly (never Exact), and a wrong count must fail.
     let arbitrary_row = || {
         vec![
@@ -1223,7 +1223,7 @@ fn test_tra70_oracle_verifier_catches_mutations_and_handles_timestamps() {
 }
 
 #[test]
-fn test_tra70_python_oracle_self_test_passes() {
+fn test_python_oracle_self_test_passes() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let output = std::process::Command::new("python3")
         .arg("-I")
@@ -1244,7 +1244,7 @@ fn test_tra70_python_oracle_self_test_passes() {
         "SearchBench oracle self-test did not report success:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 
-    // TRA-70: regression tests for compare_cold.py (the capture comparator that
+    // regression tests for compare_cold.py (the capture comparator that
     // compare_fixture.py builds on) and for the per-attempt checks in run_searchbench.py.
     // Discovery puts its start directory on sys.path, so isolated mode still finds the
     // sibling modules. The tests need only the standard library and oracle_1m.json; the
@@ -1429,7 +1429,7 @@ fn bench_1m_92_queries_cold_object_store_io() {
         });
     }
 
-    // TRA-70: report how much of each answer the oracle could compare. Only `Exact` counts as an
+    // report how much of each answer the oracle could compare. Only `Exact` counts as an
     // exact oracle match; top-5-only and row-count-only passes are listed separately.
     let n_exact = records
         .iter()

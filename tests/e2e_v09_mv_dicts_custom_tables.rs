@@ -1513,7 +1513,7 @@ fn test_p0_9_custom_table_snap_next_seq_dedup_coercion_default_expr_and_quaranti
     assert!(!dir.join("custom_tables").join("coerced_rmt.snap").exists());
     assert!(!dir.join("custom_tables").join("coerced_rmt.wal").exists());
 
-    // Corrupt catalog file MUST fail closed instead of silently quarantining and losing all tables (TRA-40)
+    // Corrupt catalog file MUST fail closed instead of silently quarantining and losing all tables
     let cat_path = dir.join("custom_tables").join("catalog.json");
     fs::write(&cat_path, b"{corrupt!!!").unwrap();
     let res = CustomTableStore::open(&dir);

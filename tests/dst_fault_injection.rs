@@ -251,7 +251,7 @@ fn test_dst_raft_120_seeds_partitions_drops_reordering_snapshots() {
                     crashed.insert(victim);
                     if use_disk {
                         // Drop in-memory node to simulate an abrupt process crash (OS page cache intact;
-                        // fsync power-loss durability is verified in tests/e2e_tra125_fsync_power_loss.rs).
+                        // fsync power-loss durability is verified in tests/e2e_fsync_power_loss.rs).
                         nodes.remove(&victim);
                     }
                 }
@@ -1129,7 +1129,7 @@ fn scan_storage_for_user_ids(root: &std::path::Path, targets: &[&str]) -> GdprSc
             }
             // Every stored row section (`rg_N` / legacy `rows`), LZ4-decoded with soft-deleted
             // rows included, byte-scanned so an id in ANY span field is caught even when
-            // `col_user` does not carry it (`TRA-41`).
+            // `col_user` does not carry it.
             let row_sections = seg
                 .raw_row_section_payloads()
                 .unwrap_or_else(|e| panic!("decode row sections {}: {e}", path.display()));
@@ -1329,7 +1329,7 @@ fn test_dst_gdpr_scanner_self_test_catches_dict_and_wal_plants() {
     );
 
     // (c) Plant a purged id ONLY inside a stored `.tseg` row (`agent_name`), never in `col_user`,
-    // and verify the row-section scan catches it (`TRA-41`). `col_user` decoding alone misses it.
+    // and verify the row-section scan catches it. `col_user` decoding alone misses it.
     let rg_root = base.join("rg_plant");
     {
         let mut cfg = DbConfig::new(&rg_root);
