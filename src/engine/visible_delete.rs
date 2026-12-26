@@ -28,7 +28,7 @@ use crate::error::{DbError, Result};
 use crate::model::span::{Span, SpanLwwKey, SpanLwwMerger};
 use crate::query::executor::QueryExecutionContext;
 use crate::query::spill::{read_spill_frame, write_spill_frame, SpillDir};
-use crate::storage::columnar_seg::{ColMask, ColumnarSegment};
+use crate::storage::columnar_seg::ColMask;
 
 /// Hard cap per bit table (`seen` and `again`): 128 MiB each (`1 << 30` bits).
 const MAX_BIT_TABLE_BYTES: usize = 128 * 1024 * 1024;
@@ -549,8 +549,9 @@ fn flush_unique_tomb_batch(
     Ok(())
 }
 
-/// Select all visible tracked span keys matching `eval_visible` across segments (sorted by
-/// `segment_id`) and the memtable, honoring inline delete markers and active LWW tombstones.
+/// Select all visible tracked span keys matching `eval_visible` across segments (ordered via
+/// `in_write_order_or_id()`, matching `SELECT`) and the memtable, honoring inline delete markers
+/// and active LWW tombstones.
 pub(super) fn select_visible(
     storage_root: &Path,
     db: &DbInner,
@@ -568,9 +569,7 @@ pub(super) fn select_visible_with_options(
     mut eval_visible: impl FnMut(&mut Span) -> Result<bool>,
 ) -> Result<VisibleDeleteSelection> {
     let mem_snap = db.snapshot_all_memtable();
-    let mut ordered_segs: Vec<&std::sync::Arc<ColumnarSegment>> =
-        db.columnar.segments.iter().collect();
-    ordered_segs.sort_by_key(|seg| seg.zonemap.segment_id);
+    let ordered_segs = db.columnar.in_write_order_or_id();
 
     let total_rows = ordered_segs
         .iter()
@@ -662,12 +661,12 @@ pub(super) fn select_visible_with_options(
     let mut unique_tomb_batch: Vec<(SpanLwwKey, [u8; 24], Span, bool)> = Vec::new();
     let mut row_ordinal = 0u64;
 
-    for seg in &ordered_segs {
+    for (seg_idx, seg) in ordered_segs.iter().enumerate() {
         check_cancel(qctx)?;
         if seg.zonemap.row_count == 0 || seg.live_row_count() == 0 {
             continue;
         }
-        let seg_order = seg.zonemap.segment_id;
+        let seg_order = seg_idx as u64;
         let mut scanned = 0u64;
         seg.visit_live_span_bytes(|_, row| {
             if (scanned & 255) == 0 {

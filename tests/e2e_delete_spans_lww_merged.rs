@@ -1269,3 +1269,138 @@ fn e2e_delete_spans_lww_merged_hidden_cleanup_preserves_delete_mark_for_follower
         assert_eq!(count_spans(&leader, None), 0);
     }
 }
+
+/// Verify that general `DELETE FROM spans WHERE ...` orders segments by write order
+/// (`in_write_order_or_id()`), matching `SELECT`, when `VACUUM` rewrites an older full
+/// segment (>= 131,072 rows) to a higher `segment_id` while preserving its lower `max_lsn`.
+#[test]
+fn delete_spans_uses_write_order_after_partial_vacuum_reclaim() {
+    let dir = TempDirGuard::new("write_order_vacuum_reclaim");
+    let tid_x = TraceId::new_random();
+    let sid_x = SpanId::new_random();
+    let tid_d = TraceId::new_random();
+    let sid_d = SpanId::new_random();
+
+    let db = TrajectDb::open(test_cfg(dir.path())).unwrap();
+
+    // File 1: >= 131,072 rows containing span X (ERROR), victim trace D, and filler spans (OK).
+    let mut file1_spans = Vec::with_capacity(131_072);
+    file1_spans.push(Span {
+        trace_id: tid_x,
+        span_id: sid_x,
+        name: "span_x".to_string(),
+        status: SpanStatus::Error,
+        start_ns: 1_700_000_001_000_000_000,
+        end_ns: 1_700_000_002_000_000_000,
+        ..Span::default()
+    });
+    file1_spans.push(Span {
+        trace_id: tid_d,
+        span_id: sid_d,
+        name: "trace_d".to_string(),
+        status: SpanStatus::Ok,
+        start_ns: 1_700_000_001_000_000_000,
+        end_ns: 1_700_000_002_000_000_000,
+        ..Span::default()
+    });
+
+    for i in 0u64..131_070 {
+        let mut t_bytes = [0u8; 16];
+        t_bytes[0..8].copy_from_slice(&(i + 100).to_le_bytes());
+        t_bytes[8..16].copy_from_slice(&0x55aa_1234_5678_9abcu64.to_le_bytes());
+        let mut s_bytes = [0u8; 8];
+        s_bytes.copy_from_slice(&(i + 100).to_le_bytes());
+        file1_spans.push(Span {
+            trace_id: TraceId(t_bytes),
+            span_id: SpanId(s_bytes),
+            name: "filler".to_string(),
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_001_000_000_000,
+            end_ns: 1_700_000_002_000_000_000,
+            ..Span::default()
+        });
+    }
+    db.ingest_spans(file1_spans).unwrap();
+    db.flush().unwrap();
+
+    // File 2 (higher LSN): newer copy of span X with status = OK.
+    let x_new = Span {
+        trace_id: tid_x,
+        span_id: sid_x,
+        name: "span_x".to_string(),
+        status: SpanStatus::Ok,
+        start_ns: 1_700_000_003_000_000_000,
+        end_ns: 1_700_000_004_000_000_000,
+        ..Span::default()
+    };
+    db.ingest_spans(vec![x_new]).unwrap();
+    db.flush().unwrap();
+
+    // Soft-delete trace D in file 1, then VACUUM so file 1 is rewritten alone with a higher
+    // segment_id while keeping its original lower max_lsn.
+    let del_d = exec_delete(
+        &db,
+        &format!("DELETE FROM spans WHERE trace_id = '{}'", tid_d.to_hex()),
+        None,
+    );
+    assert_eq!(del_d, 1, "DELETE by trace_id must remove trace D");
+    db.query("VACUUM").unwrap();
+
+    // Confirm segment_id vs max_lsn inversion occurred: the older LSN segment now has a higher
+    // segment_id than the newer LSN segment.
+    {
+        let store =
+            trajectdb::storage::columnar_seg::ColumnarStore::open(dir.path().join("segments"))
+                .unwrap();
+        assert_eq!(
+            store.segments.len(),
+            2,
+            "expected 2 segments after partial VACUUM reclaim, got {}",
+            store.segments.len()
+        );
+        let older_lsn_seg = store
+            .segments
+            .iter()
+            .min_by_key(|s| s.zonemap.max_lsn)
+            .unwrap();
+        let newer_lsn_seg = store
+            .segments
+            .iter()
+            .max_by_key(|s| s.zonemap.max_lsn)
+            .unwrap();
+        assert!(
+            older_lsn_seg.zonemap.max_lsn < newer_lsn_seg.zonemap.max_lsn,
+            "expected distinct max_lsn across the two segments"
+        );
+        assert!(
+            older_lsn_seg.zonemap.segment_id > newer_lsn_seg.zonemap.segment_id,
+            "rewritten older segment must have higher segment_id ({}) than newer segment ({})",
+            older_lsn_seg.zonemap.segment_id,
+            newer_lsn_seg.zonemap.segment_id
+        );
+    }
+
+    let select_x = format!(
+        "SELECT status FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+        tid_x.to_hex(),
+        sid_x.to_hex()
+    );
+    let before = db.query(&select_x).unwrap().rows;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0][0].as_str(), Some("OK"));
+
+    // General DELETE on status = ERROR must use write order, match 0 rows, and leave span X as OK.
+    let deleted_err = exec_delete(&db, "DELETE FROM spans WHERE status = 'ERROR'", None);
+    assert_eq!(
+        deleted_err, 0,
+        "DELETE WHERE status = ERROR must not delete span X whose visible status is OK"
+    );
+
+    let after = db.query(&select_x).unwrap().rows;
+    assert_eq!(
+        after.len(),
+        1,
+        "span X must still be visible after DELETE WHERE status = ERROR"
+    );
+    assert_eq!(after[0][0].as_str(), Some("OK"));
+}
