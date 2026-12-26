@@ -1,4 +1,4 @@
-"""TRA-269. Run with TRAJECTDB_BIN=... python tests/support/flight_snapshots.py.
+"""Run with TRAJECTDB_BIN=... python tests/support/flight_snapshots.py.
 
 Uses PyArrow Flight, protobuf and the shipped server. No generated stubs needed.
 """

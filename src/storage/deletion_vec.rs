@@ -492,7 +492,7 @@ impl Container {
                 let end_bit_in_last = lo_max_excl & 63;
 
                 if (base_row & 63) == 0 {
-                    // Ultra-fast 64-bit aligned word-by-word path (LLVM auto-vectorizes!)
+                    // Fast 64-bit aligned word-by-word path (LLVM auto-vectorizes!)
                     let word_delta = (cont_base as i64 - base_row as i64) >> 6;
                     for (idx, w) in (w_start..w_end_excl).enumerate() {
                         let mut bits = words[w];

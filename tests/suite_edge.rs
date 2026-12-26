@@ -4,15 +4,15 @@
 mod require;
 
 #[cfg(not(target_arch = "wasm32"))]
-#[path = "e2e_tra43_edge_set_encryption_key.rs"]
-mod e2e_tra43_edge_set_encryption_key;
+#[path = "e2e_edge_set_encryption_key.rs"]
+mod e2e_edge_set_encryption_key;
 #[cfg(not(target_arch = "wasm32"))]
-#[path = "e2e_tra45_edge_wal_append_errors.rs"]
-mod e2e_tra45_edge_wal_append_errors;
+#[path = "e2e_edge_wal_append_errors.rs"]
+mod e2e_edge_wal_append_errors;
 #[path = "e2e_v110_native_edge_sdks.rs"]
 mod e2e_v110_native_edge_sdks;
-#[path = "e2e_v190_redteam_fix_edge_flight.rs"]
-mod e2e_v190_redteam_fix_edge_flight;
+#[path = "e2e_v190_edge_flight_recorder_hardening.rs"]
+mod e2e_v190_edge_flight_recorder_hardening;
 #[path = "edge_clip_window.rs"]
 mod edge_clip_window;
 #[cfg(not(target_arch = "wasm32"))]

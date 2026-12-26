@@ -49,20 +49,20 @@ use crate::storage::object_store::{ByteRange, ObjectStore};
 #[path = "ct_registry.rs"]
 mod ct_registry;
 
-#[path = "ct_radix_agg.rs"]
-mod ct_radix_agg;
-use self::ct_radix_agg::*;
+#[path = "columnar_radix_agg.rs"]
+mod columnar_radix_agg;
+use self::columnar_radix_agg::*;
 
-#[path = "ct_topk_exact.rs"]
-mod ct_topk_exact;
+#[path = "columnar_topk.rs"]
+mod columnar_topk;
 
-#[path = "ct_sota_accel.rs"]
-mod ct_sota_accel;
-use self::ct_sota_accel::*;
+#[path = "columnar_accel/mod.rs"]
+mod columnar_accel;
+use self::columnar_accel::*;
 
-#[path = "ct_micro_sota.rs"]
-mod ct_micro_sota;
-use self::ct_micro_sota::*;
+#[path = "columnar_fast_scan.rs"]
+mod columnar_fast_scan;
+use self::columnar_fast_scan::*;
 
 #[path = "ct_json_shred.rs"]
 mod ct_json_shred;
@@ -432,11 +432,11 @@ static V2_SUPERBLOCK_LIKE_COUNT_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static V2_SUPERBLOCK_LIKE_ROWS_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-static V2_CHAR_LENS_Q27_COLD_HITS: AtomicU64 = AtomicU64::new(0);
+static V2_CHAR_LENS_COLD_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static DICT_SIMD_CONTAINS_CS_HITS: AtomicU64 = AtomicU64::new(0);
 
-/// High-throughput flat-buffer case-sensitive substring scanner (`Q20`–`Q23`!):
+/// High-throughput flat-buffer case-sensitive substring scanner:
 /// Scans a contiguous `haystack` ONCE using AVX2 32-byte dual-rare-anchor vector comparisons on
 /// x86_64 (or 8-byte SWAR on non-AVX2 platforms), invoking `on_pos(offset)` for every exact match.
 #[inline]
@@ -525,20 +525,29 @@ unsafe fn find_all_contains_cs_avx2<F>(
     let ptr = haystack.as_ptr();
     let mut pos = 0usize;
     // Guarantees `pos + r1 + 32 <= hlen` and `pos + r2 + 32 <= hlen` since `r1, r2 < nlen`.
-    while pos + nlen + 31 <= hlen {
-        let a = unsafe { _mm256_loadu_si256(ptr.add(pos + r1) as *const __m256i) };
-        let b = unsafe { _mm256_loadu_si256(ptr.add(pos + r2) as *const __m256i) };
-        let eq = _mm256_and_si256(_mm256_cmpeq_epi8(a, v1), _mm256_cmpeq_epi8(b, v2));
-        let mut mask = _mm256_movemask_epi8(eq) as u32;
-        while mask != 0 {
-            let bit = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let cand = pos + bit;
-            if &haystack[cand..cand + nlen] == needle {
-                on_pos(cand);
+    if let Some(window_end) = nlen.checked_add(31)
+        && hlen >= window_end
+    {
+        let simd_limit = hlen - window_end;
+        while pos <= simd_limit {
+            // SAFETY: `r1 < nlen` (checked by `needle[r1]`) and `pos <= hlen - (nlen + 31)`, so
+            // `pos + r1 + 32 <= hlen`; unaligned load requires no alignment beyond 1 byte.
+            let a = unsafe { _mm256_loadu_si256(ptr.add(pos + r1) as *const __m256i) };
+            // SAFETY: `r2 < nlen` (checked by `needle[r2]`) and `pos <= hlen - (nlen + 31)`, so
+            // `pos + r2 + 32 <= hlen`; unaligned load requires no alignment beyond 1 byte.
+            let b = unsafe { _mm256_loadu_si256(ptr.add(pos + r2) as *const __m256i) };
+            let eq = _mm256_and_si256(_mm256_cmpeq_epi8(a, v1), _mm256_cmpeq_epi8(b, v2));
+            let mut mask = _mm256_movemask_epi8(eq) as u32;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let cand = pos + bit;
+                if &haystack[cand..cand + nlen] == needle {
+                    on_pos(cand);
+                }
             }
+            pos += 32;
         }
-        pos += 32;
     }
     while pos <= last_start {
         if haystack[pos + r1] == b1
@@ -581,8 +590,6 @@ struct FdbpV2Header {
     has_nulls: bool,
     lex_sorted: bool,
     has_superblocks: bool,
-    #[allow(dead_code)]
-    has_char_lens: bool,
     has_counts: bool,
     has_trigram: bool,
     bp_zstd: bool,
@@ -674,7 +681,6 @@ impl FdbpV2Header {
             has_nulls,
             lex_sorted,
             has_superblocks,
-            has_char_lens,
             has_counts,
             has_trigram,
             bp_zstd,
@@ -2529,7 +2535,6 @@ fn sanitize_zone_map_for_encryption(
 /// - `CTSEG_CODEC_TILED_ZSTD`: per-frame `TAE2` AES-256-GCM (`CTSEG_CODEC_TILED_ZSTD_AEAD = 4`)
 /// - `CTSEG_CODEC_RAW(COL_ENC_STRING_TILED_ZSTD)`: per-tile `TAE2` (`CTSEG_CODEC_STRING_TILED_AEAD = 6`)
 /// - Other codecs (`LZ4`, `ZSTD`, `RAW`): whole-block `TAE2` (`CTSEG_CODEC_AEAD_WRAP = 5`)
-#[allow(clippy::too_many_arguments)]
 fn encrypt_compressed_ctseg_block(
     comp: Vec<u8>,
     raw_len: usize,
@@ -4476,7 +4481,7 @@ impl CtBlockCache {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn invalidate_segment(&self, table: &str, seg_id: u64) {
         let tid_opt = self.table_id_existing(table);
         if let Some(tid) = tid_opt {
@@ -5091,17 +5096,6 @@ impl CtHeavyScanGate {
         self.cv.notify_all();
     }
 
-    #[allow(dead_code)]
-    fn acquire(&self, base_workers: usize) -> CtHeavyScanGuard<'_> {
-        self.acquire_with_mem(base_workers, 0)
-    }
-
-    #[allow(dead_code)]
-    fn acquire_with_mem(&self, base_workers: usize, est_mem_bytes: usize) -> CtHeavyScanGuard<'_> {
-        self.acquire_with_mem_and_deadline(base_workers, est_mem_bytes, None)
-            .expect("unbounded heavy scan gate wait cannot time out")
-    }
-
     fn acquire_with_mem_and_deadline(
         &self,
         base_workers: usize,
@@ -5221,7 +5215,7 @@ fn global_ct_heavy_scan_gate() -> &'static CtHeavyScanGate {
     GATE.get_or_init(CtHeavyScanGate::from_env)
 }
 
-/// Gate multi-segment analytical helpers (e.g. `ct_topk_exact` engines) through
+/// Gate multi-segment analytical helpers (e.g. `columnar_topk` engines) through
 /// [`CtHeavyScanGate`] with an accurate `est_mem_bytes` reservation (`64 MiB` for zero-row-scan
 /// dict-counts, `256 MiB` for 2-pass `PartitionedDupFilter`). Re-entrant (`in_heavy_scan_gate()`) and
 /// bypasses `< 8`-segment / below-threshold scans cleanly without deadlock or double-counting.
@@ -5684,7 +5678,7 @@ impl FlatIntCountMap {
 }
 
 /// Compact 16-byte-per-slot open-addressed `(i64, u32) -> u32` frequency table for high-cardinality
-/// 2-column `(Int64, DictStr/Bool)` `GROUP BY` + `COUNT(*)` (e.g. ClickBench `Q15`).
+/// 2-column `(Int64, DictStr/Bool)` `GROUP BY` + `COUNT(*)`.
 /// `count == 0` = empty; `code == u32::MAX` represents SQL `NULL` on the second key.
 #[derive(Clone, Copy)]
 struct FlatIntDictCountSlot {
@@ -5803,7 +5797,7 @@ fn ct_hash_bytes(bytes: &[u8]) -> u64 {
 }
 
 /// Compact 16-byte-per-slot open-addressed hash set of `(i64, i64)` pairs for zero-skew
-/// disjoint `(group_key, uid)` `COUNT(DISTINCT i64)` (`Q8`, `Q9`, `Q10`, `Q13`!).
+/// disjoint `(group_key, uid)` `COUNT(DISTINCT i64)`.
 /// Uses `k1 == i64::MIN` as the empty-slot sentinel and stores pairs with `k1 == i64::MIN`
 /// losslessly in an auxiliary `Option<FlatI64Set>`.
 #[derive(Clone, Copy)]
@@ -5954,7 +5948,7 @@ impl FlatPairSet {
 }
 
 /// Arena-backed open-addressed hash map keyed by `&[u8]` with ZERO per-string heap allocations
-/// (ClickBench `Q33`, `Q34`, `Q36`, `Q37`, `Q38`, `Q28`!).
+/// .
 /// `off == u32::MAX` denotes an empty slot; `hash` filters 99.9999% of probes without touching `arena`.
 struct ArenaStrSlot<V> {
     hash: u64,
@@ -6133,7 +6127,7 @@ impl<V: Default> FlatArenaStrMap<V> {
 }
 
 /// Compact 32-shard partition for multi-segment `GROUP BY str_col` + `COUNT(DISTINCT Int64)`
-/// (`ClickBench Q10`, `Q13`!): stores each distinct string ONCE in `str_ids` (`FlatArenaStrMap<u32>`),
+/// : stores each distinct string ONCE in `str_ids` (`FlatArenaStrMap<u32>`),
 /// deduplicates `(str_id, uid)` in a 16-byte-per-slot integer `FlatPairSet` (ZERO duplicated string
 /// bytes per pair!), and maintains per-shard exact counts in `str_counts: Vec<u64>`.
 struct FlatArenaStrPairShard {
@@ -6185,7 +6179,7 @@ impl FlatArenaStrPairShard {
 }
 
 /// Unboxed 32-byte `Copy` numeric accumulator stored in a contiguous flat arena for high-cardinality
-/// 2-column integer/packed `GROUP BY` (`Q30`, `Q31`, `Q32`, `Q40`, `Q41`) — ZERO per-group `Vec` allocs!
+/// 2-column integer/packed `GROUP BY` — ZERO per-group `Vec` allocs!
 /// Bit 63 of `count_flags` stores `has_float`; bits `0..63` store `count` (fits 2 per 64-byte cache line!).
 #[derive(Clone, Copy)]
 struct InlineNumAcc {
@@ -6633,7 +6627,7 @@ impl FlatPairArenaMap {
     }
 }
 
-/// Unboxed 16-byte-per-slot `i64` -> contiguous `InlineNumAcc` arena map (`Q27`, `Q09`!) —
+/// Unboxed 16-byte-per-slot `i64` -> contiguous `InlineNumAcc` arena map
 /// ZERO per-group `Vec` allocations and `usize::MAX` empty sentinel (never overflows!).
 #[derive(Clone, Copy)]
 struct FlatIntInlineSlot {
@@ -6766,7 +6760,7 @@ impl FlatIntInlineMap {
     }
 }
 
-/// Compact unboxed accumulator kind for multi-segment Shape E (`Q28`, `Q21`!): supports all
+/// Compact unboxed accumulator kind for multi-segment Shape E: supports all
 /// `InlineAggKind` numeric/byte-len ops PLUS `MinStr` / `MaxStr` without `CtGlobalAcc` boxing!
 #[derive(Clone, Copy)]
 enum InlineMixedKind {
@@ -6942,7 +6936,7 @@ impl CachedDictCodeBlockReader {
 }
 
 /// Compact 64-byte (1-cache-line) open-addressed slot for `(0..=3 i64, 1..=2 &[u8]) -> u64`
-/// `COUNT(*)` aggregation (`ClickBench Q39`, non-dict `Q18`, `Q16`, `Q14`!) with ZERO per-group
+/// `COUNT(*)` aggregation with ZERO per-group
 /// heap allocations (all string keys live inside one contiguous `arena: Vec<u8>`!).
 /// - `hash == 0` is the empty sentinel; occupied slots store `h | 1`.
 /// - `nulls` bitmask: bits `0..3` for `ints[0..3]`, bits `3..5` for `s0`/`s1`.
@@ -7259,8 +7253,8 @@ impl FlatMultiIntStrCountMap {
     }
 }
 
-/// Unboxed 3-key tuple `(i64, i64, u32, nulls)` for ClickBench `Q18`
-/// (`GROUP BY UserID, EXTRACT(MINUTE FROM EventTime), SearchPhrase` -> ZERO heap key allocs!).
+/// Unboxed 3-key tuple `(i64, i64, u32, nulls)` for columnar
+/// (`GROUP BY UserID, EXTRACT(MINUTE FROM EventTime), query_text` -> ZERO heap key allocs!).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PackedTripleKey {
     k0: i64,
@@ -7282,7 +7276,7 @@ impl PackedTripleKey {
 }
 
 #[inline]
-fn extract_clickbench_url_domain_bytes(b: &[u8]) -> &[u8] {
+fn extract_url_domain_or_orig(b: &[u8]) -> &[u8] {
     crate::query::regex::extract_url_domain_bytes(b).unwrap_or(b)
 }
 
@@ -7290,7 +7284,7 @@ fn extract_clickbench_url_domain_bytes(b: &[u8]) -> &[u8] {
 /// using either the O(N) zero-alloc URL-domain fast path or TrajectDB's `LinearRegex` PikeVM
 /// engine (no backtracking, 0 extra crates).
 enum CompiledRegexpReplace {
-    ClickBenchUrlDomain,
+    UrlDomainExtract,
     Linear {
         full_re: crate::query::regex::LinearRegex,
         replacement: String,
@@ -7305,7 +7299,7 @@ impl CompiledRegexpReplace {
     /// `None` only for patterns the row evaluator must handle: empty or not compilable.
     fn compile(pattern: &str, replacement: &str) -> Option<Self> {
         if crate::query::regex::is_url_domain_extract_pattern(pattern, replacement, false) {
-            return Some(Self::ClickBenchUrlDomain);
+            return Some(Self::UrlDomainExtract);
         }
         if pattern.is_empty() {
             return None;
@@ -7317,7 +7311,7 @@ impl CompiledRegexpReplace {
         })
     }
 
-    /// Lazy per-dictionary-code memo for a dictionary-encoded block (`TRA-67`), or `None` when
+    /// Lazy per-dictionary-code memo for a dictionary-encoded block, or `None` when
     /// the view has no dictionary, the zero-copy URL-domain shortcut applies, or the dictionary
     /// exceeds 65,536 entries or a 16 MiB worst-case bound on retained results.
     fn dict_memo(&self, view: &CtBlockView<'_>) -> Option<RegexpDictMemo> {
@@ -7339,14 +7333,14 @@ impl CompiledRegexpReplace {
     }
 
     /// Apply replacement to `b`, returning either a zero-copy slice of `b` or a slice of `scratch`.
-    /// Uses the shared PikeVM `LinearRegex::replace_into` evaluator (`TRA-67`) with
+    /// Uses the shared PikeVM `LinearRegex::replace_into` evaluator with
     /// `replace_all = false`, so each value costs one `find_captures_from` pass (see its cost
     /// note), giving exact leftmost-greedy/lazy capture groups and full `\0`-`\9`, `$0`-`$9`,
     /// `${N}` expansion identical to the row evaluator.
     #[inline]
     fn apply_bytes<'a>(&self, b: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
         match self {
-            Self::ClickBenchUrlDomain => extract_clickbench_url_domain_bytes(b),
+            Self::UrlDomainExtract => extract_url_domain_or_orig(b),
             Self::Linear {
                 full_re,
                 replacement,
@@ -7447,7 +7441,7 @@ fn epoch_i64_to_i64_ns(v: i64) -> i64 {
 }
 
 /// Extract minute-of-hour (`0..=59`) from a signed untyped integer Unix timestamp (sec/ms/ns),
-/// aligned with `DATE_TRUNC` and `EXTRACT` (`TRA-10`).
+/// aligned with `DATE_TRUNC` and `EXTRACT`.
 #[inline(always)]
 fn epoch_i64_to_minute_of_hour(v: i64) -> i64 {
     let abs = v.unsigned_abs();
@@ -7820,6 +7814,24 @@ enum ZoneMapKind {
 }
 
 impl CustomColType {
+    /// Returns `true` when values of this declared type can be traversed via dotted field access
+    /// (`col.field`), i.e. semi-structured or composite object/map/tuple types rather than scalars.
+    pub(crate) fn can_have_nested_field(&self) -> bool {
+        match self {
+            CustomColType::Json
+            | CustomColType::Dynamic
+            | CustomColType::Map(_, _)
+            | CustomColType::Tuple(_) => true,
+            CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+                inner.can_have_nested_field()
+            }
+            CustomColType::Variant(variants) => {
+                variants.iter().any(CustomColType::can_have_nested_field)
+            }
+            _ => false,
+        }
+    }
+
     /// Construct a `DateTime64` type with optional timezone.
     pub fn datetime64(precision: u8, tz: Option<String>) -> Self {
         let p = precision.min(9);
@@ -8776,7 +8788,7 @@ impl CustomColType {
         self.coerce_value(val)
     }
 
-    /// TRA-308: an `Array`, `Tuple` or `Map` value (also nested, or wrapped in `Nullable` /
+    /// an `Array`, `Tuple` or `Map` value (also nested, or wrapped in `Nullable` /
     /// `LowCardinality`) that arrives as a string is stored as an array/object only when the
     /// string is JSON text of that shape (`coerce_value` decodes it). Any other string would be
     /// kept as a plain string, so this returns a description of the expected shape for the
@@ -9440,24 +9452,57 @@ fn variant_non_enum_member_accepts(ty: &CustomColType, val: &JsonValue) -> bool 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ENUM_VALIDATE_INNER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_enum_validate_inner_calls() {
+    ENUM_VALIDATE_INNER_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn enum_validate_inner_calls() -> usize {
+    ENUM_VALIDATE_INNER_CALLS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn validate_enum_value_for_type(
     col_name: &str,
     ty: &CustomColType,
     val: &JsonValue,
 ) -> Result<()> {
+    if !col_type_contains_enum(ty) {
+        return Ok(());
+    }
+    validate_enum_value_for_type_inner(col_name, ty, val)
+}
+
+fn validate_enum_value_for_type_inner(
+    col_name: &str,
+    ty: &CustomColType,
+    val: &JsonValue,
+) -> Result<()> {
+    #[cfg(test)]
+    ENUM_VALIDATE_INNER_CALLS.with(|c| c.set(c.get() + 1));
+
     match ty {
         CustomColType::Nullable(inner) => {
             if matches!(val, JsonValue::Null) {
                 Ok(())
             } else {
-                validate_enum_value_for_type(col_name, inner, val)
+                validate_enum_value_for_type_inner(col_name, inner, val)
             }
         }
-        CustomColType::LowCardinality(inner) => validate_enum_value_for_type(col_name, inner, val),
+        CustomColType::LowCardinality(inner) => {
+            validate_enum_value_for_type_inner(col_name, inner, val)
+        }
         CustomColType::Array(inner) => {
-            if let JsonValue::Array(items) = val {
+            if let JsonValue::Array(items) = val
+                && col_type_contains_enum(inner)
+            {
                 for item in items {
-                    validate_enum_value_for_type(col_name, inner, item)?;
+                    validate_enum_value_for_type_inner(col_name, inner, item)?;
                 }
             }
             Ok(())
@@ -9465,22 +9510,36 @@ pub(crate) fn validate_enum_value_for_type(
         CustomColType::Tuple(elems) => {
             if let JsonValue::Array(items) = val {
                 for (et, item) in elems.iter().zip(items.iter()) {
-                    validate_enum_value_for_type(col_name, et, item)?;
+                    if col_type_contains_enum(et) {
+                        validate_enum_value_for_type_inner(col_name, et, item)?;
+                    }
                 }
             }
             Ok(())
         }
         CustomColType::Map(kty, vty) => {
             if let JsonValue::Object(map) = val {
-                for (k, item) in map {
-                    validate_enum_value_for_type(col_name, kty, &JsonValue::String(k.clone()))?;
-                    validate_enum_value_for_type(col_name, vty, item)?;
+                let check_key = col_type_contains_enum(kty);
+                let check_val = col_type_contains_enum(vty);
+                if check_key || check_val {
+                    for (k, item) in map {
+                        if check_key {
+                            validate_enum_value_for_type_inner(
+                                col_name,
+                                kty,
+                                &JsonValue::String(k.clone()),
+                            )?;
+                        }
+                        if check_val {
+                            validate_enum_value_for_type_inner(col_name, vty, item)?;
+                        }
+                    }
                 }
             }
             Ok(())
         }
         CustomColType::Variant(elems) => {
-            if matches!(val, JsonValue::Null) || !elems.iter().any(col_type_contains_enum) {
+            if matches!(val, JsonValue::Null) {
                 return Ok(());
             }
             if elems
@@ -9513,7 +9572,7 @@ pub(crate) fn validate_enum_value_for_type(
                 if !applicable {
                     continue;
                 }
-                match validate_enum_value_for_type(col_name, elem, val) {
+                match validate_enum_value_for_type_inner(col_name, elem, val) {
                     Ok(()) => return Ok(()),
                     Err(e) => {
                         if first_err.is_none() {
@@ -11207,7 +11266,7 @@ impl ZoneMapRange {
 }
 
 /// Compact semi-join integer key set with O(1) `[min, max]` range check and an
-/// L1-friendly dense bitset for bounded integer key ranges (e.g. TPC-H keys).
+/// L1-friendly dense bitset for bounded integer key ranges (e.g. relational keys).
 #[derive(Debug, Clone)]
 pub struct CtIntSet {
     set: Arc<CtFastHashSet<i64>>,
@@ -11358,7 +11417,7 @@ impl CtStrSet {
     }
 }
 
-/// Strictly-exact compact distinct string key set for `.ctidx`-driven semi-joins (`Q84–Q92`).
+/// Strictly-exact compact distinct string key set for `.ctidx`-driven semi-joins.
 ///
 /// Stores 32-byte strictly lowercase `[0-9a-f]` keys (e.g., W3C/OTel `TraceId`) directly as
 /// zero-allocation `u128` values, and all other byte strings (including uppercase `[A-F]` hex!)
@@ -11622,23 +11681,23 @@ pub enum CustomGroupKey {
     /// where integer values are always Unix nanoseconds (never rescaled for `|v| < 1e13`)
     /// while preserving `.ctidx` minute-histogram pushdown.
     TimeBucketMinuteRawNs(String),
-    /// Minute-of-hour (`0..=59`) from timestamp column (`Q18`: `EXTRACT(MINUTE FROM EventTime)`
+    /// Minute-of-hour (`0..=59`) from timestamp column ( `EXTRACT(MINUTE FROM EventTime)`
     /// / `toMinute(EventTime)` -> `JsonValue::Int(0..=59)`).
     ExtractMinute(String),
     /// Hour-of-day (`0..=23`) from auto-scaled timestamp column (`toHour(col)` /
     /// `EXTRACT(HOUR FROM col)` -> `JsonValue::Int(0..=23)`).
     ExtractHour(String),
-    /// Hour-of-day (`0..=23`) from Unix microsecond integer column (`JSONBench Q3`:
+    /// Hour-of-day (`0..=23`) from Unix microsecond integer column (`JSON analytical:
     /// `toHour(fromUnixTimestamp64Micro(data.time_us))` -> `us.div_euclid(1_000_000).rem_euclid(86_400) / 3_600`).
     ExtractHourMicro(String),
-    /// Constant integer group key (`Q34`: `SELECT 1, URL, COUNT(*) ... GROUP BY 1, URL`).
+    /// Constant integer group key ( `SELECT 1, URL, COUNT(*)... GROUP BY 1, URL`).
     ConstInt(i64),
     /// Constant string group key.
     ConstStr(String),
-    /// Integer column plus signed constant offset (`Q35`: `ClientIP - 1` -> `IntAddConst("ClientIP", -1)`).
+    /// Integer column plus signed constant offset ( `ClientIP - 1` -> `IntAddConst("ClientIP", -1)`).
     IntAddConst(String, i64),
     /// Conditional string key when ALL `(col == val)` integer equality conditions hold, else `else_val`
-    /// (`Q39`: `CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END`).
+    /// ( `CASE WHEN (engine_id = 0 AND category_id = 0) THEN Referer ELSE '' END`).
     CaseWhenIntEqAnd {
         conds: Vec<(String, i64)>,
         then_col: String,
@@ -11659,7 +11718,7 @@ pub enum CustomGroupKey {
         then_col: String,
         else_val: String,
     },
-    /// Regex replacement on a string column (`Q28`: `REGEXP_REPLACE(Referer, pat, repl)`),
+    /// Regex replacement on a string column ( `REGEXP_REPLACE(Referer, pat, repl)`),
     /// compiled ONCE per query/segment with an O(N) zero-alloc URL-domain fast path; other
     /// literal patterns get the row evaluator's results, computed once per dictionary entry
     /// on dictionary-encoded blocks.
@@ -11728,7 +11787,7 @@ impl CustomGroupKey {
 }
 
 /// Exact ASCII `[a-z0-9]+` text-search predicate pushed down into `.ctseg` columnar scans
-/// (SearchBench M1/M2: `hasToken`, `hasAllTokens`, `hasAnyTokens`, `matchPhrase`,
+/// (full-text M1/M2: `hasToken`, `hasAllTokens`, `hasAnyTokens`, `matchPhrase`,
 /// `matchProximity`, token prefix/suffix/infix/regex/fuzzy, and case-insensitive substring).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CtTextPred {
@@ -12563,7 +12622,7 @@ fn validate_datetime64_iso_range(col_name: &str, prec: u8, t: &str) -> Result<()
 
 impl CustomColDef {
 
-    /// TRA-308: refuse a caller-supplied string that an `Array`, `Tuple` or `Map` column would
+    /// refuse a caller-supplied string that an `Array`, `Tuple` or `Map` column would
     /// otherwise store as a plain string (anything that is not JSON text of the column's shape).
     /// Only values written by the caller are checked; schema defaults keep the read-time coercion.
     pub fn reject_undecodable_container_text(&self, value: &JsonValue) -> Result<()> {
@@ -14073,7 +14132,6 @@ impl CtsegReader {
 #[derive(Debug, Clone)]
 pub(crate) struct CtsegTextIndex {
     pub reader: Arc<crate::storage::ct_text_index::CtTextIndexReader>,
-    #[allow(dead_code)]
     pub minute_ts_col_id: Option<u32>,
 }
 
@@ -14085,10 +14143,8 @@ struct CtsegMeta {
     source: CtsegSource,
     file_len: u64,
     row_count: u64,
-    #[allow(dead_code)]
     schema_version: u64,
     min_write_seq: u64,
-    #[allow(dead_code)]
     max_write_seq: u64,
     next_write_seq: u64,
     cols_by_id: HashMap<u32, CtsegColEntry>,
@@ -14414,7 +14470,7 @@ impl StagedCustomTableRefresh {
     }
 }
 
-/// Map a Raft step ordinal loaded from `manifest.json` or a table WAL frame (`TRA-405`).
+/// Map a Raft step ordinal loaded from `manifest.json` or a table WAL frame.
 ///
 /// Current builds number steps `statement * 1024 + action`, so every step they persist is at
 /// least 1025. A persisted step in `1..1024` was written by an older build that numbered each
@@ -14508,9 +14564,9 @@ struct TableManifest {
     /// (or on an empty table). Omitted from JSON when `false` so level-1 / earlier-release
     /// manifests stay byte-identical and load conservatively as `false`.
     clean_deduped_level2: bool,
-    /// Highest Multi-Raft log index durably applied per `shard_id` to this table (`TRA-63`).
+    /// Highest Multi-Raft log index durably applied per `shard_id` to this table.
     applied_raft_indices: BTreeMap<u32, u64>,
-    /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this table (`TRA-396`).
+    /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this table.
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
     /// Recently applied idempotent operation IDs `(op_id, row_count)` durably recorded with rows.
     applied_op_ids: Vec<(String, usize)>,
@@ -15423,9 +15479,9 @@ pub struct CustomTableStore {
     /// level-2 coercion of evolved columns ahead of its peers.
     shard_apply_levels: RwLock<BTreeMap<u32, u32>>,
     tables: ct_registry::Registry,
-    /// `tables.write_count()` covered by the last object-store publish (`TRA-392`).
+    /// `tables.write_count` covered by the last object-store publish.
     published_writes: AtomicU64,
-    /// Tables whose `catalog.json` entry failed schema parsing on open (`TRA-40`): kept
+    /// Tables whose `catalog.json` entry failed schema parsing on open: kept
     /// unavailable (preserving healthy tables) while blocking `CREATE TABLE [IF NOT EXISTS]`
     /// from overwriting their on-disk directory / `.wal` and preserving their raw catalog JSON.
     corrupt_unavailable_tables: RwLock<HashMap<String, (String, JsonValue)>>,
@@ -15436,7 +15492,7 @@ pub struct CustomTableStore {
     held_rename_sources: RwLock<HashMap<String, String>>,
 }
 
-/// Calendar-aware custom-table TTL interval (`TRA-9`): fixed-duration units (`SECOND`..`WEEK`)
+/// Calendar-aware custom-table TTL interval: fixed-duration units (`SECOND`..`WEEK`)
 /// use exact nanosecond offsets; `MONTH` and `YEAR` use exact UTC calendar month arithmetic with
 /// end-of-month day clamping (matching ClickHouse `addMonths` / `INTERVAL N MONTH|YEAR`).
 #[derive(Clone, Copy, Debug)]
@@ -15531,7 +15587,7 @@ struct CustomTableTtlDeleteRule {
     where_cols: Vec<String>,
 }
 
-/// Validated custom-table TTL policy parsed as a comma-separated list of rules (`TRA-9`).
+/// Validated custom-table TTL policy parsed as a comma-separated list of rules.
 /// Only `DELETE [WHERE <expr>]` rules are accepted and enforced on explicit compaction;
 /// unsupported storage-movement / recompression / `GROUP BY` actions are rejected at DDL time.
 pub(crate) struct CustomTableTtlPlan {
@@ -15739,7 +15795,7 @@ fn validate_ttl_where_expr_ast(
                 return Ok(());
             }
             // Match exact bare column or JSON/Dynamic/Variant/Map dot-path `<json_col>.<field...>`.
-            // Explicitly reject table-qualified `<table>.<col>` names (`TRA-9`), because standalone
+            // Explicitly reject table-qualified `<table>.<col>` names, because standalone
             // TTL evaluation binds bare column names in RowMap and qualified names would evaluate as NULL.
             let matched = schema
                 .columns
@@ -15893,7 +15949,7 @@ fn parse_ttl_where_expr(
 
 /// Strictly parse and validate a ClickHouse-style custom-table `TTL` clause into a
 /// [`CustomTableTtlPlan`]. Fails closed at DDL time on unknown columns, malformed intervals,
-/// `GROUP BY` aggregation TTLs, or invalid `DELETE WHERE` expressions (`TRA-9`).
+/// `GROUP BY` aggregation TTLs, or invalid `DELETE WHERE` expressions.
 pub(crate) fn parse_and_validate_custom_table_ttl(
     ttl_expr: &str,
     schema: &CustomTableSchema,
@@ -16210,7 +16266,7 @@ impl CustomTableStore {
         let has_master = key_ring.as_ref().is_some_and(|k| k.has_master_key());
         let catalog_path = root_dir.join("catalog.json");
         let catalog_log = super::catalog_log::CatalogLog::new(&root_dir, "tables");
-        // Fail closed on any catalog.json corruption or I/O error (`TRA-40`): never silently
+        // Fail closed on any catalog.json corruption or I/O error: never silently
         // quarantine the catalog and open with 0 tables. Use `symlink_metadata` so `EACCES`
         // propagates instead of being masked by `Path::exists()`.
         let (mut entries, mut unavailable_entries) = if path_exists_checked(&catalog_path)? {
@@ -16249,7 +16305,7 @@ impl CustomTableStore {
 
             // Replay per-table WAL first so any WAL-committed bulk `.ctseg` segments
             // whose manifest write did not complete before a crash are recovered
-            // BEFORE `load_table_segments` sweeps unreferenced orphan files (`TRA-40`).
+            // BEFORE `load_table_segments` sweeps unreferenced orphan files.
             // Fail closed on ANY WAL replay error (mid-file corruption, bad opcode, decode error,
             // crypto error, or I/O error): never quarantine `.wal` or drop acknowledged rows.
             let (
@@ -16307,7 +16363,7 @@ impl CustomTableStore {
                 flushed_through_seq = flushed_through_seq.max(seg.next_write_seq);
             }
 
-            // Backward compatibility with legacy v0.9 `.snap` files (fail closed on error, `TRA-40`).
+            // Backward compatibility with legacy v0.9 `.snap` files (fail closed on error).
             let (legacy_snap_rows, snap_next_seq, had_snap) = if path_exists_checked(&snap_path)? {
                 let (rows, nseq) = read_snapshot_file(&snap_path)?;
                 (rows, nseq, true)
@@ -16471,7 +16527,7 @@ impl CustomTableStore {
 
     /// Require an active master `KeyRing` for `ColumnEncryption::NamedKey` columns on `create_table`
     /// and `add_column` so `TrajectDb` callers cannot create tables referencing unpersisted
-    /// vault-only named keys (`TRA-16`).
+    /// vault-only named keys.
     pub(crate) fn set_require_master_for_named_keys(&self, require: bool) {
         self.require_master_for_named_keys
             .store(require, AtomicOrdering::Release);
@@ -16526,7 +16582,7 @@ impl CustomTableStore {
         self.mounted_epoch.load(AtomicOrdering::Acquire)
     }
 
-    /// Count of table state changes since open (`TRA-392`): inserts, mutations, DDL, flushes
+    /// Count of table state changes since open: inserts, mutations, DDL, flushes
     /// and compactions. A change is counted only once it is visible to readers of the store.
     pub fn write_generation(&self) -> u64 {
         self.tables.write_count()
@@ -16534,7 +16590,7 @@ impl CustomTableStore {
 
     /// Whether a table changed after the last object-store publish recorded with
     /// [`Self::mark_published_generation`]. Custom-table writes go to per-table WALs, not the
-    /// span WAL, so an object-store primary uses this to know a publish is due (`TRA-392`).
+    /// span WAL, so an object-store primary uses this to know a publish is due.
     pub fn has_unpublished_writes(&self) -> bool {
         self.write_generation() > self.published_writes.load(AtomicOrdering::Acquire)
     }
@@ -16546,7 +16602,7 @@ impl CustomTableStore {
             .fetch_max(generation, AtomicOrdering::AcqRel);
     }
 
-    /// At open, count one unpublished change when any local table exists (`TRA-392`). A table
+    /// At open, count one unpublished change when any local table exists. A table
     /// created, or a segment written, before a restart may never have been published, and only
     /// rows replayed into a memtable are counted otherwise. The next object-store publish
     /// covers it, so this costs at most one publish per restart.
@@ -16789,7 +16845,7 @@ impl CustomTableStore {
     }
 
     /// [`Self::publish_to_object_store_without_latest`] that also returns the
-    /// [`Self::write_generation`] the manifest covers (`TRA-392`): `Some(g)` when every table
+    /// [`Self::write_generation`] the manifest covers: `Some(g)` when every table
     /// change counted up to `g` is in the manifest, `None` when a write that arrived after the
     /// memtable flush is still only in a memtable. Pass `g` to
     /// [`Self::mark_published_generation`] once the manifest is committed.
@@ -18157,7 +18213,7 @@ impl CustomTableStore {
             )));
         }
         // Refuse `CREATE TABLE [IF NOT EXISTS]` for any table marked unavailable due to a
-        // corrupt `catalog.json` entry so existing on-disk segments/WAL can NEVER be wiped (`TRA-40`)!
+        // corrupt `catalog.json` entry so existing on-disk segments/WAL can NEVER be wiped!
         if let Ok(unavail) = self.corrupt_unavailable_tables.read()
             && let Some((reason, _)) = unavail.get(&schema.name.to_ascii_lowercase())
         {
@@ -18183,7 +18239,7 @@ impl CustomTableStore {
         //   embedder using `KeyRing::new_named_vault_only()` (checked below by
         //   `validate_schema_write_keys`). SQL DDL (`CREATE TABLE` / `ALTER TABLE ADD COLUMN`)
         //   additionally enforces `db.has_key_ring()` (master key) so SQL-created tables never
-        //   depend on ephemeral keys (`TRA-16`).
+        //   depend on ephemeral keys.
         if schema.columns.iter().any(|c| c.encryption.is_some()) {
             let kr_opt = self.key_ring_clone();
             let Some(ref kr) = kr_opt else {
@@ -18418,6 +18474,28 @@ impl CustomTableStore {
         self.with_sql_schema(table, |schema| schema.map(|s| s.name.clone()))
     }
 
+    /// O(1) metadata-only check for whether a custom table exists in `database` without reading rows.
+    pub(crate) fn table_exists_in_database(&self, table: &str, database: &str) -> Result<bool> {
+        self.with_sql_schema(table, |schema| {
+            schema.is_some_and(|s| s.matches_database(Some(database)))
+        })
+    }
+
+    /// O(1) metadata-only ownership lookup for a custom table in `database` without reading rows.
+    /// Returns `Ok(Some((owner_role, tenant_scope)))` when the table exists in `database`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn table_owner_in_database(
+        &self,
+        table: &str,
+        database: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>> {
+        self.with_sql_schema(table, |schema| {
+            schema
+                .filter(|s| s.matches_database(Some(database)))
+                .map(|s| (s.owner_role.clone(), s.tenant_scope.clone()))
+        })
+    }
+
     /// Legacy tables and built-ins have no catalog database and live in `default`.
     /// Never fall through to one of them on a custom-table namespace mismatch.
     pub(crate) fn check_table_database(&self, table: &str, database: &str) -> Result<()> {
@@ -18487,7 +18565,7 @@ impl CustomTableStore {
         Some((state.schema.database_name().to_string(), cols))
     }
 
-    /// TRA-308: reject caller rows whose `Array`/`Tuple`/`Map` strings are not JSON text of the
+    /// reject caller rows whose `Array`/`Tuple`/`Map` strings are not JSON text of the
     /// column's shape, before the rows are proposed to Raft (the apply path keeps the legacy
     /// coercion). The name resolves like an insert (exact, then ASCII case-insensitive); an
     /// unknown table is left to the insert itself to report.
@@ -18552,7 +18630,7 @@ impl CustomTableStore {
             .any(|c| col_type_contains_enum(&c.col_type)))
     }
 
-    /// TRA-238: reject caller rows whose value for a `Vector(N)` column is not exactly `N` finite
+    /// reject caller rows whose value for a `Vector(N)` column is not exactly `N` finite
     /// numbers (the insert check), before an `UPDATE` is proposed to Raft. A committed entry keeps
     /// the permissive coercion when it is applied (`normalize_mutated_row`), so this leader-side
     /// check is where such an update is refused on Multi-Raft shards. Values for columns of other
@@ -19252,7 +19330,7 @@ impl CustomTableStore {
     ///
     /// - Phase 1 acquires the table write lock to validate inputs, flush any non-empty memtable
     ///   (ensuring `flushed_through_seq` never advances past unflushed WAL rows on crash recovery,
-    ///   `TRA-37`), and reserve `(seg_id, start_seq, end_seq)`.
+    ///   ), and reserve `(seg_id, start_seq, end_seq)`.
     /// - Phase 2 runs lock-free: sorts by `schema.order_by`, permutes & encodes all columns using
     ///   exact native `.ctseg` V2 typed codecs (BP128/ALP/Dict-FDBP/Tiled-Zstd), computes exact
     ///   zone maps & PGM index on `order_by[0]`, and atomically writes `<seg_id>.ctseg` (+ sidecars).
@@ -19662,7 +19740,7 @@ impl CustomTableStore {
         let kr = self.key_ring_clone();
 
         // Phase 1: Acquire the named table writer to validate, flush any buffered memtable rows
-        // (`TRA-37`), and reserve `(seg_id, write_seq)`.
+        // , and reserve `(seg_id, write_seq)`.
         let (actual_table, schema, seg_id, start_seq, end_seq, table_dir, profile, col_map_indices) = {
             let lease = self.tables.lease(table, true)?;
             let _publish_guard = self
@@ -19728,7 +19806,7 @@ impl CustomTableStore {
                 mapped.push(ci);
             }
 
-            // TRA-37: Flush any buffered memtable rows BEFORE reserving `(seg_id, start_seq, end_seq)`
+            // Flush any buffered memtable rows BEFORE reserving `(seg_id, start_seq, end_seq)`
             // so no `.ctseg` is ever registered with `next_write_seq` above an unflushed WAL/memtable
             // row (which crash recovery would otherwise skip on reopen).
             if !state.memtable.is_empty() {
@@ -19852,8 +19930,8 @@ impl CustomTableStore {
                 .collect();
 
             // Fast contiguous order-preserving `u64` tuple sort when `1..=5` `order_by` columns
-            // are non-null `Int64` or cleanly parsed temporal strings (e.g. `(CounterID, EventDate,
-            // UserID, EventTime, WatchID)`): avoids O(N log N) random column-array indirection,
+            // are non-null `Int64` or cleanly parsed temporal strings (e.g. `(tenant_id, EventDate,
+            // UserID, EventTime, item_id)`): avoids O(N log N) random column-array indirection,
             // enum dispatch, and repeated `epoch_i64_to_ns` calls while preserving exact row-index
             // tie-breaking! Gated off when temporal legacy mode is active on a temporal sort key.
             let allow_fast_packed = !legacy_ct_temporal_apply()
@@ -21157,6 +21235,9 @@ impl CustomTableStore {
                             ..
                         } => match nulls[r] {
                             0 => {
+                                // SAFETY: `CtTypedColBuf::Str` is populated exclusively from validated
+                                // UTF-8 NDJSON input (`std::str::from_utf8(body)`), `\uXXXX` `char::encode_utf8`
+                                // escapes, and `String::into_bytes` defaults, sliced on ASCII delimiters.
                                 let s = unsafe {
                                     std::str::from_utf8_unchecked(
                                         &data[offsets[r]..offsets[r + 1]],
@@ -21255,7 +21336,7 @@ impl CustomTableStore {
     /// file moves did not finish holds a table (see `maybe_checkpoint_catalog`). As in
     /// `checkpoint_catalog_after_delta`, an error is only logged during replicated or Multi-Raft
     /// log apply: the record is already durable and later checkpoints fold it. The records are
-    /// folded under the DDL gate ([`Self::fold_catalog`], `TRA-283`), so this does not wait for
+    /// folded under the DDL gate ([`Self::fold_catalog`]), so this does not wait for
     /// a long OPTIMIZE or scan of another table.
     fn checkpoint_catalog_after_flush_record(&self) -> Result<()> {
         let checkpoint = || -> Result<()> {
@@ -21652,7 +21733,7 @@ impl CustomTableStore {
     }
 
     /// Estimate post-zone-map `(active_segs, active_rows)` under a brief read lock so lightweight
-    /// point/zone-map-pruned queries (`< 8` active segments, e.g. `Q19`, `Q36–Q42`) completely
+    /// point/zone-map-pruned queries (`< 8` active segments) completely
     /// bypass [`CtHeavyScanGate`] and finish in milliseconds without queuing behind full scans.
     fn heavy_active_seg_rows(&self, table: &str, preds: &[CtColPred]) -> Option<(usize, u64)> {
         if in_heavy_scan_gate() {
@@ -21690,7 +21771,7 @@ impl CustomTableStore {
     }
 
     /// Return `true` when an unfiltered, ungrouped aggregate can be answered in O(1) strictly from
-    /// segment footers / `CTS1` integer stats (`Q00/Q02/Q03/Q06/Q29`) without scanning blocks.
+    /// segment footers / `CTS1` integer stats without scanning blocks.
     fn can_bypass_gate_metadata_only(
         &self,
         table: &str,
@@ -22794,7 +22875,7 @@ impl CustomTableStore {
             }
         });
 
-        // Upgrade 2 (Invention 4): O(1) Lex-Sorted `DictStrFdbp` Multi-Segment Top-K (`Q25`!):
+        // Upgrade 2: O(1) Lex-Sorted `DictStrFdbp` Multi-Segment Top-K:
         // When ONLY `order_col` is projected, `preds` only reference `order_col` (or are empty),
         // `memtable` is empty, and all candidate segments encode `order_col` as lex-sorted
         // `DictStrFdbp`, K-way merge per-segment dictionaries in RAM and SIMD-count ONLY the
@@ -22921,11 +23002,11 @@ impl CustomTableStore {
         // ascending by `order_col` on all surviving rows:
         // - Case 1: `order_col == schema.order_by[0]` (case-insensitive)
         // - Case 2: `order_col == schema.order_by[1]` AND `preds` pins `schema.order_by[0]`
-        //   with an exact `EqStr` / non-NaN `EqNum` (e.g., `ServiceName = 'cart'` in Q73/Q68/Q72).
+        //   with an exact `EqStr` / non-NaN `EqNum` (e.g., `ServiceName = 'cart'` in).
         // At apply level 2 (`order_temporal_v2`), per-segment eligibility is further gated by
         // `seg_ord_col_is_level2_monotonic` (requiring `CanonicalNs` or single-tier non-negative
         // `RawTicks`) plus an adjacent-row boundary tie check on `CanonicalNs` so raw tie-break
-        // ordering is never truncated while keeping Q73 sorted-tail tile pruning intact.
+        // ordering is never truncated while keeping sorted-tail tile pruning intact.
         let sorted_tail_pin_col_idx: Option<Option<usize>> = if state.clean_deduped_for_current_level()
             && !state.schema.order_by.is_empty()
         {
@@ -23034,7 +23115,7 @@ impl CustomTableStore {
                 shared_thresh,
                 (target_heap.len() >= limit).then(|| &target_heap.peek().unwrap().key),
             );
-            // V4 Fused Single-Pass Contiguous `decoded_tile_bytes()` Top-K Fast Path (`Q25` fallback):
+            // V4 Fused Single-Pass Contiguous `decoded_tile_bytes` Top-K Fast Path:
             // When `order_col` is a non-temporal `TiledZstdStr`/`ChunkedStr`/`PlainStr` and all
             // predicates target ONLY `order_col`, scan each tile ONCE with zero Phase-1 `Vec<usize>`
             // (saves 96 MB!) and compare 8-byte BE prefix + raw `&[u8]` BEFORE `std::str::from_utf8`!
@@ -23173,7 +23254,7 @@ impl CustomTableStore {
                             if heap.len() >= limit
                                 && let TopKKey::Str(ref wk) = heap.peek().unwrap().key
                             {
-                                Some(ct_radix_agg::first_8_bytes_be_u64(wk.as_bytes()))
+                                Some(columnar_radix_agg::first_8_bytes_be_u64(wk.as_bytes()))
                             } else {
                                 None
                             }
@@ -23221,7 +23302,7 @@ impl CustomTableStore {
                             }
                             let b = &data[str_start..str_end];
                             if let Some(wpfx) = worst_pfx {
-                                let pfx = ct_radix_agg::first_8_bytes_be_u64(b);
+                                let pfx = columnar_radix_agg::first_8_bytes_be_u64(b);
                                 if (!desc && pfx > wpfx) || (desc && pfx < wpfx) {
                                     continue;
                                 }
@@ -23985,8 +24066,8 @@ impl CustomTableStore {
                                                                     && let TopKKey::Str(ref wk) =
                                                                         local_heap.peek().unwrap().key
                                                                 {
-                                                                    let bp = ct_radix_agg::first_8_bytes_be_u64(b);
-                                                                    let wp = ct_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
+                                                                    let bp = columnar_radix_agg::first_8_bytes_be_u64(b);
+                                                                    let wp = columnar_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
                                                                     let reject = if desc {
                                                                         bp < wp || (bp == wp && b < wk.as_bytes())
                                                                     } else {
@@ -24223,8 +24304,8 @@ impl CustomTableStore {
                                                             && let TopKKey::Str(ref wk) =
                                                                 target_heap.peek().unwrap().key
                                                         {
-                                                            let bp = ct_radix_agg::first_8_bytes_be_u64(b);
-                                                            let wp = ct_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
+                                                            let bp = columnar_radix_agg::first_8_bytes_be_u64(b);
+                                                            let wp = columnar_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
                                                             let reject = if desc {
                                                                 bp < wp || (bp == wp && b < wk.as_bytes())
                                                             } else {
@@ -24404,8 +24485,8 @@ impl CustomTableStore {
                                                     && let TopKKey::Str(ref wk) =
                                                         target_heap.peek().unwrap().key
                                                 {
-                                                    let bp = ct_radix_agg::first_8_bytes_be_u64(b);
-                                                    let wp = ct_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
+                                                    let bp = columnar_radix_agg::first_8_bytes_be_u64(b);
+                                                    let wp = columnar_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
                                                     let reject = if desc {
                                                         bp < wp || (bp == wp && b < wk.as_bytes())
                                                     } else {
@@ -24603,7 +24684,7 @@ impl CustomTableStore {
             Ok(())
         };
 
-        // Zone-map-sorted bounded-wave Top-K with dict-trigram `LIKE` (`Q23`, `Q24`, `Q25`, `Q26`):
+        // Zone-map-sorted bounded-wave Top-K with dict-trigram `LIKE`:
         // visits `candidate_segs` (already sorted by `order_col` zone map) in bounded parallel waves,
         // prunes remaining segments with ZERO disk I/O once `seg.zone_map` exceeds the shared cutoff,
         // uses `trigram_candidate_chunk_mask` + L1 bitset for `DictStrFdbp` `LIKE`, retains per-segment
@@ -24616,26 +24697,28 @@ impl CustomTableStore {
             && (1..=1024).contains(&limit)
             && is_declared_int_or_datetime(&ord_def.col_type)
             && try_zone_map_wave_topk(
-                segs_slice,
-                &candidate_segs,
-                schema_ref,
-                ord_def,
-                order_is_temporal,
-                desc,
-                limit,
-                preds,
-                plan_ref,
+                &ZoneMapWaveTopKPlan {
+                    segs_slice,
+                    candidate_segs: &candidate_segs,
+                    schema: schema_ref,
+                    ord_def,
+                    order_is_temporal,
+                    desc,
+                    limit,
+                    preds,
+                    plan: plan_ref,
+                    key_ring: kr_ref,
+                    block_cache: bc_ref,
+                },
                 &mut heap,
                 &mut saved_ord_blocks,
                 &mut pruned_segs,
-                kr_ref,
-                bc_ref,
             )?;
 
-        // Parallel multi-segment scan when `order_col` is unsorted across segments (`Q23`, `Q24`, `Q25`):
+        // Parallel multi-segment scan when `order_col` is unsorted across segments:
         // Probe `candidate_segs[0]` (best zone-map bound!) first so:
         // 1. Disjoint time-partitioned tables immediately early-stop & prune all older segments with 0 I/O!
-        // 2. Overlapping ClickBench tables immediately seed `shared_i64`/`shared_ns` BEFORE fanning out
+        // 2. Overlapping columnar tables immediately seed `shared_i64`/`shared_ns` BEFORE fanning out
         //    the remaining `candidate_segs[1..]` across all CPU cores!
         if global_bp128_done {
             // Handled end-to-end by global cross-segment block-bound Top-K above.
@@ -24985,7 +25068,7 @@ impl CustomTableStore {
     }
 
     /// Generalized multi-column zero-`RowMap` Top-K pushdown scan (`ORDER BY c1 [ASC|DESC] [NULLS FIRST|LAST], ... LIMIT k`,
-    /// e.g. ClickBench `Q26`: `ORDER BY EventTime, SearchPhrase LIMIT 10`).
+    /// e.g. columnar `ORDER BY EventTime, query_text LIMIT 10`).
     ///
     /// - Supports 1..=N ORDER BY columns with per-column `desc` and `nulls_first` (`None` = SQL default:
     ///   `NULLS FIRST` for `ASC`, `NULLS LAST` for `DESC`, matching [`Self::read_rows_filtered_topk`]).
@@ -24994,7 +25077,6 @@ impl CustomTableStore {
     ///   `Int64Bp128` in 128-row batches) and evaluates tie-breaker columns `order_by[1..]` LAZILY
     ///   only for rows that tie or beat the current heap worst!
     /// - Sparse-materializes ONLY `needed_cols` ONLY for the final `<= limit` winning rows!
-    #[allow(clippy::too_many_arguments)]
     pub fn read_rows_filtered_topk_multi(
         &self,
         table: &str,
@@ -25316,7 +25398,7 @@ impl CustomTableStore {
         });
 
         // O(1) Lex-Sorted `DictStrFdbp` Multi-Segment Top-K for single-column `ORDER BY` with
-        // explicit `NULLS FIRST`/`NULLS LAST` (`Q25` + `NULLS FIRST/LAST` variants!).
+        // explicit `NULLS FIRST`/`NULLS LAST` ( + `NULLS FIRST/LAST` variants!).
         if order_by.len() == 1
             && state.memtable.is_empty()
             && !candidate_segs.is_empty()
@@ -25850,8 +25932,8 @@ impl CustomTableStore {
                                             if !is_temp0
                                                 && let Some(TopKKey::Str(ref wk)) = p0_thresh
                                             {
-                                                let bp = ct_radix_agg::first_8_bytes_be_u64(b);
-                                                let wp = ct_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
+                                                let bp = columnar_radix_agg::first_8_bytes_be_u64(b);
+                                                let wp = columnar_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
                                                 let reject = if desc0 {
                                                     bp < wp || (bp == wp && b < wk.as_bytes())
                                                 } else {
@@ -25931,8 +26013,8 @@ impl CustomTableStore {
                                             if !is_temp0
                                                 && let Some(TopKKey::Str(ref wk)) = p0_thresh
                                             {
-                                                let bp = ct_radix_agg::first_8_bytes_be_u64(b);
-                                                let wp = ct_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
+                                                let bp = columnar_radix_agg::first_8_bytes_be_u64(b);
+                                                let wp = columnar_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
                                                 let reject = if desc0 {
                                                     bp < wp || (bp == wp && b < wk.as_bytes())
                                                 } else {
@@ -26355,9 +26437,9 @@ impl CustomTableStore {
             Ok(())
         };
 
-        // Parallel multi-segment Top-K scan when `order_by[0]` is unsorted across segments (`Q26`):
+        // Parallel multi-segment Top-K scan when `order_by[0]` is unsorted across segments:
         // Probe `candidate_segs[0]` first so disjoint time-partitioned segments prune with 0 I/O
-        // and overlapping ClickBench segments start parallel workers with a pre-tightened bound!
+        // and overlapping columnar segments start parallel workers with a pre-tightened bound!
         if total_cand_segs >= 2 && !ord0_is_primary_sorted {
             let mut rest_start = 0usize;
             let mut probed_seg0_idx: Option<usize> = None;
@@ -27050,7 +27132,7 @@ impl CustomTableStore {
 
     /// Same as [`Self::aggregate_columnar_fast_multi`] with optional pushed-down `ORDER BY + LIMIT`
     /// Top-K pruning (`CtAggTopK`) so high-cardinality `GROUP BY ... LIMIT 10` queries (e.g.
-    /// ClickBench `Q14`/`Q15`) extract top-K per radix partition BEFORE materializing `JsonValue`!
+    /// columnar) extract top-K per radix partition BEFORE materializing `JsonValue`!
     #[allow(clippy::type_complexity)]
     pub fn aggregate_columnar_fast_multi_topk(
         &self,
@@ -27074,7 +27156,7 @@ impl CustomTableStore {
 
     /// Same as [`Self::aggregate_columnar_fast_multi_topk`] with optional pushed-down numeric
     /// `HAVING` predicate (`CtAggHaving`) evaluated inside each parallel radix partition / shard
-    /// BEFORE `JsonValue` materialization (e.g. TPC-H Q18 `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`).
+    /// BEFORE `JsonValue` materialization (e.g. relational `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`).
     ///
     /// Returns `Ok(None)` safely whenever `having.is_some()` and the query shape does not
     /// natively push `having`, so callers never silently skip `HAVING` filtering.
@@ -27102,7 +27184,7 @@ impl CustomTableStore {
     }
 
     /// Same as [`Self::aggregate_columnar_fast_multi_topk_with_having`], plus an optional derived
-    /// `MAX - MIN` Top-K ordering hint (`CtAggSpanTopK`, e.g. `JSONBench Q5`:
+    /// `MAX - MIN` Top-K ordering hint (`CtAggSpanTopK`, e.g. `JSON analytical:
     /// `ORDER BY date_diff('milliseconds', min(fromUnixTimestamp64Micro(time_us)), max(...)) DESC LIMIT 3`)
     /// so each parallel 256-way radix partition extracts only its Top-K rows before `JsonValue` allocation!
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -27149,7 +27231,7 @@ impl CustomTableStore {
                 || (group_cols.len() == 1
                     && aggs.len() == 1
                     && matches!(aggs[0], CustomFastAgg::CountStar)
-                    && ct_topk_exact::is_count_star_desc_topk(top_k)))
+                    && columnar_topk::is_count_star_desc_topk(top_k)))
         {
             Some(64 * 1024 * 1024)
         } else if group_cols.len() == 2
@@ -27278,7 +27360,7 @@ impl CustomTableStore {
             }));
         };
 
-        // Ultra-fast O(1) metadata path for unfiltered ungrouped COUNT(*).
+        // Fast O(1) metadata path for unfiltered ungrouped COUNT(*).
         if having.is_none() && pred_plan.is_empty() && count_star_only {
             let total_rows = state.total_row_count() as u64;
             state
@@ -27293,7 +27375,7 @@ impl CustomTableStore {
             )]));
         }
 
-        // Ultra-fast O(num_segments + memtable) zone-map + `CTS1` metadata path for unfiltered
+        // Fast O(num_segments + memtable) zone-map + `CTS1` metadata path for unfiltered
         // ungrouped `COUNT(*)`, `COUNT(col)`, `MIN(col)`, `MAX(col)`, `SUM(col)`, `AVG(col)`,
         // `SUM(col +/- const)`, and `AVG(col +/- const)` (skips encrypted columns automatically
         // and ALWAYS executes AFTER `validate_table_read_access` + `verify_tde_access_on_segments`!).
@@ -27458,7 +27540,7 @@ impl CustomTableStore {
                 });
             if can_use_zonemap_o1 {
                 // Memoize per-column `(sum_i128, non_null_count)` across segments so 90x
-                // `SUM(ResolutionWidth + 0..89)` (`Q29`) sums segments ONCE per column!
+                // `SUM(width + 0..89)` sums segments ONCE per column!
                 let mut cts1_col_totals: HashMap<u32, (i128, u64)> = HashMap::new();
                 let mut get_cts1_col_total = |cid: u32| -> Option<(i128, u64)> {
                     if let Some(&cached) = cts1_col_totals.get(&cid) {
@@ -27480,6 +27562,8 @@ impl CustomTableStore {
 
                 let mut vals = Vec::with_capacity(aggs.len());
                 let mut meta_ok = true;
+                let legacy_uint_minmax =
+                    crate::cluster::apply_level::legacy_custom_uint_minmax_active();
                 for agg in aggs {
                     match agg {
                         CustomFastAgg::CountStar => {
@@ -27671,6 +27755,14 @@ impl CustomTableStore {
                             let ci = col_idx_by_low[&c.to_ascii_lowercase()];
                             let cdef = &eff_schema.columns[ci];
                             let cid = cdef.col_id;
+                            if !legacy_uint_minmax
+                                && matches!(cdef.col_type.zone_map_kind(), Some(ZoneMapKind::UInt))
+                                && let Some(val) =
+                                    exact_uint_minmax_from_meta(state, cid, &cdef.name, false)
+                            {
+                                vals.push(val);
+                                continue;
+                            }
                             let mut min_i64: Option<i64> = None;
                             let mut min_u64: Option<u64> = None;
                             let mut min_f64: Option<f64> = None;
@@ -27756,6 +27848,14 @@ impl CustomTableStore {
                             let ci = col_idx_by_low[&c.to_ascii_lowercase()];
                             let cdef = &eff_schema.columns[ci];
                             let cid = cdef.col_id;
+                            if !legacy_uint_minmax
+                                && matches!(cdef.col_type.zone_map_kind(), Some(ZoneMapKind::UInt))
+                                && let Some(val) =
+                                    exact_uint_minmax_from_meta(state, cid, &cdef.name, true)
+                            {
+                                vals.push(val);
+                                continue;
+                            }
                             let mut max_i64: Option<i64> = None;
                             let mut max_u64: Option<u64> = None;
                             let mut max_f64: Option<f64> = None;
@@ -27842,7 +27942,7 @@ impl CustomTableStore {
                 }
                 if meta_ok {
                     if needs_cts1 {
-                        note_ct_sota_fast_path_hit();
+                        note_columnar_accel_hit();
                         state
                             .last_scan_cts1_meta_hits
                             .store(1, AtomicOrdering::Relaxed);
@@ -27891,7 +27991,7 @@ impl CustomTableStore {
             .map(|gc| col_idx_by_low[&gc.to_ascii_lowercase()])
             .collect();
 
-        // Zero-scan `.ctidx` pushdown for ungrouped `COUNT(*)` (`Q01–Q32`):
+        // Zero-scan `.ctidx` pushdown for ungrouped `COUNT(*)`:
         // - Tier-0 single-term / pure-text queries hit `count_matches` with 0 `.ctseg` reads!
         // - Hybrid queries (`ServiceName = ... AND hasToken(Body, ...) AND Timestamp BETWEEN ...`)
         //   intersect `.ctidx` `doc_ids` against ONLY residual columns on ONLY touched tiles
@@ -27924,7 +28024,7 @@ impl CustomTableStore {
                         let cnt = cplan.reader.count_matches(&cplan.query, None)?;
                         return Ok(Some((cnt, 0)));
                     }
-                    // V3 Breakthrough (Q31): 0-GET Tier-0 per-term facet histogram exact `COUNT(*)`
+                    // V3 Breakthrough: 0-GET Tier-0 per-term facet histogram exact `COUNT(*)`
                     // for `WHERE facet_col = 'literal' AND <single-term/hot-phrase text query>`!
                     if cplan.residual_preds.len() == 1
                         && let Some((fcol_id, val_opt)) = try_resolve_facet_eq_pred(
@@ -28124,12 +28224,12 @@ impl CustomTableStore {
 
         // Zero-Row-Scan Pre-Prefetch Fast Paths (run BEFORE `maybe_prefetch_segment_columns_for_scan`
         // so cold queries with `dict_entry_counts()` skip prefetching/reading BP128 row codes!):
-        // 1. Engine 2 (`Q20`): Single-column `LIKE` / `NOT LIKE` / `<> ''` ungrouped `COUNT(*)`.
+        // 1. Engine 2: Single-column `LIKE` / `NOT LIKE` / `<> ''` ungrouped `COUNT(*)`.
         if having.is_none()
             && count_star_only
             && !active_segs.is_empty()
             && !has_ctidx_pred
-            && let Some(total_count) = ct_topk_exact::try_execute_multi_seg_dict_counts_count_star(
+            && let Some(total_count) = columnar_topk::try_execute_multi_seg_dict_counts_count_star(
                 &active_segs,
                 eff_schema,
                 &pred_plan,
@@ -28152,13 +28252,13 @@ impl CustomTableStore {
             state
                 .last_scan_pgm_tiles_skipped
                 .store(0, AtomicOrdering::Relaxed);
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
                 return Ok(Some(vec![(
                 Vec::new(),
                 vec![JsonValue::Int(total_count as i64); aggs.len()],
             )]));
         }
-        // 2. Engine 1 (`Q33`, `Q34`, `Q12`): Exact Top-K Threshold Merge using `dict_entry_counts()`.
+        // 2. Engine 1: Exact Top-K Threshold Merge using `dict_entry_counts`.
         if having.is_none()
             && state.memtable.is_empty()
             && !active_segs.is_empty()
@@ -28167,8 +28267,8 @@ impl CustomTableStore {
             && aggs.len() == 1
             && matches!(aggs[0], CustomFastAgg::CountStar)
             && is_declared_str_like(&eff_schema.columns[group_col_indices[0]].col_type)
-            && ct_topk_exact::is_count_star_desc_topk(top_k)
-            && let Some((rows, pgm_sk)) = ct_topk_exact::try_execute_multi_seg_1str_topk_threshold(
+            && columnar_topk::is_count_star_desc_topk(top_k)
+            && let Some((rows, pgm_sk)) = columnar_topk::try_execute_multi_seg_1str_topk_threshold(
                 &active_segs,
                 eff_schema,
                 &pred_plan,
@@ -28193,10 +28293,10 @@ impl CustomTableStore {
             state
                 .last_scan_pgm_tiles_skipped
                 .store(pgm_sk, AtomicOrdering::Relaxed);
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
             return Ok(Some(rows));
         }
-        // 3. Pre-Prefetch Zero-Row-Scan `Q05`: Unfiltered `COUNT(DISTINCT str_col)` via
+        // 3. Pre-Prefetch Zero-Row-Scan Unfiltered `COUNT(DISTINCT str_col)` via
         //    header-only Compact V2 front-coded dictionary partial pread + 256-way parallel radix!
         if having.is_none()
             && state.memtable.is_empty()
@@ -28231,10 +28331,10 @@ impl CustomTableStore {
             state
                 .last_scan_pgm_tiles_skipped
                 .store(pgm_sk, AtomicOrdering::Relaxed);
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
             return Ok(Some(rows));
         }
-        // 4. Pre-Prefetch Zero-BP128 Step-1 `Q13`: `1-Str GROUP BY + COUNT(DISTINCT int)
+        // 4. Pre-Prefetch Zero-BP128 Step-1 `1-Str GROUP BY + COUNT(DISTINCT int)
         //    ORDER BY COUNT(DISTINCT) DESC LIMIT K` using header-only `dict_counts` in Step 1!
         if having.is_none()
             && state.memtable.is_empty()
@@ -28248,15 +28348,17 @@ impl CustomTableStore {
             && let Some(&dist_ci) = col_idx_by_low.get(&dist_name.to_ascii_lowercase())
             && is_declared_int_non_temporal(&eff_schema.columns[dist_ci].col_type)
             && let Some((rows, pgm_sk)) = try_execute_multi_seg_1str_count_distinct_int_upper_bound(
-                &active_segs,
-                eff_schema,
-                &pred_plan,
-                &load_col_indices,
-                group_col_indices[0],
-                dist_ci,
-                top_k,
-                kr.as_ref(),
-                Some(self.block_cache.as_ref()),
+                &MultiSegDistinctTopKPlan {
+                    active_segs: &active_segs,
+                    schema: eff_schema,
+                    pred_plan: &pred_plan,
+                    load_col_indices: &load_col_indices,
+                    group_col_idx: group_col_indices[0],
+                    dist_col_idx: dist_ci,
+                    top_k,
+                    key_ring: kr.as_ref(),
+                    block_cache: Some(self.block_cache.as_ref()),
+                },
             )?
         {
             state
@@ -28273,13 +28375,13 @@ impl CustomTableStore {
             state
                 .last_scan_pgm_tiles_skipped
                 .store(pgm_sk, AtomicOrdering::Relaxed);
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
             return Ok(Some(rows));
         }
 
         if !has_ctidx_pred && !active_segs.is_empty() && !load_col_indices.is_empty() {
             // Do not eagerly pre-read + inflate full `dict_sec` of a `V2_CHAR_LENS` string column
-            // when a 1-Int `AVG/SUM(length(str))` query (`Q27`) can answer cold from `lens_sec` + tail!
+            // when a 1-Int `AVG/SUM(length(str))` query can answer cold from `lens_sec` + tail!
             let skip_v2_len_str_ci: Option<usize> = if group_col_indices.len() == 1
                 && is_declared_int_non_temporal(&eff_schema.columns[group_col_indices[0]].col_type)
                 && !pred_plan.has_extra()
@@ -28329,11 +28431,11 @@ impl CustomTableStore {
             }
         }
 
-        // Dedicated JSONBench 1-Str Fast Lanes (work cleanly for BOTH 1-seg and N-seg with zero
+        // Dedicated JSON analytical 1-Str Fast Lanes (work cleanly for BOTH 1-seg and N-seg with zero
         // mutex contention!):
-        // - Q2: Low-card `1-Str GROUP BY` + `[CountStar?, CountDistinctCol(Str)]` (64-bit group
+        // -: Low-card `1-Str GROUP BY` + `[CountStar?, CountDistinctCol(Str)]` (64-bit group
         //   bitmask per distinct `did`, zero-hash atomic dedup for `DictStrFdbp` + 256-way radix!)
-        // - Q4/Q5: `1-Str GROUP BY` + `MIN/MAX(Int64)` on one column (256-way lock-free radix +
+        // -: `1-Str GROUP BY` + `MIN/MAX(Int64)` on one column (256-way lock-free radix +
         //   parallel per-partition Top-K extraction for BOTH `MIN ASC` and `MAX - MIN DESC`!)
         if having.is_none()
             && !active_segs.is_empty()
@@ -28430,7 +28532,7 @@ impl CustomTableStore {
                 )?
             {
                 record_stats(pgm_sk);
-                note_ct_sota_fast_path_hit();
+                note_columnar_accel_hit();
             return Ok(Some(rows));
             }
         }
@@ -28487,12 +28589,12 @@ impl CustomTableStore {
         // Wave-2 100M Scaling Engine (`active_segs.len() >= 2`, OR large single-segment `>= 1M` rows,
         // with empty memtable and no `.ctidx` text-index predicate):
         // Strictly skipped whenever any active segment carries a `.ctidx` text index with predicates
-        // so SearchBench `.ctidx` 0-GET Bitplane/Facet Sketches (`execute_segment_ctidx_agg`) ALWAYS win!
-        // 1. Q17 2-Phase Unordered Early Probe (`LIMIT <= 65_536`, 2 group cols with int col0, COUNT(*))
+        // so full-text `.ctidx` 0-GET Bitplane/Facet Sketches (`execute_segment_ctidx_agg`) ALWAYS win!
+        // 1. 2-Phase Unordered Early Probe (`LIMIT <= 65_536`, 2 group cols with int col0, COUNT(*))
         // 2. Unboxed Radix / Streaming Engine (Shapes A: 1-Int, B: 1-Str, C: 2-Int Inline, D: MultiIntStr)
         //    — ZERO boxed `Vec<CtCanonicalKey>` across segments, 1x RAM peak, parallel Top-K!
 
-        // Pushed-down numeric `HAVING` path (`TPC-H Q18`: `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`):
+        // Pushed-down numeric `HAVING` path (`relational `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`):
         // Evaluates `having` natively inside each parallel 1-Int radix partition / shard BEFORE
         // materializing `JsonValue`. Any unsupported shape returns `Ok(None)` cleanly!
         if let Some(hv) = having {
@@ -28529,7 +28631,7 @@ impl CustomTableStore {
             {
                 let count_star_1 = aggs.len() == 1 && matches!(aggs[0], CustomFastAgg::CountStar);
                 if count_star_1
-                    && let Some((rows, pgm_sk)) = execute_multi_seg_shape_a_1int(
+                    && let Some((rows, pgm_sk)) = execute_multi_seg_int1_group(
                         &active_segs,
                         eff_schema,
                         &pred_plan,
@@ -28547,7 +28649,7 @@ impl CustomTableStore {
                 if !aggs.is_empty()
                     && let Some(final_inline_kinds) =
                         classify_multi_seg_inline_aggs(aggs, eff_schema, &col_idx_by_low)
-                    && let Some((rows, pgm_sk)) = execute_multi_seg_shape_a2_1int_inline(
+                    && let Some((rows, pgm_sk)) = execute_multi_seg_int1_inline(
                         &active_segs,
                         eff_schema,
                         &pred_plan,
@@ -28596,7 +28698,7 @@ impl CustomTableStore {
                 }
             };
 
-            // 0. Multi-Segment Ungrouped `COUNT(DISTINCT col)` (`Q04` Int64 & `Q05` DictStr/Str)!
+            // 0. Multi-Segment Ungrouped `COUNT(DISTINCT col)` ( Int64 & DictStr/Str)!
             if group_col_indices.is_empty()
                 && aggs.len() == 1
                 && let CustomFastAgg::CountDistinctCol(ref dist_col) = aggs[0]
@@ -28633,7 +28735,7 @@ impl CustomTableStore {
                 }
             }
 
-            // 0b. Multi-Segment 32-Shard `COUNT(DISTINCT Int64)` GROUP BY (`Q08`, `Q09`, `Q10`, `Q13`)!
+            // 0b. Multi-Segment 32-Shard `COUNT(DISTINCT Int64)` GROUP BY!
             if group_col_indices.len() == 1 && !aggs.is_empty() {
                 let mut dist_pos: Option<(usize, usize)> = None;
                 let mut dist_count = 0usize;
@@ -28744,7 +28846,7 @@ impl CustomTableStore {
                 }
             }
 
-            // 0c. Multi-Segment 64-Way Lock-Free Radix `(Int, Str)` / `(Str, Int)` + `COUNT(DISTINCT Int64)` (`Q11`!)
+            // 0c. Multi-Segment 64-Way Lock-Free Radix `(Int, Str)` / `(Str, Int)` + `COUNT(DISTINCT Int64)`
             if group_col_indices.len() == 2
                 && aggs.len() == 1
                 && let CustomFastAgg::CountDistinctCol(ref dist_col) = aggs[0]
@@ -28808,7 +28910,7 @@ impl CustomTableStore {
                     Some(self.block_cache.as_ref()),
                 )?
             {
-                note_ct_sota_fast_path_hit();
+                note_columnar_accel_hit();
                 record_stats(pgm_sk);
                 return Ok(Some(rows));
             }
@@ -28820,7 +28922,7 @@ impl CustomTableStore {
                 && matches!(aggs[0], CustomFastAgg::CountStar)
                 && group_col_indices.len() == 2
                 && is_declared_int_non_temporal(&eff_schema.columns[group_col_indices[0]].col_type)
-                && let Some((rows, pgm_sk)) = try_multi_seg_q17_early_probe(
+                && let Some((rows, pgm_sk)) = try_multi_seg_unordered_limit_early_probe(
                     &active_segs,
                     eff_schema,
                     preds,
@@ -28843,7 +28945,7 @@ impl CustomTableStore {
             if count_star_1
                 && group_col_indices.len() == 1
                 && is_declared_int_non_temporal(&eff_schema.columns[group_col_indices[0]].col_type)
-                && let Some((rows, pgm_sk)) = execute_multi_seg_shape_a_1int(
+                && let Some((rows, pgm_sk)) = execute_multi_seg_int1_group(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -28859,7 +28961,7 @@ impl CustomTableStore {
                 return Ok(Some(rows));
             }
 
-            // Flat 18-core `(seg, tile)` 2-col low-card `FlatGroupedArithKernel` wave (e.g. TPC-H Q01!):
+            // Flat 18-core `(seg, tile)` 2-col low-card `FlatGroupedArithKernel` wave:
             // eliminates Phase-1 over-materialization AND Apple Silicon E-core stragglers on 2..17 segments!
             if !has_ctidx_pred
                 && should_use_flat_tile_multi_seg(&active_segs)
@@ -28904,14 +29006,14 @@ impl CustomTableStore {
                 return Ok(Some(rows));
             }
 
-            // Shape A2: 1-Int + `InlineNumAcc` (`Q27`: `CounterID, AVG(length(URL)), COUNT(*)`)!
+            // Shape A2: 1-Int + `InlineNumAcc` ( `tenant_id, AVG(length(URL)), COUNT(*)`)!
             if !has_ctidx_pred
                 && group_col_indices.len() == 1
                 && !aggs.is_empty()
                 && is_declared_int_non_temporal(&eff_schema.columns[group_col_indices[0]].col_type)
                 && let Some(final_inline_kinds) =
                     classify_multi_seg_inline_aggs(aggs, eff_schema, &col_idx_by_low)
-                && let Some((rows, pgm_sk)) = execute_multi_seg_shape_a2_1int_inline(
+                && let Some((rows, pgm_sk)) = execute_multi_seg_int1_inline(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -28933,7 +29035,7 @@ impl CustomTableStore {
             if count_star_1
                 && group_col_indices.len() == 1
                 && is_declared_str_like(&eff_schema.columns[group_col_indices[0]].col_type)
-                && let Some((rows, pgm_sk)) = execute_multi_seg_shape_b_1str(
+                && let Some((rows, pgm_sk)) = execute_multi_seg_str1_group(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -28950,14 +29052,14 @@ impl CustomTableStore {
                 return Ok(Some(rows));
             }
 
-            // Shape E (bare 1-Str + `InlineMixedAcc` including `MinStr`/`MaxStr`/`AvgByteLen`, e.g. `Q21`)!
+            // Shape E (bare 1-Str + `InlineMixedAcc` including `MinStr`/`MaxStr`/`AvgByteLen`)!
             if !has_ctidx_pred
                 && group_col_indices.len() == 1
                 && !aggs.is_empty()
                 && is_declared_str_like(&eff_schema.columns[group_col_indices[0]].col_type)
                 && let Some(final_mixed_kinds) =
                     classify_multi_seg_mixed_aggs(aggs, eff_schema, &col_idx_by_low)
-                && let Some((rows, pgm_sk)) = execute_multi_seg_shape_e_1str_mixed(
+                && let Some((rows, pgm_sk)) = execute_multi_seg_str1_mixed_group(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -28983,7 +29085,7 @@ impl CustomTableStore {
                 && is_declared_int_non_temporal(&eff_schema.columns[group_col_indices[1]].col_type)
                 && let Some(final_inline_kinds) =
                     classify_multi_seg_inline_aggs(aggs, eff_schema, &col_idx_by_low)
-                && let Some((rows, pgm_sk)) = execute_multi_seg_shape_c_2int_inline(
+                && let Some((rows, pgm_sk)) = execute_multi_seg_int2_group(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -29009,7 +29111,7 @@ impl CustomTableStore {
                     .collect();
                 if let Some((n_ints, n_strs, key_order)) =
                     classify_multi_seg_int_str_keys(&col_gkeys, eff_schema, &col_idx_by_low)
-                    && let Some((rows, pgm_sk)) = execute_multi_seg_shape_d_multi_int_str(
+                    && let Some((rows, pgm_sk)) = execute_multi_seg_multi_int_str(
                         &active_segs,
                         eff_schema,
                         &pred_plan,
@@ -29575,7 +29677,7 @@ impl CustomTableStore {
     }
 
     /// Same as [`Self::aggregate_columnar_fast_keys_topk`] with an optional simple numeric
-    /// `HAVING` pruning hint (`CtAggHaving`) applied BEFORE `JsonValue` materialization (`Q28`!).
+    /// `HAVING` pruning hint (`CtAggHaving`) applied BEFORE `JsonValue` materialization.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn aggregate_columnar_fast_keys_topk_with_having(
         &self,
@@ -29617,7 +29719,7 @@ impl CustomTableStore {
             return Ok(None);
         }
 
-        // Rewrite Pass 1 (`Q34`: `GROUP BY 1, URL`): strip constant group keys when >= 1
+        // Rewrite Pass 1 ( `GROUP BY 1, URL`): strip constant group keys when >= 1
         // non-constant key remains, execute the smaller group key set through our fastest path,
         // and splice the constants back into each output key tuple!
         if group_keys
@@ -29745,7 +29847,7 @@ impl CustomTableStore {
             return Ok(None);
         }
 
-        // Rewrite Pass 2 (`Q35`: `GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3`):
+        // Rewrite Pass 2 ( `GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3`):
         // When all group keys are `Column(c)` or `IntAddConst(c, delta)` on the SAME declared
         // integer column `c`, reduce to a 1-column `Mode 1IntHash` aggregation and expand keys!
         if group_keys.len() >= 2 {
@@ -30138,8 +30240,8 @@ impl CustomTableStore {
         let has_ctidx_pred =
             !preds.is_empty() && active_segs.iter().any(|s| !s.text_indexes.is_empty());
 
-        // Pre-Prefetch Zero-Row-Scan Fast Path (`Q28` & general `REGEXP_REPLACE`):
-        // Evaluates regex ONCE per unique dictionary entry using `dict_entry_counts()` (ZERO BP128
+        // Pre-Prefetch Zero-Row-Scan Fast Path ( & general `REGEXP_REPLACE`):
+        // Evaluates regex ONCE per unique dictionary entry using `dict_entry_counts` (zero BP128
         // prefetch/I/O) and merges with exact Pigeonhole / Fagin's TA threshold pruning!
         if !has_ctidx_pred
             && !active_segs.is_empty()
@@ -30148,7 +30250,7 @@ impl CustomTableStore {
             && matches!(group_keys[0], CustomGroupKey::RegexpReplace { .. })
             && !aggs.is_empty()
             && let Some((rows, pgm_sk)) =
-                ct_topk_exact::try_execute_multi_seg_regex_replace_dict_topk(
+                columnar_topk::try_execute_multi_seg_regex_replace_dict_topk(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -30175,7 +30277,7 @@ impl CustomTableStore {
             state
                 .last_scan_pgm_tiles_skipped
                 .store(pgm_sk, AtomicOrdering::Relaxed);
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
             return Ok(Some(rows));
         }
 
@@ -30190,7 +30292,7 @@ impl CustomTableStore {
             )?;
         }
 
-        // Dedicated L1 Flat Array Engine (JSONBench Q3):
+        // Dedicated L1 Flat Array Engine (JSON analytical):
         // `(DictStrFdbp, ExtractHour[Micro]) + COUNT(*)` -> flat `(dict_len + 1) * 25` L1 array
         // across all CPU cores (works for BOTH 1-seg and N-seg with zero hash overhead!).
         if having_hint.is_none()
@@ -30291,7 +30393,7 @@ impl CustomTableStore {
             return Ok(Some(rows));
         }
 
-        // Wave-2 unboxed radix / streaming engine for `keys_topk` (`Q18`, `Q28`, `Q39`,
+        // Wave-2 unboxed radix / streaming engine for `keys_topk` (
         // `REGEXP_REPLACE` / `CASE WHEN` across 2..N segments OR large single-segment `>= 1M` rows!).
         if (active_segs.len() >= 2
             || (active_segs.len() == 1 && total_active_rows_u64 >= 1_000_000))
@@ -30350,7 +30452,7 @@ impl CustomTableStore {
 
             if aggs.len() == 1 && matches!(aggs[0], CustomFastAgg::CountStar) {
                 if single_str_expr_key
-                    && let Some((rows, pgm_sk)) = execute_multi_seg_shape_b_1str(
+                    && let Some((rows, pgm_sk)) = execute_multi_seg_str1_group(
                         &active_segs,
                         eff_schema,
                         &pred_plan,
@@ -30369,7 +30471,7 @@ impl CustomTableStore {
 
                 if let Some((n_ints, n_strs, key_order)) =
                     classify_multi_seg_int_str_keys(group_keys, eff_schema, &col_idx_by_low)
-                    && let Some((rows, pgm_sk)) = execute_multi_seg_shape_d_multi_int_str(
+                    && let Some((rows, pgm_sk)) = execute_multi_seg_multi_int_str(
                         &active_segs,
                         eff_schema,
                         &pred_plan,
@@ -30389,13 +30491,13 @@ impl CustomTableStore {
                 }
             }
 
-            // Shape E: 1-Str expression (`Q28`: `REGEXP_REPLACE(Referer, ...)` + `AVG(length(Referer)),
+            // Shape E: 1-Str expression ( `REGEXP_REPLACE(Referer,...)` + `AVG(length(Referer)),
             // COUNT(*), MIN(Referer)`) across 32 unboxed `FlatArenaStrMap<usize>` + `InlineMixedAcc` shards!
             if single_str_expr_key
                 && !aggs.is_empty()
                 && let Some(final_mixed_kinds) =
                     classify_multi_seg_mixed_aggs(aggs, eff_schema, &col_idx_by_low)
-                && let Some((rows, pgm_sk)) = execute_multi_seg_shape_e_1str_mixed(
+                && let Some((rows, pgm_sk)) = execute_multi_seg_str1_mixed_group(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -30445,7 +30547,7 @@ impl CustomTableStore {
             return Ok(Some(rows));
         }
 
-        // Parallel 32-shard general merge for multi-segment `keys_topk` (`Q28`, `Q42`, etc.)!
+        // Parallel 32-shard general merge for multi-segment `keys_topk`!
         if active_segs.len() >= 2 && state.memtable.is_empty() {
             type ShardMap = CtFastHashMap<Vec<CtCanonicalKey>, Vec<CtGlobalAcc>>;
             let shards: Vec<Mutex<ShardMap>> = (0..MULTI_SEG_SHARDS)
@@ -31120,7 +31222,7 @@ impl CustomTableStore {
     }
 
     /// Parallel zero-`RowMap` exact corpus-wide Okapi BM25 Top-K search (`ORDER BY BM25_SCORE(col, q)
-    /// DESC LIMIT k`) over a custom table (SearchBench Q33–Q53):
+    /// DESC LIMIT k`) over a custom table:
     /// - Computes exact full-table `N`, `avgdl`, and `df(t)` (including expanded `prefix*` & `term~d`)
     /// - Evaluates pushed `preds` (`ServiceName`, `Timestamp BETWEEN`, `hasToken`, `matchPhrase`, etc.)
     /// - Sparse-materializes ONLY `needed_cols` ONLY for the final `<= limit` winning rows!
@@ -31702,7 +31804,7 @@ impl CustomTableStore {
     }
 
     /// Single-Pass 16-Way Radix-Partitioned Parallel Self-Join (`COUNT(DISTINCT a.<key_col>)`
-    /// where `FROM t a JOIN t b ON a.<key_col> = b.<key_col>`, SearchBench Q84–Q92):
+    /// where `FROM t a JOIN t b ON a.<key_col> = b.<key_col>`, full-text):
     /// - Reads `key_col` (`TraceId`) **AT MOST ONCE per segment** over ONLY `union_active_tiles`
     ///   (skipping all dead tiles across GCS with `< 75%` sparse Range-GETs!).
     /// - Overlaps remote Side A (`.ctidx`) and Side B (`ServiceName`) filtering in parallel.
@@ -32200,7 +32302,7 @@ impl CustomTableStore {
                 }
                 CtBlockView::Hex32Tiled(p) => {
                     // Native zero-allocation `u128` 2-pointer merge directly from `Hex32TileDecoded`
-                    // (ZERO ASCII formatting, ZERO `parse_hex32_lower_u128`, ZERO heap alloc!).
+                    // (zero ASCII formatting, ZERO `parse_hex32_lower_u128`, ZERO heap alloc!).
                     let v_tile_rows = p.tile_rows;
                     let mut cur_tile = usize::MAX;
                     let mut tile_dec = Hex32TileDecoded::new();
@@ -33089,7 +33191,7 @@ impl CustomTableStore {
     /// v1.12.0 Streaming Fact-Table Join Probe API: streams filtered `.ctseg` tiles directly to
     /// `probe_fn` in parallel inside [`ScopedWorkerPool`] with 2-phase late materialization,
     /// per-tile PGM/FDBP/trigram pruning, and bounded L2-resident per-worker scratch buffers —
-    /// NEVER materializing a full copy of a multi-million-row fact table (e.g. TPC-H `lineitem`)!
+    /// NEVER materializing a full copy of a multi-million-row fact table (e.g. relational `lineitem`)!
     ///
     /// Returns `Ok(true)` if the table was streamed completely, or `Ok(false)` if the caller
     /// should fall back to the general scan path (e.g. `ReplacingMergeTree` pending `FINAL`
@@ -35683,7 +35785,6 @@ impl CustomTableStore {
     /// Crash-safe durable row updates across memtable + `.ctseg` segments
     /// (`ALTER TABLE <table> UPDATE ... WHERE` / `UPDATE <table> SET ... WHERE`).
     /// Rewrites mutated segments atomically via `.ctseg` + `manifest.json` + WAL reset.
-    #[allow(clippy::too_many_arguments)]
     pub fn update_where<F, P>(
         &self,
         table: &str,
@@ -35708,7 +35809,7 @@ impl CustomTableStore {
     }
 
     /// Evaluate a fallible predicate and mutator across every row BEFORE committing any manifest
-    /// or segment swap so runtime evaluation errors fail closed with zero rows modified (`TRA-181`).
+    /// or segment swap so runtime evaluation errors fail closed with zero rows modified.
     pub fn update_where_fallible<F, P>(
         &self,
         table: &str,
@@ -36028,7 +36129,7 @@ impl CustomTableStore {
 
     /// Evaluate a fallible predicate over every row BEFORE replacing/deleting any data so
     /// runtime evaluation errors (e.g. invalid regex patterns from column values) fail closed
-    /// with zero rows modified (`TRA-12`).
+    /// with zero rows modified.
     pub fn delete_where_fallible(
         &self,
         table: &str,
@@ -36161,7 +36262,7 @@ impl CustomTableStore {
     }
 
     /// Refuse `op` on `table` while it is held unavailable because its catalog entry failed to
-    /// load (`TRA-40`), so the operation cannot touch the table's preserved on-disk files.
+    /// load, so the operation cannot touch the table's preserved on-disk files.
     pub(crate) fn ensure_not_unavailable(&self, table: &str, op: &str) -> Result<()> {
         if let Ok(unavail) = self.corrupt_unavailable_tables.read()
             && let Some((reason, _)) = unavail.get(&table.to_ascii_lowercase())
@@ -36192,7 +36293,7 @@ impl CustomTableStore {
     }
 
     /// Refuse a whole-store operation (`op`) while any custom table is held unavailable
-    /// because its catalog entry failed to load (`TRA-40`).
+    /// because its catalog entry failed to load.
     ///
     /// An unavailable table is not in `self.tables`, so a Multi-Raft snapshot built now would
     /// silently leave it out of the authoritative reset header (followers then delete it), and
@@ -37456,7 +37557,7 @@ impl CustomTableStore {
         // the concatenated rows are not already monotonically sorted by `order_by`, compute a
         // parallel sort permutation `perm: Vec<u32>` so the compacted `.ctseg` achieves optimal
         // `PgmIndex` indexing on integer keys AND tight per-32k-tile `FDBP` `(min_rank, max_rank)`
-        // zone-map pruning on string/date keys (e.g. `l_shipdate` in TPC-H Q06/Q14/Q03/Q12)!
+        // zone-map pruning on string/date keys (e.g. `l_shipdate` in relational)!
         enum CompactSortKeyCol {
             Int {
                 vals: Vec<i64>,
@@ -38861,7 +38962,6 @@ impl CustomTableStore {
     // =========================================================================
 
     /// Add a skipping `INDEX` definition to `table`, persisting a catalog delta.
-    #[allow(clippy::too_many_arguments)]
     pub fn add_index(
         &self,
         table: &str,
@@ -39041,7 +39141,6 @@ impl CustomTableStore {
     }
 
     /// Add a `PROJECTION` definition to `table`, persisting a catalog delta.
-    #[allow(clippy::too_many_arguments)]
     pub fn add_projection(
         &self,
         table: &str,
@@ -40278,7 +40377,7 @@ impl CustomTableStore {
             type ImportedSchemaState = (CustomTableSchema, u64, Vec<(String, usize)>);
             let mut new_schemas: Vec<ImportedSchemaState> = Vec::new();
             // Every exporter writes the `schemas` array, empty when no table is left. A reset
-            // without it is malformed and must not wipe the local catalog (`TRA-199`).
+            // without it is malformed and must not wipe the local catalog.
             let arr = parsed
                 .get("schemas")
                 .and_then(|x| x.as_array())
@@ -41294,7 +41393,7 @@ impl CustomTableStore {
     /// or re-check the moves.
     ///
     /// The deltas are folded by [`Self::fold_catalog`] under the DDL gate, not under the
-    /// whole-store `Registry::write` (`TRA-283`), so a long OPTIMIZE or scan of one table does
+    /// whole-store `Registry::write`, so a long OPTIMIZE or scan of one table does
     /// not hold this checkpoint, and every lookup queued behind it, until it ends.
     fn maybe_checkpoint_catalog(&self) -> Result<()> {
         let threshold = (self.tables.approx_len().max(64)) as u64;
@@ -41304,7 +41403,7 @@ impl CustomTableStore {
         self.fold_catalog(true)
     }
 
-    /// Fold the pending `.ddl` catalog records into `catalog.json` (`TRA-283`) with
+    /// Fold the pending `.ddl` catalog records into `catalog.json` with
     /// [`super::catalog_log::CatalogLog::fold`], which rebuilds the root from the current
     /// `catalog.json` and the records with the rules open uses, publishes `catalog_seq`, then
     /// removes only the records it folded. Reopening after a fold gives the same tables as
@@ -41350,7 +41449,7 @@ impl CustomTableStore {
     }
 
     /// [`Self::maybe_checkpoint_catalog`] after a statement whose catalog delta is already
-    /// durable (`TRA-286`). Outside replicated apply a checkpoint error is returned. During
+    /// durable. Outside replicated apply a checkpoint error is returned. During
     /// replicated or Multi-Raft log apply it is only logged: the committed entry's result must
     /// not depend on this local compaction step, and the pending deltas are checkpointed later.
     fn checkpoint_catalog_after_delta(&self) -> Result<()> {
@@ -41592,7 +41691,7 @@ fn normalize_mutated_row(
     if !schema.allow_extra_columns {
         row.retain(|k, _| declared_names.contains(k));
     }
-    // TRA-308 / TRA-238: a value this UPDATE writes gets the same checks as an insert
+    // a value this UPDATE writes gets the same checks as an insert
     // (undecodable `Array`/`Tuple`/`Map` text, vector dimensions). Values the mutation left
     // unchanged keep the read-time coercion, so rows stored by older builds can still be
     // updated, and a committed Raft entry keeps the legacy coercion when applied so every
@@ -41854,8 +41953,6 @@ fn parse_ctidx_seg_id_from_filename(name: &str) -> Option<u64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CtTextIndexSpec {
     pub col_id: u32,
-    #[allow(dead_code)]
-    pub col_name: String,
     pub build_positions: bool,
 }
 
@@ -42200,7 +42297,6 @@ fn text_index_spec_for_def(
 
     Some(CtTextIndexSpec {
         col_id: col.col_id,
-        col_name: col.name.clone(),
         build_positions,
     })
 }
@@ -43252,6 +43348,72 @@ fn try_parse_ctseg_pgm_bytes(
     })
 }
 
+/// Fold flushed `ZoneMapRange::UInt` bounds and memtable cells for an unsigned custom-table column
+/// into a single `i128` accumulator so the `MIN`/`MAX` metadata fast path is independent of flush
+/// boundaries for results up to `i64::MAX`. Returns `None` when the result exceeds `i64::MAX` (or
+/// on unexpected cell/zone-map shapes) so the legacy metadata arm handles it.
+fn exact_uint_minmax_from_meta(
+    state: &TableState,
+    cid: u32,
+    col_name: &str,
+    want_max: bool,
+) -> Option<JsonValue> {
+    let mut best: Option<i128> = None;
+    let mut fold = |v: i128| {
+        best = Some(match best {
+            None => v,
+            Some(cur) => {
+                if want_max {
+                    cur.max(v)
+                } else {
+                    cur.min(v)
+                }
+            }
+        });
+    };
+    for seg in &state.segments {
+        if seg.row_count == 0 {
+            continue;
+        }
+        let Some(ent) = seg.cols_by_id.get(&cid) else {
+            continue;
+        };
+        if ent.non_null_count == 0 {
+            continue;
+        }
+        match ent.zone_map.as_ref() {
+            Some(ZoneMapRange::UInt { min, max }) => {
+                fold(i128::from(if want_max { *max } else { *min }));
+            }
+            _ => return None,
+        }
+    }
+    for row in &state.memtable {
+        match row.data.get(col_name) {
+            None | Some(JsonValue::Null) => {}
+            Some(JsonValue::Int(v)) => {
+                if *v < 0 {
+                    return None;
+                }
+                fold(i128::from(*v));
+            }
+            Some(JsonValue::UInt(u)) => {
+                fold(i128::from(*u));
+            }
+            Some(JsonValue::String(s)) => {
+                let u = s.parse::<u64>().ok()?;
+                fold(i128::from(u));
+            }
+            _ => return None,
+        }
+    }
+    match best {
+        None => Some(JsonValue::Null),
+        Some(v) if v <= i128::from(i64::MAX) => Some(JsonValue::Int(v as i64)),
+        Some(_) => None,
+    }
+}
+
 fn check_state_healthy(state: &TableState) -> Result<()> {
     if state.corrupt_segments.is_empty() {
         return Ok(());
@@ -43323,7 +43485,8 @@ fn open_local_segment_metas(
     Ok(out)
 }
 
-#[allow(dead_code, clippy::type_complexity)]
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
 fn load_table_segments(
     table_dir: &Path,
     schema: &CustomTableSchema,
@@ -43383,7 +43546,7 @@ fn load_table_segments_with_wal(
         ));
     }
     // Verify directory readability up front so `chmod 000` / `EACCES` on `custom_tables/<table>/`
-    // fails closed immediately instead of being swallowed (`TRA-40`)!
+    // fails closed immediately instead of being swallowed!
     let dir_entries: Vec<fs::DirEntry> = fs::read_dir(table_dir)?
         .collect::<std::io::Result<Vec<_>>>()?;
     // Sweep orphan `*.ctidx.tmp.*` / `*.ctb.tmp.*` files and any leftover rename staging token after a crash.
@@ -43399,7 +43562,7 @@ fn load_table_segments_with_wal(
     }
     let mut corrupt_segments = Vec::new();
     let mpath = manifest_path_in(table_dir);
-    // Fail closed on manifest corruption or I/O errors (`TRA-40`): never silently quarantine.
+    // Fail closed on manifest corruption or I/O errors: never silently quarantine.
     let manifest = if path_exists_checked(&mpath)? {
         Some(read_table_manifest(&mpath, table_name, key_ring)?)
     } else {
@@ -44875,7 +45038,7 @@ mod local_segment_open_tests {
 /// Decode the bytes of `catalog.json` as open reads them: an AEAD envelope needs the master
 /// key and decrypts under `ct:catalog:v1`, a plaintext catalog is refused while a master key
 /// is configured (no downgrade), and the result must be UTF-8 JSON. Used by open and by the
-/// catalog fold (`TRA-283`), so both read the root under the same rules.
+/// catalog fold, so both read the root under the same rules.
 fn decode_catalog_root(
     catalog_path: &Path,
     raw_bytes: &[u8],
@@ -49309,13 +49472,6 @@ pub fn dict_bytes_year_lut(dict: &[&[u8]]) -> Option<Vec<i32>> {
     Some(out)
 }
 
-/// Precompute a `dict_code -> calendar_year (i32)` lookup table directly on a [`ParsedDictStrFdbp`]
-/// dictionary so `EXTRACT(YEAR FROM date_col)` executes as a 1-cycle array lookup per row!
-#[allow(dead_code)]
-pub(crate) fn dict_fdbp_year_lut(d: &ParsedDictStrFdbp<'_>) -> Option<Vec<i32>> {
-    dict_bytes_year_lut(&d.dict)
-}
-
 impl<'a> ParsedDictStrFdbp<'a> {
     fn parse(body: &'a [u8], row_count: usize) -> Result<Self> {
         let (parsed, _) = Self::parse_impl(body, row_count, false)?;
@@ -49596,8 +49752,8 @@ impl<'a> ParsedDictStrFdbp<'a> {
     }
 
     /// Flat contiguous SIMD substring scan over `raw_body` for `ContainsCs { needle, r1, r2 }`
-    /// across coalesced candidate trigram chunks (`Q21`/`Q22`/`Q23`!).
-    /// Rejects cross-entry & 4-byte length-prefix matches with 100% mathematical exactness and
+    /// across coalesced candidate trigram chunks.
+    /// Rejects cross-entry & 4-byte length-prefix matches with mathematical exactness and
     /// deduplicates multiple hits within the same dictionary entry.
     pub(super) fn for_each_contains_cs_in_chunk_mask<F>(
         &self,
@@ -49996,7 +50152,7 @@ impl<'a> ParsedFdbpIdsOnly<'a> {
     }
 
     /// Sparse zero-dict-alloc evaluation of `col <> ''` on candidate per-tile offsets
-    /// (`Q24`/`Q26`!). Uses O(1) `code0_is_empty` + `tile_minmax` pruning BEFORE even
+    /// . Uses O(1) `code0_is_empty` + `tile_minmax` pruning BEFORE even
     /// parsing `Bp128View`, and unpacks only the touched 128-row blocks!
     fn eval_sparse_not_empty_tiles(
         &self,
@@ -50112,8 +50268,8 @@ impl<'a> ParsedFdbpIdsOnly<'a> {
         Ok(Some(out_sels))
     }
 
-    /// Zero-`Vec<&[u8]>`-alloc sparse lookup of `<= 32` rows' byte slices (`Q26` tie-breaking
-    /// & `Q24`/`Q26` Phase-3 row materialization!).
+    /// Zero-`Vec<&[u8]>`-alloc sparse lookup of `<= 32` rows' byte slices ( tie-breaking
+    /// & Phase-3 row materialization!).
     fn lookup_rows(&self, rows: &[usize]) -> Result<Vec<Option<&'a [u8]>>> {
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -53966,7 +54122,7 @@ fn try_build_int_bloom_from_i64_slice(
         return None;
     }
     let rows = vals.len();
-    // Stage 1: ultra-fast 512-element strided sample check (~5 µs) to bail out early on
+    // Stage 1: fast 512-element strided sample check (~5 µs) to bail out early on
     // low-cardinality columns with wide min..max span (e.g. two sentinel values far apart).
     let step = (rows / 512).max(1);
     let mut sample_set: CtFastHashSet<i64> = HashSet::with_hasher(CtBuildHasher::default());
@@ -54191,7 +54347,6 @@ fn encode_ctseg_ctb_bytes(
     Some(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_ctseg_ctb_sidecar(
     seg_path: &Path,
     table_name: &str,
@@ -54563,7 +54718,6 @@ fn segment_int_bloom_may_match_pred(
 /// same column skip rules as segment pruning (FINAL outside `order_by`, cleared after the segment
 /// was written, type changed), skips encrypted and temporal columns, and keeps the tile alive for
 /// column comparisons, LIKE, text and anything else it cannot decide.
-#[allow(clippy::too_many_arguments)]
 fn tile_may_match_ct_preds(
     seg: &CtsegMeta,
     idx: &CtsegTileStats,
@@ -57698,6 +57852,7 @@ impl<'a> NdjsonCursor<'a> {
         match self.peek() {
             Some(b'-' | b'0'..=b'9') => {
                 let (slice, _) = self.scan_json_number().map_err(CtValParseErr::Syntax)?;
+                // SAFETY: `scan_json_number` accepts only ASCII digits, `-`, `+`, `.`, `e`, and `E`.
                 let s = unsafe { std::str::from_utf8_unchecked(slice) };
                 let f = s.parse::<f64>().map_err(|_| CtValParseErr::Fallback)?;
                 let out = if is_f32 { (f as f32) as f64 } else { f };
@@ -58400,7 +58555,11 @@ fn encode_parsed_chunks_to_ctseg_blocks(
                     }
                 } else if want_str_zm {
                     min_s.zip(max_s).map(|(lo, hi)| ZoneMapRange::Str {
+                        // SAFETY: `lo` comes from `CtTypedColBuf::Str::data`, which only stores
+                        // validated UTF-8 slices from `insert_json_each_row_columnar`.
                         min: unsafe { std::str::from_utf8_unchecked(lo) }.to_string(),
+                        // SAFETY: `hi` comes from `CtTypedColBuf::Str::data`, which only stores
+                        // validated UTF-8 slices from `insert_json_each_row_columnar`.
                         max: unsafe { std::str::from_utf8_unchecked(hi) }.to_string(),
                     })
                 } else {
@@ -59348,7 +59507,7 @@ fn segment_may_match_ct_preds(
     true
 }
 
-/// Returns `true` ONLY when EVERY SINGLE ROW in `seg` is 100% mathematically guaranteed to
+/// Returns `true` ONLY when EVERY SINGLE ROW in `seg` is soundly guaranteed to
 /// satisfy `pred` via `seg`'s column zone map + non-null count.
 ///
 /// Used to drop interior-window predicates (e.g., `Timestamp BETWEEN ...` on interior segments)
@@ -59415,8 +59574,6 @@ fn segment_satisfies_pred_universally(
 
 struct SegCtidxPlan {
     col_id: u32,
-    #[allow(dead_code)]
-    col_idx: usize,
     reader: Arc<crate::storage::ct_text_index::CtTextIndexReader>,
     minute_ts_col_id: Option<u32>,
     query: crate::storage::ct_text_index::CtTextQuery,
@@ -59469,7 +59626,7 @@ fn lower_single_text_pred_to_ctidx(
     }
 }
 
-/// Exact combinatorial check: detects symmetric `k`-of-`n` combinations (e.g., SearchBench Q09/Q42:
+/// Exact combinatorial check: detects symmetric `k`-of-`n` combinations (e.g., full-text
 /// all `C(4, 2) = 6` pairs of `hasAllTokens(Body, [t_i, t_j])`) and folds them into
 /// `CtTextQuery::MinShouldMatch { terms, min_match: k }`.
 fn try_fold_min_should_match_ctidx(
@@ -59745,8 +59902,8 @@ fn extract_substr_ci_guard_lits(
 /// returns `Ok(true)` ONLY when EVERY document in `reader` matching `query` is 100% guaranteed
 /// to contain at least one lowercased substring `lit` in `lits` inside `lower(col)`.
 ///
-/// Eliminates redundant ClickHouse `position(lower(Body), '...') > 0` pigeonhole guards (SearchBench
-/// Q16–Q27, Q58–Q59, Q74, Q82, Q87, Q92) while preserving 100% exactness on adversarial
+/// Eliminates redundant ClickHouse `position(lower(Body), '...') > 0` pigeonhole guards (full-text
+/// ) while preserving 100% exactness on adversarial
 /// Damerau-Levenshtein boundary transpositions (e.g., `"conncetion"` keeps the guard!).
 fn ctidx_query_implies_substr_disjunction(
     reader: &crate::storage::ct_text_index::CtTextIndexReader,
@@ -59939,7 +60096,6 @@ fn extract_seg_ctidx_plan(
 
         return Ok(Some(SegCtidxPlan {
             col_id,
-            col_idx,
             reader: Arc::clone(&tidx.reader),
             minute_ts_col_id: tidx.minute_ts_col_id,
             query,
@@ -60126,7 +60282,7 @@ fn filter_doc_ids_to_tile_sels_with_residual(
 
 /// Lazy-reader + parallel-control variant of [`filter_doc_ids_to_tile_sels_with_residual`]:
 /// avoids `seg.open_reader()` on hot cache hits and lets outer parallel segment workers pass
-/// `allow_parallel = false` to eliminate nested `run_scoped_map` overhead (`Q24`/`Q26`!).
+/// `allow_parallel = false` to eliminate nested `run_scoped_map` overhead.
 #[allow(clippy::too_many_arguments)]
 fn filter_doc_ids_to_tile_sels_with_residual_ex(
     file_opt: &mut Option<CtsegReader>,
@@ -60275,7 +60431,7 @@ fn filter_doc_ids_to_tile_sels_with_residual_impl(
 
     // V4.1 Micro-Fix 4: Zero-alloc sparse `NotEqStr("")` on lex-sorted `COL_ENC_DICT_STR_FDBP`
     // with `flags & 0x08` (`dict_bytes_len` header) — skips 100K-entry dict alloc, 1M-row BP128
-    // validation, and 100K `dict_ok` loop on `Q24`/`Q26`!
+    // validation, and 100K `dict_ok` loop on
     if res_plan.col_cmps.is_empty()
         && res_plan.or_groups.is_empty()
         && res_plan.groups.len() == 1
@@ -60459,7 +60615,7 @@ enum CtStrKeyVisit<'a> {
 
 /// Sparse-decode ONLY tiles of `key_cid` touched by strictly-ascending `surviving` rows and
 /// invoke `on_key` with `Bytes` for general strings or `Hex32(u128)` directly for native
-/// `COL_ENC_HEX32_TILED` 128-bit lowercase hex keys (ZERO ASCII formatting, ZERO hex parsing!).
+/// `COL_ENC_HEX32_TILED` 128-bit lowercase hex keys (zero ASCII formatting, ZERO hex parsing!).
 /// Returns `Ok(false)` if the column block cannot be viewed as a typed string block.
 #[allow(clippy::too_many_arguments)]
 fn visit_segment_surviving_str_col_keys<F: FnMut(CtStrKeyVisit<'_>)>(
@@ -61188,7 +61344,6 @@ impl<'a> CtBlockView<'a> {
     /// Cached zero-copy block parser: on hit in `block_cache.parsed_shards`, reconstructs
     /// `Int64Bp128` / `DictStrFdbp` views in O(1) without repeating CRC32C or BP128 block-table
     /// decoding. On miss (or any uncacheable/modified block), runs full validated parsing!
-    #[allow(clippy::too_many_arguments)]
     fn parse_cached(
         raw: &'a [u8],
         row_count: usize,
@@ -63758,7 +63913,7 @@ impl<'a> CompiledLike<'a> {
 }
 
 // =============================================================================
-// SearchBench ASCII Alphanumeric Tokenizer, Proximity, Damerau-Levenshtein & BM25
+// full-text ASCII Alphanumeric Tokenizer, Proximity, Damerau-Levenshtein & BM25
 // =============================================================================
 
 /// Extract maximal ASCII alphanumeric `[A-Za-z0-9]+` token slices from `bytes`.
@@ -64633,6 +64788,7 @@ impl CompiledTextPred {
                     re.is_match(s)
                 } else {
                     let lower: Vec<u8> = run.iter().map(u8::to_ascii_lowercase).collect();
+                    // SAFETY: every byte in `run` is ASCII alphanumeric, so `lower` is valid ASCII/UTF-8.
                     let s = unsafe { std::str::from_utf8_unchecked(&lower) };
                     re.is_match(s)
                 }
@@ -67264,7 +67420,6 @@ fn compare_raw_scalar_col_cmp_outcome(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn read_ctseg_single_raw_block(
     file: &mut CtsegReader,
     meta: &CtsegMeta,
@@ -67663,7 +67818,7 @@ fn execute_prefetch_block_jobs(
         }
     }
 
-    // LPT scheduling: start largest blocks first so 16-core cold I/O has no tail stragglers.
+    // LPT scheduling: start largest blocks first so Parallel cold I/O has no tail stragglers.
     jobs.sort_unstable_by_key(|j| {
         std::cmp::Reverse(j.entry.uncompressed_len.max(j.entry.compressed_len))
     });
@@ -67762,7 +67917,6 @@ fn execute_prefetch_block_jobs(
 /// `CtBlockCache` AND returning all fetched blocks) and with `block_cache = None` (returning all
 /// fetched blocks directly). Strictly enforces TDE master-key checks and `NamedKey` non-cacheability.
 #[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
 fn prefetch_segment_columns_parallel(
     segs: &[&CtsegMeta],
     col_ids: &[u32],
@@ -67863,7 +68017,6 @@ fn trigram_filter_for_col(pred_plan: Option<&CompiledCtPlan<'_>>, col_idx: usize
 /// cores while strictly respecting `CtBlockCache`'s decoded-tile budget and PGM/trigram pruning.
 ///
 /// Returns the number of cold tiles decompressed and inserted into `CtBlockCache`.
-#[allow(clippy::too_many_arguments)]
 fn prefetch_tiled_str_tiles_parallel(
     segs: &[&CtsegMeta],
     col_indices: &[usize],
@@ -68075,13 +68228,12 @@ fn pred_plan_has_selective_text_filter(pred_plan: &CompiledCtPlan<'_>) -> bool {
 
 /// Top-level pre-scan cold I/O accelerator invoked before segment worker loops:
 /// - Eliminates `IN_SCOPED_POOL_WORKER` serialization when `active_segs.len() < ct_worker_count()`
-///   (e.g. PGM/zone-map pruned `Q36–Q42`) by issuing `POSIX_FADV_WILLNEED` + parallel
+///   (e.g. PGM/zone-map pruned) by issuing `POSIX_FADV_WILLNEED` + parallel
 ///   `(seg_idx, col_id)` `pread`/CRC32C/decode/cache-population across all CPU cores, followed by
 ///   parallel multi-tile Zstd decompression for cold `TiledZstdStr` / `ZDF3` columns.
 /// - For full-width cold multi-column scans (`active_segs.len() >= ct_worker_count()` and
 ///   `col_ids.len() >= 2`), pipelines `POSIX_FADV_WILLNEED` (or parallel prefetch when small
 ///   enough to fit comfortably in cache) across all cold local segments up front.
-#[allow(clippy::too_many_arguments)]
 fn maybe_prefetch_segment_columns_for_scan(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
@@ -71877,7 +72029,7 @@ impl<'a> BoundTilePlan<'a> {
     /// Segment-aware binding: skips predicate groups universally satisfied by `seg`'s zone map
     /// (e.g. `EventDate >= '2013-07-01' AND EventDate <= '2013-07-31'`!) AND sorts point-equality
     /// predicates by descending zone-map span so ultra-selective 64-bit `URLHash`/`RefererHash`
-    /// runs BEFORE low-cardinality `CounterID`/`IsRefresh`/`DontCountHits`!
+    /// runs BEFORE low-cardinality `tenant_id`/`IsRefresh`/`skip_flag`!
     fn bind_for_seg(
         plan: &'a CompiledCtPlan<'a>,
         col_idx_to_view: &CtFastHashMap<usize, usize>,
@@ -74277,7 +74429,7 @@ fn eval_bound_plan_on_tile<'a>(
                         let ls = &lc_buf[off_base..off_base + wlen];
                         let rs = &rc_buf[off_base..off_base + wlen];
                         if m.count_ones() >= 12 && wlen == 64 {
-                            // Branchless 64-lane superscalar evaluation (ZERO mispredicts on Q04/Q12/Q21!)
+                            // Branchless 64-lane superscalar evaluation (ZERO mispredicts on)
                             match drm.op {
                                 DictRankOp::GeThresh => {
                                     for bit in 0..64 {
@@ -74711,7 +74863,7 @@ fn filter_segment_surviving_rows_plan(
 
     // Fix 2A: Universal Zone-Map Tautology Pruning for ALL queries (not only `.ctidx`!).
     // Drop any predicate `p` guaranteed true for EVERY row in `seg` via zone maps + non-null count
-    // (e.g., `Timestamp BETWEEN ...` on interior segments in Q81/Q73/Q68–Q75 -> 0 bytes of
+    // (e.g., `Timestamp BETWEEN...` on interior segments in -> 0 bytes of
     // `Timestamp` read during filtering!).
     let pruned_preds_owned: Option<Vec<CtColPred>>;
     let pruned_plan_owned: Option<CompiledCtPlan<'_>>;
@@ -74852,8 +75004,8 @@ fn filter_segment_surviving_rows_plan(
     }
 
     // Zero-`.ctseg`-GET `.ctidx` Run Table fast path for non-text equality predicates
-    // (e.g., `ServiceName = 'payment'` on self-join Side B `Q84–Q92`, or `ServiceName = 'cart'`
-    // on Recent `Q73`/`Q81`!). When all predicates resolve in RAM, returns surviving rows with
+    // (e.g., `ServiceName = 'payment'` on self-join Side B, or `ServiceName = 'cart'`
+    // on Recent). When all predicates resolve in RAM, returns surviving rows with
     // 0 `.ctseg` GETs; when a single contiguous run narrows remaining predicates (e.g., boundary
     // `Timestamp`), tightens the tile window without reading `ServiceName` from `.ctseg`!
     let mut run_rem_preds_owned: Option<Vec<CtColPred>> = None;
@@ -75839,7 +75991,7 @@ fn read_segment_rows_selected_ctx(
             None
         };
 
-        // Parallel wide-row column extraction (`Q23`: `SELECT *` across 105 ClickBench columns!):
+        // Parallel wide-row column extraction ( `SELECT *` across 105 columnar columns!):
         // when >= 8 columns are materialized, decode and extract across `ct_worker_count()` cores!
         let mut json_cols: HashMap<u32, (Vec<JsonValue>, bool)> =
             HashMap::with_capacity(cols_to_decode.len());
@@ -77136,20 +77288,20 @@ thread_local! {
 }
 
 thread_local! {
-    static CT_SOTA_FAST_PATH_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static COLUMNAR_ACCEL_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Record that a columnar SOTA fast path engaged on the current thread (used by parity tests to
+/// Record that a columnar accelerated fast path engaged on the current thread (used by parity tests to
 /// verify non-vacuous fast-path execution and replicated-apply stand-down).
 #[inline]
-pub(crate) fn note_ct_sota_fast_path_hit() {
-    CT_SOTA_FAST_PATH_HITS.with(|c| c.set(c.get().saturating_add(1)));
+pub(crate) fn note_columnar_accel_hit() {
+    COLUMNAR_ACCEL_HITS.with(|c| c.set(c.get().saturating_add(1)));
 }
 
-/// Return the cumulative count of columnar SOTA fast-path engagements on the current thread.
+/// Return the cumulative count of columnar accelerated fast-path engagements on the current thread.
 #[inline]
-pub fn ct_sota_fast_path_hits() -> u64 {
-    CT_SOTA_FAST_PATH_HITS.with(|c| c.get())
+pub fn columnar_accel_hits() -> u64 {
+    COLUMNAR_ACCEL_HITS.with(|c| c.get())
 }
 
 thread_local! {
@@ -77936,7 +78088,7 @@ pub struct CtAggOrderKey {
 }
 
 /// Pushed-down Top-K descriptor (`ORDER BY ... LIMIT k`) avoiding full group materialization
-/// on high-cardinality aggregations (`Q14`, `Q15`).
+/// on high-cardinality aggregations.
 #[derive(Debug, Clone)]
 pub struct CtAggTopK {
     pub limit: usize,
@@ -77945,7 +78097,7 @@ pub struct CtAggTopK {
 
 /// Pushed-down derived span Top-K hint for `MAX(col) - MIN(col)` /
 /// `date_diff('milliseconds', min(fromUnixTimestamp64Micro(col)), max(fromUnixTimestamp64Micro(col)))`
-/// (`JSONBench Q5`), enabling per-radix-partition Top-K extraction before `JsonValue` allocation!
+/// (`JSON analytical), enabling per-radix-partition Top-K extraction before `JsonValue` allocation!
 #[derive(Debug, Clone, Copy)]
 pub struct CtAggSpanTopK {
     pub limit: usize,
@@ -77985,7 +78137,7 @@ impl CtHavingCmpOp {
 }
 
 /// Pushed-down numeric `HAVING <agg_idx> <op> <rhs>` filter / pruning hint evaluated inside each
-/// parallel radix partition / shard BEFORE `JsonValue` materialization (`TPC-H Q18`, `ClickBench Q28`).
+/// parallel radix partition / shard BEFORE `JsonValue` materialization.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CtAggHaving {
     pub agg_idx: usize,
@@ -79963,7 +80115,7 @@ fn can_skip_count_topk(
 
 /// O(N + k log k) bounded Top-K accumulator that uses L1-hot `insert_topk_sorted` for small
 /// `limit <= 128` and amortized `select_nth_unstable_by` at `2 * limit` for large limits
-/// (e.g. ClickBench `Q38`/`Q41` `OFFSET 10000 LIMIT 10`).
+/// (e.g. columnar `OFFSET 10000 LIMIT 10`).
 #[inline]
 fn push_topk_auto<T, F>(top: &mut Vec<T>, limit: usize, item: T, cmp: &F)
 where
@@ -80645,8 +80797,8 @@ where
     Ok(())
 }
 
-/// Shared flat-array grouped aggregation engine used by BOTH Mode 1Flat (`Q07..Q12, Q17, Q18`)
-/// and Mode 2Flat (`Q13, Q19, TPC-H Q01`).
+/// Shared flat-array grouped aggregation engine used by BOTH Mode 1Flat (..)
+/// and Mode 2Flat.
 ///
 /// Includes **Disjoint-Key Partitioned `COUNT(DISTINCT Int64)`**: when `finalize_direct` and a
 /// single `COUNT(DISTINCT int_col)` aggregate is present alongside `nslots <= 2048`, Phase 1
@@ -80931,7 +81083,7 @@ fn alp_max_abs_i128(a: &AlpF64View<'_>) -> i128 {
 }
 
 /// Validates whether two `Float64Alp` columns support exact overflow-free `i128` product summation
-/// (`SUM(a * b)` in TPC-H Q06!). Returns `Some((net_div_exp, fits_i64_block_128))`.
+/// (`SUM(a * b)` in relational). Returns `Some((net_div_exp, fits_i64_block_128))`.
 #[inline]
 fn alp_mul_int_params(pa: &ParsedFloat64Alp<'_>, pb: &ParsedFloat64Alp<'_>) -> Option<(i32, bool)> {
     if pa.null_bm.is_some()
@@ -80958,7 +81110,7 @@ fn alp_mul_int_params(pa: &ParsedFloat64Alp<'_>, pb: &ParsedFloat64Alp<'_>) -> O
 }
 
 #[derive(Clone, Copy)]
-struct Q01FusedSpec {
+struct FlatArithFusedSpec {
     c_qty: usize,
     c_ep: usize,
     c_disc: usize,
@@ -80970,11 +81122,11 @@ struct Q01FusedSpec {
     a_chg: usize,
 }
 
-/// Prevalidated compressed-domain ALP integer specification for TPC-H Q01 (`qty`, `ep`, `disc`,
-/// `tax`): executes all 5 Q01 sums (`qty`, `ep`, `disc`, `ep*(1-disc)`, `ep*(1-disc)*(1+tax)`) in
+/// Prevalidated compressed-domain ALP integer specification for relational (`qty`, `ep`, `disc`,
+/// `tax`): executes all 5 sums (`qty`, `ep`, `disc`, `ep*(1-disc)`, `ep*(1-disc)*(1+tax)`) in
 /// pure `i64`/`i128` integer arithmetic inside 128-row blocks and scales ONCE per tile!
 #[derive(Clone, Copy)]
-struct Q01AlpIntSpec {
+struct FlatArithAlpIntSpec {
     v_qty: usize,
     v_ep: usize,
     v_disc: usize,
@@ -80989,16 +81141,16 @@ struct Q01AlpIntSpec {
     all_exception_free: bool,
 }
 
-impl Q01AlpIntSpec {
+impl FlatArithAlpIntSpec {
     fn try_compile(
         views: &[CtBlockView<'_>],
         f64_col_views: &[usize],
-        q01: Q01FusedSpec,
+        full_scan_agg: FlatArithFusedSpec,
     ) -> Option<Self> {
-        let v_qty = *f64_col_views.get(q01.c_qty)?;
-        let v_ep = *f64_col_views.get(q01.c_ep)?;
-        let v_disc = *f64_col_views.get(q01.c_disc)?;
-        let v_tax = *f64_col_views.get(q01.c_tax)?;
+        let v_qty = *f64_col_views.get(full_scan_agg.c_qty)?;
+        let v_ep = *f64_col_views.get(full_scan_agg.c_ep)?;
+        let v_disc = *f64_col_views.get(full_scan_agg.c_disc)?;
+        let v_tax = *f64_col_views.get(full_scan_agg.c_tax)?;
         let (
             CtBlockView::Float64Alp(pq),
             CtBlockView::Float64Alp(pe),
@@ -81103,7 +81255,7 @@ impl Q01AlpIntSpec {
 }
 
 /// Fused Structure-of-Arrays (SoA) L1-resident grouped arithmetic kernel for low-cardinality
-/// (`nslots <= 64`) grouped aggregations (e.g., TPC-H Q01).
+/// (`nslots <= 64`) grouped aggregations.
 ///
 /// Deduplicates shared columns (`l_quantity`, `l_extendedprice`, `l_discount`, `l_tax`), shares
 /// `(sum, count)` accumulators across `SUM(x)`/`AVG(x)`/`COUNT(x)`, CSE-fuses
@@ -81118,7 +81270,7 @@ struct FlatGroupedArithKernel {
     f64_steps: Vec<FlatF64Step>,
     i128_acc_cols: Vec<usize>,
     bindings: Vec<FlatAggBinding>,
-    q01_fast: Option<Q01FusedSpec>,
+    full_scan_agg_fast: Option<FlatArithFusedSpec>,
 }
 
 impl FlatGroupedArithKernel {
@@ -81386,8 +81538,8 @@ impl FlatGroupedArithKernel {
             }
         }
 
-        // Detect exact TPC-H Q01 4-column, 5-sum fused shape for the single-pass branchless loop!
-        let q01_fast = if i128_acc_cols.is_empty()
+        // Detect exact relational 4-column, 5-sum fused shape for the single-pass branchless loop!
+        let full_scan_agg_fast = if i128_acc_cols.is_empty()
             && f64_col_views.len() == 4
             && f64_accs.len() == 5
             && f64_steps.len() == 4
@@ -81421,7 +81573,7 @@ impl FlatGroupedArithKernel {
                     .copied();
                 if let (Some(a_ep), Some(a_disc), Some((c_qty, a_qty))) = (a_ep, a_disc, qty_pair)
                 {
-                    Some(Q01FusedSpec {
+                    Some(FlatArithFusedSpec {
                         c_qty,
                         c_ep,
                         c_disc,
@@ -81450,7 +81602,7 @@ impl FlatGroupedArithKernel {
             f64_steps,
             i128_acc_cols,
             bindings,
-            q01_fast,
+            full_scan_agg_fast,
         })
     }
 
@@ -81480,9 +81632,9 @@ impl FlatGroupedArithKernel {
         let n_i128_accs = self.n_i128_accs;
         let f64_len = n_f64_accs * nslots;
         let i128_len = n_i128_accs * nslots;
-        let q01_alp_spec = self
-            .q01_fast
-            .and_then(|q01| Q01AlpIntSpec::try_compile(views, &self.f64_col_views, q01));
+        let full_scan_agg_alp_spec = self
+            .full_scan_agg_fast
+            .and_then(|full_scan_agg| FlatArithAlpIntSpec::try_compile(views, &self.f64_col_views, full_scan_agg));
         let next_tile = AtomicUsize::new(0);
         let next_ref = &next_tile;
 
@@ -81506,10 +81658,10 @@ impl FlatGroupedArithKernel {
             let mut f64_valid: Vec<u128> = vec![0u128; n_f64_cols];
             let mut i64_vals: Vec<[i64; 128]> = vec![[0i64; 128]; n_i64_cols];
             let mut i64_valid: Vec<u128> = vec![0u128; n_i64_cols];
-            let mut q01_iq = [0i64; 128];
-            let mut q01_ie = [0i64; 128];
-            let mut q01_id = [0i64; 128];
-            let mut q01_it = [0i64; 128];
+            let mut full_scan_agg_iq = [0i64; 128];
+            let mut full_scan_agg_ie = [0i64; 128];
+            let mut full_scan_agg_id = [0i64; 128];
+            let mut full_scan_agg_it = [0i64; 128];
             let mut tile_q01_i128 = [[0i128; 64]; 5];
 
             loop {
@@ -81584,8 +81736,8 @@ impl FlatGroupedArithKernel {
                     }
 
                     let is_dense_128 = m0 == u64::MAX && m1 == u64::MAX && chunk_len == 128;
-                    // Breakthrough 4: ALP Integerized Q01 kernel (ZERO scvtf, ZERO per-row fdiv!).
-                    if let (Some(q01), Some(aspec)) = (self.q01_fast, q01_alp_spec)
+                    // Breakthrough 4: ALP Integerized kernel (ZERO scvtf, ZERO per-row fdiv!).
+                    if let (Some(full_scan_agg), Some(aspec)) = (self.full_scan_agg_fast, full_scan_agg_alp_spec)
                         && chunk_start.is_multiple_of(128)
                         && aspec.block_exception_free(views, chunk_start >> 7)
                     {
@@ -81601,10 +81753,10 @@ impl FlatGroupedArithKernel {
                             &views[aspec.v_disc],
                             &views[aspec.v_tax],
                         ) {
-                            let _ = pq.alp.unpack_block_ints(blk, &mut q01_iq);
-                            let _ = pe.alp.unpack_block_ints(blk, &mut q01_ie);
-                            let _ = pd.alp.unpack_block_ints(blk, &mut q01_id);
-                            let _ = pt.alp.unpack_block_ints(blk, &mut q01_it);
+                            let _ = pq.alp.unpack_block_ints(blk, &mut full_scan_agg_iq);
+                            let _ = pe.alp.unpack_block_ints(blk, &mut full_scan_agg_ie);
+                            let _ = pd.alp.unpack_block_ints(blk, &mut full_scan_agg_id);
+                            let _ = pt.alp.unpack_block_ints(blk, &mut full_scan_agg_it);
                             let unit_disc = aspec.unit_disc;
                             let unit_tax = aspec.unit_tax;
                             let mut c_qty = [0i64; 64];
@@ -81616,15 +81768,15 @@ impl FlatGroupedArithKernel {
                             if is_dense_128 {
                                 for li in 0..128 {
                                     let s = slot_buf[li];
-                                    let ep = q01_ie[li];
-                                    let dc = q01_id[li];
+                                    let ep = full_scan_agg_ie[li];
+                                    let dc = full_scan_agg_id[li];
                                     let dp = ep * (unit_disc - dc);
                                     c_cnt[s] += 1;
-                                    c_qty[s] += q01_iq[li];
+                                    c_qty[s] += full_scan_agg_iq[li];
                                     c_ep[s] += ep;
                                     c_disc[s] += dc;
                                     c_dp[s] += dp;
-                                    c_chg[s] += dp * (unit_tax + q01_it[li]);
+                                    c_chg[s] += dp * (unit_tax + full_scan_agg_it[li]);
                                 }
                             } else {
                                 let mut b0 = m0;
@@ -81632,37 +81784,37 @@ impl FlatGroupedArithKernel {
                                     let li = b0.trailing_zeros() as usize;
                                     b0 &= b0 - 1;
                                     let s = slot_buf[li];
-                                    let ep = q01_ie[li];
-                                    let dc = q01_id[li];
+                                    let ep = full_scan_agg_ie[li];
+                                    let dc = full_scan_agg_id[li];
                                     let dp = ep * (unit_disc - dc);
                                     c_cnt[s] += 1;
-                                    c_qty[s] += q01_iq[li];
+                                    c_qty[s] += full_scan_agg_iq[li];
                                     c_ep[s] += ep;
                                     c_disc[s] += dc;
                                     c_dp[s] += dp;
-                                    c_chg[s] += dp * (unit_tax + q01_it[li]);
+                                    c_chg[s] += dp * (unit_tax + full_scan_agg_it[li]);
                                 }
                                 let mut b1 = m1;
                                 while b1 != 0 {
                                     let li = 64 + b1.trailing_zeros() as usize;
                                     b1 &= b1 - 1;
                                     let s = slot_buf[li];
-                                    let ep = q01_ie[li];
-                                    let dc = q01_id[li];
+                                    let ep = full_scan_agg_ie[li];
+                                    let dc = full_scan_agg_id[li];
                                     let dp = ep * (unit_disc - dc);
                                     c_cnt[s] += 1;
-                                    c_qty[s] += q01_iq[li];
+                                    c_qty[s] += full_scan_agg_iq[li];
                                     c_ep[s] += ep;
                                     c_disc[s] += dc;
                                     c_dp[s] += dp;
-                                    c_chg[s] += dp * (unit_tax + q01_it[li]);
+                                    c_chg[s] += dp * (unit_tax + full_scan_agg_it[li]);
                                 }
                             }
-                            let b_qty = q01.a_qty * nslots;
-                            let b_ep = q01.a_ep * nslots;
-                            let b_disc = q01.a_disc * nslots;
-                            let b_dp = q01.a_dp * nslots;
-                            let b_chg = q01.a_chg * nslots;
+                            let b_qty = full_scan_agg.a_qty * nslots;
+                            let b_ep = full_scan_agg.a_ep * nslots;
+                            let b_disc = full_scan_agg.a_disc * nslots;
+                            let b_dp = full_scan_agg.a_dp * nslots;
+                            let b_chg = full_scan_agg.a_chg * nslots;
                             for s in 0..nslots {
                                 let n = c_cnt[s];
                                 if n != 0 {
@@ -81712,12 +81864,12 @@ impl FlatGroupedArithKernel {
                         all_non_null &= vm == full_valid;
                     }
 
-                    if all_non_null && let Some(q01) = self.q01_fast {
-                        // Ultra-tight single-pass branchless Q01 kernel!
-                        let v_qty = &f64_vals[q01.c_qty];
-                        let v_ep = &f64_vals[q01.c_ep];
-                        let v_disc = &f64_vals[q01.c_disc];
-                        let v_tax = &f64_vals[q01.c_tax];
+                    if all_non_null && let Some(full_scan_agg) = self.full_scan_agg_fast {
+                        // Ultra-tight single-pass branchless kernel!
+                        let v_qty = &f64_vals[full_scan_agg.c_qty];
+                        let v_ep = &f64_vals[full_scan_agg.c_ep];
+                        let v_disc = &f64_vals[full_scan_agg.c_disc];
+                        let v_tax = &f64_vals[full_scan_agg.c_tax];
                         let mut c_qty = [0.0f64; 64];
                         let mut c_ep = [0.0f64; 64];
                         let mut c_disc = [0.0f64; 64];
@@ -81769,11 +81921,11 @@ impl FlatGroupedArithKernel {
                                 c_chg[s] += dp * (1.0 + v_tax[li]);
                             }
                         }
-                        let b_qty = q01.a_qty * nslots;
-                        let b_ep = q01.a_ep * nslots;
-                        let b_disc = q01.a_disc * nslots;
-                        let b_dp = q01.a_dp * nslots;
-                        let b_chg = q01.a_chg * nslots;
+                        let b_qty = full_scan_agg.a_qty * nslots;
+                        let b_ep = full_scan_agg.a_ep * nslots;
+                        let b_disc = full_scan_agg.a_disc * nslots;
+                        let b_dp = full_scan_agg.a_dp * nslots;
+                        let b_chg = full_scan_agg.a_chg * nslots;
                         for s in 0..nslots {
                             let n = c_cnt[s];
                             if n != 0 {
@@ -82087,15 +82239,15 @@ impl FlatGroupedArithKernel {
                     w = w_end;
                 }
 
-                // Scale any ALP-integerized Q01 tile totals ONCE per tile into `tile_f64_sums`.
+                // Scale any ALP-integerized tile totals ONCE per tile into `tile_f64_sums`.
                 if tile_used_q01_i128
-                    && let (Some(q01), Some(aspec)) = (self.q01_fast, q01_alp_spec)
+                    && let (Some(full_scan_agg), Some(aspec)) = (self.full_scan_agg_fast, full_scan_agg_alp_spec)
                 {
-                    let b_qty = q01.a_qty * nslots;
-                    let b_ep = q01.a_ep * nslots;
-                    let b_disc = q01.a_disc * nslots;
-                    let b_dp = q01.a_dp * nslots;
-                    let b_chg = q01.a_chg * nslots;
+                    let b_qty = full_scan_agg.a_qty * nslots;
+                    let b_ep = full_scan_agg.a_ep * nslots;
+                    let b_disc = full_scan_agg.a_disc * nslots;
+                    let b_dp = full_scan_agg.a_dp * nslots;
+                    let b_chg = full_scan_agg.a_chg * nslots;
                     for s in 0..nslots {
                         if tile_q01_i128[0][s] != 0
                             || tile_q01_i128[1][s] != 0
@@ -82289,7 +82441,7 @@ where
         let make_ref = &make_non_dist_accs;
         let slot_ref = &slot_fn;
 
-        // Specialization 1: Bounded Zone-Map L1/L2 Bitset (Q08/Q09/Q10/Q12/Q19)!
+        // Specialization 1: Bounded Zone-Map L1/L2 Bitset!
         let dist_zm = seg
             .cols_by_id
             .get(&schema.columns[active_col_indices[dv]].col_id)
@@ -82559,7 +82711,7 @@ where
         return Ok((merged_slots, Some((di, distinct_totals))));
     }
 
-    // Fused SoA `FlatGroupedArithKernel` (`nslots <= 64`, e.g., TPC-H Q01!):
+    // Fused SoA `FlatGroupedArithKernel` (`nslots <= 64`, e.g., relational):
     // Zero per-row AST traversal, zero `TileAcc` enum dispatch, deduplicated column unpacks,
     // shared `SUM`/`AVG`/`COUNT` accumulators, CSE `ep * (1 - disc)` reuse, and 3-level tree summation!
     if let Some(kernel) =
@@ -82579,7 +82731,7 @@ where
     }
 
     // L1-chunked 128-row vectorized fast path for numeric/arithmetic flat-array GROUP BY over
-    // compressed `Float64Alp` / `Int64Bp128` / `DictStrFdbp` columns (e.g. TPC-H Q01!):
+    // compressed `Float64Alp` / `Int64Bp128` / `DictStrFdbp` columns:
     // bulk-unpacks each group key & numeric operand ONCE per 128-row L1 chunk instead of calling
     // per-row `AlpF64Col::get(row)` / `Bp128View::get(row)` millions of times!
     let mut chunk_ref_views: Vec<usize> = Vec::new();
@@ -83285,7 +83437,7 @@ where
     Ok((merged_slots, None))
 }
 
-/// Zero-`Body`-I/O `.ctidx`-driven per-segment aggregation (`Q54–Q60, Q66–Q67`, plus general
+/// Zero-`Body`-I/O `.ctidx`-driven per-segment aggregation (plus general
 /// filtered grouped/ungrouped aggs over `.ctidx` selection vectors).
 #[allow(clippy::too_many_arguments)]
 fn execute_segment_ctidx_agg(
@@ -83404,7 +83556,7 @@ fn execute_segment_ctidx_agg(
         return Ok(Some(format_count_star(cnt)));
     }
 
-    // V3 Breakthrough (Q31): 0-GET Tier-0 per-term facet histogram exact `COUNT(*)` for
+    // V3 Breakthrough: 0-GET Tier-0 per-term facet histogram exact `COUNT(*)` for
     // `WHERE facet_col = 'literal' AND <single-term/hot-phrase text query>`: 0 `.ctseg` GETs
     // AND 0 `.ctidx` GETs!
     if count_star_only
@@ -83451,7 +83603,7 @@ fn execute_segment_ctidx_agg(
     }
 
     // Invention #3: Serve exact 0-GET Tier-0 per-term facet histograms for single-column
-    // low-cardinality `GROUP BY col` + `COUNT(*)` with no residual predicates (e.g., Q55,
+    // low-cardinality `GROUP BY col` + `COUNT(*)` with no residual predicates (
     // mined 2-term hot bigrams, single-term wildcards): 0 `.ctseg` GETs AND 0 `.ctidx` GETs!
     if cplan.residual_preds.is_empty() && group_col_indices.len() == 1 && all_count_star {
         let gcol = &schema.columns[group_col_indices[0]];
@@ -83465,9 +83617,9 @@ fn execute_segment_ctidx_agg(
         }
     }
 
-    // Invention #5 (V3): Zero-`.ctseg`-GET 1D & 2D Bitplane Facet Sketch `GROUP BY` + `COUNT(*)`
-    // over `.ctidx` postings (with optional in-RAM Run Table `row_ranges` for `Q66`!):
-    // crushes `Q54, Q56, Q57, Q58, Q59, Q60, Q66, Q67` with 0 `.ctseg` GETs!
+    // Invention #5: Zero-`.ctseg`-GET 1D & 2D Bitplane Facet Sketch `GROUP BY` + `COUNT(*)`
+    // over `.ctidx` postings (with optional in-RAM Run Table `row_ranges` for):
+    // crushes with 0 `.ctseg` GETs!
     if eff_residual_preds.is_empty()
         && all_count_star
         && matches!(group_col_indices.len(), 1 | 2)
@@ -83697,7 +83849,7 @@ fn execute_segment_ctidx_agg(
     let worker_budget = max_workers.unwrap_or_else(ct_worker_count).max(1);
 
     // Fix 3C: Zero-allocation direct `doc_ids` counting for 1- or 2-column `DictStr`/`DictStrFdbp`
-    // GROUP BY + COUNT(*) when there are no residual predicates (`Q54–Q60, Q67`): skips allocating
+    // GROUP BY + COUNT(*) when there are no residual predicates: skips allocating
     // and scattering `488 × Vec<u16>` tile selection vectors completely!
     let mut file_opt: Option<CtsegReader> = None;
     if res_plan_opt.is_none()
@@ -84124,7 +84276,7 @@ fn execute_segment_ctidx_agg(
         1
     };
 
-    // Ultra-fast flat dict-code counting for 1-column DictStr GROUP BY + COUNT(*) (Q54–Q60, Q66)!
+    // Fast flat dict-code counting for 1-column DictStr GROUP BY + COUNT(*)!
     if all_count_star
         && group_view_indices.len() == 1
         && let Some(dict) = views[group_view_indices[0]].dict_entries()
@@ -84208,7 +84360,7 @@ fn execute_segment_ctidx_agg(
         }
     }
 
-    // Ultra-fast flat 2D dict-code counting for 2-column DictStr GROUP BY + COUNT(*) (Q67)!
+    // Fast flat 2D dict-code counting for 2-column DictStr GROUP BY + COUNT(*)!
     if all_count_star
         && group_view_indices.len() == 2
         && let (Some(d0), Some(d1)) = (
@@ -85202,9 +85354,9 @@ fn execute_segment_vectorized_agg(
             && let Some(&vidx) = col_idx_to_view.get(&pred_ci)
             && let CtBlockView::DictStrFdbp(ref d) = views[vidx]
             && let Some(dict_pred) =
-                ct_topk_exact::classify_single_col_dict_pred(pred_plan, pred_ci)
+                columnar_topk::classify_single_col_dict_pred(pred_plan, pred_ci)
             && let Some(cnt) =
-                ct_topk_exact::count_star_dict_fdbp_single_col(d, row_count, &dict_pred)
+                columnar_topk::count_star_dict_fdbp_single_col(d, row_count, &dict_pred)
         {
             if finalize_direct {
                 return Ok(Some(SegmentAggOut::FinalRows(vec![(
@@ -85617,7 +85769,7 @@ fn execute_segment_vectorized_agg(
     }
 
     // O(1) Fast path: Unfiltered ungrouped `COUNT(*)` / `COUNT(col)` / `COUNT(DISTINCT DictStr)`
-    // AND O(1) `MIN`/`MAX` on `DictStrFdbp` (lex-sorted `d.dict[0]` / `d.dict[last]`, ClickBench Q6!),
+    // AND O(1) `MIN`/`MAX` on `DictStrFdbp` (lex-sorted `d.dict[0]` / `d.dict[last]`, columnar !),
     // `DictStr`, or zone-map-backed `Int64`/`Float64`/`String` blocks (including temporal columns!).
     if bound_pred.is_empty()
         && pgm_row_window.is_none()
@@ -86031,13 +86183,13 @@ fn execute_segment_vectorized_agg(
             .collect()
     };
 
-    // Mode 0: Ungrouped parallel aggregation (Q02, Q03, Q05, Q06, TPC-H Q06, etc.)
+    // Mode 0: Ungrouped parallel aggregation
     if group_view_indices.is_empty() {
         // v1.12.0+ Vectorized 128-Row L1 Arithmetic Agg Fast Path:
         // Unpacks 128-row stack buffers directly from BP128/ALP/raw numeric views and runs 4-way
         // unrolled SIMD-friendly accumulators for `CountStar`, `CountCol`, exact `i128` `SumCol`,
-        // `AvgCol`, deduplicated linear-affine `SumAddConst`/`AvgAddConst` (ClickBench `Q29`:
-        // 90x `SUM(ResolutionWidth + 0..89)` evaluated in ONE single column pass via exact
+        // `AvgCol`, deduplicated linear-affine `SumAddConst`/`AvgAddConst` (columnar
+        // 90x `SUM(width + 0..89)` evaluated in ONE single column pass via exact
         // `SUM(col) + c * COUNT(col)`!), `SumExpr(Mul(a, b))`, `SumExpr(Mul(a, Sub(1, b)))`,
         // and `SumExpr(Mul(Mul(a, Sub(1, b)), Add(1, c)))`.
         #[derive(Clone, Copy)]
@@ -86230,8 +86382,8 @@ fn execute_segment_vectorized_agg(
             .collect();
 
         if let Some(vops) = vec_ops {
-            // Deduplicate underlying column passes so 90x `SUM(ResolutionWidth + 0..89)` (Q29)
-            // scans `ResolutionWidth` ONCE instead of 90 times!
+            // Deduplicate underlying column passes so 90x `SUM(width + 0..89)`
+            // scans `width` ONCE instead of 90 times!
             let mut base_ops: Vec<BaseVecOp> = Vec::with_capacity(vops.len());
             let mut op_to_base: Vec<usize> = Vec::with_capacity(vops.len());
             for &op in &vops {
@@ -86383,12 +86535,12 @@ fn execute_segment_vectorized_agg(
                                             accs[ai].int_sum += s;
                                             accs[ai].count += c;
                                         } else {
-                                            // V4 Fix 7 (`Q02` & `Q03`):
-                                            // 1. O(1) constant BP128 block sum (0 unpack on `AdvEngineID`!).
+                                            // V4 Fix 7:
+                                            // 1. O(1) constant BP128 block sum (0 unpack on `category_id`!).
                                             // 2. Bounded-magnitude `i64` NEON `add.2d` block sum (`|v| <= i64::MAX / 128`),
                                             //    widening to `i128` ONCE per 128-row block.
                                             // 3. Exact full-64-bit split `(hi: i64, lo: u64)` NEON `add.2d` block sum
-                                            //    for arbitrary 64-bit `UserID` (`Q03`), widening to `i128` ONCE!
+                                            //    for arbitrary 64-bit `UserID`, widening to `i128` ONCE!
                                             const SAFE_I64_BLOCK_BOUND: i64 = i64::MAX / 128;
                                             let mut done_bp = false;
                                             if let CtBlockView::Int64Bp128(p) = &views_ref[v]
@@ -86768,7 +86920,7 @@ fn execute_segment_vectorized_agg(
                                 }
                                 BaseVecOp::SumMul(va, vb) => {
                                     accs[ai].has_float = true;
-                                    // Breakthrough 4: ALP Integerized sparse `SUM(a * b)` (TPC-H Q06!):
+                                    // Breakthrough 4: ALP Integerized sparse `SUM(a * b)`:
                                     // Avoids `scvtf`/`fdiv` completely and uses O(1) `get_int` when
                                     // `<= 4` surviving rows hit a 128-row block!
                                     if blk_row_start.is_multiple_of(128)
@@ -87427,7 +87579,7 @@ fn execute_segment_vectorized_agg(
     }
 
     // Mode 1Flat, Mode 1DictHash, Mode 1IntHash & Mode 1StrArenaHash: Single GROUP BY column.
-    // Hash/Arena paths work WITH OR WITHOUT `pgm_row_window` (`Q36`, `Q37`, `Q38`, etc.)!
+    // Hash/Arena paths work WITH OR WITHOUT `pgm_row_window`!
     if group_view_indices.len() == 1 {
         let gv = group_view_indices[0];
         let gci = group_col_indices[0];
@@ -87454,7 +87606,7 @@ fn execute_segment_vectorized_agg(
             let views_ref = &views;
             let pred_ref = &bound_pred;
 
-            // Sub-path 1Dict-A: Pure `CountStar` (`Q13` `SearchPhrase, COUNT(*)`) — zero `Vec<TileAcc>` allocs + Top-K!
+            // Sub-path 1Dict-A: Pure `CountStar` ( `query_text, COUNT(*)`) — zero `Vec<TileAcc>` allocs + Top-K!
             if bound_aggs.len() == 1 && matches!(bound_aggs[0], BoundAggOp::CountStar) {
                 type DictCountPartial = (Vec<CtFastHashMap<u32, u64>>, u64);
                 let partials: Vec<DictCountPartial> = if workers >= 2 {
@@ -87700,7 +87852,7 @@ fn execute_segment_vectorized_agg(
             }
 
             // Sub-path 1Dict-B: Disjoint `(code, uid)` `FlatPairSet` `COUNT(DISTINCT Int64)`
-            // (`Q11`, `Q14`: ZERO per-group `HashSet`s, ZERO merges, zero skew!).
+            // ( ZERO per-group `HashSet`s, ZERO merges, zero skew!).
             if finalize_direct
                 && workers >= 2
                 && bound_aggs.len() == 1
@@ -88185,7 +88337,7 @@ fn execute_segment_vectorized_agg(
             }
         }
 
-        // Mode 1IntHash: Single unbounded `Int64`/`Int64Bp128` GROUP BY (`UserID`/`RegionID` in ClickBench Q9/Q10/Q14/Q35)
+        // Mode 1IntHash: Single unbounded `Int64`/`Int64Bp128` GROUP BY (`UserID`/`RegionID` in columnar /)
         // with radix-partitioned linear scatter -> parallel FlatIntCountMap / FlatPairSet + pushed-down Top-K!
         if views[gv].is_int_col() {
             let gv_null_bm = views[gv].null_bitmap();
@@ -88457,7 +88609,7 @@ fn execute_segment_vectorized_agg(
             }
 
             // Sub-path 1Int-B: Disjoint `(gkey, uid)` `FlatPairSet` `COUNT(DISTINCT Int64)`
-            // (`Q9` single-agg & `Q10` multi-agg: ZERO per-group `HashSet`s, ZERO skew, ZERO merges!).
+            // ( single-agg & multi-agg: ZERO per-group `HashSet`s, ZERO skew, ZERO merges!).
             let mut single_int_dist: Option<(usize, usize)> = None;
             let mut dist_cnt = 0usize;
             for (ai, op) in bound_aggs.iter().enumerate() {
@@ -88482,7 +88634,7 @@ fn execute_segment_vectorized_agg(
                 let dv_has_nulls = views[dv].null_bitmap().is_some();
                 let est_per_bucket = (row_count / (workers * p_parts * 2)).saturating_add(64);
                 if bound_aggs.len() == 1 {
-                    // Pure `GROUP BY int_col` + `COUNT(DISTINCT int_col)` (`Q9`)!
+                    // Pure `GROUP BY int_col` + `COUNT(DISTINCT int_col)` !
                     type IntPairScatter = (
                         Vec<Vec<(i64, i64)>>,
                         Vec<i64>,
@@ -88662,7 +88814,7 @@ fn execute_segment_vectorized_agg(
                     }
                     return Ok(Some(SegmentAggOut::FinalRows(rows)));
                 } else {
-                    // Multi-agg `GROUP BY int_col` with 1 `COUNT(DISTINCT int_col)` (`Q10`)!
+                    // Multi-agg `GROUP BY int_col` with 1 `COUNT(DISTINCT int_col)`!
                     let baggs_ref = &bound_aggs;
                     let make_other_accs = || -> Vec<TileAcc> {
                         baggs_ref
@@ -89042,8 +89194,8 @@ fn execute_segment_vectorized_agg(
             }
         }
 
-        // Mode 1StrArenaHash: Single non-dict String (`URL`/`Title`/`Referer` in ClickBench
-        // `Q33`, `Q34`, `Q36`, `Q37`, `Q38`, `Q21`, `Q22`!) using a contiguous per-partition byte
+        // Mode 1StrArenaHash: Single non-dict String (`URL`/`Title`/`Referer` in columnar
+        // ) using a contiguous per-partition byte
         // arena (`FlatArenaStrMap`) — ZERO per-group heap `Vec<u8>` allocations + parallel 16-way
         // merge + zero-`String`-alloc Top-K (`limit <= 65_536`)! Works WITH OR WITHOUT PGM window!
         if matches!(
@@ -89064,7 +89216,7 @@ fn execute_segment_vectorized_agg(
             let views_ref = &views;
             let pred_ref = &bound_pred;
 
-            // Sub-path 1Str-A: Pure `CountStar` (`Q33`, `Q34`, `Q36`, `Q37`, `Q38`)!
+            // Sub-path 1Str-A: Pure `CountStar`!
             if bound_aggs.len() == 1 && matches!(bound_aggs[0], BoundAggOp::CountStar) {
                 type StrCountPartial = (Vec<FlatArenaStrMap<u64>>, u64);
                 let ov_ref = &arena_overflow;
@@ -89645,8 +89797,8 @@ fn execute_segment_vectorized_agg(
     }
 
     // Mode 2Flat, Mode 2PackedHash & Mode 2PairInline: Two GROUP BY columns!
-    // Covers TPC-H Q01 `(l_returnflag, l_linestatus)`, ClickBench Q13 `(SearchEngineID, SearchPhrase)`,
-    // ClickBench Q15/Q17 `(UserID, SearchPhrase)`, Q19 `(OS, UserAgent)`, Q30/Q31/Q32, Q40/Q41!
+    // Covers relational `(l_returnflag, l_linestatus)`, columnar ``,
+    // columnar `(UserID, query_text)` `(OS, UserAgent)`
     // PackedHash & PairInline work WITH OR WITHOUT `pgm_row_window`!
     if group_view_indices.len() == 2 {
         let (gv0, gv1) = (group_view_indices[0], group_view_indices[1]);
@@ -89749,8 +89901,8 @@ fn execute_segment_vectorized_agg(
             let views_ref = &views;
             let pred_ref = &bound_pred;
 
-            // Ultra-fast Phase-1 linear scatter + Phase-2 exclusive FlatIntDictCountMap + Top-K
-            // (+ Q17 2-phase unordered LIMIT <= 64 exact probe!).
+            // Fast Phase-1 linear scatter + Phase-2 exclusive FlatIntDictCountMap + Top-K
+            // (+ 2-phase unordered LIMIT <= 64 exact probe!).
             let int_code_pair = match (k0_kind, k1_kind) {
                 (PackedColKind::Int(_), PackedColKind::Dict(_) | PackedColKind::Bool(_)) => {
                     Some((k0_kind, k1_kind, false))
@@ -89765,10 +89917,10 @@ fn execute_segment_vectorized_agg(
                 && row_count < u32::MAX as usize
                 && let Some((int_kind, code_kind, swapped)) = int_code_pair
             {
-                // Q17 Unordered `LIMIT <= 64` 2-Phase Exact Probe:
-                // Phase 1 grabs the first `limit` distinct `(UserID, SearchPhrase)` keys sequentially;
+                // Unordered `LIMIT <= 64` 2-Phase Exact Probe:
+                // Phase 1 grabs the first `limit` distinct `(UserID, query_text)` keys sequentially;
                 // Phase 2 scans all tiles in parallel checking ONLY the `<= 64` target `i64`s first
-                // before touching `SearchPhrase` -> 100% exact totals with ZERO 2M-entry hash table!
+                // before touching `query_text` -> 100% exact totals with ZERO 2M-entry hash table!
                 if finalize_direct
                     && let Some(tk) = top_k
                     && tk.order_by.is_empty()
@@ -89785,7 +89937,7 @@ fn execute_segment_vectorized_agg(
                     let mut str_cursors: Vec<CtTileStrCursor<'_>> = (0..views.len())
                         .map(|_| CtTileStrCursor::new_empty())
                         .collect();
-                    'q17_p1: for t in tile_start..tile_end {
+                    'phase1_tiles: for t in tile_start..tile_end {
                         let start = t * tile_rows;
                         let len = (row_count - start).min(tile_rows);
                         let active_slice: &[u16] = if let Some(sels) = phase1_sels_ref {
@@ -89848,7 +90000,7 @@ fn execute_segment_vectorized_agg(
                                 p1_counts.push(1);
                                 if targets.len() == k_lim {
                                     stopped_early = true;
-                                    break 'q17_p1;
+                                    break 'phase1_tiles;
                                 }
                             }
                         }
@@ -90299,7 +90451,7 @@ fn execute_segment_vectorized_agg(
                 }
             }
 
-            // Mode 2PairInline (`Q30`, `Q31`, `Q32`, `Q40`, `Q41`!):
+            // Mode 2PairInline:
             // Unboxed `FlatPairArenaMap` (contiguous `InlineNumAcc` arena -> ZERO per-group `Vec`
             // mallocs!) + parallel 16/32-partition merge + pushed-down Top-K (`limit <= 65_536`)!
             let inline_kinds_opt: Option<Vec<InlineAggKind>> = if !bound_aggs.is_empty() {
@@ -93301,7 +93453,6 @@ fn classify_multi_int_str_bound_keys(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn eval_bound_str_key_at_cached<'c, 'v: 'c>(
     bk: &'c BoundGroupKey<'_>,
     views: &'c [CtBlockView<'v>],
@@ -93434,7 +93585,7 @@ fn eval_multi_int_str_row_into_map<'a>(
         let p = ((h >> 56) as usize) & p_mask;
         return Ok(maps[p].try_add_key(ints, s0, &[], nulls, h, 1));
     }
-    // 2 string keys (e.g. Q39 `Src` and `Dst`): copy non-empty `s0` into reusable L1 scratch so `s1`
+    // 2 string keys ( `Src` and `Dst`): copy non-empty `s0` into reusable L1 scratch so `s1`
     // can borrow directly from `curs` with ZERO per-row heap allocations!
     let s0_is_non_empty = match eval_bound_str_key_at_cached(
         &bound_keys[str_idxs[0]],
@@ -94036,8 +94187,8 @@ fn execute_segment_time_bucket_agg(
     };
     let p_mask = p_parts - 1;
 
-    // Sub-Path K1: Single string-expression group key (`Q28` `REGEXP_REPLACE(Referer, ...)` AND
-    // `Q39` `CASE WHEN (SearchEngineID=0 AND AdvEngineID=0) THEN Referer ELSE '' END`!)
+    // Sub-Path K1: Single string-expression group key ( `REGEXP_REPLACE(Referer,...)` AND
+    // `CASE WHEN (engine_id=0 AND category_id=0) THEN Referer ELSE '' END`!)
     // Uses partitioned `FlatArenaStrMap` — ZERO per-row/per-group `String`/`Vec<u8>` allocs!
     if bound_keys.len() == 1
         && matches!(
@@ -94366,7 +94517,7 @@ fn execute_segment_time_bucket_agg(
                 }
             }
         } else {
-            // General aggs on single string-expression key (`Q28`: `COUNT(*), AVG(length(Referer))`!).
+            // General aggs on single string-expression key ( `COUNT(*), AVG(length(Referer))`!).
             type K1GenBucket = (FlatArenaStrMap<usize>, Vec<Vec<TileAcc>>);
             type K1GenPartial = (Vec<K1GenBucket>, Option<Vec<TileAcc>>);
             let partials: Vec<K1GenPartial> = if workers >= 2 {
@@ -94637,7 +94788,7 @@ fn execute_segment_time_bucket_agg(
         }
     }
 
-    // Sub-Path K2: Single `i64`-producing group key (`Q42` `DATE_TRUNC('minute', EventTime)` /
+    // Sub-Path K2: Single `i64`-producing group key ( `DATE_TRUNC('minute', EventTime)` /
     // `toStartOfMinute`, `ExtractMinute`, `IntAddConst`) -> partitioned `CtFastHashMap<i64, ...>`!
     if bound_keys.len() == 1
         && matches!(
@@ -94897,7 +95048,7 @@ fn execute_segment_time_bucket_agg(
     }
 
     // Sub-Path K3: Unboxed 3-Key `(Int64, ExtractMinute/TimeBucketMinute/Int64, DictStr)` + `CountStar`
-    // (`Q18`: `GROUP BY UserID, EXTRACT(MINUTE FROM EventTime), SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10`!)
+    // ( `GROUP BY UserID, EXTRACT(MINUTE FROM EventTime), query_text ORDER BY COUNT(*) DESC LIMIT 10`!)
     // ZERO heap allocations per group + parallel 32-partition merge + pushed-down Top-K (`limit <= 65_536`)!
     if bound_keys.len() == 3
         && bound_aggs.len() == 1
@@ -95264,7 +95415,7 @@ fn execute_segment_time_bucket_agg(
     }
 
     // Sub-Path K5: Unboxed contiguous-arena `FlatMultiIntStrCountMap` (`0..=3` int keys + `1..=2`
-    // string/expression keys + `COUNT(*)`, e.g. ClickBench `Q39`, non-dict `Q18`, `Q16`!).
+    // string/expression keys + `COUNT(*)`, e.g. columnar, non-dict).
     // ZERO per-row & ZERO per-group heap allocations + parallel 32-partition merge + pushed-down Top-K!
     if bound_aggs.len() == 1
         && matches!(bound_aggs[0], BoundAggOp::CountStar)
@@ -95814,7 +95965,7 @@ fn execute_segment_time_bucket_agg(
 }
 
 // =============================================================================
-// Multi-Segment 100M Scaling Engine (32-Shard Streaming + Q17 Early Probe)
+// Multi-Segment 100M Scaling Engine (32-Shard Streaming + Early Probe)
 // =============================================================================
 
 const MULTI_SEG_SHARDS: usize = 32;
@@ -95903,13 +96054,12 @@ struct FlatPreparedSeg {
     phase1_sels: Option<Vec<Vec<u16>>>,
 }
 
-/// Step 1 of the flat `(seg_pos, tile_idx)` 16-core scheduler:
-/// - For `active_segs.len() <= 4` (e.g. ClickBench `Q36–Q42` with 2 active segments on 100M!):
+/// Step 1 of the flat `(seg_pos, tile_idx)` Parallel scheduler:
+/// - For `active_segs.len <= 4` (e.g. columnar with 2 active segments on 100M!):
 ///   prepare segments sequentially so `read_ctseg_raw_blocks_selective` AND Phase-1 predicate
 ///   evaluation inside EACH segment use ALL `ct_worker_count()` CPU cores without reentrancy!
 /// - For `5 <= active_segs.len() < ct_worker_count()`:
 ///   prepare all active segments in parallel across `active_segs.len()` workers (`per_seg = 1`)!
-#[allow(clippy::too_many_arguments)]
 fn prepare_flat_segments_for_multi_agg(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
@@ -96373,12 +96523,14 @@ fn eval_staged_phase1_sels(
     if refine_stage_order_with_dict_counts(
         &mut ordered_cols,
         pred_plan,
-        seg,
-        schema,
-        row_count,
-        raw_blocks,
-        key_ring,
-        block_cache,
+        &DictStageOrderCtx {
+            seg,
+            schema,
+            row_count,
+            raw_blocks,
+            key_ring,
+            block_cache,
+        },
     )? {
         return Ok(StagedPhase1Outcome::Empty);
     }
@@ -96403,7 +96555,7 @@ fn eval_staged_phase1_sels(
         } else {
             None
         };
-        // Cold `COMPACT_V2` trigram-only 0-match prune (`Q21`/`Q22`!): if Stage 0 has a positive
+        // Cold `COMPACT_V2` trigram-only 0-match prune: if Stage 0 has a positive
         // `LIKE` on an uncached `COMPACT_V2` column and `trigram_idx` proves 0 candidate chunks,
         // skip the entire segment with ZERO `dict_sec` or BP128 reads!
         if active_masks.is_none()
@@ -96443,7 +96595,7 @@ fn eval_staged_phase1_sels(
         };
 
         // Zero-dict-alloc `ParsedFdbpIdsOnly` `code != 0` shortcut for filter-only `col <> ''`
-        // (e.g., `SearchPhrase <> ''` in `Q30`/`Q31`!): skips parsing 100k+ dict entries completely!
+        // (e.g., `query_text <> ''` in): skips parsing 100k+ dict entries completely!
         if raw.first().copied() == Some(COL_ENC_DICT_STR_FDBP)
             && !save_decoded_cids.is_some_and(|s| s.contains(&cid))
             && plan_col_is_only_not_empty_str(pred_plan, ci)
@@ -96481,7 +96633,7 @@ fn eval_staged_phase1_sels(
             ));
         }
 
-        // Ultra-sparse late-stage `DictStrFdbp` shortcut (`Q21`/`Q22`!): when earlier stages
+        // Ultra-sparse late-stage `DictStrFdbp` shortcut: when earlier stages
         // narrowed surviving rows to a tiny set (`<= 8192` or `16x < dict.len()`), evaluate
         // `ops` lazily ONLY on the touched dict codes instead of scanning all 200k dict entries!
         if let Some(cur_act) = active_masks.as_ref()
@@ -96811,7 +96963,6 @@ enum PreparedSegRaw {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepare_segment_raw_for_multi_agg(
     seg: &CtsegMeta,
     schema: &CustomTableSchema,
@@ -96913,8 +97064,8 @@ fn prepare_segment_raw_for_multi_agg_ex(
         });
     let mut use_two_phase = !pred_col_indices.is_empty()
         && (pred_col_indices.len() < active_col_indices.len() || has_staged_str_benefit);
-    // Avoid 2x decompression of large local `TiledZstdStr` predicate columns (e.g. Q27 `WHERE URL <> ''`
-    // + `GROUP BY CounterID`): when a single predicate column is a large string and every non-predicate
+    // Avoid 2x decompression of large local `TiledZstdStr` predicate columns ( `WHERE URL <> ''`
+    // + `GROUP BY tenant_id`): when a single predicate column is a large string and every non-predicate
     // column is a smaller non-string column, single-phase shares ONE Zstd tile decompression across filter + agg!
     if use_two_phase && !has_staged_str_benefit && !seg.is_remote() {
         let pred_has_str = pred_col_indices
@@ -97172,7 +97323,7 @@ fn prepare_segment_raw_for_multi_agg_ex(
     )))
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn parse_prepared_views<'a>(
     raw_blocks: &'a HashMap<u32, Arc<Vec<u8>>>,
     active_col_indices: &[usize],
@@ -97209,8 +97360,8 @@ fn parse_prepared_views<'a>(
 }
 
 /// Parallel variant of [`parse_prepared_views`] for few-segment (`1..=4` seg) multi-column queries
-/// (such as `Q39` decoding both `Referer` and `URL` Compact V2 Zstd dictionaries simultaneously!).
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+/// (such as decoding both `Referer` and `URL` Compact V2 Zstd dictionaries simultaneously!).
+#[allow(clippy::type_complexity)]
 fn parse_prepared_views_parallel<'a>(
     raw_blocks: &'a HashMap<u32, Arc<Vec<u8>>>,
     active_col_indices: &[usize],
@@ -97658,7 +97809,7 @@ fn scan_int_view_small_bloom_rows(
 }
 
 /// 2-Phase Exact Key-Selection Pushdown for Multi-Segment `GROUP BY ... LIMIT K`
-/// (`order_by.is_empty()`, `having.is_none()`, `K <= 128`, e.g. ClickBench `Q17`!):
+/// (`order_by.is_empty`, `having.is_none`, `K <= 128`, e.g. columnar):
 /// - **Phase 1 (Key Discovery):** Scans segments from seg 0 ONLY until `K` distinct group keys
 ///   have been collected (typically inside the first ~100 rows of seg 0, `< 0.2 ms`!), keeping
 ///   exact partial aggregates (`COUNT(*)`, `COUNT(col)`, `SUM`, `AVG`, `MIN`, `MAX`) for the
@@ -98325,12 +98476,12 @@ fn try_multi_seg_unordered_limit_2phase_probe(
     Ok(Some((finalize_out(discovered_keys, prefix_accs), p1_pgm_skipped)))
 }
 
-/// Multi-Segment 2-Phase Unordered Early Probe (`Q17`):
+/// Multi-Segment 2-Phase Unordered Early Probe:
 /// Phase 1 probes tiles across segments until `limit` distinct `(k0, k1)` pairs are found.
 /// Phase 2 injects `InIntSet(col0, probed_k0s)` so zone maps + SIMD prune 99.99% of rows
 /// across all segments and retains ONLY the exact `limit` probed pairs with 100% exact totals!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn try_multi_seg_q17_early_probe(
+fn try_multi_seg_unordered_limit_early_probe(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     preds: &[CtColPred],
@@ -98668,9 +98819,9 @@ fn run_ungrouped_count_distinct_int_pass2(
     Ok(worker_totals.into_iter().sum())
 }
 
-/// Radix Engine 4.1 — Multi-Segment Ungrouped `COUNT(DISTINCT Int64)` (`Q04`) via 64/256-way
+/// Radix Engine 4.1 — Multi-Segment Ungrouped `COUNT(DISTINCT Int64)` via 64/256-way
 /// lock-free two-pass radix (`RadixPartChunks<i64>` -> worker-reused L2-resident `FlatI64Set`)!
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn execute_multi_seg_ungrouped_count_distinct_int(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
@@ -98793,7 +98944,7 @@ fn execute_multi_seg_ungrouped_count_distinct_int(
                             (start, start + len)
                         };
                         parts_ref.check()?;
-                        scan_q04_dense_unfiltered_tile(
+                        scan_dense_int_distinct_unfiltered_tile(
                             &views_ref[dv],
                             dv_nbm,
                             r_lo,
@@ -98855,7 +99006,7 @@ fn execute_multi_seg_ungrouped_count_distinct_int(
     let total = run_ungrouped_count_distinct_int_pass2(parts_ref, num_parts)?;
     let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
     if !ct_int_expr_legacy() {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
     }
     Ok(Some((
         vec![(Vec::new(), vec![JsonValue::Int(total as i64)])],
@@ -98999,7 +99150,7 @@ where
     }
 }
 
-/// Header-only dictionary scan for unfiltered `COUNT(DISTINCT col)` (`Q05`):
+/// Header-only dictionary scan for unfiltered `COUNT(DISTINCT col)`:
 /// 1. On `block_cache` hit, scans ONLY the dictionary header without parsing `tile_minmax` /
 ///    `null_bm` / `Bp128View`.
 /// 2. On cold non-TDE `.ctseg` v2+ segments encoded as `CTSEG_CODEC_RAW + COL_ENC_DICT_STR_FDBP`
@@ -99208,8 +99359,6 @@ where
 #[derive(Clone, Debug)]
 pub(super) struct DictStrFdbpHeader {
     pub(super) lex_sorted: bool,
-    #[allow(dead_code)]
-    pub(super) has_nulls: bool,
     pub(super) dict_data: Vec<u8>,
     pub(super) dict_offsets: Vec<u32>,
     pub(super) dict_counts: Option<Arc<Vec<u32>>>,
@@ -99345,7 +99494,7 @@ impl DictStrFdbpHeader {
     }
 
     /// Flat contiguous SIMD substring scan over `dict_data` for `ContainsCs { needle, r1, r2 }`
-    /// across coalesced candidate trigram chunks (`Q20`!).
+    /// across coalesced candidate trigram chunks.
     pub(super) fn for_each_contains_cs_in_chunk_mask<F>(
         &self,
         chunk_mask: u64,
@@ -99432,7 +99581,6 @@ impl DictStrFdbpHeader {
                 "invalid FDBP dict string flags {flags:#x}"
             )));
         }
-        let has_nulls = (flags & DICT_FDBP_FLAG_HAS_NULLS) != 0;
         let lex_sorted = (flags & DICT_FDBP_FLAG_LEX_SORTED) != 0;
         let has_dict_bytes_len = (flags & DICT_FDBP_FLAG_DICT_BYTES_LEN) != 0;
         let has_counts = (flags & DICT_FDBP_FLAG_HAS_COUNTS) != 0;
@@ -99517,7 +99665,6 @@ impl DictStrFdbpHeader {
         };
         let mut hdr = Self {
             lex_sorted,
-            has_nulls,
             dict_data,
             dict_offsets,
             dict_counts,
@@ -99542,7 +99689,6 @@ impl DictStrFdbpHeader {
         }
         let CtCachedParsed::DictStrFdbp {
             lex_sorted,
-            has_nulls,
             dict_ranges,
             dict_counts,
             trigram_idx,
@@ -99570,7 +99716,6 @@ impl DictStrFdbpHeader {
         }
         Some(Self {
             lex_sorted: *lex_sorted,
-            has_nulls: *has_nulls,
             dict_data,
             dict_offsets,
             dict_counts: dict_counts.as_ref().map(Arc::clone),
@@ -99673,7 +99818,6 @@ fn read_dict_str_fdbp_header_only(
                     v2.dict_len
                 )));
             }
-            let has_nulls = v2.has_nulls;
             let lex_sorted = v2.lex_sorted;
             let has_counts = v2.has_counts;
             let has_trigram = v2.has_trigram;
@@ -99757,7 +99901,6 @@ fn read_dict_str_fdbp_header_only(
                 )?;
                 let mut hdr = DictStrFdbpHeader {
                     lex_sorted,
-                    has_nulls,
                     dict_data,
                     dict_offsets,
                     dict_counts,
@@ -99930,7 +100073,7 @@ where
     let max_tri = 4 + DICT_FDBP_MAX_TRIGRAMS * 12;
     let tri_raw = decompress_fdbp_section(tri_slice, max_tri)?;
     let (tri_idx, _) = FdbpTrigramIndex::parse_raw(&tri_raw)?;
-    let chunk_mask = ct_topk_exact::dict_like_positive_chunk_mask_from_tri(&tri_idx, cl);
+    let chunk_mask = columnar_topk::dict_like_positive_chunk_mask_from_tri(&tri_idx, cl);
 
     let mut sb_mask: u16 = 0;
     for sb in 0..DICT_FDBP_V2_NUM_SUPERBLOCKS {
@@ -100022,7 +100165,7 @@ where
     Ok(Some((v2, counts_opt, comp_len)))
 }
 
-/// Cold selective partial-superblock `COUNT(*)` for `WHERE col LIKE/NOT LIKE pat` (`Q20`).
+/// Cold selective partial-superblock `COUNT(*)` for `WHERE col LIKE/NOT LIKE pat`.
 fn try_count_star_fdbp_v2_like_superblocks_only(
     seg: &CtsegMeta,
     schema: &CustomTableSchema,
@@ -100079,7 +100222,7 @@ fn try_count_star_fdbp_v2_like_superblocks_only(
     }))
 }
 
-/// Fast 64 KiB trigram-only 0-match segment check for cold positive `LIKE` filters (`Q21`/`Q22`).
+/// Fast 64 KiB trigram-only 0-match segment check for cold positive `LIKE` filters.
 /// Returns `Ok(true)` ONLY when `trigram_idx` mathematically proves 0 matching dict entries.
 fn try_check_fdbp_v2_like_trigram_empty(
     seg: &CtsegMeta,
@@ -100148,7 +100291,7 @@ fn try_check_fdbp_v2_like_trigram_empty(
     let max_tri = 4 + DICT_FDBP_MAX_TRIGRAMS * 12;
     let tri_raw = decompress_fdbp_section(&tri_slice, max_tri)?;
     let (tri_idx, _) = FdbpTrigramIndex::parse_raw(&tri_raw)?;
-    Ok(ct_topk_exact::dict_like_positive_chunk_mask_from_tri(&tri_idx, cl) == 0)
+    Ok(columnar_topk::dict_like_positive_chunk_mask_from_tri(&tri_idx, cl) == 0)
 }
 
 /// Owned tail (`tile_minmax` + optional `null_bm` + `BP128` stream) of a `COMPACT_V2` FDBP block,
@@ -100264,7 +100407,7 @@ impl FdbpV2TailOwned {
     }
 }
 
-/// Cold selective partial-superblock positive `LIKE` row-ID evaluator (`Q23` wave Top-K Mode B!):
+/// Cold selective partial-superblock positive `LIKE` row-ID evaluator ( wave Top-K Mode B!):
 /// reads ONLY `tri_sec` + matching superblocks + (if >= 1 dict code matches) `tail` BP128 codes!
 #[allow(clippy::too_many_arguments)]
 fn try_eval_fdbp_v2_like_superblocks_matching_rows(
@@ -100361,7 +100504,7 @@ fn try_eval_fdbp_v2_like_superblocks_matching_rows(
     Ok(Some(matching_rows))
 }
 
-/// Owned cold `V2_CHAR_LENS` length lookup table + BP128 tail (`Q27`!): loaded with ZERO
+/// Owned cold `V2_CHAR_LENS` length lookup table + BP128 tail: loaded with ZERO
 /// `dict_sec` disk I/O and ZERO front-code string decompression!
 struct FdbpV2LensAndTailOwned {
     meta: FusedDictLenMeta,
@@ -100496,10 +100639,10 @@ fn read_dict_str_fdbp_v2_lens_and_tail_only(
     Ok(Some(arc))
 }
 
-/// Radix Engine 4.2 — Multi-Segment Ungrouped `COUNT(DISTINCT Str)` (`Q05`) via 64/128-way
+/// Radix Engine 4.2 — Multi-Segment Ungrouped `COUNT(DISTINCT Str)` via 64/128-way
 /// lock-free two-pass radix over segment dict slices (keeping the O(dict_size) zero-row-scan
 /// fast path!) -> worker-reused L2-resident `FlatArenaStrMap<()>`!
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn execute_multi_seg_ungrouped_count_distinct_str(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
@@ -100519,7 +100662,7 @@ fn execute_multi_seg_ungrouped_count_distinct_str(
             block_cache,
         )?
     {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     let total_rows = total_active_rows(active_segs);
@@ -100555,7 +100698,7 @@ fn execute_multi_seg_ungrouped_count_distinct_str(
             if non_null == 0 {
                 continue;
             }
-            // Header-Only Dictionary Fast Path (`Q05`): on unfiltered `DictStrFdbp` / `DictStr`
+            // Header-Only Dictionary Fast Path: on unfiltered `DictStrFdbp` / `DictStr`
             // segments with `non_null > 0`, inspect ONLY the dictionary header without reading or
             // decoding the 100M-row BP128 code stream!
             if pred_plan.is_empty() {
@@ -101029,16 +101172,16 @@ fn execute_multi_seg_ungrouped_count_distinct_str(
 }
 
 /// Radix Engine 4.3 — Multi-Segment 64/256-Way Lock-Free Radix `GROUP BY int_col` +
-/// `COUNT(DISTINCT Int64)` (+ optional inline numeric aggs, ClickBench `Q08` and `Q09`!) using
+/// `COUNT(DISTINCT Int64)` (+ optional inline numeric aggs, columnar) using
 /// `RadixPartChunks<(i64, i64)>` -> worker-reused L2-resident `FlatPairSet` + worker-local
 /// `FlatIntCountMap` + lock-free per-worker `FlatIntInlineMap`!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[cfg(test)]
-static Q09_NON_DIST_TOPK_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+static INT_NON_DIST_TOPK_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// 100% mathematically exact Two-Phase Non-Distinct-Order-Key Top-K for
+/// exact Two-Phase Non-Distinct-Order-Key Top-K for
 /// `GROUP BY 1int, <non-distinct inline aggs>, COUNT(DISTINCT int) ORDER BY <non-distinct> LIMIT K`
-/// (`Q09`!).
+/// .
 ///
 /// Phase 1: Scan ONLY the non-distinct columns (skipping `dist_col_idx` completely!) into
 /// per-worker `FlatIntInlineMap`s, merge, sort by `top_k.order_by`, and extract the exact top-`K`
@@ -102369,7 +102512,7 @@ fn try_execute_multi_seg_1int_count_distinct_int_non_dist_topk(
     }
     apply_final_rows_topk(&mut rows, top_k);
     #[cfg(test)]
-    Q09_NON_DIST_TOPK_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+    INT_NON_DIST_TOPK_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
     Ok(Some((rows, total_sk)))
 }
 
@@ -102392,7 +102535,7 @@ fn execute_multi_seg_1int_count_distinct_int(
     let other_n = final_other_kinds.len();
     let total_rows = total_active_rows(active_segs);
     // Compute global integer zone-map span of `group_col_idx` for zero-hash dense array
-    // inline accumulators (`Q09`) and Pass-2 distinct counts (`Q08`, `Q09`)!
+    // inline accumulators and Pass-2 distinct counts!
     let group_cid = schema.columns[group_col_idx].col_id;
     let dense_domain: Option<(i64, usize)> = if other_n <= 4 && !active_segs.is_empty() {
         let mut gmin = i64::MAX;
@@ -102433,7 +102576,7 @@ fn execute_multi_seg_1int_count_distinct_int(
 
     // Use Two-Phase top-K distinct pruning when the group domain is wide/high-cardinality
     // (where Top-K covers a small fraction of rows) or on small tables; for dense low-cardinality
-    // domains at multi-million-row scale (`Q09`), Single-Pass with zero-hash dense accumulators
+    // domains at multi-million-row scale, Single-Pass with zero-hash dense accumulators
     // avoids scanning `group_col` + `prepare_segment_raw` twice!
     if let Some(res) = try_execute_multi_seg_1int_count_distinct_int_non_dist_topk(
             active_segs,
@@ -102450,7 +102593,7 @@ fn execute_multi_seg_1int_count_distinct_int(
             block_cache,
         )?
     {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     let dense_inline_domain: Option<(i64, usize)> = if other_n > 0 { dense_domain } else { None };
@@ -103134,7 +103277,7 @@ fn execute_multi_seg_1int_count_distinct_int(
                 })
                 .collect();
             if !ct_int_expr_legacy() {
-                note_ct_sota_fast_path_hit();
+                note_columnar_accel_hit();
             }
             return Ok(Some((rows, total_sk)));
         }
@@ -103153,12 +103296,12 @@ fn execute_multi_seg_1int_count_distinct_int(
         }
         apply_final_rows_topk(&mut rows, top_k);
         if !ct_int_expr_legacy() {
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
         }
         return Ok(Some((rows, total_sk)));
     }
 
-    // Multi-agg (`Q09`): combine `merged_other` inline aggs with `total_dist_cnts`!
+    // Multi-agg: combine `merged_other` inline aggs with `total_dist_cnts`!
     let mut rows = Vec::with_capacity(merged_other.len + usize::from(has_null_g));
     for (k, accs) in merged_other.iter() {
         let mut vals = Vec::with_capacity(aggs.len());
@@ -103189,7 +103332,7 @@ fn execute_multi_seg_1int_count_distinct_int(
     }
     apply_final_rows_topk(&mut rows, top_k);
     if !ct_int_expr_legacy() {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
     }
     Ok(Some((rows, total_sk)))
 }
@@ -103398,7 +103541,7 @@ fn flush_local_int32_dict_counts(
 }
 
 /// Radix Engine 4.4 — Multi-Segment 64/256-Way Lock-Free Radix `GROUP BY str_col` +
-/// `COUNT(DISTINCT Int64)` (`Q10`, `Q13`)!
+/// `COUNT(DISTINCT Int64)`!
 /// - Pass 1: 16 workers scatter `(str_bytes, str_hash, uid)` by `hash_pair(str_hash, uid)` into
 ///   `P = 64/256` lock-free chunk lists (zero skew even when 88% of rows share `""`!).
 /// - Pass 2: 16 workers steal `p = 0..P`, reuse ONE L2-resident `FlatArenaStrPairShard`, drop each
@@ -103418,17 +103561,19 @@ fn execute_multi_seg_1str_count_distinct_int(
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
     if let Some(res) = try_execute_multi_seg_1str_count_distinct_int_upper_bound(
-        active_segs,
-        schema,
-        pred_plan,
-        load_col_indices,
-        group_col_idx,
-        dist_col_idx,
-        top_k,
-        key_ring,
-        block_cache,
+        &MultiSegDistinctTopKPlan {
+            active_segs,
+            schema,
+            pred_plan,
+            load_col_indices,
+            group_col_idx,
+            dist_col_idx,
+            top_k,
+            key_ring,
+            block_cache,
+        },
     )? {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     const MERGE_PARTS: usize = 64;
@@ -104293,7 +104438,7 @@ fn execute_multi_seg_1str_count_distinct_int(
 }
 
 /// Low-overhead distinct `i64` set for selective grouped `COUNT(DISTINCT int_col)` queries
-/// (`Q22` and any `GROUP BY str` + `COUNT(DISTINCT int)` + mixed aggregates): zero heap
+/// ( and any `GROUP BY str` + `COUNT(DISTINCT int)` + mixed aggregates): zero heap
 /// allocation for 0- or 1-element groups, inline small vec up to 8 values, promoting seamlessly
 /// to `FlatI64Set` for larger groups.
 enum CompactI64Set {
@@ -104574,11 +104719,11 @@ fn classify_multi_seg_mixed_aggs_ext(
 
 /// Multi-Segment 1-String GROUP BY + `COUNT(DISTINCT Int64)` + arbitrary mixed aggregates
 /// (`COUNT(*)`, `COUNT(col)`, `SUM`/`AVG`, `MIN`/`MAX(str|int)`, `SUM/AVG(length(str))` —
-/// e.g. `Q22`!):
+/// ):
 /// - Uses staged column-by-column Phase-1 lazy filtering (`eval_staged_phase1_sels`) so
 ///   negated/late-stage predicates skip dead tiles completely!
 /// - Reuses Phase-1 decoded `TiledZstdStr` tile buffers via `predecoded_tiles` with ZERO
-///   double decompression for shared predicate/aggregate columns (`Title`, `URL`, `SearchPhrase`)!
+///   double decompression for shared predicate/aggregate columns (`Title`, `URL`, `query_text`)!
 /// - Aggregates lock-free per worker with `FlatArenaStrMap<usize>` + `CompactI64Set` (zero heap
 ///   alloc for 1-row groups, DictStr dict-code batching when dense) and merges cleanly across
 ///   32 shards with parallel finalization + Top-K!
@@ -105169,12 +105314,12 @@ fn execute_multi_seg_1str_mixed_with_distinct(
         out.push((vec![JsonValue::Null], finalize_vals(grp)));
     }
     apply_final_rows_topk(&mut out, top_k);
-    note_ct_sota_fast_path_hit();
+    note_columnar_accel_hit();
     Ok(Some((out, total_sk)))
 }
 
 /// Radix Engine 4.5 — Multi-Segment 64-Way Lock-Free Radix `GROUP BY (Int, Str)` / `(Str, Int)` +
-/// `COUNT(DISTINCT Int64)` (`Q11`: `MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID)`)!
+/// `COUNT(DISTINCT Int64)` ( `MobilePhone, device_model, COUNT(DISTINCT UserID)`)!
 /// Preserves 100% SQL NULL semantics across `(k_int, k_str, uid)` including all-NULL-`uid` zero-count groups!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn execute_multi_seg_1int_1str_count_distinct_int(
@@ -106031,11 +106176,11 @@ fn execute_multi_seg_1int_1str_count_distinct_int(
     Ok(Some((rows, total_sk)))
 }
 
-/// Radix Engine 3B — Multi-Segment Shape A: 1-Int + `COUNT(*)` (`Q15`, `Q35`, `Q07`) via
+/// Radix Engine 3B — Multi-Segment Shape A: 1-Int + `COUNT(*)` via
 /// Single-Pass Hybrid L2-Direct (`<= 16K` distinct keys -> ZERO radix!) + Register-Run-Collapsed
 /// + 6 KiB L1 Pre-Agg + 24 KiB L1 Write-Combining `IntRunChunk` (`12B/run`) Radix (`P = 512`).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_a_1int(
+fn execute_multi_seg_int1_group(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -106152,7 +106297,7 @@ fn execute_multi_seg_shape_a_1int(
                 continue;
             }
 
-            // Ultra-fast unfiltered multi-seg path (`Q15`, `Q35`!): skip `BoundTilePlan` &
+            // Fast unfiltered multi-seg path: skip `BoundTilePlan` &
             // `prepare_segment_raw_for_multi_agg` overhead when `seg_workers >= 2` (or single
             // tile worker) and column is present & uncleared!
             if is_unfiltered
@@ -106897,8 +107042,8 @@ fn scatter_raw_str_tile_hot_and_radix(
     true
 }
 
-/// Multi-Segment `DATE_TRUNC('minute', col)` + `COUNT(*)` fast path (`ClickBench Q42`!)
-/// Uses flat `(seg_pos, tile_idx)` 16-core work-stealing when `2 <= active_segs.len() < workers`,
+/// Multi-Segment `DATE_TRUNC('minute', col)` + `COUNT(*)` fast path
+/// Uses flat `(seg_pos, tile_idx)` Parallel work-stealing when `2 <= active_segs.len < workers`,
 /// 128-row BP128 bulk unpack + 1-entry run-length cache into lock-free per-worker `FlatIntCountMap`s!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn execute_multi_seg_time_bucket_minute_count(
@@ -107349,15 +107494,15 @@ fn execute_multi_seg_time_bucket_minute_count(
 }
 
 /// Radix Engine 3A — Multi-Segment Shape B: 1-Str (bare column or single string expression) +
-/// `COUNT(*)` (`Q12`, `Q33`, `Q34`, `Q36`, `Q37`, `Q38`)!
+/// `COUNT(*)`!
 /// - **Zipfian L2 Hot-Table + Stream-Drop Owned Radix (`TiledZstdStr` / `ChunkedStr` / `PlainStr`,
-///   `Q33`, `Q34`, `Q36`–`Q38`)**: per-worker 8K-slot L2-resident `HotStrCountMap` absorbs hot
+///   )**: per-worker 8K-slot L2-resident `HotStrCountMap` absorbs hot
 ///   strings directly in L2 cache while tail misses scatter owned bytes into `P = 64/256/2048`
 ///   sequential `RadixStrChunks<WeightedStrItem>` slabs so decoded tiles drop IMMEDIATELY!
-/// - **DictStr Fast Path (`Q12` `SearchPhrase`)**: zero-hash per-segment flat `Vec<u64>` code
+/// - **DictStr Fast Path**: zero-hash per-segment flat `Vec<u64>` code
 ///   counting -> lock-free radix scatter -> worker-reused L2-resident `FlatArenaStrMap<u64>`!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_b_1str(
+fn execute_multi_seg_str1_group(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -107379,8 +107524,8 @@ fn execute_multi_seg_shape_b_1str(
     if expr_key.is_none()
         && let Some(g_ci) = bare_col_idx
         && let Some(tk) = top_k
-        && ct_topk_exact::is_count_star_desc_topk(Some(tk))
-        && let Some(res) = ct_topk_exact::try_execute_multi_seg_1str_topk_threshold(
+        && columnar_topk::is_count_star_desc_topk(Some(tk))
+        && let Some(res) = columnar_topk::try_execute_multi_seg_1str_topk_threshold(
             active_segs,
             schema,
             pred_plan,
@@ -107391,7 +107536,7 @@ fn execute_multi_seg_shape_b_1str(
             block_cache,
         )?
     {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     let can_use_raw_str_tile = bare_col_idx.is_some() && expr_key.is_none();
@@ -107418,7 +107563,7 @@ fn execute_multi_seg_shape_b_1str(
     // Pass 1: 100% lock-free parallel scan with per-worker L2 `HotStrCountMap` + stream-drop
     // decoded tiles into `weighted_parts`.
     // When `2 <= active_segs.len() < ct_worker_count()` (local), use ONE flat `(seg_pos, tile_idx)`
-    // 16-core work-stealing wave so ALL cores run without nested `run_scoped_map` reentrancy (`Q36–Q38`!).
+    // Parallel work-stealing wave so ALL cores run without nested `run_scoped_map` reentrancy.
     if should_use_flat_tile_multi_seg(active_segs) {
         let Some((ready_segs, sk)) = prepare_flat_segments_for_multi_agg(
             active_segs,
@@ -107433,7 +107578,7 @@ fn execute_multi_seg_shape_b_1str(
         };
         pgm_skipped.fetch_add(sk, AtomicOrdering::Relaxed);
 
-        enum ShapeBFlatKind<'a> {
+        enum Str1FlatKind<'a> {
             Dict {
                 gv: usize,
                 dict_len: usize,
@@ -107448,7 +107593,7 @@ fn execute_multi_seg_shape_b_1str(
             Expr,
         }
 
-        struct ParsedShapeBSeg<'a> {
+        struct ParsedStr1Seg<'a> {
             row_count: usize,
             views: Vec<CtBlockView<'a>>,
             bound_key: BoundGroupKey<'a>,
@@ -107456,10 +107601,10 @@ fn execute_multi_seg_shape_b_1str(
             pgm_row_window: Option<(usize, usize)>,
             phase1_sels: Option<&'a [Vec<u16>]>,
             dense_unfiltered: bool,
-            kind: ShapeBFlatKind<'a>,
+            kind: Str1FlatKind<'a>,
         }
 
-        let mut parsed: Vec<ParsedShapeBSeg<'_>> = Vec::with_capacity(ready_segs.len());
+        let mut parsed: Vec<ParsedStr1Seg<'_>> = Vec::with_capacity(ready_segs.len());
         let mut flat_tiles: Vec<(usize, usize)> = Vec::new();
         let mut flat_work_rows = 0usize;
         for rseg in &ready_segs {
@@ -107509,7 +107654,7 @@ fn execute_multi_seg_shape_b_1str(
                 let (has_any_empty, unique_empty_code) = classify_dict_empty_codes(dict);
                 let not_empty_only = sels_ref.is_none()
                     && bound_plan_is_single_not_empty_str_on_view(&bound_pred, gv);
-                ShapeBFlatKind::Dict {
+                Str1FlatKind::Dict {
                     gv,
                     dict_len: dict.len(),
                     has_any_empty,
@@ -107526,12 +107671,12 @@ fn execute_multi_seg_shape_b_1str(
                 )
             {
                 let gv = *gv;
-                ShapeBFlatKind::RawStr {
+                Str1FlatKind::RawStr {
                     gv,
                     gv_nbm: views[gv].null_bitmap(),
                 }
             } else {
-                ShapeBFlatKind::Expr
+                Str1FlatKind::Expr
             };
             let seg_pos = parsed.len();
             let (ts, te) = rseg.tile_range;
@@ -107546,7 +107691,7 @@ fn execute_multi_seg_shape_b_1str(
                     flat_work_rows = flat_work_rows.saturating_add(rows_in_t);
                 }
             }
-            parsed.push(ParsedShapeBSeg {
+            parsed.push(ParsedStr1Seg {
                 row_count,
                 views,
                 bound_key,
@@ -107608,7 +107753,7 @@ fn execute_multi_seg_shape_b_1str(
                     let dense_unfiltered = ps.dense_unfiltered;
 
                     match &ps.kind {
-                        ShapeBFlatKind::Dict {
+                        Str1FlatKind::Dict {
                             gv,
                             dict_len,
                             has_any_empty,
@@ -107704,7 +107849,7 @@ fn execute_multi_seg_shape_b_1str(
                                 )?;
                             }
                         }
-                        ShapeBFlatKind::RawStr { gv, gv_nbm } => {
+                        Str1FlatKind::RawStr { gv, gv_nbm } => {
                             let gv = *gv;
                             let gv_nbm = *gv_nbm;
                             let start = t * CT_TILE_ROWS;
@@ -107859,7 +108004,7 @@ fn execute_multi_seg_shape_b_1str(
                                 return Ok(());
                             }
                         }
-                        ShapeBFlatKind::Expr => {
+                        Str1FlatKind::Expr => {
                             let bk_ref = &ps.bound_key;
                             run_tile_rows_sels_or_window(
                                 t,
@@ -107911,7 +108056,7 @@ fn execute_multi_seg_shape_b_1str(
                 }
 
                 for (seg_pos, counts_opt) in dict_counts.into_iter().enumerate() {
-                    if let (Some(counts), ShapeBFlatKind::Dict { gv, .. }) =
+                    if let (Some(counts), Str1FlatKind::Dict { gv, .. }) =
                         (counts_opt, &parsed_ref[seg_pos].kind)
                     {
                         let dict = parsed_ref[seg_pos].views[*gv].dict_entries().unwrap();
@@ -108046,7 +108191,7 @@ fn execute_multi_seg_shape_b_1str(
             let bk_ref = &bound_key;
             let sels_ref = phase1_sels.as_deref();
 
-            // Path A: Zero-hash flat code-array fast path for `DictStr` / `DictStrFdbp` (`Q12`!)
+            // Path A: Zero-hash flat code-array fast path for `DictStr` / `DictStrFdbp`
             // followed by 100% lock-free radix scatter of non-zero `(dict_bytes, cnt)` pairs!
             if let BoundGroupKey::Column(gv) = bound_key
                 && let Some(dict) = views[gv].dict_entries()
@@ -108192,7 +108337,7 @@ fn execute_multi_seg_shape_b_1str(
                 continue;
             }
 
-            // Path B: Zipfian L2 Hot-Table + Stream-Drop Owned Radix (`TiledZstdStr` / `ChunkedStr` / `PlainStr`, `Q33`, `Q34`, `Q36`–`Q38`)!
+            // Path B: Zipfian L2 Hot-Table + Stream-Drop Owned Radix (`TiledZstdStr` / `ChunkedStr` / `PlainStr`)!
             if can_use_raw_str_tile
                 && let &BoundGroupKey::Column(gv) = bk_ref
                 && matches!(
@@ -108832,7 +108977,7 @@ fn classify_multi_seg_mixed_aggs(
     Some(out)
 }
 
-/// Radix Engine 5 (1-Int Single-Sum/Avg Radix — `TPC-H Q18` Slayer!):
+/// Radix Engine 5 (1-Int Single-Sum/Avg Radix — `relational Slayer!):
 /// Lock-free 2-pass radix hash aggregation for `GROUP BY int_col` with a single
 /// `SUM(Float64|Int64)` or `AVG(Float64|Int64)` and optional pushed-down `CtAggHaving` + `CtAggTopK`.
 /// - Pass 1: 128-row bulk unpack of key & value blocks + 1-entry run-length pre-aggregation
@@ -108840,7 +108985,7 @@ fn classify_multi_seg_mixed_aggs(
 /// - Pass 2: 100% lock-free per-partition L2/L3-resident `FlatIntF64Map` / `FlatIntI128Map` probing
 ///   with `HAVING` filtering BEFORE `JsonValue` materialization or Top-K selection!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_a2_1int_radix_single(
+fn execute_multi_seg_int1_radix_single(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -108871,7 +109016,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
     let next_ref = &next_seg;
 
     if is_float {
-        // Zero-RAM Streaming Sorted-Run Fast Path with Pushed `HAVING` (`TPC-H Q18`!):
+        // Zero-RAM Streaming Sorted-Run Fast Path with Pushed `HAVING`:
         // When `pred_plan.is_empty()` and segments are zone-map disjoint on `group_col_idx`,
         // scan all `(seg, tile)` flat across ALL cores verifying non-decreasing key order on the
         // fly (bailing cleanly to radix if ANY single row is out of order!). Interior complete runs
@@ -109220,7 +109365,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                             }
                         }
 
-                        // Co-Partitioned Disjoint-Segment L2-Local GROUP BY + HAVING (`TPC-H Q18`!):
+                        // Co-Partitioned Disjoint-Segment L2-Local GROUP BY + HAVING:
                         // Every segment owns a strictly disjoint `[seg_min, seg_max]` key interval!
                         // Accumulate each segment independently in parallel into a compact L2 flat
                         // array (`Vec<u32>` via integerized ALP when exact non-negative, else
@@ -109320,7 +109465,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                                                                 let p_idx = (g_buf[j + 8] - seg_min) as usize;
                                                                 if p_idx < acc.len() {
                                                                     crate::codec::simd_hal::prefetch_l1(
-                                                                        unsafe { acc.as_ptr().add(p_idx) as *const u8 },
+                                                                        acc.as_ptr().wrapping_add(p_idx),
                                                                     );
                                                                 }
                                                             }
@@ -109334,7 +109479,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                                                                 let p_idx = (g_buf[j + 8] - seg_min) as usize;
                                                                 if p_idx < acc.len() {
                                                                     crate::codec::simd_hal::prefetch_l1(
-                                                                        unsafe { acc.as_ptr().add(p_idx) as *const u8 },
+                                                                        acc.as_ptr().wrapping_add(p_idx),
                                                                     );
                                                                 }
                                                             }
@@ -109424,7 +109569,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                                                             let p_idx = (g_buf[j + 8] - seg_min) as usize;
                                                             if p_idx < acc.len() {
                                                                 crate::codec::simd_hal::prefetch_l1(
-                                                                    unsafe { acc.as_ptr().add(p_idx) as *const u8 },
+                                                                    acc.as_ptr().wrapping_add(p_idx),
                                                                 );
                                                             }
                                                         }
@@ -109439,7 +109584,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                                                             let p_idx = (g_buf[j + 8] - seg_min) as usize;
                                                             if p_idx < acc.len() {
                                                                 crate::codec::simd_hal::prefetch_l1(
-                                                                    unsafe { acc.as_ptr().add(p_idx) as *const u8 },
+                                                                    acc.as_ptr().wrapping_add(p_idx),
                                                                 );
                                                             }
                                                         }
@@ -109488,7 +109633,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
             }
 
             // Single-Pass Exact Fixed-Point ALP `AtomicU32` Fast Path with Pushed `HAVING`
-            // (handles overlapping multi-worker segments like TPC-H Q18 `--workers 8`!).
+            // (handles overlapping multi-worker segments like relational `--workers 8`!).
             // When `group_col` has bounded domain (`span <= 8_000_000`) and `val_col` is non-null,
             // non-negative exact fixed-point ALP (`exp <= 2, fac == 0, exceptions.is_empty()`),
             // run-length coalesce consecutive keys in registers and `fetch_add` into ONE flat
@@ -110932,12 +111077,12 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
     Ok(Some((rows, total_sk)))
 }
 
-/// Multi-Segment Shape A2: 1-Int + `InlineNumAcc` (`Q27`: `GROUP BY CounterID, AVG(length(URL)), COUNT(*)`)!
+/// Multi-Segment Shape A2: 1-Int + `InlineNumAcc` ( `GROUP BY tenant_id, AVG(length(URL)), COUNT(*)`)!
 /// Uses lock-free per-worker `FlatIntInlineMap` with a 1-entry run-length cache (zero hash probes
-/// on sorted `ORDER BY[0]` keys like `CounterID`!) + automatic 32-shard overflow spill for
+/// on sorted `ORDER BY[0]` keys like `tenant_id`!) + automatic 32-shard overflow spill for
 /// high-cardinality keys!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_a2_1int_inline(
+fn execute_multi_seg_int1_inline(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -110959,7 +111104,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
     if n_aggs == 0 {
         return Ok(None);
     }
-    // 1-Int Single-Sum/Avg Lock-Free Radix Engine (`TPC-H Q18`: `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`)!
+    // 1-Int Single-Sum/Avg Lock-Free Radix Engine (`relational `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`)!
     if n_aggs == 1
         && matches!(
             final_inline_kinds[0],
@@ -110971,7 +111116,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
         && let Some(val_col_name) = aggs[0].column_name()
         && let Some(&val_col_idx) = col_idx_by_low.get(&val_col_name.to_ascii_lowercase())
     {
-        return execute_multi_seg_shape_a2_1int_radix_single(
+        return execute_multi_seg_int1_radix_single(
             active_segs,
             schema,
             pred_plan,
@@ -111057,7 +111202,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
     };
     let spill_fn_ref = &spill_map_into_shards;
 
-    // Pre-classify cold `V2_CHAR_LENS` fast path (`Q27`: `GROUP BY int_col, AVG(length(str_col)),
+    // Pre-classify cold `V2_CHAR_LENS` fast path ( `GROUP BY int_col, AVG(length(str_col)),
     // COUNT(*) [WHERE str_col <> '']`): reads ONLY `lens_sec` (~90 KiB) + BP128 `tail`, completely
     // skipping `dict_sec` (9+ MiB/seg) disk I/O & front-code string decompression!
     #[derive(Clone, Copy)]
@@ -111066,7 +111211,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
         skip_empty: bool,
         has_byte_len: bool,
         has_char_len: bool,
-        shape: Q27DictLenShape,
+        shape: DictLenAggShape,
     }
     let cold_v2_len_cfg: Option<ColdV2LenCfg> = if !pred_plan.has_extra()
         && pred_plan.col_cmps.is_empty()
@@ -111148,12 +111293,12 @@ fn execute_multi_seg_shape_a2_1int_inline(
             }
             if all_ok && !(has_byte_len && has_char_len) {
                 let shape_opt = if aggs.len() == 2 && len_cnt == 1 && cnt_cnt == 1 {
-                    Some(Q27DictLenShape::LenAndCount {
+                    Some(DictLenAggShape::LenAndCount {
                         len_idx: len_idx_opt.unwrap(),
                         cnt_idx: cnt_idx_opt.unwrap(),
                     })
                 } else if aggs.len() == 1 && len_cnt == 1 {
-                    Some(Q27DictLenShape::SingleLen)
+                    Some(DictLenAggShape::SingleLen)
                 } else {
                     None
                 };
@@ -111190,7 +111335,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
                 }
                 let seg = active_segs[idx];
 
-                // Ultra-Fast Cold `V2_CHAR_LENS` Path (`Q27`): bypasses `dict_sec` I/O & decode!
+                // Fast Cold `V2_CHAR_LENS` Path: bypasses `dict_sec` I/O & decode!
                 if let Some(cfg) = cold_v2_len_cfg
                     && matches!(
                         resolve_pgm_row_window(seg, schema, pred_plan),
@@ -111278,13 +111423,13 @@ fn execute_multi_seg_shape_a2_1int_inline(
                                 1
                             };
                             #[cfg(test)]
-                            V2_CHAR_LENS_Q27_COLD_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                            V2_CHAR_LENS_COLD_HITS.fetch_add(1, AtomicOrdering::Relaxed);
                             if tile_workers <= 1 {
                                 let mut last_key: Option<(i64, usize)> = None;
                                 for t in 0..num_tiles {
                                     let start = t * CT_TILE_ROWS;
                                     let len = (row_count - start).min(CT_TILE_ROWS);
-                                    scan_q27_fdbp_bp128_nullfree_tile(
+                                    scan_dict_len_fdbp_bp128_nullfree_tile(
                                         &g_bp,
                                         &d_view,
                                         &lens_tail.meta,
@@ -111318,7 +111463,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
                                             }
                                             let start = t * CT_TILE_ROWS;
                                             let len = (row_count - start).min(CT_TILE_ROWS);
-                                            scan_q27_fdbp_bp128_nullfree_tile(
+                                            scan_dict_len_fdbp_bp128_nullfree_tile(
                                                 g_bp_ref,
                                                 d_view_ref,
                                                 meta_ref,
@@ -111360,7 +111505,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
                                 let mut c_buf = [0u64; 128];
                                 let mut last_key: Option<(i64, usize)> = None;
                                 #[cfg(test)]
-                                V2_CHAR_LENS_Q27_COLD_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                                V2_CHAR_LENS_COLD_HITS.fetch_add(1, AtomicOrdering::Relaxed);
                                 let mut row = 0usize;
                                 let mut b = 0usize;
                                 while row < row_count {
@@ -111400,11 +111545,11 @@ fn execute_multi_seg_shape_a2_1int_inline(
                                         };
                                         let accs = w_map.accs_slice_mut(off);
                                         match cfg.shape {
-                                            Q27DictLenShape::SingleLen => {
+                                            DictLenAggShape::SingleLen => {
                                                 accs[0].int_sum += lval as i128;
                                                 accs[0].add_count(1);
                                             }
-                                            Q27DictLenShape::LenAndCount { len_idx, cnt_idx } => {
+                                            DictLenAggShape::LenAndCount { len_idx, cnt_idx } => {
                                                 accs[len_idx].int_sum += lval as i128;
                                                 accs[len_idx].add_count(1);
                                                 accs[cnt_idx].add_count(1);
@@ -111550,7 +111695,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
                 let dense_unfiltered = sels_ref.is_none() && pred_ref.is_empty();
                 #[derive(Clone, Copy)]
                 enum FusedLenShape {
-                    /// Specialized 2-agg `Q27` shape: one `(Sum|Avg)(Byte|Char)Len` + one `CountStar|CountCol`.
+                    /// Specialized 2-agg shape: one `(Sum|Avg)(Byte|Char)Len` + one `CountStar|CountCol`.
                     LenAndCount { len_idx: usize, cnt_idx: usize },
                     /// Specialized single `(Sum|Avg)(Byte|Char)Len` agg at slot 0.
                     SingleLen,
@@ -111745,7 +111890,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
                             let skip_empty = *skip_empty;
                             let has_char_len = *has_char_len;
                             let shape = *shape;
-                            // Fused `Q27` direct length pass (`WHERE str_col <> ''` +
+                            // Fused direct length pass (`WHERE str_col <> ''` +
                             // `AvgByteLen`/`SumByteLen`/`AvgCharLen`/`SumCharLen`/`CountStar`):
                             // 1) For `TiledZstdStr` with `TILED_STR_FLAG_BYTE_LEN_STREAM` where
                             //    `!has_char_len || p.tile_is_ascii(pt)`, decodes ONLY the compact
@@ -112396,7 +112541,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
                             shape,
                         }) = fused_pass_ref
                         {
-                            // Fused `Q27` `DictStrFdbp` direct length pass: uses O(1) constant-key
+                            // Fused `DictStrFdbp` direct length pass: uses O(1) constant-key
                             // & constant-code BP128 fast paths + branchless empty-string skipping!
                             let CtBlockView::DictStrFdbp(d) = &views_ref[*sv] else {
                                 unreachable!();
@@ -112419,20 +112564,20 @@ fn execute_multi_seg_shape_a2_1int_inline(
                             if str_nbm.is_none()
                                 && gv_nbm.is_none()
                                 && let CtBlockView::Int64Bp128(g_bp) = &views_ref[gv]
-                                && let Some(q27_shape) = match shape {
+                                && let Some(dict_len_shape) = match shape {
                                     FusedLenShape::LenAndCount { len_idx, cnt_idx } => {
-                                        Some(Q27DictLenShape::LenAndCount { len_idx, cnt_idx })
+                                        Some(DictLenAggShape::LenAndCount { len_idx, cnt_idx })
                                     }
-                                    FusedLenShape::SingleLen => Some(Q27DictLenShape::SingleLen),
+                                    FusedLenShape::SingleLen => Some(DictLenAggShape::SingleLen),
                                     FusedLenShape::General => None,
                                 }
                             {
-                                scan_q27_fdbp_bp128_nullfree_tile(
+                                scan_dict_len_fdbp_bp128_nullfree_tile(
                                     g_bp,
                                     &d.as_ids_view(),
                                     meta,
                                     skip_empty,
-                                    q27_shape,
+                                    dict_len_shape,
                                     heavy_keys_ref,
                                     t,
                                     start,
@@ -112829,7 +112974,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
         return Ok(None);
     }
     if cold_v2_len_used.load(AtomicOrdering::Relaxed) {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
     }
     let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
 
@@ -112897,7 +113042,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
         return Ok(Some((out, total_sk)));
     }
 
-    // Zero-lock fast path (`Q27`!): merge per-worker `FlatIntInlineMap`s directly!
+    // Zero-lock fast path: merge per-worker `FlatIntInlineMap`s directly!
     let mut it = worker_outs.into_iter();
     let Some((mut merged, first_null)) = it.next() else {
         return Ok(Some((Vec::new(), total_sk)));
@@ -112951,30 +113096,33 @@ fn execute_multi_seg_shape_a2_1int_inline(
     Ok(Some((rows, total_sk)))
 }
 
-static Q28_RADIX_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+static DERIVED_STR_RADIX_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// Number of times `try_execute_multi_seg_q28_radix` ran to completion and returned its own
+/// Number of times `try_execute_multi_seg_derived_str_radix` ran to completion and returned its own
 /// result (`Ok(Some(..))`) (diagnostic/test counter). Calls that entered the engine and then fell
 /// back to the generic path (`Ok(None)`) or returned an error are NOT counted, so a test that
 /// sees this counter advance knows the radix engine actually produced the rows.
-pub fn q28_radix_execution_count() -> u64 {
-    Q28_RADIX_EXECUTIONS.load(std::sync::atomic::Ordering::Relaxed)
+pub fn derived_str_radix_execution_count() -> u64 {
+    DERIVED_STR_RADIX_EXECUTIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// V4 Dedicated Zero-Copy `Q28` Engine (`REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')`
-/// + `{CountStar, CountCol, SumByteLen, AvgByteLen, MinCol}` on the SAME string column):
-/// - Pass 1 (16 cores, 100% lock-free): L2-resident `16_384`-slot (`768 KiB`) Zipfian hot-domain
-///   pre-aggregator absorbs ~85–90% of rows in L2; once frozen at `8_192` occupied domains, tail
-///   rows scatter compact 32-byte zero-copy `Q28RadixRow`s into 256-way lock-free radix!
-/// - Zero-copy `MinStr`: tracks `(min_pfx: u64, tile_meta, ref_off, ref_len)` directly into
-///   decoded `Arc<Vec<u8>>` tiles (ZERO `Box<[u8]>` heap allocs, 1-cycle prefix rejection!).
-/// - Pass 2 (16 cores, 100% lock-free): steals partitions `0..256`, merges both pre-aggregated
-///   hot slots and tail rows into ONE worker-reused L2 `Q28PartMap`, and applies `having_hint`
-///   (`HAVING COUNT(*) > 100000`) BEFORE allocating any `String` or `JsonValue`!
+/// Fast path for the URL host pattern that ClickBench query 28 uses, in any spelling. Other patterns use the general engine.
 ///
-/// Increments `Q28_RADIX_EXECUTIONS` only on the final `Ok(Some(..))` return (TRA-98).
+/// Derived-string radix aggregation engine (`REGEXP_REPLACE` domain extraction +
+/// `{CountStar, CountCol, SumByteLen, AvgByteLen, MinCol}` on the same string column):
+/// - Pass 1 (parallel per-worker scan): L2-resident `16_384`-slot (`768 KiB`) hot-key
+///   pre-aggregator absorbs frequent domains in L2; once frozen at `8_192` occupied domains, tail
+///   rows scatter compact `OwnedStrAggItem` entries into 256-way `RadixStrChunks` partitions
+///   (synchronized with per-partition mutexes on chunk flush).
+/// - Inline `MinStr` tracking: tracks `(min_pfx: u64, ref_off, ref_len)` against the partition
+///   byte arena without per-row heap allocations.
+/// - Pass 2 (parallel partition work-stealing): steals partitions `0..256` from `RadixStrChunks`,
+///   merges pre-aggregated hot slots and tail rows into a worker-reused L2 `PartStrAggMap`, and
+///   applies `having_hint` before allocating output `String` or `JsonValue` values.
+///
+/// Increments `DERIVED_STR_RADIX_EXECUTIONS` only on the final `Ok(Some(..))` return.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn try_execute_multi_seg_q28_radix(
+fn try_execute_multi_seg_derived_str_radix(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -112987,8 +113135,8 @@ fn try_execute_multi_seg_q28_radix(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
-    const Q28_RADIX_PARTS: usize = 256;
-    let owned_parts: RadixStrChunks<Q28OwnedItem> = RadixStrChunks::new(Q28_RADIX_PARTS);
+    const DERIVED_STR_RADIX_PARTS: usize = 256;
+    let owned_parts: RadixStrChunks<OwnedStrAggItem> = RadixStrChunks::new(DERIVED_STR_RADIX_PARTS);
     let null_count = AtomicU64::new(0);
     let pgm_skipped = AtomicU64::new(0);
     let fallback = AtomicBool::new(false);
@@ -113004,21 +113152,21 @@ fn try_execute_multi_seg_q28_radix(
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn q28_feed_weighted(
+    fn derived_str_radix_feed_weighted(
         ref_bytes: &[u8],
         dot_nl: bool,
         add_count: u64,
         add_len_sum: u64,
-        hot_map: &mut Q28HotMap,
-        tail_pre: &mut Q28HotMap,
-        owned_scatter: &mut RadixStrScatterBufs<Q28OwnedItem>,
-        owned_parts_ref: &RadixStrChunks<Q28OwnedItem>,
+        hot_map: &mut HotStrAggMap,
+        tail_pre: &mut HotStrAggMap,
+        owned_scatter: &mut RadixStrScatterBufs<OwnedStrAggItem>,
+        owned_parts_ref: &RadixStrChunks<OwnedStrAggItem>,
     ) -> bool {
         let (dom, dom_delta) = if ref_bytes.is_empty() {
             (&[][..], 0u32)
         } else {
             let _ = dot_nl;
-        let d = extract_clickbench_url_domain_bytes(ref_bytes);
+        let d = extract_url_domain_or_orig(ref_bytes);
             let delta = ((d.as_ptr() as usize) - (ref_bytes.as_ptr() as usize)) as u32;
             (d, delta)
         };
@@ -113051,7 +113199,7 @@ fn try_execute_multi_seg_q28_radix(
         owned_scatter.push(
             h,
             ref_bytes,
-            |off, len| Q28OwnedItem {
+            |off, len| OwnedStrAggItem {
                 hash: h,
                 len_sum: add_len_sum,
                 count: add_count,
@@ -113065,16 +113213,16 @@ fn try_execute_multi_seg_q28_radix(
         )
     }
 
-    // Pass 1 (100% LOCK-FREE, ZERO TILE PINNING!):
+    // Pass 1 (parallel per-worker scan, no tile pinning; chunk flushes lock per-partition mutexes):
     // - Permanent 8K L2 `hot_map` absorbs ~85-90% Zipfian hot domains across all segments.
     // - Rolling 2K / 1 MiB `tail_pre` collapses clustered tail domains before copying owned
     //   `ref_bytes` into `owned_parts`.
-    // - Every decoded `Referer` tile and raw segment block is DROPPED immediately after scan!
+    // - Every decoded source tile and raw segment block is dropped immediately after scan.
     let _ = run_ct_workers(workers, |wid| {
-        let mut hot_map = Q28HotMap::new();
-        let mut tail_pre = Q28HotMap::new_tail_pre_reducer();
+        let mut hot_map = HotStrAggMap::new();
+        let mut tail_pre = HotStrAggMap::new_tail_pre_reducer();
         let mut owned_scatter =
-            RadixStrScatterBufs::<Q28OwnedItem>::new(Q28_RADIX_PARTS, 32_768, 512);
+            RadixStrScatterBufs::<OwnedStrAggItem>::new(DERIVED_STR_RADIX_PARTS, 32_768, 512);
         let mut local_null = 0u64;
         let mut local_sk = 0u64;
         let mut c_buf = [u32::MAX; 128];
@@ -113144,9 +113292,9 @@ fn try_execute_multi_seg_q28_radix(
                  eff_start: usize,
                  eff_end: usize,
                  local_null: &mut u64,
-                 hot_map: &mut Q28HotMap,
-                 tail_pre: &mut Q28HotMap,
-                 owned_scatter: &mut RadixStrScatterBufs<Q28OwnedItem>|
+                 hot_map: &mut HotStrAggMap,
+                 tail_pre: &mut HotStrAggMap,
+                 owned_scatter: &mut RadixStrScatterBufs<OwnedStrAggItem>|
                  -> Result<bool> {
                     let mut pos = 0usize;
                     if let Some(bm) = nbm {
@@ -113177,7 +113325,7 @@ fn try_execute_multi_seg_q28_radix(
                             if r < eff_start || (filter_non_empty && slen == 0) {
                                 continue;
                             }
-                            if !q28_feed_weighted(
+                            if !derived_str_radix_feed_weighted(
                                 &data[str_start..str_end],
                                 dot_nl,
                                 1,
@@ -113212,7 +113360,7 @@ fn try_execute_multi_seg_q28_radix(
                             if r < eff_start || (filter_non_empty && slen == 0) {
                                 continue;
                             }
-                            if !q28_feed_weighted(
+                            if !derived_str_radix_feed_weighted(
                                 &data[str_start..str_end],
                                 dot_nl,
                                 1,
@@ -113290,8 +113438,8 @@ fn try_execute_multi_seg_q28_radix(
                     }
                 }
                 CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => {
-                    // Per-dictionary memoization for `ClickBenchUrlDomain`: use precomputed
-                    // `dict_entry_counts()` with ZERO BP128 row scan when available on a full
+                    // Per-dictionary memoization for `UrlDomainExtract`: use precomputed
+                    // `dict_entry_counts` with zero BP128 row scan when available on a full
                     // segment, otherwise count dictionary code frequencies in a tight array loop!
                     let dict = views[sv].dict_entries().unwrap();
                     let precomputed_counts: Option<&[u32]> =
@@ -113348,7 +113496,7 @@ fn try_execute_multi_seg_q28_radix(
                         }
                         let cnt_u64 = cnt as u64;
                         let len_sum = (b.len() as u64).saturating_mul(cnt_u64);
-                        if !q28_feed_weighted(
+                        if !derived_str_radix_feed_weighted(
                             b,
                             dot_nl,
                             cnt_u64,
@@ -113390,24 +113538,24 @@ fn try_execute_multi_seg_q28_radix(
         return Ok(None);
     }
 
-    // Pass 2 (16 cores, 100% lock-free): steal partitions `0..256`, merge owned items in ONE
-    // worker-reused L2 `Q28PartMap`, drop each chunk immediately, and prune via `having_hint`
-    // BEFORE `String`/`JsonValue` alloc!
-    let p2_workers = ct_worker_count().clamp(1, Q28_RADIX_PARTS);
+    // Pass 2 (parallel work-stealing over partitions `0..256`): merge owned items in one
+    // worker-reused L2 `PartStrAggMap`, drop each chunk immediately, and prune via `having_hint`
+    // before `String`/`JsonValue` allocation.
+    let p2_workers = ct_worker_count().clamp(1, DERIVED_STR_RADIX_PARTS);
     let next_p = AtomicUsize::new(0);
     let next_p_ref = &next_p;
     let p2_ov = AtomicBool::new(false);
     let p2_ov_ref = &p2_ov;
 
     let per_worker: Vec<Vec<(Vec<JsonValue>, Vec<JsonValue>)>> = run_ct_workers(p2_workers, |_| {
-        let mut part_map = Q28PartMap::with_capacity(1024);
+        let mut part_map = PartStrAggMap::with_capacity(1024);
         let mut w_rows: Vec<(Vec<JsonValue>, Vec<JsonValue>)> = Vec::new();
         loop {
             if p2_ov_ref.load(AtomicOrdering::Relaxed) {
                 return Ok(Vec::new());
             }
             let p = next_p_ref.fetch_add(1, AtomicOrdering::Relaxed);
-            if p >= Q28_RADIX_PARTS {
+            if p >= DERIVED_STR_RADIX_PARTS {
                 break;
             }
             ct_query_check()?;
@@ -113519,18 +113667,18 @@ fn try_execute_multi_seg_q28_radix(
         }
     }
     apply_final_rows_topk(&mut out, top_k);
-    // TRA-98: count only completed radix runs; every `Ok(None)` fallback and `Err` above returns
+    // count only completed radix runs; every `Ok(None)` fallback and `Err` above returns
     // before this point, so the counter proves the radix engine produced these rows.
-    Q28_RADIX_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+    DERIVED_STR_RADIX_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
     Ok(Some((out, pgm_skipped.load(AtomicOrdering::Relaxed))))
 }
 
 /// Multi-Segment Shape E: 1-Str (bare column or single string expression like `REGEXP_REPLACE`) +
 /// unboxed `InlineMixedAcc` (`CountStar`, `CountCol`, `Sum`/`Avg`, `SumByteLen`/`AvgByteLen`,
-/// `MinStr`, `MaxStr` — covering ClickBench `Q28` & `Q21`!) across 32 `FlatArenaStrMap<usize>`
+/// `MinStr`, `MaxStr` — covering columnar) across 32 `FlatArenaStrMap<usize>`
 /// shards with ZERO per-segment `CtCanonicalKey`/`CtGlobalAcc` boxing!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_e_1str_mixed(
+fn execute_multi_seg_str1_mixed_group(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -113567,12 +113715,12 @@ fn execute_multi_seg_shape_e_1str_mixed(
             block_cache,
         )?
     {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
 
-    // V4 Dedicated Zero-Copy `Q28` Engine dispatch:
-    // Triggers for `ClickBenchUrlDomain` on a single string column with `{CountStar, CountCol,
+    // Derived-string radix fast-path dispatch:
+    // Triggers for `UrlDomainExtract` on a single string column with `{CountStar, CountCol,
     // SumByteLen, AvgByteLen, MinCol}` on that same column, and either no predicates or `col <> ''`.
     if bare_col_idx.is_none()
         && let Some(CustomGroupKey::RegexpReplace {
@@ -113582,7 +113730,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
         }) = expr_key
         && matches!(
             CompiledRegexpReplace::compile(pattern, replacement),
-            Some(CompiledRegexpReplace::ClickBenchUrlDomain)
+            Some(CompiledRegexpReplace::UrlDomainExtract)
         )
         && let Some(&src_col_idx) = col_idx_by_low.get(&col.to_ascii_lowercase())
         && !pred_plan.has_extra()
@@ -113600,7 +113748,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
             _ => false,
         })
     {
-        let q28_filter_opt: Option<bool> = if pred_plan.groups.is_empty() {
+        let str_filter_opt: Option<bool> = if pred_plan.groups.is_empty() {
             Some(false)
         } else if pred_plan.groups.len() == 1
             && pred_plan.groups[0].target == PredColTarget::Declared(src_col_idx)
@@ -113619,8 +113767,8 @@ fn execute_multi_seg_shape_e_1str_mixed(
             None
         };
         if !ct_int_expr_legacy()
-            && let Some(filter_non_empty) = q28_filter_opt
-            && let Some(res) = try_execute_multi_seg_q28_radix(
+            && let Some(filter_non_empty) = str_filter_opt
+            && let Some(res) = try_execute_multi_seg_derived_str_radix(
                 active_segs,
                 schema,
                 pred_plan,
@@ -113634,12 +113782,12 @@ fn execute_multi_seg_shape_e_1str_mixed(
                 block_cache,
             )?
         {
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
             return Ok(Some(res));
         }
     }
-    type ShapeEShard = (FlatArenaStrMap<usize>, Vec<InlineMixedAcc>);
-    let shards: Vec<Mutex<ShapeEShard>> = (0..MULTI_SEG_SHARDS)
+    type Str1MixedShard = (FlatArenaStrMap<usize>, Vec<InlineMixedAcc>);
+    let shards: Vec<Mutex<Str1MixedShard>> = (0..MULTI_SEG_SHARDS)
         .map(|_| Mutex::new((FlatArenaStrMap::with_capacity(256, 8192), Vec::new())))
         .collect();
     let pgm_skipped = AtomicU64::new(0);
@@ -113652,7 +113800,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
     let fb_ref = &fallback;
     let next_ref = &next_seg;
 
-    let drain_single_shard = |local: &mut ShapeEShard, off: usize| -> bool {
+    let drain_single_shard = |local: &mut Str1MixedShard, off: usize| -> bool {
         let (ref mut lmap, ref mut laccs) = *local;
         if lmap.is_empty() {
             return true;
@@ -113721,9 +113869,9 @@ fn execute_multi_seg_shape_e_1str_mixed(
 
     let worker_nulls: Vec<Option<Vec<InlineMixedAcc>>> = run_ct_workers(seg_workers, |wid| {
         // Lock-free single per-worker `(FlatArenaStrMap<usize>, Vec<InlineMixedAcc>)`: avoids
-        // 32-way L2/L3 cache thrashing and repeated mutex drains on `Q28` (~100k–200k domains),
+        // 32-way L2/L3 cache thrashing and repeated mutex drains on (~100k–200k domains),
         // spilling only if a worker exceeds 262,144 distinct groups or once at worker exit!
-        let mut local_shard: ShapeEShard = (FlatArenaStrMap::with_capacity(1024, 32768), Vec::new());
+        let mut local_shard: Str1MixedShard = (FlatArenaStrMap::with_capacity(1024, 32768), Vec::new());
         let mut w_null: Option<Vec<InlineMixedAcc>> = None;
         let mut local_sk = 0u64;
         const SHAPE_E_LOCAL_FLUSH_GROUPS: usize = 262_144;
@@ -113934,9 +114082,8 @@ fn execute_multi_seg_shape_e_1str_mixed(
             let mk_ref = seg_mixed_kinds.as_slice();
 
             // Direct single-pass contiguous tile-buffer fast path for single-string-column
-            // queries (`Q28`: `REGEXP_REPLACE(Referer, ...)` + `AVG(length(Referer))`, `COUNT(*)`,
-            // `MIN(Referer)` `WHERE Referer <> ''`): avoids 2x cursor scan + mask/sel compaction
-            // AND reuses the exact `&[u8]` slice directly for key extraction AND all aggregates!
+            // queries (`REGEXP_REPLACE(col, ...)` + `AVG(length(col))`, `COUNT(*)`, `MIN(col)`
+            // with `WHERE col <> ''`): avoids duplicate cursor scans and mask compaction.
             let direct_single_str_opt: Option<(usize, bool)> = if sels_ref.is_none()
                 && pgm_row_window.is_none()
                 && pred_ref.col_cmps.is_empty()
@@ -113989,7 +114136,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
                 None
             };
 
-            let scan_tiles = |lshard: &mut ShapeEShard,
+            let scan_tiles = |lshard: &mut Str1MixedShard,
                               lnull: &mut Option<Vec<InlineMixedAcc>>,
                               drain_off: usize|
              -> Result<()> {
@@ -114226,7 +114373,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
 
             if tile_workers >= 2 {
                 let t_nulls = run_ct_workers(tile_workers, |tw_id| {
-                    let mut tshard: ShapeEShard =
+                    let mut tshard: Str1MixedShard =
                         (FlatArenaStrMap::with_capacity(512, 16384), Vec::new());
                     let mut tnull: Option<Vec<InlineMixedAcc>> = None;
                     let off = ((wid * 7).wrapping_add(tw_id * 5)) & MULTI_SEG_SHARD_MASK;
@@ -114280,7 +114427,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
         }
     }
 
-    let owned_shards: Vec<ShapeEShard> = shards
+    let owned_shards: Vec<Str1MixedShard> = shards
         .into_iter()
         .map(|m| m.into_inner().unwrap())
         .collect();
@@ -114338,7 +114485,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
     }
     apply_final_rows_topk(&mut out, top_k);
     if !ct_int_expr_legacy() {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
     }
     Ok(Some((out, total_sk)))
 }
@@ -114387,7 +114534,7 @@ fn classify_multi_seg_inline_aggs(
 }
 
 /// Flat 18-core `(seg, tile)` wave for 2-column low-cardinality `FlatGroupedArithKernel`
-/// (`nslots <= 64`, e.g. TPC-H Q01!). Skips redundant two-phase `phase1_sels` materialization
+/// (`nslots <= 64`, e.g. relational). Skips redundant two-phase `phase1_sels` materialization
 /// and eliminates E-core stragglers on 2..17 segment tables by stealing tiles dynamically across
 /// ALL CPU cores!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -114403,7 +114550,7 @@ fn execute_multi_seg_flat_2col_low_card_arith(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
-    // Quick pre-check: Q01FusedSpec only fires for `>= 5` pure numeric/count aggregates
+    // Quick pre-check: FlatArithFusedSpec only fires for `>= 5` pure numeric/count aggregates
     // (`CountStar | CountCol | SumCol | AvgCol | SumExpr`), skipping expensive string aggs up front!
     if aggs.len() < 5
         || !aggs.iter().all(|a| {
@@ -114459,22 +114606,22 @@ fn execute_multi_seg_flat_2col_low_card_arith(
         },
     )?;
 
-    struct Q01FlatSeg<'a> {
+    struct FlatArithSeg<'a> {
         row_count: usize,
         views: Vec<CtBlockView<'a>>,
         d0: FlatDomain,
         d1: FlatDomain,
         nslots: usize,
         s1_cnt: usize,
-        q01: Q01FusedSpec,
-        q01_alp: Option<Q01AlpIntSpec>,
+        full_scan_agg: FlatArithFusedSpec,
+        full_scan_agg_alp: Option<FlatArithAlpIntSpec>,
         f64_col_views: Vec<usize>,
         bindings: Vec<FlatAggBinding>,
         bound_pred: BoundTilePlan<'a>,
         bound_aggs: Vec<BoundAggOp>,
     }
 
-    let mut segs: Vec<Q01FlatSeg<'_>> = Vec::with_capacity(active_segs.len());
+    let mut segs: Vec<FlatArithSeg<'_>> = Vec::with_capacity(active_segs.len());
     for (si, raw_blocks) in io_blocks.iter().enumerate() {
         let seg = active_segs[si];
         let row_count = seg.row_count as usize;
@@ -114540,23 +114687,23 @@ fn execute_multi_seg_flat_2col_low_card_arith(
         else {
             return Ok(None);
         };
-        let Some(q01) = kernel.q01_fast else {
+        let Some(full_scan_agg) = kernel.full_scan_agg_fast else {
             return Ok(None);
         };
-        let q01_alp = Q01AlpIntSpec::try_compile(&views, &kernel.f64_col_views, q01);
+        let full_scan_agg_alp = FlatArithAlpIntSpec::try_compile(&views, &kernel.f64_col_views, full_scan_agg);
         let bound_pred = BoundTilePlan::bind_for_seg(pred_plan, &col_idx_to_view, &views, seg, schema);
         if bound_pred.always_false {
             continue;
         }
-        segs.push(Q01FlatSeg {
+        segs.push(FlatArithSeg {
             row_count,
             views,
             d0,
             d1,
             nslots,
             s1_cnt,
-            q01,
-            q01_alp,
+            full_scan_agg,
+            full_scan_agg_alp,
             f64_col_views: kernel.f64_col_views,
             bindings: kernel.bindings,
             bound_pred,
@@ -114581,12 +114728,12 @@ fn execute_multi_seg_flat_2col_low_card_arith(
     let next_task = AtomicUsize::new(0);
     let next_task_ref = &next_task;
 
-    struct Q01SegAcc {
+    struct FlatArithSegAcc {
         cnt: [u64; 64],
         sums: [[f64; 64]; 5],
         valid_cnts: [[u64; 64]; 5],
     }
-    impl Q01SegAcc {
+    impl FlatArithSegAcc {
         fn new() -> Self {
             Self {
                 cnt: [0u64; 64],
@@ -114596,18 +114743,18 @@ fn execute_multi_seg_flat_2col_low_card_arith(
         }
     }
 
-    let partials: Vec<Vec<Q01SegAcc>> = run_ct_workers(workers, |_| {
-        let mut st: Vec<Q01SegAcc> = (0..n_segs).map(|_| Q01SegAcc::new()).collect();
+    let partials: Vec<Vec<FlatArithSegAcc>> = run_ct_workers(workers, |_| {
+        let mut st: Vec<FlatArithSegAcc> = (0..n_segs).map(|_| FlatArithSegAcc::new()).collect();
         let mut mask_buf = Vec::new();
         let mut str_cursors: Vec<CtTileStrCursor<'_>> = Vec::new();
         let mut slot_buf = [0usize; 128];
         let mut slot_buf1 = [0usize; 128];
         let mut f64_vals = [[0.0f64; 128]; 4];
         let mut f64_valid = [0u128; 4];
-        let mut q01_iq = [0i64; 128];
-        let mut q01_ie = [0i64; 128];
-        let mut q01_id = [0i64; 128];
-        let mut q01_it = [0i64; 128];
+        let mut full_scan_agg_iq = [0i64; 128];
+        let mut full_scan_agg_ie = [0i64; 128];
+        let mut full_scan_agg_id = [0i64; 128];
+        let mut full_scan_agg_it = [0i64; 128];
         let mut tile_i128 = [[0i128; 64]; 5];
         loop {
             let tidx = next_task_ref.fetch_add(1, AtomicOrdering::Relaxed);
@@ -114644,7 +114791,7 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                 false
             };
 
-            let q01 = sg.q01;
+            let full_scan_agg = sg.full_scan_agg;
             let nslots = sg.nslots;
             let s1_cnt = sg.s1_cnt;
             let mut tile_sums = [[0.0f64; 64]; 5];
@@ -114683,8 +114830,8 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                 for li in 0..chunk_len {
                     slot_buf[li] = slot_buf[li] * s1_cnt + slot_buf1[li];
                 }
-                // Breakthrough 4: ALP Integerized Multi-Seg Q01 kernel (ZERO scvtf, ZERO fdiv!).
-                if let Some(aspec) = sg.q01_alp
+                // Breakthrough 4: ALP Integerized Multi-Seg kernel (ZERO scvtf, ZERO fdiv!).
+                if let Some(aspec) = sg.full_scan_agg_alp
                     && chunk_start.is_multiple_of(128)
                     && aspec.block_exception_free(views, chunk_start >> 7)
                 {
@@ -114700,10 +114847,10 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                         &views[aspec.v_disc],
                         &views[aspec.v_tax],
                     ) {
-                        let _ = pq.alp.unpack_block_ints(blk, &mut q01_iq);
-                        let _ = pe.alp.unpack_block_ints(blk, &mut q01_ie);
-                        let _ = pd.alp.unpack_block_ints(blk, &mut q01_id);
-                        let _ = pt.alp.unpack_block_ints(blk, &mut q01_it);
+                        let _ = pq.alp.unpack_block_ints(blk, &mut full_scan_agg_iq);
+                        let _ = pe.alp.unpack_block_ints(blk, &mut full_scan_agg_ie);
+                        let _ = pd.alp.unpack_block_ints(blk, &mut full_scan_agg_id);
+                        let _ = pt.alp.unpack_block_ints(blk, &mut full_scan_agg_it);
                         let unit_disc = aspec.unit_disc;
                         let unit_tax = aspec.unit_tax;
                         let mut c_qty = [0i64; 64];
@@ -114715,15 +114862,15 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                         if m0 == u64::MAX && m1 == u64::MAX && chunk_len == 128 {
                             for li in 0..128 {
                                 let s = slot_buf[li];
-                                let ep = q01_ie[li];
-                                let dc = q01_id[li];
+                                let ep = full_scan_agg_ie[li];
+                                let dc = full_scan_agg_id[li];
                                 let dp = ep * (unit_disc - dc);
                                 c_cnt[s] += 1;
-                                c_qty[s] += q01_iq[li];
+                                c_qty[s] += full_scan_agg_iq[li];
                                 c_ep[s] += ep;
                                 c_disc[s] += dc;
                                 c_dp[s] += dp;
-                                c_chg[s] += dp * (unit_tax + q01_it[li]);
+                                c_chg[s] += dp * (unit_tax + full_scan_agg_it[li]);
                             }
                         } else {
                             let mut b0 = m0;
@@ -114731,30 +114878,30 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                                 let li = b0.trailing_zeros() as usize;
                                 b0 &= b0 - 1;
                                 let s = slot_buf[li];
-                                let ep = q01_ie[li];
-                                let dc = q01_id[li];
+                                let ep = full_scan_agg_ie[li];
+                                let dc = full_scan_agg_id[li];
                                 let dp = ep * (unit_disc - dc);
                                 c_cnt[s] += 1;
-                                c_qty[s] += q01_iq[li];
+                                c_qty[s] += full_scan_agg_iq[li];
                                 c_ep[s] += ep;
                                 c_disc[s] += dc;
                                 c_dp[s] += dp;
-                                c_chg[s] += dp * (unit_tax + q01_it[li]);
+                                c_chg[s] += dp * (unit_tax + full_scan_agg_it[li]);
                             }
                             let mut b1 = m1;
                             while b1 != 0 {
                                 let li = 64 + b1.trailing_zeros() as usize;
                                 b1 &= b1 - 1;
                                 let s = slot_buf[li];
-                                let ep = q01_ie[li];
-                                let dc = q01_id[li];
+                                let ep = full_scan_agg_ie[li];
+                                let dc = full_scan_agg_id[li];
                                 let dp = ep * (unit_disc - dc);
                                 c_cnt[s] += 1;
-                                c_qty[s] += q01_iq[li];
+                                c_qty[s] += full_scan_agg_iq[li];
                                 c_ep[s] += ep;
                                 c_disc[s] += dc;
                                 c_dp[s] += dp;
-                                c_chg[s] += dp * (unit_tax + q01_it[li]);
+                                c_chg[s] += dp * (unit_tax + full_scan_agg_it[li]);
                             }
                         }
                         for s in 0..nslots {
@@ -114766,11 +114913,11 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                                 tile_i128[2][s] += c_disc[s] as i128;
                                 tile_i128[3][s] += c_dp[s] as i128;
                                 tile_i128[4][s] += c_chg[s] as i128;
-                                dst.valid_cnts[q01.a_qty][s] += n;
-                                dst.valid_cnts[q01.a_ep][s] += n;
-                                dst.valid_cnts[q01.a_disc][s] += n;
-                                dst.valid_cnts[q01.a_dp][s] += n;
-                                dst.valid_cnts[q01.a_chg][s] += n;
+                                dst.valid_cnts[full_scan_agg.a_qty][s] += n;
+                                dst.valid_cnts[full_scan_agg.a_ep][s] += n;
+                                dst.valid_cnts[full_scan_agg.a_disc][s] += n;
+                                dst.valid_cnts[full_scan_agg.a_dp][s] += n;
+                                dst.valid_cnts[full_scan_agg.a_chg][s] += n;
                             }
                         }
                         tile_used_i128 = true;
@@ -114794,10 +114941,10 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                     f64_valid[ci] = vm;
                     all_non_null &= vm == full_valid;
                 }
-                let v_qty = &f64_vals[q01.c_qty];
-                let v_ep = &f64_vals[q01.c_ep];
-                let v_disc = &f64_vals[q01.c_disc];
-                let v_tax = &f64_vals[q01.c_tax];
+                let v_qty = &f64_vals[full_scan_agg.c_qty];
+                let v_ep = &f64_vals[full_scan_agg.c_ep];
+                let v_disc = &f64_vals[full_scan_agg.c_disc];
+                let v_tax = &f64_vals[full_scan_agg.c_tax];
                 let mut c_qty = [0.0f64; 64];
                 let mut c_ep = [0.0f64; 64];
                 let mut c_disc = [0.0f64; 64];
@@ -114854,23 +115001,23 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                         let n = c_cnt[s];
                         if n != 0 {
                             dst.cnt[s] += n;
-                            tile_sums[q01.a_qty][s] += c_qty[s];
-                            tile_sums[q01.a_ep][s] += c_ep[s];
-                            tile_sums[q01.a_disc][s] += c_disc[s];
-                            tile_sums[q01.a_dp][s] += c_dp[s];
-                            tile_sums[q01.a_chg][s] += c_chg[s];
-                            dst.valid_cnts[q01.a_qty][s] += n;
-                            dst.valid_cnts[q01.a_ep][s] += n;
-                            dst.valid_cnts[q01.a_disc][s] += n;
-                            dst.valid_cnts[q01.a_dp][s] += n;
-                            dst.valid_cnts[q01.a_chg][s] += n;
+                            tile_sums[full_scan_agg.a_qty][s] += c_qty[s];
+                            tile_sums[full_scan_agg.a_ep][s] += c_ep[s];
+                            tile_sums[full_scan_agg.a_disc][s] += c_disc[s];
+                            tile_sums[full_scan_agg.a_dp][s] += c_dp[s];
+                            tile_sums[full_scan_agg.a_chg][s] += c_chg[s];
+                            dst.valid_cnts[full_scan_agg.a_qty][s] += n;
+                            dst.valid_cnts[full_scan_agg.a_ep][s] += n;
+                            dst.valid_cnts[full_scan_agg.a_disc][s] += n;
+                            dst.valid_cnts[full_scan_agg.a_dp][s] += n;
+                            dst.valid_cnts[full_scan_agg.a_chg][s] += n;
                         }
                     }
                 } else {
-                    let vm_qty = f64_valid[q01.c_qty];
-                    let vm_ep = f64_valid[q01.c_ep];
-                    let vm_disc = f64_valid[q01.c_disc];
-                    let vm_tax = f64_valid[q01.c_tax];
+                    let vm_qty = f64_valid[full_scan_agg.c_qty];
+                    let vm_ep = f64_valid[full_scan_agg.c_ep];
+                    let vm_disc = f64_valid[full_scan_agg.c_disc];
+                    let vm_tax = f64_valid[full_scan_agg.c_tax];
                     for half in 0..2 {
                         let mut bm = if half == 0 { m0 } else { m1 };
                         let base_li = half * 64;
@@ -114881,24 +115028,24 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                             let s = slot_buf[li];
                             dst.cnt[s] += 1;
                             if (vm_qty & bit) != 0 {
-                                tile_sums[q01.a_qty][s] += v_qty[li];
-                                dst.valid_cnts[q01.a_qty][s] += 1;
+                                tile_sums[full_scan_agg.a_qty][s] += v_qty[li];
+                                dst.valid_cnts[full_scan_agg.a_qty][s] += 1;
                             }
                             if (vm_ep & bit) != 0 {
-                                tile_sums[q01.a_ep][s] += v_ep[li];
-                                dst.valid_cnts[q01.a_ep][s] += 1;
+                                tile_sums[full_scan_agg.a_ep][s] += v_ep[li];
+                                dst.valid_cnts[full_scan_agg.a_ep][s] += 1;
                             }
                             if (vm_disc & bit) != 0 {
-                                tile_sums[q01.a_disc][s] += v_disc[li];
-                                dst.valid_cnts[q01.a_disc][s] += 1;
+                                tile_sums[full_scan_agg.a_disc][s] += v_disc[li];
+                                dst.valid_cnts[full_scan_agg.a_disc][s] += 1;
                             }
                             if ((vm_ep & vm_disc) & bit) != 0 {
                                 let dp = v_ep[li] * (1.0 - v_disc[li]);
-                                tile_sums[q01.a_dp][s] += dp;
-                                dst.valid_cnts[q01.a_dp][s] += 1;
+                                tile_sums[full_scan_agg.a_dp][s] += dp;
+                                dst.valid_cnts[full_scan_agg.a_dp][s] += 1;
                                 if (vm_tax & bit) != 0 {
-                                    tile_sums[q01.a_chg][s] += dp * (1.0 + v_tax[li]);
-                                    dst.valid_cnts[q01.a_chg][s] += 1;
+                                    tile_sums[full_scan_agg.a_chg][s] += dp * (1.0 + v_tax[li]);
+                                    dst.valid_cnts[full_scan_agg.a_chg][s] += 1;
                                 }
                             }
                         }
@@ -114907,7 +115054,7 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                 w = w_end;
             }
             if tile_used_i128
-                && let Some(aspec) = sg.q01_alp
+                && let Some(aspec) = sg.full_scan_agg_alp
             {
                 for s in 0..nslots {
                     if tile_i128[0][s] != 0
@@ -114916,15 +115063,15 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                         || tile_i128[3][s] != 0
                         || tile_i128[4][s] != 0
                     {
-                        tile_sums[q01.a_qty][s] +=
+                        tile_sums[full_scan_agg.a_qty][s] +=
                             scale_alp_net_exp(tile_i128[0][s], aspec.net_exp_qty);
-                        tile_sums[q01.a_ep][s] +=
+                        tile_sums[full_scan_agg.a_ep][s] +=
                             scale_alp_net_exp(tile_i128[1][s], aspec.net_exp_ep);
-                        tile_sums[q01.a_disc][s] +=
+                        tile_sums[full_scan_agg.a_disc][s] +=
                             scale_alp_net_exp(tile_i128[2][s], aspec.net_exp_disc);
-                        tile_sums[q01.a_dp][s] +=
+                        tile_sums[full_scan_agg.a_dp][s] +=
                             scale_alp_net_exp(tile_i128[3][s], aspec.net_exp_dp);
-                        tile_sums[q01.a_chg][s] +=
+                        tile_sums[full_scan_agg.a_chg][s] +=
                             scale_alp_net_exp(tile_i128[4][s], aspec.net_exp_chg);
                         tile_i128[0][s] = 0;
                         tile_i128[1][s] = 0;
@@ -114946,7 +115093,7 @@ fn execute_multi_seg_flat_2col_low_card_arith(
     let mut global_groups: CtFastHashMap<Vec<CtCanonicalKey>, Vec<CtGlobalAcc>> =
         HashMap::with_hasher(CtBuildHasher::default());
     for (pi, sg) in segs.iter().enumerate() {
-        let mut merged = Q01SegAcc::new();
+        let mut merged = FlatArithSegAcc::new();
         for p in &partials {
             let src = &p[pi];
             for s in 0..sg.nslots {
@@ -115060,7 +115207,7 @@ fn dense_sum_run_path_enabled() -> bool {
     }
 }
 
-/// Flat 18-core dense-slot 1-Int `SUM(expr)` multi-segment fast path (`TPC-H Q15` `revenue0`
+/// Parallel dense-slot 1-Int `SUM(expr)` multi-segment fast path (`supplier_revenue`
 /// and any bounded-domain integer `GROUP BY` with `SUM(arithmetic_expr)`!).
 /// Eliminates all per-group `HashMap` / `Vec<CtCanonicalKey>` allocations & 32-shard merges!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -115495,14 +115642,13 @@ fn execute_multi_seg_1int_dense_sum_expr(
     Ok(Some((out, total_sk)))
 }
 
-/// Radix Engine 1 (Tier 1): 64/256/1024-Way Lock-Free Two-Pass Compact Inline-Slot Pair Radix
-/// (`Q30`, `Q31`, `Q32`, `Q41`!).
+/// Radix Engine 1 (Tier 1): 64/256/1024-Way Lock-Free Two-Pass Compact Inline-Slot Pair Radix.
 /// - Pass 1: 16 workers unpack 128-row BP128 chunks and scatter 24-byte `CompactPairRow`s into
 ///   per-partition chunk lists (ZERO hash-table locking!).
 /// - Pass 2: 16 workers steal partitions `0..P`, probe ONE reused L2/L3-resident 40-byte-slot
 ///   `CompactPairMap`, drop each chunk immediately after probing, and emit local Top-K or rows!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_c_2int_compact_radix(
+fn execute_multi_seg_int2_compact_radix(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -115517,7 +115663,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
-    // Filtered queries (e.g. `Q30` 13.5M surviving rows) cap at `256` partitions so Pass 1
+    // Filtered queries ( 13.5M surviving rows) cap at `256` partitions so Pass 1
     // stays L1d/dTLB-resident via `CompactPairWcScatter` (`24 KiB`) and Pass 2 `CompactPairMap`
     // stays L2-resident (~160 KiB) instead of allocating 4,096 partitions!
     let num_parts = if !pred_plan.is_empty() {
@@ -115530,7 +115676,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
     } else {
         512
     };
-    let not_empty_pred_ci = ct_topk_exact::detect_single_not_empty_str_pred(pred_plan, schema);
+    let not_empty_pred_ci = columnar_topk::detect_single_not_empty_str_pred(pred_plan, schema);
     let s0_col_idx: Option<usize> = plan
         .s0_agg_idx
         .and_then(|ai| aggs[ai].column_name())
@@ -115551,7 +115697,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
     let next_ref = &next_seg;
 
     // Pass 1: Lock-free parallel scan & 24-byte row scatter into `num_parts` radix chunk lists.
-    // Flat `(seg_pos, tile_idx)` 16-core work-stealing when `2 <= active_segs.len() < workers` (`Q41`!).
+    // Flat `(seg_pos, tile_idx)` Parallel work-stealing when `2 <= active_segs.len < workers`.
     if should_use_flat_tile_multi_seg(active_segs) {
         let Some((ready_segs, sk)) = prepare_flat_segments_for_multi_agg(
             active_segs,
@@ -115668,7 +115814,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
             });
         }
 
-        // V4 Fix 5: Small-work radix bypass (`Q41` ~15K surviving rows!): aggregate directly into
+        // V4 Fix 5: Small-work radix bypass ( ~15K surviving rows!): aggregate directly into
         // small L2-resident per-worker `CompactPairMap`s (zero 41 MiB radix memset / 1024 empty parts!).
         if flat_work_rows <= 250_000 {
             let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
@@ -116239,7 +116385,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                 continue;
             }
 
-            // Fused Single-Pass `ParsedFdbpIdsOnly` `code != 0` Block-Skipping Path (`Q30`!):
+            // Fused Single-Pass `ParsedFdbpIdsOnly` `code != 0` Block-Skipping Path:
             // Zero `phase1_sels` materialization, zero dictionary allocation, skips all-empty
             // tiles + all-empty 128-row BP128 blocks (`max_val == 0`) WITHOUT unpacking
             // `(k0, k1, a0, a1)`, and scatters via L1-resident `CompactPairWcScatter`!
@@ -116429,7 +116575,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                                 while row < t_end {
                                     let take = (t_end - row).min(128);
                                     let b = row >> 7;
-                                    let (m0, m1) = ct_topk_exact::eval_fdbp_block_not_empty_mask(
+                                    let (m0, m1) = columnar_topk::eval_fdbp_block_not_empty_mask(
                                         &ids,
                                         bp_blocks,
                                         b,
@@ -117098,13 +117244,13 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
     Ok(Some((rows, total_sk)))
 }
 
-/// Multi-Segment Shape C: 2-Int + `InlineNumAcc` (`Q30`, `Q31`, `Q32`, `Q40`, `Q41`)!
+/// Multi-Segment Shape C: 2-Int + `InlineNumAcc`!
 /// - Tier 1 (Radix Engine 1): 64/256/1024-way Lock-Free Compact 24B-row / 40B-slot Pair Radix
-///   whenever `k1` and all int agg columns fit in `i32` (`Q30`, `Q31`, `Q32`, `Q41`!).
+///   whenever `k1` and all int agg columns fit in `i32`.
 /// - Tier 2: 64/256/512-way Lock-Free Wide `(i64, i64)` Radix when all aggs are int-only (`n <= 4`).
 /// - Tier 3: General `FlatPairArenaMap` fallback for Float64 / ByteLen / `n > 4` aggs.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_c_2int_inline(
+fn execute_multi_seg_int2_group(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -117119,8 +117265,8 @@ fn execute_multi_seg_shape_c_2int_inline(
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
     let total_rows = total_active_rows(active_segs);
     // Duplicate-filter engine: General-purpose 2-Pass Exact Duplicate-Bloom Filter for ultra-high-card
-    // 2-int `GROUP BY (k1, k2) [COUNT(*), SUM, AVG] ORDER BY COUNT(*) DESC LIMIT K` (`Q32`/`Q31`).
-    if let Some(res) = ct_topk_exact::execute_high_card_u128_topk_2pass_bloom(
+    // 2-int `GROUP BY (k1, k2) [COUNT(*), SUM, AVG] ORDER BY COUNT(*) DESC LIMIT K`.
+    if let Some(res) = columnar_topk::execute_high_card_u128_topk_2pass_bloom(
         active_segs,
         schema,
         pred_plan,
@@ -117135,7 +117281,7 @@ fn execute_multi_seg_shape_c_2int_inline(
         key_ring,
         block_cache,
     )? {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     if col_guaranteed_fits_i32(active_segs, schema, group_col_pair.1)
@@ -117148,7 +117294,7 @@ fn execute_multi_seg_shape_c_2int_inline(
             total_rows,
         )
     {
-        return execute_multi_seg_shape_c_2int_compact_radix(
+        return execute_multi_seg_int2_compact_radix(
             active_segs,
             schema,
             pred_plan,
@@ -118753,3489 +118899,12 @@ fn classify_multi_seg_int_str_keys(
     }
 }
 
-/// Radix Engine 2: Disjoint Empty-String Fast Lane + 256/512/1024-Way Lock-Free Two-Pass Radix
-/// for `(1..=2 Ints, 1 Column Str) + COUNT(*)` (`Q16`, `Q18`, `Q14`!).
-/// - **Disjoint Lane 0 (`s == Some(b"")`)**: 88% of rows on `Q16`/`Q18` scatter compact 8B (`i64`)
-///   or 16B (`EmptyStrPairRow`) keys into `P = 64/256/1024` lock-free radix partitions and count in
-///   ONE worker-reused L2-resident `FlatIntCountMap` / `FlatCompactPairCountMap`!
-/// - **Disjoint Lane 1 (`s != Some(b"")`, i.e., non-empty or NULL string)**: scatters into
-///   `P = 64/256` lock-free radix partitions and counts in ONE worker-reused `FlatMultiIntStrCountMap`!
-#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_d_empty_str_radix(
-    active_segs: &[&CtsegMeta],
-    schema: &CustomTableSchema,
-    pred_plan: &CompiledCtPlan<'_>,
-    load_col_indices: &[usize],
-    group_keys: &[CustomGroupKey],
-    col_idx_by_low: &CtFastHashMap<String, usize>,
-    n_ints: u8,
-    key_order: &[(bool, u8)],
-    k1_fits_i32: bool,
-    top_k: Option<&CtAggTopK>,
-    key_ring: Option<&KeyRing>,
-    block_cache: Option<&CtBlockCache>,
-) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
-    let total_rows = total_active_rows(active_segs);
-    // V4 L2 Cache Fit: `Q16`/`Q18` empty-str Lane 0 uses 2048 partitions & Lane 1 uses 512
-    // partitions at >= 20M rows so Pass-2 `FlatIntCountMap` / `FlatCompactPairCountMap` stay L2-resident!
-    let lane0_parts = adaptive_radix_parts(total_rows, 64, 256, 2048);
-    let lane1_parts = if n_ints == 2 {
-        adaptive_radix_parts(total_rows, 64, 256, 512)
-    } else {
-        adaptive_radix_parts(total_rows, 64, 256, 256)
-    };
-    let l0_1int_cap = if lane0_parts >= 2048 {
-        128
-    } else if lane0_parts >= 512 {
-        512
-    } else {
-        1024
-    };
-    let l0_2int_cap = if lane0_parts >= 2048 {
-        128
-    } else if lane0_parts >= 512 {
-        256
-    } else {
-        512
-    };
-
-    struct ShapeDRadix {
-        l0_1int: RadixPartChunks<EmptyStrSingleRow>,
-        l0_2int_c: RadixPartChunks<EmptyStrPairRow>,
-        l0_2int_w: RadixPartChunks<EmptyStrWidePairRow>,
-        l1_chunks: RadixStrChunks<Lane1StrItem>,
-    }
-    let radix_cell: std::sync::OnceLock<ShapeDRadix> = std::sync::OnceLock::new();
-    let get_radix = || -> &ShapeDRadix {
-        radix_cell.get_or_init(|| ShapeDRadix {
-            l0_1int: RadixPartChunks::new(if n_ints == 1 { lane0_parts } else { 2 }),
-            l0_2int_c: RadixPartChunks::new(if n_ints == 2 && k1_fits_i32 {
-                lane0_parts
-            } else {
-                2
-            }),
-            l0_2int_w: RadixPartChunks::new(if n_ints == 2 && !k1_fits_i32 {
-                lane0_parts
-            } else {
-                2
-            }),
-            l1_chunks: RadixStrChunks::new(lane1_parts),
-        })
-    };
-    let l0_null_k0_cnt = AtomicU64::new(0);
-
-    let pgm_skipped = AtomicU64::new(0);
-    let fallback = AtomicBool::new(false);
-    let next_seg = AtomicUsize::new(0);
-    let (seg_workers, per_seg_workers) = multi_seg_worker_plan(active_segs);
-
-    let l0_null_ref = &l0_null_k0_cnt;
-    let pgm_ref = &pgm_skipped;
-    let fb_ref = &fallback;
-    let next_ref = &next_seg;
-
-    #[derive(Clone, Copy)]
-    enum FastMinuteMode {
-        PosDiv(u64),
-        Exact(FastTsScale),
-    }
-
-    #[inline(always)]
-    fn extract_min_fast_or_exact(v: i64, mode: FastMinuteMode) -> i64 {
-        match mode {
-            FastMinuteMode::PosDiv(div) => (((v as u64) / div) % 60) as i64,
-            FastMinuteMode::Exact(scale) => scale.i64_to_minute_of_hour(v),
-        }
-    }
-
-    #[inline(always)]
-    fn transform_minute_chunk(buf: &mut [i64], mode: FastMinuteMode) {
-        match mode {
-            FastMinuteMode::PosDiv(div) => {
-                for slot in buf {
-                    *slot = (((*slot as u64) / div) % 60) as i64;
-                }
-            }
-            FastMinuteMode::Exact(scale) => {
-                for slot in buf {
-                    *slot = scale.i64_to_minute_of_hour(*slot);
-                }
-            }
-        }
-    }
-
-    let seg_key_minute_mode = |seg: &CtsegMeta, gi: usize, scale: FastTsScale| -> FastMinuteMode {
-        let cname = group_keys[gi].col_name();
-        let Some(&ci) = col_idx_by_low.get(&cname.to_ascii_lowercase()) else {
-            return FastMinuteMode::Exact(scale);
-        };
-        let cid = schema.columns[ci].col_id;
-        if let Some(e) = seg.cols_by_id.get(&cid)
-            && e.non_null_count > 0
-            && let Some(ZoneMapRange::Int { min, max }) = e.zone_map
-        {
-            match scale {
-                FastTsScale::Prec(p) if min >= 0 => {
-                    let ns_factor = 10i64.pow(9 - u32::from(p));
-                    if max.checked_mul(ns_factor).is_some() {
-                        return FastMinuteMode::PosDiv(60u64 * 10u64.pow(u32::from(p)));
-                    }
-                    if min >= 10_000_000_000_000_000 {
-                        return FastMinuteMode::PosDiv(60_000_000_000);
-                    }
-                }
-                FastTsScale::RawNs if min >= 0 => {
-                    return FastMinuteMode::PosDiv(60_000_000_000);
-                }
-                FastTsScale::Auto if min >= 10_000_000_000_000_000 => {
-                    return FastMinuteMode::PosDiv(60_000_000_000);
-                }
-                _ => {}
-            }
-        }
-        FastMinuteMode::Exact(scale)
-    };
-
-    /// Per-worker scatter buffers with a 1-slot Run-Length Coalescer on Lane 0 (`s == ""`),
-    /// collapsing sorted consecutive `(UserID[, minute], "")` runs 3–4× before scatter & Pass 2!
-    struct ShapeDScatter {
-        l0_1int: RadixScatterBufs<EmptyStrSingleRow>,
-        l0_null_k0: u64,
-        l0_2c: RadixScatterBufs<EmptyStrPairRow>,
-        l0_2w: RadixScatterBufs<EmptyStrWidePairRow>,
-        l1: RadixStrScatterBufs<Lane1StrItem>,
-        has_run: bool,
-        run_k0: i64,
-        run_k1: i64,
-        run_nulls: u8,
-        run_cnt: u32,
-    }
-
-    impl ShapeDScatter {
-        fn new(
-            n_ints: u8,
-            k1_fits_i32: bool,
-            lane0_parts: usize,
-            lane1_parts: usize,
-            l0_1int_cap: usize,
-            l0_2int_cap: usize,
-        ) -> Self {
-            Self {
-                l0_1int: RadixScatterBufs::new(
-                    if n_ints == 1 { lane0_parts } else { 2 },
-                    l0_1int_cap,
-                ),
-                l0_null_k0: 0,
-                l0_2c: RadixScatterBufs::new(
-                    if n_ints == 2 && k1_fits_i32 { lane0_parts } else { 2 },
-                    l0_2int_cap,
-                ),
-                l0_2w: RadixScatterBufs::new(
-                    if n_ints == 2 && !k1_fits_i32 { lane0_parts } else { 2 },
-                    l0_2int_cap,
-                ),
-                l1: RadixStrScatterBufs::new(lane1_parts, 32_768, 512),
-                has_run: false,
-                run_k0: 0,
-                run_k1: 0,
-                run_nulls: 0,
-                run_cnt: 0,
-            }
-        }
-
-        #[inline(always)]
-        fn emit_run(
-            &mut self,
-            n_ints: u8,
-            k1_fits_i32: bool,
-            l0_1int_dst: &RadixPartChunks<EmptyStrSingleRow>,
-            l0_2c_dst: &RadixPartChunks<EmptyStrPairRow>,
-            l0_2w_dst: &RadixPartChunks<EmptyStrWidePairRow>,
-        ) {
-            let cnt = self.run_cnt;
-            if n_ints == 1 {
-                if (self.run_nulls & 1) != 0 {
-                    self.l0_null_k0 += cnt as u64;
-                } else {
-                    self.l0_1int.push(
-                        ct_mul_hash_u64(self.run_k0 as u64),
-                        EmptyStrSingleRow {
-                            k0: self.run_k0,
-                            count: cnt as u64,
-                        },
-                        l0_1int_dst,
-                    );
-                }
-            } else if k1_fits_i32 {
-                let row = EmptyStrPairRow::new(self.run_k0, self.run_k1 as i32, self.run_nulls, cnt);
-                self.l0_2c
-                    .push(FlatCompactPairCountMap::hash_row(row), row, l0_2c_dst);
-            } else {
-                let pk = PackedPairKey {
-                    k0: self.run_k0,
-                    k1: self.run_k1,
-                    nulls: self.run_nulls & 3,
-                };
-                self.l0_2w.push(
-                    FlatPairArenaMap::hash_pk(pk),
-                    EmptyStrWidePairRow {
-                        pk,
-                        count: cnt as u64,
-                    },
-                    l0_2w_dst,
-                );
-            }
-        }
-
-        #[inline(always)]
-        fn push_empty_str(
-            &mut self,
-            n_ints: u8,
-            k1_fits_i32: bool,
-            v0: i64,
-            v1: i64,
-            int_nulls: u8,
-            l0_1int_dst: &RadixPartChunks<EmptyStrSingleRow>,
-            l0_2c_dst: &RadixPartChunks<EmptyStrPairRow>,
-            l0_2w_dst: &RadixPartChunks<EmptyStrWidePairRow>,
-        ) {
-            let eff_k1 = if n_ints == 1 { 0 } else { v1 };
-            let eff_nulls = if n_ints == 1 {
-                int_nulls & 1
-            } else {
-                int_nulls & 3
-            };
-            if self.has_run
-                && self.run_k0 == v0
-                && self.run_k1 == eff_k1
-                && self.run_nulls == eff_nulls
-                && self.run_cnt < EmptyStrPairRow::MAX_RUN_CNT
-            {
-                self.run_cnt += 1;
-                return;
-            }
-            if self.has_run {
-                self.emit_run(n_ints, k1_fits_i32, l0_1int_dst, l0_2c_dst, l0_2w_dst);
-            }
-            self.has_run = true;
-            self.run_k0 = v0;
-            self.run_k1 = eff_k1;
-            self.run_nulls = eff_nulls;
-            self.run_cnt = 1;
-        }
-
-        fn flush_all(
-            &mut self,
-            n_ints: u8,
-            k1_fits_i32: bool,
-            wid: usize,
-            l0_1int_dst: &RadixPartChunks<EmptyStrSingleRow>,
-            l0_null_dst: &AtomicU64,
-            l0_2c_dst: &RadixPartChunks<EmptyStrPairRow>,
-            l0_2w_dst: &RadixPartChunks<EmptyStrWidePairRow>,
-            l1_dst: &RadixStrChunks<Lane1StrItem>,
-        ) {
-            if self.has_run {
-                self.emit_run(n_ints, k1_fits_i32, l0_1int_dst, l0_2c_dst, l0_2w_dst);
-                self.has_run = false;
-                self.run_cnt = 0;
-            }
-            if n_ints == 1 {
-                self.l0_1int.flush_all(l0_1int_dst, wid);
-                if self.l0_null_k0 > 0 {
-                    l0_null_dst.fetch_add(self.l0_null_k0, AtomicOrdering::Relaxed);
-                    self.l0_null_k0 = 0;
-                }
-            } else if k1_fits_i32 {
-                self.l0_2c.flush_all(l0_2c_dst, wid);
-            } else {
-                self.l0_2w.flush_all(l0_2w_dst, wid);
-            }
-            self.l1.flush_all(l1_dst, wid);
-        }
-    }
-
-    type FastIntSpec = (usize, bool, FastMinuteMode); // (view_idx, is_extract_minute, minute_mode)
-
-    // Pass 1: Lock-free parallel scan routing empty strings -> Lane 0, non-empty/NULL -> Lane 1!
-    // Flat `(seg_pos, tile_idx)` 16-core work-stealing when `2 <= active_segs.len() < workers` (`Q40`!).
-    if should_use_flat_tile_multi_seg(active_segs) {
-        let Some((ready_segs, sk)) = prepare_flat_segments_for_multi_agg(
-            active_segs,
-            schema,
-            pred_plan,
-            load_col_indices,
-            key_ring,
-            block_cache,
-        )?
-        else {
-            return Ok(None);
-        };
-        pgm_skipped.fetch_add(sk, AtomicOrdering::Relaxed);
-
-        struct ParsedShapeDEmptySeg<'a> {
-            row_count: usize,
-            views: Vec<CtBlockView<'a>>,
-            bound_keys: Vec<BoundGroupKey<'a>>,
-            int_idxs: Vec<usize>,
-            s0_bk_idx: usize,
-            bound_pred: BoundTilePlan<'a>,
-            pgm_row_window: Option<(usize, usize)>,
-            phase1_sels: Option<&'a [Vec<u16>]>,
-            dense_unfiltered: bool,
-            fast_int_dict_spec: Option<(FastIntSpec, Option<FastIntSpec>, usize)>,
-            fast_int_tiled_spec: Option<(FastIntSpec, Option<FastIntSpec>, usize)>,
-            dict_hashes: Vec<u64>,
-            has_any_empty: bool,
-            unique_empty_code: Option<u32>,
-            v0_fits_i32: bool,
-            not_empty_dict_only: bool,
-        }
-
-        let mut parsed: Vec<ParsedShapeDEmptySeg<'_>> = Vec::with_capacity(ready_segs.len());
-        let mut flat_tiles: Vec<(usize, usize)> = Vec::new();
-        let mut flat_work_rows = 0usize;
-        for rseg in &ready_segs {
-            let seg = active_segs[rseg.seg_idx];
-            let row_count = seg.row_count as usize;
-            let Some((views, col_idx_to_view)) = parse_prepared_views(
-                &rseg.raw_blocks,
-                &rseg.active_col_indices,
-                schema,
-                row_count,
-                seg,
-                key_ring,
-                block_cache,
-            )?
-            else {
-                return Ok(None);
-            };
-            let Some(bound_keys) = bind_custom_group_keys_on_views(
-                group_keys,
-                schema,
-                col_idx_by_low,
-                &col_idx_to_view,
-                &views,
-            ) else {
-                return Ok(None);
-            };
-            let Some((int_idxs, str_idxs, seg_order)) =
-                classify_multi_int_str_bound_keys(&bound_keys, &views)
-            else {
-                return Ok(None);
-            };
-            if seg_order != key_order || str_idxs.len() != 1 {
-                return Ok(None);
-            }
-            let bound_pred = BoundTilePlan::bind_for_seg(pred_plan, &col_idx_to_view, &views, seg, schema);
-            if bound_pred.always_false {
-                continue;
-            }
-            let s0_bk_idx = str_idxs[0];
-            let sels_ref = rseg.phase1_sels.as_deref();
-            let dense_unfiltered = sels_ref.is_none() && bound_pred.is_empty();
-            let parse_int_bk = |gi: usize| -> Option<FastIntSpec> {
-                match bound_keys[gi] {
-                    BoundGroupKey::Column(v) if views[v].is_int_col() => {
-                        Some((v, false, FastMinuteMode::Exact(FastTsScale::Auto)))
-                    }
-                    BoundGroupKey::ExtractMinute(v, scale) if views[v].is_int_col() => {
-                        Some((v, true, seg_key_minute_mode(seg, gi, scale)))
-                    }
-                    _ => None,
-                }
-            };
-            let int_pair_opt: Option<(FastIntSpec, Option<FastIntSpec>)> =
-                if let Some(i0) = parse_int_bk(int_idxs[0]) {
-                    if n_ints == 1 {
-                        Some((i0, None))
-                    } else {
-                        parse_int_bk(int_idxs[1]).map(|i1| (i0, Some(i1)))
-                    }
-                } else {
-                    None
-                };
-            let fast_int_dict_spec = match (int_pair_opt, &bound_keys[s0_bk_idx]) {
-                (Some((i0, i1)), &BoundGroupKey::Column(sv))
-                    if views[sv].dict_entries().is_some() =>
-                {
-                    Some((i0, i1, sv))
-                }
-                _ => None,
-            };
-            let fast_int_tiled_spec = if fast_int_dict_spec.is_none()
-                && dense_unfiltered
-                && rseg.pgm_row_window.is_none()
-            {
-                match (int_pair_opt, &bound_keys[s0_bk_idx]) {
-                    (Some((i0, i1)), &BoundGroupKey::Column(sv))
-                        if matches!(
-                            views[sv],
-                            CtBlockView::TiledZstdStr(_)
-                                | CtBlockView::ChunkedStr(_)
-                                | CtBlockView::PlainStr { .. }
-                        ) =>
-                    {
-                        Some((i0, i1, sv))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let (dict_hashes, has_any_empty, unique_empty_code): (Vec<u64>, bool, Option<u32>) =
-                if let Some((_, _, sv)) = fast_int_dict_spec {
-                    let dict = views[sv].dict_entries().unwrap();
-                    let empty_cnt = dict.iter().filter(|b| b.is_empty()).count();
-                    let uec = if empty_cnt == 1 {
-                        dict.iter().position(|b| b.is_empty()).map(|i| i as u32)
-                    } else {
-                        None
-                    };
-                    let hashes: Vec<u64> = dict
-                        .iter()
-                        .map(|b| if b.is_empty() { 0 } else { ct_hash_bytes(b) })
-                        .collect();
-                    (hashes, empty_cnt > 0, uec)
-                } else {
-                    (Vec::new(), false, None)
-                };
-            let seg_pos = parsed.len();
-            let (ts, te) = rseg.tile_range;
-            for t in ts..te {
-                let rows_in_t = if let Some(s) = sels_ref {
-                    s[t].len()
-                } else {
-                    (row_count - t * CT_TILE_ROWS).min(CT_TILE_ROWS)
-                };
-                if rows_in_t > 0 {
-                    flat_tiles.push((seg_pos, t));
-                    flat_work_rows = flat_work_rows.saturating_add(rows_in_t);
-                }
-            }
-            let v0_fits_i32 = n_ints == 1
-                && fast_int_dict_spec.is_some()
-                && seg_group_int_fits_i32(seg, schema, &group_keys[int_idxs[0]], col_idx_by_low);
-            let not_empty_dict_only = sels_ref.is_none()
-                && fast_int_dict_spec
-                    .is_some_and(|(_, _, sv)| bound_plan_is_single_not_empty_str_on_view(&bound_pred, sv));
-            parsed.push(ParsedShapeDEmptySeg {
-                row_count,
-                views,
-                bound_keys,
-                int_idxs,
-                s0_bk_idx,
-                bound_pred,
-                pgm_row_window: rseg.pgm_row_window,
-                phase1_sels: sels_ref,
-                dense_unfiltered,
-                fast_int_dict_spec,
-                fast_int_tiled_spec,
-                dict_hashes,
-                has_any_empty,
-                unique_empty_code,
-                v0_fits_i32,
-                not_empty_dict_only,
-            });
-        }
-
-        if flat_tiles.is_empty() {
-            return Ok(Some((Vec::new(), pgm_skipped.load(AtomicOrdering::Relaxed))));
-        }
-
-        // V4 Fix 5: Small-work bypass (`Q40`!): when post-filter `flat_work_rows <= 250_000`,
-        // aggregate directly into tiny L2-resident per-worker `FlatMultiIntStrCountMap`s and merge,
-        // avoiding ALL radix partition allocations & scatter buffer memsets!
-        if flat_work_rows <= 250_000 {
-            let workers = ct_worker_count()
-                .min(flat_tiles.len())
-                .min(flat_work_rows.div_ceil(4096).max(1))
-                .max(1);
-            let next_ft = AtomicUsize::new(0);
-            let parsed_ref = parsed.as_slice();
-            let ft_ref = flat_tiles.as_slice();
-            let next_ft_ref = &next_ft;
-            let worker_maps: Vec<FlatMultiIntStrCountMap> = run_ct_workers(workers, |_| {
-                let mut map = FlatMultiIntStrCountMap::with_capacity(
-                    (flat_work_rows / workers.max(1)).clamp(64, 4096),
-                    16_384,
-                    n_ints,
-                    1,
-                );
-                let mut mask_buf = Vec::new();
-                let mut sel_buf = Vec::new();
-                let mut scratch0 = Vec::new();
-                let mut minute_caches: [Option<([u8; 16], i64)>; 2] = [None; 2];
-                let mut r_i0 = CachedI64BlockReader::new();
-                let mut r_i1 = CachedI64BlockReader::new();
-                let mut r_code = CachedDictCodeBlockReader::new();
-                let mut str_cursors: Vec<CtTileStrCursor<'_>> = Vec::new();
-                let mut i64_readers: Vec<CachedI64BlockReader> = Vec::new();
-                let mut last_seg: Option<usize> = None;
-
-                loop {
-                    if fb_ref.load(AtomicOrdering::Relaxed) {
-                        return Ok(map);
-                    }
-                    let pos = next_ft_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                    if pos >= ft_ref.len() {
-                        break;
-                    }
-                    let (seg_pos, t) = ft_ref[pos];
-                    let ps = &parsed_ref[seg_pos];
-                    if last_seg != Some(seg_pos) {
-                        r_i0.reset();
-                        r_i1.reset();
-                        r_code.reset();
-                        str_cursors.clear();
-                        str_cursors.resize_with(ps.views.len(), CtTileStrCursor::new_empty);
-                        i64_readers.clear();
-                        i64_readers.resize_with(ps.views.len(), CachedI64BlockReader::new);
-                        last_seg = Some(seg_pos);
-                    }
-                    let row_count = ps.row_count;
-                    let views_ref = ps.views.as_slice();
-                    let pred_ref = &ps.bound_pred;
-                    let sels_ref = ps.phase1_sels;
-                    let pgm_row_window = ps.pgm_row_window;
-                    let dict_hashes_ref = ps.dict_hashes.as_slice();
-                    let bkeys_ref = ps.bound_keys.as_slice();
-                    let iidxs_ref = ps.int_idxs.as_slice();
-                    let s0_bk_idx = ps.s0_bk_idx;
-
-                    if let Some(((iv0, ext0, pos_ns0), i1_spec, sv)) = ps.fast_int_dict_spec {
-                        let dict = views_ref[sv].dict_entries().unwrap();
-                        let nbm0 = views_ref[iv0].null_bitmap();
-                        let nbm1 = i1_spec.and_then(|(iv1, _, _)| views_ref[iv1].null_bitmap());
-                        run_tile_rows_sels_or_window(
-                            t,
-                            CT_TILE_ROWS,
-                            row_count,
-                            pgm_row_window,
-                            sels_ref,
-                            pred_ref,
-                            views_ref,
-                            &mut mask_buf,
-                            &mut sel_buf,
-                            &mut str_cursors,
-                            |row, _curs| {
-                                if fb_ref.load(AtomicOrdering::Relaxed) {
-                                    return Ok(());
-                                }
-                                let mut int_nulls = 0u8;
-                                let v0 = if nbm0
-                                    .is_some_and(|bm| (bm[row >> 3] & (1u8 << (row & 7))) != 0)
-                                {
-                                    int_nulls |= 1u8;
-                                    0
-                                } else if let Some(raw) = r_i0.get(&views_ref[iv0], row, row_count)
-                                {
-                                    if ext0 {
-                                        extract_min_fast_or_exact(raw, pos_ns0)
-                                    } else {
-                                        raw
-                                    }
-                                } else {
-                                    int_nulls |= 1u8;
-                                    0
-                                };
-                                let v1 = if let Some((iv1, ext1, pos_ns1)) = i1_spec {
-                                    if nbm1
-                                        .is_some_and(|bm| (bm[row >> 3] & (1u8 << (row & 7))) != 0)
-                                    {
-                                        int_nulls |= 2u8;
-                                        0
-                                    } else if let Some(raw) =
-                                        r_i1.get(&views_ref[iv1], row, row_count)
-                                    {
-                                        if ext1 {
-                                            extract_min_fast_or_exact(raw, pos_ns1)
-                                        } else {
-                                            raw
-                                        }
-                                    } else {
-                                        int_nulls |= 2u8;
-                                        0
-                                    }
-                                } else {
-                                    0
-                                };
-                                let (s0, s0_h, nulls) =
-                                    match r_code.get(&views_ref[sv], row, row_count) {
-                                        None => (&[][..], 0u64, int_nulls | (1u8 << 3)),
-                                        Some(ci) => {
-                                            let b = dict[ci];
-                                            let sh = if b.is_empty() {
-                                                ct_hash_bytes(b"")
-                                            } else {
-                                                dict_hashes_ref[ci]
-                                            };
-                                            (b, sh, int_nulls)
-                                        }
-                                    };
-                                let h = FlatMultiIntStrCountMap::hash_key_with_s0_hash(
-                                    [v0, v1, 0],
-                                    n_ints,
-                                    s0_h,
-                                    nulls,
-                                );
-                                if !map.try_add_key([v0, v1, 0], s0, &[], nulls, h, 1) {
-                                    fb_ref.store(true, AtomicOrdering::Relaxed);
-                                }
-                                Ok(())
-                            },
-                        )?;
-                    } else {
-                        run_tile_rows_sels_or_window(
-                            t,
-                            CT_TILE_ROWS,
-                            row_count,
-                            pgm_row_window,
-                            sels_ref,
-                            pred_ref,
-                            views_ref,
-                            &mut mask_buf,
-                            &mut sel_buf,
-                            &mut str_cursors,
-                            |row, curs| {
-                                if fb_ref.load(AtomicOrdering::Relaxed) {
-                                    return Ok(());
-                                }
-                                let mut ints = [0i64; 2];
-                                let mut int_nulls = 0u8;
-                                for (slot, &gi) in iidxs_ref.iter().enumerate() {
-                                    match eval_any_bound_int_key_at_cached(
-                                        &bkeys_ref[gi],
-                                        views_ref,
-                                        curs,
-                                        &mut i64_readers,
-                                        row,
-                                        row_count,
-                                        &mut minute_caches[slot],
-                                    )? {
-                                        Some(v) => ints[slot] = v,
-                                        None => int_nulls |= 1u8 << slot,
-                                    }
-                                }
-                                let (s0, nulls) = match eval_bound_str_key_at_cached(
-                                    &bkeys_ref[s0_bk_idx],
-                                    views_ref,
-                                    curs,
-                                    &mut i64_readers,
-                                    row,
-                                    row_count,
-                                    &mut scratch0,
-                                )? {
-                                    Some(b) => (b, int_nulls),
-                                    None => (&[][..], int_nulls | (1u8 << 3)),
-                                };
-                                let h = FlatMultiIntStrCountMap::hash_key(
-                                    [ints[0], ints[1], 0],
-                                    n_ints,
-                                    s0,
-                                    &[],
-                                    1,
-                                    nulls,
-                                );
-                                if !map.try_add_key([ints[0], ints[1], 0], s0, &[], nulls, h, 1) {
-                                    fb_ref.store(true, AtomicOrdering::Relaxed);
-                                }
-                                Ok(())
-                            },
-                        )?;
-                    }
-                }
-                Ok(map)
-            })?;
-            if fallback.load(AtomicOrdering::Relaxed) {
-                return Ok(None);
-            }
-            let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
-            let mut maps_iter = worker_maps.into_iter().filter(|m| !m.is_empty());
-            let Some(mut merged) = maps_iter.next() else {
-                return Ok(Some((Vec::new(), total_sk)));
-            };
-            for m in maps_iter {
-                for slot in &m.slots {
-                    if slot.hash == 0 {
-                        continue;
-                    }
-                    let s0 = m.s0_slice(slot).unwrap_or(&[]);
-                    if !merged.try_add_key(slot.ints, s0, &[], slot.nulls, slot.hash, slot.count) {
-                        return Ok(None);
-                    }
-                }
-            }
-            let topk_spec = top_k.filter(|tk| {
-                tk.limit >= 1
-                    && tk.limit <= 65_536
-                    && !tk.order_by.is_empty()
-                    && tk.order_by.iter().all(|ok| {
-                        if ok.is_group_key {
-                            ok.index < key_order.len()
-                        } else {
-                            ok.index == 0
-                        }
-                    })
-            });
-            if let Some(tk) = topk_spec {
-                let k_lim = tk.limit;
-                let order_by = &tk.order_by;
-                let cmp_slot = |&a_idx: &usize, &b_idx: &usize| {
-                    let sa = &merged.slots[a_idx];
-                    let sb = &merged.slots[b_idx];
-                    cmp_multi_int_str_topk(
-                        sa.ints,
-                        merged.s0_slice(sa),
-                        None,
-                        sa.nulls,
-                        sa.count,
-                        sb.ints,
-                        merged.s0_slice(sb),
-                        None,
-                        sb.nulls,
-                        sb.count,
-                        key_order,
-                        order_by,
-                    )
-                };
-                let mut p_top: Vec<usize> = Vec::with_capacity(k_lim.min(1024));
-                for (si, slot) in merged.slots.iter().enumerate() {
-                    if slot.hash == 0 {
-                        continue;
-                    }
-                    push_topk_auto(&mut p_top, k_lim, si, &cmp_slot);
-                }
-                let p_top = finish_topk_vec(p_top, k_lim, &cmp_slot);
-                let rows = p_top
-                    .into_iter()
-                    .map(|si| {
-                        let s = &merged.slots[si];
-                        (
-                            multi_int_str_to_json_key(
-                                s.ints,
-                                merged.s0_slice(s),
-                                None,
-                                s.nulls,
-                                key_order,
-                            ),
-                            vec![JsonValue::Int(s.count as i64)],
-                        )
-                    })
-                    .collect();
-                return Ok(Some((rows, total_sk)));
-            }
-            let unordered_lim =
-                top_k.and_then(|tk| (tk.order_by.is_empty() && tk.limit >= 1).then_some(tk.limit));
-            let mut rows = Vec::with_capacity(
-                unordered_lim.map_or(merged.len, |lim| merged.len.min(lim)),
-            );
-            for slot in &merged.slots {
-                if slot.hash == 0 {
-                    continue;
-                }
-                rows.push((
-                    multi_int_str_to_json_key(
-                        slot.ints,
-                        merged.s0_slice(slot),
-                        None,
-                        slot.nulls,
-                        key_order,
-                    ),
-                    vec![JsonValue::Int(slot.count as i64)],
-                ));
-                if let Some(lim) = unordered_lim
-                    && rows.len() >= lim
-                {
-                    break;
-                }
-            }
-            return Ok(Some((rows, total_sk)));
-        }
-
-        {
-            let radix = get_radix();
-            let l0_1int_ref = &radix.l0_1int;
-            let l0_2c_ref = &radix.l0_2int_c;
-            let l0_2w_ref = &radix.l0_2int_w;
-            let l1_ref = &radix.l1_chunks;
-            let workers = ct_worker_count()
-                .min(flat_tiles.len())
-                .min(flat_work_rows.div_ceil(4096).max(1))
-                .max(1);
-            let next_ft = AtomicUsize::new(0);
-            let parsed_ref = parsed.as_slice();
-            let ft_ref = flat_tiles.as_slice();
-            let next_ft_ref = &next_ft;
-            let _ = run_ct_workers(workers, |wid| {
-                let mut sc = ShapeDScatter::new(
-                    n_ints,
-                    k1_fits_i32,
-                    lane0_parts,
-                    lane1_parts,
-                    l0_1int_cap,
-                    l0_2int_cap,
-                );
-                let mut l1_preagg = Lane1DictPreAggMap::new();
-                let mut mask_buf = Vec::new();
-                let mut sel_buf = Vec::new();
-                let mut scratch0 = Vec::new();
-                let mut minute_caches: [Option<([u8; 16], i64)>; 2] = [None; 2];
-                let mut i0_buf = [0i64; 128];
-                let mut i1_buf = [0i64; 128];
-                let mut c_buf = [u32::MAX; 128];
-                let mut r_i0 = CachedI64BlockReader::new();
-                let mut r_i1 = CachedI64BlockReader::new();
-                let mut r_code = CachedDictCodeBlockReader::new();
-                let mut str_cursors: Vec<CtTileStrCursor<'_>> = Vec::new();
-                let mut i64_readers: Vec<CachedI64BlockReader> = Vec::new();
-                let mut local_u64 = LocalPackedU64CountMap::with_capacity(4096, 131_072);
-                let mut null_v0_counts: CtFastHashMap<u32, u64> =
-                    HashMap::with_hasher(CtBuildHasher::default());
-                let mut last_seg: Option<usize> = None;
-
-                loop {
-                    if fb_ref.load(AtomicOrdering::Relaxed) {
-                        return Ok(());
-                    }
-                    let pos = next_ft_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                    if pos >= ft_ref.len() {
-                        break;
-                    }
-                    let (seg_pos, t) = ft_ref[pos];
-                    let ps = &parsed_ref[seg_pos];
-                    if last_seg != Some(seg_pos) {
-                        if let Some(prev_sp) = last_seg
-                            && let Some((_, _, prev_sv)) = parsed_ref[prev_sp].fast_int_dict_spec
-                        {
-                            if !local_u64.is_empty() || !null_v0_counts.is_empty() {
-                                let prev_dict =
-                                    parsed_ref[prev_sp].views[prev_sv].dict_entries().unwrap();
-                                if !flush_local_int32_dict_counts(
-                                    &mut local_u64,
-                                    &mut null_v0_counts,
-                                    prev_dict,
-                                    parsed_ref[prev_sp].dict_hashes.as_slice(),
-                                    &mut sc.l1,
-                                    l1_ref,
-                                ) {
-                                    fb_ref.store(true, AtomicOrdering::Relaxed);
-                                    return Ok(());
-                                }
-                            }
-                            if l1_preagg.len > 0 {
-                                let prev_dict =
-                                    parsed_ref[prev_sp].views[prev_sv].dict_entries().unwrap();
-                                if !l1_preagg.flush_for_seg(
-                                    n_ints,
-                                    prev_dict,
-                                    &parsed_ref[prev_sp].dict_hashes,
-                                    &mut sc.l1,
-                                    l1_ref,
-                                ) {
-                                    fb_ref.store(true, AtomicOrdering::Relaxed);
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        r_i0.reset();
-                        r_i1.reset();
-                        r_code.reset();
-                        str_cursors.clear();
-                        str_cursors.resize_with(ps.views.len(), CtTileStrCursor::new_empty);
-                        i64_readers.clear();
-                        i64_readers.resize_with(ps.views.len(), CachedI64BlockReader::new);
-                        last_seg = Some(seg_pos);
-                    }
-                    let row_count = ps.row_count;
-                    let views_ref = ps.views.as_slice();
-                    let pred_ref = &ps.bound_pred;
-                    let sels_ref = ps.phase1_sels;
-                    let pgm_row_window = ps.pgm_row_window;
-                    let dict_hashes_ref = ps.dict_hashes.as_slice();
-                    let has_any_empty = ps.has_any_empty;
-                    let unique_empty_code = ps.unique_empty_code;
-
-                    // Per-Segment `(int32_val, dict_code)` Local Pre-Aggregation (`Q14`!):
-                    // Aggregates packed `u64` keys BEFORE resolving `dict_code` -> UTF-8 bytes!
-                    if ps.v0_fits_i32
-                        && let Some(((iv0, ext0, pos_ns0), None, sv)) = ps.fast_int_dict_spec
-                    {
-                        let dict = views_ref[sv].dict_entries().unwrap();
-                        let nbm0 = views_ref[iv0].null_bitmap();
-                        if ps.not_empty_dict_only {
-                            if dict_tile_all_empty_or_null(&views_ref[sv], t, unique_empty_code) {
-                                continue;
-                            }
-                            let start = t * CT_TILE_ROWS;
-                            let len = (row_count - start).min(CT_TILE_ROWS);
-                            let (r_lo, r_hi) = if let Some((w_lo, w_hi)) = pgm_row_window {
-                                (w_lo.max(start), w_hi.min(start + len))
-                            } else {
-                                (start, start + len)
-                            };
-                            let mut row = r_lo;
-                            while row < r_hi {
-                                let take = (r_hi - row).min(128);
-                                views_ref[sv]
-                                    .unpack_dict_codes_range(row, take, &mut c_buf[..take]);
-                                let mut any_live = false;
-                                for &code in &c_buf[..take] {
-                                    if dict_code_is_non_empty(
-                                        code,
-                                        has_any_empty,
-                                        unique_empty_code,
-                                        dict,
-                                    ) {
-                                        any_live = true;
-                                        break;
-                                    }
-                                }
-                                if !any_live {
-                                    row += take;
-                                    continue;
-                                }
-                                views_ref[iv0].unpack_i64_range(row, take, &mut i0_buf[..take]);
-                                if ext0 {
-                                    transform_minute_chunk(&mut i0_buf[..take], pos_ns0);
-                                }
-                                if let Some(bm) = nbm0 {
-                                    for j in 0..take {
-                                        let code = c_buf[j];
-                                        if !dict_code_is_non_empty(
-                                            code,
-                                            has_any_empty,
-                                            unique_empty_code,
-                                            dict,
-                                        ) {
-                                            continue;
-                                        }
-                                        let r = row + j;
-                                        if (bm[r >> 3] & (1u8 << (r & 7))) != 0 {
-                                            *null_v0_counts.entry(code).or_insert(0) += 1;
-                                        } else {
-                                            let packed = ((i0_buf[j] as i32 as u32 as u64) << 32)
-                                                | (code as u64);
-                                            if !local_u64.try_inc(packed) {
-                                                if !flush_local_int32_dict_counts(
-                                                    &mut local_u64,
-                                                    &mut null_v0_counts,
-                                                    dict,
-                                                    dict_hashes_ref,
-                                                    &mut sc.l1,
-                                                    l1_ref,
-                                                ) {
-                                                    fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                    return Ok(());
-                                                }
-                                                let _ = local_u64.try_inc(packed);
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    for j in 0..take {
-                                        let code = c_buf[j];
-                                        if !dict_code_is_non_empty(
-                                            code,
-                                            has_any_empty,
-                                            unique_empty_code,
-                                            dict,
-                                        ) {
-                                            continue;
-                                        }
-                                        let packed =
-                                            ((i0_buf[j] as i32 as u32 as u64) << 32) | (code as u64);
-                                        if !local_u64.try_inc(packed) {
-                                            if !flush_local_int32_dict_counts(
-                                                &mut local_u64,
-                                                &mut null_v0_counts,
-                                                dict,
-                                                dict_hashes_ref,
-                                                &mut sc.l1,
-                                                l1_ref,
-                                            ) {
-                                                fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                return Ok(());
-                                            }
-                                            let _ = local_u64.try_inc(packed);
-                                        }
-                                    }
-                                }
-                                row += take;
-                            }
-                            continue;
-                        }
-                        if ps.dense_unfiltered {
-                            let start = t * CT_TILE_ROWS;
-                            let len = (row_count - start).min(CT_TILE_ROWS);
-                            let (r_lo, r_hi) = if let Some((w_lo, w_hi)) = pgm_row_window {
-                                (w_lo.max(start), w_hi.min(start + len))
-                            } else {
-                                (start, start + len)
-                            };
-                            let mut row = r_lo;
-                            while row < r_hi {
-                                let take = (r_hi - row).min(128);
-                                views_ref[iv0].unpack_i64_range(row, take, &mut i0_buf[..take]);
-                                if ext0 {
-                                    transform_minute_chunk(&mut i0_buf[..take], pos_ns0);
-                                }
-                                views_ref[sv]
-                                    .unpack_dict_codes_range(row, take, &mut c_buf[..take]);
-                                for j in 0..take {
-                                    let r = row + j;
-                                    let v0_null = nbm0.is_some_and(|bm| {
-                                        (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                    });
-                                    let v0 = if v0_null { 0 } else { i0_buf[j] };
-                                    let code = c_buf[j];
-                                    if has_any_empty
-                                        && code != u32::MAX
-                                        && (unique_empty_code == Some(code)
-                                            || (unique_empty_code.is_none()
-                                                && dict[code as usize].is_empty()))
-                                    {
-                                        sc.push_empty_str(
-                                            1,
-                                            false,
-                                            v0,
-                                            0,
-                                            u8::from(v0_null),
-                                            l0_1int_ref,
-                                            l0_2c_ref,
-                                            l0_2w_ref,
-                                        );
-                                        continue;
-                                    }
-                                    let pcode = if code == u32::MAX {
-                                        LOCAL_PACKED_NULL_STR_CODE
-                                    } else {
-                                        code
-                                    };
-                                    if v0_null {
-                                        *null_v0_counts.entry(pcode).or_insert(0) += 1;
-                                    } else {
-                                        let packed =
-                                            ((v0 as i32 as u32 as u64) << 32) | (pcode as u64);
-                                        if !local_u64.try_inc(packed) {
-                                            if !flush_local_int32_dict_counts(
-                                                &mut local_u64,
-                                                &mut null_v0_counts,
-                                                dict,
-                                                dict_hashes_ref,
-                                                &mut sc.l1,
-                                                l1_ref,
-                                            ) {
-                                                fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                return Ok(());
-                                            }
-                                            let _ = local_u64.try_inc(packed);
-                                        }
-                                    }
-                                }
-                                row += take;
-                            }
-                            continue;
-                        }
-                        run_tile_rows_sels_or_window(
-                            t,
-                            CT_TILE_ROWS,
-                            row_count,
-                            pgm_row_window,
-                            sels_ref,
-                            pred_ref,
-                            views_ref,
-                            &mut mask_buf,
-                            &mut sel_buf,
-                            &mut str_cursors,
-                            |row, _| {
-                                if fb_ref.load(AtomicOrdering::Relaxed) {
-                                    return Ok(());
-                                }
-                                let (v0, v0_null) = match r_i0.get(&views_ref[iv0], row, row_count) {
-                                    Some(v) => (
-                                        if ext0 {
-                                            extract_min_fast_or_exact(v, pos_ns0)
-                                        } else {
-                                            v
-                                        },
-                                        false,
-                                    ),
-                                    None => (0, true),
-                                };
-                                match r_code.get(&views_ref[sv], row, row_count) {
-                                    Some(ci)
-                                        if has_any_empty
-                                            && (unique_empty_code == Some(ci as u32)
-                                                || (unique_empty_code.is_none()
-                                                    && dict[ci].is_empty())) =>
-                                    {
-                                        sc.push_empty_str(
-                                            1,
-                                            false,
-                                            v0,
-                                            0,
-                                            u8::from(v0_null),
-                                            l0_1int_ref,
-                                            l0_2c_ref,
-                                            l0_2w_ref,
-                                        );
-                                    }
-                                    other => {
-                                        let pcode = match other {
-                                            Some(ci) => ci as u32,
-                                            None => LOCAL_PACKED_NULL_STR_CODE,
-                                        };
-                                        if v0_null {
-                                            *null_v0_counts.entry(pcode).or_insert(0) += 1;
-                                        } else {
-                                            let packed =
-                                                ((v0 as i32 as u32 as u64) << 32) | (pcode as u64);
-                                            if !local_u64.try_inc(packed) {
-                                                if !flush_local_int32_dict_counts(
-                                                    &mut local_u64,
-                                                    &mut null_v0_counts,
-                                                    dict,
-                                                    dict_hashes_ref,
-                                                    &mut sc.l1,
-                                                    l1_ref,
-                                                ) {
-                                                    fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                    return Ok(());
-                                                }
-                                                let _ = local_u64.try_inc(packed);
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            },
-                        )?;
-                        continue;
-                    }
-
-                    if let Some(((iv0, ext0, pos_ns0), i1_spec, sv)) = ps.fast_int_dict_spec {
-                        let dict = views_ref[sv].dict_entries().unwrap();
-                        if ps.dense_unfiltered {
-                            let start = t * CT_TILE_ROWS;
-                            let len = (row_count - start).min(CT_TILE_ROWS);
-                            let (r_lo, r_hi) = if let Some((w_lo, w_hi)) = pgm_row_window {
-                                (w_lo.max(start), w_hi.min(start + len))
-                            } else {
-                                (start, start + len)
-                            };
-                            let nbm0 = views_ref[iv0].null_bitmap();
-                            let nbm1 = i1_spec.and_then(|(iv1, _, _)| views_ref[iv1].null_bitmap());
-                            let no_int_nulls = nbm0.is_none() && nbm1.is_none();
-                            let mut row = r_lo;
-                            while row < r_hi {
-                                let take = (r_hi - row).min(128);
-                                views_ref[iv0].unpack_i64_range(row, take, &mut i0_buf[..take]);
-                                if ext0 {
-                                    transform_minute_chunk(&mut i0_buf[..take], pos_ns0);
-                                }
-                                if let Some((iv1, ext1, pos_ns1)) = i1_spec {
-                                    views_ref[iv1].unpack_i64_range(row, take, &mut i1_buf[..take]);
-                                    if ext1 {
-                                        transform_minute_chunk(&mut i1_buf[..take], pos_ns1);
-                                    }
-                                }
-                                views_ref[sv]
-                                    .unpack_dict_codes_range(row, take, &mut c_buf[..take]);
-                                if no_int_nulls {
-                                    for j in 0..take {
-                                        let v0 = i0_buf[j];
-                                        let v1 = if i1_spec.is_some() { i1_buf[j] } else { 0 };
-                                        let code = c_buf[j];
-                                        if has_any_empty
-                                            && code != u32::MAX
-                                            && (unique_empty_code == Some(code)
-                                                || (unique_empty_code.is_none()
-                                                    && dict[code as usize].is_empty()))
-                                        {
-                                            sc.push_empty_str(
-                                                n_ints,
-                                                k1_fits_i32,
-                                                v0,
-                                                v1,
-                                                0,
-                                                l0_1int_ref,
-                                                l0_2c_ref,
-                                                l0_2w_ref,
-                                            );
-                                            continue;
-                                        }
-                                        let preagg_nulls = if code == u32::MAX {
-                                            1u8 << 3
-                                        } else {
-                                            0u8
-                                        };
-                                        if !l1_preagg.try_inc(v0, v1, code, preagg_nulls) {
-                                            if !l1_preagg.flush_for_seg(
-                                                n_ints,
-                                                dict,
-                                                dict_hashes_ref,
-                                                &mut sc.l1,
-                                                l1_ref,
-                                            ) {
-                                                fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                return Ok(());
-                                            }
-                                            let _ = l1_preagg.try_inc(v0, v1, code, preagg_nulls);
-                                        }
-                                    }
-                                } else {
-                                    for j in 0..take {
-                                        let r = row + j;
-                                        let mut int_nulls = 0u8;
-                                        let v0 = if nbm0.is_some_and(|bm| {
-                                            (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                        }) {
-                                            int_nulls |= 1u8;
-                                            0
-                                        } else {
-                                            i0_buf[j]
-                                        };
-                                        let v1 = if i1_spec.is_some() {
-                                            if nbm1.is_some_and(|bm| {
-                                                (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                            }) {
-                                                int_nulls |= 2u8;
-                                                0
-                                            } else {
-                                                i1_buf[j]
-                                            }
-                                        } else {
-                                            0
-                                        };
-                                        let code = c_buf[j];
-                                        if has_any_empty
-                                            && code != u32::MAX
-                                            && (unique_empty_code == Some(code)
-                                                || (unique_empty_code.is_none()
-                                                    && dict[code as usize].is_empty()))
-                                        {
-                                            sc.push_empty_str(
-                                                n_ints,
-                                                k1_fits_i32,
-                                                v0,
-                                                v1,
-                                                int_nulls,
-                                                l0_1int_ref,
-                                                l0_2c_ref,
-                                                l0_2w_ref,
-                                            );
-                                            continue;
-                                        }
-                                        let preagg_nulls = if code == u32::MAX {
-                                            int_nulls | (1u8 << 3)
-                                        } else {
-                                            int_nulls
-                                        };
-                                        if !l1_preagg.try_inc(v0, v1, code, preagg_nulls) {
-                                            if !l1_preagg.flush_for_seg(
-                                                n_ints,
-                                                dict,
-                                                dict_hashes_ref,
-                                                &mut sc.l1,
-                                                l1_ref,
-                                            ) {
-                                                fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                return Ok(());
-                                            }
-                                            let _ = l1_preagg.try_inc(v0, v1, code, preagg_nulls);
-                                        }
-                                    }
-                                }
-                                row += take;
-                            }
-                            continue;
-                        }
-                        run_tile_rows_sels_or_window(
-                            t,
-                            CT_TILE_ROWS,
-                            row_count,
-                            pgm_row_window,
-                            sels_ref,
-                            pred_ref,
-                            views_ref,
-                            &mut mask_buf,
-                            &mut sel_buf,
-                            &mut str_cursors,
-                            |row, _| {
-                                if fb_ref.load(AtomicOrdering::Relaxed) {
-                                    return Ok(());
-                                }
-                                let mut int_nulls = 0u8;
-                                let v0 = match r_i0.get(&views_ref[iv0], row, row_count) {
-                                    Some(v) => {
-                                        if ext0 {
-                                            extract_min_fast_or_exact(v, pos_ns0)
-                                        } else {
-                                            v
-                                        }
-                                    }
-                                    None => {
-                                        int_nulls |= 1u8;
-                                        0
-                                    }
-                                };
-                                let v1 = match i1_spec {
-                                    Some((iv1, ext1, pos_ns1)) => {
-                                        match r_i1.get(&views_ref[iv1], row, row_count) {
-                                            Some(v) => {
-                                                if ext1 {
-                                                    extract_min_fast_or_exact(v, pos_ns1)
-                                                } else {
-                                                    v
-                                                }
-                                            }
-                                            None => {
-                                                int_nulls |= 2u8;
-                                                0
-                                            }
-                                        }
-                                    }
-                                    None => 0,
-                                };
-                                match r_code.get(&views_ref[sv], row, row_count) {
-                                    Some(ci)
-                                        if has_any_empty
-                                            && (unique_empty_code == Some(ci as u32)
-                                                || (unique_empty_code.is_none()
-                                                    && dict[ci].is_empty())) =>
-                                    {
-                                        sc.push_empty_str(
-                                            n_ints,
-                                            k1_fits_i32,
-                                            v0,
-                                            v1,
-                                            int_nulls,
-                                            l0_1int_ref,
-                                            l0_2c_ref,
-                                            l0_2w_ref,
-                                        );
-                                    }
-                                    other => {
-                                        let (code, preagg_nulls) = match other {
-                                            Some(ci) => (ci as u32, int_nulls),
-                                            None => (u32::MAX, int_nulls | (1u8 << 3)),
-                                        };
-                                        if !l1_preagg.try_inc(v0, v1, code, preagg_nulls) {
-                                            if !l1_preagg.flush_for_seg(
-                                                n_ints,
-                                                dict,
-                                                dict_hashes_ref,
-                                                &mut sc.l1,
-                                                l1_ref,
-                                            ) {
-                                                fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                return Ok(());
-                                            }
-                                            let _ = l1_preagg.try_inc(v0, v1, code, preagg_nulls);
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            },
-                        )?;
-                        continue;
-                    }
-
-                    // V4 Fused 128-row bulk unpack + contiguous `decoded_tile_bytes()` loop for
-                    // unfiltered `TiledZstdStr`/`ChunkedStr`/`PlainStr` (`Q16`/`Q18` fallback!).
-                    if let Some(((iv0, ext0, pos_ns0), i1_spec, sv)) = ps.fast_int_tiled_spec
-                        && views_ref[sv].tile_rows() <= CT_TILE_ROWS
-                    {
-                        let start = t * CT_TILE_ROWS;
-                        let len = (row_count - start).min(CT_TILE_ROWS);
-                        let tile_end_row = start + len;
-                        let is_tiled = matches!(views_ref[sv], CtBlockView::TiledZstdStr(_));
-                        let sub_tr = if is_tiled {
-                            views_ref[sv].tile_rows()
-                        } else {
-                            CT_TILE_ROWS
-                        };
-                        str_cursors[sv].reset_for_tile(&views_ref[sv], t, start);
-                        let nbm0 = views_ref[iv0].null_bitmap();
-                        let nbm1 = i1_spec.and_then(|(iv1, _, _)| views_ref[iv1].null_bitmap());
-                        let s_nbm = views_ref[sv].null_bitmap();
-                        let no_nulls = nbm0.is_none() && nbm1.is_none() && s_nbm.is_none();
-                        let mut sub_ok = true;
-                        let mut sub_start = start;
-                        while sub_start < tile_end_row {
-                            let sub_end = (sub_start + sub_tr).min(tile_end_row);
-                            let sub_len = sub_end - sub_start;
-                            let data_opt = if is_tiled {
-                                str_cursors[sv]
-                                    .decoded_tile_bytes_for_phys_tile(sub_start / sub_tr)?
-                            } else {
-                                str_cursors[sv].decoded_tile_bytes()?
-                            };
-                            let Some(data) = data_opt else {
-                                sub_ok = false;
-                                break;
-                            };
-                            let mut pos = 0usize;
-                            let mut rel = 0usize;
-                            while rel < sub_len {
-                                let take = (sub_len - rel).min(128);
-                                let row = sub_start + rel;
-                                views_ref[iv0].unpack_i64_range(row, take, &mut i0_buf[..take]);
-                                if ext0 {
-                                    transform_minute_chunk(&mut i0_buf[..take], pos_ns0);
-                                }
-                                if let Some((iv1, ext1, pos_ns1)) = i1_spec {
-                                    views_ref[iv1].unpack_i64_range(row, take, &mut i1_buf[..take]);
-                                    if ext1 {
-                                        transform_minute_chunk(&mut i1_buf[..take], pos_ns1);
-                                    }
-                                }
-                                if no_nulls {
-                                    for j in 0..take {
-                                        if pos + 4 > data.len() {
-                                            return Err(DbError::Corruption(
-                                                "truncated string length in Shape D tiled pass"
-                                                    .into(),
-                                            ));
-                                        }
-                                        let slen = u32::from_le_bytes(
-                                            data[pos..pos + 4].try_into().unwrap(),
-                                        ) as usize;
-                                        let str_start = pos + 4;
-                                        let str_end = str_start
-                                            .checked_add(slen)
-                                            .filter(|&p| p <= data.len())
-                                            .ok_or_else(|| {
-                                                DbError::Corruption(
-                                                    "truncated string payload in Shape D tiled pass"
-                                                        .into(),
-                                                )
-                                            })?;
-                                        pos = str_end;
-                                        let v0 = i0_buf[j];
-                                        let v1 = if i1_spec.is_some() { i1_buf[j] } else { 0 };
-                                        if slen == 0 {
-                                            sc.push_empty_str(
-                                                n_ints,
-                                                k1_fits_i32,
-                                                v0,
-                                                v1,
-                                                0,
-                                                l0_1int_ref,
-                                                l0_2c_ref,
-                                                l0_2w_ref,
-                                            );
-                                            continue;
-                                        }
-                                        let s0 = &data[str_start..str_end];
-                                        let h = FlatMultiIntStrCountMap::hash_key(
-                                            [v0, v1, 0],
-                                            n_ints,
-                                            s0,
-                                            &[],
-                                            1,
-                                            0,
-                                        );
-                                        if !sc.l1.push(
-                                            h,
-                                            s0,
-                                            |off, sl| Lane1StrItem {
-                                                hash: h,
-                                                i0: v0,
-                                                i1: v1,
-                                                off,
-                                                len: sl,
-                                                nulls: 0,
-                                                count: 1,
-                                            },
-                                            l1_ref,
-                                        ) {
-                                            fb_ref.store(true, AtomicOrdering::Relaxed);
-                                            return Ok(());
-                                        }
-                                    }
-                                } else {
-                                    for j in 0..take {
-                                        let r = row + j;
-                                        let mut int_nulls = 0u8;
-                                        let v0 = if nbm0.is_some_and(|bm| {
-                                            (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                        }) {
-                                            int_nulls |= 1u8;
-                                            0
-                                        } else {
-                                            i0_buf[j]
-                                        };
-                                        let v1 = if i1_spec.is_some() {
-                                            if nbm1.is_some_and(|bm| {
-                                                (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                            }) {
-                                                int_nulls |= 2u8;
-                                                0
-                                            } else {
-                                                i1_buf[j]
-                                            }
-                                        } else {
-                                            0
-                                        };
-                                        if s_nbm.is_some_and(|bm| {
-                                            (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                        }) {
-                                            let nulls = int_nulls | (1u8 << 3);
-                                            let h = FlatMultiIntStrCountMap::hash_key(
-                                                [v0, v1, 0],
-                                                n_ints,
-                                                &[],
-                                                &[],
-                                                1,
-                                                nulls,
-                                            );
-                                            if !sc.l1.push(
-                                                h,
-                                                &[],
-                                                |off, sl| Lane1StrItem {
-                                                    hash: h,
-                                                    i0: v0,
-                                                    i1: v1,
-                                                    off,
-                                                    len: sl,
-                                                    nulls,
-                                                    count: 1,
-                                                },
-                                                l1_ref,
-                                            ) {
-                                                fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                return Ok(());
-                                            }
-                                            continue;
-                                        }
-                                        if pos + 4 > data.len() {
-                                            return Err(DbError::Corruption(
-                                                "truncated string length in Shape D tiled pass"
-                                                    .into(),
-                                            ));
-                                        }
-                                        let slen = u32::from_le_bytes(
-                                            data[pos..pos + 4].try_into().unwrap(),
-                                        ) as usize;
-                                        let str_start = pos + 4;
-                                        let str_end = str_start
-                                            .checked_add(slen)
-                                            .filter(|&p| p <= data.len())
-                                            .ok_or_else(|| {
-                                                DbError::Corruption(
-                                                    "truncated string payload in Shape D tiled pass"
-                                                        .into(),
-                                                )
-                                            })?;
-                                        pos = str_end;
-                                        if slen == 0 {
-                                            sc.push_empty_str(
-                                                n_ints,
-                                                k1_fits_i32,
-                                                v0,
-                                                v1,
-                                                int_nulls,
-                                                l0_1int_ref,
-                                                l0_2c_ref,
-                                                l0_2w_ref,
-                                            );
-                                            continue;
-                                        }
-                                        let s0 = &data[str_start..str_end];
-                                        let h = FlatMultiIntStrCountMap::hash_key(
-                                            [v0, v1, 0],
-                                            n_ints,
-                                            s0,
-                                            &[],
-                                            1,
-                                            int_nulls,
-                                        );
-                                        if !sc.l1.push(
-                                            h,
-                                            s0,
-                                            |off, sl| Lane1StrItem {
-                                                hash: h,
-                                                i0: v0,
-                                                i1: v1,
-                                                off,
-                                                len: sl,
-                                                nulls: int_nulls,
-                                                count: 1,
-                                            },
-                                            l1_ref,
-                                        ) {
-                                            fb_ref.store(true, AtomicOrdering::Relaxed);
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-                                rel += take;
-                            }
-                            sub_start = sub_end;
-                        }
-                        if sub_ok {
-                            continue;
-                        }
-                    }
-
-                    let bkeys_ref = ps.bound_keys.as_slice();
-                    let iidxs_ref = ps.int_idxs.as_slice();
-                    let s0_bk_idx = ps.s0_bk_idx;
-                    run_tile_rows_sels_or_window(
-                        t,
-                        CT_TILE_ROWS,
-                        row_count,
-                        pgm_row_window,
-                        sels_ref,
-                        pred_ref,
-                        views_ref,
-                        &mut mask_buf,
-                        &mut sel_buf,
-                        &mut str_cursors,
-                        |row, curs| {
-                            if fb_ref.load(AtomicOrdering::Relaxed) {
-                                return Ok(());
-                            }
-                            let mut ints = [0i64; 2];
-                            let mut int_nulls = 0u8;
-                            for (slot, &gi) in iidxs_ref.iter().enumerate() {
-                                match eval_any_bound_int_key_at_cached(
-                                    &bkeys_ref[gi],
-                                    views_ref,
-                                    curs,
-                                    &mut i64_readers,
-                                    row,
-                                    row_count,
-                                    &mut minute_caches[slot],
-                                )? {
-                                    Some(v) => ints[slot] = v,
-                                    None => int_nulls |= 1u8 << slot,
-                                }
-                            }
-                            match eval_bound_str_key_at_cached(
-                                &bkeys_ref[s0_bk_idx],
-                                views_ref,
-                                curs,
-                                &mut i64_readers,
-                                row,
-                                row_count,
-                                &mut scratch0,
-                            )? {
-                                Some([]) => {
-                                    sc.push_empty_str(
-                                        n_ints,
-                                        k1_fits_i32,
-                                        ints[0],
-                                        ints[1],
-                                        int_nulls,
-                                        l0_1int_ref,
-                                        l0_2c_ref,
-                                        l0_2w_ref,
-                                    );
-                                }
-                                other => {
-                                    let (s0, nulls) = match other {
-                                        Some(b) => (b, int_nulls),
-                                        None => (&[][..], int_nulls | (1u8 << 3)),
-                                    };
-                                    let h = FlatMultiIntStrCountMap::hash_key(
-                                        [ints[0], ints[1], 0],
-                                        n_ints,
-                                        s0,
-                                        &[],
-                                        1,
-                                        nulls,
-                                    );
-                                    if !sc.l1.push(
-                                        h,
-                                        s0,
-                                        |off, len| Lane1StrItem {
-                                            hash: h,
-                                            i0: ints[0],
-                                            i1: ints[1],
-                                            off,
-                                            len,
-                                            nulls,
-                                            count: 1,
-                                        },
-                                        l1_ref,
-                                    ) {
-                                        fb_ref.store(true, AtomicOrdering::Relaxed);
-                                    }
-                                }
-                            }
-                            Ok(())
-                        },
-                    )?;
-                }
-                if let Some(prev_sp) = last_seg
-                    && let Some((_, _, prev_sv)) = parsed_ref[prev_sp].fast_int_dict_spec
-                {
-                    if !local_u64.is_empty() || !null_v0_counts.is_empty() {
-                        let prev_dict = parsed_ref[prev_sp].views[prev_sv].dict_entries().unwrap();
-                        if !flush_local_int32_dict_counts(
-                            &mut local_u64,
-                            &mut null_v0_counts,
-                            prev_dict,
-                            parsed_ref[prev_sp].dict_hashes.as_slice(),
-                            &mut sc.l1,
-                            l1_ref,
-                        ) {
-                            fb_ref.store(true, AtomicOrdering::Relaxed);
-                            return Ok(());
-                        }
-                    }
-                    if l1_preagg.len > 0 {
-                        let prev_dict = parsed_ref[prev_sp].views[prev_sv].dict_entries().unwrap();
-                        if !l1_preagg.flush_for_seg(
-                            n_ints,
-                            prev_dict,
-                            &parsed_ref[prev_sp].dict_hashes,
-                            &mut sc.l1,
-                            l1_ref,
-                        ) {
-                            fb_ref.store(true, AtomicOrdering::Relaxed);
-                            return Ok(());
-                        }
-                    }
-                }
-                sc.flush_all(
-                    n_ints,
-                    k1_fits_i32,
-                    wid,
-                    l0_1int_ref,
-                    l0_null_ref,
-                    l0_2c_ref,
-                    l0_2w_ref,
-                    l1_ref,
-                );
-                Ok(())
-            })?;
-        }
-    } else {
-    let radix = get_radix();
-    let l0_1int_ref = &radix.l0_1int;
-    let l0_2c_ref = &radix.l0_2int_c;
-    let l0_2w_ref = &radix.l0_2int_w;
-    let l1_ref = &radix.l1_chunks;
-    let _ = run_ct_workers(seg_workers, |wid| {
-        let mut w_scatter = ShapeDScatter::new(
-            n_ints,
-            k1_fits_i32,
-            lane0_parts,
-            lane1_parts,
-            l0_1int_cap,
-            l0_2int_cap,
-        );
-        let mut local_sk = 0u64;
-        loop {
-            if fb_ref.load(AtomicOrdering::Relaxed) {
-                return Ok(());
-            }
-            let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
-            if idx >= active_segs.len() {
-                break;
-            }
-            let seg = active_segs[idx];
-            let Some(prep) = prepare_segment_raw_for_multi_agg(
-                seg,
-                schema,
-                pred_plan,
-                load_col_indices,
-                key_ring,
-                block_cache,
-                per_seg_workers,
-            )?
-            else {
-                fb_ref.store(true, AtomicOrdering::Relaxed);
-                return Ok(());
-            };
-            let PreparedSegRaw::Ready {
-                raw_blocks,
-                active_col_indices,
-                pgm_row_window,
-                tile_range: (tile_start, tile_end),
-                phase1_sels,
-                pgm_tiles_skipped,
-            } = prep
-            else {
-                if let PreparedSegRaw::Empty(sk) = prep {
-                    local_sk = local_sk.saturating_add(sk);
-                }
-                continue;
-            };
-            local_sk = local_sk.saturating_add(pgm_tiles_skipped);
-            let row_count = seg.row_count as usize;
-            let Some((views, col_idx_to_view)) = parse_prepared_views(
-                &raw_blocks,
-                &active_col_indices,
-                schema,
-                row_count,
-                seg,
-                key_ring,
-                block_cache,
-            )?
-            else {
-                fb_ref.store(true, AtomicOrdering::Relaxed);
-                return Ok(());
-            };
-            let Some(bound_keys) = bind_custom_group_keys_on_views(
-                group_keys,
-                schema,
-                col_idx_by_low,
-                &col_idx_to_view,
-                &views,
-            ) else {
-                fb_ref.store(true, AtomicOrdering::Relaxed);
-                return Ok(());
-            };
-            let Some((int_idxs, str_idxs, seg_order)) =
-                classify_multi_int_str_bound_keys(&bound_keys, &views)
-            else {
-                fb_ref.store(true, AtomicOrdering::Relaxed);
-                return Ok(());
-            };
-            if seg_order != key_order || str_idxs.len() != 1 {
-                fb_ref.store(true, AtomicOrdering::Relaxed);
-                return Ok(());
-            }
-            let bound_pred = BoundTilePlan::bind_for_seg(pred_plan, &col_idx_to_view, &views, seg, schema);
-            if bound_pred.always_false {
-                continue;
-            }
-            let active_tiles = tile_end.saturating_sub(tile_start);
-            let tile_workers = if seg_workers == 1 && per_seg_workers >= 2 && active_tiles >= 2 {
-                per_seg_workers.min(active_tiles)
-            } else {
-                1
-            };
-            let next_t = AtomicUsize::new(tile_start);
-            let views_ref = &views;
-            let pred_ref = &bound_pred;
-            let bkeys_ref = bound_keys.as_slice();
-            let iidxs_ref = int_idxs.as_slice();
-            let s0_bk_idx = str_idxs[0];
-            let sels_ref = phase1_sels.as_deref();
-            let dense_unfiltered = sels_ref.is_none() && pred_ref.is_empty();
-
-            // 128-row bulk unpack fast path for `(1..=2 Ints [Column|ExtractMinute], 1 DictStr or TiledZstdStr)` (`Q16`, `Q18`, `Q14`)!
-            let parse_int_bk = |gi: usize| -> Option<FastIntSpec> {
-                match bound_keys[gi] {
-                    BoundGroupKey::Column(v) if views[v].is_int_col() => {
-                        Some((v, false, FastMinuteMode::Exact(FastTsScale::Auto)))
-                    }
-                    BoundGroupKey::ExtractMinute(v, scale) if views[v].is_int_col() => {
-                        Some((v, true, seg_key_minute_mode(seg, gi, scale)))
-                    }
-                    _ => None,
-                }
-            };
-            let int_pair_opt: Option<(FastIntSpec, Option<FastIntSpec>)> =
-                if let Some(i0) = parse_int_bk(int_idxs[0]) {
-                    if n_ints == 1 {
-                        Some((i0, None))
-                    } else {
-                        parse_int_bk(int_idxs[1]).map(|i1| (i0, Some(i1)))
-                    }
-                } else {
-                    None
-                };
-            let fast_int_dict_spec = match (int_pair_opt, &bound_keys[s0_bk_idx]) {
-                (Some((i0, i1)), &BoundGroupKey::Column(sv))
-                    if views[sv].dict_entries().is_some() =>
-                {
-                    Some((i0, i1, sv))
-                }
-                _ => None,
-            };
-            let fast_int_tiled_spec = if fast_int_dict_spec.is_none()
-                && dense_unfiltered
-                && pgm_row_window.is_none()
-            {
-                match (int_pair_opt, &bound_keys[s0_bk_idx]) {
-                    (Some((i0, i1)), &BoundGroupKey::Column(sv))
-                        if matches!(
-                            views[sv],
-                            CtBlockView::TiledZstdStr(_)
-                                | CtBlockView::ChunkedStr(_)
-                                | CtBlockView::PlainStr { .. }
-                        ) =>
-                    {
-                        Some((i0, i1, sv))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let (dict_hashes, has_any_empty, unique_empty_code): (Vec<u64>, bool, Option<u32>) =
-                if let Some((_, _, sv)) = fast_int_dict_spec {
-                    let dict = views[sv].dict_entries().unwrap();
-                    let empty_cnt = dict.iter().filter(|b| b.is_empty()).count();
-                    let uec = if empty_cnt == 1 {
-                        dict.iter().position(|b| b.is_empty()).map(|i| i as u32)
-                    } else {
-                        None
-                    };
-                    let hashes: Vec<u64> = dict
-                        .iter()
-                        .map(|b| if b.is_empty() { 0 } else { ct_hash_bytes(b) })
-                        .collect();
-                    (hashes, empty_cnt > 0, uec)
-                } else {
-                    (Vec::new(), false, None)
-                };
-            let dict_hashes_ref = dict_hashes.as_slice();
-            let v0_fits_i32 = n_ints == 1
-                && fast_int_dict_spec.is_some()
-                && seg_group_int_fits_i32(seg, schema, &group_keys[int_idxs[0]], col_idx_by_low);
-            let not_empty_dict_only = sels_ref.is_none()
-                && fast_int_dict_spec
-                    .is_some_and(|(_, _, sv)| bound_plan_is_single_not_empty_str_on_view(pred_ref, sv));
-
-            let scan_tiles = |sc: &mut ShapeDScatter| -> Result<()> {
-                let mut l1_preagg = Lane1DictPreAggMap::new();
-                let mut mask_buf = Vec::new();
-                let mut sel_buf = Vec::new();
-                let mut scratch0 = Vec::new();
-                let mut minute_caches: [Option<([u8; 16], i64)>; 2] = [None; 2];
-                let mut i0_buf = [0i64; 128];
-                let mut i1_buf = [0i64; 128];
-                let mut c_buf = [u32::MAX; 128];
-                let mut r_i0 = CachedI64BlockReader::new();
-                let mut r_i1 = CachedI64BlockReader::new();
-                let mut r_code = CachedDictCodeBlockReader::new();
-                let mut local_u64 = if v0_fits_i32 {
-                    LocalPackedU64CountMap::with_capacity(4096, 131_072)
-                } else {
-                    LocalPackedU64CountMap::with_capacity(64, 64)
-                };
-                let mut null_v0_counts: CtFastHashMap<u32, u64> =
-                    HashMap::with_hasher(CtBuildHasher::default());
-                let mut str_cursors: Vec<CtTileStrCursor<'_>> = (0..views_ref.len())
-                    .map(|_| CtTileStrCursor::new_empty())
-                    .collect();
-                let mut i64_readers: Vec<CachedI64BlockReader> = (0..views_ref.len())
-                    .map(|_| CachedI64BlockReader::new())
-                    .collect();
-
-                loop {
-                    if fb_ref.load(AtomicOrdering::Relaxed) {
-                        return Ok(());
-                    }
-                    let t = next_t.fetch_add(1, AtomicOrdering::Relaxed);
-                    if t >= tile_end {
-                        break;
-                    }
-                    // Per-Segment `(int32_val, dict_code)` Local Pre-Aggregation (`Q14`!):
-                    if v0_fits_i32
-                        && let Some(((iv0, ext0, pos_ns0), None, sv)) = fast_int_dict_spec
-                    {
-                        let dict = views_ref[sv].dict_entries().unwrap();
-                        let nbm0 = views_ref[iv0].null_bitmap();
-                        if not_empty_dict_only {
-                            if dict_tile_all_empty_or_null(&views_ref[sv], t, unique_empty_code) {
-                                continue;
-                            }
-                            let start = t * CT_TILE_ROWS;
-                            let len = (row_count - start).min(CT_TILE_ROWS);
-                            let (r_lo, r_hi) = if let Some((w_lo, w_hi)) = pgm_row_window {
-                                (w_lo.max(start), w_hi.min(start + len))
-                            } else {
-                                (start, start + len)
-                            };
-                            let mut row = r_lo;
-                            while row < r_hi {
-                                let take = (r_hi - row).min(128);
-                                views_ref[sv]
-                                    .unpack_dict_codes_range(row, take, &mut c_buf[..take]);
-                                let mut any_live = false;
-                                for &code in &c_buf[..take] {
-                                    if dict_code_is_non_empty(
-                                        code,
-                                        has_any_empty,
-                                        unique_empty_code,
-                                        dict,
-                                    ) {
-                                        any_live = true;
-                                        break;
-                                    }
-                                }
-                                if !any_live {
-                                    row += take;
-                                    continue;
-                                }
-                                views_ref[iv0].unpack_i64_range(row, take, &mut i0_buf[..take]);
-                                if ext0 {
-                                    transform_minute_chunk(&mut i0_buf[..take], pos_ns0);
-                                }
-                                if let Some(bm) = nbm0 {
-                                    for j in 0..take {
-                                        let code = c_buf[j];
-                                        if !dict_code_is_non_empty(
-                                            code,
-                                            has_any_empty,
-                                            unique_empty_code,
-                                            dict,
-                                        ) {
-                                            continue;
-                                        }
-                                        let r = row + j;
-                                        if (bm[r >> 3] & (1u8 << (r & 7))) != 0 {
-                                            *null_v0_counts.entry(code).or_insert(0) += 1;
-                                        } else {
-                                            let packed = ((i0_buf[j] as i32 as u32 as u64) << 32)
-                                                | (code as u64);
-                                            if !local_u64.try_inc(packed) {
-                                                if !flush_local_int32_dict_counts(
-                                                    &mut local_u64,
-                                                    &mut null_v0_counts,
-                                                    dict,
-                                                    dict_hashes_ref,
-                                                    &mut sc.l1,
-                                                    l1_ref,
-                                                ) {
-                                                    fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                    return Ok(());
-                                                }
-                                                let _ = local_u64.try_inc(packed);
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    for j in 0..take {
-                                        let code = c_buf[j];
-                                        if !dict_code_is_non_empty(
-                                            code,
-                                            has_any_empty,
-                                            unique_empty_code,
-                                            dict,
-                                        ) {
-                                            continue;
-                                        }
-                                        let packed =
-                                            ((i0_buf[j] as i32 as u32 as u64) << 32) | (code as u64);
-                                        if !local_u64.try_inc(packed) {
-                                            if !flush_local_int32_dict_counts(
-                                                &mut local_u64,
-                                                &mut null_v0_counts,
-                                                dict,
-                                                dict_hashes_ref,
-                                                &mut sc.l1,
-                                                l1_ref,
-                                            ) {
-                                                fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                return Ok(());
-                                            }
-                                            let _ = local_u64.try_inc(packed);
-                                        }
-                                    }
-                                }
-                                row += take;
-                            }
-                            continue;
-                        }
-                        if dense_unfiltered {
-                            let start = t * CT_TILE_ROWS;
-                            let len = (row_count - start).min(CT_TILE_ROWS);
-                            let (r_lo, r_hi) = if let Some((w_lo, w_hi)) = pgm_row_window {
-                                (w_lo.max(start), w_hi.min(start + len))
-                            } else {
-                                (start, start + len)
-                            };
-                            let mut row = r_lo;
-                            while row < r_hi {
-                                let take = (r_hi - row).min(128);
-                                views_ref[iv0].unpack_i64_range(row, take, &mut i0_buf[..take]);
-                                if ext0 {
-                                    transform_minute_chunk(&mut i0_buf[..take], pos_ns0);
-                                }
-                                views_ref[sv]
-                                    .unpack_dict_codes_range(row, take, &mut c_buf[..take]);
-                                for j in 0..take {
-                                    let r = row + j;
-                                    let v0_null = nbm0.is_some_and(|bm| {
-                                        (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                    });
-                                    let v0 = if v0_null { 0 } else { i0_buf[j] };
-                                    let code = c_buf[j];
-                                    if has_any_empty
-                                        && code != u32::MAX
-                                        && (unique_empty_code == Some(code)
-                                            || (unique_empty_code.is_none()
-                                                && dict[code as usize].is_empty()))
-                                    {
-                                        sc.push_empty_str(
-                                            1,
-                                            false,
-                                            v0,
-                                            0,
-                                            u8::from(v0_null),
-                                            l0_1int_ref,
-                                            l0_2c_ref,
-                                            l0_2w_ref,
-                                        );
-                                        continue;
-                                    }
-                                    let pcode = if code == u32::MAX {
-                                        LOCAL_PACKED_NULL_STR_CODE
-                                    } else {
-                                        code
-                                    };
-                                    if v0_null {
-                                        *null_v0_counts.entry(pcode).or_insert(0) += 1;
-                                    } else {
-                                        let packed =
-                                            ((v0 as i32 as u32 as u64) << 32) | (pcode as u64);
-                                        if !local_u64.try_inc(packed) {
-                                            if !flush_local_int32_dict_counts(
-                                                &mut local_u64,
-                                                &mut null_v0_counts,
-                                                dict,
-                                                dict_hashes_ref,
-                                                &mut sc.l1,
-                                                l1_ref,
-                                            ) {
-                                                fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                return Ok(());
-                                            }
-                                            let _ = local_u64.try_inc(packed);
-                                        }
-                                    }
-                                }
-                                row += take;
-                            }
-                            continue;
-                        }
-                        run_tile_rows_sels_or_window(
-                            t,
-                            CT_TILE_ROWS,
-                            row_count,
-                            pgm_row_window,
-                            sels_ref,
-                            pred_ref,
-                            views_ref,
-                            &mut mask_buf,
-                            &mut sel_buf,
-                            &mut str_cursors,
-                            |row, _| {
-                                if fb_ref.load(AtomicOrdering::Relaxed) {
-                                    return Ok(());
-                                }
-                                let (v0, v0_null) = match r_i0.get(&views_ref[iv0], row, row_count) {
-                                    Some(v) => (
-                                        if ext0 {
-                                            extract_min_fast_or_exact(v, pos_ns0)
-                                        } else {
-                                            v
-                                        },
-                                        false,
-                                    ),
-                                    None => (0, true),
-                                };
-                                match r_code.get(&views_ref[sv], row, row_count) {
-                                    Some(ci)
-                                        if has_any_empty
-                                            && (unique_empty_code == Some(ci as u32)
-                                                || (unique_empty_code.is_none()
-                                                    && dict[ci].is_empty())) =>
-                                    {
-                                        sc.push_empty_str(
-                                            1,
-                                            false,
-                                            v0,
-                                            0,
-                                            u8::from(v0_null),
-                                            l0_1int_ref,
-                                            l0_2c_ref,
-                                            l0_2w_ref,
-                                        );
-                                    }
-                                    other => {
-                                        let pcode = match other {
-                                            Some(ci) => ci as u32,
-                                            None => LOCAL_PACKED_NULL_STR_CODE,
-                                        };
-                                        if v0_null {
-                                            *null_v0_counts.entry(pcode).or_insert(0) += 1;
-                                        } else {
-                                            let packed =
-                                                ((v0 as i32 as u32 as u64) << 32) | (pcode as u64);
-                                            if !local_u64.try_inc(packed) {
-                                                if !flush_local_int32_dict_counts(
-                                                    &mut local_u64,
-                                                    &mut null_v0_counts,
-                                                    dict,
-                                                    dict_hashes_ref,
-                                                    &mut sc.l1,
-                                                    l1_ref,
-                                                ) {
-                                                    fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                    return Ok(());
-                                                }
-                                                let _ = local_u64.try_inc(packed);
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            },
-                        )?;
-                        continue;
-                    }
-                    if let Some(((iv0, ext0, pos_ns0), i1_spec, sv)) = fast_int_dict_spec {
-                        let dict = views_ref[sv].dict_entries().unwrap();
-                        if dense_unfiltered {
-                            let start = t * CT_TILE_ROWS;
-                            let len = (row_count - start).min(CT_TILE_ROWS);
-                            let (r_lo, r_hi) = if let Some((w_lo, w_hi)) = pgm_row_window {
-                                (w_lo.max(start), w_hi.min(start + len))
-                            } else {
-                                (start, start + len)
-                            };
-                            let nbm0 = views_ref[iv0].null_bitmap();
-                            let nbm1 = i1_spec.and_then(|(iv1, _, _)| views_ref[iv1].null_bitmap());
-                            let no_int_nulls = nbm0.is_none() && nbm1.is_none();
-                            let mut row = r_lo;
-                            while row < r_hi {
-                                let take = (r_hi - row).min(128);
-                                views_ref[iv0].unpack_i64_range(row, take, &mut i0_buf[..take]);
-                                if ext0 {
-                                    transform_minute_chunk(&mut i0_buf[..take], pos_ns0);
-                                }
-                                if let Some((iv1, ext1, pos_ns1)) = i1_spec {
-                                    views_ref[iv1].unpack_i64_range(row, take, &mut i1_buf[..take]);
-                                    if ext1 {
-                                        transform_minute_chunk(&mut i1_buf[..take], pos_ns1);
-                                    }
-                                }
-                                views_ref[sv]
-                                    .unpack_dict_codes_range(row, take, &mut c_buf[..take]);
-                                if no_int_nulls {
-                                    for j in 0..take {
-                                        let v0 = i0_buf[j];
-                                        let v1 = if i1_spec.is_some() { i1_buf[j] } else { 0 };
-                                        let code = c_buf[j];
-                                        if has_any_empty
-                                            && code != u32::MAX
-                                            && (unique_empty_code == Some(code)
-                                                || (unique_empty_code.is_none()
-                                                    && dict[code as usize].is_empty()))
-                                        {
-                                            sc.push_empty_str(
-                                                n_ints,
-                                                k1_fits_i32,
-                                                v0,
-                                                v1,
-                                                0,
-                                                l0_1int_ref,
-                                                l0_2c_ref,
-                                                l0_2w_ref,
-                                            );
-                                            continue;
-                                        }
-                                        let preagg_nulls = if code == u32::MAX {
-                                            1u8 << 3
-                                        } else {
-                                            0u8
-                                        };
-                                        if !l1_preagg.try_inc(v0, v1, code, preagg_nulls) {
-                                            if !l1_preagg.flush_for_seg(
-                                                n_ints,
-                                                dict,
-                                                dict_hashes_ref,
-                                                &mut sc.l1,
-                                                l1_ref,
-                                            ) {
-                                                fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                return Ok(());
-                                            }
-                                            let _ = l1_preagg.try_inc(v0, v1, code, preagg_nulls);
-                                        }
-                                    }
-                                } else {
-                                    for j in 0..take {
-                                        let r = row + j;
-                                        let mut int_nulls = 0u8;
-                                        let v0 = if nbm0.is_some_and(|bm| {
-                                            (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                        }) {
-                                            int_nulls |= 1u8;
-                                            0
-                                        } else {
-                                            i0_buf[j]
-                                        };
-                                        let v1 = if i1_spec.is_some() {
-                                            if nbm1.is_some_and(|bm| {
-                                                (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                            }) {
-                                                int_nulls |= 2u8;
-                                                0
-                                            } else {
-                                                i1_buf[j]
-                                            }
-                                        } else {
-                                            0
-                                        };
-                                        let code = c_buf[j];
-                                        if has_any_empty
-                                            && code != u32::MAX
-                                            && (unique_empty_code == Some(code)
-                                                || (unique_empty_code.is_none()
-                                                    && dict[code as usize].is_empty()))
-                                        {
-                                            sc.push_empty_str(
-                                                n_ints,
-                                                k1_fits_i32,
-                                                v0,
-                                                v1,
-                                                int_nulls,
-                                                l0_1int_ref,
-                                                l0_2c_ref,
-                                                l0_2w_ref,
-                                            );
-                                            continue;
-                                        }
-                                        let preagg_nulls = if code == u32::MAX {
-                                            int_nulls | (1u8 << 3)
-                                        } else {
-                                            int_nulls
-                                        };
-                                        if !l1_preagg.try_inc(v0, v1, code, preagg_nulls) {
-                                            if !l1_preagg.flush_for_seg(
-                                                n_ints,
-                                                dict,
-                                                dict_hashes_ref,
-                                                &mut sc.l1,
-                                                l1_ref,
-                                            ) {
-                                                fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                return Ok(());
-                                            }
-                                            let _ = l1_preagg.try_inc(v0, v1, code, preagg_nulls);
-                                        }
-                                    }
-                                }
-                                row += take;
-                            }
-                            continue;
-                        }
-                        run_tile_rows_sels_or_window(
-                            t,
-                            CT_TILE_ROWS,
-                            row_count,
-                            pgm_row_window,
-                            sels_ref,
-                            pred_ref,
-                            views_ref,
-                            &mut mask_buf,
-                            &mut sel_buf,
-                            &mut str_cursors,
-                            |row, _| {
-                                if fb_ref.load(AtomicOrdering::Relaxed) {
-                                    return Ok(());
-                                }
-                                let mut int_nulls = 0u8;
-                                let v0 = match r_i0.get(&views_ref[iv0], row, row_count) {
-                                    Some(v) => {
-                                        if ext0 {
-                                            extract_min_fast_or_exact(v, pos_ns0)
-                                        } else {
-                                            v
-                                        }
-                                    }
-                                    None => {
-                                        int_nulls |= 1u8;
-                                        0
-                                    }
-                                };
-                                let v1 = match i1_spec {
-                                    Some((iv1, ext1, pos_ns1)) => {
-                                        match r_i1.get(&views_ref[iv1], row, row_count) {
-                                            Some(v) => {
-                                                if ext1 {
-                                                    extract_min_fast_or_exact(v, pos_ns1)
-                                                } else {
-                                                    v
-                                                }
-                                            }
-                                            None => {
-                                                int_nulls |= 2u8;
-                                                0
-                                            }
-                                        }
-                                    }
-                                    None => 0,
-                                };
-                                match r_code.get(&views_ref[sv], row, row_count) {
-                                    Some(ci)
-                                        if has_any_empty
-                                            && (unique_empty_code == Some(ci as u32)
-                                                || (unique_empty_code.is_none()
-                                                    && dict[ci].is_empty())) =>
-                                    {
-                                        sc.push_empty_str(
-                                            n_ints,
-                                            k1_fits_i32,
-                                            v0,
-                                            v1,
-                                            int_nulls,
-                                            l0_1int_ref,
-                                            l0_2c_ref,
-                                            l0_2w_ref,
-                                        );
-                                    }
-                                    other => {
-                                        let (code, preagg_nulls) = match other {
-                                            Some(ci) => (ci as u32, int_nulls),
-                                            None => (u32::MAX, int_nulls | (1u8 << 3)),
-                                        };
-                                        if !l1_preagg.try_inc(v0, v1, code, preagg_nulls) {
-                                            if !l1_preagg.flush_for_seg(
-                                                n_ints,
-                                                dict,
-                                                dict_hashes_ref,
-                                                &mut sc.l1,
-                                                l1_ref,
-                                            ) {
-                                                fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                return Ok(());
-                                            }
-                                            let _ = l1_preagg.try_inc(v0, v1, code, preagg_nulls);
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            },
-                        )?;
-                        continue;
-                    }
-
-                    // V4 Fused 128-row bulk unpack + contiguous `decoded_tile_bytes()` loop for
-                    // unfiltered `TiledZstdStr`/`ChunkedStr`/`PlainStr` (`Q16`/`Q18` fallback!).
-                    if let Some(((iv0, ext0, pos_ns0), i1_spec, sv)) = fast_int_tiled_spec
-                        && views_ref[sv].tile_rows() <= CT_TILE_ROWS
-                    {
-                        let start = t * CT_TILE_ROWS;
-                        let len = (row_count - start).min(CT_TILE_ROWS);
-                        let tile_end_row = start + len;
-                        let is_tiled = matches!(views_ref[sv], CtBlockView::TiledZstdStr(_));
-                        let sub_tr = if is_tiled {
-                            views_ref[sv].tile_rows()
-                        } else {
-                            CT_TILE_ROWS
-                        };
-                        str_cursors[sv].reset_for_tile(&views_ref[sv], t, start);
-                        let nbm0 = views_ref[iv0].null_bitmap();
-                        let nbm1 = i1_spec.and_then(|(iv1, _, _)| views_ref[iv1].null_bitmap());
-                        let s_nbm = views_ref[sv].null_bitmap();
-                        let no_nulls = nbm0.is_none() && nbm1.is_none() && s_nbm.is_none();
-                        let mut sub_ok = true;
-                        let mut sub_start = start;
-                        while sub_start < tile_end_row {
-                            let sub_end = (sub_start + sub_tr).min(tile_end_row);
-                            let sub_len = sub_end - sub_start;
-                            let data_opt = if is_tiled {
-                                str_cursors[sv]
-                                    .decoded_tile_bytes_for_phys_tile(sub_start / sub_tr)?
-                            } else {
-                                str_cursors[sv].decoded_tile_bytes()?
-                            };
-                            let Some(data) = data_opt else {
-                                sub_ok = false;
-                                break;
-                            };
-                            let mut pos = 0usize;
-                            let mut rel = 0usize;
-                            while rel < sub_len {
-                                let take = (sub_len - rel).min(128);
-                                let row = sub_start + rel;
-                                views_ref[iv0].unpack_i64_range(row, take, &mut i0_buf[..take]);
-                                if ext0 {
-                                    transform_minute_chunk(&mut i0_buf[..take], pos_ns0);
-                                }
-                                if let Some((iv1, ext1, pos_ns1)) = i1_spec {
-                                    views_ref[iv1].unpack_i64_range(row, take, &mut i1_buf[..take]);
-                                    if ext1 {
-                                        transform_minute_chunk(&mut i1_buf[..take], pos_ns1);
-                                    }
-                                }
-                                if no_nulls {
-                                    for j in 0..take {
-                                        if pos + 4 > data.len() {
-                                            return Err(DbError::Corruption(
-                                                "truncated string length in Shape D tiled pass"
-                                                    .into(),
-                                            ));
-                                        }
-                                        let slen = u32::from_le_bytes(
-                                            data[pos..pos + 4].try_into().unwrap(),
-                                        ) as usize;
-                                        let str_start = pos + 4;
-                                        let str_end = str_start
-                                            .checked_add(slen)
-                                            .filter(|&p| p <= data.len())
-                                            .ok_or_else(|| {
-                                                DbError::Corruption(
-                                                    "truncated string payload in Shape D tiled pass"
-                                                        .into(),
-                                                )
-                                            })?;
-                                        pos = str_end;
-                                        let v0 = i0_buf[j];
-                                        let v1 = if i1_spec.is_some() { i1_buf[j] } else { 0 };
-                                        if slen == 0 {
-                                            sc.push_empty_str(
-                                                n_ints,
-                                                k1_fits_i32,
-                                                v0,
-                                                v1,
-                                                0,
-                                                l0_1int_ref,
-                                                l0_2c_ref,
-                                                l0_2w_ref,
-                                            );
-                                            continue;
-                                        }
-                                        let s0 = &data[str_start..str_end];
-                                        let h = FlatMultiIntStrCountMap::hash_key(
-                                            [v0, v1, 0],
-                                            n_ints,
-                                            s0,
-                                            &[],
-                                            1,
-                                            0,
-                                        );
-                                        if !sc.l1.push(
-                                            h,
-                                            s0,
-                                            |off, sl| Lane1StrItem {
-                                                hash: h,
-                                                i0: v0,
-                                                i1: v1,
-                                                off,
-                                                len: sl,
-                                                nulls: 0,
-                                                count: 1,
-                                            },
-                                            l1_ref,
-                                        ) {
-                                            fb_ref.store(true, AtomicOrdering::Relaxed);
-                                            return Ok(());
-                                        }
-                                    }
-                                } else {
-                                    for j in 0..take {
-                                        let r = row + j;
-                                        let mut int_nulls = 0u8;
-                                        let v0 = if nbm0.is_some_and(|bm| {
-                                            (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                        }) {
-                                            int_nulls |= 1u8;
-                                            0
-                                        } else {
-                                            i0_buf[j]
-                                        };
-                                        let v1 = if i1_spec.is_some() {
-                                            if nbm1.is_some_and(|bm| {
-                                                (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                            }) {
-                                                int_nulls |= 2u8;
-                                                0
-                                            } else {
-                                                i1_buf[j]
-                                            }
-                                        } else {
-                                            0
-                                        };
-                                        if s_nbm.is_some_and(|bm| {
-                                            (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                        }) {
-                                            let nulls = int_nulls | (1u8 << 3);
-                                            let h = FlatMultiIntStrCountMap::hash_key(
-                                                [v0, v1, 0],
-                                                n_ints,
-                                                &[],
-                                                &[],
-                                                1,
-                                                nulls,
-                                            );
-                                            if !sc.l1.push(
-                                                h,
-                                                &[],
-                                                |off, sl| Lane1StrItem {
-                                                    hash: h,
-                                                    i0: v0,
-                                                    i1: v1,
-                                                    off,
-                                                    len: sl,
-                                                    nulls,
-                                                    count: 1,
-                                                },
-                                                l1_ref,
-                                            ) {
-                                                fb_ref.store(true, AtomicOrdering::Relaxed);
-                                                return Ok(());
-                                            }
-                                            continue;
-                                        }
-                                        if pos + 4 > data.len() {
-                                            return Err(DbError::Corruption(
-                                                "truncated string length in Shape D tiled pass"
-                                                    .into(),
-                                            ));
-                                        }
-                                        let slen = u32::from_le_bytes(
-                                            data[pos..pos + 4].try_into().unwrap(),
-                                        ) as usize;
-                                        let str_start = pos + 4;
-                                        let str_end = str_start
-                                            .checked_add(slen)
-                                            .filter(|&p| p <= data.len())
-                                            .ok_or_else(|| {
-                                                DbError::Corruption(
-                                                    "truncated string payload in Shape D tiled pass"
-                                                        .into(),
-                                                )
-                                            })?;
-                                        pos = str_end;
-                                        if slen == 0 {
-                                            sc.push_empty_str(
-                                                n_ints,
-                                                k1_fits_i32,
-                                                v0,
-                                                v1,
-                                                int_nulls,
-                                                l0_1int_ref,
-                                                l0_2c_ref,
-                                                l0_2w_ref,
-                                            );
-                                            continue;
-                                        }
-                                        let s0 = &data[str_start..str_end];
-                                        let h = FlatMultiIntStrCountMap::hash_key(
-                                            [v0, v1, 0],
-                                            n_ints,
-                                            s0,
-                                            &[],
-                                            1,
-                                            int_nulls,
-                                        );
-                                        if !sc.l1.push(
-                                            h,
-                                            s0,
-                                            |off, sl| Lane1StrItem {
-                                                hash: h,
-                                                i0: v0,
-                                                i1: v1,
-                                                off,
-                                                len: sl,
-                                                nulls: int_nulls,
-                                                count: 1,
-                                            },
-                                            l1_ref,
-                                        ) {
-                                            fb_ref.store(true, AtomicOrdering::Relaxed);
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-                                rel += take;
-                            }
-                            sub_start = sub_end;
-                        }
-                        if sub_ok {
-                            continue;
-                        }
-                    }
-
-                    // General (non-dict string col or general int expr) path into same Lane 0 / Lane 1!
-                    // V4 Fix 1: uses `eval_any_bound_int_key_at_cached` (fixes 128x BP128 unpack bug!).
-                    run_tile_rows_sels_or_window(
-                        t,
-                        CT_TILE_ROWS,
-                        row_count,
-                        pgm_row_window,
-                        sels_ref,
-                        pred_ref,
-                        views_ref,
-                        &mut mask_buf,
-                        &mut sel_buf,
-                        &mut str_cursors,
-                        |row, curs| {
-                            if fb_ref.load(AtomicOrdering::Relaxed) {
-                                return Ok(());
-                            }
-                            let mut ints = [0i64; 2];
-                            let mut int_nulls = 0u8;
-                            for (slot, &gi) in iidxs_ref.iter().enumerate() {
-                                match eval_any_bound_int_key_at_cached(
-                                    &bkeys_ref[gi],
-                                    views_ref,
-                                    curs,
-                                    &mut i64_readers,
-                                    row,
-                                    row_count,
-                                    &mut minute_caches[slot],
-                                )? {
-                                    Some(v) => ints[slot] = v,
-                                    None => int_nulls |= 1u8 << slot,
-                                }
-                            }
-                            match eval_bound_str_key_at_cached(
-                                &bkeys_ref[s0_bk_idx],
-                                views_ref,
-                                curs,
-                                &mut i64_readers,
-                                row,
-                                row_count,
-                                &mut scratch0,
-                            )? {
-                                Some([]) => {
-                                    sc.push_empty_str(
-                                        n_ints,
-                                        k1_fits_i32,
-                                        ints[0],
-                                        ints[1],
-                                        int_nulls,
-                                        l0_1int_ref,
-                                        l0_2c_ref,
-                                        l0_2w_ref,
-                                    );
-                                }
-                                other => {
-                                    let (s0, nulls) = match other {
-                                        Some(b) => (b, int_nulls),
-                                        None => (&[][..], int_nulls | (1u8 << 3)),
-                                    };
-                                    let h = FlatMultiIntStrCountMap::hash_key(
-                                        [ints[0], ints[1], 0],
-                                        n_ints,
-                                        s0,
-                                        &[],
-                                        1,
-                                        nulls,
-                                    );
-                                    if !sc.l1.push(
-                                        h,
-                                        s0,
-                                        |off, len| Lane1StrItem {
-                                            hash: h,
-                                            i0: ints[0],
-                                            i1: ints[1],
-                                            off,
-                                            len,
-                                            nulls,
-                                            count: 1,
-                                        },
-                                        l1_ref,
-                                    ) {
-                                        fb_ref.store(true, AtomicOrdering::Relaxed);
-                                    }
-                                }
-                            }
-                            Ok(())
-                        },
-                    )?;
-                }
-                if let Some((_, _, sv)) = fast_int_dict_spec {
-                    if v0_fits_i32 && (!local_u64.is_empty() || !null_v0_counts.is_empty()) {
-                        let dict = views_ref[sv].dict_entries().unwrap();
-                        if !flush_local_int32_dict_counts(
-                            &mut local_u64,
-                            &mut null_v0_counts,
-                            dict,
-                            dict_hashes_ref,
-                            &mut sc.l1,
-                            l1_ref,
-                        ) {
-                            fb_ref.store(true, AtomicOrdering::Relaxed);
-                            return Ok(());
-                        }
-                    }
-                    if l1_preagg.len > 0 {
-                        let dict = views_ref[sv].dict_entries().unwrap();
-                        if !l1_preagg.flush_for_seg(
-                            n_ints,
-                            dict,
-                            dict_hashes_ref,
-                            &mut sc.l1,
-                            l1_ref,
-                        ) {
-                            fb_ref.store(true, AtomicOrdering::Relaxed);
-                            return Ok(());
-                        }
-                    }
-                }
-                Ok(())
-            };
-
-            if tile_workers >= 2 {
-                let _ = run_ct_workers(tile_workers, |tw_id| {
-                    let mut t_sc = ShapeDScatter::new(
-                        n_ints,
-                        k1_fits_i32,
-                        lane0_parts,
-                        lane1_parts,
-                        l0_1int_cap,
-                        l0_2int_cap,
-                    );
-                    scan_tiles(&mut t_sc)?;
-                    t_sc.flush_all(
-                        n_ints,
-                        k1_fits_i32,
-                        wid.wrapping_mul(13).wrapping_add(tw_id),
-                        l0_1int_ref,
-                        l0_null_ref,
-                        l0_2c_ref,
-                        l0_2w_ref,
-                        l1_ref,
-                    );
-                    Ok(())
-                })?;
-            } else {
-                scan_tiles(&mut w_scatter)?;
-            }
-        }
-        w_scatter.flush_all(
-            n_ints,
-            k1_fits_i32,
-            wid,
-            l0_1int_ref,
-            l0_null_ref,
-            l0_2c_ref,
-            l0_2w_ref,
-            l1_ref,
-        );
-        if local_sk > 0 {
-            pgm_ref.fetch_add(local_sk, AtomicOrdering::Relaxed);
-        }
-        Ok(())
-    })?;
-    }
-
-    if fallback.load(AtomicOrdering::Relaxed) {
-        return Ok(None);
-    }
-
-    let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
-    let Some(radix) = radix_cell.get() else {
-        return Ok(Some((Vec::new(), total_sk)));
-    };
-    let l0_1int_ref = &radix.l0_1int;
-    let l0_2c_ref = &radix.l0_2int_c;
-    let l0_2w_ref = &radix.l0_2int_w;
-    let l1_ref = &radix.l1_chunks;
-    type OwnedEntry = ([i64; 3], Option<Vec<u8>>, Option<Vec<u8>>, u8, u64);
-
-    let topk_spec = top_k.filter(|tk| {
-        tk.limit >= 1
-            && tk.limit <= 65_536
-            && !tk.order_by.is_empty()
-            && tk.order_by.iter().all(|ok| {
-                if ok.is_group_key {
-                    ok.index < key_order.len()
-                } else {
-                    ok.index == 0
-                }
-            })
-    });
-
-    if let Some(tk) = topk_spec {
-        let k_lim = tk.limit;
-        let order_by = &tk.order_by;
-        let fast_count_ord = !order_by[0].is_group_key;
-        let fast_count_desc = order_by[0].desc;
-        let single_ord_key = order_by.len() == 1;
-        let cmp_owned = |a: &OwnedEntry, b: &OwnedEntry| {
-            cmp_multi_int_str_topk(
-                a.0,
-                a.1.as_deref(),
-                a.2.as_deref(),
-                a.3,
-                a.4,
-                b.0,
-                b.1.as_deref(),
-                b.2.as_deref(),
-                b.3,
-                b.4,
-                key_order,
-                order_by,
-            )
-        };
-
-        // Pass 2A: Lock-Free Lane 0 (`s == ""`) Top-K across `lane0_parts`!
-        let p2_l0_workers = ct_worker_count().min(lane0_parts).max(1);
-        let next_p0 = AtomicUsize::new(0);
-        let next_p0_ref = &next_p0;
-        let l0_worker_tops: Vec<Vec<OwnedEntry>> = run_ct_workers(p2_l0_workers, |_| {
-            let mut w_top: Vec<OwnedEntry> = Vec::with_capacity(k_lim.min(1024));
-            let mut seen_rows = 0u64;
-            let mut seen_groups = 0u64;
-            if n_ints == 1 {
-                let mut map = FlatIntCountMap::with_capacity(2048);
-                loop {
-                    let p = next_p0_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                    if p >= lane0_parts {
-                        break;
-                    }
-                    ct_query_check()?;
-                    let chunks = l0_1int_ref.take_part(p);
-                    if chunks.is_empty() {
-                        continue;
-                    }
-                    let part_items: usize = chunks.iter().map(Vec::len).sum();
-                    map.reset_for_est(adaptive_part_est(part_items, seen_rows, seen_groups));
-                    for chunk in chunks {
-                        for r in chunk {
-                            map.add(r.k0, r.count);
-                        }
-                    }
-                    seen_rows = seen_rows.saturating_add(part_items as u64);
-                    seen_groups = seen_groups.saturating_add(map.len as u64);
-                    for (k0, cnt) in map.iter() {
-                        if fast_count_ord
-                            && k_lim <= 128
-                            && w_top.len() == k_lim
-                            && can_skip_count_topk(
-                                cnt,
-                                w_top[k_lim - 1].4,
-                                fast_count_desc,
-                                single_ord_key,
-                            )
-                        {
-                            continue;
-                        }
-                        push_topk_auto(
-                            &mut w_top,
-                            k_lim,
-                            ([k0, 0, 0], Some(Vec::new()), None, 0u8, cnt),
-                            &cmp_owned,
-                        );
-                    }
-                }
-            } else if k1_fits_i32 {
-                let mut map = FlatCompactPairCountMap::with_capacity(2048);
-                loop {
-                    let p = next_p0_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                    if p >= lane0_parts {
-                        break;
-                    }
-                    ct_query_check()?;
-                    let chunks = l0_2c_ref.take_part(p);
-                    if chunks.is_empty() {
-                        continue;
-                    }
-                    let part_items: usize = chunks.iter().map(Vec::len).sum();
-                    map.reset_for_est(adaptive_part_est(part_items, seen_rows, seen_groups));
-                    for chunk in chunks {
-                        for r in chunk {
-                            map.add_row(r);
-                        }
-                    }
-                    seen_rows = seen_rows.saturating_add(part_items as u64);
-                    seen_groups = seen_groups.saturating_add(map.len as u64);
-                    for s in map.iter() {
-                        if fast_count_ord
-                            && k_lim <= 128
-                            && w_top.len() == k_lim
-                            && can_skip_count_topk(
-                                s.count,
-                                w_top[k_lim - 1].4,
-                                fast_count_desc,
-                                single_ord_key,
-                            )
-                        {
-                            continue;
-                        }
-                        push_topk_auto(
-                            &mut w_top,
-                            k_lim,
-                            (
-                                [s.k0, s.k1 as i64, 0],
-                                Some(Vec::new()),
-                                None,
-                                s.nulls as u8,
-                                s.count,
-                            ),
-                            &cmp_owned,
-                        );
-                    }
-                }
-            } else {
-                let mut map = FlatWidePairCountMap::with_capacity(2048);
-                loop {
-                    let p = next_p0_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                    if p >= lane0_parts {
-                        break;
-                    }
-                    ct_query_check()?;
-                    let chunks = l0_2w_ref.take_part(p);
-                    if chunks.is_empty() {
-                        continue;
-                    }
-                    let part_items: usize = chunks.iter().map(Vec::len).sum();
-                    map.reset_for_est(adaptive_part_est(part_items, seen_rows, seen_groups));
-                    for chunk in chunks {
-                        for r in chunk {
-                            map.add_weighted(r.pk, r.count);
-                        }
-                    }
-                    seen_rows = seen_rows.saturating_add(part_items as u64);
-                    seen_groups = seen_groups.saturating_add(map.len as u64);
-                    for (pk, cnt) in map.iter() {
-                        if fast_count_ord
-                            && k_lim <= 128
-                            && w_top.len() == k_lim
-                            && can_skip_count_topk(
-                                cnt,
-                                w_top[k_lim - 1].4,
-                                fast_count_desc,
-                                single_ord_key,
-                            )
-                        {
-                            continue;
-                        }
-                        push_topk_auto(
-                            &mut w_top,
-                            k_lim,
-                            ([pk.k0, pk.k1, 0], Some(Vec::new()), None, pk.nulls, cnt),
-                            &cmp_owned,
-                        );
-                    }
-                }
-            }
-            Ok(finish_topk_vec(w_top, k_lim, &cmp_owned))
-        })?;
-
-        // Pass 2B: Lock-Free Lane 1 (`s != ""`) Top-K across `lane1_parts`!
-        let p2_l1_workers = ct_worker_count().min(lane1_parts).max(1);
-        let next_p1 = AtomicUsize::new(0);
-        let next_p1_ref = &next_p1;
-        let l1_ov = AtomicBool::new(false);
-        let l1_ov_ref = &l1_ov;
-        let l1_worker_tops: Vec<Vec<OwnedEntry>> = run_ct_workers(p2_l1_workers, |_| {
-            let mut map = FlatMultiIntStrCountMap::with_capacity(1024, 16_384, n_ints, 1);
-            let mut seen_rows = 0u64;
-            let mut seen_groups = 0u64;
-            let mut w_top: Vec<OwnedEntry> = Vec::with_capacity(k_lim.min(1024));
-            loop {
-                if l1_ov_ref.load(AtomicOrdering::Relaxed) {
-                    return Ok(Vec::new());
-                }
-                let p = next_p1_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                if p >= lane1_parts {
-                    break;
-                }
-                ct_query_check()?;
-                let chunks = l1_ref.take_part(p);
-                if chunks.is_empty() {
-                    continue;
-                }
-                let part_items: usize = chunks.iter().map(|c| c.items.len()).sum();
-                let part_bytes: usize = chunks.iter().map(|c| c.bytes.len()).sum();
-                let est_groups = adaptive_part_est(part_items, seen_rows, seen_groups);
-                let est_bytes = if seen_rows == 0 {
-                    part_bytes
-                } else {
-                    ((part_bytes as u128).saturating_mul(est_groups as u128)
-                        / (part_items.max(1) as u128)) as usize
-                };
-                map.reset_for_est(est_groups, est_bytes);
-                for chunk in chunks {
-                    let bytes = chunk.bytes;
-                    for item in chunk.items {
-                        let s0 = if (item.nulls & (1 << 3)) != 0 || item.len == 0 {
-                            &[][..]
-                        } else {
-                            let st = item.off as usize;
-                            &bytes[st..st + item.len as usize]
-                        };
-                        if !map.try_add_key(
-                            [item.i0, item.i1, 0],
-                            s0,
-                            &[],
-                            item.nulls,
-                            item.hash,
-                            item.count,
-                        ) {
-                            l1_ov_ref.store(true, AtomicOrdering::Relaxed);
-                            return Ok(Vec::new());
-                        }
-                    }
-                }
-                seen_rows = seen_rows.saturating_add(part_items as u64);
-                seen_groups = seen_groups.saturating_add(map.len as u64);
-                let mut p_top: Vec<usize> = Vec::with_capacity(k_lim.min(1024));
-                let cmp_slot = |&a_idx: &usize, &b_idx: &usize| {
-                    let sa = &map.slots[a_idx];
-                    let sb = &map.slots[b_idx];
-                    cmp_multi_int_str_topk(
-                        sa.ints,
-                        map.s0_slice(sa),
-                        None,
-                        sa.nulls,
-                        sa.count,
-                        sb.ints,
-                        map.s0_slice(sb),
-                        None,
-                        sb.nulls,
-                        sb.count,
-                        key_order,
-                        order_by,
-                    )
-                };
-                for (si, slot) in map.slots.iter().enumerate() {
-                    if slot.hash == 0 {
-                        continue;
-                    }
-                    if fast_count_ord
-                        && k_lim <= 128
-                        && ((w_top.len() == k_lim
-                            && can_skip_count_topk(
-                                slot.count,
-                                w_top[k_lim - 1].4,
-                                fast_count_desc,
-                                single_ord_key,
-                            ))
-                            || (p_top.len() == k_lim
-                                && can_skip_count_topk(
-                                    slot.count,
-                                    map.slots[p_top[k_lim - 1]].count,
-                                    fast_count_desc,
-                                    single_ord_key,
-                                )))
-                    {
-                        continue;
-                    }
-                    push_topk_auto(&mut p_top, k_lim, si, &cmp_slot);
-                }
-                let p_top = finish_topk_vec(p_top, k_lim, &cmp_slot);
-                for si in p_top {
-                    let s = &map.slots[si];
-                    if fast_count_ord
-                        && k_lim <= 128
-                        && w_top.len() == k_lim
-                        && can_skip_count_topk(
-                            s.count,
-                            w_top[k_lim - 1].4,
-                            fast_count_desc,
-                            single_ord_key,
-                        )
-                    {
-                        continue;
-                    }
-                    push_topk_auto(
-                        &mut w_top,
-                        k_lim,
-                        (
-                            s.ints,
-                            map.s0_slice(s).map(<[u8]>::to_vec),
-                            None,
-                            s.nulls,
-                            s.count,
-                        ),
-                        &cmp_owned,
-                    );
-                }
-            }
-            Ok(finish_topk_vec(w_top, k_lim, &cmp_owned))
-        })?;
-        if l1_ov.load(AtomicOrdering::Relaxed) {
-            return Ok(None);
-        }
-
-        let mut merged_top: Vec<OwnedEntry> = Vec::with_capacity(
-            l0_worker_tops.iter().map(Vec::len).sum::<usize>()
-                + l1_worker_tops.iter().map(Vec::len).sum::<usize>()
-                + 1,
-        );
-        for wt in l0_worker_tops {
-            merged_top.extend(wt);
-        }
-        if n_ints == 1 {
-            let null_k0 = l0_null_k0_cnt.load(AtomicOrdering::Relaxed);
-            if null_k0 > 0 {
-                merged_top.push(([0, 0, 0], Some(Vec::new()), None, 1u8, null_k0));
-            }
-        }
-        for wt in l1_worker_tops {
-            merged_top.extend(wt);
-        }
-        let merged_top = finish_topk_vec(merged_top, k_lim, &cmp_owned);
-        let rows = merged_top
-            .into_iter()
-            .map(|(ints, s0, s1, nulls, cnt)| {
-                (
-                    multi_int_str_to_json_key(ints, s0.as_deref(), s1.as_deref(), nulls, key_order),
-                    vec![JsonValue::Int(cnt as i64)],
-                )
-            })
-            .collect();
-        return Ok(Some((rows, total_sk)));
-    }
-
-    // Full output OR unordered LIMIT across disjoint Lane 0 + Lane 1.
-    let unordered_lim =
-        top_k.and_then(|tk| (tk.order_by.is_empty() && tk.limit >= 1).then_some(tk.limit));
-    let emitted = AtomicUsize::new(0);
-    let emitted_ref = &emitted;
-
-    let p2_l0_workers = ct_worker_count().min(lane0_parts).max(1);
-    let next_p0 = AtomicUsize::new(0);
-    let next_p0_ref = &next_p0;
-    let l0_rows: Vec<Vec<(Vec<JsonValue>, Vec<JsonValue>)>> =
-        run_ct_workers(p2_l0_workers, |_| {
-            let mut w_rows = Vec::new();
-            let mut seen_rows = 0u64;
-            let mut seen_groups = 0u64;
-            if n_ints == 1 {
-                let mut map = FlatIntCountMap::with_capacity(2048);
-                loop {
-                    if let Some(lim) = unordered_lim
-                        && emitted_ref.load(AtomicOrdering::Relaxed) >= lim
-                    {
-                        break;
-                    }
-                    let p = next_p0_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                    if p >= lane0_parts {
-                        break;
-                    }
-                    ct_query_check()?;
-                    let chunks = l0_1int_ref.take_part(p);
-                    if chunks.is_empty() {
-                        continue;
-                    }
-                    let part_items: usize = chunks.iter().map(Vec::len).sum();
-                    map.reset_for_est(adaptive_part_est(part_items, seen_rows, seen_groups));
-                    for chunk in chunks {
-                        for r in chunk {
-                            map.add(r.k0, r.count);
-                        }
-                    }
-                    seen_rows = seen_rows.saturating_add(part_items as u64);
-                    seen_groups = seen_groups.saturating_add(map.len as u64);
-                    for (k0, cnt) in map.iter() {
-                        if let Some(lim) = unordered_lim
-                            && emitted_ref.fetch_add(1, AtomicOrdering::Relaxed) >= lim
-                        {
-                            break;
-                        }
-                        w_rows.push((
-                            multi_int_str_to_json_key([k0, 0, 0], Some(b""), None, 0, key_order),
-                            vec![JsonValue::Int(cnt as i64)],
-                        ));
-                    }
-                }
-            } else if k1_fits_i32 {
-                let mut map = FlatCompactPairCountMap::with_capacity(2048);
-                loop {
-                    if let Some(lim) = unordered_lim
-                        && emitted_ref.load(AtomicOrdering::Relaxed) >= lim
-                    {
-                        break;
-                    }
-                    let p = next_p0_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                    if p >= lane0_parts {
-                        break;
-                    }
-                    ct_query_check()?;
-                    let chunks = l0_2c_ref.take_part(p);
-                    if chunks.is_empty() {
-                        continue;
-                    }
-                    let part_items: usize = chunks.iter().map(Vec::len).sum();
-                    map.reset_for_est(adaptive_part_est(part_items, seen_rows, seen_groups));
-                    for chunk in chunks {
-                        for r in chunk {
-                            map.add_row(r);
-                        }
-                    }
-                    seen_rows = seen_rows.saturating_add(part_items as u64);
-                    seen_groups = seen_groups.saturating_add(map.len as u64);
-                    for s in map.iter() {
-                        if let Some(lim) = unordered_lim
-                            && emitted_ref.fetch_add(1, AtomicOrdering::Relaxed) >= lim
-                        {
-                            break;
-                        }
-                        w_rows.push((
-                            multi_int_str_to_json_key(
-                                [s.k0, s.k1 as i64, 0],
-                                Some(b""),
-                                None,
-                                s.nulls as u8,
-                                key_order,
-                            ),
-                            vec![JsonValue::Int(s.count as i64)],
-                        ));
-                    }
-                }
-            } else {
-                let mut map = FlatWidePairCountMap::with_capacity(2048);
-                loop {
-                    if let Some(lim) = unordered_lim
-                        && emitted_ref.load(AtomicOrdering::Relaxed) >= lim
-                    {
-                        break;
-                    }
-                    let p = next_p0_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                    if p >= lane0_parts {
-                        break;
-                    }
-                    ct_query_check()?;
-                    let chunks = l0_2w_ref.take_part(p);
-                    if chunks.is_empty() {
-                        continue;
-                    }
-                    let part_items: usize = chunks.iter().map(Vec::len).sum();
-                    map.reset_for_est(adaptive_part_est(part_items, seen_rows, seen_groups));
-                    for chunk in chunks {
-                        for r in chunk {
-                            map.add_weighted(r.pk, r.count);
-                        }
-                    }
-                    seen_rows = seen_rows.saturating_add(part_items as u64);
-                    seen_groups = seen_groups.saturating_add(map.len as u64);
-                    for (pk, cnt) in map.iter() {
-                        if let Some(lim) = unordered_lim
-                            && emitted_ref.fetch_add(1, AtomicOrdering::Relaxed) >= lim
-                        {
-                            break;
-                        }
-                        w_rows.push((
-                            multi_int_str_to_json_key(
-                                [pk.k0, pk.k1, 0],
-                                Some(b""),
-                                None,
-                                pk.nulls,
-                                key_order,
-                            ),
-                            vec![JsonValue::Int(cnt as i64)],
-                        ));
-                    }
-                }
-            }
-            Ok(w_rows)
-        })?;
-
-    let p2_l1_workers = ct_worker_count().min(lane1_parts).max(1);
-    let next_p1 = AtomicUsize::new(0);
-    let next_p1_ref = &next_p1;
-    let l1_ov = AtomicBool::new(false);
-    let l1_ov_ref = &l1_ov;
-    let l1_rows: Vec<Vec<(Vec<JsonValue>, Vec<JsonValue>)>> =
-        run_ct_workers(p2_l1_workers, |_| {
-            let mut map = FlatMultiIntStrCountMap::with_capacity(1024, 16_384, n_ints, 1);
-            let mut seen_rows = 0u64;
-            let mut seen_groups = 0u64;
-            let mut w_rows = Vec::new();
-            loop {
-                if l1_ov_ref.load(AtomicOrdering::Relaxed) {
-                    return Ok(Vec::new());
-                }
-                if let Some(lim) = unordered_lim
-                    && emitted_ref.load(AtomicOrdering::Relaxed) >= lim
-                {
-                    break;
-                }
-                let p = next_p1_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                if p >= lane1_parts {
-                    break;
-                }
-                ct_query_check()?;
-                let chunks = l1_ref.take_part(p);
-                if chunks.is_empty() {
-                    continue;
-                }
-                let part_items: usize = chunks.iter().map(|c| c.items.len()).sum();
-                let part_bytes: usize = chunks.iter().map(|c| c.bytes.len()).sum();
-                let est_groups = adaptive_part_est(part_items, seen_rows, seen_groups);
-                let est_bytes = if seen_rows == 0 {
-                    part_bytes
-                } else {
-                    ((part_bytes as u128).saturating_mul(est_groups as u128)
-                        / (part_items.max(1) as u128)) as usize
-                };
-                map.reset_for_est(est_groups, est_bytes);
-                for chunk in chunks {
-                    let bytes = chunk.bytes;
-                    for item in chunk.items {
-                        let s0 = if (item.nulls & (1 << 3)) != 0 || item.len == 0 {
-                            &[][..]
-                        } else {
-                            let st = item.off as usize;
-                            &bytes[st..st + item.len as usize]
-                        };
-                        if !map.try_add_key(
-                            [item.i0, item.i1, 0],
-                            s0,
-                            &[],
-                            item.nulls,
-                            item.hash,
-                            item.count,
-                        ) {
-                            l1_ov_ref.store(true, AtomicOrdering::Relaxed);
-                            return Ok(Vec::new());
-                        }
-                    }
-                }
-                seen_rows = seen_rows.saturating_add(part_items as u64);
-                seen_groups = seen_groups.saturating_add(map.len as u64);
-                for s in map.iter_slots() {
-                    if let Some(lim) = unordered_lim
-                        && emitted_ref.fetch_add(1, AtomicOrdering::Relaxed) >= lim
-                    {
-                        break;
-                    }
-                    w_rows.push((
-                        multi_int_str_to_json_key(s.ints, map.s0_slice(s), None, s.nulls, key_order),
-                        vec![JsonValue::Int(s.count as i64)],
-                    ));
-                }
-            }
-            Ok(w_rows)
-        })?;
-    if l1_ov.load(AtomicOrdering::Relaxed) {
-        return Ok(None);
-    }
-
-    let mut rows: Vec<(Vec<JsonValue>, Vec<JsonValue>)> = Vec::with_capacity(
-        l0_rows.iter().map(Vec::len).sum::<usize>()
-            + l1_rows.iter().map(Vec::len).sum::<usize>()
-            + 1,
-    );
-    for wr in l0_rows {
-        rows.extend(wr);
-    }
-    if n_ints == 1 {
-        let null_k0 = l0_null_k0_cnt.load(AtomicOrdering::Relaxed);
-        if null_k0 > 0 {
-            rows.push((
-                multi_int_str_to_json_key([0, 0, 0], Some(b""), None, 1u8, key_order),
-                vec![JsonValue::Int(null_k0 as i64)],
-            ));
-        }
-    }
-    for wr in l1_rows {
-        rows.extend(wr);
-    }
-    if let Some(lim) = unordered_lim {
-        rows.truncate(lim);
-        return Ok(Some((rows, total_sk)));
-    }
-    apply_final_rows_topk(&mut rows, top_k);
-    Ok(Some((rows, total_sk)))
-}
-
-/// Multi-Segment Shape D: `(0..=3 Ints + 1..=2 Strs) + COUNT(*)` (`Q14`, `Q16`, `Q18`, `Q39`)!
-/// Routes `(1..=2 Ints, 1 Column Str)` (`Q16`, `Q18`, `Q14`) into Radix Engine 2 (Disjoint
-/// Empty-String Fast Lane + 256/512/1024-Way Lock-Free Radix), keeping `Q39` (`3 Ints + 2 Strs`)
+/// Multi-Segment Shape D: `(0..=3 Ints + 1..=2 Strs) + COUNT(*)`!
+/// Routes `(1..=2 Ints, 1 Column Str)` into Radix Engine 2 (Disjoint
+/// Empty-String Fast Lane + 256/512/1024-Way Lock-Free Radix), keeping (`3 Ints + 2 Strs`)
 /// cleanly on `FlatMultiIntStrCountMap`!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_d_multi_int_str(
+fn execute_multi_seg_multi_int_str(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -122252,18 +118921,20 @@ fn execute_multi_seg_shape_d_multi_int_str(
     if n_strs == 1
         && n_ints == 1
         && let Some(res) = try_execute_multi_seg_1int_1str_not_empty_topk(
-            active_segs,
-            schema,
-            pred_plan,
-            group_keys,
-            col_idx_by_low,
-            key_order,
-            top_k,
-            key_ring,
-            block_cache,
+            &FilteredIntStrTopKPlan {
+                active_segs,
+                schema,
+                pred_plan,
+                group_keys,
+                col_idx_by_low,
+                key_order,
+                top_k,
+                key_ring,
+                block_cache,
+            },
         )?
     {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     if n_strs == 1
@@ -122288,7 +118959,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
         } else {
             false
         };
-        return execute_multi_seg_shape_d_empty_str_radix_v2(
+        return execute_multi_seg_multi_int_empty_str_radix_v2(
             active_segs,
             schema,
             pred_plan,
@@ -122334,7 +119005,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
         };
         pgm_skipped.fetch_add(sk, AtomicOrdering::Relaxed);
 
-        struct ParsedShapeDGeneralSeg<'a> {
+        struct ParsedMultiIntStrSeg<'a> {
             row_count: usize,
             views: Vec<CtBlockView<'a>>,
             bound_keys: Vec<BoundGroupKey<'a>>,
@@ -122353,7 +119024,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
             dict_hashes: Vec<u64>,
         }
 
-        let mut parsed: Vec<ParsedShapeDGeneralSeg<'_>> = Vec::with_capacity(ready_segs.len());
+        let mut parsed: Vec<ParsedMultiIntStrSeg<'_>> = Vec::with_capacity(ready_segs.len());
         let mut flat_tiles: Vec<(usize, usize)> = Vec::new();
         let mut flat_work_rows = 0usize;
         for rseg in &ready_segs {
@@ -122447,7 +119118,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
                     flat_work_rows = flat_work_rows.saturating_add(rows_in_t);
                 }
             }
-            parsed.push(ParsedShapeDGeneralSeg {
+            parsed.push(ParsedMultiIntStrSeg {
                 row_count,
                 views,
                 bound_keys,
@@ -122463,13 +119134,13 @@ fn execute_multi_seg_shape_d_multi_int_str(
             });
         }
 
-        // Try 16-core parallel tiled zero-alloc dict-code pre-aggregation directly on the
-        // ALREADY-prepared & parsed segments (`Q39`!) — ZERO duplicate I/O, ZERO duplicate
+        // Try Parallel tiled zero-alloc dict-code pre-aggregation directly on the
+        // ALREADY-prepared & parsed segments — ZERO duplicate I/O, ZERO duplicate
         // Phase-1 predicate evaluation, ZERO duplicate dict decompression if any segment is
         // `STR_TILED_ZSTD`!
-        let seg_refs: Vec<ShapeDParsedSegRef<'_, '_>> = parsed
+        let seg_refs: Vec<DictCodeGroupSegRef<'_, '_>> = parsed
             .iter()
-            .map(|ps| ShapeDParsedSegRef {
+            .map(|ps| DictCodeGroupSegRef {
                 row_count: ps.row_count,
                 views: ps.views.as_slice(),
                 bound_keys: ps.bound_keys.as_slice(),
@@ -122481,12 +119152,14 @@ fn execute_multi_seg_shape_d_multi_int_str(
                 phase1_sels: ps.phase1_sels,
             })
             .collect();
-        if let Some(rows) = try_execute_shape_d_dict_codes_on_parsed_segs(
+        if let Some(rows) = try_execute_dict_code_group_by_on_parsed_segs(
             &seg_refs,
-            n_ints,
-            n_strs,
-            key_order,
-            top_k,
+            &DictCodeGroupPlan {
+                n_ints,
+                n_strs,
+                key_order,
+                top_k,
+            },
         )? {
             return Ok(Some((rows, pgm_skipped.load(AtomicOrdering::Relaxed))));
         }
@@ -122777,21 +119450,25 @@ fn execute_multi_seg_shape_d_multi_int_str(
             })?;
         }
     } else {
-    if let Some(res) = try_execute_multi_seg_shape_d_dict_codes(
-        active_segs,
-        schema,
-        pred_plan,
-        load_col_indices,
-        group_keys,
-        col_idx_by_low,
-        n_ints,
-        n_strs,
-        key_order,
-        top_k,
-        key_ring,
-        block_cache,
+    if let Some(res) = try_execute_multi_seg_dict_code_group_by(
+        &MultiSegDictCodeGroupPlan {
+            active_segs,
+            schema,
+            pred_plan,
+            load_col_indices,
+            group_keys,
+            col_idx_by_low,
+            group: DictCodeGroupPlan {
+                n_ints,
+                n_strs,
+                key_order,
+                top_k,
+            },
+            key_ring,
+            block_cache,
+        },
     )? {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     let _ = run_ct_workers(seg_workers, |wid| {
@@ -122889,8 +119566,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
             let sidxs_ref = str_idxs.as_slice();
             let sels_ref = phase1_sels.as_deref();
 
-            // Check 128-row bulk unpack eligibility for `(1..=2 Ints [Column|ExtractMinute], 1 DictStr)`
-            // covering ClickBench `Q16`, `Q18`, and `Q14`!
+            // Check 128-row bulk unpack eligibility for `(1..=2 Ints [Column|ExtractMinute], 1 DictStr)`.
             let fast_int_dict_spec: Option<(
                 (usize, Option<FastTsScale>),
                 Option<(usize, Option<FastTsScale>)>,
@@ -123307,7 +119983,7 @@ fn bm25_clauses_to_ctidx_query(
         }
     }
 
-    // Pure single Prefix or pure single Fuzzy query (Q46–Q50).
+    // Pure single Prefix or pure single Fuzzy query.
     if !prefixes.is_empty() || !fuzzies.is_empty() {
         if terms.is_empty() && phrases.is_empty() {
             if prefixes.len() == 1 && fuzzies.is_empty() {
@@ -123336,7 +120012,7 @@ fn bm25_clauses_to_ctidx_query(
         return Some((CtTextQuery::Phrase(phrases.pop().unwrap()), false));
     }
 
-    // Mixed Term(s) + Phrase(s) (e.g., Q51: `"failed to place order" charge`).
+    // Mixed Term(s) + Phrase(s) ( `"failed to place order" charge`).
     let mut sub: Vec<CtTextQuery> = Vec::with_capacity(phrases.len() + usize::from(!terms.is_empty()));
     for p in phrases {
         sub.push(CtTextQuery::Phrase(p));
@@ -123523,10 +120199,10 @@ fn compute_bm25_corpus_stats_ctidx(
 
 /// Combine BM25 `scoring_query` with a segment's lowered `pred_query` on the same column.
 /// Returns `(effective_bmw_query, pred_query_fully_enforced_by_bmw)`:
-/// - Exact match (`Q33–Q35, Q39–Q41, Q43–Q51`) -> `(scoring_query, true)`
-/// - Multi-term BM25 + `AllTerms` on exact same terms (`Q36–Q38`) -> `(AllTerms, true)`
-/// - Multi-term BM25 + `MinShouldMatch` on exact same terms (`Q42`) -> `(MinShouldMatch, true)`
-/// - `AndNot(pos, neg)` where `pos` matches (`Q52`) -> `(AndNot(eff_pos, neg), true)`
+/// - Exact match -> `(scoring_query, true)`
+/// - Multi-term BM25 + `AllTerms` on exact same terms -> `(AllTerms, true)`
+/// - Multi-term BM25 + `MinShouldMatch` on exact same terms -> `(MinShouldMatch, true)`
+/// - `AndNot(pos, neg)` where `pos` matches -> `(AndNot(eff_pos, neg), true)`
 /// - Otherwise -> `(scoring_query, false)` (caller passes exact `row_filter`).
 fn bm25_combine_seg_query(
     scoring_query: &crate::storage::ct_text_index::CtTextQuery,
@@ -123736,10 +120412,10 @@ fn bm25_probe_query_zero_io(
     (eff_q, all_no_filter)
 }
 
-/// Globally-exact 3-Wave Block-Max WAND Okapi BM25 Top-K engine over `.ctidx` (`Q33–Q53`):
+/// Globally-exact 3-Wave Block-Max WAND Okapi BM25 Top-K engine over `.ctidx`:
 /// - Wave 0: Exact corpus stats (`N`, `avgdl`, global `df(t)`) + 0-GET global fast-lane `θ_seed`.
 /// - Wave 1: 2-segment highest-UB scout -> remaining parallel BMW wave with shared `θ_tight`
-///   and zero-`.ctseg`-GET in-RAM Run Table filtering (`Q53`).
+///   and zero-`.ctseg`-GET in-RAM Run Table filtering.
 /// - Wave 2: Exact global Top-K merge + sparse late materialization of ONLY `<= limit` winners.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn try_search_bm25_topk_ctidx(
@@ -123854,7 +120530,7 @@ fn try_search_bm25_topk_ctidx(
             if exact_text && cplan.residual_preds.is_empty() {
                 (eff_q, BmwRowFilter::None, true)
             } else if exact_text {
-                // V3 Breakthrough #3a: Zero-`.ctseg`-GET in-RAM Run Table filter (`Q53`!).
+                // V3 Breakthrough #3a: Zero-`.ctseg`-GET in-RAM Run Table filter.
                 if let Some((run_ranges, remaining)) = try_extract_ctidx_run_ranges(
                     seg,
                     schema_ref,
@@ -124095,7 +120771,7 @@ fn try_search_bm25_topk_ctidx(
     let bmw_workers = ct_seg_io_workers(&active_seg_refs);
 
     // V3 Breakthrough #3c: 2-segment highest-UB Scout Wave -> Remaining Pruned Parallel Wave!
-    // Skipped for 0-GET single-term/template fast-lane queries (`Q33–Q35, Q43–Q44, Q47, Q53`)
+    // Skipped for 0-GET single-term/template fast-lane queries
     // so they execute in 1 single parallel wave.
     let use_scout_wave = active_segs.len() >= 4
         && bmw_workers >= 2
@@ -125897,6 +122573,8 @@ fn copy_dict_codes_range(d: &ParsedDictStr<'_>, start: usize, dst: &mut [u32]) {
         _ => {
             let src = &d.codes[start * 4..(start + len) * 4];
             #[cfg(target_endian = "little")]
+            // SAFETY: `len == dst.len()`, so `src.len() == len * 4 == size_of_val(dst)`, `dst` is
+            // a mutable slice disjoint from immutable `src`, and little-endian byte order matches `u32`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     src.as_ptr(),
@@ -128292,7 +124970,7 @@ fn scan_fdbp_desc_window(
     })
 }
 
-/// Exact Multi-Segment Lex-Sorted `DictStrFdbp` + Mixed `TiledZstdStr` Top-K (`ClickBench Q25`!).
+/// Exact Multi-Segment Lex-Sorted `DictStrFdbp` + Mixed `TiledZstdStr` Top-K.
 /// - Probes cache hits + up to 3 miss samples first (fast bail with zero wasted I/O on all-`TiledZstdStr`
 ///   columns like `URL`!).
 /// - Partitions `candidate_segs` into `fdbp_segs` and contiguous `non_fdbp_segs` (`TiledZstdStr` /
@@ -128821,7 +125499,7 @@ fn try_multi_seg_lex_dict_topk(
                 };
                 let sync_worst = |heap: &BinaryHeap<MixedStrHeapItem>| -> Option<u64> {
                     if heap.len() >= rem_limit {
-                        Some(ct_radix_agg::first_8_bytes_be_u64(
+                        Some(columnar_radix_agg::first_8_bytes_be_u64(
                             heap.peek().unwrap().s.as_bytes(),
                         ))
                     } else {
@@ -128863,7 +125541,7 @@ fn try_multi_seg_lex_dict_topk(
                     }
                     let b = &data[str_start..str_end];
                     if let Some(wpfx) = worst_pfx {
-                        let pfx = ct_radix_agg::first_8_bytes_be_u64(b);
+                        let pfx = columnar_radix_agg::first_8_bytes_be_u64(b);
                         if (!desc && pfx > wpfx) || (desc && pfx < wpfx) {
                             continue;
                         }
@@ -129176,11 +125854,11 @@ fn temporal_ns_thresh_to_seg_i64_target(
 }
 
 /// Upgrade 3 (Invention 4 + V4 Fix 6): Threshold-First Direct `Bp128BlockMeta` Pre-Filter +
-/// `seg0` Ord-First Seeding (`ClickBench Q24` & `Q26`!).
+/// `seg0` Ord-First Seeding.
 ///
 /// - When `tight_thresh.is_none()` on `seg0` (and `!plan.is_empty()`), probes the best 32 (then
 ///   256) `Int64Bp128` blocks of `ord_col` first, filters ONLY those blocks against `preds`, and
-///   derives an exact upper/lower threshold `seed_key` — avoiding full 1M-row `SearchPhrase` decode!
+///   derives an exact upper/lower threshold `seed_key` — avoiding full 1M-row `query_text` decode!
 /// - Once a tight `Int64`/`TsNs` threshold exists, scans `p.bp.blocks()` directly (re-reading
 ///   `shared_thresh` live every 64 blocks!), skipping non-matching blocks with ZERO `tmp_mask`
 ///   memset/bit-scan, ZERO `open(2)` on hot cache, and `allow_parallel_residual = false` inside
@@ -129330,9 +126008,9 @@ fn try_threshold_first_int_prefilter(
     }
 
     // V4 Fix 6c (`seg0` ord-first seed): when `tight_thresh.is_none()` and `ord_col` is
-    // `Int64Bp128` with non-empty residual predicates (`SearchPhrase <> ''`), scan `ord_col`'s
+    // `Int64Bp128` with non-empty residual predicates (`query_text <> ''`), scan `ord_col`'s
     // best 32 (then 256) BP128 blocks first to derive a 100%-exact Top-`limit` threshold without
-    // decoding all 1M rows of `SearchPhrase` serially!
+    // decoding all 1M rows of `query_text` serially!
     let seeded_thresh_owned: Option<TopKKey> = if tight_thresh.is_none() {
         if eff_plan_is_empty {
             return Ok(None);
@@ -129472,7 +126150,7 @@ fn try_threshold_first_int_prefilter(
                     if nbm.is_none() || !null_beats {
                         // V4.1 Micro-Fix 4: Reuse already-filtered `probed_surviving` on `seg0`
                         // and scan ONLY unprobed blocks that overlap `seed_v` (eliminates double
-                        // `EventTime` parse + double `SearchPhrase` filter on `seg0`!).
+                        // `EventTime` parse + double `query_text` filter on `seg0`!).
                         let mut exact_surviving: Vec<usize> = probed_surviving
                             .iter()
                             .filter_map(|&(r, v)| {
@@ -129823,697 +126501,6 @@ fn try_threshold_first_int_prefilter(
         }
     }
     Ok(Some(surviving))
-}
-
-/// Global Cross-Segment BP128 Block-Bound Top-K (`Q23` and any filtered `ORDER BY <int|temporal>
-/// ASC/DESC LIMIT K` across multiple unsorted segments):
-/// 1. Loads ONLY `ord_def.col_id` across all candidate segments in parallel and extracts 128-row
-///    BP128 block bounds normalized into an order-preserving `u64` key (`(v as u64) ^ (1<<63)` for
-///    signed `Int64`, exact `TsNs` for single-scale temporal columns).
-/// 2. Selects blocks in global best-bound order using linear-time `select_nth_unstable_by` in small
-///    batches, evaluating touched segments in parallel against residual filters (reading/decompressing
-///    ONLY the tiny surviving tiles!).
-/// 3. Tightens the Top-K cutoff after each batch, compacts remaining blocks against `cutoff`, and
-///    STOPS IMMEDIATELY once `heap.len() == limit` and every unvisited block is strictly worse than
-///    `cutoff` (preserving 100% exact tie-breaking & SQL NULL parity!).
-#[allow(dead_code, clippy::too_many_arguments)]
-fn try_global_cross_seg_bp128_topk(
-    segs_slice: &[CtsegMeta],
-    candidate_segs: &[(usize, Option<TopKKey>, bool)],
-    schema: &CustomTableSchema,
-    ord_def: &CustomColDef,
-    order_is_temporal: bool,
-    desc: bool,
-    limit: usize,
-    preds: &[CtColPred],
-    plan: &CompiledCtPlan<'_>,
-    heap: &mut BinaryHeap<TopKHeapItem>,
-    saved_ord_blocks: &mut HashMap<usize, Arc<Vec<u8>>>,
-    key_ring: Option<&KeyRing>,
-    block_cache: Option<&CtBlockCache>,
-) -> Result<bool> {
-    if candidate_segs.len() < 2
-        || limit == 0
-        || limit > 1024
-        || plan.is_empty()
-        || plan.has_extra()
-        || !is_declared_int_or_datetime(&ord_def.col_type)
-    {
-        return Ok(false);
-    }
-
-    // Collect residual predicate column indices to verify fast eligibility upfront.
-    let mut pred_col_indices: Vec<usize> = Vec::new();
-    plan.collect_declared_col_indices(&mut pred_col_indices);
-    pred_col_indices.sort_unstable();
-    pred_col_indices.dedup();
-
-    // Under default SQL ordering (`nulls_first = None`): ASC puts NULLs first (`null_beats`),
-    // DESC puts NULLs last (`!null_beats`).
-    let null_beats_non_null = !desc;
-    let mut any_seg_has_nulls = false;
-
-    for &(seg_idx, _, all_non_null) in candidate_segs {
-        let seg = &segs_slice[seg_idx];
-        if seg.is_remote() || !seg.text_indexes.is_empty() {
-            return Ok(false);
-        }
-        if schema
-            .col_cleared_before_seq
-            .get(&ord_def.col_id)
-            .is_some_and(|&c| c > seg.min_write_seq)
-        {
-            return Ok(false);
-        }
-        let Some(entry) = seg.cols_by_id.get(&ord_def.col_id) else {
-            return Ok(false);
-        };
-        if entry.col_type != ord_def.col_type {
-            return Ok(false);
-        }
-        if !all_non_null {
-            if null_beats_non_null {
-                return Ok(false);
-            }
-            any_seg_has_nulls = true;
-        }
-        if order_is_temporal {
-            let Some(zm) = entry.zone_map.as_ref() else {
-                return Ok(false);
-            };
-            let ok_scale = match zm {
-                ZoneMapRange::Int { min, max } => temporal_int_ns_bounds(*min, *max).is_some(),
-                ZoneMapRange::UInt { min, max } => temporal_uint_ns_bounds(*min, *max).is_some(),
-                _ => false,
-            };
-            if !ok_scale {
-                return Ok(false);
-            }
-        }
-        for &ci in &pred_col_indices {
-            let cdef = &schema.columns[ci];
-            if schema
-                .col_cleared_before_seq
-                .get(&cdef.col_id)
-                .is_some_and(|&c| c > seg.min_write_seq)
-            {
-                return Ok(false);
-            }
-            if !seg
-                .cols_by_id
-                .get(&cdef.col_id)
-                .is_some_and(|e| e.col_type == cdef.col_type)
-            {
-                return Ok(false);
-            }
-        }
-    }
-
-    // If memtable already filled `heap` with `Null` under `ASC` and all segments are non-null,
-    // no segment row can ever beat `Null`.
-    if !desc
-        && !any_seg_has_nulls
-        && heap.len() >= limit
-        && matches!(heap.peek().unwrap().key, TopKKey::Null)
-    {
-        return Ok(true);
-    }
-
-    #[inline(always)]
-    fn i64_to_ord_u64(v: i64, is_temporal: bool) -> Option<u64> {
-        if is_temporal {
-            epoch_i64_to_ns(v)
-        } else {
-            Some((v as u64) ^ (1u64 << 63))
-        }
-    }
-
-    #[inline(always)]
-    fn cutoff_u64_from_heap(
-        h: &BinaryHeap<TopKHeapItem>,
-        limit: usize,
-        is_temporal: bool,
-    ) -> Option<u64> {
-        if h.len() < limit {
-            return None;
-        }
-        match h.peek().unwrap().key {
-            TopKKey::Int(v) if !is_temporal => Some((v as u64) ^ (1u64 << 63)),
-            TopKKey::TsNs(ns) if is_temporal => Some(ns),
-            _ => None,
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    struct GlobalBpBlock {
-        bound: u64,       // block_min (ASC) or block_max (DESC)
-        other_bound: u64, // block_max (ASC) or block_min (DESC)
-        cand_pos: u32,
-        block_idx: u32,
-    }
-
-    let n_cands = candidate_segs.len();
-    let init_cutoff = cutoff_u64_from_heap(heap, limit, order_is_temporal);
-
-    // Step 1: Load ONLY `ord_def.col_id` and extract 128-row block bounds across all candidate
-    // segments in parallel!
-    struct SegOrdLoad {
-        raw: Option<Arc<Vec<u8>>>,
-        win: (usize, usize),
-        blocks: Vec<GlobalBpBlock>,
-        ok: bool,
-    }
-
-    let load_workers = ct_worker_count().min(n_cands).max(1);
-    let loaded: Vec<SegOrdLoad> = run_ct_tasks(n_cands, load_workers, |cpos| {
-        let (seg_idx, _, _) = candidate_segs[cpos];
-        let seg = &segs_slice[seg_idx];
-        let row_count = seg.row_count as usize;
-        let (win_lo, win_hi) = match resolve_pgm_row_window(seg, schema, plan) {
-            PgmWindowOutcome::Empty => {
-                return Ok(SegOrdLoad {
-                    raw: None,
-                    win: (0, 0),
-                    blocks: Vec::new(),
-                    ok: true,
-                });
-            }
-            PgmWindowOutcome::Full => (0usize, row_count),
-            PgmWindowOutcome::Window(lo, hi) => (lo, hi.min(row_count)),
-        };
-        if win_lo >= win_hi {
-            return Ok(SegOrdLoad {
-                raw: None,
-                win: (0, 0),
-                blocks: Vec::new(),
-                ok: true,
-            });
-        }
-        let mut file_opt: Option<CtsegReader> = None;
-        let mut tmp_map: HashMap<u32, Arc<Vec<u8>>> = HashMap::with_capacity(1);
-        read_ctseg_raw_blocks_selective_lazy(
-            &mut file_opt,
-            seg,
-            &[ord_def.col_id],
-            None,
-            row_count,
-            &mut tmp_map,
-            schema,
-            key_ring,
-            block_cache,
-        )?;
-        let Some(raw) = tmp_map.remove(&ord_def.col_id) else {
-            return Ok(SegOrdLoad {
-                raw: None,
-                win: (0, 0),
-                blocks: Vec::new(),
-                ok: false,
-            });
-        };
-        let Some(view) = CtBlockView::parse_cached(
-            &raw,
-            row_count,
-            block_cache,
-            seg,
-            schema,
-            ord_def.col_id,
-            key_ring,
-        )?
-        else {
-            return Ok(SegOrdLoad {
-                raw: None,
-                win: (0, 0),
-                blocks: Vec::new(),
-                ok: false,
-            });
-        };
-        let mut seg_blocks: Vec<GlobalBpBlock> = Vec::new();
-        match &view {
-            CtBlockView::Int64Bp128(p) => {
-                if p.null_bm.is_some() && null_beats_non_null {
-                    return Ok(SegOrdLoad {
-                        raw: None,
-                        win: (0, 0),
-                        blocks: Vec::new(),
-                        ok: false,
-                    });
-                }
-                let n_blocks = p.num_blocks();
-                let b_start = win_lo / 128;
-                let b_end = win_hi.div_ceil(128).min(n_blocks);
-                seg_blocks.reserve(b_end.saturating_sub(b_start));
-                for b in b_start..b_end {
-                    let Some((bmin_i, bmax_i)) = p.block_signed_minmax(b) else {
-                        return Ok(SegOrdLoad {
-                            raw: None,
-                            win: (0, 0),
-                            blocks: Vec::new(),
-                            ok: false,
-                        });
-                    };
-                    let (bmin_k, bmax_k) = if order_is_temporal {
-                        let Some((lo, hi)) = temporal_int_ns_bounds(bmin_i, bmax_i) else {
-                            return Ok(SegOrdLoad {
-                                raw: None,
-                                win: (0, 0),
-                                blocks: Vec::new(),
-                                ok: false,
-                            });
-                        };
-                        (lo, hi)
-                    } else {
-                        (
-                            (bmin_i as u64) ^ (1u64 << 63),
-                            (bmax_i as u64) ^ (1u64 << 63),
-                        )
-                    };
-                    let (bound, other_bound) = if desc {
-                        (bmax_k, bmin_k)
-                    } else {
-                        (bmin_k, bmax_k)
-                    };
-                    if let Some(co) = init_cutoff
-                        && ((!desc && bound > co) || (desc && bound < co))
-                    {
-                        continue;
-                    }
-                    seg_blocks.push(GlobalBpBlock {
-                        bound,
-                        other_bound,
-                        cand_pos: cpos as u32,
-                        block_idx: b as u32,
-                    });
-                }
-            }
-            CtBlockView::Int64 { null_bm, data } => {
-                if null_bm.is_some() && null_beats_non_null {
-                    return Ok(SegOrdLoad {
-                        raw: None,
-                        win: (0, 0),
-                        blocks: Vec::new(),
-                        ok: false,
-                    });
-                }
-                let n_blks = row_count.div_ceil(128);
-                let b_start = win_lo / 128;
-                let b_end = win_hi.div_ceil(128).min(n_blks);
-                seg_blocks.reserve(b_end.saturating_sub(b_start));
-                for b in b_start..b_end {
-                    let r_lo = (b * 128).max(win_lo);
-                    let r_hi = ((b + 1) * 128).min(win_hi);
-                    let mut mn = i64::MAX;
-                    let mut mx = i64::MIN;
-                    let mut any_nn = false;
-                    for r in r_lo..r_hi {
-                        if let Some(bm) = null_bm
-                            && (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                        {
-                            continue;
-                        }
-                        let off = r * 8;
-                        let v = i64::from_le_bytes(data[off..off + 8].try_into().unwrap());
-                        mn = mn.min(v);
-                        mx = mx.max(v);
-                        any_nn = true;
-                    }
-                    if !any_nn {
-                        continue;
-                    }
-                    let (bmin_k, bmax_k) = if order_is_temporal {
-                        let Some((lo, hi)) = temporal_int_ns_bounds(mn, mx) else {
-                            return Ok(SegOrdLoad {
-                                raw: None,
-                                win: (0, 0),
-                                blocks: Vec::new(),
-                                ok: false,
-                            });
-                        };
-                        (lo, hi)
-                    } else {
-                        ((mn as u64) ^ (1u64 << 63), (mx as u64) ^ (1u64 << 63))
-                    };
-                    let (bound, other_bound) = if desc {
-                        (bmax_k, bmin_k)
-                    } else {
-                        (bmin_k, bmax_k)
-                    };
-                    if let Some(co) = init_cutoff
-                        && ((!desc && bound > co) || (desc && bound < co))
-                    {
-                        continue;
-                    }
-                    seg_blocks.push(GlobalBpBlock {
-                        bound,
-                        other_bound,
-                        cand_pos: cpos as u32,
-                        block_idx: b as u32,
-                    });
-                }
-            }
-            _ => {
-                return Ok(SegOrdLoad {
-                    raw: None,
-                    win: (0, 0),
-                    blocks: Vec::new(),
-                    ok: false,
-                });
-            }
-        }
-        Ok(SegOrdLoad {
-            raw: Some(raw),
-            win: (win_lo, win_hi),
-            blocks: seg_blocks,
-            ok: true,
-        })
-    })?;
-
-    if loaded.iter().any(|l| !l.ok) {
-        return Ok(false);
-    }
-
-    let total_blocks: usize = loaded.iter().map(|l| l.blocks.len()).sum();
-    let mut global_blocks: Vec<GlobalBpBlock> = Vec::with_capacity(total_blocks);
-    let mut ord_raws: Vec<Option<Arc<Vec<u8>>>> = Vec::with_capacity(n_cands);
-    let mut seg_wins: Vec<(usize, usize)> = Vec::with_capacity(n_cands);
-    for l in loaded {
-        global_blocks.extend(l.blocks);
-        ord_raws.push(l.raw);
-        seg_wins.push(l.win);
-    }
-
-    let mut work_heap = heap.clone();
-    let can_beat = |h: &BinaryHeap<TopKHeapItem>, key: &TopKKey, loc: TopKLoc| -> bool {
-        if h.len() < limit {
-            return true;
-        }
-        let worst = h.peek().unwrap();
-        let key_cmp = if desc {
-            worst.key.cmp(key)
-        } else {
-            key.cmp(&worst.key)
-        };
-        key_cmp.then_with(|| loc.cmp(&worst.loc)) == Ordering::Less
-    };
-    let push_cand = |h: &mut BinaryHeap<TopKHeapItem>, key: TopKKey, loc: TopKLoc| {
-        let item = TopKHeapItem { key, loc, desc };
-        if h.len() < limit {
-            h.push(item);
-        } else if let Some(worst) = h.peek()
-            && item < *worst
-        {
-            h.pop();
-            h.push(item);
-        }
-    };
-
-    // Parse all `ord_views` borrowing from `ord_raws` once (zero re-parse across batches!).
-    let mut bail_fallback = false;
-    {
-        let mut ord_views: Vec<Option<CtBlockView<'_>>> = Vec::with_capacity(n_cands);
-        for (cpos, raw_opt) in ord_raws.iter().enumerate() {
-            if let Some(raw) = raw_opt {
-                let seg = &segs_slice[candidate_segs[cpos].0];
-                let Some(v) = CtBlockView::parse_cached(
-                    raw,
-                    seg.row_count as usize,
-                    block_cache,
-                    seg,
-                    schema,
-                    ord_def.col_id,
-                    key_ring,
-                )?
-                else {
-                    return Ok(false);
-                };
-                ord_views.push(Some(v));
-            } else {
-                ord_views.push(None);
-            }
-        }
-
-        let ord_views_ref = ord_views.as_slice();
-        let seg_wins_ref = seg_wins.as_slice();
-        let mut cursor = 0usize;
-        let mut batch_size = limit.clamp(32, 128);
-
-        while cursor < global_blocks.len() {
-            let cur_cutoff = cutoff_u64_from_heap(&work_heap, limit, order_is_temporal);
-            let rem = global_blocks.len() - cursor;
-            let take = batch_size.min(rem);
-            let pivot_bound = if take < rem {
-                let tail = &mut global_blocks[cursor..];
-                if desc {
-                    tail.select_nth_unstable_by(take - 1, |a, b| b.bound.cmp(&a.bound));
-                } else {
-                    tail.select_nth_unstable_by(take - 1, |a, b| a.bound.cmp(&b.bound));
-                }
-                Some(tail[take - 1].bound)
-            } else {
-                None
-            };
-
-            // Group surviving batch blocks by `cand_pos`.
-            let mut by_cand: HashMap<usize, Vec<GlobalBpBlock>> = HashMap::new();
-            for &gb in &global_blocks[cursor..cursor + take] {
-                if let Some(co) = cur_cutoff
-                    && ((!desc && gb.bound > co) || (desc && gb.bound < co))
-                {
-                    continue;
-                }
-                by_cand.entry(gb.cand_pos as usize).or_default().push(gb);
-            }
-            cursor += take;
-
-            if by_cand.is_empty() {
-                break;
-            }
-
-            let mut touched: Vec<(usize, Vec<GlobalBpBlock>)> = by_cand.into_iter().collect();
-            for (_, blks) in &mut touched {
-                blks.sort_unstable_by_key(|b| b.block_idx);
-            }
-            let touched_ref = touched.as_slice();
-            let batch_workers = ct_worker_count().min(touched_ref.len()).max(1);
-            let allow_inner_par = touched_ref.len() == 1;
-
-            // Evaluate residual predicates across touched segments in parallel!
-            let batch_res: Vec<Option<Vec<(usize, usize, TopKKey)>>> =
-                run_ct_tasks(touched_ref.len(), batch_workers, |ti| {
-                    let (cpos, ref blks) = touched_ref[ti];
-                    let seg_idx = candidate_segs[cpos].0;
-                    let seg = &segs_slice[seg_idx];
-                    let row_count = seg.row_count as usize;
-                    let (win_lo, win_hi) = seg_wins_ref[cpos];
-                    let Some(ord_view) = ord_views_ref[cpos].as_ref() else {
-                        return Ok(Some(Vec::new()));
-                    };
-                    let nbm = ord_view.null_bitmap();
-
-                    // Build candidate `batch_docs` for this segment's blocks, pruning straddling
-                    // blocks row-by-row against `cur_cutoff` BEFORE touching residual columns!
-                    let mut batch_docs: Vec<u32> = Vec::with_capacity(blks.len() * 128);
-                    let mut blk_i64 = [0i64; 128];
-                    for &gb in blks {
-                        let b = gb.block_idx as usize;
-                        let blk_row0 = b * 128;
-                        let r_lo = blk_row0.max(win_lo);
-                        let r_hi = (blk_row0 + 128).min(win_hi);
-                        if r_lo >= r_hi {
-                            continue;
-                        }
-                        let whole_blk_ok = match cur_cutoff {
-                            None => true,
-                            Some(co) => {
-                                (!desc && gb.other_bound <= co) || (desc && gb.other_bound >= co)
-                            }
-                        };
-                        if whole_blk_ok {
-                            if let Some(bm) = nbm {
-                                for r in r_lo..r_hi {
-                                    if (bm[r >> 3] & (1u8 << (r & 7))) == 0 {
-                                        batch_docs.push(r as u32);
-                                    }
-                                }
-                            } else {
-                                for r in r_lo..r_hi {
-                                    batch_docs.push(r as u32);
-                                }
-                            }
-                        } else {
-                            let co = cur_cutoff.unwrap();
-                            let take_n = r_hi - r_lo;
-                            ord_view.unpack_i64_range(r_lo, take_n, &mut blk_i64[..take_n]);
-                            for (j, &v) in blk_i64[..take_n].iter().enumerate() {
-                                let r = r_lo + j;
-                                if let Some(bm) = nbm
-                                    && (bm[r >> 3] & (1u8 << (r & 7))) != 0
-                                {
-                                    continue;
-                                }
-                                let Some(vk) = i64_to_ord_u64(v, order_is_temporal) else {
-                                    return Ok(None);
-                                };
-                                if (!desc && vk <= co) || (desc && vk >= co) {
-                                    batch_docs.push(r as u32);
-                                }
-                            }
-                        }
-                    }
-                    if batch_docs.is_empty() {
-                        return Ok(Some(Vec::new()));
-                    }
-
-                    // Drop segment-universal tautology predicates before evaluating residual filters.
-                    let kept_preds_owned: Option<Vec<CtColPred>>;
-                    let kept_plan_owned: Option<CompiledCtPlan<'_>>;
-                    let mut all_tautology = false;
-                    let eff_plan: &CompiledCtPlan<'_> = if preds
-                        .iter()
-                        .any(|p| segment_satisfies_pred_universally(seg, schema, p))
-                    {
-                        let kept: Vec<CtColPred> = preds
-                            .iter()
-                            .filter(|p| !segment_satisfies_pred_universally(seg, schema, p))
-                            .cloned()
-                            .collect();
-                        if kept.is_empty() {
-                            all_tautology = true;
-                            plan
-                        } else {
-                            kept_preds_owned = Some(kept);
-                            let Some(ep) =
-                                compile_ct_pred_plan(schema, kept_preds_owned.as_deref().unwrap())
-                            else {
-                                return Ok(Some(Vec::new()));
-                            };
-                            kept_plan_owned = Some(ep);
-                            kept_plan_owned.as_ref().unwrap()
-                        }
-                    } else {
-                        plan
-                    };
-
-                    let mut hits: Vec<(usize, usize, TopKKey)> = Vec::new();
-                    let mut i64_reader = CachedI64BlockReader::new();
-                    if all_tautology {
-                        for &d in &batch_docs {
-                            let r = d as usize;
-                            if let Some(v) = i64_reader.get(ord_view, r, row_count) {
-                                let key = if order_is_temporal {
-                                    match epoch_i64_to_ns(v) {
-                                        Some(ns) => TopKKey::TsNs(ns),
-                                        None => TopKKey::Int(v),
-                                    }
-                                } else {
-                                    TopKKey::Int(v)
-                                };
-                                hits.push((seg_idx, r, key));
-                            }
-                        }
-                        return Ok(Some(hits));
-                    }
-
-                    let mut file_opt: Option<CtsegReader> = None;
-                    let mut tmp_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
-                    let Some(sels) = filter_doc_ids_to_tile_sels_with_residual_ex(
-                        &mut file_opt,
-                        seg,
-                        schema,
-                        eff_plan,
-                        &batch_docs,
-                        None,
-                        &mut tmp_cache,
-                        None,
-                        allow_inner_par,
-                        key_ring,
-                        block_cache,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    for (t, sel) in sels.iter().enumerate() {
-                        if sel.is_empty() {
-                            continue;
-                        }
-                        let t_start = t * CT_TILE_ROWS;
-                        for &off in sel {
-                            let r = t_start + off as usize;
-                            if let Some(v) = i64_reader.get(ord_view, r, row_count) {
-                                let key = if order_is_temporal {
-                                    match epoch_i64_to_ns(v) {
-                                        Some(ns) => TopKKey::TsNs(ns),
-                                        None => TopKKey::Int(v),
-                                    }
-                                } else {
-                                    TopKKey::Int(v)
-                                };
-                                hits.push((seg_idx, r, key));
-                            }
-                        }
-                    }
-                    Ok(Some(hits))
-                })?;
-
-            for res_opt in batch_res {
-                let Some(hits) = res_opt else {
-                    bail_fallback = true;
-                    break;
-                };
-                for (seg_idx, r, key) in hits {
-                    let loc = TopKLoc::Segment(seg_idx, r);
-                    if can_beat(&work_heap, &key, loc) {
-                        push_cand(&mut work_heap, key, loc);
-                    }
-                }
-            }
-            if bail_fallback {
-                break;
-            }
-
-            let new_cutoff = cutoff_u64_from_heap(&work_heap, limit, order_is_temporal);
-            if let (Some(pv), Some(co)) = (pivot_bound, new_cutoff)
-                && ((!desc && pv > co) || (desc && pv < co))
-            {
-                // Every remaining block in `global_blocks[cursor..]` is strictly worse than `co`!
-                break;
-            }
-
-            if cursor < global_blocks.len()
-                && let Some(co) = new_cutoff
-            {
-                // Compact remaining tail in place, discarding every block strictly worse than `co`.
-                let mut write = cursor;
-                for read in cursor..global_blocks.len() {
-                    let gb = global_blocks[read];
-                    if (!desc && gb.bound <= co) || (desc && gb.bound >= co) {
-                        global_blocks[write] = gb;
-                        write += 1;
-                    }
-                }
-                global_blocks.truncate(write);
-            } else if work_heap.len() < limit {
-                batch_size = (batch_size * 2).min(512);
-            }
-        }
-    }
-
-    if bail_fallback || (any_seg_has_nulls && work_heap.len() < limit) {
-        return Ok(false);
-    }
-
-    // Commit winning Top-K heap & reuse already-loaded `ord_raws` for winning segments!
-    for (cpos, raw_opt) in ord_raws.into_iter().enumerate() {
-        let seg_idx = candidate_segs[cpos].0;
-        if let Some(raw) = raw_opt
-            && work_heap
-                .iter()
-                .any(|item| matches!(item.loc, TopKLoc::Segment(s, _) if s == seg_idx))
-        {
-            saved_ord_blocks.insert(seg_idx, raw);
-        }
-    }
-    *heap = work_heap;
-    Ok(true)
 }
 
 impl Ord for TopKHeapItem {
@@ -133626,7 +129613,7 @@ fn coerce_custom_rows_for_schema(
     rows: Vec<CustomRow>,
 ) -> Result<Vec<CustomRow>> {
     let declared_names: HashSet<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
-    // TRA-308: caller-supplied strings for `Array`/`Tuple`/`Map` columns must be JSON text of
+    // caller-supplied strings for `Array`/`Tuple`/`Map` columns must be JSON text of
     // that shape. A committed Raft entry keeps the legacy coercion when it is applied, so every
     // replica and build applies the same entry the same way; Multi-Raft `InsertCustomRows` is
     // checked on the leader before it is proposed instead. An entry stamped at the apply level
@@ -134226,7 +130213,7 @@ fn decode_wal_frame_rows(
         let sid = first.get("raft_shard").and_then(|v| v.as_u64())? as u32;
         let ridx = first.get("raft_index").and_then(|v| v.as_u64())?;
         // Map an older build's step like the manifest loader does, so rows still in the WAL
-        // after an upgrade are not re-applied by a later step number (`TRA-405`).
+        // after an upgrade are not re-applied by a later step number.
         let step = first
             .get("raft_step")
             .and_then(|v| v.as_u64())
@@ -134617,7 +130604,7 @@ thread_local! {
     static REWRITE_STARTED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static WAL_APPENDED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Runs on this thread after `fold_catalog` folded the pending catalog records into
-    /// `catalog.json` (`TRA-283`).
+    /// `catalog.json`.
     static CATALOG_FOLDED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Off-lock I/O pause hooks used to verify that whole-store maintenance operations do not
     /// block unrelated custom table reads or writes during file or object-store I/O.
@@ -137148,7 +133135,7 @@ mod tests {
 
     #[test]
     fn clickbench_ddl_types_verbatim_parsing() {
-        // ClickBench verbatim DDL types
+        // columnar verbatim DDL types
         assert_eq!(
             CustomColType::parse_ch_type("TIMESTAMP").unwrap(),
             CustomColType::DateTime64(6)
@@ -137295,7 +133282,7 @@ mod tests {
         assert_eq!(res_sum.len(), 1);
         assert_eq!(res_sum[0].1[0], JsonValue::Int(big_a + big_b));
 
-        // 2. Q29: 90x SUM(ResolutionWidth + 0..89) in single columnar pass with exact integer results
+        // 2. 90x SUM(width + 0..89) in single columnar pass with exact integer results
         let base_rw_sum: i64 = (0..10i64).map(|i| 1000 + i * 10).sum();
         let q29_aggs: Vec<CustomFastAgg> = (0..90i64)
             .map(|c| {
@@ -137319,7 +133306,7 @@ mod tests {
             );
         }
 
-        // 3. Q6: O(1) MIN/MAX on EventDate (Date ISO strings), EventTime (Int64), Label (String)
+        // 3.: O(1) MIN/MAX on EventDate (Date ISO strings), EventTime (Int64), Label (String)
         let q6_aggs = vec![
             CustomFastAgg::MinCol("EventDate".into()),
             CustomFastAgg::MaxCol("EventDate".into()),
@@ -137339,7 +133326,7 @@ mod tests {
         assert_eq!(res_q6[0].1[4], JsonValue::String("lbl_00".into()));
         assert_eq!(res_q6[0].1[5], JsonValue::String("lbl_09".into()));
 
-        // 4. Fold non-empty memtable cleanly for Q6 & exact i128 SUM
+        // 4. Fold non-empty memtable cleanly for & exact i128 SUM
         let mut extra = CustomRow::new();
         extra.insert("BigVal".into(), JsonValue::Int(4));
         extra.insert("ResolutionWidth".into(), JsonValue::Int(2000));
@@ -137442,7 +133429,7 @@ mod tests {
             )
             .unwrap();
 
-        // Q23: wide-row (`SELECT *`, 10 cols) with LIKE predicate + ORDER BY EventTime LIMIT 4
+        // wide-row (`SELECT *`, 10 cols) with LIKE predicate + ORDER BY EventTime LIMIT 4
         let q23_preds = vec![CtColPred::Like {
             col: "URL".into(),
             pattern: "%google%".into(),
@@ -137456,7 +133443,7 @@ mod tests {
         assert_eq!(q23[0].get("EventTime"), Some(&JsonValue::Int(50)));
         assert_eq!(q23[0].get("C9"), Some(&JsonValue::String("c9_7".into())));
 
-        // Q26: multi-column Top-K `ORDER BY EventTime ASC, SearchPhrase ASC NULLS LAST LIMIT 5`
+        // multi-column Top-K `ORDER BY EventTime ASC, query_text ASC NULLS LAST LIMIT 5`
         let q26_asc = store
             .read_rows_filtered_topk_multi(
                 "wide_hits",
@@ -137492,7 +133479,7 @@ mod tests {
             ]
         );
 
-        // Q26 with NULLS FIRST on tie-breaker: NULL comes right after (50, "first")!
+        // with NULLS FIRST on tie-breaker: NULL comes right after (50, "first")!
         let q26_nf = store
             .read_rows_filtered_topk_multi(
                 "wide_hits",
@@ -137651,7 +133638,7 @@ mod tests {
         }
         store.flush_table("hits_keys").unwrap();
 
-        // Q18: (UserID, EXTRACT(MINUTE FROM EventTime), SearchPhrase), COUNT(*) + Top-K
+        // (UserID, EXTRACT(MINUTE FROM EventTime), query_text), COUNT(*) + Top-K
         let q18_tk = CtAggTopK {
             limit: 2,
             order_by: vec![CtAggOrderKey {
@@ -137682,7 +133669,7 @@ mod tests {
         let mins: Vec<i64> = q18.iter().map(|(k, _)| k[1].as_i64().unwrap()).collect();
         assert!(mins.contains(&38) && mins.contains(&39));
 
-        // Q27: AvgByteLen, SumByteLen, AvgCharLen, SumCharLen on UTF-8 "https://café.io/a" (18 bytes, 17 chars)
+        // AvgByteLen, SumByteLen, AvgCharLen, SumCharLen on UTF-8 "https://café.io/a" (18 bytes, 17 chars)
         let q27 = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_keys",
@@ -137705,7 +133692,7 @@ mod tests {
         assert_eq!(q27[0].1[2], JsonValue::Int(34)); // 2 * 17 chars
         assert_eq!(q27[0].1[3], JsonValue::Float(17.0));
 
-        // Q28: REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') + AVG(byte_len(Referer))
+        // REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') + AVG(byte_len(Referer))
         let q28 = store
             .aggregate_columnar_fast_keys_topk(
                 "hits_keys",
@@ -137735,7 +133722,7 @@ mod tests {
         assert_eq!(q28_map.get(&Some("not_a_url".into())).unwrap().0, 1);
         assert_eq!(q28_map.get(&None).unwrap(), &(1, None));
 
-        // Q34: ConstInt(1), Column("URL") + COUNT(*)
+        // ConstInt(1), Column("URL") + COUNT(*)
         let q34 = store
             .aggregate_columnar_fast_keys_topk(
                 "hits_keys",
@@ -137755,7 +133742,7 @@ mod tests {
             assert_eq!(k[0], JsonValue::Int(1));
         }
 
-        // Q35: Same-column integer bijection (ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3)
+        // Same-column integer bijection (ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3)
         let q35_tk = CtAggTopK {
             limit: 1,
             order_by: vec![CtAggOrderKey {
@@ -137792,7 +133779,7 @@ mod tests {
         );
         assert_eq!(q35[0].1[0], JsonValue::Int(3));
 
-        // Q39: CaseWhenIntEqAnd + CaseWhenLike (NOT LIKE with SQL NULL 3-valued logic!)
+        // CaseWhenIntEqAnd + CaseWhenLike (NOT LIKE with SQL NULL 3-valued logic!)
         let q39 = store
             .aggregate_columnar_fast_keys_topk(
                 "hits_keys",
@@ -137842,7 +133829,7 @@ mod tests {
         assert_eq!(like_map.get("fallback"), Some(&3));
         assert_eq!(like_map.get("db"), Some(&2));
 
-        // Q42: TimeBucketMinute on Unix seconds AND ISO string (with malformed -> NULL!)
+        // TimeBucketMinute on Unix seconds AND ISO string (with malformed -> NULL!)
         let q42_sec = store
             .aggregate_columnar_fast_keys_topk(
                 "hits_keys",
@@ -138037,7 +134024,7 @@ mod tests {
         assert_eq!(items[0].1[0].count(), 7);
         assert_eq!(items[0].1[1].int_sum, 9_007_199_254_740_995i128);
 
-        // 4. End-to-end Q17 unordered LIMIT probe, aggs.is_empty() early-stop, and Q32 PairInline Top-K
+        // 4. End-to-end unordered LIMIT probe, aggs.is_empty early-stop, and PairInline Top-K
         let dir = temp_test_dir("cb_unboxed_e2e");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
@@ -138089,7 +134076,7 @@ mod tests {
             .unwrap();
         assert_eq!(early.len(), 5);
 
-        // Q17 unordered LIMIT 5 with COUNT(*): every returned key MUST have its exact full count (10)!
+        // unordered LIMIT 5 with COUNT(*): every returned key MUST have its exact full count (10)!
         let q17 = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_unboxed",
@@ -138110,7 +134097,7 @@ mod tests {
             );
         }
 
-        // Q32 Mode 2PairInline: 2 Int64 group keys + COUNT(*), SUM(ResolutionWidth), AVG(ResolutionWidth) + Top-K!
+        // Mode 2PairInline: 2 Int64 group keys + COUNT(*), SUM, AVG + Top-K!
         let q32_tk = CtAggTopK {
             limit: 3,
             order_by: vec![CtAggOrderKey {
@@ -138399,7 +134386,7 @@ mod tests {
         let sum_cnt: u64 = m1.iter_slots().map(|s| s.count).sum();
         assert_eq!(sum_cnt, 900);
 
-        // 2. End-to-end Q39 shape through `aggregate_columnar_fast_keys_topk` with NULLs, empty
+        // 2. End-to-end shape through `aggregate_columnar_fast_keys_topk` with NULLs, empty
         //    strings, `CaseWhenIntEqAnd`, and Top-K (`OFFSET + LIMIT` = 12).
         let dir = temp_test_dir("subpath_k5_q39");
         let store = CustomTableStore::open(&dir).unwrap();
@@ -138686,7 +134673,7 @@ mod tests {
             });
         };
 
-        // Shape A: Q15 (1-Int + CountStar) & Q35 (ClientIP, ClientIP - 1 via Rewrite Pass 2)
+        // Shape A: (1-Int + CountStar) & (ClientIP, ClientIP - 1 via Rewrite Pass 2)
         let tk_cnt_k0 = CtAggTopK {
             limit: 10,
             order_by: vec![
@@ -138726,7 +134713,7 @@ mod tests {
             .unwrap();
         assert_eq!(q35_4, q35_1, "Shape A (Q35) 4-seg vs 1-seg parity");
 
-        // Shape B: Q33 (1-Str + CountStar)
+        // Shape B: (1-Str + CountStar)
         let q33_4 = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_4seg", false, &[], &["URL".into()], &[CustomFastAgg::CountStar], Some(&tk_cnt_k0),
@@ -138741,7 +134728,7 @@ mod tests {
             .unwrap();
         assert_eq!(q33_4, q33_1, "Shape B (Q33) 4-seg vs 1-seg parity");
 
-        // Shape C: Q32 / Q40 (2-Int + InlineNumAcc COUNT/SUM/AVG + Top-K)
+        // Shape C: (2-Int + InlineNumAcc COUNT/SUM/AVG + Top-K)
         let tk_pair = CtAggTopK {
             limit: 10,
             order_by: vec![
@@ -138769,7 +134756,7 @@ mod tests {
             .unwrap();
         assert_eq!(q32_4, q32_1, "Shape C (Q32) 4-seg vs 1-seg parity");
 
-        // Shape D: Q16 (1-Int + 1-Str), Q18 (2-Int + 1-Str), Q39 (3-Int + 2-Str)
+        // Shape D: (1-Int + 1-Str) (2-Int + 1-Str) (3-Int + 2-Str)
         let q16_4 = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_4seg", false, &[], &["UserID".into(), "SearchPhrase".into()], &[CustomFastAgg::CountStar], Some(&tk_pair),
@@ -138848,8 +134835,8 @@ mod tests {
             .unwrap();
         assert_eq!(q39_4, q39_1, "Shape D (Q39) 4-seg vs 1-seg parity");
 
-        // Q17 Multi-Segment 2-Phase Unordered Early Probe:
-        // (a) Normal limit=5 -> every returned (UserID, SearchPhrase) MUST match full 1-seg exact count!
+        // Multi-Segment 2-Phase Unordered Early Probe:
+        // (a) Normal limit=5 -> every returned (UserID, query_text) MUST match full 1-seg exact count!
         let full_q16_map: HashMap<(String, String), JsonValue> = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_1seg", false, &[], &["UserID".into(), "SearchPhrase".into()], &[CustomFastAgg::CountStar], None,
@@ -138875,7 +134862,7 @@ mod tests {
             );
         }
 
-        // (b) Q17 < K on seg 0 + NULL guard test on separate 4-seg table:
+        // (b) < K on seg 0 + NULL guard test on separate 4-seg table:
         store.create_table(make_schema("hits_q17_edge"), false).unwrap();
         for s in 0..4usize {
             let mut cols = build_cols(0..40);
@@ -138928,7 +134915,7 @@ mod tests {
             }
         }
 
-        // Parallel 32-Shard General Merge Fallback: Q8/Q9 (`COUNT(DISTINCT UserID)`, `SUM`, `AVG`, `MIN`, `MAX`)
+        // Parallel 32-Shard General Merge Fallback: (`COUNT(DISTINCT UserID)`, `SUM`, `AVG`, `MIN`, `MAX`)
         let q8_aggs = vec![
             CustomFastAgg::CountStar,
             CustomFastAgg::CountDistinctCol("UserID".into()),
@@ -138976,7 +134963,7 @@ mod tests {
         );
         store.create_table(schema, false).unwrap();
 
-        // Ingest >= CTSEG_PGM_MIN_ROWS (4096) unsorted rows so PGM index is built on CounterID!
+        // Ingest >= CTSEG_PGM_MIN_ROWS (4096) unsorted rows so PGM index is built on tenant_id!
         let n = CTSEG_PGM_MIN_ROWS + 64;
         let mut cids = Vec::with_capacity(n);
         let mut dates = Vec::with_capacity(n);
@@ -138990,7 +134977,7 @@ mod tests {
         let mut expected_non_null_scores = 0i64;
 
         for i in 0..n {
-            // Deliberately unsorted CounterID & EventDate & WatchID!
+            // Deliberately unsorted tenant_id & EventDate & item_id!
             let cid = ((n - 1 - i) % 100) as i64;
             let day = 1 + ((i * 7) % 28);
             let date = format!("2013-07-{day:02}");
@@ -139040,7 +135027,7 @@ mod tests {
         let reopened = CustomTableStore::open(&dir).unwrap();
         assert_eq!(reopened.table_pgm_indexed_segments("bulk_events").unwrap(), 1);
 
-        // Verify CounterID = 42 filtered sum & count + OptTag default + NULL counts.
+        // Verify tenant_id = 42 filtered sum & count + OptTag default + NULL counts.
         let agg = reopened
             .aggregate_columnar_fast_multi_topk(
                 "bulk_events",
@@ -139089,7 +135076,7 @@ mod tests {
             )]
         );
 
-        // Verify stored physical order is strictly sorted by (CounterID, EventDate, WatchID)!
+        // Verify stored physical order is strictly sorted by (tenant_id, EventDate, item_id)!
         let guard = reopened.tables.read().unwrap();
         let st = guard.get("bulk_events").unwrap();
         assert!(st.clean_deduped);
@@ -139160,11 +135147,11 @@ mod tests {
         store.create_table(make_schema("hits_1seg"), false).unwrap();
 
         // 4 segments x 1024 rows = 4096 rows total:
-        // - `SearchPhrase` is low-cardinality -> `COL_ENC_DICT_STR_FDBP`
+        // - `query_text` is low-cardinality -> `COL_ENC_DICT_STR_FDBP`
         // - `URL` is high-cardinality (> 60% unique per segment!) -> non-dict `TiledZstdStr` / `PlainStr`
-        // - `Referer` has clickbench URLs + UTF-8 + empty strings + NULLs
+        // - `Referer` has columnar URLs + UTF-8 + empty strings + NULLs
         // - `UserID` includes `i64::MIN` sentinel + NULLs + region 9999 where ALL `UserID`s are NULL!
-        // - `SearchPhrase` includes "only_null_uid_phrase" where ALL `UserID`s are NULL!
+        // - `query_text` includes "only_null_uid_phrase" where ALL `UserID`s are NULL!
         // - `AllNullStr` is 100% NULL on segment 0 & 2, non-null on segment 1 & 3!
         let seg_n = 1024usize;
         let total_n = seg_n * 4;
@@ -139201,7 +135188,7 @@ mod tests {
                     cid.push(((i * 3) % 19) as i64);
                 }
 
-                // Region 9999 and SearchPhrase "only_null_uid_phrase" have ONLY NULL UserIDs!
+                // Region 9999 and query_text "only_null_uid_phrase" have ONLY NULL UserIDs!
                 let is_all_null_uid_row = i == 77 || i == 1100 || i == 2200;
                 if is_all_null_uid_row || i % 29 == 0 {
                     uid_null[local_i >> 3] |= 1u8 << (local_i & 7);
@@ -139339,7 +135326,7 @@ mod tests {
             });
         };
 
-        // Upgrade B: Q04 (ungrouped COUNT(DISTINCT Int64), unfiltered & filtered) + Q05 (DictStr, HighCard TiledStr, AllNullStr)
+        // Upgrade B: (ungrouped COUNT(DISTINCT Int64), unfiltered & filtered) + (DictStr, HighCard TiledStr, AllNullStr)
         let q04_4 = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_4seg", false, &[], &[], &[CustomFastAgg::CountDistinctCol("UserID".into())], None,
@@ -139399,8 +135386,8 @@ mod tests {
             assert_eq!(q05f_4, q05f_1, "Upgrade B Q05 filtered parity on {col}");
         }
 
-        // Upgrade C: Q08 (1-Int + COUNT(DISTINCT Int64)), Q09 (1-Int + multi inline + COUNT(DISTINCT Int64)),
-        // Q10/Q13 (1-Str DictStr & Non-Dict TiledStr + COUNT(DISTINCT Int64))!
+        // Upgrade C: (1-Int + COUNT(DISTINCT Int64)) (1-Int + multi inline + COUNT(DISTINCT Int64)),
+        // (1-Str DictStr & Non-Dict TiledStr + COUNT(DISTINCT Int64))!
         let mut q08_4 = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_4seg", false, &[], &["RegionID".into()], &[CustomFastAgg::CountDistinctCol("UserID".into())], None,
@@ -139500,7 +135487,7 @@ mod tests {
             assert!(m4.iter().any(|(k, _)| k[0] == JsonValue::Null));
         }
 
-        // Upgrade D: Q27 (Shape A2: 1-Int + AvgByteLen + CountStar) & Q28 (Shape E: RegexpReplace + AvgByteLen + CountStar + MinStr + MaxStr) & Q21!
+        // Upgrade D: (Shape A2: 1-Int + AvgByteLen + CountStar) & (Shape E: RegexpReplace + AvgByteLen + CountStar + MinStr + MaxStr) &
         let url_ne_empty = [CtColPred::NotEqStr("URL".into(), String::new())];
         let q27_aggs = vec![
             CustomFastAgg::AvgByteLen("URL".into()),
@@ -139550,7 +135537,7 @@ mod tests {
         sort_canonical(&mut q28_1);
         assert_eq!(q28_4, q28_1, "Upgrade D Q28 (Shape E) 4-seg vs 1-seg parity");
 
-        // Bare 1-Str Shape E (Q21: SearchPhrase + MIN(URL) + COUNT(*))
+        // Bare 1-Str Shape E ( query_text + MIN(URL) + COUNT(*))
         let q21_aggs = vec![CustomFastAgg::MinCol("URL".into()), CustomFastAgg::CountStar];
         let mut q21_4 = store
             .aggregate_columnar_fast_multi_topk(
@@ -139568,7 +135555,7 @@ mod tests {
         sort_canonical(&mut q21_1);
         assert_eq!(q21_4, q21_1, "Upgrade D Q21 (bare 1-Str Shape E) 4-seg vs 1-seg parity");
 
-        // Upgrade E: Q32 single-pass scatter (with NULLs!), Q16/Q18 bulk 128-row unpack (with "" & NULLs!), Q12 DictStr flat array & Q33/Q34 reused FlatArenaStrMap!
+        // Upgrade E: single-pass scatter (with NULLs!) bulk 128-row unpack (with "" & NULLs!) DictStr flat array & reused FlatArenaStrMap!
         let q32_aggs = vec![
             CustomFastAgg::CountStar,
             CustomFastAgg::CountCol("ResolutionWidth".into()),
@@ -139653,8 +135640,8 @@ mod tests {
             .unwrap();
         assert_eq!(q33_4, q33_1, "Upgrade E Q33 reused FlatArenaStrMap parity");
 
-        // Upgrade F: Parallel multi-segment `read_rows_filtered_with_final` (Q19), `read_rows_filtered_topk` (Q23/Q24/Q25),
-        // and `read_rows_filtered_topk_multi` (Q26)!
+        // Upgrade F: Parallel multi-segment `read_rows_filtered_with_final`, `read_rows_filtered_topk`,
+        // and `read_rows_filtered_topk_multi`!
         let target_uid = 500_000 + 85i64;
         let q19_pred = [CtColPred::EqNum("UserID".into(), target_uid as f64)];
         let q19_4 = store
@@ -139682,7 +135669,7 @@ mod tests {
         q19_1_s.sort();
         assert_eq!(q19_4_s, q19_1_s, "Upgrade F Q19 exact multiset parity");
 
-        // Q24 (ORDER BY EventTime ASC/DESC LIMIT 10) & Q25 (ORDER BY SearchPhrase ASC/DESC LIMIT 10)
+        // (ORDER BY EventTime ASC/DESC LIMIT 10) & (ORDER BY query_text ASC/DESC LIMIT 10)
         for (ord_col, desc) in [
             ("EventTime", false),
             ("EventTime", true),
@@ -139718,7 +135705,7 @@ mod tests {
             assert_eq!(k4, k1, "Upgrade F read_rows_filtered_topk parity on {ord_col} desc={desc}");
         }
 
-        // Q26 (ORDER BY EventTime, SearchPhrase LIMIT 15 — ASC, DESC, and NULLS LAST!)
+        // (ORDER BY EventTime, query_text LIMIT 15 — ASC, DESC, and NULLS LAST!)
         for ob in [
             vec![("EventTime".into(), false, None), ("SearchPhrase".into(), false, None)],
             vec![("EventTime".into(), true, None), ("SearchPhrase".into(), true, None)],
@@ -141074,7 +137061,7 @@ mod tests {
             .unwrap();
         assert_eq!(res[0].1[0], JsonValue::Int(expected_matches));
 
-        // Verify Top-K (`Q23` path via `filter_segment_surviving_rows_plan`) returns exact matching rows!
+        // Verify Top-K ( path via `filter_segment_surviving_rows_plan`) returns exact matching rows!
         let top5 = store
             .read_rows_filtered_topk("t_like", false, &preds, None, "id", true, 5)
             .unwrap();
@@ -141108,7 +137095,7 @@ mod tests {
         store.create_table(schema, false).unwrap();
 
         // 4 segments x 12,000 rows = 48,000 rows with high-cardinality URL/Referer (TiledZstdStr!),
-        // empty strings, NULL strings, NULL CounterIDs, and multi-byte UTF-8!
+        // empty strings, NULL strings, NULL tenant_ids, and multi-byte UTF-8!
         let segs = 4usize;
         let per_seg = 12_000usize;
         let mut exp_q27: BTreeMap<Option<i64>, (u128, u64)> = BTreeMap::new();
@@ -141234,7 +137221,7 @@ mod tests {
                 .unwrap();
         }
 
-        // Verify Q27 (fused direct length pass with NULL CounterID, NULL URL, empty URL, UTF-8 byte len)
+        // Verify (fused direct length pass with NULL tenant_id, NULL URL, empty URL, UTF-8 byte len)
         let q27_preds = [CtColPred::NotEqStr("URL".into(), String::new())];
         let q27_rows = store
             .aggregate_columnar_fast_multi_topk(
@@ -141269,7 +137256,7 @@ mod tests {
             assert_eq!(vals[2], JsonValue::Int(exp_sum as i64));
         }
 
-        // Verify Q28 (lock-free single-map + direct tile-buffer pass with Referer <> '')
+        // Verify (lock-free single-map + direct tile-buffer pass with Referer <> '')
         let q28_preds = [CtColPred::NotEqStr("Referer".into(), String::new())];
         let q28_keys = [CustomGroupKey::RegexpReplace {
             col: "Referer".into(),
@@ -141307,7 +137294,7 @@ mod tests {
             assert_eq!(vals[3].as_str().unwrap(), exp_max.as_str());
         }
 
-        // Verify Q28 WITHOUT filter (NULL group key must receive exact NULL row count!)
+        // Verify WITHOUT filter (NULL group key must receive exact NULL row count!)
         let q28_all = store
             .aggregate_columnar_fast_keys_topk(
                 "hits_q27_q28",
@@ -141479,7 +137466,7 @@ mod tests {
     }
 
     /// Compact Inline-Slot Pair Radix Engine: 512/1024-Way Compact Inline-Slot Pair Radix (Tier 1 24B/40B) +
-    /// Tier 2 Wide `i64` Pair Radix (`Q30`, `Q31`, `Q32`, `Q40`, `Q41`) — 4-seg vs 1-seg parity
+    /// Tier 2 Wide `i64` Pair Radix — 4-seg vs 1-seg parity
     /// with NULL keys, NULL agg values, `i64::MIN`/`i64::MAX`, `i32::MIN`/`i32::MAX`, `i128` sums,
     /// deterministic tie-breaking Top-K, and `top_k = None`.
     #[test]
@@ -141659,7 +137646,7 @@ mod tests {
             ],
         };
 
-        // 1A. Tier 1 Compact Pair Radix (Q30/Q31/Q32): CountStar + Sum(i16) + Avg(i32), Top-K + full
+        // 1A. Tier 1 Compact Pair Radix: CountStar + Sum(i16) + Avg(i32), Top-K + full
         let q32_aggs = [
             CustomFastAgg::CountStar,
             CustomFastAgg::SumCol("v_i16".into()),
@@ -141705,7 +137692,7 @@ mod tests {
     }
 
     /// Disjoint Empty-String Fast-Lane Radix Engine: Disjoint Empty-String Fast Lane + 512/1024-Way Radix for
-    /// `(1..=2 Ints, 1 Str) + CountStar` (`Q16`, `Q18`, `Q14`) — 4-seg vs 1-seg parity across
+    /// `(1..=2 Ints, 1 Str) + CountStar` — 4-seg vs 1-seg parity across
     /// `DictStrFdbp`, `TiledZstdStr`, `ExtractMinute`, wide `i64` k1, reversed `(Str, Int)` order,
     /// `i64::MIN`, NULLs, empty strings, Top-K tie-breaking, and `top_k = None`.
     #[test]
@@ -141865,7 +137852,7 @@ mod tests {
             ],
         };
 
-        // 2A. Q16: (uid, phrase_dict) — Top-K + full
+        // 2A. (uid, phrase_dict) — Top-K + full
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &["uid".into(), "phrase_dict".into()], &aggs, Some(&tk2)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["uid".into(), "phrase_dict".into()], &aggs, Some(&tk2)).unwrap().unwrap();
         assert_agg_rows_parity("engine2_q16_topk", &r4, &r1, true);
@@ -141886,7 +137873,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["phrase_dict".into(), "uid".into()], &aggs, None).unwrap().unwrap();
         assert_agg_rows_parity("engine2_reversed_full", &r4, &r1, false);
 
-        // 2C. Q18: (uid, ExtractMinute(ev_time), phrase_dict) — compact 16B Lane 0 + Lane 1, Top-K + full
+        // 2C. (uid, ExtractMinute(ev_time), phrase_dict) — compact 16B Lane 0 + Lane 1, Top-K + full
         let q18_keys = [
             CustomGroupKey::Column("uid".into()),
             CustomGroupKey::ExtractMinute("ev_time".into()),
@@ -141909,7 +137896,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["uid".into(), "wide_k1".into(), "phrase_dict".into()], &aggs, None).unwrap().unwrap();
         assert_agg_rows_parity("engine2_wide_2int_full", &r4, &r1, false);
 
-        // 2E. Q14: Filtered `phrase_dict <> ''` (100% Lane 1!)
+        // 2E. Filtered `phrase_dict <> ''` (100% Lane 1!)
         let q14_preds = [CtColPred::NotEqStr("phrase_dict".into(), String::new())];
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &q14_preds, &["uid".into(), "phrase_dict".into()], &aggs, Some(&tk2)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &q14_preds, &["uid".into(), "phrase_dict".into()], &aggs, Some(&tk2)).unwrap().unwrap();
@@ -141928,8 +137915,8 @@ mod tests {
     }
 
     /// Zero-Copy Pointer Radix Engine: Zero-Copy 256/512-Way Pointer Radix for `1-Str + CountStar`
-    /// (`Q33`, `Q34`, `Q12`, `TiledZstdStr`, `DictStrFdbp`, AND mixed-encoding segments!) +
-    /// Lock-Free 256/512-Way Radix for `1-Int + CountStar` (`Q15`, `Q35`).
+    /// (`TiledZstdStr`, `DictStrFdbp`, AND mixed-encoding segments!) +
+    /// Lock-Free 256/512-Way Radix for `1-Int + CountStar`.
     #[test]
     fn test_wave2_radix_engine3_1str_ptr_radix_and_1int_radix_parity() {
         let dir = temp_test_dir("wave2_radix_engine3");
@@ -142066,7 +138053,7 @@ mod tests {
             ],
         };
 
-        // 3A. Q33/Q34 Zero-Copy Pointer Radix on TiledZstdStr `url` — Top-K, full, and filtered
+        // 3A. Zero-Copy Pointer Radix on TiledZstdStr `url` — Top-K, full, and filtered
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &["url".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["url".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         assert_agg_rows_parity("engine3_url_ptr_topk", &r4, &r1, true);
@@ -142082,7 +138069,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &neq_empty, &["url".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         assert_agg_rows_parity("engine3_url_ptr_filtered_topk", &r4, &r1, true);
 
-        // 3B. Q12 DictStrFdbp `phrase` — Top-K + full
+        // 3B. DictStrFdbp `phrase` — Top-K + full
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &["phrase".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["phrase".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         assert_agg_rows_parity("engine3_phrase_dict_topk", &r4, &r1, true);
@@ -142100,7 +138087,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["mixed_s".into()], &aggs, None).unwrap().unwrap();
         assert_agg_rows_parity("engine3_mixed_enc_full", &r4, &r1, false);
 
-        // 3D. Q15/Q35 1-Int Lock-Free Radix `cid` — Top-K + full
+        // 3D. 1-Int Lock-Free Radix `cid` — Top-K + full
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &["cid".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["cid".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         assert_agg_rows_parity("engine3_1int_topk", &r4, &r1, true);
@@ -142115,8 +138102,8 @@ mod tests {
     }
 
     /// Lock-Free L2-Resident Radix COUNT(DISTINCT) Engine: 256-Way Lock-Free L2-Resident Radix `COUNT(DISTINCT)` covering
-    /// `Q04` (ungrouped int), `Q05` (ungrouped str dict & tiled), `Q08`/`Q09` (1-int grouped solo &
-    /// multi-agg), `Q10`/`Q13` (1-str grouped dict & tiled), and `Q11` (2-key `(Int, Str)` AND
+    /// (ungrouped int) (ungrouped str dict & tiled) (1-int grouped solo &
+    /// multi-agg) (1-str grouped dict & tiled), and (2-key `(Int, Str)` AND
     /// `(Str, Int)` `COUNT(DISTINCT)`) — including all-NULL-uid zero-count groups, NULL keys,
     /// `i64::MIN`, empty strings, Top-K tie-breaking, and `top_k = None`.
     #[test]
@@ -142315,7 +138302,7 @@ mod tests {
             ],
         };
 
-        // 4A. Q04: Ungrouped COUNT(DISTINCT uid) — unfiltered, filtered, empty match
+        // 4A. Ungrouped COUNT(DISTINCT uid) — unfiltered, filtered, empty match
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &[], &cd_uid, None).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &[], &cd_uid, None).unwrap().unwrap();
         assert_agg_rows_parity("engine4_q04_unfiltered", &r4, &r1, false);
@@ -142329,7 +138316,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &f_empty, &[], &cd_uid, None).unwrap().unwrap();
         assert_eq!(r4[0].1[0], JsonValue::Int(0));
 
-        // 4B. Q05: Ungrouped COUNT(DISTINCT str) — DictStrFdbp (O(dict)!) AND TiledZstdStr, unfiltered + filtered
+        // 4B. Ungrouped COUNT(DISTINCT str) — DictStrFdbp (O(dict)!) AND TiledZstdStr, unfiltered + filtered
         for col in ["model", "url_hi"] {
             let ag = [CustomFastAgg::CountDistinctCol(col.into())];
             let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &[], &ag, None).unwrap().unwrap();
@@ -142341,7 +138328,7 @@ mod tests {
             assert_agg_rows_parity(&format!("engine4_q05_{col}_filtered"), &r4, &r1, false);
         }
 
-        // 4C. Q08: GROUP BY region, COUNT(DISTINCT uid) — Top-K + full + zero-count group 999_999
+        // 4C. GROUP BY region, COUNT(DISTINCT uid) — Top-K + full + zero-count group 999_999
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &["region".into()], &cd_uid, Some(&tk1)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["region".into()], &cd_uid, Some(&tk1)).unwrap().unwrap();
         assert_agg_topk_parity("engine4_q08_topk", &r4, &r1, &tk1);
@@ -142352,7 +138339,7 @@ mod tests {
         let zrow = r4.iter().find(|(ks, _)| ks[0] == JsonValue::Int(999_999)).expect("missing zero-count region");
         assert_eq!(zrow.1[0], JsonValue::Int(0));
 
-        // 4D. Q09: GROUP BY region, [CountStar, Sum(metric), Avg(metric), CountDistinct(uid)]
+        // 4D. GROUP BY region, [CountStar, Sum(metric), Avg(metric), CountDistinct(uid)]
         let q09_aggs = [
             CustomFastAgg::CountStar,
             CustomFastAgg::SumCol("metric".into()),
@@ -142370,7 +138357,7 @@ mod tests {
         assert_eq!(zrow9.1[0], JsonValue::Int(16));
         assert_eq!(zrow9.1[3], JsonValue::Int(0));
 
-        // 4E. Q10/Q13: GROUP BY str, COUNT(DISTINCT uid) — DictStrFdbp `model` + TiledZstdStr `url_hi`
+        // 4E. GROUP BY str, COUNT(DISTINCT uid) — DictStrFdbp `model` + TiledZstdStr `url_hi`
         for (col, zero_k) in [("model", "all_null_uid_model"), ("url_hi", "https://all-null-uid.example/zero")] {
             let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &[col.into()], &cd_uid, Some(&tk1)).unwrap().unwrap();
             let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &[col.into()], &cd_uid, Some(&tk1)).unwrap().unwrap();
@@ -142383,7 +138370,7 @@ mod tests {
             assert_eq!(z.1[0], JsonValue::Int(0));
         }
 
-        // 4F. Q11: GROUP BY (Int, Str) AND (Str, Int), COUNT(DISTINCT uid) — all 4 NULL key combos,
+        // 4F. GROUP BY (Int, Str) AND (Str, Int), COUNT(DISTINCT uid) — all 4 NULL key combos,
         // all-NULL-uid zero-count group `(777, "all_null_uid_model") -> 0`, filtered `model <> ''`,
         // AND high-cardinality `TiledZstdStr` `(phone, url_hi)`!
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &["phone".into(), "model".into()], &cd_uid, Some(&tk2)).unwrap().unwrap();
@@ -142409,7 +138396,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["model".into(), "phone".into()], &cd_uid, None).unwrap().unwrap();
         assert_agg_rows_parity("engine4_q11_str_int_full", &r4, &r1, false);
 
-        // Exact Q11 shape: `WHERE model <> ''` + Top-K
+        // Exact shape: `WHERE model <> ''` + Top-K
         let q11_preds = [CtColPred::NotEqStr("model".into(), String::new())];
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &q11_preds, &["phone".into(), "model".into()], &cd_uid, Some(&tk2)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &q11_preds, &["phone".into(), "model".into()], &cd_uid, Some(&tk2)).unwrap().unwrap();
@@ -142679,7 +138666,7 @@ mod tests {
             ],
         };
 
-        // 1. Shape B (2 active segs < workers): TiledZstdStr `url` (`Q36`/`Q38`) + DictStrFdbp `phrase`
+        // 1. Shape B (2 active segs < workers): TiledZstdStr `url` + DictStrFdbp `phrase`
         for col in ["url", "phrase"] {
             let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &preds_62, &[col.into()], &cs, Some(&tk1)).unwrap().unwrap();
             let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &preds_62, &[col.into()], &cs, Some(&tk1)).unwrap().unwrap();
@@ -142690,7 +138677,7 @@ mod tests {
             assert_agg_rows_parity(&format!("inv4_flat_shape_b_{col}_full"), &r4, &r1, false);
         }
 
-        // 2. Shape C Tier 1 Compact Radix (`Q41`: `(width: Int16, height: Int16)`)
+        // 2. Shape C Tier 1 Compact Radix ( `(width: Int16, height: Int16)`)
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &preds_62, &["width".into(), "height".into()], &cs, Some(&tk2)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &preds_62, &["width".into(), "height".into()], &cs, Some(&tk2)).unwrap().unwrap();
         assert_agg_topk_parity("inv4_flat_shape_c_compact_q41", &r4, &r1, &tk2);
@@ -142706,14 +138693,14 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &preds_62, &["url_hash".into(), "big_k2".into()], &f_aggs, None).unwrap().unwrap();
         assert_agg_rows_parity("inv4_flat_shape_c_tier3_float", &r4, &r1, false);
 
-        // 3. Shape D Empty-Str Radix (`Q40`: `(url_hash: Int64, event_date: Date)` & `(url_hash, phrase)`)
+        // 3. Shape D Empty-Str Radix ( `(url_hash: Int64, event_date: Date)` & `(url_hash, phrase)`)
         for scol in ["event_date", "phrase"] {
             let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &preds_62, &["url_hash".into(), scol.into()], &cs, Some(&tk2)).unwrap().unwrap();
             let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &preds_62, &["url_hash".into(), scol.into()], &cs, Some(&tk2)).unwrap().unwrap();
             assert_agg_topk_parity(&format!("inv4_flat_shape_d_q40_{scol}"), &r4, &r1, &tk2);
         }
 
-        // 4. Shape D 3-Int + 2-Str (`Q39`: `tsrc, seng, aeng, CASE WHEN seng=0 AND aeng=0 THEN referer ELSE '' END, url`)
+        // 4. Shape D 3-Int + 2-Str ( `tsrc, seng, aeng, CASE WHEN seng=0 AND aeng=0 THEN referer ELSE '' END, url`)
         let q39_keys = vec![
             CustomGroupKey::Column("tsrc".into()),
             CustomGroupKey::Column("seng".into()),
@@ -142741,7 +138728,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_keys_topk("t4", false, &preds_62, &q39_keys, &cs, None).unwrap().unwrap();
         assert_agg_rows_parity("inv4_flat_shape_d_q39_full", &r4, &r1, false);
 
-        // 5. Q42 `TimeBucketMinute` (both DateTime Int64Bp128 AND ISO string, with NULLs, Top-K & full!)
+        // 5. `TimeBucketMinute` (both DateTime Int64Bp128 AND ISO string, with NULLs, Top-K & full!)
         let tk_q42 = CtAggTopK {
             limit: 15,
             order_by: vec![CtAggOrderKey { is_group_key: true, index: 0, desc: false }],
@@ -142875,7 +138862,7 @@ mod tests {
         let neq_empty = [CtColPred::NotEqStr("phrase".into(), String::new())];
         let proj_phr = vec!["phrase".to_string()];
 
-        // Q25 ASC with `WHERE phrase <> ''` (must exclude NULLs and `""`, return 5x "!alpha", 5x "!beta")
+        // ASC with `WHERE phrase <> ''` (must exclude NULLs and `""`, return 5x "!alpha", 5x "!beta")
         for (desc, preds, lim, label) in [
             (false, neq_empty.as_slice(), 10usize, "q25_asc_neq_empty_10"),
             (true, neq_empty.as_slice(), 10usize, "q25_desc_neq_empty_10"),
@@ -142892,7 +138879,7 @@ mod tests {
             assert_eq!(r4, r1, "mismatch on {label}");
         }
 
-        // Verify exact planted multiplicities on Q25 ASC `phrase <> ''` LIMIT 10:
+        // Verify exact planted multiplicities on ASC `phrase <> ''` LIMIT 10:
         let q25_asc = store
             .read_rows_filtered_topk("t4", false, &neq_empty, Some(&proj_phr), "phrase", false, 10)
             .unwrap();
@@ -142960,7 +138947,7 @@ mod tests {
         store.create_table(make_schema("t4"), false).unwrap();
 
         // 4 overlapping segments: seg 0 seeds tight threshold; segs 1..3 have 0..3 rows beating or
-        // TYING seg 0's `event_time` (with better `phrase` for Q26 tie-breaking!) + NULL rows!
+        // TYING seg 0's `event_time` (with better `phrase` for tie-breaking!) + NULL rows!
         let per_seg = 5_000usize;
         let num_segs = 4usize;
         let total = per_seg * num_segs;
@@ -143084,7 +139071,7 @@ mod tests {
         let preds = [CtColPred::NotEqStr("phrase".into(), String::new())];
         let proj = vec!["phrase".to_string(), "event_time".to_string()];
 
-        // 1. Q24 ASC & DESC on `event_time` (DateTime) and `score` (Int64)
+        // 1. ASC & DESC on `event_time` (DateTime) and `score` (Int64)
         for (col, desc) in [
             ("event_time", false),
             ("event_time", true),
@@ -143103,7 +139090,7 @@ mod tests {
             assert_eq!(k4, k1, "Q24 key parity failed on ({col}, desc={desc})");
         }
 
-        // 2. Q26 ASC & DESC with ties on `event_time` broken by `phrase`!
+        // 2. ASC & DESC with ties on `event_time` broken by `phrase`!
         type Q26OrderSpec<'a> = (Vec<(String, bool, Option<bool>)>, &'a str);
         let q26_cases: [Q26OrderSpec<'_>; 7] = [
             (
@@ -143158,7 +139145,7 @@ mod tests {
             assert_eq!(r4, r1, "Q26 parity failed on {label}");
         }
 
-        // Explicitly confirm Q26 ASC kept all cross-segment tie-breakers ahead of seg 0's `"zzz_seg0_*"`!
+        // Explicitly confirm ASC kept all cross-segment tie-breakers ahead of seg 0's `"zzz_seg0_*"`!
         let q26 = store
             .read_rows_filtered_topk_multi(
                 "t4",
@@ -143174,7 +139161,7 @@ mod tests {
         assert_eq!(q26[2]["phrase"], JsonValue::String("aaa_tie_seg2_2".into()));
         assert_eq!(q26[3]["phrase"], JsonValue::String("aab_tie_seg3".into()));
 
-        // Explicitly confirm Q24 nullable `ASC` puts the 2 NULL rows first!
+        // Explicitly confirm nullable `ASC` puts the 2 NULL rows first!
         let q24_null = store
             .read_rows_filtered_topk(
                 "t4",
@@ -143756,7 +139743,7 @@ mod tests {
         };
 
         // Test 3 variants:
-        // 1) Pure Float64 ALP non-null (exact TPC-H Q01 mega-fused branchless path) across 4 segments
+        // 1) Pure Float64 ALP non-null (exact relational mega-fused branchless path) across 4 segments
         // 2) Pure Float64 ALP WITH NULLs (including partial NULL tax & NULL returnflag)
         // 3) Mixed Int64 `l_quantity` + Float64 prices across 1 segment (direct finalize)
         let rfs = ["A", "N", "R"];
@@ -144163,7 +140150,7 @@ mod tests {
                 .unwrap();
         }
 
-        // 1. Float64 Q18 (`HAVING SUM(qty_f64) > 300`, `>= 300`, `= 300`) with `limit = None`.
+        // 1. Float64 (`HAVING SUM(qty_f64) > 300`, `>= 300`, `= 300`) with `limit = None`.
         for (op, rhs) in [
             (CtHavingCmpOp::Gt, 300.0),
             (CtHavingCmpOp::Ge, 300.0),
@@ -144201,7 +140188,7 @@ mod tests {
             }
         }
 
-        // 2. Int64 Q18 (`HAVING SUM(qty_i64) > 300`) + Top-K ordering!
+        // 2. Int64 (`HAVING SUM(qty_i64) > 300`) + Top-K ordering!
         let hv_gt = CtAggHaving {
             agg_idx: 0,
             op: CtHavingCmpOp::Gt,
@@ -144658,7 +140645,7 @@ mod tests {
             ],
         };
         for scol in ["phrase_dict", "phrase_tiled"] {
-            // Q16: `(user_id, scol)` — Top-K & full
+            // `(user_id, scol)` — Top-K & full
             let q16_keys = [
                 CustomGroupKey::Column("user_id".into()),
                 CustomGroupKey::Column(scol.into()),
@@ -144683,7 +140670,7 @@ mod tests {
                 .unwrap();
             assert_agg_rows_parity(&format!("v4_q16_{scol}_full"), &rf3, &rf1, false);
 
-            // Q18: `(user_id, EXTRACT(MINUTE FROM event_time), scol)` — Top-K & full
+            // `(user_id, EXTRACT(MINUTE FROM event_time), scol)` — Top-K & full
             let q18_keys = [
                 CustomGroupKey::Column("user_id".into()),
                 CustomGroupKey::ExtractMinute("event_time".into()),
@@ -144729,15 +140716,15 @@ mod tests {
             }
         }
         assert_eq!(
-            extract_clickbench_url_domain_bytes(b"https://www.example.com/a/b/c"),
+            extract_url_domain_or_orig(b"https://www.example.com/a/b/c"),
             b"example.com"
         );
         let with_nl = b"https://www.example.com/path_long_enough_for_neon_vector_lane_check\nmore";
-        assert_eq!(extract_clickbench_url_domain_bytes(with_nl), with_nl);
+        assert_eq!(extract_url_domain_or_orig(with_nl), with_nl);
 
-        // 2. End-to-end 4-seg vs 1-seg Q28 test with > 8,192 distinct domains (exercising BOTH
-        //    L2 `Q28HotMap` AND 256-way tail `Q28RadixRow` spill + Pass-2 merge + zero-copy MinStr
-        //    with identical 8-byte prefixes + `HAVING COUNT(*) > 50` pushdown!).
+        // 2. End-to-end 4-seg vs 1-seg test with > 8,192 distinct domains (exercising both
+        //    L2 `HotStrAggMap` and 256-way tail `OwnedStrAggItem` spill + Pass-2 merge + inline
+        //    MinStr with identical 8-byte prefixes + `HAVING COUNT(*) > 50` pushdown).
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_v4_fix3_q28_{}_{}",
             std::process::id(),
@@ -144788,7 +140775,7 @@ mod tests {
                     };
                     format!("https://www.hotdom{d:02}.example.org/{path_tag}")
                 } else {
-                    // 10,000+ distinct tail domains across 4 segs (> Q28_HOT_MAX_OCCUPIED = 8,192!)
+                    // 10,000+ distinct tail domains across 4 segs (> HOT_STR_MAP_MAX_OCCUPIED = 8,192!)
                     // with some repeating across segments AND some containing `\n` / non-URL!
                     let tail_id = (seg_idx * 2_500 + (i - 2_000)) % 11_000;
                     if i % 97 == 0 {
@@ -145169,7 +141156,7 @@ mod tests {
             order_by: vec![CtAggOrderKey { is_group_key: false, index: 0, desc: true }],
         };
 
-        // Q40: Shape D (`URLHash`, `EventDate: Date`) + universal EventDate preds + selective RefererHash!
+        // Shape D (`URLHash`, `EventDate: Date`) + universal EventDate preds + selective RefererHash!
         let q40_preds = [
             CtColPred::EqNum("counter_id".into(), 62.0),
             CtColPred::GteStr("event_date".into(), "2013-07-01".into()),
@@ -145227,7 +141214,7 @@ mod tests {
             .unwrap();
         assert_agg_rows_parity("v4_q40_shape_d_small_bypass_full", &q40_f3, &q40_f1, false);
 
-        // Q41: Shape C (`win_w`, `win_h`) + universal EventDate preds + selective URLHash!
+        // Shape C (`win_w`, `win_h`) + universal EventDate preds + selective URLHash!
         let q41_preds = [
             CtColPred::EqNum("counter_id".into(), 62.0),
             CtColPred::GteStr("event_date".into(), "2013-07-01".into()),
@@ -145509,7 +141496,7 @@ mod tests {
         store.create_table(schema, false).unwrap();
 
         // 3 segments × 4,000 rows (low-cardinality -> guaranteed `COL_ENC_DICT_STR_FDBP`!):
-        // - Seg 0: mixed empty `""`, NULLs in both `CounterID` and `URL`, Cyrillic UTF-8 strings
+        // - Seg 0: mixed empty `""`, NULLs in both `tenant_id` and `URL`, Cyrillic UTF-8 strings
         // - Seg 1: NO empty strings and NO NULLs (so `bind_for_seg` universally prunes `URL <> ''`!)
         // - Seg 2: ALL empty strings in tile 0 (exercises O(1) `tile_minmax` skip) + non-empty tail
         let mut exp_filtered: HashMap<Option<i64>, (i128, u64)> = HashMap::new();
@@ -145612,7 +141599,7 @@ mod tests {
                 .unwrap();
         }
 
-        // Filtered `Q27` (`WHERE URL <> ''` + `AVG(length(URL))`, `SUM(length(URL))`, `COUNT(*)`)
+        // Filtered (`WHERE URL <> ''` + `AVG(length(URL))`, `SUM(length(URL))`, `COUNT(*)`)
         let preds = [CtColPred::NotEqStr("URL".into(), String::new())];
         let aggs = [
             CustomFastAgg::AvgByteLen("URL".into()),
@@ -145835,7 +141822,7 @@ mod tests {
             assert_eq!(tags[2], COL_ENC_DICT_STR_FDBP, "seg2 must be FDBP");
         }
 
-        // 1. Q25 mixed `DictStrFdbp` + `TiledZstdStr` Top-K parity (ASC & DESC, filtered & unfiltered,
+        // 1. mixed `DictStrFdbp` + `TiledZstdStr` Top-K parity (ASC & DESC, filtered & unfiltered,
         //    plus case-insensitive projection `"searchphrase"`!).
         let preds_ne = [CtColPred::NotEqStr("SearchPhrase".into(), String::new())];
         for (preds, proj) in [
@@ -145874,12 +141861,12 @@ mod tests {
             }
         }
 
-        // 2. Q24 (`ORDER BY EventTime LIMIT 10 WHERE SearchPhrase <> ''`) & Q26
-        //    (`ORDER BY EventTime, SearchPhrase LIMIT 10 WHERE SearchPhrase <> ''`) parity!
+        // 2. (`ORDER BY EventTime LIMIT 10 WHERE query_text <> ''`) &
+        //    (`ORDER BY EventTime, query_text LIMIT 10 WHERE query_text <> ''`) parity!
         let proj_sp = vec!["SearchPhrase".to_string()];
         let proj_both = vec!["EventTime".to_string(), "SearchPhrase".to_string()];
         for desc in [false, true] {
-            // Q24 (projected EventTime to verify exact EventTime ties cleanly)
+            // (projected EventTime to verify exact EventTime ties cleanly)
             let q24_ref = store
                 .read_rows_filtered_topk(
                     "hits_ref",
@@ -145906,7 +141893,7 @@ mod tests {
             let ts_mix: Vec<_> = q24_mix.iter().map(|r| r.get("EventTime").cloned()).collect();
             assert_eq!(ts_mix, ts_ref, "Q24 EventTime Top-K parity failed (desc={desc})");
 
-            // Q26 (deterministic secondary sort on SearchPhrase breaks ALL EventTime ties!)
+            // (deterministic secondary sort on query_text breaks ALL EventTime ties!)
             let specs = vec![
                 ("EventTime".to_string(), desc, None),
                 ("SearchPhrase".to_string(), false, None),
@@ -146533,7 +142520,7 @@ mod tests {
         assert_eq!(proj_lo, 7, "0.06 must be strictly excluded from >= (0.07 - 0.01)");
         assert!(proj_hi >= 10);
 
-        // Part 2: End-to-end ALP Integerized Filter + Q06 `SUM(ep * disc)` + Q01 Multi-Seg & Single-Seg!
+        // Part 2: End-to-end ALP Integerized Filter + `SUM(ep * disc)` + Multi-Seg & Single-Seg!
         let dir = wave_b1_temp_dir("lightyear_l1_alp_q01_q06");
         let store = CustomTableStore::open(&dir).unwrap();
         let make_schema = |name: &str| {
@@ -146668,7 +142655,7 @@ mod tests {
                 "ALP integerized filter IEEE-754 boundary mismatch on {tbl}"
             );
 
-            // 2. Q06 `SUM(l_extendedprice * l_discount)` (BOTH filtered sparse AND unfiltered dense!)
+            // 2. `SUM(l_extendedprice * l_discount)` (BOTH filtered sparse AND unfiltered dense!)
             let q06_expr = CtAggExpr::Mul(
                 Box::new(CtAggExpr::Col("l_extendedprice".into())),
                 Box::new(CtAggExpr::Col("l_discount".into())),
@@ -146711,7 +142698,7 @@ mod tests {
                 "Q06 dense mismatch on {tbl}: got={got_q06_dense} ref={ref_q06_dense}"
             );
 
-            // 3. Q01 grouped fused ALP integerized kernel (multi-seg on `li_alp_clean`,
+            // 3. grouped fused ALP integerized kernel (multi-seg on `li_alp_clean`,
             //    single-seg with exception fallback on `li_alp_exc`!)
             let dp_expr = CtAggExpr::Mul(
                 Box::new(CtAggExpr::Col("l_extendedprice".into())),
@@ -146922,7 +142909,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-405: an older build numbered every write call of a Raft entry from 1. A step it
+    /// an older build numbered every write call of a Raft entry from 1. A step it
     /// persisted, here `(41, 2)`, must cover that entry when the upgraded build re-applies it,
     /// whether the step is in `manifest.json` or only in the table WAL (rows not yet flushed).
     #[test]
@@ -148244,7 +144231,7 @@ mod tests {
                     .unwrap();
             }
 
-            // Test A: Q22-shaped query with LIKE + NOT LIKE + <> '' + MIN(str) + MAX(str) + MIN(int) + COUNT(*) + COUNT(DISTINCT uid)
+            // Test A: -shaped query with LIKE + NOT LIKE + <> '' + MIN(str) + MAX(str) + MIN(int) + COUNT(*) + COUNT(DISTINCT uid)
             let preds = vec![
                 CtColPred::Like {
                     col: "url".into(),
@@ -148352,7 +144339,7 @@ mod tests {
                 );
             }
 
-            // Test B: Include NULL `phrase` group (drop `phrase <> ''`) + Shape E (`Q21` no distinct)
+            // Test B: Include NULL `phrase` group (drop `phrase <> ''`) + Shape E ( no distinct)
             let preds_with_null_group = vec![
                 CtColPred::Like {
                     col: "title".into(),
@@ -148386,7 +144373,7 @@ mod tests {
                 "NULL group key must be preserved!"
             );
 
-            // Shape E (`Q21`): MIN(url), COUNT(*) without COUNT(DISTINCT)
+            // Shape E: MIN(url), COUNT(*) without COUNT(DISTINCT)
             let shape_e_fast = store
                 .aggregate_columnar_fast_multi(
                     "t_q22",
@@ -148599,7 +144586,7 @@ mod tests {
         assert_topk_parity("rank_int", false, false, 3);
         assert_topk_parity("rank_int", false, true, 3);
 
-        // 2. Temporal DateTime ASC & DESC (Q23 exact shape!)
+        // 2. Temporal DateTime ASC & DESC ( exact shape!)
         assert_topk_parity("ev_time", true, false, 10);
         assert_topk_parity("ev_time", true, true, 10);
 
@@ -148652,7 +144639,7 @@ mod tests {
         store.create_table(make_schema("t_mix_1"), false).unwrap();
         store.create_table(make_schema("t_mix_4"), false).unwrap();
 
-        // Case A: 20,000 unique (wid, cip) pairs -> EVERY group has count == 1 (Q32 WatchID tie storm).
+        // Case A: 20,000 unique (wid, cip) pairs -> EVERY group has count == 1 ( item_id tie storm).
         let n_all1 = 20_000usize;
         let per_seg_a = n_all1 / 4;
         let mut a_wid = Vec::with_capacity(n_all1);
@@ -149008,7 +144995,7 @@ mod tests {
             .unwrap();
         assert_agg_rows_parity("sota_q33_zipf_topk_det", &top_4, &top_1, true);
 
-        // 3. Q34 shape: GROUP BY 1, URL ORDER BY count DESC LIMIT 10 (single sort key)
+        // 3. shape: GROUP BY 1, URL ORDER BY count DESC LIMIT 10 (single sort key)
         let q34_keys = [
             CustomGroupKey::ConstInt(1),
             CustomGroupKey::Column("url".into()),
@@ -149156,7 +145143,7 @@ mod tests {
             .unwrap();
 
         let cs = [CustomFastAgg::CountStar];
-        // Q16: (uid, phrase) — full & deterministic Top-K
+        // (uid, phrase) — full & deterministic Top-K
         let q16_f1 = store
             .aggregate_columnar_fast_multi_topk("t1", false, &[], &["uid".into(), "phrase".into()], &cs, None)
             .unwrap()
@@ -149185,7 +145172,7 @@ mod tests {
             .unwrap();
         assert_agg_rows_parity("sota_q16_dict_preagg_topk", &q16_t4, &q16_t1, true);
 
-        // Q18: (uid, EXTRACT(MINUTE FROM ev_time), phrase) — full & deterministic Top-K
+        // (uid, EXTRACT(MINUTE FROM ev_time), phrase) — full & deterministic Top-K
         let q18_keys = [
             CustomGroupKey::Column("uid".into()),
             CustomGroupKey::ExtractMinute("ev_time".into()),
@@ -149458,7 +145445,7 @@ mod tests {
             assert!(d3.check_insert(0, 0), "reset() must clear cached entries");
         }
 
-        // 2. End-to-end 3-segment exact parity for Q04, Q08, Q09, Q13 (both DictStrFdbp & TiledZstdStr)
+        // 2. End-to-end 3-segment exact parity for (both DictStrFdbp & TiledZstdStr)
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_dist_agg_{}_{}",
             std::process::id(),
@@ -149596,7 +145583,7 @@ mod tests {
                 .unwrap();
         }
 
-        // Q04: ungrouped COUNT(DISTINCT uid)
+        // ungrouped COUNT(DISTINCT uid)
         let q04 = store
             .aggregate_columnar_fast_multi(
                 "hits_dist",
@@ -149610,7 +145597,7 @@ mod tests {
         assert_eq!(q04.len(), 1);
         assert_eq!(q04[0].1, vec![JsonValue::Int(exp_q04.len() as i64)]);
 
-        // Q08: GROUP BY grp, COUNT(DISTINCT uid)
+        // GROUP BY grp, COUNT(DISTINCT uid)
         let q08 = store
             .aggregate_columnar_fast_multi(
                 "hits_dist",
@@ -149631,7 +145618,7 @@ mod tests {
             assert_eq!(v, vec![JsonValue::Int(exp_q08[&gk].len() as i64)]);
         }
 
-        // Q09: GROUP BY grp, COUNT(DISTINCT uid), COUNT(*), SUM(val)
+        // GROUP BY grp, COUNT(DISTINCT uid), COUNT(*), SUM(val)
         let q09 = store
             .aggregate_columnar_fast_multi(
                 "hits_dist",
@@ -149658,7 +145645,7 @@ mod tests {
             assert_eq!(v[2], JsonValue::Int(exp_q09_sum[&gk] as i64));
         }
 
-        // Q13 (DictStrFdbp & TiledZstdStr): WHERE phrase <> '' GROUP BY phrase COUNT(DISTINCT uid)
+        // (DictStrFdbp & TiledZstdStr): WHERE phrase <> '' GROUP BY phrase COUNT(DISTINCT uid)
         for (col, exp) in [
             ("phrase_dict", &exp_q13_dict),
             ("phrase_tiled", &exp_q13_tiled),
@@ -149894,7 +145881,7 @@ mod tests {
             .expect("Q05 cold header-only path must succeed");
         assert_eq!(r_cold[0].1, vec![JsonValue::Int(expected.len() as i64)]);
 
-        // Populate `block_cache` by running a filtered scan, then re-run unfiltered Q05 to test
+        // Populate `block_cache` by running a filtered scan, then re-run unfiltered to test
         // warm `block_cache` header-only dict scan!
         let _ = store_cold
             .aggregate_columnar_fast_multi(
@@ -149958,7 +145945,7 @@ mod tests {
             let mut u_fdbp_has_null = false;
 
             for i in 0..n {
-                // Sorted `CounterID` runs to exercise register run-length batching!
+                // Sorted `tenant_id` runs to exercise register run-length batching!
                 let cid = (i / 250) as i64;
                 let cid_null = seg_idx == 2 && i % 43 == 7;
                 if cid_null {
@@ -150141,7 +146128,7 @@ mod tests {
             }
         }
 
-        // 3. `DictStrFdbp` multi-byte UTF-8 with NULLs in both CounterID & URL
+        // 3. `DictStrFdbp` multi-byte UTF-8 with NULLs in both tenant_id & URL
         let preds_f = [CtColPred::NotEqStr("url_fdbp_utf8".into(), String::new())];
         let rf = store
             .aggregate_columnar_fast_multi(
@@ -150259,7 +146246,7 @@ mod tests {
                 }
 
                 // `ref_fdbp`: 5,000 distinct URLs (< n/2 -> guaranteed `COL_ENC_DICT_STR_FDBP`!)
-                // Exercises BOTH `Q28` per-dict frequency memo AND `CompiledRegexpReplace::dict_memo` (>4096)!
+                // Exercises BOTH per-dict frequency memo AND `CompiledRegexpReplace::dict_memo` (>4096)!
                 if i % 601 == 7 {
                     set_null(&mut r_fdbp_nbm, i);
                     set_null(&mut all_fdbp_nbm, g);
@@ -150340,7 +146327,7 @@ mod tests {
             rows
         };
 
-        // Q28 parity on BOTH `ref_tiled` (>12k domains, zero tile pinning) AND `ref_fdbp` (dict freq memo)!
+        // parity on BOTH `ref_tiled` (>12k domains, zero tile pinning) AND `ref_fdbp` (dict freq memo)!
         for col in ["ref_tiled", "ref_fdbp"] {
             let preds = [CtColPred::NotEqStr(col.into(), String::new())];
             let gkeys = [CustomGroupKey::RegexpReplace {
@@ -150353,12 +146340,12 @@ mod tests {
                 CustomFastAgg::CountStar,
                 CustomFastAgg::MinCol(col.into()),
             ];
-            let before = q28_radix_execution_count();
+            let before = derived_str_radix_execution_count();
             let r4 = store
                 .aggregate_columnar_fast_keys_topk("t4", false, &preds, &gkeys, &aggs, None)
                 .unwrap()
                 .expect("Q28 owned radix must run on t4");
-            let after = q28_radix_execution_count();
+            let after = derived_str_radix_execution_count();
             assert!(after > before, "Q28 radix counter must advance for col={col}");
             let r1 = store
                 .aggregate_columnar_fast_keys_topk("t1", false, &preds, &gkeys, &aggs, None)
@@ -150713,7 +146700,7 @@ fn tra283_catalog_files(data_dir: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-/// TRA-283 (c): after `store`'s catalog records were folded while other work ran, the folded
+/// (c): after `store`'s catalog records were folded while other work ran, the folded
 /// files reopen with the tables, schemas and flushed sequences `store` held, and with the same
 /// ones as a control catalog that a full checkpoint (`persist_catalog_locked`) wrote from
 /// `store`'s in-memory tables, as the checkpoint did before the fold existed.
@@ -150753,7 +146740,7 @@ fn tra283_reopen_matches_full_checkpoint(store: Arc<CustomTableStore>, dir: &Pat
     assert_eq!(reopened, full, "reopen after the fold must match a full checkpoint");
 }
 
-/// TRA-283: a catalog checkpoint that comes due (more than 64 pending records, from CREATE and
+/// a catalog checkpoint that comes due (more than 64 pending records, from CREATE and
 /// DROP of one name) while OPTIMIZE of another table is paused mid-build completes, and
 /// `catalog.json` changes, before that OPTIMIZE ends. The checkpoint used to take the
 /// whole-store write lock, which waits for the OPTIMIZE's lease and queues every lookup behind
@@ -150821,11 +146808,11 @@ fn tra283_catalog_checkpoint_runs_while_optimize_is_paused() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// TRA-283: as [`tra283_catalog_checkpoint_runs_while_optimize_is_paused`], with a join scan of
+/// as [`tra283_catalog_checkpoint_runs_while_optimize_is_paused`], with a join scan of
 /// `big` paused inside its callback, holding its pin, instead of an OPTIMIZE. The checkpoint
 /// that comes due completes, and `catalog.json` changes, before the scan ends; the folded files
 /// then reopen with the tables, schemas and flushed sequences of a full checkpoint written from
-/// memory. `tests/tra283.rs` runs the same scenario through the public API only. Each wait has
+/// memory. `tests/custom_table_concurrent_wal_recovery.rs` runs the same scenario through the public API only. Each wait has
 /// a 30 s hang guard only; nothing is timed.
 #[cfg(test)]
 #[test]
@@ -150909,7 +146896,7 @@ fn tra283_catalog_checkpoint_runs_while_scan_is_paused() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// TRA-283: folding the pending catalog records (CREATE, ALTER, RENAME, DROP then CREATE of
+/// folding the pending catalog records (CREATE, ALTER, RENAME, DROP then CREATE of
 /// the same name, TRUNCATE) gives the catalog entries that replaying them at open gives, in
 /// plaintext and under a TDE master key, publishes the last record's sequence and removes
 /// every record. The store reopens with the same tables either way.
@@ -151012,7 +146999,7 @@ fn tra283_fold_crash_child() {
     panic!("the armed crash point was not reached");
 }
 
-/// TRA-283: a crash after a fold published `catalog.json` and before it removed the folded
+/// a crash after a fold published `catalog.json` and before it removed the folded
 /// records loses nothing: every record left behind is at or below the published sequence, so
 /// open skips it (no DROP, RENAME or CREATE is applied a second time, and no rename's file
 /// moves are redone), the tables reopen as before the fold, and the next fold removes the
@@ -151093,7 +147080,7 @@ fn tra283_crash_between_fold_publish_and_record_removal_loses_nothing() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// TRA-283: while a RENAME whose file moves did not finish holds a table unavailable, no
+/// while a RENAME whose file moves did not finish holds a table unavailable, no
 /// fold runs and the rename's record stays pending, including when the hold appears while
 /// the fold waits for the DDL gate (a RENAME places it under that gate). Once the hold is
 /// gone, the fold runs.
@@ -153365,7 +149352,7 @@ mod scan_perf_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ---------------------------------------------------------------- dense SUM run path (Q15-P2)
+    // ---------------------------------------------------------------- dense SUM run path ( -P2)
 
     #[test]
     fn dense_sum_contiguous_run_bit_identical_to_row_path() {
@@ -156982,7 +152969,7 @@ mod maintenance_io_concurrency_tests {
 
         // Verify raw `.ctseg` encoding tags on disk:
         // - nf_flush uses COL_ENC_JSON_LINES_NF for container/mixed/extra columns containing specials
-        // - nf_finite_only uses ZERO COL_ENC_JSON_LINES_NF blocks (100% unchanged format)
+        // - nf_finite_only uses zero COL_ENC_JSON_LINES_NF blocks (100% unchanged format)
         {
             let kr = store.key_ring_clone();
             let check_tags = |tbl: &str| -> HashMap<String, u8> {
@@ -157602,7 +153589,7 @@ mod maintenance_io_concurrency_tests {
             )
             .unwrap();
 
-        // Populate `rmt_nf64` with NaN (v1 + v2), +Inf, -Inf, and NULL.
+        // Populate `rmt_nf64` with NaN, +Inf, -Inf, and NULL.
         store
             .insert_rows(
                 "rmt_nf64",
@@ -157764,7 +153751,7 @@ mod maintenance_io_concurrency_tests {
             "after DELETE NaN",
         );
 
-        // RMT DELETE targeting ONLY +Inf on `rmt_f64` must leave NaN (v2) and -Inf intact.
+        // RMT DELETE targeting ONLY +Inf on `rmt_f64` must leave NaN and -Inf intact.
         let deleted_pos_inf = store
             .delete_where("rmt_f64", |row| {
                 matches!(row.get("x"), Some(JsonValue::Float(f)) if *f == f64::INFINITY)
@@ -158713,7 +154700,7 @@ mod ctseg_cts1_stats_and_bloom_tests {
             g.segments.iter().map(|s| s.path.clone()).collect()
         };
 
-        // 1. Q19-style 64-bit > 2^53 lookup (`EqStr` as emitted by SQL executor):
+        // 1. -style 64-bit > 2^53 lookup (`EqStr` as emitted by SQL executor):
         let rows_64 = store
             .read_rows_filtered(
                 "hits_bloom",
@@ -159461,7 +155448,7 @@ mod fdbp_storage_compact_tests {
         );
         store.create_table(schema, false).unwrap();
 
-        // 5 outer tiles (5 * 32,768 = 163,840 rows), ordered by `id` (NOT `ts`, matching Q23!):
+        // 5 outer tiles (5 * 32,768 = 163,840 rows), ordered by `id` (NOT `ts`, matching):
         // - Tile 0 (rows 0..32768): lowest timestamps, >95% unique URLs, NO "%needle%" match
         // - Tile 1 (rows 32768..65536): mid timestamps, >95% unique URLs
         // - Tile 2 (rows 65536..98304): ALL non-null empty strings `""`!
@@ -159553,7 +155540,7 @@ mod fdbp_storage_compact_tests {
                 full_map[&url_cid][0]
             );
 
-            // Part A: Exact Q23 cold multi-batch sparse-read reproduction with `keep_col_ids`.
+            // Part A: Exact cold multi-batch sparse-read reproduction with `keep_col_ids`.
             // Batch 1 touches ONLY tile 0 (< 75% tiles -> sparse block), Batch 2 touches tile 4,
             // Batch 3 touches all-empty non-null tile 2!
             let preds_like = [CtColPred::Like {
@@ -159671,7 +155658,7 @@ mod fdbp_storage_compact_tests {
             );
         }
 
-        // End-to-end cold AND warm `read_rows_filtered_topk` (`Q23` exact shape!).
+        // End-to-end cold AND warm `read_rows_filtered_topk` ( exact shape!).
         let preds_like = [CtColPred::Like {
             col: "url".into(),
             pattern: "%needle%".into(),
@@ -159895,8 +155882,8 @@ mod fdbp_storage_compact_tests {
             );
         }
 
-        // 4. Q05 (`COUNT(DISTINCT phrase)`) cold -> populates `Arc<DictStrFdbpHeader>` cache ->
-        //    hot Q05 hits `parsed_shards` with 0 raw block loads and exact distinct count!
+        // 4. (`COUNT(DISTINCT phrase)`) cold -> populates `Arc<DictStrFdbpHeader>` cache ->
+        //    hot hits `parsed_shards` with 0 raw block loads and exact distinct count!
         store.block_cache.clear();
         let before = store.block_cache_stats_detailed();
         let aggs = vec![CustomFastAgg::CountDistinctCol("phrase".into())];
@@ -160023,8 +156010,8 @@ mod fdbp_storage_compact_tests {
 
     #[test]
     fn test_v2_superblocks_partial_pread_like_and_legacy_v2_compat() {
-        // Part A: Multi-segment V2_SUPERBLOCKS cold partial-pread LIKE / NOT LIKE (Q20) &
-        // Wave Top-K (Q23) brute-force parity + observability verification.
+        // Part A: Multi-segment V2_SUPERBLOCKS cold partial-pread LIKE / NOT LIKE &
+        // Wave Top-K brute-force parity + observability verification.
         let dir = std::env::temp_dir().join(format!(
             "tdb_v2_sb_{}_{}",
             std::process::id(),
@@ -160149,7 +156136,7 @@ mod fdbp_storage_compact_tests {
             assert_eq!(scanned_entries, hdr.dict_len());
         }
 
-        // Cold Q20 positive LIKE, zero-match LIKE, NOT LIKE, and ILIKE parity!
+        // Cold positive LIKE, zero-match LIKE, NOT LIKE, and ILIKE parity!
         let run_count_star = |preds: &[CtColPred]| -> u64 {
             let res = store
                 .aggregate_columnar_fast_multi(
@@ -160214,7 +156201,7 @@ mod fdbp_storage_compact_tests {
         }];
         assert_eq!(run_count_star(&ci_pred), exp_pos, "Q20 ILIKE count mismatch");
 
-        // Cold Q23 Wave Top-K (`WHERE url LIKE '%needle-alpha%' ORDER BY ts ASC LIMIT 10`)!
+        // Cold Wave Top-K (`WHERE url LIKE '%needle-alpha%' ORDER BY ts ASC LIMIT 10`)!
         store.clear_block_cache();
         let before_rows = V2_SUPERBLOCK_LIKE_ROWS_HITS.load(AtomicOrdering::Relaxed);
         let top_rows = store
@@ -160384,7 +156371,7 @@ mod fdbp_storage_compact_tests {
 
             // 1. Cold `AVG(length(url))` (`AvgByteLen`) + `COUNT(*)`
             store.clear_block_cache();
-            let before_hits = V2_CHAR_LENS_Q27_COLD_HITS.load(AtomicOrdering::Relaxed);
+            let before_hits = V2_CHAR_LENS_COLD_HITS.load(AtomicOrdering::Relaxed);
             let got_byte = store
                 .aggregate_columnar_fast_multi_topk_with_having(
                     "q27_lens",
@@ -160401,7 +156388,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap()
                 .expect("Q27 cold byte-len fast path must execute");
             assert!(
-                V2_CHAR_LENS_Q27_COLD_HITS.load(AtomicOrdering::Relaxed) > before_hits,
+                V2_CHAR_LENS_COLD_HITS.load(AtomicOrdering::Relaxed) > before_hits,
                 "cold V2_CHAR_LENS Q27 fast path must fire for AvgByteLen (with_utf8={with_utf8})"
             );
 
@@ -160431,7 +156418,7 @@ mod fdbp_storage_compact_tests {
 
             // 2. Cold `AVG(char_length(url))` (`AvgCharLen`) + `COUNT(*)`
             store.clear_block_cache();
-            let before_char_hits = V2_CHAR_LENS_Q27_COLD_HITS.load(AtomicOrdering::Relaxed);
+            let before_char_hits = V2_CHAR_LENS_COLD_HITS.load(AtomicOrdering::Relaxed);
             let got_char = store
                 .aggregate_columnar_fast_multi_topk_with_having(
                     "q27_lens",
@@ -160448,7 +156435,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap()
                 .expect("Q27 cold char-len fast path must execute");
             assert!(
-                V2_CHAR_LENS_Q27_COLD_HITS.load(AtomicOrdering::Relaxed) > before_char_hits,
+                V2_CHAR_LENS_COLD_HITS.load(AtomicOrdering::Relaxed) > before_char_hits,
                 "cold V2_CHAR_LENS Q27 fast path must fire for AvgCharLen (with_utf8={with_utf8})"
             );
             for (ks, vs) in got_char {
@@ -160522,7 +156509,7 @@ mod fdbp_storage_compact_tests {
                     urls.push(u.clone());
                 }
             }
-            // 5. Empty strings (100/seg -> total 800, rank #2 overall, excluded in Q12)
+            // 5. Empty strings (100/seg -> total 800, rank #2 overall, excluded in)
             for _ in 0..100 {
                 urls.push(String::new());
             }
@@ -160556,7 +156543,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap();
         }
 
-        // Q33: GROUP BY url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
+        // GROUP BY url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
         let tk_q33 = CtAggTopK {
             limit: 10,
             order_by: vec![
@@ -160572,7 +156559,7 @@ mod fdbp_storage_compact_tests {
                 },
             ],
         };
-        let before = ct_topk_exact::Q33_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
+        let before = columnar_topk::STR_TOPK_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
         let got_q33 = store
             .aggregate_columnar_fast_multi_topk(
                 "q33_urls",
@@ -160585,7 +156572,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("Q33 fast path must run");
         assert!(
-            ct_topk_exact::Q33_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
+            columnar_topk::STR_TOPK_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
             "Q33 Pigeonhole fast path must fire"
         );
         let mut exp_q33: Vec<(String, i64)> = oracle_all.into_iter().collect();
@@ -160599,8 +156586,8 @@ mod fdbp_storage_compact_tests {
         assert_eq!(got_q33_pairs[0].0, "https://spiky-winner.example.org/burst");
         assert_eq!(got_q33_pairs[0].1, 907);
 
-        // Q12: WHERE url <> '' GROUP BY url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
-        let before_q12 = ct_topk_exact::Q33_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
+        // WHERE url <> '' GROUP BY url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
+        let before_q12 = columnar_topk::STR_TOPK_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
         let got_q12 = store
             .aggregate_columnar_fast_multi_topk(
                 "q33_urls",
@@ -160613,7 +156600,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("Q12 fast path must run");
         assert!(
-            ct_topk_exact::Q33_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed) > before_q12,
+            columnar_topk::STR_TOPK_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed) > before_q12,
             "Q12 Pigeonhole fast path must fire"
         );
         let mut exp_q12: Vec<(String, i64)> = oracle_ne.iter().map(|(k, &v)| (k.clone(), v)).collect();
@@ -160625,7 +156612,7 @@ mod fdbp_storage_compact_tests {
             .collect();
         assert_eq!(got_q12_pairs, exp_q12, "Q12 exactness");
 
-        // Q34: GROUP BY 1, url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
+        // GROUP BY 1, url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
         let tk_q34 = CtAggTopK {
             limit: 10,
             order_by: vec![
@@ -160685,7 +156672,7 @@ mod fdbp_storage_compact_tests {
         );
         store.create_table(schema.clone(), false).unwrap();
 
-        // Table A: 100% unique (watch_id, client_ip) pairs -> count == 1 for every key (Q32!)
+        // Table A: 100% unique (watch_id, client_ip) pairs -> count == 1 for every key
         let mut all_unique_rows: HashSet<(i64, i64)> = HashSet::new();
         let mut wid = 1_000_000_000i64;
         for seg_i in 0..6usize {
@@ -160757,7 +156744,7 @@ mod fdbp_storage_compact_tests {
                 InlineAggKind::AvgInt(1),
             ];
             let total_rows: u64 = active_segs.iter().map(|s| s.row_count).sum();
-            ct_topk_exact::execute_high_card_u128_topk_2pass_bloom_with_config(
+            columnar_topk::execute_high_card_u128_topk_2pass_bloom_with_config(
                 &active_segs,
                 &guard.schema,
                 &pred_plan,
@@ -160778,12 +156765,12 @@ mod fdbp_storage_compact_tests {
             .map(|(rows, _)| rows)
         };
 
-        // Case A (Q32 unfiltered, 100% unique): short-circuit MUST fire!
-        let before = ct_topk_exact::Q32_COUNT1_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
+        // Case A ( unfiltered, 100% unique): short-circuit MUST fire!
+        let before = columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
         let got_a = run_bloom("q32_hits", &[], &tk_count_only)
             .expect("Q32 2-pass bloom short-circuit must succeed");
         assert!(
-            ct_topk_exact::Q32_COUNT1_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed) > before,
+            columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed) > before,
             "Q32 count==1 short-circuit must fire on 100% unique keys"
         );
         assert_eq!(got_a.len(), 10);
@@ -160813,7 +156800,7 @@ mod fdbp_storage_compact_tests {
                 },
             ],
         };
-        let before_tie = ct_topk_exact::Q32_COUNT1_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
+        let before_tie = columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
         assert!(
             run_bloom("q32_hits", &[], &tk_tie).is_none(),
             "2-pass bloom must decline short-circuit and defer when secondary tie-breaker is present on 100% unique keys"
@@ -160830,7 +156817,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("tie-breaker query must succeed");
         assert_eq!(
-            ct_topk_exact::Q32_COUNT1_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed),
+            columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed),
             before_tie,
             "short-circuit must NOT fire when secondary tie-breaker is present"
         );
@@ -160900,7 +156887,7 @@ mod fdbp_storage_compact_tests {
                 )
                 .unwrap();
         }
-        let before_b = ct_topk_exact::Q32_COUNT1_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
+        let before_b = columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
         let got_b = run_bloom(
             "q31_mixed",
             &[CtColPred::NotEqStr("phrase".into(), String::new())],
@@ -160908,7 +156895,7 @@ mod fdbp_storage_compact_tests {
         )
         .expect("Q31 mixed 2-pass bloom short-circuit must succeed");
         assert!(
-            ct_topk_exact::Q32_COUNT1_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed) > before_b,
+            columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed) > before_b,
             "Q31 mixed (<K dups) count==1 tail-fill short-circuit must fire"
         );
         assert_eq!(got_b.len(), 10);
@@ -161142,7 +157129,7 @@ mod fdbp_storage_compact_tests {
                     CtAggOrderKey { is_group_key: true, index: 0, desc: false },
                 ],
             };
-            let before_16 = ct_radix_agg::Q16_Q18_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed);
+            let before_16 = columnar_radix_agg::EMPTY_STR_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed);
             let got_16 = store
                 .aggregate_columnar_fast_multi_topk(
                     "q16_q18_hits",
@@ -161155,7 +157142,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap()
                 .expect("Q16 fast path must execute");
             assert!(
-                ct_radix_agg::Q16_Q18_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed) > before_16,
+                columnar_radix_agg::EMPTY_STR_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed) > before_16,
                 "Q16 Lane-0 Pigeonhole filter must fire (heavy={include_heavy_non_empty})"
             );
             let mut exp_16: Vec<((i64, Option<String>), i64)> = oracle_q16.into_iter().collect();
@@ -161178,7 +157165,7 @@ mod fdbp_storage_compact_tests {
                     CtAggOrderKey { is_group_key: true, index: 1, desc: false },
                 ],
             };
-            let before_18 = ct_radix_agg::Q16_Q18_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed);
+            let before_18 = columnar_radix_agg::EMPTY_STR_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed);
             let got_18 = store
                 .aggregate_columnar_fast_keys_topk(
                     "q16_q18_hits",
@@ -161195,7 +157182,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap()
                 .expect("Q18 fast path must execute");
             assert!(
-                ct_radix_agg::Q16_Q18_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed) > before_18,
+                columnar_radix_agg::EMPTY_STR_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed) > before_18,
                 "Q18 Lane-0 Pigeonhole filter must fire (heavy={include_heavy_non_empty})"
             );
             type Q18NormRow = ((i64, i64, Option<String>), i64);
@@ -161309,7 +157296,7 @@ mod fdbp_storage_compact_tests {
                 CtAggOrderKey { is_group_key: true, index: 0, desc: false },
             ],
         };
-        let before = ct_topk_exact::Q33_MIXED_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
+        let before = columnar_topk::STR_TOPK_MIXED_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
         let got = store
             .aggregate_columnar_fast_multi_topk(
                 "q33_mixed",
@@ -161322,7 +157309,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("mixed Q33 fast path must run");
         assert!(
-            ct_topk_exact::Q33_MIXED_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
+            columnar_topk::STR_TOPK_MIXED_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
             "mixed FDBP+TiledZstdStr Pigeonhole fast path must fire"
         );
         let mut exp: Vec<(String, i64)> = oracle.into_iter().collect();
@@ -161439,7 +157426,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap();
         }
 
-        // Test Q18 shape: (user_id, extract(minute FROM ev_ts), phrase)
+        // Test shape: (user_id, extract(minute FROM ev_ts), phrase)
         let gkeys = [
             CustomGroupKey::Column("user_id".into()),
             CustomGroupKey::ExtractMinute("ev_ts".into()),
@@ -161454,7 +157441,7 @@ mod fdbp_storage_compact_tests {
                 CtAggOrderKey { is_group_key: true, index: 2, desc: false },
             ],
         };
-        let before = ct_radix_agg::Q18_K0_CMS_PREFILTER_HITS.load(AtomicOrdering::Relaxed);
+        let before = columnar_radix_agg::MULTI_KEY_CMS_PREFILTER_HITS.load(AtomicOrdering::Relaxed);
         let got = store
             .aggregate_columnar_fast_keys_topk(
                 "q18_cms",
@@ -161467,7 +157454,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("Q18 k0 CMS pre-filter must run");
         assert!(
-            ct_radix_agg::Q18_K0_CMS_PREFILTER_HITS.load(AtomicOrdering::Relaxed) > before,
+            columnar_radix_agg::MULTI_KEY_CMS_PREFILTER_HITS.load(AtomicOrdering::Relaxed) > before,
             "Q18 k0 CMS pre-filter must fire!"
         );
 
@@ -161730,7 +157717,7 @@ mod fdbp_storage_compact_tests {
             }],
         };
 
-        let before = ct_topk_exact::Q28_PREFIX_JUMP_SKIPPED_ENTRIES.load(AtomicOrdering::Relaxed);
+        let before = columnar_topk::DICT_PREFIX_JUMP_SKIPPED_ENTRIES.load(AtomicOrdering::Relaxed);
         let mut got = store
             .aggregate_columnar_fast_keys_topk_with_having(
                 "q28_nl",
@@ -161744,7 +157731,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("Q28 fast path must run");
         let skipped =
-            ct_topk_exact::Q28_PREFIX_JUMP_SKIPPED_ENTRIES.load(AtomicOrdering::Relaxed) - before;
+            columnar_topk::DICT_PREFIX_JUMP_SKIPPED_ENTRIES.load(AtomicOrdering::Relaxed) - before;
         // Must jump cleanly around the 2 embedded newline entries (skipping > 4,500 entries total)!
         assert!(
             skipped >= 4_500,
@@ -161868,7 +157855,7 @@ mod fdbp_storage_compact_tests {
                 },
             ],
         };
-        let before = ct_topk_exact::Q33_FDBP_FIRST_CMS_EXECUTIONS.load(AtomicOrdering::Relaxed);
+        let before = columnar_topk::STR_TOPK_FDBP_FIRST_CMS_EXECUTIONS.load(AtomicOrdering::Relaxed);
         let got = store
             .aggregate_columnar_fast_multi_topk(
                 "q33_cms",
@@ -161881,8 +157868,8 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("Q33 FDBP-First CMS must execute");
         assert!(
-            ct_topk_exact::Q33_FDBP_FIRST_CMS_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
-            "Q33_FDBP_FIRST_CMS_EXECUTIONS must increment on mixed FDBP + TiledZstdStr!"
+            columnar_topk::STR_TOPK_FDBP_FIRST_CMS_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
+            "STR_TOPK_FDBP_FIRST_CMS_EXECUTIONS must increment on mixed FDBP + TiledZstdStr!"
         );
 
         let mut exp: Vec<(String, u64)> = oracle.into_iter().collect();
@@ -162031,13 +158018,13 @@ mod fdbp_storage_compact_tests {
             ],
         };
 
-        let before = Q09_NON_DIST_TOPK_EXECUTIONS.load(AtomicOrdering::Relaxed);
+        let before = INT_NON_DIST_TOPK_EXECUTIONS.load(AtomicOrdering::Relaxed);
         let got = store
             .aggregate_columnar_fast_multi_topk("q09_t", false, &[], &["region_id".into()], &aggs, Some(&tk))
             .unwrap()
             .expect("Q09 fast path must run");
         assert!(
-            Q09_NON_DIST_TOPK_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
+            INT_NON_DIST_TOPK_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
             "Q09 two-phase non-distinct-order-key path must fire!"
         );
 
@@ -162162,7 +158149,7 @@ mod fdbp_storage_compact_tests {
                 CtAggOrderKey { is_group_key: true, index: 1, desc: false },
             ],
         };
-        let before = ct_sota_accel::Q14_HEADER_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed);
+        let before = columnar_accel::INT_STR_HEADER_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed);
         let got = store
             .aggregate_columnar_fast_multi_topk(
                 "q14_t",
@@ -162175,7 +158162,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("Q14 fast path must run");
         assert!(
-            ct_sota_accel::Q14_HEADER_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed) > before,
+            columnar_accel::INT_STR_HEADER_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed) > before,
             "Q14 header pigeonhole must fire!"
         );
 
@@ -162241,12 +158228,12 @@ mod fdbp_storage_compact_tests {
             store.flush_table("t_repl_guard").unwrap();
         }
         let aggs = vec![CustomFastAgg::CountStar, CustomFastAgg::SumCol("k".into())];
-        let hits0 = ct_sota_fast_path_hits();
+        let hits0 = columnar_accel_hits();
         let direct = store
             .aggregate_columnar_fast_multi("t_repl_guard", false, &[], &[], &aggs)
             .unwrap()
             .unwrap();
-        let hits1 = ct_sota_fast_path_hits();
+        let hits1 = columnar_accel_hits();
         assert!(
             hits1 > hits0,
             "CTS1 fast path must engage outside replicated apply"
@@ -162260,7 +158247,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(
-                ct_sota_fast_path_hits(),
+                columnar_accel_hits(),
                 hits1,
                 "SOTA fast paths must stand down under ReplicatedApplyGuard + ApplyLevelScope(1)"
             );
@@ -162574,6 +158561,394 @@ mod fdbp_storage_compact_tests {
         assert!(
             validate_enum_value_for_type("v", &v_map_enum_int, &JsonValue::Object(ok_map)).is_ok()
         );
+    }
+
+    #[test]
+    fn enum_validation_skips_non_enum_types_and_preserves_nested_checks() {
+        let dir = fdbp_tmp_dir("enum_validate_fastpath");
+        let store = CustomTableStore::open(&dir).unwrap();
+
+        let map_str_str = CustomColType::Map(
+            Box::new(CustomColType::String),
+            Box::new(CustomColType::String),
+        );
+        let e8_a = CustomColType::Enum8(vec![("a".into(), 1)]);
+        let e8_ab = CustomColType::Enum8(vec![("a".into(), 1), ("b".into(), 2)]);
+        let e16_xy = CustomColType::Enum16(vec![("x".into(), 10), ("y".into(), 20)]);
+        let map_str_enum = CustomColType::Map(
+            Box::new(CustomColType::String),
+            Box::new(e8_a.clone()),
+        );
+        let map_enum_str = CustomColType::Map(
+            Box::new(e8_a.clone()),
+            Box::new(CustomColType::String),
+        );
+        let arr_enum = CustomColType::Array(Box::new(e8_ab.clone()));
+        let tup_str_enum = CustomColType::Tuple(vec![CustomColType::String, e16_xy.clone()]);
+        let tup_map_enum = CustomColType::Tuple(vec![map_str_str.clone(), e16_xy.clone()]);
+        let nullable_enum = CustomColType::Nullable(Box::new(e8_a.clone()));
+        let lc_enum = CustomColType::LowCardinality(Box::new(e8_a.clone()));
+        let arr_map_enum = CustomColType::Array(Box::new(map_str_enum.clone()));
+
+        assert!(!col_type_contains_enum(&map_str_str));
+        assert!(!col_type_contains_enum(&CustomColType::Array(Box::new(
+            map_str_str.clone()
+        ))));
+        assert!(!col_type_contains_enum(&CustomColType::Tuple(vec![
+            CustomColType::String,
+            map_str_str.clone(),
+        ])));
+        assert!(!col_type_contains_enum(&CustomColType::Nullable(Box::new(
+            map_str_str.clone()
+        ))));
+        assert!(col_type_contains_enum(&map_str_enum));
+        assert!(col_type_contains_enum(&map_enum_str));
+        assert!(col_type_contains_enum(&arr_enum));
+        assert!(col_type_contains_enum(&tup_str_enum));
+        assert!(col_type_contains_enum(&nullable_enum));
+        assert!(col_type_contains_enum(&lc_enum));
+        assert!(col_type_contains_enum(&arr_map_enum));
+
+        // 1. Inserting JSON rows with 30 keys into Map(String, String) makes 0 inner calls.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t_map_str_str",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("attrs", map_str_str.clone()),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        let make_30_key_map = |val: &str| {
+            let mut m = BTreeMap::new();
+            for i in 0..30 {
+                m.insert(format!("k{i:02}"), JsonValue::String(val.into()));
+            }
+            JsonValue::Object(m)
+        };
+        let rows: Vec<CustomRow> = (1..=3)
+            .map(|id| {
+                CustomRow::from([
+                    ("id".into(), JsonValue::Int(id)),
+                    ("attrs".into(), make_30_key_map("v")),
+                ])
+            })
+            .collect();
+        reset_enum_validate_inner_calls();
+        assert_eq!(store.insert_rows("t_map_str_str", rows).unwrap(), 3);
+        assert_eq!(
+            enum_validate_inner_calls(),
+            0,
+            "Map(String, String) inserts must skip the recursive enum validator"
+        );
+
+        // Non-enum composites directly also make 0 inner calls.
+        let arr_str = CustomColType::Array(Box::new(CustomColType::String));
+        let tup_plain = CustomColType::Tuple(vec![CustomColType::String, CustomColType::Int64]);
+        reset_enum_validate_inner_calls();
+        validate_enum_value_for_type(
+            "a",
+            &arr_str,
+            &JsonValue::Array(vec![JsonValue::String("x".into()); 10]),
+        )
+        .unwrap();
+        validate_enum_value_for_type(
+            "t",
+            &tup_plain,
+            &JsonValue::Array(vec![JsonValue::String("x".into()), JsonValue::Int(1)]),
+        )
+        .unwrap();
+        assert_eq!(enum_validate_inner_calls(), 0);
+
+        // 2. Map(String, Enum8(a = 1)) checks values only (skips String keys) and rejects invalid values.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t_map_str_enum",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("m", map_str_enum.clone()),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        reset_enum_validate_inner_calls();
+        store
+            .insert_rows(
+                "t_map_str_enum",
+                vec![CustomRow::from([
+                    ("id".into(), JsonValue::Int(1)),
+                    ("m".into(), make_30_key_map("a")),
+                ])],
+            )
+            .unwrap();
+        assert_eq!(
+            enum_validate_inner_calls(),
+            31,
+            "Map(String, Enum8) with 30 entries must visit Map once + 30 values (not 30 String keys)"
+        );
+        let mut bad_val_map = BTreeMap::new();
+        bad_val_map.insert("k00".into(), JsonValue::String("a".into()));
+        bad_val_map.insert("k01".into(), JsonValue::String("not_declared".into()));
+        assert!(
+            store
+                .insert_rows(
+                    "t_map_str_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(2)),
+                        ("m".into(), JsonValue::Object(bad_val_map)),
+                    ])],
+                )
+                .is_err(),
+            "wrong enum value in Map(String, Enum8) must be refused"
+        );
+
+        // 3. Map(Enum8(a = 1), String) checks keys only (skips String values) and rejects invalid keys.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t_map_enum_str",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("m", map_enum_str.clone()),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        let mut ok_key_map = BTreeMap::new();
+        ok_key_map.insert("a".into(), JsonValue::String("arbitrary_string".into()));
+        reset_enum_validate_inner_calls();
+        store
+            .insert_rows(
+                "t_map_enum_str",
+                vec![CustomRow::from([
+                    ("id".into(), JsonValue::Int(1)),
+                    ("m".into(), JsonValue::Object(ok_key_map)),
+                ])],
+            )
+            .unwrap();
+        assert_eq!(
+            enum_validate_inner_calls(),
+            2,
+            "Map(Enum8, String) with 1 entry must visit Map once + 1 Enum8 key (not String value)"
+        );
+        let mut bad_key_map = BTreeMap::new();
+        bad_key_map.insert("not_declared".into(), JsonValue::String("ok".into()));
+        assert!(
+            store
+                .insert_rows(
+                    "t_map_enum_str",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(2)),
+                        ("m".into(), JsonValue::Object(bad_key_map)),
+                    ])],
+                )
+                .is_err(),
+            "wrong enum key in Map(Enum8, String) must be refused"
+        );
+
+        // 4. Array(Enum8(a = 1, b = 2)) accepts declared values and refuses wrong values.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t_arr_enum",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("arr", arr_enum.clone()),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        assert!(
+            store
+                .insert_rows(
+                    "t_arr_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        (
+                            "arr".into(),
+                            JsonValue::Array(vec![
+                                JsonValue::String("a".into()),
+                                JsonValue::String("b".into()),
+                            ]),
+                        ),
+                    ])],
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .insert_rows(
+                    "t_arr_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(2)),
+                        (
+                            "arr".into(),
+                            JsonValue::Array(vec![
+                                JsonValue::String("a".into()),
+                                JsonValue::String("wrong".into()),
+                            ]),
+                        ),
+                    ])],
+                )
+                .is_err(),
+            "wrong enum value in Array(Enum8) must be refused"
+        );
+
+        // 5. Tuple(String, Enum16(x = 10, y = 20)) skips non-enum elements and refuses wrong enum values.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t_tup_enum",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("tup", tup_str_enum.clone()),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        reset_enum_validate_inner_calls();
+        store
+            .insert_rows(
+                "t_tup_enum",
+                vec![CustomRow::from([
+                    ("id".into(), JsonValue::Int(1)),
+                    (
+                        "tup".into(),
+                        JsonValue::Array(vec![
+                            JsonValue::String("any_label".into()),
+                            JsonValue::String("x".into()),
+                        ]),
+                    ),
+                ])],
+            )
+            .unwrap();
+        assert_eq!(
+            enum_validate_inner_calls(),
+            2,
+            "Tuple(String, Enum16) must skip String element and only validate Enum16 element"
+        );
+        assert!(
+            store
+                .insert_rows(
+                    "t_tup_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(2)),
+                        (
+                            "tup".into(),
+                            JsonValue::Array(vec![
+                                JsonValue::String("any_label".into()),
+                                JsonValue::String("wrong".into()),
+                            ]),
+                        ),
+                    ])],
+                )
+                .is_err(),
+            "wrong enum value in Tuple(String, Enum16) must be refused"
+        );
+
+        // Tuple(Map(String, String), Enum16) skips the 30-key non-enum Map element completely.
+        reset_enum_validate_inner_calls();
+        validate_enum_value_for_type(
+            "tup",
+            &tup_map_enum,
+            &JsonValue::Array(vec![make_30_key_map("v"), JsonValue::String("y".into())]),
+        )
+        .unwrap();
+        assert_eq!(enum_validate_inner_calls(), 2);
+
+        // 6. Nullable(Enum8(a = 1)) and LowCardinality(Enum8(a = 1)) still validate non-null values.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t_nullable_enum",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("opt", nullable_enum.clone()),
+                        CustomColDef::new("lc", lc_enum.clone()),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        assert!(
+            store
+                .insert_rows(
+                    "t_nullable_enum",
+                    vec![
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(1)),
+                            ("opt".into(), JsonValue::Null),
+                            ("lc".into(), JsonValue::String("a".into())),
+                        ]),
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(2)),
+                            ("opt".into(), JsonValue::String("a".into())),
+                            ("lc".into(), JsonValue::String("a".into())),
+                        ]),
+                    ],
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .insert_rows(
+                    "t_nullable_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(3)),
+                        ("opt".into(), JsonValue::String("wrong".into())),
+                        ("lc".into(), JsonValue::String("a".into())),
+                    ])],
+                )
+                .is_err(),
+            "wrong enum value in Nullable(Enum8) must be refused"
+        );
+        assert!(
+            store
+                .insert_rows(
+                    "t_nullable_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(4)),
+                        ("opt".into(), JsonValue::Null),
+                        ("lc".into(), JsonValue::String("wrong".into())),
+                    ])],
+                )
+                .is_err(),
+            "wrong enum value in LowCardinality(Enum8) must be refused"
+        );
+
+        // 7. Deeply nested Array(Map(String, Enum8)) refuses invalid values while skipping String keys.
+        let mut nested_bad = BTreeMap::new();
+        nested_bad.insert("k00".into(), JsonValue::String("wrong".into()));
+        assert!(
+            validate_enum_value_for_type(
+                "nested",
+                &arr_map_enum,
+                &JsonValue::Array(vec![JsonValue::Object(nested_bad)]),
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
 }

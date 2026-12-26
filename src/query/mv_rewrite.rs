@@ -602,7 +602,7 @@ fn match_agg_for_mv(
                         kind: QueryAggOutKind::Uniq,
                     })
                 }
-                // Note (`TRA-57`): `PERCENTILE_DISC_ASC` / `PERCENTILE_DISC_DESC` are intentionally
+                // Note: `PERCENTILE_DISC_ASC` / `PERCENTILE_DISC_DESC` are intentionally
                 // excluded here so discrete percentiles are NEVER served from interpolating/DDSketch MV states.
                 "QUANTILE" | "PERCENTILE" | "PERCENTILE_CONT" if args.len() == 2 => {
                     let (p, col_expr) = match (&args[0], &args[1]) {
@@ -631,23 +631,11 @@ fn json_eq_loose(actual: &JsonValue, lit: &JsonValue) -> bool {
     if matches!(actual, JsonValue::Null) || matches!(lit, JsonValue::Null) {
         return false;
     }
-    if crate::cluster::apply_level::bool_number_compare_active() {
-        // Transparent MV rewrite runs only for `FROM spans`, where a number compared with a
-        // `true`/`false` literal keeps the v1.13.2 non-coercing comparison.
-        let num_vs_bool = matches!(
-            actual,
-            JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_)
-        ) && matches!(lit, JsonValue::Bool(_));
-        if !num_vs_bool
-            && let Some((a, b)) = crate::codec::json::bool_as_number(actual, lit)
-        {
-            if matches!(a, JsonValue::Float(f) if f.is_nan())
-                || matches!(b, JsonValue::Float(f) if f.is_nan())
-            {
-                return false;
-            }
-            return crate::query::spill::cmp_json_total(&a, &b) == Ordering::Equal;
-        }
+    if crate::cluster::apply_level::bool_number_compare_active()
+        && matches!(actual, JsonValue::Bool(_))
+        && let Some((a, b)) = crate::codec::json::bool_as_number(actual, lit)
+    {
+        return crate::query::spill::cmp_json_total(&a, &b) == Ordering::Equal;
     }
     match (actual, lit) {
         (JsonValue::Int(x), JsonValue::Float(y)) => (*x as f64 - *y).abs() <= f64::EPSILON,
@@ -715,9 +703,18 @@ fn resolve_gb_expr<'a>(
     gb_raw: &'a Expr,
     projections: &'a [SelectItem],
 ) -> &'a Expr {
-    if let Expr::Literal(Literal::Int(ord)) = gb_raw
-        && *ord >= 1
-        && let Some(SelectItem::Expr { expr, .. }) = projections.get((*ord - 1) as usize)
+    let ord_idx = match gb_raw {
+        Expr::Ordinal(ord) if *ord >= 1 => Some(*ord - 1),
+        Expr::Literal(Literal::Int(ord))
+            if *ord >= 1
+                && crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active() =>
+        {
+            usize::try_from(*ord - 1).ok()
+        }
+        _ => None,
+    };
+    if let Some(idx) = ord_idx
+        && let Some(SelectItem::Expr { expr, .. }) = projections.get(idx)
     {
         return expr;
     }
@@ -774,7 +771,7 @@ pub fn try_transparent_mv_rewrite(
     }
 
     // O(1) Arc snapshot of candidate spans-MV definitions without taking `mvs.read()`,
-    // cloning definitions, or walking MV groups (`TRA-288`).
+    // cloning definitions, or walking MV groups.
     let cand_defs = db.mv_catalog().list_span_rewrite_defs();
     if cand_defs.is_empty() {
         return Ok(None);
@@ -907,11 +904,20 @@ pub fn try_transparent_mv_rewrite(
             if nulls_first.is_some() {
                 continue 'cand;
             }
-            if let Some(Expr::Literal(Literal::Int(ord))) = expr
-                && *ord >= 1
-                && ((*ord - 1) as usize) < proj_plans.len()
+            let ord_idx = match expr {
+                Some(Expr::Ordinal(ord)) if *ord >= 1 => Some(*ord - 1),
+                Some(Expr::Literal(Literal::Int(ord)))
+                    if *ord >= 1
+                        && crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active() =>
+                {
+                    usize::try_from(*ord - 1).ok()
+                }
+                _ => None,
+            };
+            if let Some(idx) = ord_idx
+                && idx < proj_plans.len()
             {
-                order_cols.push(((*ord - 1) as usize, *desc));
+                order_cols.push((idx, *desc));
                 continue;
             }
             if let Some(pos) = proj_plans
@@ -935,7 +941,7 @@ pub fn try_transparent_mv_rewrite(
 
         // Non-retractable states (`min`/`max`/`uniq`/`quantile`) are wrong after any LWW
         // retraction. Pass this into the atomic check so a retracted MV is rejected BEFORE
-        // its groups are copied under the MV read lock (`TRA-288`).
+        // its groups are copied under the MV read lock.
         let needs_retraction_free = agg_specs.iter().any(|a| {
             matches!(
                 a,
@@ -953,7 +959,7 @@ pub fn try_transparent_mv_rewrite(
         // if this query groups/filters on a `Column("project_id")` key and any live MV row has
         // `""` (which conflates absent/NULL `project_id` with empty string), fall back safely!
         // `refs_pk` goes into the atomic check, which refuses such an MV BEFORE its groups are
-        // copied whenever the empty group would survive the caller's tenant filter (`TRA-288`).
+        // copied whenever the empty group would survive the caller's tenant filter.
         let coerced_project_key: Option<&str> = def
             .group_by_keys
             .iter()
@@ -1400,5 +1406,20 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bool_number_mv_rewrite_loose_eq() {
+        assert!(json_eq_loose(&JsonValue::Bool(true), &JsonValue::Int(1)));
+        assert!(json_eq_loose(&JsonValue::Bool(false), &JsonValue::Int(0)));
+        assert!(json_eq_loose(&JsonValue::Bool(true), &JsonValue::Float(1.0)));
+        assert!(!json_eq_loose(&JsonValue::Bool(true), &JsonValue::Int(0)));
+        assert!(!json_eq_loose(&JsonValue::Bool(true), &JsonValue::Float(f64::NAN)));
+        // One-way only: stored number against Bool literal stays non-coercing.
+        assert!(!json_eq_loose(&JsonValue::Int(1), &JsonValue::Bool(true)));
+        assert!(!json_eq_loose(&JsonValue::Float(1.0), &JsonValue::Bool(true)));
+        // Level 2 keeps pre-level-3 behavior.
+        let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+        assert!(!json_eq_loose(&JsonValue::Bool(true), &JsonValue::Int(1)));
     }
 }

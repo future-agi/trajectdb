@@ -578,10 +578,11 @@ struct FullContextControlPointIter<'a> {
 impl<'a> FullContextControlPointIter<'a> {
     #[inline]
     fn new(keys: &'a [i64], start: usize, end: usize) -> Self {
+        let clamped_end = end.min(keys.len());
         Self {
             keys,
-            pos: start,
-            end,
+            pos: start.min(clamped_end),
+            end: clamped_end,
             pending_after_dup: None,
         }
     }
@@ -599,16 +600,26 @@ impl Iterator for FullContextControlPointIter<'_> {
             return None;
         }
         let a = self.pos;
+        // SAFETY: `new` clamps `self.end <= self.keys.len()`, and the check above guarantees
+        // `a = self.pos < self.end <= self.keys.len()`.
         let u = unsafe { *self.keys.get_unchecked(a) };
         let mut next_pos = a + 1;
-        while next_pos < self.end && unsafe { *self.keys.get_unchecked(next_pos) } == u {
+        while next_pos < self.end {
+            // SAFETY: loop condition guarantees `next_pos < self.end <= self.keys.len()`.
+            if unsafe { *self.keys.get_unchecked(next_pos) } != u {
+                break;
+            }
             next_pos += 1;
         }
         let b = next_pos - 1;
         self.pos = next_pos;
         if b > a && u < i64::MAX {
-            let next_starts_at_u_plus_1 = next_pos < self.keys.len()
-                && unsafe { *self.keys.get_unchecked(next_pos) } == u + 1;
+            let next_starts_at_u_plus_1 = if next_pos < self.keys.len() {
+                // SAFETY: guarded by `next_pos < self.keys.len()` immediately above.
+                unsafe { *self.keys.get_unchecked(next_pos) == u + 1 }
+            } else {
+                false
+            };
             if !next_starts_at_u_plus_1 {
                 self.pending_after_dup = Some((u + 1, b + 1));
             }
@@ -770,6 +781,7 @@ fn branchless_lower_bound_i64(slice: &[i64], key: i64) -> usize {
         }
         len -= half;
     }
+    // SAFETY: when `len == 1`, loop invariant maintains `base + len <= slice.len()`, so `base < slice.len()`.
     if len == 1 && unsafe { *slice.get_unchecked(base) } < key {
         base + 1
     } else {
@@ -909,14 +921,20 @@ impl PgmIndex {
     #[inline(always)]
     fn find_base_segment(&self, key: i64) -> usize {
         let top_idx = self.levels.len() - 1;
+        // SAFETY: `find_base_segment` is only called when `self.n > 0`, where construction and
+        // `from_bytes` enforce `self.levels.len() >= 1` and every level is non-empty.
         let top = unsafe { self.levels.get_unchecked(top_idx) };
         let mut idx = branchless_last_le_segment(top, 0, top.len() - 1, key);
         let eps_rec = self.epsilon_recursive;
         for level_idx in (1..=top_idx).rev() {
+            // SAFETY: `1 <= level_idx <= top_idx = self.levels.len() - 1`.
             let cur_level = unsafe { self.levels.get_unchecked(level_idx) };
+            // SAFETY: `level_idx >= 1`, so `level_idx - 1 < self.levels.len()`.
             let next_level = unsafe { self.levels.get_unchecked(level_idx - 1) };
+            // SAFETY: `branchless_last_le_segment` returns an index in `0..cur_level.len()`.
             let seg = unsafe { cur_level.get_unchecked(idx) };
             let cap = if idx + 1 < cur_level.len() {
+                // SAFETY: guarded by `idx + 1 < cur_level.len()`.
                 let next_ic = unsafe { cur_level.get_unchecked(idx + 1).intercept };
                 if next_ic <= 0 {
                     0
@@ -947,9 +965,12 @@ impl PgmIndex {
             return (self.n, self.n);
         }
         let seg_idx = self.find_base_segment(key);
+        // SAFETY: `self.n > 0` guarantees `self.levels` has at least one non-empty base level.
         let base = unsafe { self.levels.get_unchecked(0) };
+        // SAFETY: `find_base_segment` returns a valid index in `0..base.len()`.
         let seg = unsafe { base.get_unchecked(seg_idx) };
         let cap = if seg_idx + 1 < base.len() {
+            // SAFETY: guarded by `seg_idx + 1 < base.len()`.
             let next_ic = unsafe { base.get_unchecked(seg_idx + 1).intercept };
             if next_ic <= 0 {
                 0

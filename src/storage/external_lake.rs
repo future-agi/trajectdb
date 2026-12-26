@@ -1559,12 +1559,6 @@ fn cmp_u64_f64(a: u64, b: f64) -> Option<Ordering> {
 /// Exact total-order comparison for comparable `JsonValue` scalars (returning `None` for Null,
 /// NaN, or mismatched scalar families).
 fn cmp_json_values_with_mode(a: &JsonValue, b: &JsonValue, legacy: bool) -> Option<Ordering> {
-    if !legacy
-        && crate::cluster::apply_level::bool_number_compare_active()
-        && let Some((na, nb)) = crate::codec::json::bool_as_number(a, b)
-    {
-        return cmp_json_values_with_mode(&na, &nb, legacy);
-    }
     match (a, b) {
         (JsonValue::Int(x), JsonValue::Int(y)) => Some(x.cmp(y)),
         (JsonValue::UInt(x), JsonValue::UInt(y)) if !legacy => Some(x.cmp(y)),
@@ -1607,6 +1601,12 @@ fn coerce_hive_string_for_literal<'a>(
     legacy: bool,
 ) -> Option<std::borrow::Cow<'a, JsonValue>> {
     use std::borrow::Cow;
+    if crate::cluster::apply_level::bool_number_compare_active()
+        && let JsonValue::Bool(b) = val
+        && matches!(lit, JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_))
+    {
+        return Some(Cow::Owned(JsonValue::Int(i64::from(*b))));
+    }
     if !allow_hive_coercion {
         return Some(Cow::Borrowed(val));
     }
@@ -3761,9 +3761,6 @@ impl DecimalBound {
                 formatted = f.to_string();
                 &formatted
             }
-            JsonValue::Bool(b) if crate::cluster::apply_level::bool_number_compare_active() => {
-                if *b { "1" } else { "0" }
-            }
             _ => return Ok(None),
         };
         let invalid = crate::query::executor::invalid_numeric_comparison;
@@ -4076,9 +4073,6 @@ fn cmp_f64_against_literal(v: f64, lit: &JsonValue) -> Option<Ordering> {
             }
         }
         JsonValue::Int(k) => cmp_i64_f64(*k, v).map(Ordering::reverse),
-        JsonValue::Bool(b) if crate::cluster::apply_level::bool_number_compare_active() => {
-            cmp_i64_f64(i64::from(*b), v).map(Ordering::reverse)
-        }
         _ => None,
     }
 }
@@ -8136,6 +8130,18 @@ impl ExternalTableCatalog {
     }
 
     /// List external tables visible to `caller_tenant` (admins see all; tenants see ONLY their own).
+    /// Metadata-only check for whether any tenant has registered an external lake table with `name`.
+    pub fn has_table_name_ci(&self, name: &str) -> Result<bool> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| DbError::LockPoisoned("ExternalTableCatalog lock poisoned".into()))?;
+        Ok(guard
+            .entries
+            .values()
+            .any(|e| e.name.eq_ignore_ascii_case(name)))
+    }
+
     pub fn list_tables(
         &self,
         caller_tenant: &str,
@@ -9254,17 +9260,18 @@ mod tests {
             "oversized base64 bound must fail safe (None) rather than skipping delete file"
         );
     }
+
     #[test]
     fn bool_number_parquet() {
+        let mut bytes = 0usize;
         let bools = BooleanArray::from(vec![Some(true), Some(false), None]);
-        let mut bytes = 0;
         assert_eq!(
             eval_leaf_predicate_on_arrow_array_3vl(
                 &ExternalPredicate::eq("ok", JsonValue::Int(1)),
                 &bools,
                 &mut bytes,
                 1024,
-                crate::cluster::apply_level::legacy_lake_reader_active(),
+                false,
             )
             .unwrap(),
             [Some(true), Some(false), None],
@@ -9276,7 +9283,7 @@ mod tests {
                 &bools,
                 &mut bytes,
                 1024,
-                crate::cluster::apply_level::legacy_lake_reader_active(),
+                false,
             )
             .unwrap(),
             [Some(false), Some(true), None],
@@ -9288,13 +9295,51 @@ mod tests {
                 &bools,
                 &mut bytes,
                 1024,
-                crate::cluster::apply_level::legacy_lake_reader_active(),
+                false,
             )
             .unwrap(),
             [Some(true), Some(false), None],
             "Boolean > 0"
         );
+        assert_eq!(
+            eval_leaf_predicate_on_arrow_array_3vl(
+                &ExternalPredicate::between("ok", JsonValue::Int(0), JsonValue::Int(1)),
+                &bools,
+                &mut bytes,
+                1024,
+                false,
+            )
+            .unwrap(),
+            [Some(true), Some(true), None],
+            "Boolean BETWEEN 0 AND 1"
+        );
+        assert_eq!(
+            eval_leaf_predicate_on_arrow_array_3vl(
+                &ExternalPredicate::in_list("ok", vec![JsonValue::Int(1)]),
+                &bools,
+                &mut bytes,
+                1024,
+                false,
+            )
+            .unwrap(),
+            [Some(true), Some(false), None],
+            "Boolean IN (1)"
+        );
 
+        // Numeric Arrow columns against Bool literals stay non-coercing at level 3.
+        let ints = Int64Array::from(vec![Some(1), Some(0), None]);
+        assert_eq!(
+            eval_leaf_predicate_on_arrow_array_3vl(
+                &ExternalPredicate::eq("n", JsonValue::Bool(true)),
+                &ints,
+                &mut bytes,
+                1024,
+                false,
+            )
+            .unwrap(),
+            [None, None, None],
+            "Int64 = true stays non-coercing"
+        );
         let floats = Float64Array::from(vec![Some(1.0), Some(0.0), None]);
         assert_eq!(
             eval_leaf_predicate_on_arrow_array_3vl(
@@ -9302,13 +9347,12 @@ mod tests {
                 &floats,
                 &mut bytes,
                 1024,
-                crate::cluster::apply_level::legacy_lake_reader_active(),
+                false,
             )
             .unwrap(),
-            [Some(true), Some(false), None],
-            "Float64 1.0 = true"
+            [None, None, None],
+            "Float64 = true stays non-coercing"
         );
-
         let mut d_builder = arrow_array::builder::Decimal128Builder::with_capacity(3)
             .with_data_type(DataType::Decimal128(10, 2));
         d_builder.append_value(100);
@@ -9321,14 +9365,14 @@ mod tests {
                 &decimals,
                 &mut bytes,
                 1024,
-                crate::cluster::apply_level::legacy_lake_reader_active(),
+                false,
             )
             .unwrap(),
-            [Some(true), Some(false), None],
-            "Decimal128 1.00 = true"
+            [None, None, None],
+            "Decimal128 = true stays non-coercing"
         );
 
-        // Level-2 apply scope preserves earlier non-coercing behavior.
+        // Level-2 apply scope preserves pre-level-3 behavior for Boolean = 1.
         let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
         assert_eq!(
             eval_leaf_predicate_on_arrow_array_3vl(
@@ -9342,30 +9386,5 @@ mod tests {
             [None, None, None],
             "level 2: Boolean = 1"
         );
-        assert_eq!(
-            eval_leaf_predicate_on_arrow_array_3vl(
-                &ExternalPredicate::eq("f", JsonValue::Bool(true)),
-                &floats,
-                &mut bytes,
-                1024,
-                crate::cluster::apply_level::legacy_lake_reader_active(),
-            )
-            .unwrap(),
-            [None, None, None],
-            "level 2: Float64 = true"
-        );
-        assert_eq!(
-            eval_leaf_predicate_on_arrow_array_3vl(
-                &ExternalPredicate::eq("d", JsonValue::Bool(true)),
-                &decimals,
-                &mut bytes,
-                1024,
-                crate::cluster::apply_level::legacy_lake_reader_active(),
-            )
-            .unwrap(),
-            [None, None, None],
-            "level 2: Decimal128 = true"
-        );
     }
-
 }

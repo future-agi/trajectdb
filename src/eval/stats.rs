@@ -89,7 +89,7 @@ pub(crate) fn percentile_in_place(values: &mut [f64], p: f64) -> f64 {
 /// Compute PostgreSQL discrete percentile `p` in `[0.0, 1.0]` over `values` sorted in
 /// ascending (`desc == false`) or descending (`desc == true`) order:
 /// returns `sorted_in_order_direction[max(ceil(p * n) - 1, 0)]`, guaranteed to be an
-/// exact element of `values` with zero interpolation or sketch approximation (`TRA-57`).
+/// exact element of `values` with zero interpolation or sketch approximation.
 pub fn percentile_disc(values: &[f64], p: f64, desc: bool) -> f64 {
     percentile_disc_in_place(&mut values.to_vec(), p, desc)
 }

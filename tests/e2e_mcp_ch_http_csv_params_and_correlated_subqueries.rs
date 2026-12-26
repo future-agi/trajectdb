@@ -408,44 +408,6 @@ fn coordinator_mcp_tools_list_matches_callable_tools_with_admin_and_tenant_keys(
     );
     assert!((200..300).contains(&st), "seed spans failed: {st} {resp}");
 
-    // 1. Coordinator `tools/list` advertises ONLY callable tools.
-    let list_req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
-    let (st, body) = http_call(
-        &coord.addr,
-        "POST",
-        "/mcp",
-        &[("Authorization", &format!("Bearer {admin_key}"))],
-        list_req,
-    );
-    assert_eq!(st, 200, "tools/list failed: {body}");
-    let list_json = json::parse(&body).unwrap();
-    let tools = list_json
-        .get("result")
-        .and_then(|r| r.get("tools"))
-        .and_then(|t| t.as_array())
-        .expect("result.tools array");
-    let tool_names: Vec<String> = tools
-        .iter()
-        .map(|t| t.get("name").unwrap().as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(
-        tool_names.len(),
-        5,
-        "coordinator tools/list must advertise exact 5 implemented tools: {tool_names:?}"
-    );
-    for expected in [
-        "trajectdb_query_sql",
-        "trajectdb_recall_memory",
-        "trajectdb_store_memory",
-        "trajectdb_mcp_tool_analytics",
-        "trajectdb_mine_rl",
-    ] {
-        assert!(
-            tool_names.iter().any(|n| n == expected),
-            "missing expected coordinator tool {expected}: {tool_names:?}"
-        );
-    }
-
     let minimal_args_for = |name: &str, tenant_scoped: bool| -> String {
         match name {
             "trajectdb_query_sql" => {
@@ -465,91 +427,199 @@ fn coordinator_mcp_tools_list_matches_callable_tools_with_admin_and_tenant_keys(
         }
     };
 
-    // 2. Every listed tool succeeds with admin key (zero -32601, isError == false).
-    for (idx, name) in tool_names.iter().enumerate() {
-        let args = minimal_args_for(name, false);
-        let call_body = format!(
-            r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#,
-            idx + 10
-        );
-        let (st, resp) = http_call(
-            &coord.addr,
+    let check_listed_tools = |coord_addr: &str, expected_tools: &[&str]| {
+        let list_req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+        let (st, body) = http_call(
+            coord_addr,
             "POST",
             "/mcp",
             &[("Authorization", &format!("Bearer {admin_key}"))],
-            call_body.as_bytes(),
+            list_req,
         );
-        assert_eq!(st, 200, "admin tools/call {name} HTTP {st}: {resp}");
-        let parsed = json::parse(&resp).unwrap();
-        assert!(
-            parsed.get("error").is_none(),
-            "admin tools/call {name} returned JSON-RPC error: {resp}"
-        );
+        assert_eq!(st, 200, "tools/list failed: {body}");
+        let list_json = json::parse(&body).unwrap();
+        let tools = list_json
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(|t| t.as_array())
+            .expect("result.tools array");
+        let tool_names: Vec<String> = tools
+            .iter()
+            .map(|t| t.get("name").unwrap().as_str().unwrap().to_string())
+            .collect();
         assert_eq!(
-            parsed
+            tool_names.len(),
+            expected_tools.len(),
+            "coordinator tools/list must advertise exact {} tools: {tool_names:?}",
+            expected_tools.len()
+        );
+        for expected in expected_tools {
+            assert!(
+                tool_names.iter().any(|n| n == expected),
+                "missing expected coordinator tool {expected}: {tool_names:?}"
+            );
+        }
+
+        // Every listed tool succeeds with admin key (zero -32601, isError == false).
+        for (idx, name) in tool_names.iter().enumerate() {
+            let args = minimal_args_for(name, false);
+            let call_body = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#,
+                idx + 10
+            );
+            let (st, resp) = http_call(
+                coord_addr,
+                "POST",
+                "/mcp",
+                &[("Authorization", &format!("Bearer {admin_key}"))],
+                call_body.as_bytes(),
+            );
+            assert_eq!(st, 200, "admin tools/call {name} HTTP {st}: {resp}");
+            let parsed = json::parse(&resp).unwrap();
+            assert!(
+                parsed.get("error").is_none(),
+                "admin tools/call {name} returned JSON-RPC error: {resp}"
+            );
+            assert_eq!(
+                parsed
+                    .get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(|v| v.as_bool()),
+                Some(false),
+                "admin tools/call {name} failed: {resp}"
+            );
+        }
+
+        // Every listed tool on tenant-scoped key produces ZERO -32601 unknown-tool errors and
+        // enforces strict tenant RLS & RBAC.
+        for (idx, name) in tool_names.iter().enumerate() {
+            let args = minimal_args_for(name, true);
+            let call_body = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#,
+                idx + 100
+            );
+            let (st, resp) = http_call(
+                coord_addr,
+                "POST",
+                "/mcp",
+                &[("Authorization", &format!("Bearer {tenant_key}"))],
+                call_body.as_bytes(),
+            );
+            assert_eq!(st, 200, "tenant tools/call {name} HTTP {st}: {resp}");
+            let parsed = json::parse(&resp).unwrap();
+            assert!(
+                parsed.get("error").is_none(),
+                "tenant tools/call {name} must not return -32601 JSON-RPC error: {resp}"
+            );
+            let is_err = parsed
                 .get("result")
                 .and_then(|r| r.get("isError"))
-                .and_then(|v| v.as_bool()),
-            Some(false),
-            "admin tools/call {name} failed: {resp}"
-        );
-    }
+                .and_then(|v| v.as_bool())
+                .unwrap();
+            let text = parsed
+                .get("result")
+                .and_then(|r| r.get("content"))
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+                .and_then(|o| o.get("text"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            match name.as_str() {
+                "trajectdb_query_sql" | "trajectdb_mcp_tool_analytics" => {
+                    assert!(!is_err, "tenant {name} should succeed: {resp}");
+                    assert!(text.contains("search_a"), "tenant {name} missing proj_a row: {text}");
+                    assert!(
+                        !text.contains("search_b"),
+                        "tenant {name} leaked proj_b row: {text}"
+                    );
+                }
+                "trajectdb_store_memory" => {
+                    assert!(!is_err, "tenant store_memory in own scope should succeed: {resp}");
+                }
+                "trajectdb_recall_memory" | "trajectdb_mine_rl" => {
+                    assert!(
+                        is_err,
+                        "admin-only tool {name} must fail-closed for tenant-scoped key: {resp}"
+                    );
+                }
+                other => panic!("unexpected tool {other}"),
+            }
+        }
+    };
 
-    // 3. Every listed tool on tenant-scoped key produces ZERO -32601 unknown-tool errors and
-    //    enforces strict tenant RLS & RBAC.
-    for (idx, name) in tool_names.iter().enumerate() {
-        let args = minimal_args_for(name, true);
-        let call_body = format!(
-            r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#,
-            idx + 100
-        );
+    // 1–3. Two-shard coordinator omits `trajectdb_mine_rl` from `tools/list` (4 tools) and refuses
+    //      direct calls so prompt groups are never scored per shard.
+    check_listed_tools(
+        &coord.addr,
+        &[
+            "trajectdb_query_sql",
+            "trajectdb_recall_memory",
+            "trajectdb_store_memory",
+            "trajectdb_mcp_tool_analytics",
+        ],
+    );
+    for (label, key) in [("admin", admin_key), ("tenant", tenant_key)] {
         let (st, resp) = http_call(
             &coord.addr,
             "POST",
             "/mcp",
-            &[("Authorization", &format!("Bearer {tenant_key}"))],
-            call_body.as_bytes(),
+            &[("Authorization", &format!("Bearer {key}"))],
+            br#"{"jsonrpc":"2.0","id":777,"method":"tools/call","params":{"name":"trajectdb_mine_rl","arguments":{"mode":"dpo","min_margin":0.1}}}"#,
         );
-        assert_eq!(st, 200, "tenant tools/call {name} HTTP {st}: {resp}");
+        assert_eq!(st, 200, "2-shard {label} direct trajectdb_mine_rl HTTP {st}: {resp}");
         let parsed = json::parse(&resp).unwrap();
-        assert!(
-            parsed.get("error").is_none(),
-            "tenant tools/call {name} must not return -32601 JSON-RPC error: {resp}"
+        assert!(parsed.get("error").is_none(), "expected tool error, not JSON-RPC error: {resp}");
+        let res = parsed.get("result").expect("result");
+        assert_eq!(
+            res.get("isError").and_then(|v| v.as_bool()),
+            Some(true),
+            "2-shard {label} direct trajectdb_mine_rl must be refused: {resp}"
         );
-        let is_err = parsed
-            .get("result")
-            .and_then(|r| r.get("isError"))
-            .and_then(|v| v.as_bool())
-            .unwrap();
-        let text = parsed
-            .get("result")
-            .and_then(|r| r.get("content"))
+        let text = res
+            .get("content")
             .and_then(|c| c.as_array())
             .and_then(|a| a.first())
             .and_then(|o| o.get("text"))
             .and_then(|t| t.as_str())
             .unwrap_or("");
-        match name.as_str() {
-            "trajectdb_query_sql" | "trajectdb_mcp_tool_analytics" => {
-                assert!(!is_err, "tenant {name} should succeed: {resp}");
-                assert!(text.contains("search_a"), "tenant {name} missing proj_a row: {text}");
-                assert!(
-                    !text.contains("search_b"),
-                    "tenant {name} leaked proj_b row: {text}"
-                );
-            }
-            "trajectdb_store_memory" => {
-                assert!(!is_err, "tenant store_memory in own scope should succeed: {resp}");
-            }
-            "trajectdb_recall_memory" | "trajectdb_mine_rl" => {
-                assert!(
-                    is_err,
-                    "admin-only tool {name} must fail-closed for tenant-scoped key: {resp}"
-                );
-            }
-            other => panic!("unexpected tool {other}"),
-        }
+        let inner = json::parse(text)
+            .unwrap_or_else(|e| panic!("refusal body not JSON ({e}): {text}"));
+        assert_eq!(
+            inner.get("route_class").and_then(|v| v.as_str()),
+            Some("refused"),
+            "2-shard {label} direct trajectdb_mine_rl missing route_class=refused: {text}"
+        );
     }
+
+    // 3b. One-shard coordinator keeps all 5 tools: admin succeeds on `trajectdb_mine_rl`, tenant
+    //     fails closed.
+    let s_single = open_shard("shard_single");
+    let mut ring1 = ConsistentHashRing::new(64);
+    ring1.add_shard(0, vec![format!("http://{}", s_single.addr)]);
+    let mut ccfg1 = CoordinatorConfig::new("127.0.0.1:0");
+    ccfg1.api_key_hashes = vec![admin_hash, tenant_hash];
+    ccfg1.admin_api_key_hashes = vec![admin_hash];
+    let coord1 = spawn_coordinator_with_config(ring1, ccfg1).unwrap();
+    let (st, resp) = http_call(
+        &coord1.addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &[("Authorization", &format!("Bearer {admin_key}"))],
+        batch.as_bytes(),
+    );
+    assert!((200..300).contains(&st), "seed 1-shard spans failed: {st} {resp}");
+    check_listed_tools(
+        &coord1.addr,
+        &[
+            "trajectdb_query_sql",
+            "trajectdb_recall_memory",
+            "trajectdb_store_memory",
+            "trajectdb_mcp_tool_analytics",
+            "trajectdb_mine_rl",
+        ],
+    );
+    coord1.stop();
+    s_single.stop();
 
     // 4. Unlisted single-node tool returns JSON-RPC -32601.
     let (st, resp) = http_call(

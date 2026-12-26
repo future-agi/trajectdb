@@ -1,4 +1,4 @@
-//! End-to-End Test Suite for Track 6 (TrajectDB v1.9.0):
+//! End-to-End Test Suite for (TrajectDB v1.9.0):
 //! Zero-Copy `< 1 ms` Copy-on-Write Data Branching & Time-Travel Diff (`BranchCatalog`).
 
 use std::collections::{BTreeMap, HashSet};

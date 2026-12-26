@@ -1478,7 +1478,7 @@ fn test_08_concurrency_cap_and_drop_shutdown() {
 }
 
 // ============================================================================
-// Round 3 Adversarial Audit Hardening E2E Tests
+// Round 3 Hardening Audit Hardening E2E Tests
 // ============================================================================
 
 #[test]
@@ -1574,7 +1574,7 @@ fn test_09_round3_nested_type_depth_cap_fixed_string_zero_and_element_budget() {
         let _ex = read_exception(&mut cli.reader);
     }
 
-    // Verify server survived all 4 adversarial attacks and still serves clean queries!
+    // Verify server survived all 4 hardening malformed input and still serves clean queries!
     let (mut ok_cli, _) =
         TestChClient::connect(handle.addr(), 54460, "default", "default", "").unwrap();
     ok_cli.ping();

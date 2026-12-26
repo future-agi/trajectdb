@@ -1,5 +1,5 @@
 /**
- * TRA-303 over-limit embedded save/close. CI runs this on import from test_sdk_e2e.ts; it also
+ * Over-limit embedded save/close. CI runs this on import from test_sdk_e2e.ts; it also
  * runs alone. Uses TRAJECTDB_BIN, else target/release/trajectdb. No native Node dependencies.
  */
 import assert from "node:assert/strict";
