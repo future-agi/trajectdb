@@ -5663,7 +5663,7 @@ impl TrajectDb {
                 rollup_engine.seed_saved_snapshot_hash(saved)?;
             }
         }
-        let (mut initial_rollup_index, rollup_rebuild_marks): (RollupViewKeys, RollupViewKeys) =
+        let (_meta_rollup_index, rollup_rebuild_marks): (RollupViewKeys, RollupViewKeys) =
             if rollup_meta_path.exists() {
                 load_rollup_view_index(&rollup_meta_path, key_ring.as_ref())?
             } else {
@@ -5671,17 +5671,14 @@ impl TrajectDb {
             };
         // A view whose `CREATE ROLLUP VIEW` never finished is gone; a view whose saved totals
         // miss pruned write-ahead log refuses reads until the rebuild at the end of open.
-        for key in rollup_engine.take_abandoned_backfills() {
-            initial_rollup_index.remove(&key);
-        }
+        let _ = rollup_engine.take_abandoned_backfills();
         for (tenant, name) in &rollup_rebuild_marks {
             rollup_engine.mark_needs_rebuild(tenant, name);
         }
-        if let Ok(global_views) = rollup_engine.list_views("") {
-            for v in global_views {
-                initial_rollup_index.insert((v.tenant_id, v.name));
-            }
-        }
+        // Build the live index from the views `rollup_engine` actually loaded across all tenants
+        // so a stop between `.timv` and `.meta` never leaves a tenant view unindexed or stale.
+        let initial_rollup_index: RollupViewKeys =
+            rollup_engine.list_all_view_keys()?.into_iter().collect();
         let has_rollup_views = Arc::new(AtomicBool::new(!initial_rollup_index.is_empty()));
         let has_global_rollup_views = Arc::new(AtomicBool::new(
             initial_rollup_index.iter().any(|(t, _)| t.is_empty()),
@@ -30448,26 +30445,6 @@ impl TrajectDb {
             .prepared_stmts
             .get(&key)
             .map(|e| (e.sql_template.clone(), e.sql_dialect)))
-    }
-
-    /// Look up a prepared statement by name without a role parameter; returns `Some` only when
-    /// exactly one role namespace holds a prepared statement with that name.
-    pub(crate) fn find_unique_prepared_statement_by_name(
-        &self,
-        name: &str,
-    ) -> Option<(String, crate::query::lexer::SqlDialect)> {
-        let db = self.inner.read().ok()?;
-        let suffix = format!("\0{}", name.to_ascii_lowercase());
-        let mut found: Option<(String, crate::query::lexer::SqlDialect)> = None;
-        for (k, entry) in &db.prepared_stmts {
-            if k.ends_with(&suffix) {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some((entry.sql_template.clone(), entry.sql_dialect));
-            }
-        }
-        found
     }
 
     /// Point lookup of a stored view by lowercase name for migration checkpoint hashing.
@@ -62713,7 +62690,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))
     }
 
-    fn persist_rollup_state(&self) -> Result<()> {
+    pub(crate) fn persist_rollup_state(&self) -> Result<()> {
         self.persist_rollup_state_locked(&self.rollup_ingest_guard()?)
     }
 
@@ -63710,38 +63687,22 @@ impl TrajectDb {
     /// Drop an O(1) incremental rollup materialized view belonging to `tenant_id`.
     pub fn drop_rollup_view(&self, name: &str, tenant_id: &str) -> Result<bool> {
         self.ensure_writable()?;
-        let Some(dropped_view) = self.rollup_engine.take_view(name, tenant_id)? else {
-            return Ok(false);
-        };
-        let key = (tenant_id.to_string(), name.to_string());
-        let had_index = {
-            let mut idx = self
-                .rollup_view_index
-                .write()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let existed = idx.remove(&key);
-            self.has_rollup_views.store(!idx.is_empty(), Ordering::Release);
-            self.has_global_rollup_views
-                .store(idx.iter().any(|(t, _)| t.is_empty()), Ordering::Release);
-            existed
-        };
-        if let Err(err) = self.persist_rollup_state() {
-            self.rollup_engine.restore_view(dropped_view);
-            if had_index
-                && let Ok(mut idx) = self.rollup_view_index.write()
+        let removed = self.rollup_engine.drop_view(name, tenant_id)?;
+        if removed {
             {
-                idx.insert(key);
+                let mut idx = self
+                    .rollup_view_index
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                idx.remove(&(tenant_id.to_string(), name.to_string()));
                 self.has_rollup_views.store(!idx.is_empty(), Ordering::Release);
                 self.has_global_rollup_views
                     .store(idx.iter().any(|(t, _)| t.is_empty()), Ordering::Release);
             }
-            return Err(err);
+            self.persist_rollup_state()?;
+            self.bump_data_generation();
         }
-        crate::streaming::incremental_mv::IncrementalRollupEngine::finish_dropped_view(
-            dropped_view,
-        );
-        self.bump_data_generation();
-        Ok(true)
+        Ok(removed)
     }
 
     /// List incremental rollup materialized views (optionally scoped to `tenant_id`) with live stats.

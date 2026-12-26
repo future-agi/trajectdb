@@ -7444,27 +7444,17 @@ impl MaterializedViewCatalog {
         Ok(low != name && idx.by_name.contains_key(&low))
     }
 
-    /// Look up an incremental materialized view by its own name (`by_name`, never a `TO` target),
-    /// trying exact match first and ASCII lowercase fallback second.
-    pub(crate) fn get_mv_by_name(&self, name: &str) -> Result<Option<MaterializedViewDef>> {
+    /// Check whether an incremental materialized view with this exact name is registered
+    /// (`by_name`, never a `TO <target_table>` target and without case folding).
+    pub(crate) fn has_mv_by_exact_name(&self, name: &str) -> Result<bool> {
         if self.mv_count.load(AtomicOrdering::Acquire) == 0 || is_reserved_table_name(name) {
-            return Ok(None);
+            return Ok(false);
         }
         let idx = self
             .defs_index_cache
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if let Some(def) = idx.by_name.get(name) {
-            return Ok(Some((**def).clone()));
-        }
-        if let Some((_, def)) = idx
-            .by_name
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        {
-            return Ok(Some((**def).clone()));
-        }
-        Ok(None)
+        Ok(idx.by_name.contains_key(name))
     }
 
     /// O(1) lock-free check whether at least one `spans`-sourced incremental MV is registered.

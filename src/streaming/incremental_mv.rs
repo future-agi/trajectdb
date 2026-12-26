@@ -2071,7 +2071,7 @@ impl TenantBudget {
     }
 }
 
-pub(crate) struct CompiledRollupView {
+struct CompiledRollupView {
     def: RollupViewDef,
     dim_extractors: Vec<DimField>,
     filters: Vec<CompiledFilter>,
@@ -3984,20 +3984,6 @@ impl IncrementalRollupEngine {
 
     /// Drop a rollup materialized view belonging to `tenant_id`.
     pub fn drop_view(&self, view_name: &str, tenant_id: &str) -> Result<bool> {
-        let Some(view) = self.take_view(view_name, tenant_id)? else {
-            return Ok(false);
-        };
-        view.clear_buckets_and_release_budget();
-        Ok(true)
-    }
-
-    /// Detach a rollup view without clearing its buckets yet, so the caller can restore it via
-    /// [`Self::restore_view`] if durable persistence fails.
-    pub(crate) fn take_view(
-        &self,
-        view_name: &str,
-        tenant_id: &str,
-    ) -> Result<Option<Arc<CompiledRollupView>>> {
         let mut reg = self
             .registry
             .write()
@@ -4005,7 +3991,9 @@ impl IncrementalRollupEngine {
         let removed_view = reg
             .views
             .remove(&(tenant_id.to_string(), view_name.to_string()));
-        if let Some(ref view) = removed_view {
+        let removed = removed_view.is_some();
+        if let Some(view) = removed_view {
+            view.clear_buckets_and_release_budget();
             let remaining = if let Some(list) = reg.by_tenant.get_mut(tenant_id) {
                 list.retain(|v| v.def.name != view_name);
                 list.len()
@@ -4016,29 +4004,17 @@ impl IncrementalRollupEngine {
                 .view_count
                 .store(remaining, Ordering::Release);
         }
-        Ok(removed_view)
+        Ok(removed)
     }
 
-    /// Re-attach a rollup view detached by [`Self::take_view`] after a failed disk write.
-    pub(crate) fn restore_view(&self, view: Arc<CompiledRollupView>) {
-        if let Ok(mut reg) = self.registry.write() {
-            let key = (view.def.tenant_id.clone(), view.def.name.clone());
-            let tenant = view.def.tenant_id.clone();
-            reg.views.insert(key, Arc::clone(&view));
-            let list = reg.by_tenant.entry(tenant).or_default();
-            if !list.iter().any(|v| v.def.name == view.def.name) {
-                list.push(Arc::clone(&view));
-            }
-            let remaining = list.len();
-            view.tenant_budget
-                .view_count
-                .store(remaining, Ordering::Release);
-        }
-    }
-
-    /// Release bucket memory for a view detached by [`Self::take_view`] once durable on disk.
-    pub(crate) fn finish_dropped_view(view: Arc<CompiledRollupView>) {
-        view.clear_buckets_and_release_budget();
+    /// Fallible sorted listing of `(tenant_id, view_name)` keys directly from the engine registry
+    /// (does not hold counters or fail while a rebuild is pending).
+    pub(crate) fn list_all_view_keys(&self) -> Result<Vec<(String, String)>> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(reg.views.keys().cloned().collect())
     }
 
     /// List view definitions visible to `tenant_id`.

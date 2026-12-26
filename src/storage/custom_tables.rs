@@ -35293,10 +35293,7 @@ impl CustomTableStore {
         state.schema.columns.insert(insert_idx, col);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -35418,10 +35415,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
         self.block_cache.invalidate_table(table);
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -35499,10 +35493,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
         self.block_cache.invalidate_table(table);
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -35628,10 +35619,7 @@ impl CustomTableStore {
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -35707,10 +35695,7 @@ impl CustomTableStore {
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.block_cache.invalidate_table(table);
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         if let Some((shard_id, raft_index, step)) = raft_step {
             let table_dir = self.table_dir(&state.schema.name);
             fs::create_dir_all(&table_dir)?;
@@ -38935,10 +38920,7 @@ impl CustomTableStore {
         }
         state.schema.indexes.push(index);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -38991,10 +38973,7 @@ impl CustomTableStore {
             }
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -39058,10 +39037,7 @@ impl CustomTableStore {
                 }
             }
         }
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -39129,10 +39105,7 @@ impl CustomTableStore {
         }
         state.schema.projections.push(projection);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -39170,10 +39143,7 @@ impl CustomTableStore {
         };
         state.schema.projections.remove(pos);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -39214,10 +39184,7 @@ impl CustomTableStore {
             )));
         }
         self.flush_state_locked(table, state, false)?;
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -39291,10 +39258,7 @@ impl CustomTableStore {
         let _ = parse_ttl_for_dialect(trimmed, &state.schema, clickhouse)?;
         state.schema.ttl = Some(trimmed.to_string());
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -39317,10 +39281,7 @@ impl CustomTableStore {
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
         state.schema.ttl = None;
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -39359,10 +39320,7 @@ impl CustomTableStore {
             .settings
             .insert(key_trimmed.to_string(), val_trimmed);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -39389,10 +39347,7 @@ impl CustomTableStore {
             Some(comment.to_string())
         };
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        if let Err(err) = self.persist_entry(state, None) {
-            guard.discard();
-            return Err(err);
-        }
+        self.persist_entry(state, None)?;
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -41456,6 +41411,29 @@ impl CustomTableStore {
         self.persist_entry_with_staging(state, Some(previous), staging_id)
     }
 
+    /// Re-persist the current in-memory catalog entry of `table` after an interrupted migration
+    /// `ALTER TABLE` action finishes on retry. Refuses when a configured master `KeyRing` is
+    /// locked so a plaintext catalog record is never written into an encrypted store.
+    pub(crate) fn repersist_catalog_entry(&self, table: &str) -> Result<()> {
+        let lease = self.tables.lease(table, false)?;
+        let guard = lease.edit(table)?;
+        if self
+            .key_ring_clone()
+            .as_ref()
+            .is_some_and(KeyRing::is_master_locked)
+        {
+            guard.discard();
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
+        let res = self.persist_entry(&guard, None);
+        guard.discard();
+        res?;
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
+    }
+
     fn persist_entry_with_staging(
         &self,
         state: &TableState,
@@ -41466,6 +41444,11 @@ impl CustomTableStore {
         item.insert("flushed_through_seq".into(), JsonValue::Int(state.flushed_through_seq as i64));
         let path = self.root_dir.join("catalog.json");
         let kr = self.key_ring_clone();
+        if kr.as_ref().is_some_and(KeyRing::is_master_locked) {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
         if !path.try_exists()? {
             let mut root = BTreeMap::new();
             root.insert("version".into(), JsonValue::Int(2));
@@ -41547,11 +41530,17 @@ impl CustomTableStore {
                 }
             }
         }
+        let kr = self.key_ring_clone();
+        if kr.as_ref().is_some_and(KeyRing::is_master_locked) {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to checkpoint custom table catalog".into(),
+            ));
+        }
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(2));
         root.insert("tables".into(), JsonValue::Array(entries));
         self.catalog_log.checkpoint(
-            &self.root_dir.join("catalog.json"), root, b"ct:catalog:v1", self.key_ring_clone().as_ref(),
+            &self.root_dir.join("catalog.json"), root, b"ct:catalog:v1", kr.as_ref(),
         )
     }
 }
@@ -135471,12 +135460,20 @@ fn atomic_write_bytes_with_sync_dir(path: &Path, bytes: &[u8], do_sync_dir: bool
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
-    {
+    let write_res: std::io::Result<()> = (|| {
         let mut f = File::create(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     if do_sync_dir && let Some(parent) = path.parent() {
         let _ = crate::storage::kernel_io::sync_dir(parent);
     }

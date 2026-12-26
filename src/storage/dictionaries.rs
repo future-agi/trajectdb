@@ -2640,13 +2640,14 @@ impl DictionaryStore {
             .dicts
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let existed = guard.remove(name).is_some();
-        if existed {
-            remove_file_if_exists(&self.dict_path(name))?;
-            self.recompute_next_expiry_locked(&guard);
-            self.bump_generation();
+        if !guard.contains_key(name) {
+            return Ok(false);
         }
-        Ok(existed)
+        remove_file_if_exists(&self.dict_path(name))?;
+        guard.remove(name);
+        self.recompute_next_expiry_locked(&guard);
+        self.bump_generation();
+        Ok(true)
     }
 
     /// Drop a dictionary after enforcing `check_owner_access` (P0 #6).
@@ -2670,8 +2671,8 @@ impl DictionaryStore {
         } else {
             return Ok(false);
         }
-        guard.remove(name);
         remove_file_if_exists(&self.dict_path(name))?;
+        guard.remove(name);
         self.recompute_next_expiry_locked(&guard);
         self.bump_generation();
         Ok(true)
@@ -3560,13 +3561,7 @@ impl DictionaryStore {
             .dicts
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let loaded = guard.get(name).or_else(|| {
-            guard
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v)
-        });
-        let Some(loaded) = loaded else {
+        let Some(loaded) = guard.get(name) else {
             return Ok(false);
         };
         if !require_loaded {

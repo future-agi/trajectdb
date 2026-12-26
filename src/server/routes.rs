@@ -19059,6 +19059,7 @@ fn handle_admin_record_migration(
                 idx,
                 parsed_stmt,
                 stmt_letter,
+                role,
                 in_tx_before,
             ) {
                 Ok(p) => p,
@@ -19224,6 +19225,13 @@ fn handle_admin_record_migration(
                     )
                     .with_header("X-TrajectDB-Error-Class", reply_class);
                 }
+            }
+            if prep.resuming
+                && stmt_is_drop_rollup_view(db, parsed_stmt, role)
+                && let Err(e) = db.persist_rollup_state()
+            {
+                let _ = db.rollback_tx_in(&mig_session);
+                return migration_node_local_response(500, &e.to_string());
             }
             #[cfg(test)]
             if checkpoint.is_active()
@@ -20026,13 +20034,18 @@ fn completed_prefix_in_memory_action(
     }
 }
 
-fn stmt_may_end_transaction(db: &TrajectDb, stmt: &crate::query::ast::Statement) -> bool {
-    stmt_may_end_transaction_depth(db, stmt, 0)
+fn stmt_may_end_transaction(
+    db: &TrajectDb,
+    stmt: &crate::query::ast::Statement,
+    role: Option<&str>,
+) -> bool {
+    stmt_may_end_transaction_depth(db, stmt, role, 0)
 }
 
 fn stmt_may_end_transaction_depth(
     db: &TrajectDb,
     stmt: &crate::query::ast::Statement,
+    role: Option<&str>,
     depth: usize,
 ) -> bool {
     use crate::query::ast::Statement;
@@ -20042,7 +20055,11 @@ fn stmt_may_end_transaction_depth(
     match stmt {
         Statement::CommitTx { .. } | Statement::RollbackTx { .. } => true,
         Statement::ExecutePrepared { name, params } => {
-            let Some((template, dialect)) = db.find_unique_prepared_statement_by_name(name) else {
+            let Some((template, dialect)) = db
+                .get_prepared_statement_with_dialect(role, name)
+                .ok()
+                .flatten()
+            else {
                 return true;
             };
             let Ok(bound) = crate::security::bind_prepared_params(&template, params) else {
@@ -20053,9 +20070,11 @@ fn stmt_may_end_transaction_depth(
             else {
                 return true;
             };
-            stmt_may_end_transaction_depth(db, &inner, depth + 1)
+            stmt_may_end_transaction_depth(db, &inner, role, depth + 1)
         }
-        Statement::ExplainAnalyze(inner) => stmt_may_end_transaction_depth(db, inner, depth + 1),
+        Statement::ExplainAnalyze(inner) => {
+            stmt_may_end_transaction_depth(db, inner, role, depth + 1)
+        }
         _ => false,
     }
 }
@@ -20065,6 +20084,51 @@ fn stmt_may_run_alter_table(stmt: &crate::query::ast::Statement) -> bool {
     match stmt {
         Statement::AlterTable { .. } | Statement::ExecutePrepared { .. } => true,
         Statement::ExplainAnalyze(inner) => stmt_may_run_alter_table(inner),
+        _ => false,
+    }
+}
+
+fn stmt_is_drop_rollup_view(
+    db: &TrajectDb,
+    stmt: &crate::query::ast::Statement,
+    role: Option<&str>,
+) -> bool {
+    stmt_is_drop_rollup_view_depth(db, stmt, role, 0)
+}
+
+fn stmt_is_drop_rollup_view_depth(
+    db: &TrajectDb,
+    stmt: &crate::query::ast::Statement,
+    role: Option<&str>,
+    depth: usize,
+) -> bool {
+    use crate::query::ast::Statement;
+    if depth >= 8 {
+        return false;
+    }
+    match stmt {
+        Statement::DropRollupView { .. } => true,
+        Statement::ExplainAnalyze(inner) => {
+            stmt_is_drop_rollup_view_depth(db, inner, role, depth + 1)
+        }
+        Statement::ExecutePrepared { name, params } => {
+            let Some((template, dialect)) = db
+                .get_prepared_statement_with_dialect(role, name)
+                .ok()
+                .flatten()
+            else {
+                return false;
+            };
+            let Ok(bound) = crate::security::bind_prepared_params(&template, params) else {
+                return false;
+            };
+            let Ok(inner) = crate::query::parser::parse_query_with_dialect(bound.trim(), dialect)
+                .or_else(|_| crate::query::parser::parse_query(bound.trim()))
+            else {
+                return false;
+            };
+            stmt_is_drop_rollup_view_depth(db, &inner, role, depth + 1)
+        }
         _ => false,
     }
 }
@@ -20157,6 +20221,7 @@ fn migration_node_local_response(status: u16, msg: &str) -> HttpResponse {
 }
 
 struct PreparedCheckpointStmt {
+    resuming: bool,
     catalog_changed: bool,
     resume_action: Option<(usize, Option<[u8; 32]>)>,
 }
@@ -20299,10 +20364,12 @@ impl MigrationCheckpointSession {
         idx: usize,
         parsed_stmt: &crate::query::ast::Statement,
         letter: u8,
+        role: Option<&str>,
         in_tx: bool,
     ) -> std::result::Result<PreparedCheckpointStmt, HttpResponse> {
         let Some(ref h) = self.handle else {
             return Ok(PreparedCheckpointStmt {
+                resuming: false,
                 catalog_changed: false,
                 resume_action: None,
             });
@@ -20312,12 +20379,13 @@ impl MigrationCheckpointSession {
             && s.letters.len() > idx
         {
             let now_hash =
-                crate::query::executor::migration_stmt_catalog_hash(db, parsed_stmt, in_tx);
+                crate::query::executor::migration_stmt_catalog_hash(db, parsed_stmt, role, in_tx);
             let catalog_changed = matches!(
                 (s.catalog_hash, now_hash),
                 (Some(a), Some(b)) if a != b
             );
             return Ok(PreparedCheckpointStmt {
+                resuming: true,
                 catalog_changed,
                 resume_action: s.action_done.map(|a| (a, s.catalog_hash)),
             });
@@ -20333,15 +20401,16 @@ impl MigrationCheckpointSession {
         // Inside an explicit `BEGIN ... COMMIT` transaction, collect letters in memory and write
         // `migration_entry.state` once right before a statement that can end the transaction,
         // avoiding two fsyncs on every transactional INSERT/UPDATE/DELETE.
-        if in_tx && !stmt_may_end_transaction(db, parsed_stmt) {
+        if in_tx && !stmt_may_end_transaction(db, parsed_stmt, role) {
             self.state.catalog_hash = None;
             return Ok(PreparedCheckpointStmt {
+                resuming: false,
                 catalog_changed: false,
                 resume_action: None,
             });
         }
         self.state.catalog_hash =
-            crate::query::executor::migration_stmt_catalog_hash(db, parsed_stmt, in_tx);
+            crate::query::executor::migration_stmt_catalog_hash(db, parsed_stmt, role, in_tx);
         if let Err(e) =
             crate::cluster::multi_raft::persist_migration_entry_state(db, &h.path, &self.state)
         {
@@ -20357,6 +20426,7 @@ impl MigrationCheckpointSession {
             return Err(migration_node_local_response(500, &e.to_string()));
         }
         Ok(PreparedCheckpointStmt {
+            resuming: false,
             catalog_changed: false,
             resume_action: None,
         })
@@ -20625,6 +20695,7 @@ fn handle_admin_rollback_migration(
             idx,
             parsed_stmt,
             stmt_letter,
+            role,
             in_tx_before,
         ) {
             Ok(p) => p,
@@ -20703,6 +20774,13 @@ fn handle_admin_rollback_migration(
                     return candidate_resp;
                 }
             }
+        }
+        if prep.resuming
+            && stmt_is_drop_rollup_view(db, parsed_stmt, role)
+            && let Err(e) = db.persist_rollup_state()
+        {
+            let _ = db.rollback_tx_in(&rb_session);
+            return migration_node_local_response(500, &e.to_string());
         }
         #[cfg(test)]
         if checkpoint.is_active()

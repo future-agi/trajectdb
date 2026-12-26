@@ -11636,8 +11636,8 @@ fn execute_statement_inner_body(
                         (action_idx + 1) as u32,
                     );
                     let mut action_catalog_changed = false;
+                    let mut resuming_this = false;
                     if let Some(info) = mig_alter {
-                        let mut resuming_this = false;
                         if let Some((a_done, saved_hash)) = info.resume_action {
                             if action_idx < a_done {
                                 continue;
@@ -12146,6 +12146,9 @@ fn execute_statement_inner_body(
                         } else {
                             return Err(err);
                         }
+                    }
+                    if resuming_this {
+                        db.custom_tables().repersist_catalog_entry(&actual_name)?;
                     }
                     if _post_commit_regex_guard.as_ref().is_some_and(|g| g.tripped()) {
                         return Err(regex_abort_error(action_qctx));
@@ -24204,39 +24207,43 @@ pub(crate) fn migration_alter_action_catalog_hash(
     }
 }
 
-/// Infallible catalog hash for one migration statement (no role or tenant parameter).
+/// Infallible catalog hash for one migration statement.
 /// Hashes only the single catalog this statement kind writes, using sorted names and defining
-/// fields. Returns `None` when inside a transaction, for relational tables, for overwriting/
-/// guarded forms (`IF EXISTS`, `IF NOT EXISTS`, `OR REPLACE`), for `CREATE DICTIONARY` below
-/// apply level 2, or whenever the catalog cannot be read.
+/// fields (`role` is used only to resolve `EXECUTE` prepared statements in that role's namespace).
+/// Returns `None` when inside a transaction, for relational tables, for overwriting/guarded forms
+/// (`IF EXISTS`, `IF NOT EXISTS`, `OR REPLACE`), or whenever the catalog cannot be read.
 pub(crate) fn migration_stmt_catalog_hash(
     db: &TrajectDb,
     stmt: &Statement,
+    role: Option<&str>,
     in_tx: bool,
 ) -> Option<[u8; 32]> {
     if in_tx {
         return None;
     }
-    migration_stmt_catalog_hash_depth(db, stmt, 0)
+    migration_stmt_catalog_hash_depth(db, stmt, role, 0)
 }
 
 fn migration_stmt_catalog_hash_depth(
     db: &TrajectDb,
     stmt: &Statement,
+    role: Option<&str>,
     depth: usize,
 ) -> Option<[u8; 32]> {
     if depth >= 8 {
         return None;
     }
     match stmt {
-        Statement::ExplainAnalyze(inner) => migration_stmt_catalog_hash_depth(db, inner, depth + 1),
+        Statement::ExplainAnalyze(inner) => {
+            migration_stmt_catalog_hash_depth(db, inner, role, depth + 1)
+        }
         Statement::ExecutePrepared { name, params } => {
-            let (template, dialect) = db.find_unique_prepared_statement_by_name(name)?;
+            let (template, dialect) = db.get_prepared_statement_with_dialect(role, name).ok()??;
             let bound = crate::security::bind_prepared_params(&template, params).ok()?;
             let inner = crate::query::parser::parse_query_with_dialect(bound.trim(), dialect)
                 .or_else(|_| crate::query::parser::parse_query(bound.trim()))
                 .ok()?;
-            migration_stmt_catalog_hash_depth(db, &inner, depth + 1)
+            migration_stmt_catalog_hash_depth(db, &inner, role, depth + 1)
         }
         // Customer tables (name and table_uuid only, never full schemas or relational tables).
         Statement::CreateCustomTable {
@@ -24270,53 +24277,40 @@ fn migration_stmt_catalog_hash_depth(
             );
             Some(hash_json_canonical("custom_tables", &arr))
         }
-        // Stored views and incremental materialized views (point lookup by object name).
+        // Stored views (`CREATE VIEW`): presence of the lower-case name by point lookup.
+        // Standard `CREATE MATERIALIZED VIEW` and `DROP [MATERIALIZED] VIEW` succeed on replay.
         Statement::CreateView {
             name,
             or_replace: false,
             if_not_exists: false,
             ..
+        } => {
+            let obj = name.rsplit('.').next().unwrap_or(name);
+            let present = db.migration_catalog_stored_view(obj).ok()?.is_some();
+            Some(hash_json_canonical(
+                "stored_view_present",
+                &JsonValue::Bool(present),
+            ))
         }
-        | Statement::CreateMaterializedView { name, .. }
-        | Statement::CreateClickHouseMv {
+        // ClickHouse incremental materialized views: presence of the exact MV name.
+        Statement::CreateClickHouseMv {
             name,
             or_replace: false,
             if_not_exists: false,
             ..
-        }
-        | Statement::DropMaterializedView {
-            name,
-            if_exists: false,
         } => {
             let obj = name.rsplit('.').next().unwrap_or(name);
-            let stored = db.migration_catalog_stored_view(obj).ok()?;
-            let ch_mv = db.mv_catalog().get_mv_by_name(obj).ok()?;
-            let mut m = BTreeMap::new();
-            if let Some(v) = stored {
-                let mut sm = BTreeMap::new();
-                sm.insert("name".into(), JsonValue::String(v.name));
-                sm.insert("query_sql".into(), JsonValue::String(v.query_sql));
-                sm.insert(
-                    "columns".into(),
-                    JsonValue::Array(v.columns.into_iter().map(JsonValue::String).collect()),
-                );
-                if let Some(o) = v.owner_role {
-                    sm.insert("owner_role".into(), JsonValue::String(o));
-                }
-                m.insert("stored".into(), JsonValue::Object(sm));
-            }
-            if let Some(mv) = ch_mv {
-                m.insert(
-                    "incremental".into(),
-                    strip_volatile_fields(mv.to_json(), &["created_ns"]),
-                );
-            }
-            Some(hash_json_canonical("views", &JsonValue::Object(m)))
+            let present = db.mv_catalog().has_mv_by_exact_name(obj).ok()?;
+            Some(hash_json_canonical(
+                "incremental_mv_present",
+                &JsonValue::Bool(present),
+            ))
         }
-        // Dictionaries: hash only whether a dictionary of this name is present (never all
+        // Dictionaries: hash only whether a dictionary of this exact name is present (never all
         // definitions, avoiding level-1 float default formatting drift on failed DROP). At
         // level 1 (`dict_replicated_apply_below(LEVEL_DICTIONARY_LOOKUP_ERRORS)`), a TABLE
-        // dictionary whose backing custom table exists counts only once its initial load finishes.
+        // dictionary whose backing custom table exists (stripping any `<db>.` qualifier as for
+        // the dictionary name) counts only once its initial load finishes.
         Statement::CreateDictionary {
             name,
             or_replace: false,
@@ -24330,7 +24324,8 @@ fn migration_stmt_catalog_hash_depth(
             ) && matches!(
                 source,
                 ClickHouseDictSourceSpec::Table(tbl)
-                    if resolve_custom_table_name(db, tbl).is_some()
+                    if resolve_custom_table_name(db, tbl.rsplit('.').next().unwrap_or(tbl))
+                        .is_some()
             );
             let present = db
                 .dictionaries()
