@@ -16766,7 +16766,8 @@ impl ShardRaftGroup {
                         &verified,
                     )?;
                 }
-                if pre_check_http_write_kms_ddl(&auth_req, effective_level)? {
+                let kms_check_wrapped = !self.is_already_applied_migration_record(&auth_req)?;
+                if pre_check_http_write_kms_ddl(&auth_req, effective_level, kms_check_wrapped)? {
                     pre_check_apply_level = Some(effective_level);
                 }
                 let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
@@ -17465,7 +17466,8 @@ impl ShardRaftGroup {
                 let is_admin = *mig_is_admin;
                 drop(rt);
                 drop(_apply_guard);
-                if pre_check_http_write_kms_ddl(&req_copy, stamp_level)? {
+                let kms_check_wrapped = !self.is_already_applied_migration_record(&req_copy)?;
+                if pre_check_http_write_kms_ddl(&req_copy, stamp_level, kms_check_wrapped)? {
                     pre_check_apply_level = Some(stamp_level);
                 }
                 if self.pre_check_migration_dict_reads(
@@ -18000,6 +18002,31 @@ impl ShardRaftGroup {
             span_count,
             http_idemp,
         })
+    }
+
+    /// `true` when `req` is a `POST /api/v1/admin/migrations/record` for a version already
+    /// recorded in the local migration ledger and this leader has applied all earlier catalog
+    /// changes. Used so retries of a previously committed migration still reach the handler and
+    /// answer `already_applied` while bare key-DDL checks keep their prior rule.
+    fn is_already_applied_migration_record(&self, req: &HttpRequest) -> Result<bool> {
+        if !req.method.eq_ignore_ascii_case("POST")
+            || req.path != "/api/v1/admin/migrations/record"
+        {
+            return Ok(false);
+        }
+        let Ok(body_text) = std::str::from_utf8(&req.body) else {
+            return Ok(false);
+        };
+        let Ok(body_json) = json::parse(body_text) else {
+            return Ok(false);
+        };
+        let recorded = body_json
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|ver| matches!(self.db.migrations().get_applied(ver), Ok(Some(_))));
+        Ok(recorded && self.leader_ready_for_catalog_check()?)
     }
 
     /// Leader-side dictionary pre-check for `POST /api/v1/admin/migrations/record` and
@@ -25027,19 +25054,290 @@ fn replicated_migration_body_statements(
         .collect())
 }
 
+const MAX_REPLICATED_KMS_PREPARE_DEPTH: usize = 8;
+const REPLICATED_KMS_CREATE_ROTATE_REFUSAL: &str = "CREATE/ROTATE ENCRYPTION KEY cannot be replicated through the Multi-Raft log: issue it directly on each shard or use external key management";
+
+fn kms_max_prepared_placeholder_index(template: &str) -> usize {
+    let bytes = template.as_bytes();
+    let mut max_idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(idx) = template[start..end].parse::<usize>()
+                && idx <= 1024
+            {
+                max_idx = max_idx.max(idx);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    max_idx
+}
+
+fn kms_match_dollar_quote_tag(bytes: &[u8], pos: usize) -> Option<&[u8]> {
+    if bytes.get(pos) != Some(&b'$') {
+        return None;
+    }
+    let mut j = pos + 1;
+    if j < bytes.len() && bytes[j] == b'$' {
+        return Some(&bytes[pos..=j]);
+    }
+    if j >= bytes.len() || !(bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' || bytes[j] >= 0x80)
+    {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len()
+        && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] >= 0x80)
+    {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'$' {
+        Some(&bytes[pos..=j])
+    } else {
+        None
+    }
+}
+
+/// Replace active `$n` (`n >= 1`) placeholders outside comments and quoted literals with a probe
+/// string literal, using either standard or ClickHouse quote scanning. Used as a fallback when
+/// placeholders exceed index 1024 or when a ClickHouse backslash-escaped quote precedes `$n`.
+fn kms_bind_prepared_placeholders_scan(
+    template: &str,
+    probe_lit: &str,
+    clickhouse_quotes: bool,
+) -> Option<String> {
+    if template.len() > crate::security::MAX_EXPANDED_SQL_BYTES {
+        return None;
+    }
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len().saturating_add(32));
+    let mut i = 0usize;
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&template[start..i]);
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&template[start..i]);
+            continue;
+        }
+        if matches!(bytes[i], b'E' | b'e')
+            && bytes.get(i + 1) == Some(&b'\'')
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let start = i;
+            i = crate::query::lexer::scan_clickhouse_quoted_literal(template, i + 1, b'\'').0;
+            out.push_str(&template[start..i]);
+            continue;
+        }
+        if matches!(bytes[i], b'\'' | b'"' | b'`') {
+            let q = bytes[i];
+            let start = i;
+            if clickhouse_quotes {
+                i = crate::query::lexer::scan_clickhouse_quoted_literal(template, start, q).0;
+            } else {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == q {
+                        if bytes.get(i + 1) == Some(&q) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += template[i..].chars().next().unwrap().len_utf8();
+                    }
+                }
+            }
+            out.push_str(&template[start..i]);
+            continue;
+        }
+        if let Some(tag) = kms_match_dollar_quote_tag(bytes, i) {
+            let start = i;
+            i += tag.len();
+            let mut closed = false;
+            while i + tag.len() <= bytes.len() {
+                if &bytes[i..i + tag.len()] == tag {
+                    i += tag.len();
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                i = bytes.len();
+            }
+            out.push_str(&template[start..i]);
+            continue;
+        }
+        if bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && (i == 0 || !is_ident(bytes[i - 1]))
+        {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            let idx = template[start..end].parse::<usize>().ok()?;
+            if idx == 0 {
+                return None;
+            }
+            out.push_str(probe_lit);
+            if out.len() > crate::security::MAX_EXPANDED_SQL_BYTES {
+                return None;
+            }
+            i = end;
+            continue;
+        }
+        let ch = template[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        out.push_str(&template[i..i + ch_len]);
+        if out.len() > crate::security::MAX_EXPANDED_SQL_BYTES {
+            return None;
+        }
+        i += ch_len;
+    }
+    Some(out)
+}
+
+fn bind_kms_prepared_template(template: &str) -> Option<String> {
+    let max_idx = kms_max_prepared_placeholder_index(template);
+    let params = vec!["p".to_string(); max_idx];
+    match crate::security::bind_prepared_params(template, &params) {
+        Ok(bound) => Some(bound),
+        Err(DbError::InvalidArgument(msg))
+            if msg.contains("out of range") && !msg.contains("$0 ") =>
+        {
+            kms_bind_prepared_placeholders_scan(template, "'p'", false)
+        }
+        Err(_) => None,
+    }
+}
+
+/// Unwrap nested `EXPLAIN ANALYZE` and `PREPARE` wrappers to refuse replicated `CREATE` / `ROTATE
+/// ENCRYPTION KEY` statements (and `PREPARE` nesting deeper than
+/// [`MAX_REPLICATED_KMS_PREPARE_DEPTH`]) before the Raft log. Wrapped `SHRED ENCRYPTION KEY` keeps
+/// its existing behavior.
+fn check_wrapped_kms_stmt(
+    stmt: &crate::query::ast::Statement,
+    apply_level: u32,
+    prepare_depth: usize,
+) -> Result<()> {
+    use crate::query::ast::Statement;
+    use crate::query::lexer::{LegacyClickHouseEscapes, SqlDialect};
+
+    let mut cur = stmt;
+    while let Statement::ExplainAnalyze(inner) = cur {
+        cur = inner;
+    }
+    match cur {
+        Statement::CreateEncryptionKey { .. } | Statement::RotateEncryptionKey { .. } => {
+            Err(DbError::InvalidArgument(
+                REPLICATED_KMS_CREATE_ROTATE_REFUSAL.into(),
+            ))
+        }
+        Statement::PrepareStmt { sql_template, .. } => {
+            if prepare_depth >= MAX_REPLICATED_KMS_PREPARE_DEPTH {
+                return Err(DbError::InvalidArgument(format!(
+                    "replicated PREPARE nesting exceeds maximum depth of {MAX_REPLICATED_KMS_PREPARE_DEPTH}"
+                )));
+            }
+            let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+            let mut candidates: Vec<Statement> = Vec::new();
+            let mut seen_prepare_templates: Vec<String> = Vec::new();
+            let mut push_candidate = |parsed: Statement| {
+                if let Statement::PrepareStmt {
+                    ref sql_template, ..
+                } = parsed
+                {
+                    if seen_prepare_templates.iter().any(|t| t == sql_template) {
+                        return;
+                    }
+                    seen_prepare_templates.push(sql_template.clone());
+                }
+                candidates.push(parsed);
+            };
+            if let Some(bound) = bind_kms_prepared_template(sql_template) {
+                if let Ok(parsed) =
+                    crate::query::parser::parse_query_with_dialect(&bound, SqlDialect::Standard)
+                {
+                    push_candidate(parsed);
+                }
+                let ch_parsed = {
+                    let _legacy = LegacyClickHouseEscapes::enter();
+                    crate::query::parser::parse_query_with_dialect(&bound, SqlDialect::ClickHouse)
+                };
+                if let Ok(parsed) = ch_parsed {
+                    push_candidate(parsed);
+                }
+            }
+            if sql_template.contains('\\')
+                && sql_template.contains('$')
+                && let Some(ch_bound) =
+                    kms_bind_prepared_placeholders_scan(sql_template, "'p'", true)
+            {
+                let ch_parsed = {
+                    let _legacy = LegacyClickHouseEscapes::enter();
+                    crate::query::parser::parse_query_with_dialect(&ch_bound, SqlDialect::ClickHouse)
+                };
+                if let Ok(parsed) = ch_parsed {
+                    push_candidate(parsed);
+                }
+            }
+            for inner in &candidates {
+                check_wrapped_kms_stmt(inner, apply_level, prepare_depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Refuse encryption-key DDL before it enters the Multi-Raft log: `CREATE`/`ROTATE ENCRYPTION KEY`
-/// are never replicated (their key material is non-deterministic or secret), and `SHRED ENCRYPTION
-/// KEY` requires the shard's effective apply level to be at least `LEVEL_REPLICATED_KMS_SHRED`.
-/// Returns `Ok(true)` when the statement was a level-gated `SHRED ENCRYPTION KEY`.
+/// (including forms wrapped in `EXPLAIN ANALYZE` or `PREPARE`) are never replicated (their key
+/// material is non-deterministic or secret), and `SHRED ENCRYPTION KEY` requires the shard's
+/// effective apply level to be at least `LEVEL_REPLICATED_KMS_SHRED`.
+/// Returns `Ok(true)` when the statement was a bare level-gated `SHRED ENCRYPTION KEY`.
 fn pre_check_replicated_kms_stmt(
     stmt: &crate::query::ast::Statement,
     apply_level: u32,
+) -> Result<bool> {
+    pre_check_replicated_kms_stmt_mode(stmt, apply_level, true)
+}
+
+fn pre_check_replicated_kms_stmt_mode(
+    stmt: &crate::query::ast::Statement,
+    apply_level: u32,
+    check_wrapped: bool,
 ) -> Result<bool> {
     use crate::query::ast::Statement;
     match stmt {
         Statement::CreateEncryptionKey { .. } | Statement::RotateEncryptionKey { .. } => {
             Err(DbError::InvalidArgument(
-                "CREATE/ROTATE ENCRYPTION KEY cannot be replicated through the Multi-Raft log: issue it directly on each shard or use external key management".into(),
+                REPLICATED_KMS_CREATE_ROTATE_REFUSAL.into(),
             ))
         }
         Statement::ShredEncryptionKey { .. }
@@ -25051,19 +25349,30 @@ fn pre_check_replicated_kms_stmt(
             )))
         }
         Statement::ShredEncryptionKey { .. } => Ok(true),
+        Statement::ExplainAnalyze(_) | Statement::PrepareStmt { .. } if check_wrapped => {
+            check_wrapped_kms_stmt(stmt, apply_level, 0)?;
+            Ok(false)
+        }
         _ => Ok(false),
     }
 }
 
 /// Refuse encryption-key DDL on any SQL-executing replicated HTTP write (`/api/v1/query`, ClickHouse
-/// `POST /` including query-param + body and compressed payloads, and admin migration record /
-/// rollback payloads) before the command enters the Multi-Raft log.
-/// Returns `Ok(true)` when any checked statement was a level-gated `SHRED ENCRYPTION KEY`.
-fn pre_check_http_write_kms_ddl(req: &HttpRequest, apply_level: u32) -> Result<bool> {
-    use crate::query::lexer::SqlDialect;
+/// `POST /` including query-param + body, parameter substitution, and compressed payloads, `/mcp`
+/// `trajectdb_query_sql`, and admin migration record / rollback payloads) before the command enters
+/// the Multi-Raft log. When `check_wrapped` is `false` (used for retries of an already-recorded
+/// migration version), only bare statements are checked.
+/// Returns `Ok(true)` when any checked statement was a bare level-gated `SHRED ENCRYPTION KEY`.
+fn pre_check_http_write_kms_ddl(
+    req: &HttpRequest,
+    apply_level: u32,
+    check_wrapped: bool,
+) -> Result<bool> {
+    use crate::query::lexer::{LegacyClickHouseEscapes, SqlDialect};
     if !req.method.eq_ignore_ascii_case("POST") {
         return Ok(false);
     }
+    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
     let check_sql = |sql: &str, dialect: SqlDialect| -> Result<bool> {
         if !sql
             .as_bytes()
@@ -25072,13 +25381,24 @@ fn pre_check_http_write_kms_ddl(req: &HttpRequest, apply_level: u32) -> Result<b
         {
             return Ok(false);
         }
-        if let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, dialect) {
-            return pre_check_replicated_kms_stmt(&stmt, apply_level);
+        let parse_one = |s: &str| -> Result<crate::query::ast::Statement> {
+            match crate::query::parser::parse_query_with_dialect(s, dialect) {
+                Ok(stmt) => Ok(stmt),
+                Err(err) if dialect == SqlDialect::ClickHouse => {
+                    let _legacy = LegacyClickHouseEscapes::enter();
+                    crate::query::parser::parse_query_with_dialect(s, dialect).or(Err(err))
+                }
+                Err(err) => Err(err),
+            }
+        };
+        if let Ok(stmt) = parse_one(sql) {
+            return pre_check_replicated_kms_stmt_mode(&stmt, apply_level, check_wrapped);
         }
         let mut checked_shred = false;
         for piece in crate::storage::migrations::split_sql_statements(sql) {
-            if let Ok(stmt) = crate::query::parser::parse_query_with_dialect(&piece, dialect) {
-                checked_shred |= pre_check_replicated_kms_stmt(&stmt, apply_level)?;
+            if let Ok(stmt) = parse_one(&piece) {
+                checked_shred |=
+                    pre_check_replicated_kms_stmt_mode(&stmt, apply_level, check_wrapped)?;
             }
         }
         Ok(checked_shred)
@@ -25096,7 +25416,8 @@ fn pre_check_http_write_kms_ddl(req: &HttpRequest, apply_level: u32) -> Result<b
             if let Ok(stmt) =
                 crate::query::parser::parse_query_with_dialect(&piece, SqlDialect::Standard)
             {
-                checked_shred |= pre_check_replicated_kms_stmt(&stmt, apply_level)?;
+                checked_shred |=
+                    pre_check_replicated_kms_stmt_mode(&stmt, apply_level, check_wrapped)?;
             }
         }
         Ok(checked_shred)
@@ -25109,8 +25430,31 @@ fn pre_check_http_write_kms_ddl(req: &HttpRequest, apply_level: u32) -> Result<b
             }
         }
         "/" => {
-            if let Some(handler_sql) = crate::server::routes::clickhouse_http_handler_sql(req) {
+            if let Some((_sent, prepared)) = crate::server::routes::clickhouse_http_request_sql(req)
+                && let Some(prep_sql) = prepared
+            {
+                checked_shred |= check_sql(&prep_sql, SqlDialect::ClickHouse)?;
+            } else if let Some(handler_sql) = crate::server::routes::clickhouse_http_handler_sql(req)
+            {
                 checked_shred |= check_sql(&handler_sql, SqlDialect::ClickHouse)?;
+            }
+        }
+        "/mcp" => {
+            if let Some(call) = std::str::from_utf8(&req.body)
+                .ok()
+                .and_then(|text| json::parse(text).ok())
+            {
+                let params = call.get("params");
+                let tool = params.and_then(|p| p.get("name")).and_then(|v| v.as_str());
+                let sql = params
+                    .and_then(|p| p.get("arguments"))
+                    .and_then(|a| a.get("query").or_else(|| a.get("sql")))
+                    .and_then(|v| v.as_str());
+                if tool == Some("trajectdb_query_sql")
+                    && let Some(s) = sql
+                {
+                    checked_shred |= check_sql(s, SqlDialect::Standard)?;
+                }
             }
         }
         "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback" => {
@@ -78043,6 +78387,323 @@ mod routed_replication_tests {
             "refused KMS DDL must not append anything to the Raft log"
         );
 
+        // Wrapped CREATE and ROTATE ENCRYPTION KEY statements must also be refused before the
+        // Raft log across ExecuteDdl, /api/v1/query, ClickHouse /, /mcp, migration record, and
+        // migration rollback.
+        let make_http_post = |path: &str, query: &str, body: &[u8]| {
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("authorization".into(), "Bearer sk_kms_gate_adm".into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: crate::codec::base64::base64_encode(body),
+                headers: hdrs,
+                auth_token: Some("sk_kms_gate_adm".into()),
+                principal: None,
+            }
+        };
+        let make_query_json = |sql: &str| {
+            let mut m = BTreeMap::new();
+            m.insert("query".into(), JsonValue::String(sql.into()));
+            JsonValue::Object(m).to_canonical_string()
+        };
+        let make_mcp_json = |sql: &str| {
+            let mut args = BTreeMap::new();
+            args.insert("query".into(), JsonValue::String(sql.into()));
+            let mut params = BTreeMap::new();
+            params.insert("name".into(), JsonValue::String("trajectdb_query_sql".into()));
+            params.insert("arguments".into(), JsonValue::Object(args));
+            let mut root = BTreeMap::new();
+            root.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+            root.insert("id".into(), JsonValue::Int(1));
+            root.insert("method".into(), JsonValue::String("tools/call".into()));
+            root.insert("params".into(), JsonValue::Object(params));
+            JsonValue::Object(root).to_canonical_string()
+        };
+        let make_mig_record_stmts_json = |ver: &str, stmts: &[&str]| {
+            let mut root = BTreeMap::new();
+            root.insert("version".into(), JsonValue::String(ver.into()));
+            root.insert(
+                "statements".into(),
+                JsonValue::Array(
+                    stmts
+                        .iter()
+                        .map(|s| JsonValue::String((*s).into()))
+                        .collect(),
+                ),
+            );
+            JsonValue::Object(root).to_canonical_string()
+        };
+        let make_mig_record_sql_json = |ver: &str, sql: &str| {
+            let mut root = BTreeMap::new();
+            root.insert("version".into(), JsonValue::String(ver.into()));
+            root.insert("sql".into(), JsonValue::String(sql.into()));
+            JsonValue::Object(root).to_canonical_string()
+        };
+        let make_mig_rollback_json = |ver: &str, inv: &[&str]| {
+            let mut root = BTreeMap::new();
+            root.insert("version".into(), JsonValue::String(ver.into()));
+            root.insert(
+                "inverse_sqls".into(),
+                JsonValue::Array(inv.iter().map(|s| JsonValue::String((*s).into())).collect()),
+            );
+            JsonValue::Object(root).to_canonical_string()
+        };
+        let assert_refused_all_routes = |sql: &str, tag: &str| {
+            let err_ddl = group
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.into(), None), None)
+                .expect_err(&format!("ExecuteDdl {tag} must be refused before log"));
+            assert!(
+                matches!(err_ddl, DbError::InvalidArgument(_)),
+                "ExecuteDdl {tag}: expected InvalidArgument, got {err_ddl:?}"
+            );
+            for (route_label, cmd) in [
+                (
+                    "/api/v1/query",
+                    make_http_post("/api/v1/query", "", make_query_json(sql).as_bytes()),
+                ),
+                ("CH /", make_http_post("/", "", sql.as_bytes())),
+                (
+                    "/mcp",
+                    make_http_post("/mcp", "", make_mcp_json(sql).as_bytes()),
+                ),
+                (
+                    "migrations/record statements",
+                    make_http_post(
+                        "/api/v1/admin/migrations/record",
+                        "",
+                        make_mig_record_stmts_json("v_wrap_rec_l1", &[sql]).as_bytes(),
+                    ),
+                ),
+                (
+                    "migrations/record sql",
+                    make_http_post(
+                        "/api/v1/admin/migrations/record",
+                        "",
+                        make_mig_record_sql_json("v_wrap_sql_l1", sql).as_bytes(),
+                    ),
+                ),
+                (
+                    "migrations/rollback",
+                    make_http_post(
+                        "/api/v1/admin/migrations/rollback",
+                        "",
+                        make_mig_rollback_json("v_wrap_rb_l1", &[sql]).as_bytes(),
+                    ),
+                ),
+            ] {
+                let err = group
+                    .propose_cmd_local(cmd, None)
+                    .expect_err(&format!("{route_label} {tag} must be refused before log"));
+                assert!(
+                    matches!(err, DbError::InvalidArgument(_)),
+                    "{route_label} {tag}: expected InvalidArgument, got {err:?}"
+                );
+            }
+        };
+
+        let base_ddls = [
+            "CREATE ENCRYPTION KEY k_wrapped FROM SECRET 'marker'",
+            "ROTATE ENCRYPTION KEY k_wrapped FROM SECRET 'marker'",
+        ];
+        let wrappers = [
+            "EXPLAIN ANALYZE",
+            "EXPLAIN ANALYZE EXPLAIN ANALYZE",
+            "PREPARE p AS",
+            "PREPARE p AS EXPLAIN ANALYZE",
+        ];
+        for base in base_ddls {
+            for wrap in wrappers {
+                let full_sql = format!("{wrap} {base}");
+                assert_refused_all_routes(&full_sql, &full_sql);
+            }
+        }
+
+        // Placeholder template, nested PREPARE migration, ClickHouse backslash-escaped template,
+        // ClickHouse parameter-substituted template, and excessive PREPARE nesting depth (> 8).
+        assert_refused_all_routes(
+            "PREPARE p AS CREATE ENCRYPTION KEY $1",
+            "prepare placeholder $1",
+        );
+        assert_refused_all_routes(
+            "PREPARE p AS CREATE ENCRYPTION KEY $1025",
+            "prepare high placeholder $1025",
+        );
+        for (label, body) in [
+            (
+                "nested migration statements",
+                make_mig_record_stmts_json(
+                    "v_nested_mig_l1",
+                    &[
+                        "PREPARE p AS PREPARE q AS CREATE ENCRYPTION KEY k_nested_mig",
+                        "EXECUTE p",
+                        "EXECUTE q",
+                    ],
+                ),
+            ),
+            (
+                "nested migration sql",
+                make_mig_record_sql_json(
+                    "v_nested_mig_sql_l1",
+                    "PREPARE p AS PREPARE q AS CREATE ENCRYPTION KEY k_nested_mig; EXECUTE p; EXECUTE q",
+                ),
+            ),
+        ] {
+            let err = group
+                .propose_cmd_local(
+                    make_http_post("/api/v1/admin/migrations/record", "", body.as_bytes()),
+                    None,
+                )
+                .expect_err(&format!("{label} must be refused before log"));
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "{label}: expected InvalidArgument, got {err:?}"
+            );
+        }
+        for (ch_label, qp, ch_sql) in [
+            (
+                "CH PREPARE escaped quote",
+                "",
+                r"PREPARE p AS CREATE ENCRYPTION KEY k_ch_esc FROM SECRET 'pa\'ss'",
+            ),
+            (
+                "CH PREPARE escaped quote + placeholder",
+                "",
+                r"PREPARE p AS CREATE ENCRYPTION KEY $1 FROM SECRET 'a\'$2'",
+            ),
+            (
+                "CH param-bound EXPLAIN ANALYZE CREATE KEY",
+                "param_k=k_ch_param",
+                "EXPLAIN ANALYZE CREATE ENCRYPTION KEY {k:String}",
+            ),
+        ] {
+            let err = group
+                .propose_cmd_local(make_http_post("/", qp, ch_sql.as_bytes()), None)
+                .expect_err(&format!("{ch_label} must be refused before log"));
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "{ch_label}: expected InvalidArgument, got {err:?}"
+            );
+        }
+        let prep_depth_8_kms = "PREPARE p1 AS PREPARE p2 AS PREPARE p3 AS PREPARE p4 AS \
+            PREPARE p5 AS PREPARE p6 AS PREPARE p7 AS PREPARE p8 AS \
+            CREATE ENCRYPTION KEY k_depth8 FROM SECRET 'marker'";
+        let prep_depth_9_kms = "PREPARE p1 AS PREPARE p2 AS PREPARE p3 AS PREPARE p4 AS \
+            PREPARE p5 AS PREPARE p6 AS PREPARE p7 AS PREPARE p8 AS PREPARE p9 AS \
+            CREATE ENCRYPTION KEY k_depth9 FROM SECRET 'marker'";
+        let prep_depth_9_select = "PREPARE p1 AS PREPARE p2 AS PREPARE p3 AS PREPARE p4 AS \
+            PREPARE p5 AS PREPARE p6 AS PREPARE p7 AS PREPARE p8 AS PREPARE p9 AS SELECT 1";
+        let prep_depth_8_select = "PREPARE p1 AS PREPARE p2 AS PREPARE p3 AS PREPARE p4 AS             PREPARE p5 AS PREPARE p6 AS PREPARE p7 AS PREPARE p8 AS SELECT 1";
+        let stmt_depth_8_select = crate::query::parser::parse_query(prep_depth_8_select).unwrap();
+        assert!(
+            !pre_check_replicated_kms_stmt(&stmt_depth_8_select, 1).unwrap(),
+            "8 nested PREPARE layers around SELECT must remain allowed"
+        );
+        for (label, deep_sql) in [
+            ("depth 8 kms", prep_depth_8_kms),
+            ("depth 9 kms", prep_depth_9_kms),
+            ("depth 9 select", prep_depth_9_select),
+        ] {
+            let err = group
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, deep_sql.into(), None), None)
+                .expect_err(&format!("{label} must be refused before log"));
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "{label}: expected InvalidArgument, got {err:?}"
+            );
+        }
+
+        assert_eq!(
+            group.status().unwrap().log_len,
+            log_len_before,
+            "refused wrapped KMS DDL must not append anything to the Raft log"
+        );
+        assert!(
+            db.list_named_encryption_keys().unwrap().is_empty(),
+            "refused wrapped KMS DDL must not create any encryption key"
+        );
+        {
+            let rt = group.runtime.lock().unwrap();
+            for entry in &rt.node.log {
+                assert!(
+                    !entry.command.windows(6).any(|w| w == b"marker"),
+                    "secret marker must never appear in Raft log entries"
+                );
+            }
+        }
+
+        // Unchanged at level 1: EXPLAIN ANALYZE SHRED ENCRYPTION KEY and PREPARE/EXECUTE of an
+        // INSERT carrying the word "encryption" remain accepted.
+        db.query("CREATE ENCRYPTION KEY pii_wrap_l1").unwrap();
+        let (shred_idx, shred_term, _) = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "EXPLAIN ANALYZE SHRED ENCRYPTION KEY pii_wrap_l1".into(),
+                    None,
+                ),
+                None,
+            )
+            .expect("wrapped SHRED must keep prior level-1 behavior")
+            .expect("leader accepted");
+        group
+            .wait_for_commit(shred_idx, shred_term, 1, Duration::from_secs(5))
+            .expect("level-1 EXPLAIN ANALYZE SHRED commits and applies");
+        assert!(db.is_named_key_retired("pii_wrap_l1"));
+
+        let (ct_idx, ct_term, _) = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE TABLE t_enc_text_l1 (id Int64, note String) ENGINE = MergeTree ORDER BY id".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        group
+            .wait_for_commit(ct_idx, ct_term, 1, Duration::from_secs(5))
+            .unwrap();
+        let (prep_idx, prep_term, _) = group
+            .propose_cmd_local(
+                make_http_post(
+                    "/api/v1/query",
+                    "",
+                    make_query_json(
+                        "PREPARE ins_enc_l1 AS INSERT INTO t_enc_text_l1 VALUES (1, 'encryption')",
+                    )
+                    .as_bytes(),
+                ),
+                None,
+            )
+            .expect("PREPARE of benign INSERT containing 'encryption' must succeed at level 1")
+            .expect("leader accepted");
+        let prep_rec = group
+            .wait_for_commit(prep_idx, prep_term, 1, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(prep_rec.http_status, Some(200));
+        let (exec_idx, exec_term, _) = group
+            .propose_cmd_local(
+                make_http_post(
+                    "/api/v1/query",
+                    "",
+                    make_query_json("EXECUTE ins_enc_l1").as_bytes(),
+                ),
+                None,
+            )
+            .expect("EXECUTE of benign INSERT containing 'encryption' must succeed at level 1")
+            .expect("leader accepted");
+        let exec_rec = group
+            .wait_for_commit(exec_idx, exec_term, 1, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(exec_rec.http_status, Some(200));
+        let rows_l1 = db.query("SELECT id, note FROM t_enc_text_l1").unwrap();
+        assert_eq!(rows_l1.rows.len(), 1);
+        assert_eq!(rows_l1.rows[0][1], JsonValue::String("encryption".into()));
+
         // Verify replay idempotency helper for SHRED ENCRYPTION KEY: false at level 1, true at
         // level 2 once the key is durably retired, and false for a key that was never retired.
         db.query("CREATE ENCRYPTION KEY pii_replay").unwrap();
@@ -78071,6 +78732,141 @@ mod routed_replication_tests {
 
         drop(group);
         drop(db);
+
+        // Three servers without a master key: EXPLAIN ANALYZE CREATE ENCRYPTION KEY returns HTTP
+        // 400 before entering the log and zero followers halt.
+        let mut dbs_nomk: Vec<Arc<TrajectDb>> = Vec::new();
+        for nid in 1..=3u64 {
+            let mut ncfg = DbConfig::new(dir.join(format!("nomk_db_{nid}")));
+            ncfg.api_keys = vec!["sk_nomk_adm".into()];
+            ncfg.key_ring = None;
+            ncfg.auto_sketch_embeddings = false;
+            ncfg.async_secondary_indexing = false;
+            dbs_nomk.push(Arc::new(TrajectDb::open(ncfg).unwrap()));
+        }
+        let mut nodes_nomk = Vec::new();
+        for nid in 1..=3u64 {
+            let mut rncfg =
+                MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("nomk_node_{nid}")));
+            rncfg.heartbeat_ms = 40;
+            rncfg.election_timeout_ms = 300;
+            nodes_nomk.push(MultiRaftClusterNode::spawn(rncfg).unwrap());
+        }
+        let mut groups_nomk = Vec::new();
+        for (n, db_n) in nodes_nomk.iter().zip(&dbs_nomk) {
+            let peers: HashMap<u64, String> = nodes_nomk
+                .iter()
+                .filter(|p| p.node_id() != n.node_id())
+                .map(|p| (p.node_id(), p.addr().to_string()))
+                .collect();
+            groups_nomk.push(n.add_shard(0, peers, db_n.clone(), None).unwrap());
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let leader_idx = loop {
+            assert!(Instant::now() < deadline, "timed out waiting for 3-node leader");
+            if let Some(i) = groups_nomk.iter().position(|g| {
+                g.status().is_ok_and(|s| {
+                    s.role == RaftRole::Leader
+                        && g.apply_level() == crate::cluster::apply_level::APPLY_LEVEL_MAX
+                        && g.last_applied_index() >= s.log_len as u64
+                })
+            }) {
+                break i;
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        let replicas: Vec<ShardReplicaEndpoint> = nodes_nomk
+            .iter()
+            .map(|n| {
+                ShardReplicaEndpoint::new(n.node_id(), 0, n.addr().to_string(), n.addr().to_string())
+            })
+            .collect();
+        let mut rmap = HashMap::new();
+        rmap.insert(0u32, replicas);
+        let router = ShardLeaderRouter::with_replicas(rmap, None, "");
+        let st_before_3node = groups_nomk[leader_idx].status().unwrap();
+
+        let mut hdrs_nomk = BTreeMap::new();
+        hdrs_nomk.insert("authorization".into(), "Bearer sk_nomk_adm".into());
+        let explain_create_body =
+            br#"{"query":"EXPLAIN ANALYZE CREATE ENCRYPTION KEY k_nomk FROM SECRET 'marker'"}"#;
+        let explain_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(explain_create_body),
+            headers: hdrs_nomk,
+            auth_token: Some("sk_nomk_adm".into()),
+            principal: None,
+        };
+        let err_3node = router
+            .propose_cmd_with_failover(0, &explain_cmd, None, Duration::from_secs(10))
+            .expect_err("3-node cluster without master key must refuse wrapped CREATE ENCRYPTION KEY");
+        assert!(
+            matches!(err_3node, DbError::InvalidArgument(_)),
+            "expected InvalidArgument (400), got {err_3node:?}"
+        );
+        assert_eq!(err_3node.http_status(), 400);
+        let st_after_3node = groups_nomk[leader_idx].status().unwrap();
+        if st_after_3node.current_term == st_before_3node.current_term {
+            assert_eq!(
+                st_after_3node.log_len,
+                st_before_3node.log_len,
+                "refused wrapped CREATE ENCRYPTION KEY must not append to 3-node leader log"
+            );
+        }
+        for (idx_srv, g) in groups_nomk.iter().enumerate() {
+            let rt = g.runtime.lock().unwrap();
+            for entry in &rt.node.log {
+                assert!(
+                    !entry.command.windows(6).any(|w| w == b"k_nomk" || w == b"marker"),
+                    "server {idx_srv}: refused wrapped CREATE ENCRYPTION KEY must not enter log"
+                );
+            }
+        }
+
+        // Follow-up write commits and applies on all 3 servers; zero followers halt.
+        let ok_receipt = router
+            .propose_cmd_with_failover(
+                0,
+                &MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE TABLE t_after_3node_kms (id Int64) ENGINE = MergeTree ORDER BY id"
+                        .into(),
+                    None,
+                ),
+                None,
+                Duration::from_secs(10),
+            )
+            .expect("follow-up write on 3-node cluster must commit cleanly");
+        let sync_deadline = Instant::now() + Duration::from_secs(10);
+        while groups_nomk
+            .iter()
+            .any(|g| g.last_applied_index() < ok_receipt.index)
+        {
+            assert!(
+                Instant::now() < sync_deadline,
+                "timed out waiting for all 3 replicas to apply follow-up write"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        for (idx_srv, db_srv) in dbs_nomk.iter().enumerate() {
+            assert!(
+                !db_srv.is_multi_raft_apply_halted(),
+                "server {idx_srv} must not halt after refused wrapped CREATE ENCRYPTION KEY"
+            );
+            assert!(
+                db_srv.custom_tables().describe_table("t_after_3node_kms").is_ok(),
+                "server {idx_srv} must apply follow-up DDL"
+            );
+        }
+        drop(groups_nomk);
+        for n in nodes_nomk {
+            n.stop();
+        }
+        drop(dbs_nomk);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -78357,7 +79153,7 @@ mod routed_replication_tests {
             replay_out.apply_error
         );
 
-        // CREATE/ROTATE remain unconditionally refused even at active level 2.
+        // CREATE/ROTATE remain unconditionally refused even at active level 2 (bare and wrapped).
         let err_create = group2
             .propose_cmd_local(
                 MultiRaftCmd::execute_ddl(
@@ -78369,6 +79165,325 @@ mod routed_replication_tests {
             )
             .expect_err("CREATE ENCRYPTION KEY must remain refused at level 2");
         assert!(matches!(err_create, DbError::InvalidArgument(_)), "got {err_create:?}");
+
+        let l2_log_before = group2.status().unwrap().log_len;
+        let l2_keys_before = db.list_named_encryption_keys().unwrap().len();
+        let make_l2_post = |path: &str, query: &str, body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            body_b64: crate::codec::base64::base64_encode(body),
+            headers: hdrs.clone(),
+            auth_token: Some("sk_kms_lvl_adm".into()),
+            principal: None,
+        };
+        let make_l2_query = |sql: &str| {
+            let mut m = BTreeMap::new();
+            m.insert("query".into(), JsonValue::String(sql.into()));
+            JsonValue::Object(m).to_canonical_string()
+        };
+        let make_l2_mcp = |sql: &str| {
+            let mut args = BTreeMap::new();
+            args.insert("query".into(), JsonValue::String(sql.into()));
+            let mut params = BTreeMap::new();
+            params.insert("name".into(), JsonValue::String("trajectdb_query_sql".into()));
+            params.insert("arguments".into(), JsonValue::Object(args));
+            let mut root = BTreeMap::new();
+            root.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+            root.insert("id".into(), JsonValue::Int(2));
+            root.insert("method".into(), JsonValue::String("tools/call".into()));
+            root.insert("params".into(), JsonValue::Object(params));
+            JsonValue::Object(root).to_canonical_string()
+        };
+        let make_l2_mig_stmts = |ver: &str, stmts: &[&str]| {
+            let mut root = BTreeMap::new();
+            root.insert("version".into(), JsonValue::String(ver.into()));
+            root.insert(
+                "statements".into(),
+                JsonValue::Array(
+                    stmts
+                        .iter()
+                        .map(|s| JsonValue::String((*s).into()))
+                        .collect(),
+                ),
+            );
+            JsonValue::Object(root).to_canonical_string()
+        };
+        let make_l2_mig_rb = |ver: &str, inv: &[&str]| {
+            let mut root = BTreeMap::new();
+            root.insert("version".into(), JsonValue::String(ver.into()));
+            root.insert(
+                "inverse_sqls".into(),
+                JsonValue::Array(inv.iter().map(|s| JsonValue::String((*s).into())).collect()),
+            );
+            JsonValue::Object(root).to_canonical_string()
+        };
+
+        for base in [
+            "CREATE ENCRYPTION KEY k_l2_wrap FROM SECRET 'marker'",
+            "ROTATE ENCRYPTION KEY k_l2_wrap FROM SECRET 'marker'",
+        ] {
+            for wrap in [
+                "EXPLAIN ANALYZE",
+                "EXPLAIN ANALYZE EXPLAIN ANALYZE",
+                "PREPARE p AS",
+                "PREPARE p AS EXPLAIN ANALYZE",
+            ] {
+                let sql = format!("{wrap} {base}");
+                let err_ddl = group2
+                    .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.clone(), None), None)
+                    .expect_err(&format!("L2 ExecuteDdl {sql} must be refused"));
+                assert!(matches!(err_ddl, DbError::InvalidArgument(_)), "got {err_ddl:?}");
+                for (lbl, cmd) in [
+                    (
+                        "L2 /api/v1/query",
+                        make_l2_post("/api/v1/query", "", make_l2_query(&sql).as_bytes()),
+                    ),
+                    ("L2 CH /", make_l2_post("/", "", sql.as_bytes())),
+                    (
+                        "L2 /mcp",
+                        make_l2_post("/mcp", "", make_l2_mcp(&sql).as_bytes()),
+                    ),
+                    (
+                        "L2 migrations/record",
+                        make_l2_post(
+                            "/api/v1/admin/migrations/record",
+                            "",
+                            make_l2_mig_stmts("v_l2_wrap_deny", &[sql.as_str()]).as_bytes(),
+                        ),
+                    ),
+                    (
+                        "L2 migrations/rollback",
+                        make_l2_post(
+                            "/api/v1/admin/migrations/rollback",
+                            "",
+                            make_l2_mig_rb("v_l2_rb_deny", &[sql.as_str()]).as_bytes(),
+                        ),
+                    ),
+                ] {
+                    let err = group2
+                        .propose_cmd_local(cmd, None)
+                        .expect_err(&format!("{lbl} {sql} must be refused at level 2"));
+                    assert!(matches!(err, DbError::InvalidArgument(_)), "{lbl}: got {err:?}");
+                }
+            }
+        }
+        // Nested PREPARE migration, $1 placeholder, and ClickHouse escaped quote at level 2.
+        let nested_l2_mig = make_l2_mig_stmts(
+            "v_l2_nested_prep",
+            &[
+                "PREPARE p AS PREPARE q AS CREATE ENCRYPTION KEY k_l2_nested",
+                "EXECUTE p",
+                "EXECUTE q",
+            ],
+        );
+        for (lbl, cmd) in [
+            (
+                "L2 nested PREPARE migration",
+                make_l2_post(
+                    "/api/v1/admin/migrations/record",
+                    "",
+                    nested_l2_mig.as_bytes(),
+                ),
+            ),
+            (
+                "L2 PREPARE $1",
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PREPARE p AS CREATE ENCRYPTION KEY $1".into(),
+                    None,
+                ),
+            ),
+            (
+                "L2 CH PREPARE escaped quote",
+                make_l2_post(
+                    "/",
+                    "",
+                    br"PREPARE p AS CREATE ENCRYPTION KEY k_l2_ch FROM SECRET 'pa\'ss'",
+                ),
+            ),
+        ] {
+            let err = group2
+                .propose_cmd_local(cmd, None)
+                .expect_err(&format!("{lbl} must be refused before log at level 2"));
+            assert!(matches!(err, DbError::InvalidArgument(_)), "{lbl}: got {err:?}");
+        }
+        assert_eq!(
+            group2.status().unwrap().log_len,
+            l2_log_before,
+            "refused wrapped level-2 KMS DDL must not append to Raft log"
+        );
+        assert_eq!(
+            db.list_named_encryption_keys().unwrap().len(),
+            l2_keys_before,
+            "refused wrapped level-2 KMS DDL must not create any encryption key"
+        );
+
+        // Apply a migration entry from an older leader that contains
+        // `EXPLAIN ANALYZE CREATE ENCRYPTION KEY ...`, then send the exact same migration again:
+        // the retry must reach the handler and answer `200 already_applied`, while a fresh version
+        // with the same statement is still refused before the log.
+        let old_mig_body = make_l2_mig_stmts(
+            "v_old_leader_explain_kms",
+            &["EXPLAIN ANALYZE CREATE ENCRYPTION KEY k_old_mig FROM SECRET 'old_marker'"],
+        );
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let old_mig_entry = RaftLogEntry {
+            index: idx + 100,
+            term,
+            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: term,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/record".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(old_mig_body.as_bytes()),
+                headers: hdrs.clone(),
+                auth_token: Some("sk_kms_lvl_adm".into()),
+                principal: Some(admin_rp),
+            }
+            .to_log_bytes(1),
+        };
+        let old_mig_out = group2
+            .apply_single_entry(&old_mig_entry, false)
+            .expect("applying old-leader migration entry must succeed");
+        assert!(
+            old_mig_out.apply_error.is_none(),
+            "old-leader migration apply error: {:?}",
+            old_mig_out.apply_error
+        );
+        assert!(
+            db.migrations()
+                .get_applied("v_old_leader_explain_kms")
+                .unwrap()
+                .is_some(),
+            "old-leader migration version must be recorded"
+        );
+
+        let (retry_idx, retry_term, _) = group2
+            .propose_cmd_local(
+                make_l2_post(
+                    "/api/v1/admin/migrations/record",
+                    "",
+                    old_mig_body.as_bytes(),
+                ),
+                None,
+            )
+            .expect("retry of already-recorded migration must not be refused by wrapped pre-check")
+            .expect("leader accepted");
+        let retry_rec = group2
+            .wait_for_commit(retry_idx, retry_term, 1, Duration::from_secs(5))
+            .expect("retry of already-recorded migration must commit and apply");
+        assert_eq!(retry_rec.http_status, Some(200));
+        let retry_body_bytes = crate::codec::base64::base64_decode(
+            retry_rec
+                .http_body_b64
+                .as_deref()
+                .expect("retry response body"),
+        )
+        .unwrap();
+        let retry_body_str = String::from_utf8(retry_body_bytes).unwrap();
+        assert!(
+            retry_body_str.contains("already_applied"),
+            "expected already_applied on retry, got: {retry_body_str}"
+        );
+
+        let log_after_retry = group2.status().unwrap().log_len;
+        let fresh_ver_body = make_l2_mig_stmts(
+            "v_fresh_explain_kms_denied",
+            &["EXPLAIN ANALYZE CREATE ENCRYPTION KEY k_fresh_mig FROM SECRET 'marker'"],
+        );
+        let fresh_err = group2
+            .propose_cmd_local(
+                make_l2_post(
+                    "/api/v1/admin/migrations/record",
+                    "",
+                    fresh_ver_body.as_bytes(),
+                ),
+                None,
+            )
+            .expect_err("unrecorded migration version with wrapped CREATE KEY must still be refused");
+        assert!(matches!(fresh_err, DbError::InvalidArgument(_)), "got {fresh_err:?}");
+        assert_eq!(group2.status().unwrap().log_len, log_after_retry);
+
+        // Unchanged at level 2: EXPLAIN ANALYZE SHRED ENCRYPTION KEY and PREPARE/EXECUTE of an
+        // INSERT containing "encryption" remain accepted.
+        db.query("CREATE ENCRYPTION KEY pii_wrap_l2").unwrap();
+        let (wshred_idx, wshred_term, _) = group2
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "EXPLAIN ANALYZE SHRED ENCRYPTION KEY pii_wrap_l2".into(),
+                    None,
+                ),
+                None,
+            )
+            .expect("wrapped SHRED must keep prior level-2 behavior")
+            .expect("leader accepted");
+        group2
+            .wait_for_commit(wshred_idx, wshred_term, 1, Duration::from_secs(5))
+            .expect("level-2 EXPLAIN ANALYZE SHRED commits and applies");
+        assert!(db.is_named_key_retired("pii_wrap_l2"));
+
+        let (ct2_idx, ct2_term, _) = group2
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE TABLE t_enc_text_l2 (id Int64, note String) ENGINE = MergeTree ORDER BY id".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        group2
+            .wait_for_commit(ct2_idx, ct2_term, 1, Duration::from_secs(5))
+            .unwrap();
+        let (p2_idx, p2_term, _) = group2
+            .propose_cmd_local(
+                make_l2_post(
+                    "/api/v1/query",
+                    "",
+                    make_l2_query(
+                        "PREPARE ins_enc_l2 AS INSERT INTO t_enc_text_l2 VALUES (2, 'encryption')",
+                    )
+                    .as_bytes(),
+                ),
+                None,
+            )
+            .expect("PREPARE of benign INSERT containing 'encryption' must succeed at level 2")
+            .expect("leader accepted");
+        let p2_rec = group2
+            .wait_for_commit(p2_idx, p2_term, 1, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(p2_rec.http_status, Some(200));
+        let (e2_idx, e2_term, _) = group2
+            .propose_cmd_local(
+                make_l2_post(
+                    "/api/v1/query",
+                    "",
+                    make_l2_query("EXECUTE ins_enc_l2").as_bytes(),
+                ),
+                None,
+            )
+            .expect("EXECUTE of benign INSERT containing 'encryption' must succeed at level 2")
+            .expect("leader accepted");
+        let e2_rec = group2
+            .wait_for_commit(e2_idx, e2_term, 1, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(e2_rec.http_status, Some(200));
+        let rows_l2 = db.query("SELECT id, note FROM t_enc_text_l2").unwrap();
+        assert_eq!(rows_l2.rows.len(), 1);
+        assert_eq!(rows_l2.rows[0][1], JsonValue::String("encryption".into()));
 
         drop(group2);
         drop(db);
