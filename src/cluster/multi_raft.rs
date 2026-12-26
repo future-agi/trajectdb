@@ -24062,7 +24062,11 @@ impl ShardLeaderRouter {
                 ));
             }
             let mut still_pending = Vec::new();
-            for &sid in &pending {
+            for (pos, &sid) in pending.iter().enumerate() {
+                if Instant::now() >= deadline {
+                    still_pending.extend_from_slice(&pending[pos..]);
+                    break;
+                }
                 let replicas: Vec<String> = self
                     .tracker
                     .replicas(sid)
@@ -89953,6 +89957,198 @@ mod routed_replication_tests {
 
         *probe_store.group_slot.lock().unwrap() = None;
         node.stop();
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_iceberg_export_precheck_auth_no_duplicate_audit_and_non_admin_skips_probe() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        struct AuthProbeStore {
+            group_slot: Mutex<Option<Arc<ShardRaftGroup>>>,
+            probed: AtomicBool,
+            saw_unlocked_catalog_order: AtomicBool,
+            inner: crate::storage::object_store::InMemoryObjectStore,
+        }
+
+        impl AuthProbeStore {
+            fn record_probe(&self) {
+                self.probed.store(true, AtomicOrdering::SeqCst);
+                if let Some(grp) = self.group_slot.lock().unwrap().as_ref()
+                    && grp.catalog_order.try_write().is_ok()
+                {
+                    self.saw_unlocked_catalog_order
+                        .store(true, AtomicOrdering::SeqCst);
+                }
+            }
+        }
+
+        impl crate::storage::object_store::ObjectStore for AuthProbeStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.record_probe();
+                self.inner.get(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.record_probe();
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.record_probe();
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.record_probe();
+                self.inner.list(prefix)
+            }
+        }
+
+        let dir = temp_dir("iceberg_export_precheck_auth_audit");
+        let probe_store = Arc::new(AuthProbeStore {
+            group_slot: Mutex::new(None),
+            probed: AtomicBool::new(false),
+            saw_unlocked_catalog_order: AtomicBool::new(false),
+            inner: crate::storage::object_store::InMemoryObjectStore::new(),
+        });
+
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.api_keys = vec!["sk_export_admin_12345".into()];
+        db_cfg.cold_store = Some(probe_store.clone());
+        let (db, group) = open_single_leader_at_level(&dir, "auth_l3", 3, db_cfg);
+        *probe_store.group_slot.lock().unwrap() = Some(group.clone());
+
+        db.query("CREATE ROLE non_admin_role API_KEY 'sk_export_reader_12345'")
+            .unwrap();
+
+        let count_audit = |action: &str| -> usize {
+            let path = db.audit_logger().path();
+            let text = fs::read_to_string(path).unwrap_or_default();
+            text.lines()
+                .filter(|line| line.contains(&format!(r#""action":"{action}""#)))
+                .count()
+        };
+
+        let mk_cmd = |token: Option<&str>| {
+            let mut body = BTreeMap::new();
+            body.insert("prefix".into(), JsonValue::String("auth_prefix".into()));
+            body.insert("object_store".into(), JsonValue::Bool(true));
+            body.insert("table_name".into(), JsonValue::String("spans".into()));
+            body.insert("query".into(), JsonValue::String("SELECT 1 AS id".into()));
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/iceberg/export".into(),
+                query: String::new(),
+                body_b64: base64_encode(JsonValue::Object(body).to_canonical_string().as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: token.map(str::to_string),
+                principal: None,
+            }
+        };
+
+        // 1. Valid admin API key: runs export pre-check BEFORE catalog_order and emits exactly 1
+        //    `auth.success` audit record (never 2) and 0 `auth.denied`.
+        let succ_before = count_audit("auth.success");
+        let deny_before = count_audit("auth.denied");
+        probe_store.probed.store(false, AtomicOrdering::SeqCst);
+        probe_store
+            .saw_unlocked_catalog_order
+            .store(false, AtomicOrdering::SeqCst);
+        let res = group
+            .propose_cmd_local(mk_cmd(Some("sk_export_admin_12345")), None)
+            .expect("valid admin export must propose cleanly");
+        assert!(res.is_ok(), "unexpected admin propose result: {res:?}");
+        assert!(
+            probe_store.probed.load(AtomicOrdering::SeqCst),
+            "valid admin must run export pre-check"
+        );
+        assert!(
+            probe_store
+                .saw_unlocked_catalog_order
+                .load(AtomicOrdering::SeqCst),
+            "valid admin export pre-check must run before catalog_order is taken"
+        );
+        assert_eq!(
+            count_audit("auth.success") - succ_before,
+            1,
+            "valid admin export must emit exactly 1 auth.success (not 2)"
+        );
+        assert_eq!(
+            count_audit("auth.denied") - deny_before,
+            0,
+            "valid admin export must emit 0 auth.denied"
+        );
+
+        // 2. Invalid API key and missing API key: must NOT run export pre-check and must emit
+        //    exactly 1 `auth.denied` each (never 2).
+        for (label, tok) in [
+            ("invalid_key", Some("sk_export_wrong_99999")),
+            ("missing_key", None),
+        ] {
+            let deny_before = count_audit("auth.denied");
+            let succ_before = count_audit("auth.success");
+            probe_store.probed.store(false, AtomicOrdering::SeqCst);
+            let err = group
+                .propose_cmd_local(mk_cmd(tok), None)
+                .expect_err("unauthenticated export must fail");
+            assert!(
+                matches!(err, DbError::PermissionDenied(_)),
+                "{label}: expected PermissionDenied, got {err:?}"
+            );
+            assert!(
+                !probe_store.probed.load(AtomicOrdering::SeqCst),
+                "{label}: must NOT run export pre-check"
+            );
+            assert_eq!(
+                count_audit("auth.denied") - deny_before,
+                1,
+                "{label}: must emit exactly 1 auth.denied (not 2)"
+            );
+            assert_eq!(
+                count_audit("auth.success") - succ_before,
+                0,
+                "{label}: must emit 0 auth.success"
+            );
+        }
+
+        // 3. Non-admin API key: must NOT run export pre-check, returns PermissionDenied, and emits
+        //    exactly 1 `auth.success` (from real auth) and 0 `auth.denied`.
+        let succ_before = count_audit("auth.success");
+        let deny_before = count_audit("auth.denied");
+        probe_store.probed.store(false, AtomicOrdering::SeqCst);
+        let err_non_admin = group
+            .propose_cmd_local(mk_cmd(Some("sk_export_reader_12345")), None)
+            .expect_err("non-admin export must be refused");
+        assert!(
+            matches!(err_non_admin, DbError::PermissionDenied(_)),
+            "non-admin export expected PermissionDenied, got {err_non_admin:?}"
+        );
+        assert!(
+            !probe_store.probed.load(AtomicOrdering::SeqCst),
+            "non-admin export must NOT run export pre-check"
+        );
+        assert_eq!(
+            count_audit("auth.success") - succ_before,
+            1,
+            "non-admin export must emit exactly 1 auth.success (not 2)"
+        );
+        assert_eq!(
+            count_audit("auth.denied") - deny_before,
+            0,
+            "non-admin export must emit 0 auth.denied"
+        );
+
+        *probe_store.group_slot.lock().unwrap() = None;
         drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);

@@ -382,7 +382,7 @@ pub(crate) fn peek_authenticated_principal_for_precheck(
         return None;
     }
     let supplied_key = extract_supplied_api_key(req, false);
-    db.authenticate_http_bearer(supplied_key.as_deref()).ok()
+    db.peek_http_bearer_no_audit(supplied_key.as_deref())
 }
 
 /// Classify the public routes that [`authenticate_http_request_with_policy`] serves as the
