@@ -421,7 +421,7 @@ impl WriteAheadLog {
     /// Advance `next_lsn` so future WAL appends always receive an LSN strictly greater than
     /// `floor_lsn` (and strictly greater than any already-recovered local WAL LSN).
     /// Prevents post-data-dir-loss restarts from reusing LSNs below an existing remote/local
-    /// `flushed_lsn` watermark (`TRA-17`).
+    /// `flushed_lsn` watermark.
     pub fn fast_forward_lsn(&mut self, floor_lsn: u64) {
         let min_next = floor_lsn.saturating_add(1);
         if self.next_lsn < min_next {
@@ -785,7 +785,7 @@ impl WriteAheadLog {
     /// The checkpoint rotates first and then archives every older `wal/` segment whose records
     /// it covers, so count every current `wal/` segment (not only the active one) on top of the
     /// archive. A segment the checkpoint keeps or discards is still counted: this can report a
-    /// prune that does not happen, but never misses one (`TRA-60`).
+    /// prune that does not happen, but never misses one.
     fn archive_would_prune_with_caps(&self, max_segments: usize, max_bytes: u64) -> bool {
         let Some(archive_dir) = self.dir.parent().map(|p| p.join("wal_archive")) else {
             return false;
@@ -827,7 +827,7 @@ impl WriteAheadLog {
             if id >= self.segment_id {
                 continue;
             }
-            // Pre-TRA-241 incomplete headers contain no frame and should not be archived.
+            // Pre incomplete headers contain no frame and should not be archived.
             if path.metadata()?.len() < FILE_HEADER_LEN as u64 {
                 fs::remove_file(&path)?;
                 crate::storage::kernel_io::sync_dir(&self.dir)?;
