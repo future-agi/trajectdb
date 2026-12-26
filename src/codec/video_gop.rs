@@ -270,9 +270,9 @@ impl VideoCodec {
             "h264" | "avc" | "avc1" => Ok(Self::H264),
             "h265" | "hevc" | "hvc1" | "hev1" => Ok(Self::H265),
             "av1" | "av01" => Ok(Self::Av1),
-            other => Err(DbError::InvalidArgument(format!(
-                "unsupported video codec '{other}' (expected h264, h265, or av1)"
-            ))),
+            _ => Err(DbError::InvalidArgument(
+                "unsupported video codec (expected h264, h265, or av1)".into(),
+            )),
         }
     }
 
@@ -3908,5 +3908,20 @@ mod tests {
         let mut tampered = bin.clone();
         tampered[12] ^= 0x55;
         assert!(VideoGopIndex::decode_bin(&tampered).is_err());
+    }
+
+    #[test]
+    fn from_str_name_returns_fixed_message_without_echoing_input() {
+        let err = VideoCodec::from_str_name("permission denied").unwrap_err();
+        match err {
+            DbError::InvalidArgument(msg) => {
+                assert_eq!(
+                    msg,
+                    "unsupported video codec (expected h264, h265, or av1)"
+                );
+                assert!(!msg.to_ascii_lowercase().contains("permission denied"));
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
     }
 }

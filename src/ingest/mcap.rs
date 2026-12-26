@@ -1289,9 +1289,6 @@ pub(crate) fn mcap_bytes_require_spec_decode(data: &[u8]) -> bool {
     false
 }
 
-/// Read and strictly verify an **MCAP v0** binary file buffer (bounds-checked, cumulative zip-bomb
-/// safe, verifying leading/trailing magic, chunk IEEE CRC-32, `DataEnd` CRC-32, and `Footer`
-/// summary CRC-32). Permits spec-optional `crc == 0` ("CRC omitted") fields.
 fn is_zstd_oom_error(msg: &str) -> bool {
     msg.ends_with("not enough memory")
         || ((msg.starts_with("Zstd decoder init error: ")
@@ -1309,6 +1306,9 @@ pub(crate) fn map_mcap_read_error(err: DbError) -> DbError {
     }
 }
 
+/// Read and strictly verify an **MCAP v0** binary file buffer (bounds-checked, cumulative zip-bomb
+/// safe, verifying leading/trailing magic, chunk IEEE CRC-32, `DataEnd` CRC-32, and `Footer`
+/// summary CRC-32). Permits spec-optional `crc == 0` ("CRC omitted") fields.
 pub fn read_mcap(data: &[u8]) -> Result<McapEpisode> {
     read_mcap_inner(data, false)
 }

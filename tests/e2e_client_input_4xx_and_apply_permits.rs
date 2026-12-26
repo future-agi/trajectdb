@@ -229,6 +229,21 @@ fn wrong_hash_flight_policy_body() -> String {
     )
 }
 
+fn perm_denied_video_codec_body() -> String {
+    format!(
+        r#"{{"track_id":"trk_perm_codec","camera_name":"front_cam","codec":"permission denied","raw_b64":"{}"}}"#,
+        base64_encode(b"not-a-valid-stream")
+    )
+}
+
+fn perm_denied_trigger_op_body() -> &'static str {
+    r#"{"policy_id":"fleet_bad_op","version":1,"rules":[{"rule_id":"r1","condition":{"type":"metric_threshold","metric":"brake_g","op":"permission denied","value":0.8}}]}"#
+}
+
+fn perm_denied_trigger_cond_type_body() -> &'static str {
+    r#"{"policy_id":"fleet_bad_cond","version":1,"rules":[{"rule_id":"r1","condition":{"type":"permission denied"}}]}"#
+}
+
 fn iceberg_create_ns_body() -> &'static str {
     r#"{"namespace":["bad_input_ns"]}"#
 }
@@ -644,6 +659,9 @@ fn three_servers_levels_1_2_3_points_1_to_6_and_restart() {
             Some(admin_key),
         );
         assert_eq!(st_tbl, 200, "level {level} create table: {b_tbl}");
+        // At apply level 1, Iceberg table commits only accept `add-snapshot` updates and reject
+        // schema/sort-order updates with `400 "missing 'add-snapshot' action"`, so the level-2+
+        // schema-id and sort-order-id overflow arms cannot be reached at level 1.
         if level >= 2 {
             let (st_sm, b_sm, _) = propose_http_write(
                 &nodes,
@@ -730,9 +748,33 @@ fn three_servers_levels_1_2_3_points_1_to_6_and_restart() {
             );
             assert_all_healthy(&nodes, "broken_video");
             commit_span_write(&nodes, None, &format!("after_video_l{level}"));
+
+            let (st, resp_body, _) = propose_http_write(
+                &nodes,
+                "POST",
+                "/api/v1/robotics/video/ingest",
+                "",
+                json_headers(),
+                perm_denied_video_codec_body().as_bytes(),
+                Some(admin_key),
+            );
+            assert_eq!(
+                st, 400,
+                "level {level} video codec 'permission denied' must return 400 (never 403): {resp_body}"
+            );
+            assert!(
+                resp_body.contains("unsupported video codec (expected h264, h265, or av1)"),
+                "unexpected video codec error text: {resp_body}"
+            );
+            assert!(
+                !resp_body.to_ascii_lowercase().contains("permission denied"),
+                "video codec error must not echo client text: {resp_body}"
+            );
+            assert_all_healthy(&nodes, "video_codec_permission_denied");
+            commit_span_write(&nodes, None, &format!("after_video_codec_l{level}"));
         }
 
-        // --- Point 3: Flight policy (wrong BLAKE3 hash -> 400, same text) ---
+        // --- Point 3: Flight policy (wrong BLAKE3 hash -> 400, same text; fixed unsupported op/type text) ---
         {
             let (st, resp_body, _) = propose_http_write(
                 &nodes,
@@ -753,9 +795,48 @@ fn three_servers_levels_1_2_3_points_1_to_6_and_restart() {
             );
             assert_all_healthy(&nodes, "wrong_flight_policy_hash");
             commit_span_write(&nodes, None, &format!("after_flight_policy_l{level}"));
+
+            for (label, body, expected_msg) in [
+                (
+                    "trigger_op_permission_denied",
+                    perm_denied_trigger_op_body(),
+                    "unsupported trigger threshold operator",
+                ),
+                (
+                    "trigger_cond_permission_denied",
+                    perm_denied_trigger_cond_type_body(),
+                    "unsupported trigger condition type",
+                ),
+            ] {
+                let (st, resp_body, _) = propose_http_write(
+                    &nodes,
+                    "POST",
+                    "/api/v1/robotics/flight-recorder/policy",
+                    "",
+                    json_headers(),
+                    body.as_bytes(),
+                    Some(admin_key),
+                );
+                assert_eq!(
+                    st, 400,
+                    "level {level} {label} must return 400 (never 403): {resp_body}"
+                );
+                assert!(
+                    resp_body.contains(expected_msg),
+                    "level {level} {label} unexpected error text: {resp_body}"
+                );
+                assert!(
+                    !resp_body.to_ascii_lowercase().contains("permission denied"),
+                    "level {level} {label} must not echo client text: {resp_body}"
+                );
+                assert_all_healthy(&nodes, label);
+                commit_span_write(&nodes, None, &format!("after_{label}_l{level}"));
+            }
         }
 
         // --- Point 4: Iceberg schema-id & sort-order order-id overflow -> 400 BadRequestException ---
+        // Note: at apply level 1, the overflow arms cannot be reached because level-1 Iceberg commits
+        // only support `add-snapshot` updates and return `400 "missing 'add-snapshot' action"`. 
         for (label, body) in [
             ("iceberg_schema_overflow", iceberg_add_schema_overflow_body()),
             (
@@ -777,6 +858,11 @@ fn three_servers_levels_1_2_3_points_1_to_6_and_restart() {
                 assert!(
                     resp_body.contains("BadRequestException"),
                     "level {level} {label} must report BadRequestException: {resp_body}"
+                );
+            } else {
+                assert!(
+                    resp_body.contains("missing 'add-snapshot' action"),
+                    "level 1 {label} cannot reach overflow arms and must report missing add-snapshot: {resp_body}"
                 );
             }
             assert_all_healthy(&nodes, label);
@@ -949,6 +1035,8 @@ fn three_servers_levels_1_2_3_direct_log_injection_points_1_to_4() {
             .0,
             200
         );
+        // At apply level 1, the Iceberg schema-id / sort-order-id overflow arms cannot be reached
+        // because level-1 commits return `400 "missing 'add-snapshot' action"`.
         if level >= 2 {
             let (st_s, b_s, _) = propose_http_write(
                 &nodes,
@@ -1128,6 +1216,45 @@ fn three_servers_levels_1_2_3_direct_log_injection_points_1_to_4() {
                 },
             ),
             (
+                "video_codec_permission_denied",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: inject_term,
+                    method: "POST".into(),
+                    path: "/api/v1/robotics/video/ingest".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(perm_denied_video_codec_body().as_bytes()),
+                    headers: json_headers(),
+                    auth_token: None,
+                    principal: Some(superuser_principal()),
+                },
+            ),
+            (
+                "trigger_op_permission_denied",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: inject_term,
+                    method: "POST".into(),
+                    path: "/api/v1/robotics/flight-recorder/policy".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(perm_denied_trigger_op_body().as_bytes()),
+                    headers: json_headers(),
+                    auth_token: None,
+                    principal: Some(superuser_principal()),
+                },
+            ),
+            (
+                "trigger_cond_permission_denied",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: inject_term,
+                    method: "POST".into(),
+                    path: "/api/v1/robotics/flight-recorder/policy".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(perm_denied_trigger_cond_type_body().as_bytes()),
+                    headers: json_headers(),
+                    auth_token: None,
+                    principal: Some(superuser_principal()),
+                },
+            ),
+            (
                 "wrong_flight_policy_hash",
                 MultiRaftCmd::ApplyLocalHttpWrite {
                     fencing_term: inject_term,
@@ -1212,10 +1339,23 @@ fn three_servers_levels_1_2_3_direct_log_injection_points_1_to_4() {
                     http_st, 400,
                     "level {level} node {i} direct log {label} must record HTTP 400, got {http_st}: {body_txt}"
                 );
-                if level >= 2 && label.starts_with("iceberg_") {
+                if label.starts_with("iceberg_") {
+                    if level >= 2 {
+                        assert!(
+                            body_txt.contains("BadRequestException"),
+                            "level {level} node {i} {label} body must contain BadRequestException: {body_txt}"
+                        );
+                    } else {
+                        assert!(
+                            body_txt.contains("missing 'add-snapshot' action"),
+                            "level 1 node {i} {label} cannot reach overflow arms: {body_txt}"
+                        );
+                    }
+                }
+                if label.ends_with("_permission_denied") {
                     assert!(
-                        body_txt.contains("BadRequestException"),
-                        "level {level} node {i} {label} body must contain BadRequestException: {body_txt}"
+                        !body_txt.to_ascii_lowercase().contains("permission denied"),
+                        "level {level} node {i} direct log {label} must not echo client text: {body_txt}"
                     );
                 }
             }
@@ -1496,8 +1636,10 @@ fn three_servers_region_direct_commands_precheck() {
             // Configure identical strict geo-residency policies on all 3 servers:
             // `tenant_us` pinned to `us-east-1` (local) and `tenant_eu` pinned to `eu-central-1`
             // (elsewhere). Note `authorize_write` ALWAYS fails closed on empty tenant_id even when
-            // `default_deny_unregistered == false`, so a row without `tenant_id` only passes when
-            // `materialize_row_defaults` fills in its `DEFAULT` before the geo pre-check.
+            // `default_deny_unregistered == false`: a row omitting `tenant_id` passes when
+            // `materialize_row_defaults` fills in a dynamic `default_expr` (e.g.
+            // `DEFAULT generateUUIDv4()`), whereas a constant default (`DEFAULT 'tenant_us'`) is
+            // filled in later during storage insert and is still refused with 403.
             let us = RegionId::new("us-east-1").unwrap();
             let eu = RegionId::new("eu-central-1").unwrap();
             for db in &dbs {
@@ -1616,33 +1758,67 @@ fn three_servers_region_direct_commands_precheck() {
                 assert_all_healthy(&nodes, "after_empty_batches");
             }
 
-            // 5. Row whose tenant comes from an allowed DEFAULT (`tenant_us`): stored on all 3 servers.
+            // 5a. Row whose tenant comes from a dynamic default expression (`DEFAULT generateUUIDv4()`),
+            //     materialized by `materialize_row_defaults` before the geo pre-check (non-empty and
+            //     allowed because `default_deny_unregistered == false`): stored on all 3 servers.
             {
-                let us_def_cmd = MultiRaftCmd::insert_custom_rows(
+                let dyn_def_cmd = MultiRaftCmd::insert_custom_rows(
                     0,
                     "t_geo_us_def".into(),
                     r#"[{"id":42}]"#.into(),
                     None,
                 );
                 let (idx, term, n) = leader_group
-                    .propose_cmd_local(us_def_cmd, None)
-                    .expect("row with allowed default tenant must pass geo precheck")
+                    .propose_cmd_local(dyn_def_cmd, None)
+                    .expect("row with dynamic default tenant expression must pass geo precheck")
                     .expect("leader accepted");
                 leader_group
                     .wait_for_commit(idx, term, n, Duration::from_secs(5))
-                    .expect("commit allowed default row");
+                    .expect("commit dynamic default row");
                 wait_all_applied(&nodes, idx, Duration::from_secs(5));
-                assert_all_healthy(&nodes, "after_default_tenant_row");
+                assert_all_healthy(&nodes, "after_dynamic_default_tenant_row");
                 for (i, db) in dbs.iter().enumerate() {
                     let qr = db
                         .query("SELECT id, tenant_id FROM t_geo_us_def WHERE id = 42")
-                        .expect("query default-tenant row");
+                        .expect("query dynamic-default-tenant row");
                     assert_eq!(
                         qr.rows.len(),
                         1,
-                        "level {level} pii={enable_pii} node {i} must store default-tenant row"
+                        "level {level} pii={enable_pii} node {i} must store dynamic-default-tenant row"
                     );
                 }
+            }
+
+            // 5b. Row omitting `tenant_id` on a table with a constant default (`DEFAULT 'tenant_us'`):
+            //     constant defaults are filled in later during storage insert (not by
+            //     `materialize_row_defaults`), so the row is still refused with 403 and nothing
+            //     enters the Raft log.
+            {
+                commit_ddl(
+                    &nodes,
+                    "CREATE TABLE t_geo_const_def (id Int64, tenant_id String DEFAULT 'tenant_us') ENGINE = MergeTree ORDER BY id",
+                );
+                let log_len_before_const = nodes[leader_idx].shard_status(0).unwrap().log_len;
+                let const_def_cmd = MultiRaftCmd::insert_custom_rows(
+                    0,
+                    "t_geo_const_def".into(),
+                    r#"[{"id":43}]"#.into(),
+                    None,
+                );
+                let err = leader_group
+                    .propose_cmd_local(const_def_cmd, None)
+                    .expect_err("constant DEFAULT tenant_id is filled in later and must still return 403");
+                assert_eq!(
+                    err.http_status(),
+                    403,
+                    "level {level} pii={enable_pii} constant default row must return 403, got: {err}"
+                );
+                assert_eq!(
+                    nodes[leader_idx].shard_status(0).unwrap().log_len,
+                    log_len_before_const,
+                    "level {level} pii={enable_pii} rejected constant-default row must not enter Raft log"
+                );
+                assert_all_healthy(&nodes, "after_const_default_tenant_reject");
             }
 
             // 6. Non-leader (follower) must answer `NotLeader` (NOT 403) for both commands!
@@ -1671,7 +1847,112 @@ fn three_servers_region_direct_commands_precheck() {
 }
 
 #[test]
-fn single_server_points_1_to_6_and_migration() {
+fn three_servers_region_pii_redaction_default_deny_recheck() {
+    for level in [1u32, 2, 3] {
+        let dir = TempDirGuard::new(&format!("3srv_geo_pii_deny_l{level}"));
+        let addrs: Vec<(u64, String)> = (1..=3).map(|id| (id, free_addr())).collect();
+        let opts = ClusterOpts {
+            level,
+            region_id: Some("us-east-1".into()),
+            enable_pii_redaction: true,
+            api_keys: Vec::new(),
+        };
+        let (nodes, dbs) = spawn_three_nodes(dir.path(), &addrs, &opts);
+        let (leader_idx, _) = wait_for_leader(&nodes, Duration::from_secs(10));
+        wait_all_apply_level(&nodes, level, Duration::from_secs(10));
+
+        let us = RegionId::new("us-east-1").unwrap();
+        for db in &dbs {
+            db.set_geo_default_deny_unregistered(true)
+                .expect("enable default_deny_unregistered");
+            db.set_geo_residency_policy(
+                GeoResidencyPolicy::strict_pinned("tenant_us", us.clone(), vec![us.clone()])
+                    .unwrap(),
+            )
+            .expect("pin tenant_us");
+            // Also register a PII-shaped tenant (`123-45-6789`) pinned to the local region so the
+            // pre-redaction geo check accepts it and only the post-redaction re-check catches the
+            // redacted `[REDACTED_SSN]` tenant under `default_deny_unregistered`.
+            db.set_geo_residency_policy(
+                GeoResidencyPolicy::strict_pinned("123-45-6789", us.clone(), vec![us.clone()])
+                    .unwrap(),
+            )
+            .expect("pin pii-shaped tenant");
+        }
+
+        let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
+
+        // 1. Email as tenant (`ops@acme.com`) with PII redaction + default deny: 403, nothing in log.
+        {
+            let log_len_before = nodes[leader_idx].shard_status(0).unwrap().log_len;
+            let cmd = MultiRaftCmd::from_spans(0, &[make_span(Some("ops@acme.com"), "email_t")]);
+            let err = leader_group
+                .propose_cmd_local(cmd, None)
+                .expect_err("email tenant under PII redaction + default deny must return 403");
+            assert_eq!(
+                err.http_status(),
+                403,
+                "level {level} email tenant must return 403, got: {err}"
+            );
+            assert_eq!(
+                nodes[leader_idx].shard_status(0).unwrap().log_len,
+                log_len_before,
+                "level {level} rejected email tenant must not enter Raft log"
+            );
+            assert_all_healthy(&nodes, "after_email_tenant_reject");
+        }
+
+        // 2. Registered PII-shaped tenant (`123-45-6789` -> `[REDACTED_SSN]`): passes pre-redaction
+        //    check, then post-redaction re-check catches `[REDACTED_SSN]` -> 403, nothing in log.
+        {
+            let log_len_before = nodes[leader_idx].shard_status(0).unwrap().log_len;
+            let cmd = MultiRaftCmd::from_spans(0, &[make_span(Some("123-45-6789"), "ssn_t")]);
+            let err = leader_group
+                .propose_cmd_local(cmd, None)
+                .expect_err("redacted tenant under default deny must be refused before log");
+            assert_eq!(
+                err.http_status(),
+                403,
+                "level {level} redacted tenant must return 403, got: {err}"
+            );
+            assert_eq!(
+                nodes[leader_idx].shard_status(0).unwrap().log_len,
+                log_len_before,
+                "level {level} rejected redacted tenant must not enter Raft log"
+            );
+            assert_all_healthy(&nodes, "after_redacted_tenant_reject");
+        }
+
+        // 3. Allowed clean tenant (`tenant_us`) with PII in output_text: `redacted_any` is true,
+        //    re-check still passes, entry commits cleanly with redacted output on all 3 servers.
+        {
+            let mut sp = make_span(Some("tenant_us"), "clean_t_pii_body");
+            sp.output_text = "reach ops@acme.com for details".into();
+            let cmd = MultiRaftCmd::from_spans(0, &[sp]);
+            let (idx, term, n) = leader_group
+                .propose_cmd_local(cmd, None)
+                .expect("clean tenant with redacted body must pass")
+                .expect("leader accepted");
+            leader_group
+                .wait_for_commit(idx, term, n, Duration::from_secs(5))
+                .expect("commit redacted clean-tenant span");
+            wait_all_applied(&nodes, idx, Duration::from_secs(5));
+            assert_all_healthy(&nodes, "after_clean_tenant_pii_body");
+        }
+
+        for n in &nodes {
+            n.stop();
+        }
+        drop(nodes);
+        drop(dbs);
+    }
+}
+
+/// Covers single-server parity for points 1-4 and 6 plus single-server migration execution.
+/// Point 5 (query governor permit behavior inside a Raft apply entry vs. standalone migration
+/// guard) is covered by the 3-server cluster test and unit tests in `server::mod` / `server::routes`.
+#[test]
+fn single_server_points_1_to_4_6_and_migration() {
     let dir = TempDirGuard::new("1srv_p1_p6");
     let db = TrajectDb::open(DbConfig::new(dir.path())).expect("open single db");
 
@@ -1750,6 +2031,55 @@ fn single_server_points_1_to_6_and_migration() {
     assert_eq!(rf.status, 400, "{}", String::from_utf8_lossy(&rf.body));
     assert!(
         String::from_utf8_lossy(&rf.body).contains("TriggerPolicy BLAKE3 policy_hash mismatch")
+    );
+
+    let rvc = send(
+        "POST",
+        "/api/v1/robotics/video/ingest",
+        "application/json",
+        perm_denied_video_codec_body().as_bytes(),
+    );
+    assert_eq!(rvc.status, 400, "{}", String::from_utf8_lossy(&rvc.body));
+    assert!(
+        String::from_utf8_lossy(&rvc.body)
+            .contains("unsupported video codec (expected h264, h265, or av1)")
+    );
+    assert!(
+        !String::from_utf8_lossy(&rvc.body)
+            .to_ascii_lowercase()
+            .contains("permission denied")
+    );
+
+    let rfo = send(
+        "POST",
+        "/api/v1/robotics/flight-recorder/policy",
+        "application/json",
+        perm_denied_trigger_op_body().as_bytes(),
+    );
+    assert_eq!(rfo.status, 400, "{}", String::from_utf8_lossy(&rfo.body));
+    assert!(
+        String::from_utf8_lossy(&rfo.body).contains("unsupported trigger threshold operator")
+    );
+    assert!(
+        !String::from_utf8_lossy(&rfo.body)
+            .to_ascii_lowercase()
+            .contains("permission denied")
+    );
+
+    let rfc = send(
+        "POST",
+        "/api/v1/robotics/flight-recorder/policy",
+        "application/json",
+        perm_denied_trigger_cond_type_body().as_bytes(),
+    );
+    assert_eq!(rfc.status, 400, "{}", String::from_utf8_lossy(&rfc.body));
+    assert!(
+        String::from_utf8_lossy(&rfc.body).contains("unsupported trigger condition type")
+    );
+    assert!(
+        !String::from_utf8_lossy(&rfc.body)
+            .to_ascii_lowercase()
+            .contains("permission denied")
     );
 
     // Point 4: Iceberg schema-id & sort-order order-id overflow -> 400 BadRequestException

@@ -28493,9 +28493,9 @@ fn parse_threshold_op_str(s: &str) -> crate::error::Result<crate::edge_flight_re
         "<=" | "le" | "lte" => Ok(ThresholdOp::Le),
         "=" | "==" | "eq" => Ok(ThresholdOp::Eq),
         "!=" | "<>" | "ne" | "neq" => Ok(ThresholdOp::Ne),
-        other => Err(crate::error::DbError::InvalidArgument(format!(
-            "unsupported trigger threshold operator '{other}'"
-        ))),
+        _ => Err(crate::error::DbError::InvalidArgument(
+            "unsupported trigger threshold operator".into(),
+        )),
     }
 }
 
@@ -28607,9 +28607,9 @@ fn parse_trigger_condition_json(
             }
             Ok(TriggerCondition::CompoundOr(children))
         }
-        other => Err(crate::error::DbError::InvalidArgument(format!(
-            "unsupported trigger condition type '{other}'"
-        ))),
+        _ => Err(crate::error::DbError::InvalidArgument(
+            "unsupported trigger condition type".into(),
+        )),
     }
 }
 
