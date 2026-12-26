@@ -979,10 +979,11 @@ pub const LEVEL_COMPACTION_ID_CAP_512: u32 = 3;
 pub const LEVEL_MINMAX_SKIP_NAN: u32 = 3;
 
 /// First level at which Multi-Raft leaders share proposer-side apply refusals with followers via
-/// `AppendEntries` so followers record matching refusals instead of halting, while keeping the
-/// unconditional row-policy follower exception active only below this level. Below level 3
-/// (levels 1 and 2), replicated apply keeps the `v1.13.2` behaviour so mixed-version rolling
-/// upgrades stay deterministic across replicas.
+/// `AppendEntries` so followers record matching refusals instead of halting. Below level 3
+/// (levels 1 and 2), leaders do not share proposer refusals (matching `v1.13.2`), while the
+/// post-`v1.13.2` unconditional row-policy follower exception (absent in `v1.13.2`, where
+/// followers halted and repaired via snapshot) remains active below level 3 and on shared-DB
+/// multi-shard stores.
 pub const LEVEL_REFUSALS_SHARED: u32 = 3;
 
 /// First level at which Multi-Raft apply resolves dotted span paths (such as `attributes.<key>`

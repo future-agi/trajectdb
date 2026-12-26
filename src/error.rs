@@ -137,6 +137,20 @@ impl DbError {
         matches!(self, DbError::Unavailable { ambiguous: true, .. })
     }
 
+    /// `true` when this error reports a fixed branch or continuous-alert capacity limit rather
+    /// than a transient node-local load or memory refusal.
+    pub fn is_fixed_limit(&self) -> bool {
+        let DbError::ResourceExhausted(msg) = self else {
+            return false;
+        };
+        msg.starts_with("branch limit reached (")
+            || msg.starts_with("per-tenant branch quota reached for tenant '")
+            || msg.starts_with("branch nesting depth ")
+            || msg.starts_with("branch '")
+            || msg.starts_with("merged branch '")
+            || msg.starts_with("maximum alert rule count (")
+    }
+
     /// A copy of this error with the same variant and message, so one failure can be reported
     /// to several callers. `Io` keeps its `ErrorKind` and message.
     pub fn clone_class(&self) -> DbError {
@@ -436,6 +450,291 @@ mod tests {
             if let (DbError::Io(a), DbError::Io(b)) = (&err, &copy) {
                 assert_eq!(a.kind(), b.kind());
             }
+        }
+    }
+
+    #[test]
+    fn is_fixed_limit_matches_every_real_branch_and_alert_limit() {
+        use crate::model::eval::{EvalScore, ScoreSource};
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::Span;
+        use crate::query::streaming_alerts::{
+            AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig, ComparisonOp,
+            StreamingAlertEngine, MAX_RULES_PER_ENGINE,
+        };
+        use crate::storage::branching::{
+            BranchCatalog, MergeConflictPolicy, MAX_BRANCHES, MAX_BRANCHES_PER_TENANT,
+            MAX_BRANCH_NESTING_DEPTH, MAX_OVERLAY_EVALS_PER_BRANCH, MAX_OVERLAY_SPANS_PER_BRANCH,
+            MAX_OVERLAY_TABLE_ROWS_PER_BRANCH,
+        };
+
+        let make_span = |seq: u64| -> Span {
+            Span {
+                trace_id: TraceId::from_hex(&format!("{seq:032x}")).unwrap(),
+                span_id: SpanId::from_hex(&format!("{seq:016x}")).unwrap(),
+                name: "s".into(),
+                ..Span::default()
+            }
+        };
+        let make_eval = |seq: u64| -> EvalScore {
+            EvalScore {
+                score_id: format!("sc{seq}"),
+                trace_id: TraceId::from_hex("00000000000000000000000000000001").unwrap(),
+                span_id: None,
+                name: format!("e{seq}"),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Programmatic,
+                evaluator_version: String::new(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: 0,
+                version_ns: 0,
+            }
+        };
+
+        // 1 & 2. Per-tenant quota (MAX_BRANCHES_PER_TENANT) and global cap (MAX_BRANCHES).
+        {
+            let cat = BranchCatalog::in_memory();
+            let tenants_needed = MAX_BRANCHES / MAX_BRANCHES_PER_TENANT;
+            for t in 0..tenants_needed {
+                let tenant = format!("t{t:02}");
+                for i in 0..MAX_BRANCHES_PER_TENANT {
+                    cat.create_branch(&format!("b{i:03}"), None, &tenant, 0, vec![], [0u8; 32], "")
+                        .unwrap();
+                }
+                if t == 0 {
+                    let per_tenant_err = cat
+                        .create_branch("b_over_tenant", None, &tenant, 0, vec![], [0u8; 32], "")
+                        .expect_err("129th branch for one tenant must fail");
+                    assert!(
+                        per_tenant_err.is_fixed_limit(),
+                        "per-tenant branch quota must match is_fixed_limit: {per_tenant_err}"
+                    );
+                }
+            }
+            let global_err = cat
+                .create_branch("b_over_global", None, "t_extra", 0, vec![], [0u8; 32], "")
+                .expect_err("4097th global branch must fail");
+            assert!(
+                global_err.is_fixed_limit(),
+                "global branch limit must match is_fixed_limit: {global_err}"
+            );
+        }
+
+        // 3. Branch nesting depth (MAX_BRANCH_NESTING_DEPTH).
+        {
+            let cat = BranchCatalog::in_memory();
+            let mut parent: Option<String> = None;
+            for d in 0..MAX_BRANCH_NESTING_DEPTH {
+                let name = format!("d{d:02}");
+                cat.create_branch(&name, parent.as_deref(), "default", 0, vec![], [0u8; 32], "")
+                    .unwrap();
+                parent = Some(name);
+            }
+            let depth_err = cat
+                .create_branch("d_over", parent.as_deref(), "default", 0, vec![], [0u8; 32], "")
+                .expect_err("nesting depth > MAX_BRANCH_NESTING_DEPTH must fail");
+            assert!(
+                depth_err.is_fixed_limit(),
+                "branch nesting depth must match is_fixed_limit: {depth_err}"
+            );
+        }
+
+        // 4 & 5. Overlay spans cap (write batch + tombstone delete).
+        {
+            let cat = BranchCatalog::in_memory();
+            cat.create_branch("ov_sp", None, "default", 0, vec![], [0u8; 32], "")
+                .unwrap();
+            let over_spans: Vec<Span> = (1..=(MAX_OVERLAY_SPANS_PER_BRANCH as u64 + 1))
+                .map(make_span)
+                .collect();
+            let span_err = cat
+                .write_spans_to_branch("ov_sp", "default", over_spans)
+                .expect_err("writing > MAX_OVERLAY_SPANS_PER_BRANCH spans must fail");
+            assert!(
+                span_err.is_fixed_limit(),
+                "overlay spans cap must match is_fixed_limit: {span_err}"
+            );
+
+            let exact_spans: Vec<Span> = (1..=(MAX_OVERLAY_SPANS_PER_BRANCH as u64))
+                .map(make_span)
+                .collect();
+            cat.write_spans_to_branch("ov_sp", "default", exact_spans)
+                .unwrap();
+            let tomb_err = cat
+                .delete_span_in_branch_for_trace(
+                    "ov_sp",
+                    "default",
+                    &format!("{:032x}", MAX_OVERLAY_SPANS_PER_BRANCH as u64 + 99),
+                    &format!("{:016x}", MAX_OVERLAY_SPANS_PER_BRANCH as u64 + 99),
+                )
+                .expect_err("tombstone exceeding MAX_OVERLAY_SPANS_PER_BRANCH must fail");
+            assert!(
+                tomb_err.is_fixed_limit(),
+                "overlay spans+tombstones cap must match is_fixed_limit: {tomb_err}"
+            );
+        }
+
+        // 6. Overlay evals cap.
+        {
+            let cat = BranchCatalog::in_memory();
+            cat.create_branch("ov_ev", None, "default", 0, vec![], [0u8; 32], "")
+                .unwrap();
+            let over_evals: Vec<EvalScore> = (1..=(MAX_OVERLAY_EVALS_PER_BRANCH as u64 + 1))
+                .map(make_eval)
+                .collect();
+            let eval_err = cat
+                .write_evals_to_branch("ov_ev", "default", over_evals)
+                .expect_err("writing > MAX_OVERLAY_EVALS_PER_BRANCH evals must fail");
+            assert!(
+                eval_err.is_fixed_limit(),
+                "overlay evals cap must match is_fixed_limit: {eval_err}"
+            );
+        }
+
+        // 7. Overlay table rows cap.
+        {
+            let cat = BranchCatalog::in_memory();
+            cat.create_branch("ov_rows", None, "default", 0, vec![], [0u8; 32], "")
+                .unwrap();
+            let over_rows: Vec<BTreeMap<String, JsonValue>> =
+                vec![BTreeMap::new(); MAX_OVERLAY_TABLE_ROWS_PER_BRANCH + 1];
+            let rows_err = cat
+                .write_table_rows_to_branch("ov_rows", "default", "t1", over_rows)
+                .expect_err("writing > MAX_OVERLAY_TABLE_ROWS_PER_BRANCH rows must fail");
+            assert!(
+                rows_err.is_fixed_limit(),
+                "overlay table rows cap must match is_fixed_limit: {rows_err}"
+            );
+        }
+
+        // 8, 9, 10. Merged branch overlay spans, evals, and table rows caps.
+        {
+            let cat = BranchCatalog::in_memory();
+            cat.create_branch("m_src_sp", None, "default", 0, vec![], [0u8; 32], "").unwrap();
+            cat.create_branch("m_dst_sp", None, "default", 0, vec![], [0u8; 32], "").unwrap();
+            let half_plus = (MAX_OVERLAY_SPANS_PER_BRANCH / 2) + 1;
+            cat.write_spans_to_branch(
+                "m_src_sp",
+                "default",
+                (1..=(half_plus as u64)).map(make_span).collect(),
+            )
+            .unwrap();
+            cat.write_spans_to_branch(
+                "m_dst_sp",
+                "default",
+                ((half_plus as u64 + 1)..=(2 * half_plus as u64))
+                    .map(make_span)
+                    .collect(),
+            )
+            .unwrap();
+            let merge_sp_err = cat
+                .merge_branch("m_src_sp", "m_dst_sp", "default", MergeConflictPolicy::SourceWins)
+                .expect_err("merged overlay spans > cap must fail");
+            assert!(
+                merge_sp_err.is_fixed_limit(),
+                "merged overlay spans cap must match is_fixed_limit: {merge_sp_err}"
+            );
+        }
+        {
+            let cat = BranchCatalog::in_memory();
+            cat.create_branch("m_src_ev", None, "default", 0, vec![], [0u8; 32], "").unwrap();
+            cat.create_branch("m_dst_ev", None, "default", 0, vec![], [0u8; 32], "").unwrap();
+            let half_plus = (MAX_OVERLAY_EVALS_PER_BRANCH / 2) + 1;
+            cat.write_evals_to_branch(
+                "m_src_ev",
+                "default",
+                (1..=(half_plus as u64)).map(make_eval).collect(),
+            )
+            .unwrap();
+            cat.write_evals_to_branch(
+                "m_dst_ev",
+                "default",
+                ((half_plus as u64 + 1)..=(2 * half_plus as u64))
+                    .map(make_eval)
+                    .collect(),
+            )
+            .unwrap();
+            let merge_ev_err = cat
+                .merge_branch("m_src_ev", "m_dst_ev", "default", MergeConflictPolicy::SourceWins)
+                .expect_err("merged overlay evals > cap must fail");
+            assert!(
+                merge_ev_err.is_fixed_limit(),
+                "merged overlay evals cap must match is_fixed_limit: {merge_ev_err}"
+            );
+        }
+        {
+            let cat = BranchCatalog::in_memory();
+            cat.create_branch("m_src_rw", None, "default", 0, vec![], [0u8; 32], "").unwrap();
+            cat.create_branch("m_dst_rw", None, "default", 0, vec![], [0u8; 32], "").unwrap();
+            let half_plus = (MAX_OVERLAY_TABLE_ROWS_PER_BRANCH / 2) + 1;
+            cat.write_table_rows_to_branch(
+                "m_src_rw",
+                "default",
+                "t1",
+                vec![BTreeMap::new(); half_plus],
+            )
+            .unwrap();
+            cat.write_table_rows_to_branch(
+                "m_dst_rw",
+                "default",
+                "t1",
+                vec![BTreeMap::new(); half_plus],
+            )
+            .unwrap();
+            let merge_rw_err = cat
+                .merge_branch("m_src_rw", "m_dst_rw", "default", MergeConflictPolicy::SourceWins)
+                .expect_err("merged overlay table rows > cap must fail");
+            assert!(
+                merge_rw_err.is_fixed_limit(),
+                "merged overlay table rows cap must match is_fixed_limit: {merge_rw_err}"
+            );
+        }
+
+        // 11. Maximum continuous alert rule count (MAX_RULES_PER_ENGINE).
+        {
+            let engine = StreamingAlertEngine::new();
+            let make_rule = |name: String| {
+                AlertRule::new(
+                    name,
+                    "default",
+                    "latency_ms",
+                    AlertCondition::MetricThreshold {
+                        op: ComparisonOp::Gt,
+                        threshold: 100.0,
+                        consecutive_breaches: 1,
+                    },
+                    AlertSeverity::Warning,
+                    0,
+                    AlertSinkConfig::SseBroadcast,
+                )
+            };
+            let initial: Vec<AlertRule> = (0..MAX_RULES_PER_ENGINE - 1)
+                .map(|i| make_rule(format!("r{i:04}")))
+                .collect();
+            engine.seed_rules_for_test(initial).unwrap();
+            assert!(engine.create_rule(make_rule("r_last".into()), false).unwrap());
+            let alert_err = engine
+                .create_rule(make_rule("r_over".into()), false)
+                .expect_err("4097th alert rule must fail");
+            assert!(
+                alert_err.is_fixed_limit(),
+                "maximum alert rule count must match is_fixed_limit: {alert_err}"
+            );
+        }
+
+        // Negative controls: transient ResourceExhausted and other variants never match.
+        for err in [
+            DbError::ResourceExhausted("query exceeded max_query_memory_bytes budget".into()),
+            DbError::ResourceExhausted("maximum concurrent SSE subscribers (64) reached".into()),
+            DbError::ResourceExhausted("retry buffer full".into()),
+            DbError::InvalidArgument("branch 'b1' already exists for tenant 'default'".into()),
+            DbError::PermissionDenied("branch limit reached (MAX_BRANCHES = 4096)".into()),
+        ] {
+            assert!(!err.is_fixed_limit(), "unexpected is_fixed_limit match for {err:?}");
         }
     }
 }

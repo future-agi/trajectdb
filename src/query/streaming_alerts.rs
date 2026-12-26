@@ -5286,6 +5286,30 @@ impl StreamingAlertEngine {
         Ok(true)
     }
 
+    /// Test helper: bulk-insert rules and persist the alert catalog once.
+    #[cfg(test)]
+    pub(crate) fn seed_rules_for_test(&self, rules: Vec<AlertRule>) -> Result<()> {
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let snapshot_rules = {
+            let mut reg = self
+                .registry
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let existing = reg.snapshot_existing_slots();
+            for rule in rules {
+                let key = rule.catalog_key();
+                reg.catalog.insert(key, rule);
+            }
+            let active = reg.rebuild_indexes(&self.config.webhook_policy, existing)?;
+            self.active_rule_count.store(active, Ordering::Release);
+            reg.catalog.values().cloned().collect::<Vec<_>>()
+        };
+        self.persist_catalog_locked(&snapshot_rules)
+    }
+
     /// Drop a continuous alert rule (`DROP CONTINUOUS ALERT`). Strictly tenant-scoped!
     pub fn drop_rule(&self, tenant_id: &str, name: &str) -> Result<bool> {
         let _persist_guard = self
