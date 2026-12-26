@@ -19110,16 +19110,43 @@ fn handle_admin_record_migration(
                 );
                 let candidate_resp = HttpResponse::error_json(e.http_status(), &err_msg)
                     .with_header("X-TrajectDB-Error-Class", stmt_cls);
+                let refusal_hash = checkpoint.is_active().then(|| {
+                    let letters_before = checkpoint
+                        .state
+                        .letters
+                        .get(..idx)
+                        .unwrap_or(&checkpoint.state.letters);
+                    crate::cluster::multi_raft::hash_migration_record_refusal(
+                        e.http_status(),
+                        &err_msg,
+                        letters_before,
+                    )
+                });
                 let recorded_decision =
-                    crate::cluster::multi_raft::migration_reply_would_be_recorded(
+                    crate::cluster::multi_raft::migration_reply_would_be_recorded_with_hash(
                         req,
                         &candidate_resp,
+                        refusal_hash,
                     );
+                #[cfg(test)]
+                if checkpoint.is_active()
+                    && let Err(hook_err) = crate::cluster::multi_raft::fire_migration_test_hook(
+                        crate::cluster::multi_raft::MigrationTestHookPoint::AfterRecordedDecision {
+                            stmt_idx: idx,
+                        },
+                    )
+                {
+                    let _ = db.rollback_tx_in(&mig_session);
+                    return migration_node_local_response(500, &hook_err.to_string());
+                }
 
                 // Step 5: if the interrupted statement failed with a recorded error and the
                 // catalog of this statement kind already changed before it re-ran, the first run
                 // had finished it.
                 let treated_finished = recorded_decision == Some(true) && prep.catalog_changed;
+                if treated_finished {
+                    crate::cluster::multi_raft::clear_migration_handle_refusal_decision();
+                }
 
                 if !treated_finished {
                     // Step 6: when the failure halts the server, roll back only any open
