@@ -36,6 +36,7 @@
 //! - [`LEVEL_ANALYZE_TABLE_SCOPED_ROLE`]: caller-role scoped `ANALYZE TABLE` parsing, grants, scan execution, `table_stats` policy checks, and policy-bound `LISTEN` refusals.
 //! - [`LEVEL_AUDIO_CEIL_END_MS`]: ceiling audio chunk `end_ms` inference.
 //! - [`LEVEL_AUDIO_PCM_ALIASES`]: PCM16 audio codec alias ingestion.
+//! - [`LEVEL_BACKUP_STAGING_NAME`]: per-backup random staging filenames and 241-byte outside archived-tape name capping.
 //! - [`LEVEL_BOOL_IDENTITY_LITERAL_FOLD`]: preserving boolean evaluation on `true AND <literal>` / `false OR <literal>` folds.
 //! - [`LEVEL_COMPACTION_ID_CAP_512`]: enforcing the 512-byte compaction identifier cap during apply.
 //! - [`LEVEL_CUSTOM_TABLE_COLLISION_GUARD`]: enforcing the `default`-database custom-table `CREATE` collision guard against existing relational tables, regular views, snapshot materialized views, and incremental materialized views.
@@ -1015,6 +1016,14 @@ pub const LEVEL_VECTOR_RANK_READS_ROWS: u32 = 3;
 /// apply preserves the v1.13.2 hit-less DML evaluation so committed entries from older leaders
 /// apply identically across every replica.
 pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
+
+/// First level at which Multi-Raft apply uses a per-backup `.copy-<16 hex>.restore.tmp` staging
+/// filename and caps copied outside archived-tape basenames at 241 bytes (falling back to
+/// `<index>_archive.ttape`), matching single-node backups and standalone migrations. Below this
+/// level (levels 1 and 2), replicated apply keeps the `v1.13.2` `<file>.restore.tmp` staging
+/// filename and uncapped outside archived-tape basename so a replicated migration containing
+/// `BACKUP TO` produces identical outcomes across mixed-version replicas.
+pub const LEVEL_BACKUP_STAGING_NAME: u32 = 3;
 
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";

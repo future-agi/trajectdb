@@ -69,6 +69,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_ANALYZE_TABLE_SCOPED_ROLE`: caller-role scoped `ANALYZE TABLE` parsing, grants, scan execution, `table_stats` policy checks, and policy-bound `LISTEN` refusals.
 - `LEVEL_AUDIO_CEIL_END_MS`: ceiling audio chunk `end_ms` inference.
 - `LEVEL_AUDIO_PCM_ALIASES`: PCM16 audio codec alias ingestion.
+- `LEVEL_BACKUP_STAGING_NAME`: per-backup random staging filenames and 241-byte outside archived-tape name capping.
 - `LEVEL_BOOL_IDENTITY_LITERAL_FOLD`: preserving boolean evaluation on `true AND <literal>` / `false OR <literal>` folds.
 - `LEVEL_COMPACTION_ID_CAP_512`: the 512-byte compaction identifier cap during apply.
 - `LEVEL_CUSTOM_TABLE_COLLISION_GUARD`: the `default`-database custom-table `CREATE` collision guard against existing relational tables and views.
