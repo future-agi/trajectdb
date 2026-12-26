@@ -197,6 +197,12 @@ fn wal_erasures_after_backup(
                         &mut history.users[idx].1,
                         purge.branch_overlay_markers,
                     );
+                } else if purge.trace_linked_media_erase {
+                    refusal = Some(DbError::Corruption(
+                        "trace-linked media erase marker is invalid on GdprPurgeTrace WAL record"
+                            .into(),
+                    ));
+                    continue;
                 } else if matches!(purge.floor, None | Some(0)) {
                     // A Multi-Raft snapshot install writes a trace purge with floor 0 and then
                     // imports the trace's surviving spans again, and erasures replicated from a

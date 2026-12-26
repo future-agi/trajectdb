@@ -30740,39 +30740,12 @@ fn exec_drop_rollup_view_json(
         ));
     }
     let tenant_scope = resolve_v190_tenant_filter(db, principal, req_tenant)?;
-    let dropped = if let Some(tid) = tenant_scope {
-        let removed = db.drop_rollup_view(clean_name, &tid)?;
-        if !removed && !principal.is_admin {
-            // Fail closed with 403 if a non-admin tries to drop a rollup view owned by another tenant!
-            match db.resolve_rollup_tenant_for_admin(clean_name) {
-                Ok(owner) if owner != tid => {
-                    return Err(crate::error::DbError::PermissionDenied(format!(
-                        "cross-tenant access denied: cannot drop rollup view '{clean_name}'"
-                    )));
-                }
-                Err(crate::error::DbError::InvalidArgument(_)) => {
-                    return Err(crate::error::DbError::PermissionDenied(format!(
-                        "cross-tenant access denied: cannot drop rollup view '{clean_name}'"
-                    )));
-                }
-                _ => {}
-            }
-        }
-        removed
-    } else if db.drop_rollup_view(clean_name, "")? {
-        true
-    } else {
-        match db.resolve_rollup_tenant_for_admin(clean_name) {
-            Ok(owner_tid) => db.drop_rollup_view(clean_name, &owner_tid)?,
-            Err(crate::error::DbError::NotFound(_)) => false,
-            Err(e) => return Err(e),
-        }
-    };
-    if !dropped && !if_exists {
-        return Err(crate::error::DbError::NotFound(format!(
-            "rollup view '{clean_name}' not found"
-        )));
-    }
+    let dropped = db.drop_rollup_view_resolved(
+        clean_name,
+        tenant_scope.as_deref(),
+        if_exists,
+        !principal.is_admin,
+    )?;
     let mut m = BTreeMap::new();
     m.insert("status".into(), JsonValue::String("ok".into()));
     m.insert("name".into(), JsonValue::String(clean_name.to_string()));
