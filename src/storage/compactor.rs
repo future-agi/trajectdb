@@ -2033,9 +2033,11 @@ impl StatelessCompactor {
 
         // Open chosen candidate files to read `zonemap.replaces_segment_id` (manifest entries know
         // only the new segment number). If the choice starts inside an equal-`max_lsn` group and
-        // contains a single-file rewrite, re-choose without starting inside that group so an older
-        // rewritten segment can never be merged ahead of an unselected earlier sibling (e.g. a
-        // pinned or larger segment in the same equal-`max_lsn` group).
+        // contains a single-file rewrite in that same equal-`max_lsn` group, re-choose without
+        // starting inside that group so an older rewritten segment can never be merged ahead of an
+        // unselected earlier sibling (e.g. a pinned or larger segment in the same equal-`max_lsn`
+        // group), while a rewritten segment in a later group (which is merged in full) does not
+        // block merging the earlier group.
         let mut blocked_interior_max_lsns: HashSet<u64> = HashSet::new();
         let mut opened_cache: std::collections::HashMap<usize, ColumnarSegment> =
             std::collections::HashMap::new();
@@ -2055,12 +2057,14 @@ impl StatelessCompactor {
                     slot.insert(remote_seg);
                 }
             }
+            let first_max_lsn = all_base_segments[cs].max_lsn;
             let starts_inside_equal_max_lsn =
-                cs > 0 && all_base_segments[cs - 1].max_lsn == all_base_segments[cs].max_lsn;
-            let has_single_file_rewrite = (cs..ce)
+                cs > 0 && all_base_segments[cs - 1].max_lsn == first_max_lsn;
+            let has_single_file_rewrite_in_first_group = (cs..ce)
+                .take_while(|&idx| all_base_segments[idx].max_lsn == first_max_lsn)
                 .any(|idx| opened_cache[&idx].zonemap.replaces_segment_id.is_some());
-            if starts_inside_equal_max_lsn && has_single_file_rewrite {
-                blocked_interior_max_lsns.insert(all_base_segments[cs].max_lsn);
+            if starts_inside_equal_max_lsn && has_single_file_rewrite_in_first_group {
+                blocked_interior_max_lsns.insert(first_max_lsn);
                 continue;
             }
             break Some((cs, ce));
@@ -3392,7 +3396,8 @@ pub fn is_mixed_tenant_segment(seg: &ColumnarSegment) -> bool {
 }
 
 /// Select up to `config.max_segments_per_cycle` local mixed-tenant segments in write order
-/// (`(max_lsn, segment_id) ASC`) for monotonic LWW compaction; returns empty if fewer than
+/// (`(max_lsn, replaces_segment_id.unwrap_or(segment_id), segment_id) ASC`) for monotonic LWW
+/// compaction; returns empty if fewer than
 /// `min_mixed_segments`.
 pub fn select_mixed_segments_for_cycle(
     segments: &[Arc<ColumnarSegment>],
@@ -4266,6 +4271,12 @@ where
         .map(|s| s.zonemap.max_lsn)
         .max()
         .unwrap_or(0);
+    let single_file_replaces_id = if write_order && selected.len() == 1 {
+        let old_zm = &selected[0].zonemap;
+        Some(old_zm.replaces_segment_id.unwrap_or(old_zm.segment_id))
+    } else {
+        None
+    };
     let replaced_segments: Vec<(u64, u64)> = selected
         .iter()
         .map(|s| (s.zonemap.segment_id, s.deleted_row_count()))
@@ -4585,7 +4596,7 @@ where
                         allow_mmap,
                         build_fst: true,
                         profile: compression_profile,
-                        replaces_segment_id: None,
+                        replaces_segment_id: single_file_replaces_id,
                     },
                 )?;
                 let aligned_sources: Vec<(u64, u32)> =
@@ -6675,5 +6686,260 @@ mod tests {
         assert_eq!(spans[0].output_tokens, 42);
 
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn compact_once_rewrite_in_later_group_does_not_block_merging_earlier_group() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_s3_sfr_later_grp_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "sfr_later_group";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let tid_x = TraceId::new_random();
+        let sid_x = SpanId::new_random();
+        let mut s3 = make_test_span(tid_x, sid_x, base_ns + 10, Some("p1"));
+        s3.output_tokens = 30;
+        let mut s4 = make_test_span(tid_x, sid_x, base_ns + 20, Some("p1"));
+        s4.output_tokens = 40;
+        let mut s5 = make_test_span(tid_x, sid_x, base_ns + 30, Some("p1"));
+        s5.output_tokens = 50;
+        let mut s9 = make_test_span(tid_x, sid_x, base_ns + 40, Some("p1"));
+        s9.output_tokens = 90;
+
+        // Files 3 (pinned), 4, and 5 with [1, 14] (none rewritten), plus file 9 with [15, 28]
+        // that replaces 6. A single-file rewrite in the LATER max_lsn=28 group must NOT block
+        // merging files 4 and 5 (the first max_lsn=14 group has no rewritten file).
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 3, 1, 14, None, &[s3]);
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 4, 1, 14, None, &[s4]);
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 5, 1, 14, None, &[s5]);
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 9, 15, 28, Some(6), &[s9],
+        );
+
+        let compactor =
+            StatelessCompactor::new("w-sfr-later", store.clone(), prefix, &scratch_dir, None)
+                .unwrap()
+                .with_segment_pin_checker(Arc::new(|sid| sid == 3));
+
+        let rep = compactor.compact_once(16, 250_000).unwrap();
+        assert!(
+            rep.committed,
+            "rewritten file 9 in later group [15,28] must not block merging files 4 and 5"
+        );
+        let active = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(store.as_ref())
+            .unwrap();
+        assert!(
+            active.iter().any(|s| s.segment_id == 3),
+            "pinned file 3 must remain active"
+        );
+        assert!(
+            active.iter().all(|s| s.segment_id != 4 && s.segment_id != 5),
+            "files 4 and 5 must have been merged"
+        );
+        let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+        let max_out = spans
+            .iter()
+            .filter(|s| s.trace_id == tid_x && s.span_id == sid_x)
+            .map(|s| s.output_tokens)
+            .max();
+        assert_eq!(max_out, Some(90));
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn build_tenant_repack_single_file_preserves_replaces_segment_id_when_write_order() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("trajectdb_tenant_repack_1file_{nonce}"));
+        let segs_dir = dir.join("segments");
+        fs::create_dir_all(&segs_dir).unwrap();
+
+        let mut mixed_spans = Vec::new();
+        for t in ["tenant_alpha", "tenant_beta"] {
+            for i in 0..30u64 {
+                mixed_spans.push(make_test_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    base_ns + i,
+                    Some(t),
+                ));
+            }
+        }
+        let seg4 = Arc::new(
+            ColumnarSegment::write_with_segment_options(
+                &segs_dir,
+                4,
+                &mixed_spans,
+                crate::storage::columnar_seg::SegmentWriteOptions {
+                    min_lsn: 1,
+                    max_lsn: 14,
+                    key_ring: None,
+                    merkle_handle: None,
+                    allow_mmap: false,
+                    build_fst: true,
+                    profile: crate::codec::compress::CompressionProfile::Balanced,
+                    replaces_segment_id: None,
+                },
+            )
+            .unwrap(),
+        );
+        let seg7_rewritten = Arc::new(
+            ColumnarSegment::write_with_segment_options(
+                &segs_dir,
+                7,
+                &mixed_spans,
+                crate::storage::columnar_seg::SegmentWriteOptions {
+                    min_lsn: 1,
+                    max_lsn: 14,
+                    key_ring: None,
+                    merkle_handle: None,
+                    allow_mmap: false,
+                    build_fst: true,
+                    profile: crate::codec::compress::CompressionProfile::Balanced,
+                    replaces_segment_id: Some(2),
+                },
+            )
+            .unwrap(),
+        );
+        let seg5 = Arc::new(
+            ColumnarSegment::write_with_segment_options(
+                &segs_dir,
+                5,
+                &mixed_spans,
+                crate::storage::columnar_seg::SegmentWriteOptions {
+                    min_lsn: 1,
+                    max_lsn: 14,
+                    key_ring: None,
+                    merkle_handle: None,
+                    allow_mmap: false,
+                    build_fst: true,
+                    profile: crate::codec::compress::CompressionProfile::Balanced,
+                    replaces_segment_id: None,
+                },
+            )
+            .unwrap(),
+        );
+
+        let cfg = AutoTenantCompactorConfig::default()
+            .with_min_mixed_segments(1)
+            .with_tenant_split_threshold_rows(20);
+        let mut next_id = 100u64;
+
+        // 1. Single file with write_order=true splitting into 2 tenant-pure outputs:
+        //    every output carries `replaces_segment_id == Some(4)`.
+        let plan_single = build_tenant_repack_offlock_with_order(
+            std::slice::from_ref(&seg4),
+            3,
+            &segs_dir,
+            &cfg,
+            None,
+            None,
+            crate::codec::compress::CompressionProfile::Balanced,
+            true,
+            || {
+                let id = next_id;
+                next_id += 1;
+                Ok((id, false))
+            },
+        )
+        .unwrap()
+        .expect("single mixed file must produce repack plan");
+        assert!(plan_single.new_segments.len() >= 2);
+        for out in &plan_single.new_segments {
+            assert_eq!(
+                out.zonemap.replaces_segment_id,
+                Some(4),
+                "single-file tenant repack with write_order=true must set replaces_segment_id=Some(4)"
+            );
+        }
+
+        // 2. Rewrite of a rewrite (seg7 replaces 2) with write_order=true keeps Some(2).
+        let plan_chain = build_tenant_repack_offlock_with_order(
+            std::slice::from_ref(&seg7_rewritten),
+            3,
+            &segs_dir,
+            &cfg,
+            None,
+            None,
+            crate::codec::compress::CompressionProfile::Balanced,
+            true,
+            || {
+                let id = next_id;
+                next_id += 1;
+                Ok((id, false))
+            },
+        )
+        .unwrap()
+        .expect("rewritten single mixed file must produce repack plan");
+        assert!(!plan_chain.new_segments.is_empty());
+        for out in &plan_chain.new_segments {
+            assert_eq!(
+                out.zonemap.replaces_segment_id,
+                Some(2),
+                "single-file tenant repack must preserve existing replaces_segment_id"
+            );
+        }
+
+        // 3. Single file with write_order=false (shard mode) must write None.
+        let plan_shard = build_tenant_repack_offlock_with_order(
+            std::slice::from_ref(&seg4),
+            3,
+            &segs_dir,
+            &cfg,
+            None,
+            None,
+            crate::codec::compress::CompressionProfile::Balanced,
+            false,
+            || {
+                let id = next_id;
+                next_id += 1;
+                Ok((id, false))
+            },
+        )
+        .unwrap()
+        .expect("single mixed file with write_order=false must produce repack plan");
+        assert!(plan_shard
+            .new_segments
+            .iter()
+            .all(|out| out.zonemap.replaces_segment_id.is_none()));
+
+        // 4. Multi-file merge (2 segments) with write_order=true must write None.
+        let two = vec![Arc::clone(&seg4), Arc::clone(&seg5)];
+        let plan_multi = build_tenant_repack_offlock_with_order(
+            &two,
+            3,
+            &segs_dir,
+            &cfg,
+            None,
+            None,
+            crate::codec::compress::CompressionProfile::Balanced,
+            true,
+            || {
+                let id = next_id;
+                next_id += 1;
+                Ok((id, false))
+            },
+        )
+        .unwrap()
+        .expect("two mixed files must produce repack plan");
+        assert!(plan_multi
+            .new_segments
+            .iter()
+            .all(|out| out.zonemap.replaces_segment_id.is_none()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

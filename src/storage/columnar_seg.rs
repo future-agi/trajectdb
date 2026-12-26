@@ -4801,15 +4801,45 @@ impl ColumnarSegment {
     }
 
     /// `true` while this legacy segment's deferred whole-file CRC is unverified. Reads no file,
-    /// and reports a poisoned check as still pending.
+    /// and reports an in-progress or poisoned check as still pending.
     pub(crate) fn legacy_crc_pending(&self) -> bool {
         let Some(pending) = &self.footer.pending_legacy_crc else {
             return false;
         };
-        match pending.lock() {
+        match pending.try_lock() {
             Ok(expected) => expected.is_some(),
             Err(_) => true,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn strip_section_crcs_bytes_for_test(&self) -> Result<Vec<u8>> {
+        let original = fs::read(&self.path)?;
+        let mut file = original[..8].to_vec();
+        let mut footer = Vec::new();
+        let kept: Vec<(&String, &(u64, u32))> = self
+            .footer
+            .section_offsets
+            .iter()
+            .filter(|(name, _)| name.as_str() != "section_crcs")
+            .collect();
+        varint::encode_u64(kept.len() as u64, &mut footer);
+        for (name, &(offset, len)) in kept {
+            let start = offset as usize;
+            let section = &original[start..start + len as usize];
+            write_bytes(name.as_bytes(), &mut footer);
+            footer.extend_from_slice(&(file.len() as u64).to_le_bytes());
+            footer.extend_from_slice(&(section.len() as u32).to_le_bytes());
+            file.extend_from_slice(section);
+        }
+        let footer_offset = file.len() as u64;
+        file.extend_from_slice(&footer);
+        file.extend_from_slice(&footer_offset.to_le_bytes());
+        file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        let crc = crc32c(&file);
+        file.extend_from_slice(&crc.to_le_bytes());
+        file.extend_from_slice(SEG_MAGIC);
+        Ok(file)
     }
 
     fn check_legacy_crc(&self) -> Result<()> {
@@ -7866,7 +7896,8 @@ pub struct ColumnarStore {
     compression_profile: CompressionProfile,
     /// Shared lowest Multi-Raft apply level (`u32::MAX` when no Raft shard owns this store).
     /// Controls [`Self::write_order`] so single-server stores order equal-version spans by
-    /// `(max_lsn, segment_id)` while cluster replicas preserve legacy segment-ID order.
+    /// `(max_lsn, replaces_segment_id.unwrap_or(segment_id), segment_id)` while cluster replicas
+    /// preserve legacy segment-ID order.
     raft_apply_level: Arc<std::sync::atomic::AtomicU32>,
     /// Set whenever a mounted or refreshed remote manifest carries a `raft_checkpoint`, keeping
     /// legacy segment-ID order on shards (even before their Raft group opens on an empty disk)
@@ -10933,6 +10964,12 @@ impl ColumnarStore {
         let mut created_paths: Vec<PathBuf> = Vec::new();
         let mut next_id = self.next_segment_id;
         let compacted_count = hot_indices.len();
+        let single_file_replaces_id = if use_write_order && hot_indices.len() == 1 {
+            let old_zm = &self.segments[hot_indices[0]].zonemap;
+            Some(old_zm.replaces_segment_id.unwrap_or(old_zm.segment_id))
+        } else {
+            None
+        };
         // Tenant scope -> first group that merged a key with that scope. A scope seen in a second
         // group means a key may have been merged in two groups, so the pass is not a full reconcile.
         let mut scope_group: HashMap<String, usize> = HashMap::new();
@@ -11146,7 +11183,7 @@ impl ColumnarStore {
                             key_ring: self.key_ring.clone(),
                             merkle_handle: self.merkle_handle.as_ref(),
                             profile: self.compression_profile,
-                            replaces_segment_id: None,
+                            replaces_segment_id: single_file_replaces_id,
                         },
                         || {
                             let seg_id = next_id;
