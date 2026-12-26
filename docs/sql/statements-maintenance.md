@@ -385,7 +385,7 @@ RESTORE FROM TAPE '/mnt/archive/2026_q1.ttape';
 APPLY RETENTION;
 ```
 
-Use `ARCHIVE TO TAPE` with a new destination. The optional `BEFORE` argument takes a nanosecond timestamp. `OFFLOAD` removes hot copies, so the tested example omits it. Use a separate destination database when inspecting a restored tape.
+Use `ARCHIVE TO TAPE` with a new destination. The optional `BEFORE` argument takes a nanosecond timestamp. `OFFLOAD` removes hot copies, so the tested example omits it. With `OFFLOAD`, a file whose numeric segment ID is mounted more than once is archived to the tape but not removed. Use a separate destination database when inspecting a restored tape.
 
 <!-- test -->
 ```bash
