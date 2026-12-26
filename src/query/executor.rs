@@ -98140,6 +98140,35 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         date_col_type_in_schema(schema, col_name).is_some()
     }
 
+    fn normalize_date_cmp_digit_text(v: &JsonValue) -> Option<Option<JsonValue>> {
+        let JsonValue::String(s) = v else {
+            return Some(None);
+        };
+        let t = s.trim();
+        let is_digits_only = !t.is_empty()
+            && (t.bytes().all(|b| b.is_ascii_digit())
+                || (t.starts_with('-')
+                    && t.len() > 1
+                    && t[1..].bytes().all(|b| b.is_ascii_digit())));
+        if !is_digits_only {
+            return Some(None);
+        }
+        let b = t.as_bytes();
+        if b.len() == 8 && !t.starts_with('-') {
+            let y = ((b[0] - b'0') as i64) * 1000
+                + ((b[1] - b'0') as i64) * 100
+                + ((b[2] - b'0') as i64) * 10
+                + ((b[3] - b'0') as i64);
+            let m = ((b[4] - b'0') as u32) * 10 + ((b[5] - b'0') as u32);
+            let d = ((b[6] - b'0') as u32) * 10 + ((b[7] - b'0') as u32);
+            let max_d = days_in_month(y, m);
+            if max_d != 0 && d >= 1 && d <= max_d {
+                return Some(Some(JsonValue::String(format!("{y:04}-{m:02}-{d:02}"))));
+            }
+        }
+        None
+    }
+
     fn compile_lj_bool(
         e: &Expr,
         schemas: [&CustomTableSchema; 2],
@@ -98543,15 +98572,18 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                             li.cmp(ri)
                         }
                         _ if any_date => {
-                            if let (Some(na), Some(nb)) = (
+                            if let (Some(lv_opt), Some(rv_opt)) = (
+                                normalize_date_cmp_digit_text(&lv),
+                                normalize_date_cmp_digit_text(&rv),
+                            ) && let (Some(na), Some(nb)) = (
                                 temporal_operand_to_unix_ns(
-                                    &lv,
+                                    lv_opt.as_ref().unwrap_or(&lv),
                                     left_date_ty.as_ref(),
                                     right_date_ty.as_ref(),
                                     false,
                                 ),
                                 temporal_operand_to_unix_ns(
-                                    &rv,
+                                    rv_opt.as_ref().unwrap_or(&rv),
                                     right_date_ty.as_ref(),
                                     left_date_ty.as_ref(),
                                     false,

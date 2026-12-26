@@ -2156,6 +2156,65 @@ fn left_join_date_text_column() {
         vec![vec![JsonValue::Int(1)]],
         "flushed_date_ns_eq_days_expected"
     );
+
+    // Digit-only string columns compared against Date: valid 8-digit YYYYMMDD parses as a date;
+    // all other digit-only strings (including invalid 8-digit dates and negative digit strings)
+    // compare via compare_json_total. Check value and ct_left_join_agg_hits directly before and
+    // after flush.
+    db.query(
+        "CREATE TABLE l_digits (id Int64, s_20270101 String, s_20260105 String, s_2027 String, s_202501 String, s_99999999 String, s_neg String) ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+    db.query("CREATE TABLE r_digits (id Int64, d Date) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.query(
+        "INSERT INTO l_digits VALUES (1, '20270101', '20260105', '2027', '202501', '99999999', '-1234')",
+    )
+    .unwrap();
+    db.query("INSERT INTO r_digits VALUES (1, '2026-01-05')")
+        .unwrap();
+
+    let digit_cases: &[(&str, &str, i64)] = &[
+        ("r_d_le_20270101", "r.d <= l.s_20270101", 1),
+        ("r_d_ge_20270101", "r.d >= l.s_20270101", 0),
+        ("r_d_eq_20260105", "r.d = l.s_20260105", 1),
+        ("r_d_le_2027", "r.d <= l.s_2027", 1),
+        ("r_d_ge_202501", "r.d >= l.s_202501", 1),
+        ("r_d_le_99999999", "r.d <= l.s_99999999", 1),
+        ("r_d_ge_neg1234", "r.d >= l.s_neg", 1),
+        ("20270101_ge_r_d", "l.s_20270101 >= r.d", 1),
+        ("20270101_le_r_d", "l.s_20270101 <= r.d", 0),
+        ("20260105_eq_r_d", "l.s_20260105 = r.d", 1),
+        ("2027_ge_r_d", "l.s_2027 >= r.d", 1),
+        ("202501_le_r_d", "l.s_202501 <= r.d", 1),
+        ("99999999_ge_r_d", "l.s_99999999 >= r.d", 1),
+        ("neg1234_le_r_d", "l.s_neg <= r.d", 1),
+    ];
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("l_digits").unwrap();
+            db.custom_tables().flush_table("r_digits").unwrap();
+        }
+        for &(name, pred, exp) in digit_cases {
+            let sql = format!(
+                "SELECT COUNT(*) AS n FROM l_digits AS l LEFT JOIN r_digits AS r ON l.id = r.id WHERE {pred}"
+            );
+            let before = vectorized_perf_path_hits();
+            let res = db.query(&sql).unwrap();
+            let after = vectorized_perf_path_hits();
+            assert_eq!(
+                after.ct_left_join_agg_hits,
+                before.ct_left_join_agg_hits + 1,
+                "{phase}_{name}: expected LEFT JOIN aggregate fast path hit"
+            );
+            assert_eq!(
+                res.rows,
+                vec![vec![JsonValue::Int(exp)]],
+                "{phase}_{name}_expected"
+            );
+        }
+    }
 }
 
 #[test]
