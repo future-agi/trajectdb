@@ -19,7 +19,7 @@ the architecture diagram and the hero's trace frame carry labelled illustrative 
 - a chart PNG that records no report, and an architecture diagram without the generator's
   illustrative label, must be a legacy image pinned by sha256 in LEGACY_PNG_SHA256.
 
-tests/e2e_tra24_brand_asset_figures.rs runs this file in CI. It needs only the standard library:
+tests/e2e_brand_asset_figures.rs runs this file in CI. It needs only the standard library:
 the generator imports Pillow only when it draws.
 """
 

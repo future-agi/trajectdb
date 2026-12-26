@@ -32,7 +32,7 @@ SLOGANS = re.compile(
     r"|(?:^|[\s*(|])#1(?:[\s*)|]|$)", re.I)
 # The README lines named in README_KEPT_LINES keep the owner's "Grand Slam" section name, spelled
 # as the name, until their rewrite is reviewed. Every other slogan on those lines, including
-# "Undefeated" and "#1" (TRA-2) and "grand slam" used as a word in a sentence, is reported, and
+# "Undefeated" and "#1" and "grand slam" used as a word in a sentence, is reported, and
 # any other README line may not use "Grand Slam" at all.
 README_OWNER_NAMES = re.compile(r"\bGrand Slam\b")
 # "Nx faster than ClickHouse" does not say what the ratio measures: a median across queries, one
@@ -86,7 +86,7 @@ def prose_of(line):
 
 
 def slogan_errors(path, where, prose, kept=False):
-    # TRA-2: the slogan rule applies to every README line. `kept` says the line is named in
+    # The slogan rule applies to every README line. `kept` says the line is named in
     # README_KEPT_LINES; only there is the owner's "Grand Slam" section name (README_OWNER_NAMES)
     # allowed.
     if path == README and kept:
@@ -112,7 +112,7 @@ def style_errors(path, where, line):
     yield from format_errors(path, where, line, prose)
 
 
-# TRA-177: documentation prose and example comments use a neutral voice. An exclamation mark is
+# Documentation prose and example comments use a neutral voice. An exclamation mark is
 # allowed only in `!=`, an image link `![`, an HTML comment `<!--`, an admonition marker `!!!` at
 # the start of a line and the quoted Studio UI string "Connected!".
 EXCLAMATION_ALLOWED = re.compile(r"!=|!\[|<!--|^\s*!!!|Connected!")
@@ -244,8 +244,7 @@ def check_repo_links(path, line, where):
         if not span or int(span[1]) > int(span[2] or span[1]):
             yield f"{where}: invalid source line range {target}"
         elif revision == "main":
-            if path != Path("docs/reference/limits.md"):
-                yield f"{where}: link to the file or pin a revision instead of using a main-branch line number"
+            yield f"{where}: link to the file or pin a revision instead of using a main-branch line number"
             if dest.is_file() and int(span[2] or span[1]) > line_count(dest):
                 yield f"{where}: invalid source line range {target}"
 
@@ -272,7 +271,7 @@ def check_page(path, *, links_only=False):
         if links_only:
             continue
         # The style rules apply to every page, the README included. On the README the slogan
-        # rule (TRA-2) applies to every line, kept or not; only lines named in README_KEPT_LINES
+        # rule applies to every line, kept or not; only lines named in README_KEPT_LINES
         # may use the owner's "Grand Slam" section name. Those lines keep their current wording
         # until their rewrite is reviewed, so the other README rules skip them.
         if path != README:
@@ -298,7 +297,7 @@ def check_page(path, *, links_only=False):
                         yield f"{where}: missing README anchor {target}"
     if fence and not links_only:
         yield f"{path}: unterminated example"
-    # TRA-177: neutral voice on documentation pages. The README is maintained by its owner, so
+    # Neutral voice on documentation pages. The README is maintained by its owner, so
     # this rule skips it.
     if not links_only and path != README:
         yield from exclamation_page_errors(path, source)
@@ -306,7 +305,7 @@ def check_page(path, *, links_only=False):
 
 def extra_page_errors(path):
     # A page outside the site (an excluded page, a snippet source or a deploy README) gets the
-    # link checks only, without treating its code as tests. TRA-177: deploy READMEs are
+    # link checks only, without treating its code as tests. Deploy READMEs are
     # instructions a reader follows, so the neutral-voice rule applies to them as well, for
     # example deploy/k8s-sandbox/README.md:53 and :57 ("NOT production!") at fe0d600d.
     yield from check_page(path, links_only=True)
@@ -1046,7 +1045,7 @@ def check_artifact_backed_figures():
                     yield f"{page}:{lineno}: {figure} is not in a linked artifact under benchmarks/"
 
 
-# TRA-2: the 200x harness once hard-coded "8-Shard" target labels and an "8-shard" scaling-curve
+# The 200x harness once hard-coded "8-Shard" target labels and an "8-shard" scaling-curve
 # note while the run recorded no shard count. A shard count in a target or measured-storage label
 # must equal `targets.<target>.traject_shard_count`, the coordinator's count recorded for that
 # target, and one in the note of the "200x (This Run)" scaling-curve row must equal that of
@@ -1224,7 +1223,7 @@ def redirect_errors(redirect_maps, nav_pages, doc_pages):
 
 
 GRAND_SLAM = Path("docs/benchmarks/grand-slam-scorecards.md")
-# TRA-137: the soak artifact under benchmarks/soak/ records no code revision, and earlier soak
+# The soak artifact under benchmarks/soak/ records no code revision, and earlier soak
 # versions accepted the final SUM(val) within a floating-point tolerance and checked concurrent
 # reads for shape only. No benchmark page may describe its result as bit-exact, as bit parity
 # or as verified per-row visibility.
@@ -1268,7 +1267,7 @@ def soak_claim_errors(page, source):
 
 
 def reproduce_block_errors(page, source):
-    # TRA-110: on every page, a reproduce block runs every example it builds. The 5-benchmark
+    # On every page, a reproduce block runs every example it builds. The 5-benchmark
     # page also points the TPC-H SF10 run at the documented runner and parity checker.
     for lineno, block in split_fences(source)[1]:
         for name in sorted(set(BUILT_EXAMPLE.findall(block))):
@@ -1288,7 +1287,7 @@ def check_benchmark_page_claims():
         yield from reproduce_block_errors(page, source)
 
 
-# TRA-279: rollup views are incremental, but a save rewrites the whole rollup state, so their cost
+# Rollup views are incremental, but a save rewrites the whole rollup state, so their cost
 # is not O(1). No docs page and no server tool description may call them O(1). The README keeps
 # the owner's wording until the owner edits it, so it is not checked here.
 ROLLUP_O1 = re.compile(r"(?i)O\(1\).{0,40}rollup|rollup.{0,40}O\(1\)")

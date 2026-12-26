@@ -42,7 +42,7 @@ TrajectDB validates every SQL function name at query planning time: calling an u
 - `s [NOT] LIKE pattern [ESCAPE 'c']`: Case-sensitive wildcard matching (`%` matches 0+ characters, `_` matches 1 character). Evaluated via dictionary-once optimization on dictionary-encoded columns.
 - `s [NOT] ILIKE pattern [ESCAPE 'c']`: Case-insensitive wildcard matching; literal substrings $\ge 3$ bytes push down automatically into trigram Blooms and `.tidx` FST.
 
-Standard SQL endpoints, including PGwire, treat a backslash literally (`\`), whereas the ClickHouse dialect uses backslash as the LIKE escape after decoding the string literal. A cluster coordinator applies the same dialect rule to the outer query of `SELECT ... FROM (subquery)`.
+Standard SQL endpoints, including PGwire, treat a backslash literally (`\`), whereas the ClickHouse dialect uses backslash as the LIKE escape after decoding the string literal. A cluster coordinator applies the same dialect rule to the outer query of `SELECT ... FROM (subquery)` and to cross-shard shuffle `JOIN` and `users`/`conversations` queries.
 
 Add `ESCAPE '<c>'` after the pattern to choose an escape character. The escape makes the next character literal: `s LIKE '100#%' ESCAPE '#'` matches only the literal `100%`, `s LIKE 'a#_b' ESCAPE '#'` matches `a_b` but not `axb`, and `##` matches one `#`. `NOT LIKE`, `ILIKE` and `NOT ILIKE` accept the same clause. The escape is found before `ILIKE` ignores letter case, so `ILIKE 'AX_B' ESCAPE 'X'` matches `a_b`. The escape string must be empty (no escape character) or a single character; a longer string is an error. An explicit escape applies in either dialect, including on a cluster coordinator. PGwire catalog queries (for example `pg_catalog.pg_class` filters) accept the same `ESCAPE` clause, but there a longer escape string matches no rows instead of raising an error.
 
@@ -316,7 +316,7 @@ As in ClickHouse, `toDate`, `toStartOfYear`, `toStartOfQuarter`, and `dateAdd`/`
 | **`toUnixTimestamp64Micro`** | — | `toUnixTimestamp64Micro(ts)` | `Nullable(Int64)` | Converts timestamp to Unix epoch **microseconds**. |
 | **`toUnixTimestamp64Nano`** | — | `toUnixTimestamp64Nano(ts)` | `Nullable(Int64)` | Converts timestamp to Unix epoch **nanoseconds**. |
 
-See the [calendar test cases](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra10_date_trunc.rs) for interval arithmetic and week modes.
+See the [calendar test cases](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_date_trunc.rs) for interval arithmetic and week modes.
 
 `formatDateTime` supports `%Y` and `%y` for four- and two-digit years, `%m` for month, `%d` for day, `%H` for hour, `%M` for minute, `%S` for second, `%F` for ISO date, `%T` for clock time, `%w` for Sunday-based weekday starting at zero, `%u` for ISO weekday, `%j` for day of year and `%%` for a percent sign.
 

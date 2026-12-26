@@ -16,9 +16,8 @@ def source(name):
     return (ROOT / f"src/{name}.rs").read_text()
 
 
-def location(name, match):
-    line = source(name).count("\n", 0, match.start()) + 1
-    return f"[{name}.rs:{line}]({REPO}{name}.rs#L{line})"
+def location(name, symbol):
+    return f"[`{symbol}` in {name}.rs]({REPO}{name}.rs)"
 
 
 COMMANDS = {
@@ -922,7 +921,7 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
             if value % scale:
                 raise ValueError(f"{symbol}: no longer a multiple of {unit}")
             value //= scale
-        lines.append(f"| {label} | {value:,} {unit} | {consequence} | {location(file, match)} |")
+        lines.append(f"| {label} | {value:,} {unit} | {consequence} | {location(file, symbol)} |")
     lines.append("""
 ## Retention and retries {#retention}
 

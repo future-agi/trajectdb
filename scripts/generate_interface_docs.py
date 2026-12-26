@@ -75,6 +75,7 @@ def privilege(method, path):
             "/api/v1/internal/shard/export",
             "/api/v1/internal/shard/export_scores",
             "/api/v1/internal/shard/import",
+            "/api/v1/internal/shard/rebalance_inventory",
             "/api/v1/internal/shard/prune_traces",
             "/api/v1/replication/wal",
             "/api/v1/stream",

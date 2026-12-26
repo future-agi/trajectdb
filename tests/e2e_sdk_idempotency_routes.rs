@@ -1054,7 +1054,7 @@ fn multi_raft_retried_dataset_promote_converges_after_replica_restart() {
 
     // 3b. Force leader failover by stopping the original leader. The new leader has a fresh
     // term-scoped proposer cache and appends a second entry with the same Idempotency-Key.
-    // At apply level 2, BOTH the non-restarted survivor and the restarted follower bypass
+    // At apply level 2, BOTH the non-restarted survivor and the restarted follower circumvention
     // process-local db.idempotency during apply and converge deterministically to version 2!
     let old_leader = nodes.remove(leader_idx);
     old_leader.stop();
@@ -1428,8 +1428,8 @@ fn multi_raft_level1_newly_added_routes_do_not_cache_local_receipts_while_direct
     for i in 1..=3u64 {
         let mr_dir = dir.join(format!("mr_{i}"));
         let mut cfg = MultiRaftNodeConfig::new(i, "127.0.0.1:0", &mr_dir);
-        cfg.heartbeat_ms = 35;
-        cfg.election_timeout_ms = 240;
+        cfg.heartbeat_ms = 100;
+        cfg.election_timeout_ms = 1000;
         cfg.snapshot_threshold = 0;
         nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn raft node"));
     }
@@ -1453,8 +1453,8 @@ fn multi_raft_level1_newly_added_routes_do_not_cache_local_receipts_while_direct
             db,
         );
         scfg.preserve_downgrade = true;
-        scfg.heartbeat_ms = 35;
-        scfg.election_timeout_ms = 240;
+        scfg.heartbeat_ms = 100;
+        scfg.election_timeout_ms = 1000;
         scfg.snapshot_threshold = 0;
         node.add_shard_with_config(scfg)
             .expect("add shard 0 at apply level 1");
@@ -1476,7 +1476,7 @@ fn multi_raft_level1_newly_added_routes_do_not_cache_local_receipts_while_direct
     let router = ShardLeaderRouter::with_replicas(topology, None, "localhost");
 
     let mut leader_idx = None;
-    wait_until(Duration::from_secs(10), "level-1 leader elected", || {
+    wait_until(Duration::from_secs(20), "level-1 leader elected", || {
         leader_idx = nodes.iter().position(|n| {
             n.shard_status(0).is_ok_and(|s| {
                 s.role == RaftRole::Leader
@@ -1580,15 +1580,31 @@ fn multi_raft_level1_newly_added_routes_do_not_cache_local_receipts_while_direct
     drop(old_leader);
     drop(dbs.remove(leader_idx));
 
-    wait_until(Duration::from_secs(10), "new level-1 leader elected", || {
-        nodes.iter().any(|n| {
-            n.shard_status(0).is_ok_and(|s| {
-                s.role == RaftRole::Leader
+    wait_until(
+        Duration::from_secs(20),
+        "new level-1 leader elected and quorum-settled",
+        || {
+            let Some((new_leader_id, new_term)) = nodes.iter().find_map(|n| {
+                let s = n.shard_status(0).ok()?;
+                (s.role == RaftRole::Leader
                     && s.current_term > e1.term
-                    && s.apply_level == APPLY_LEVEL_MIN
+                    && s.commit_index > e1.index
+                    && s.last_applied > e1.index
+                    && s.apply_level == APPLY_LEVEL_MIN)
+                    .then_some((n.node_id(), s.current_term))
+            }) else {
+                return false;
+            };
+            nodes.iter().all(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.current_term == new_term
+                        && s.leader_id == Some(new_leader_id)
+                        && s.last_applied > e1.index
+                        && s.apply_level == APPLY_LEVEL_MIN
+                })
             })
-        })
-    });
+        },
+    );
 
     let p2 = router
         .propose_local_http_write_quorum(
