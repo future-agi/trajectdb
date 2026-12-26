@@ -413,6 +413,7 @@ fn rt2_p0_3_catalog_v3_nonce_isolation_and_prune_both_formats() {
         models: vec!["gpt-4o".into()],
         trace_ids: vec!["trace_epoch1".into()],
     };
+    store.put(&seg1.object_key, b"dummy").unwrap();
     let m1 = catalog
         .append_entries_cas_with_catalog_v3("w1", &[seg1], &[cat_in_1], &[], 10, None, 4)
         .expect("commit epoch 1");
@@ -513,7 +514,6 @@ fn rt2_p0_3_catalog_v3_nonce_isolation_and_prune_both_formats() {
     for i in 0..4u64 {
         let st = store.clone();
         handles.push(thread::spawn(move || {
-            let cat = ManifestCatalog::new(st, "prod");
             let seg = ManifestSegmentEntry {
                 segment_id: 100 + i,
                 filename: format!("seg_race_{i}.tseg"),
@@ -525,6 +525,8 @@ fn rt2_p0_3_catalog_v3_nonce_isolation_and_prune_both_formats() {
                 min_lsn: 100 + i,
                 max_lsn: 100 + i,
             };
+            st.put(&seg.object_key, b"dummy").unwrap();
+            let cat = ManifestCatalog::new(st, "prod");
             let cin = SegmentCatalogInput {
                 segment_id: seg.segment_id,
                 object_key: seg.object_key.clone(),
@@ -629,6 +631,7 @@ fn rt2_p0_4_replace_segments_updates_catalog_v3_and_unknown_blooms_zero_fn() {
         models: vec!["claude-4".into()],
         trace_ids: vec!["trace_deleted_gdpr".into()],
     };
+    store.put(&seg_a.object_key, b"dummy").unwrap();
     let m1 = catalog
         .append_entries_cas_with_catalog_v3(
             "writer-1",
@@ -643,6 +646,7 @@ fn rt2_p0_4_replace_segments_updates_catalog_v3_and_unknown_blooms_zero_fn() {
     let rk1 = m1.catalog_v3_root_key.clone().unwrap();
 
     // Error propagation check: missing/wrong KMS KeyRing MUST return Err (NOT swallow via `.ok()`!)
+    store.put("gdpr/segments/seg_99.tseg", b"dummy").unwrap();
     let bad_catalog = ManifestCatalog::new(store.clone(), "gdpr"); // no KeyRing!
     let err_append = bad_catalog.append_entries_cas_with_catalog_v3(
         "writer-1",
@@ -685,6 +689,7 @@ fn rt2_p0_4_replace_segments_updates_catalog_v3_and_unknown_blooms_zero_fn() {
         min_lsn: 1,
         max_lsn: 10,
     };
+    store.put(&seg_b.object_key, b"dummy").unwrap();
     let m2 = catalog
         .replace_segments_cas(
             None,
