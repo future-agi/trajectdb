@@ -19,6 +19,7 @@ use trajectdb::error::DbError;
 use trajectdb::model::eval::{EvalScore, ScoreSource};
 use trajectdb::model::ids::{SpanId, TraceId, now_unix_nanos};
 use trajectdb::model::span::Span;
+use trajectdb::security::{RlsPolicy, RoleDef};
 use trajectdb::storage::compactor::{ManifestCatalog, StatelessCompactor};
 use trajectdb::storage::deletion_vec::tdv_path_for_segment;
 use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
@@ -1285,4 +1286,465 @@ fn concurrent_cold_lww_purge_not_overwritten_by_flush_reconcile() {
             .expect("trace_id select after refresh + gc");
         assert_eq!(res.rows.len(), 1, "missing trace_id '{tid}'");
     }
+}
+
+
+#[test]
+fn apply_retention_compacted_duplicate_segment_id_expiry_by_file_across_apply_levels() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let fresh_ns = now.saturating_sub(60 * 1_000_000_000);
+
+    for apply_level in [None, Some(1u32), Some(2u32), Some(3u32)] {
+        let label = match apply_level {
+            None => "direct".to_string(),
+            Some(lvl) => format!("level-{lvl}"),
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("primary-retention-dup-id/{label}");
+        let writer_dir = TempDir::new(&format!("ret-dup-writer-{label}"));
+        let comp_dir = TempDir::new(&format!("ret-dup-comp-{label}"));
+
+        let mut cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+        cfg.cold_store = Some(Arc::clone(&store));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = prefix.clone();
+        let writer = TrajectDb::open(cfg).expect("open object_store_primary writer");
+
+        // Flush two old segments (segment_id = 1 and 2).
+        writer
+            .ingest_spans(make_spans(1, 1, old_ns))
+            .expect("ingest old batch 1");
+        writer.flush().expect("flush old batch 1");
+        writer
+            .ingest_spans(make_spans(2, 1, old_ns))
+            .expect("ingest old batch 2");
+        writer.flush().expect("flush old batch 2");
+
+        // External compaction merges them into a new compacted segment with segment_id = 3.
+        let compactor = StatelessCompactor::new(
+            format!("compactor-dup-ret-{label}"),
+            Arc::clone(&store),
+            &prefix,
+            comp_dir.path(),
+            None,
+        )
+        .expect("create compactor");
+        let comp_rep = compactor
+            .compact_once(2, 100_000)
+            .expect("compact two old segments");
+        assert!(comp_rep.committed, "{label}: compaction must commit");
+
+        // Flush a fresh span before the writer refreshes its manifest so the new segment also
+        // receives numeric segment_id = 3 while carrying a distinct remote key / local path.
+        writer
+            .ingest_spans(make_spans(3, 1, fresh_ns))
+            .expect("ingest fresh batch 3");
+        writer.flush().expect("flush fresh batch 3");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), &prefix);
+        let manifest = catalog
+            .load_latest()
+            .expect("load latest manifest")
+            .expect("manifest exists");
+        let segs = manifest
+            .all_segments(store.as_ref())
+            .expect("list manifest segments");
+        assert_eq!(segs.len(), 2, "{label}: expected 2 mounted manifest segments");
+        assert_eq!(
+            segs[0].segment_id, segs[1].segment_id,
+            "{label}: compacted old segment and newly flushed segment must share segment_id"
+        );
+        assert_ne!(
+            segs[0].object_key, segs[1].object_key,
+            "{label}: duplicate-ID segments must have distinct object keys"
+        );
+
+        writer
+            .set_retention_policy(RetentionPolicy {
+                policy_id: "expire_1d".into(),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(86_400),
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: now,
+            })
+            .expect("set retention policy");
+
+        let rep = {
+            let _scope = apply_level.map(ApplyLevelScope::enter);
+            writer
+                .apply_retention(None, None, Some(now))
+                .unwrap_or_else(|e| panic!("{label}: apply_retention failed: {e}"))
+        };
+
+        if matches!(apply_level, None | Some(3)) {
+            assert_eq!(
+                rep.get("expired").and_then(JsonValue::as_i64),
+                Some(1),
+                "{label}: expected expired=1: {rep:?}"
+            );
+            assert_eq!(
+                rep.get("expired_spans").and_then(JsonValue::as_i64),
+                Some(2),
+                "{label}: level 3 must expire only the 2 old spans: {rep:?}"
+            );
+            assert_eq!(
+                count_rows(&writer, "SELECT COUNT(*) FROM spans"),
+                1,
+                "{label}: only the fresh span must remain"
+            );
+            let fresh_tid = trace_hex(3, 0);
+            assert_eq!(
+                count_rows(
+                    &writer,
+                    &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{fresh_tid}'")
+                ),
+                1,
+                "{label}: fresh span trace must survive retention"
+            );
+        } else {
+            assert_eq!(
+                rep.get("expired_spans").and_then(JsonValue::as_i64),
+                Some(3),
+                "{label}: below level 3 numeric segment_id logs all 3 spans across both files: {rep:?}"
+            );
+        }
+    }
+}
+
+
+fn numbered_span(n: u64, user_id: &str, base_ns: u64) -> Span {
+    Span {
+        trace_id: TraceId::parse_flexible(&format!("{n:032x}")).expect("trace id"),
+        span_id: SpanId::parse_flexible(&format!("{n:016x}")).expect("span id"),
+        name: format!("span-{n:02}"),
+        user_id: user_id.to_string(),
+        start_ns: base_ns + n * 1_000_000,
+        end_ns: base_ns + n * 1_000_000 + 500_000,
+        ..Default::default()
+    }
+}
+
+fn query_sorted_span_names(db: &TrajectDb) -> Vec<String> {
+    let res = db
+        .query("SELECT name FROM spans ORDER BY name")
+        .expect("query span names");
+    res.rows
+        .into_iter()
+        .map(|row| match row.into_iter().next() {
+            Some(JsonValue::String(name)) => name,
+            other => panic!("unexpected span name cell: {other:?}"),
+        })
+        .collect()
+}
+
+fn expected_span_names(nums: &[u64]) -> Vec<String> {
+    let mut out: Vec<String> = nums.iter().map(|n| format!("span-{n:02}")).collect();
+    out.sort();
+    out
+}
+
+fn open_primary_writer(dir: &Path, store: &Arc<dyn ObjectStore>, prefix: &str) -> TrajectDb {
+    let mut cfg = DbConfig::new(dir).with_manifest_poll_interval_ms(60_000);
+    cfg.cold_store = Some(Arc::clone(store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    TrajectDb::open(cfg).expect("open object_store_primary writer")
+}
+
+fn open_primary_reader(dir: &Path, store: &Arc<dyn ObjectStore>, prefix: &str) -> TrajectDb {
+    let mut cfg = DbConfig::new(dir)
+        .with_read_only(true)
+        .with_manifest_poll_interval_ms(60_000);
+    cfg.cold_store = Some(Arc::clone(store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    TrajectDb::open(cfg).expect("open read-only object_store_primary reader")
+}
+
+/// Build the colliding segment_id=3 state:
+/// - bucket file (compacted traces 1..=4, segment_id=3) mounted first
+/// - local unpublished file (traces in `local_nums`, segment_id=3) mounted second
+fn setup_colliding_bucket_and_local_spans(
+    tag: &str,
+    u_spans: &[u64],
+    local_nums: &[u64],
+) -> (TrajectDb, TempDir, TempDir, Arc<dyn ObjectStore>, String) {
+    let inner_store = Arc::new(TogglePutFailStore::new());
+    let store: Arc<dyn ObjectStore> = inner_store.clone();
+    let prefix = format!("primary-refresh/dup-id-delete-{tag}");
+    let writer_dir = TempDir::new(&format!("dup-del-writer-{tag}"));
+    let comp_dir = TempDir::new(&format!("dup-del-comp-{tag}"));
+    let base_ns = now_unix_nanos().saturating_sub(10_000_000_000);
+
+    let writer = open_primary_writer(writer_dir.path(), &store, &prefix);
+    let mk = |nums: &[u64]| -> Vec<Span> {
+        nums.iter()
+            .map(|&n| {
+                let uid = if u_spans.contains(&n) { "u" } else { "other" };
+                numbered_span(n, uid, base_ns)
+            })
+            .collect()
+    };
+
+    // 1. Flush traces 1 and 2 (seg 1), then traces 3 and 4 (seg 2).
+    writer.ingest_spans(mk(&[1, 2])).expect("ingest 1,2");
+    writer.flush().expect("flush 1,2");
+    writer.ingest_spans(mk(&[3, 4])).expect("ingest 3,4");
+    writer.flush().expect("flush 3,4");
+
+    // 2. Write local batch (e.g. traces 5 and 6). Upload fails so segment 3 stays local.
+    writer.ingest_spans(mk(local_nums)).expect("ingest local");
+    inner_store.set_fail_puts(true);
+    assert!(
+        writer.flush().is_err(),
+        "{tag}: upload failure must leave segment 3 local"
+    );
+    inner_store.set_fail_puts(false);
+
+    // 3. Compactor merges segments 1 and 2 into bucket segment 3 and removes retired inputs.
+    let compactor = StatelessCompactor::new(
+        "compactor-dup-del",
+        Arc::clone(&store),
+        &prefix,
+        comp_dir.path(),
+        None,
+    )
+    .expect("create compactor");
+    let rep = compactor
+        .compact_once(8, 100_000)
+        .expect("compact_once");
+    assert!(rep.committed, "{tag}: compaction must commit");
+    let gc = compactor
+        .gc_retired_segments(0)
+        .expect("gc_retired_segments");
+    assert_eq!(gc.len(), 2, "{tag}: expected 2 retired input segments");
+
+    // Refresh mounts compacted bucket segment 3 ahead of local unpublished segment 3.
+    writer
+        .refresh_object_store_manifest()
+        .expect("refresh_object_store_manifest");
+
+    let mut all_nums = vec![1, 2, 3, 4];
+    all_nums.extend_from_slice(local_nums);
+    assert_eq!(
+        query_sorted_span_names(&writer),
+        expected_span_names(&all_nums),
+        "{tag}: all spans must be readable before DELETE"
+    );
+
+    (writer, writer_dir, comp_dir, store, prefix)
+}
+
+fn verify_surviving_spans_everywhere(
+    writer: TrajectDb,
+    writer_dir: &TempDir,
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    expected_nums: &[u64],
+    label: &str,
+) {
+    let want = expected_span_names(expected_nums);
+
+    // Immediately after delete (before flush).
+    assert_eq!(
+        query_sorted_span_names(&writer),
+        want,
+        "{label}: surviving spans mismatch before flush"
+    );
+
+    // After flush.
+    writer.flush().expect("flush after delete");
+    assert_eq!(
+        query_sorted_span_names(&writer),
+        want,
+        "{label}: surviving spans mismatch after flush"
+    );
+
+    // After reopen.
+    drop(writer);
+    let reopened = open_primary_writer(writer_dir.path(), store, prefix);
+    assert_eq!(
+        query_sorted_span_names(&reopened),
+        want,
+        "{label}: surviving spans mismatch after reopen"
+    );
+    drop(reopened);
+
+    // In a brand-new read-only reader mounting from the shared object-store manifest.
+    let reader_dir = TempDir::new("dup-del-reader");
+    let reader = open_primary_reader(reader_dir.path(), store, prefix);
+    assert_eq!(
+        query_sorted_span_names(&reader),
+        want,
+        "{label}: surviving spans mismatch in new reader"
+    );
+}
+
+#[test]
+fn duplicate_segment_id_delete_user_table_matches_by_path() {
+    let cases: &[(&str, &[u64], i64, &[u64])] = &[
+        ("u_5", &[5], 1, &[1, 2, 3, 4, 6]),
+        ("u_5_6", &[5, 6], 2, &[1, 2, 3, 4]),
+        ("u_4_5", &[4, 5], 2, &[1, 2, 3, 6]),
+        ("u_4_5_6", &[4, 5, 6], 3, &[1, 2, 3]),
+    ];
+
+    for &(case_name, u_spans, want_answer, want_surviving) in cases {
+        for &(mode, sql) in &[
+            ("delete_where_user_id", "DELETE FROM spans WHERE user_id = 'u'"),
+            ("delete_user", "DELETE USER 'u'"),
+        ] {
+            let label = format!("{mode}_{case_name}");
+            let (writer, writer_dir, _comp_dir, store, prefix) =
+                setup_colliding_bucket_and_local_spans(&label, u_spans, &[5, 6]);
+
+            let res = writer.query(sql).expect("execute delete");
+            let answer = res.rows[0][1]
+                .as_i64()
+                .expect("deleted row count integer");
+            assert_eq!(
+                answer, want_answer,
+                "{label}: unexpected deleted count for u_spans={u_spans:?}"
+            );
+
+            verify_surviving_spans_everywhere(
+                writer,
+                &writer_dir,
+                &store,
+                &prefix,
+                want_surviving,
+                &label,
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicate_segment_id_general_where_and_rls_delete_match_by_path() {
+    let cases: &[(&str, &[u64], i64, &[u64])] = &[
+        ("u_5", &[5], 1, &[1, 2, 3, 4, 6]),
+        ("u_5_6", &[5, 6], 2, &[1, 2, 3, 4]),
+    ];
+
+    for &(case_name, u_spans, want_answer, want_surviving) in cases {
+        // 1. General WHERE predicate (`AND name <> ''`).
+        {
+            let label = format!("and_name_nonempty_{case_name}");
+            let (writer, writer_dir, _comp_dir, store, prefix) =
+                setup_colliding_bucket_and_local_spans(&label, u_spans, &[5, 6]);
+            let res = writer
+                .query("DELETE FROM spans WHERE user_id = 'u' AND name <> ''")
+                .expect("execute general WHERE delete");
+            let answer = res.rows[0][1]
+                .as_i64()
+                .expect("deleted row count integer");
+            assert_eq!(
+                answer, want_answer,
+                "{label}: unexpected deleted count"
+            );
+            verify_surviving_spans_everywhere(
+                writer,
+                &writer_dir,
+                &store,
+                &prefix,
+                want_surviving,
+                &label,
+            );
+        }
+
+        // 2. Role with a row-level security policy on `spans`.
+        {
+            let label = format!("rls_role_{case_name}");
+            let (writer, writer_dir, _comp_dir, store, prefix) =
+                setup_colliding_bucket_and_local_spans(&label, u_spans, &[5, 6]);
+            writer
+                .create_role(RoleDef {
+                    role_name: "role_u".into(),
+                    is_superuser: false,
+                    can_write: true,
+                    can_admin: false,
+                    allowed_tables: HashSet::from(["spans".to_string()]),
+                    api_key: None,
+                    created_ns: 1,
+                })
+                .expect("create role_u");
+            writer
+                .create_policy(RlsPolicy {
+                    policy_name: "pol_role_u".into(),
+                    table_name: "spans".into(),
+                    role_name: "role_u".into(),
+                    filter_column: "user_id".into(),
+                    filter_value: "u".into(),
+                    created_ns: 1,
+                })
+                .expect("create policy for role_u");
+
+            let res = writer
+                .query_as_role("DELETE FROM spans WHERE user_id = 'u'", Some("role_u"))
+                .expect("execute RLS role delete");
+            let answer = res.rows[0][1]
+                .as_i64()
+                .expect("deleted row count integer");
+            assert_eq!(
+                answer, want_answer,
+                "{label}: unexpected deleted count"
+            );
+            verify_surviving_spans_everywhere(
+                writer,
+                &writer_dir,
+                &store,
+                &prefix,
+                want_surviving,
+                &label,
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicate_segment_id_purge_trace_in_longer_local_file_matches_by_path() {
+    let label = "purge_last_trace_longer_local";
+    // Bucket segment 3 holds 4 rows (traces 1..=4); local segment 3 holds 5 rows (traces 5..=9).
+    let (writer, writer_dir, _comp_dir, store, prefix) =
+        setup_colliding_bucket_and_local_spans(label, &[], &[5, 6, 7, 8, 9]);
+
+    let last_trace_hex = format!("{:032x}", 9u64);
+    writer
+        .query(&format!("PURGE TRACE '{last_trace_hex}'"))
+        .expect("PURGE TRACE of last trace in longer local file must succeed, not error out of bounds");
+
+    verify_surviving_spans_everywhere(
+        writer,
+        &writer_dir,
+        &store,
+        &prefix,
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        label,
+    );
+
+    // Also verify whole-file drop via PURGE TRACE when the local duplicate-ID segment holds only
+    // the purged trace: the bucket segment 3 (traces 1..=4) must stay intact and its bucket object
+    // must remain readable after flush, reopen, and in a new reader.
+    let label_drop = "purge_only_trace_in_local";
+    let (writer, writer_dir, _comp_dir, store, prefix) =
+        setup_colliding_bucket_and_local_spans(label_drop, &[], &[5]);
+    let trace_5_hex = format!("{:032x}", 5u64);
+    writer
+        .query(&format!("PURGE TRACE '{trace_5_hex}'"))
+        .expect("PURGE TRACE dropping whole local duplicate-ID segment must succeed");
+    verify_surviving_spans_everywhere(
+        writer,
+        &writer_dir,
+        &store,
+        &prefix,
+        &[1, 2, 3, 4],
+        label_drop,
+    );
 }
