@@ -64345,6 +64345,70 @@ impl TrajectDb {
         Ok(removed)
     }
 
+    /// Read-only check whether an incremental rollup materialized view exists under `tenant_id`.
+    pub(crate) fn has_rollup_view(&self, name: &str, tenant_id: &str) -> Result<bool> {
+        self.rollup_engine.has_view(name, tenant_id)
+    }
+
+    /// Resolve the `(DropChoice, owning_tenant_id)` slot for dropping rollup view `name` without
+    /// mutating state. Shared by [`Self::drop_rollup_view_resolved`] and the shard leader's
+    /// pre-check so cross-tenant refusals (403) and missing-view refusals (404, honoring
+    /// `if_exists`) match.
+    pub(crate) fn resolve_rollup_view_drop_slot(
+        &self,
+        name: &str,
+        tenant_scope: Option<&str>,
+        if_exists: bool,
+        deny_cross_tenant_if_missing: bool,
+    ) -> Result<Option<(crate::cluster::multi_raft::DropChoice, String)>> {
+        use crate::cluster::multi_raft::DropChoice;
+
+        let slot = match tenant_scope {
+            Some(tid) => {
+                if self.rollup_engine.has_view(name, tid)? {
+                    Some((DropChoice::First, tid.to_string()))
+                } else {
+                    if deny_cross_tenant_if_missing {
+                        match self.resolve_rollup_tenant_for_admin(name) {
+                            Ok(owner) if owner != tid => {
+                                return Err(DbError::PermissionDenied(format!(
+                                    "cross-tenant access denied: cannot drop rollup view '{name}'"
+                                )));
+                            }
+                            Err(DbError::InvalidArgument(_)) => {
+                                return Err(DbError::PermissionDenied(format!(
+                                    "cross-tenant access denied: cannot drop rollup view '{name}'"
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                    None
+                }
+            }
+            None => {
+                if self.rollup_engine.has_view(name, "")? {
+                    Some((DropChoice::First, String::new()))
+                } else {
+                    match self.resolve_rollup_tenant_for_admin(name) {
+                        Ok(owner_tid)
+                            if !owner_tid.is_empty()
+                                && self.rollup_engine.has_view(name, &owner_tid)? =>
+                        {
+                            Some((DropChoice::Other, owner_tid))
+                        }
+                        Ok(_) | Err(DbError::NotFound(_)) => None,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        };
+        if slot.is_none() && !if_exists {
+            return Err(DbError::NotFound(format!("rollup view '{name}' not found")));
+        }
+        Ok(slot)
+    }
+
     /// Drop a rollup materialized view for `tenant_scope` (`None` selects the un-tenanted view
     /// first, else the unique other tenant's view). Used by SQL, REST, and MCP handlers.
     ///
@@ -64375,42 +64439,29 @@ impl TrajectDb {
             Ok(removed || force_cleanup)
         };
 
-        let dropped = match tenant_scope {
-            Some(tid) => match recorded_choice {
-                Some(DropChoice::First) => drop_key(tid, true)?,
-                Some(other) => {
+        let dropped = match recorded_choice {
+            None => match self.resolve_rollup_view_drop_slot(
+                name,
+                tenant_scope,
+                if_exists,
+                deny_cross_tenant_if_missing,
+            )? {
+                Some((choice, owner_tid)) => {
+                    persist_current_raft_drop_choice(choice)?;
+                    drop_key(&owner_tid, false)?
+                }
+                None => false,
+            },
+            Some(choice) => match (tenant_scope, choice) {
+                (Some(tid), DropChoice::First) => drop_key(tid, true)?,
+                (Some(_), other) => {
                     return Err(DbError::Corruption(format!(
                         "drop_choice.state choice '{}' is invalid for tenant-scoped rollup view drop",
                         other.as_str()
                     )));
                 }
-                None => {
-                    if self.rollup_engine.has_view(name, tid)? {
-                        persist_current_raft_drop_choice(DropChoice::First)?;
-                        drop_key(tid, false)?
-                    } else {
-                        if deny_cross_tenant_if_missing {
-                            match self.resolve_rollup_tenant_for_admin(name) {
-                                Ok(owner) if owner != tid => {
-                                    return Err(DbError::PermissionDenied(format!(
-                                        "cross-tenant access denied: cannot drop rollup view '{name}'"
-                                    )));
-                                }
-                                Err(DbError::InvalidArgument(_)) => {
-                                    return Err(DbError::PermissionDenied(format!(
-                                        "cross-tenant access denied: cannot drop rollup view '{name}'"
-                                    )));
-                                }
-                                _ => {}
-                            }
-                        }
-                        false
-                    }
-                }
-            },
-            None => match recorded_choice {
-                Some(DropChoice::First) => drop_key("", true)?,
-                Some(DropChoice::Other) => {
+                (None, DropChoice::First) => drop_key("", true)?,
+                (None, DropChoice::Other) => {
                     let matches: BTreeSet<String> = {
                         let idx = self
                             .rollup_view_index
@@ -64438,28 +64489,10 @@ impl TrajectDb {
                         }
                     }
                 }
-                Some(DropChoice::Engine) => {
+                (None, DropChoice::Engine) => {
                     return Err(DbError::Corruption(
                         "drop_choice.state choice 'engine' is invalid for rollup view drop".into(),
                     ));
-                }
-                None => {
-                    if self.rollup_engine.has_view(name, "")? {
-                        persist_current_raft_drop_choice(DropChoice::First)?;
-                        drop_key("", false)?
-                    } else {
-                        match self.resolve_rollup_tenant_for_admin(name) {
-                            Ok(owner_tid)
-                                if !owner_tid.is_empty()
-                                    && self.rollup_engine.has_view(name, &owner_tid)? =>
-                            {
-                                persist_current_raft_drop_choice(DropChoice::Other)?;
-                                drop_key(&owner_tid, false)?
-                            }
-                            Ok(_) | Err(DbError::NotFound(_)) => false,
-                            Err(e) => return Err(e),
-                        }
-                    }
                 }
             },
         };

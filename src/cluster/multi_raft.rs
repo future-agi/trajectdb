@@ -16362,12 +16362,15 @@ impl ShardRaftGroup {
         // adoption cannot stamp level 2 onto an entry pre-checked at level 1.
         let mut geo_pre_checked_level: Option<u32> = None;
         let mut http_idemp_key: Option<String> = None;
-        let mut rest_object_refusal: Option<DbError> = None;
         // Apply level assumed by a level-sensitive pre-check (score RLS strictness, KMS SHRED, or
         // REST retention stamping). Checked under the runtime lock against
         // `rt.effective_apply_level()` before appending so an adoption or truncation between
         // pre-check and stamp fails retryably instead of mis-stamping the entry.
         let mut pre_check_apply_level: Option<u32> = None;
+        // Deferred refusal from leader pre-checks for edge-sync/dictionary object writes, plain
+        // span write scope, and branch/rollup/training-priority REST writes. Returned only after
+        // the proposer `Idempotency-Key` lookup so repeated writes still replay their cached receipt.
+        let mut deferred_http_write_precheck_err: Option<DbError> = None;
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
@@ -16944,7 +16947,7 @@ impl ShardRaftGroup {
                         &auth_req,
                         &verified,
                     ) {
-                        rest_object_refusal = Some(err);
+                        deferred_http_write_precheck_err = Some(err);
                     }
                     if auth_req.path == "/api/v1/edge/sync" {
                         pre_check_apply_level.get_or_insert(effective_level);
@@ -16963,7 +16966,7 @@ impl ShardRaftGroup {
                         &auth_req,
                         &verified,
                     ) {
-                        rest_object_refusal = Some(err);
+                        deferred_http_write_precheck_err = Some(err);
                     }
                 }
                 if method == "POST"
@@ -16988,11 +16991,34 @@ impl ShardRaftGroup {
                     )?;
                     pre_check_apply_level = Some(effective_level);
                 }
-                writes_spans = rest_object_refusal.is_none()
-                    && is_span_ingest_http_write(&auth_req.method, &auth_req.path);
-                if writes_spans && http_write_needs_non_finite_float(&auth_req, self.apply_level())
+                if deferred_http_write_precheck_err.is_none()
+                    && crate::server::routes::is_branch_rollup_or_priority_http_write(&auth_req)
+                    && self.leader_ready_for_catalog_check()?
                 {
-                    batch_needs_non_finite_float = true;
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                    match crate::server::routes::pre_check_local_http_write_branch_rollup_priority(
+                        &self.db,
+                        &auth_req,
+                        &verified,
+                    ) {
+                        Ok(true) => {
+                            pre_check_apply_level.get_or_insert(effective_level);
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            pre_check_apply_level.get_or_insert(effective_level);
+                            deferred_http_write_precheck_err = Some(e);
+                        }
+                    }
+                }
+                if deferred_http_write_precheck_err.is_none() {
+                    writes_spans = is_span_ingest_http_write(&auth_req.method, &auth_req.path);
+                    if writes_spans
+                        && http_write_needs_non_finite_float(&auth_req, self.apply_level())
+                    {
+                        batch_needs_non_finite_float = true;
+                    }
                 }
                 // Resolve a raw image's owner here, from the body and the caller's scope, and
                 // write the resolved `user_id` into the body. The entry is marked as owned in the
@@ -17019,7 +17045,7 @@ impl ShardRaftGroup {
                 // the log: apply never refuses over the owner, as an earlier release does not.
                 // A push whose chunks have an owner is marked in the log envelope and held back
                 // like an owned image upload.
-                if rest_object_refusal.is_none()
+                if deferred_http_write_precheck_err.is_none()
                     && method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/edge/sync"
                 {
@@ -17063,7 +17089,7 @@ impl ShardRaftGroup {
                     mcap_spec_decode =
                         crate::server::routes::mcap_request_requires_spec_decode(&auth_req);
                 }
-                if rest_object_refusal.is_none() {
+                if deferred_http_write_precheck_err.is_none() {
                     let (http_geo_tids, http_overlay_spans) =
                         crate::server::routes::extract_replicated_http_geo_trace_ids(
                             &self.db,
@@ -17574,7 +17600,7 @@ impl ShardRaftGroup {
                 {
                     reject_reserved_materialized_body_keys(path, &final_body)?;
                 }
-                if rest_object_refusal.is_none()
+                if deferred_http_write_precheck_err.is_none()
                     && check_eqver_below_level
                     && let Some(mut extracted) =
                         crate::server::routes::extract_http_lww_spans_for_raft_propose(
@@ -18086,7 +18112,7 @@ impl ShardRaftGroup {
                     }
                 }
             }
-            if let Some(refusal) = rest_object_refusal.take() {
+            if let Some(err) = deferred_http_write_precheck_err.take() {
                 if let Some(checked_level) = pre_check_apply_level
                     && checked_level != stamp_level
                 {
@@ -18096,7 +18122,7 @@ impl ShardRaftGroup {
                         self.shard_id
                     )));
                 }
-                return Err(refusal);
+                return Err(err);
             }
             self.normalize_dataset_http_command(&mut cmd, &rt)?;
             // Span batches with `parts`: keep them once `span_parts_v1` is active, or activate it
