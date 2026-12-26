@@ -692,13 +692,16 @@ impl Snapshot {
         } else {
             None
         };
-        let has_other_vector_widths = spec.query_vector.as_deref().is_some_and(|qv| {
-            guard.config.disable_inmem_secondary_indexes
-                || guard.indexes.read().ok().is_some_and(|idx| {
-                    idx.vector_partitions.keys().any(|&d| d != qv.len())
-                        || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
-                })
-        });
+        let check_vector_widths =
+            !crate::cluster::apply_level::legacy_vector_width_mismatch_active();
+        let has_other_vector_widths = check_vector_widths
+            && spec.query_vector.as_deref().is_some_and(|qv| {
+                guard.config.disable_inmem_secondary_indexes
+                    || guard.indexes.read().ok().is_some_and(|idx| {
+                        idx.vector_partitions.keys().any(|&d| d != qv.len())
+                            || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
+                    })
+            });
         Ok(Self {
             segments,
             mem,
@@ -987,6 +990,7 @@ impl Snapshot {
                     ok
                 };
                 if visible {
+                    let old_prefixes = acc.prefix_dfs.len();
                     let retained = if let Some(col) = &column {
                         let text = span_bm25_column_text(&sp, col, extensions);
                         p.accumulate_document_stats(acc, &[text.as_ref()], &[])
@@ -999,20 +1003,30 @@ impl Snapshot {
                             &mut Vec::new(),
                         )
                     };
-                    if retained > 0 {
-                        qctx.reserve_memory(retained)?;
+                    let charge = if crate::cluster::apply_level::skip_eval_budget_active() {
+                        acc.prefix_dfs
+                            .len()
+                            .saturating_sub(old_prefixes)
+                            .saturating_mul(96)
+                    } else {
+                        retained
+                    };
+                    if charge > 0 {
+                        qctx.reserve_memory(charge)?;
                     }
                 }
                 qctx.release_memory(bytes);
                 Ok(())
             })?;
         }
+        let check_vector_widths =
+            !crate::cluster::apply_level::legacy_vector_width_mismatch_active();
         let need_row = !policies.is_empty() || stmt.where_clause.is_some();
         let visible_matched_width = std::cell::Cell::new(0usize);
         let visible_mismatched_rows = std::cell::Cell::new(0usize);
         let visible_mismatched_widths =
             std::cell::RefCell::new(std::collections::BTreeSet::<usize>::new());
-        let record_width_stats = std::cell::Cell::new(true);
+        let record_width_stats = std::cell::Cell::new(check_vector_widths);
         // One visited row: `None` when it is not live, fails RLS or WHERE, or is skipped before
         // the filter; otherwise its finite BM25 score (`RRF` only) and its vector distance.
         let mut eval_row = |pos: Position, sp: &mut Span| -> Result<RowLegs> {
@@ -1024,7 +1038,7 @@ impl Snapshot {
                 .as_deref()
                 .filter(|e| !e.is_empty())
                 .map(<[f32]>::len);
-            let width_mismatch = emb_len.is_some_and(|len| len != qvec.len());
+            let width_mismatch = check_vector_widths && emb_len.is_some_and(|len| len != qvec.len());
             let dist = sp
                 .embedding
                 .as_deref()
@@ -1107,7 +1121,10 @@ impl Snapshot {
                 }
                 Ok(())
             })?;
-            if visible_matched_width.get() == 0 && !visible_mismatched_widths.borrow().is_empty() {
+            if check_vector_widths
+                && visible_matched_width.get() == 0
+                && !visible_mismatched_widths.borrow().is_empty()
+            {
                 let dims_list: Vec<String> = visible_mismatched_widths
                     .borrow()
                     .iter()
@@ -1130,7 +1147,7 @@ impl Snapshot {
                     }
                     Ok(())
                 })?;
-                record_width_stats.set(true);
+                record_width_stats.set(check_vector_widths);
             }
             windowed = fusion.finish(qctx).map(|ranked| (ranked, first));
             if windowed.is_some() {
@@ -1275,7 +1292,7 @@ impl Snapshot {
         let matched_w = visible_matched_width.get();
         let mismatched_w = visible_mismatched_rows.get();
         let mismatched_dims = visible_mismatched_widths.into_inner();
-        if matched_w == 0 && !mismatched_dims.is_empty() {
+        if check_vector_widths && matched_w == 0 && !mismatched_dims.is_empty() {
             let dims_list: Vec<String> = mismatched_dims.iter().map(usize::to_string).collect();
             return Err(DbError::InvalidArgument(format!(
                 "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
@@ -1283,7 +1300,7 @@ impl Snapshot {
                 dims_list.join(", ")
             )));
         }
-        let extra_json = if matched_w > 0 && mismatched_w > 0 {
+        let extra_json = if check_vector_widths && matched_w > 0 && mismatched_w > 0 {
             let total_with_vec = matched_w.saturating_add(mismatched_w);
             let mut meta = std::collections::BTreeMap::new();
             meta.insert(
@@ -2118,6 +2135,168 @@ mod rrf_window_tests {
             "mixed-width RRF query must populate vector_leg_coverage, got {:?}",
             mixed_rrf.extra_json
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rrf_prefix_memory_budget_replicated_apply_uses_flat_96_bytes() {
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rrf_prefix_budget_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // 10 spans carrying 600 distinct 60-byte alphanumeric prefix tokens matching `prefx*`.
+        // Direct queries charge `64 + len` = 124 B/word (74,400 B), whereas replicated apply
+        // (`skip_eval_budget_active()`) charges the flat v1.13.2 96 B/word (57,600 B).
+        let pad = "a".repeat(51);
+        for i in 0..10usize {
+            let words: String = (0..60usize)
+                .map(|j| format!("prefx{pad}{:04}", i * 60 + j))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("sp_{i}");
+            sp.output_text = words;
+            sp.start_ns = 1_700_000_000_000_000_000 + (i as u64) * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            sp.embedding = Some(vec![1.0, (i as f32) * 0.01, 0.0, 0.0]);
+            db.ingest_span(sp).unwrap();
+        }
+
+        let sql = "SELECT name FROM spans ORDER BY RRF(BM25('prefx*'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0])) DESC LIMIT 2";
+        let stmt = match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let spec = plan(&stmt).expect("RRF prefix query must plan on vector_topk");
+
+        let run_with_budget = |budget: usize| -> (Result<QueryResult>, usize) {
+            let qctx = QueryExecutionContext::new(None, budget, None);
+            let snap = {
+                let guard = db.inner.read().unwrap();
+                Snapshot::capture(&guard, &spec, &qctx).unwrap()
+            };
+            let mut eval_ctx = EvalContext::default();
+            let res = snap.query(&stmt, &spec, &mut eval_ctx, &[], &[], &qctx, Instant::now());
+            let used = qctx.used_bytes.load(AtomicOrdering::Relaxed);
+            (res, used)
+        };
+
+        // Measure exact retained memory charge for both paths with an ample budget (4 MiB):
+        // 600 distinct 60-byte prefix words charge 600 * (124 - 96) = 16,800 bytes less under
+        // replicated apply (`skip_eval_budget_active() == true`).
+        let (direct_ok, direct_used) = run_with_budget(4 * 1024 * 1024);
+        assert_eq!(direct_ok.unwrap().rows.len(), 2);
+        let (apply_ok, apply_used) =
+            crate::cluster::apply_level::with_worker_skip_eval_budget(true, || {
+                run_with_budget(4 * 1024 * 1024)
+            });
+        assert_eq!(apply_ok.unwrap().rows.len(), 2);
+        assert_eq!(
+            direct_used.saturating_sub(apply_used),
+            600 * (64 + 60 - 96),
+            "expected exact 16,800-byte difference between direct (64+len) and replicated-apply (flat 96B) prefix charges (direct={direct_used}, apply={apply_used})"
+        );
+
+        // With a tight budget halfway between `apply_used` and `direct_used`, direct hits
+        // ResourceExhausted while replicated apply succeeds cleanly.
+        let tight_budget = apply_used + 8 * 1024;
+        assert!(tight_budget < direct_used);
+        let (direct_res, _) = run_with_budget(tight_budget);
+        assert!(
+            matches!(direct_res, Err(DbError::ResourceExhausted(_))),
+            "direct RRF prefix query with tight budget ({tight_budget} B) must hit ResourceExhausted, got {direct_res:?}"
+        );
+        let (apply_res, _) =
+            crate::cluster::apply_level::with_worker_skip_eval_budget(true, || {
+                run_with_budget(tight_budget)
+            });
+        let qr = apply_res.expect(
+            "replicated apply must use flat 96-byte prefix charge and succeed under tight budget",
+        );
+        assert_eq!(qr.rows.len(), 2);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_insert_select_vector_width_error_gated_on_level_3() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_VECTOR_WIDTH_MISMATCH_ERROR};
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_vecwidth_l3_gate_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE dst_vec (name String) ENGINE = MergeTree ORDER BY name")
+            .unwrap();
+        db.query("INSERT INTO dst_vec (name) VALUES ('seed')").unwrap();
+
+        for i in 0..3usize {
+            let mut emb = vec![0.0f32; 4];
+            emb[i] = 1.0;
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("sp4_{i}");
+            sp.output_text = format!("alpha beta doc {i}");
+            sp.embedding = Some(emb);
+            sp.start_ns = 1_700_000_000_000_000_000 + (i as u64) * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            db.ingest_span(sp).unwrap();
+        }
+
+        let sql_vec_only = "DELETE FROM dst_vec WHERE name IN (SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 2)";
+        let sql_rrf_where = "DELETE FROM dst_vec WHERE name IN (SELECT name FROM spans WHERE name != 'nope' ORDER BY RRF(BM25('alpha'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) DESC LIMIT 2)";
+
+        // Below level 3 (levels 1 and 2): replicated INSERT ... SELECT must succeed like v1.13.2
+        // instead of failing with InvalidArgument on mismatched query vector width.
+        for legacy_lvl in [1u32, LEVEL_VECTOR_WIDTH_MISMATCH_ERROR - 1] {
+            let mv_vec = format!(
+                "CREATE MATERIALIZED VIEW mv_vec_l{legacy_lvl} AS SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 2"
+            );
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 50 + legacy_lvl as u64, || {
+                let _lvl = ApplyLevelScope::enter(legacy_lvl);
+                db.query_as_role_replicated_apply(sql_vec_only, None)
+                    .expect("wrong-width vector-only DML subquery must succeed below level 3");
+                db.query_as_role_replicated_apply(sql_rrf_where, None)
+                    .expect("wrong-width RRF DML subquery must succeed below level 3");
+                db.query_as_role_replicated_apply(&mv_vec, None)
+                    .expect("wrong-width vector-only MV AS SELECT must succeed below level 3");
+            });
+        }
+
+        // At level 3 (LEVEL_VECTOR_WIDTH_MISMATCH_ERROR): both paths return InvalidArgument.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 55, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_VECTOR_WIDTH_MISMATCH_ERROR);
+            let e1 = db
+                .query_as_role_replicated_apply(sql_vec_only, None)
+                .expect_err("wrong-width vector-only INSERT..SELECT must error at level 3");
+            assert!(
+                matches!(e1, DbError::InvalidArgument(ref m) if m.contains("dimension 8") && m.contains("[4]")),
+                "unexpected error: {e1:?}"
+            );
+            let e2 = db
+                .query_as_role_replicated_apply(sql_rrf_where, None)
+                .expect_err("wrong-width RRF INSERT..SELECT must error at level 3");
+            assert!(
+                matches!(e2, DbError::InvalidArgument(ref m) if m.contains("dimension 8") && m.contains("[4]")),
+                "unexpected error: {e2:?}"
+            );
+        });
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
