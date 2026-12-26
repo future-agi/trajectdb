@@ -1243,9 +1243,12 @@ fn follower_row_delete_keeps_other_part() {
         ));
         leader.ingest_spans(vec![part_a]).unwrap();
         leader.ingest_spans(vec![part_p]).unwrap();
-        leader
-            .query("DELETE FROM spans WHERE status = 'OK'")
-            .unwrap();
+        {
+            let _scope = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+            leader
+                .query("DELETE FROM spans WHERE status = 'OK'")
+                .unwrap();
+        }
 
         leader_rows = leader.query(&query).unwrap().rows;
         assert_eq!(leader_rows.len(), 1);

@@ -4377,6 +4377,8 @@ pub struct TrajectDb {
     readyz_row_groups_decoded: Arc<AtomicU64>,
     /// Number of span rows projected during `TrajectDb::open`'s bounded unversioned-dup check.
     open_dup_scan_rows: u64,
+    /// Number of multi-occurrence span rows routed to partitions by the last visible-span DELETE.
+    visible_delete_buffered_rows: Arc<AtomicU64>,
     /// Local scrubs reopen pack files by path. Their shared guard keeps one
     /// Merkle generation in place until every verification read finishes,
     /// including the encrypted index checks. Tape restore takes it exclusively;
@@ -9741,6 +9743,7 @@ impl TrajectDb {
             span_chunk_health_flight: Arc::new(Mutex::new(())),
             readyz_row_groups_decoded: Arc::new(AtomicU64::new(0)),
             open_dup_scan_rows,
+            visible_delete_buffered_rows: Arc::new(AtomicU64::new(0)),
             merkle_generation: Arc::new(RwLock::new(())),
             indexer,
             idempotency: Arc::new(Mutex::new(IdempotencyStore::new())),
@@ -11160,6 +11163,13 @@ impl TrajectDb {
     #[doc(hidden)]
     pub fn open_dup_scan_rows_for_test(&self) -> u64 {
         self.open_dup_scan_rows
+    }
+
+    /// Test hook: number of multi-occurrence span rows routed through the partition/merge path
+    /// by the most recent visible-span `DELETE FROM spans WHERE` / `ALTER TABLE spans DELETE WHERE`.
+    #[doc(hidden)]
+    pub fn last_visible_delete_buffered_rows_for_test(&self) -> u64 {
+        self.visible_delete_buffered_rows.load(Ordering::Relaxed)
     }
 
     /// Generate a comprehensive diagnostic health & maintenance report (powers `trajectdb doctor`
@@ -24805,46 +24815,93 @@ impl TrajectDb {
                 map_span_hydration_error(e)
             }
         };
-        let mut mem_has_match = false;
-        for sp in db.snapshot_all_memtable() {
-            if !rls_policies.is_empty() && !span_matches_rls_policies(&sp, rls_policies) {
-                continue;
-            }
-            let matched = match where_clause {
+        let is_plain_form = rls_policies.is_empty()
+            && match where_clause {
                 None => true,
                 Some(wc) => {
-                    if need_hydrate_for_where {
-                        let mut tmp = (*sp).clone();
-                        let _ = hydrate_span_with_handle(&mut tmp, &merkle_handle)
-                            .map_err(map_del_hydration_err)?;
-                        crate::query::executor::eval_where_on_span_with_ctx_checked(
-                            wc,
-                            &tmp,
-                            eval_ctx,
-                        )?
-                    } else {
-                        crate::query::executor::eval_where_on_span_with_ctx_checked(
-                            wc,
-                            &sp,
-                            eval_ctx,
-                        )?
-                    }
+                    extract_simple_col_eq_str(wc, "user_id").is_some()
+                        || extract_simple_col_eq_str(wc, "trace_id")
+                            .is_some_and(|s| TraceId::parse_flexible(&s).is_ok())
                 }
             };
-            if matched {
-                mem_has_match = true;
+        let by_visible = !is_plain_form
+            && !crate::cluster::apply_level::in_scoped_apply_level()
+            && db.lww_read_dedup_needed.load(Ordering::Acquire);
+
+        let visible_selection = if by_visible {
+            // Resolve visible merged spans BEFORE flushing the memtable so equal-version tie
+            // ordering matches SELECT (flushing sorts rows by start_ns within a segment).
+            let selection = visible_delete::select_visible(
+                &self.storage_root,
+                &db,
+                qctx,
+                |sp| {
+                    if !rls_policies.is_empty() && !span_matches_rls_policies(sp, rls_policies) {
+                        return Ok(false);
+                    }
+                    match where_clause {
+                        None => Ok(true),
+                        Some(wc) => {
+                            if need_hydrate_for_where {
+                                let _ = hydrate_span_with_handle(sp, &merkle_handle)
+                                    .map_err(map_del_hydration_err)?;
+                            }
+                            crate::query::executor::eval_where_on_span_with_ctx_checked(
+                                wc, sp, eval_ctx,
+                            )
+                        }
+                    }
+                },
+            )?;
+            self.visible_delete_buffered_rows
+                .store(selection.buffered_multi_rows, Ordering::Relaxed);
+            if selection.mem_has_match {
+                flush_local_data_inner(&mut db, false)?;
             }
-        }
-        if mem_has_match {
-            flush_local_data_inner(&mut db, false)?;
-        }
+            Some(selection)
+        } else {
+            let mut mem_has_match = false;
+            for sp in db.snapshot_all_memtable() {
+                if !rls_policies.is_empty() && !span_matches_rls_policies(&sp, rls_policies) {
+                    continue;
+                }
+                let matched = match where_clause {
+                    None => true,
+                    Some(wc) => {
+                        if need_hydrate_for_where {
+                            let mut tmp = (*sp).clone();
+                            let _ = hydrate_span_with_handle(&mut tmp, &merkle_handle)
+                                .map_err(map_del_hydration_err)?;
+                            crate::query::executor::eval_where_on_span_with_ctx_checked(
+                                wc,
+                                &tmp,
+                                eval_ctx,
+                            )?
+                        } else {
+                            crate::query::executor::eval_where_on_span_with_ctx_checked(
+                                wc,
+                                &sp,
+                                eval_ctx,
+                            )?
+                        }
+                    }
+                };
+                if matched {
+                    mem_has_match = true;
+                }
+            }
+            if mem_has_match {
+                flush_local_data_inner(&mut db, false)?;
+            }
+            None
+        };
 
         // Fast-path: simple `user_id = '...'` or `trace_id = '...'` without RLS skips full span decode!
         let mut ivf_excluded_ids: HashSet<[u8; 24]> = HashSet::new();
         let mut ivf_excluded_traces: HashSet<TraceId> = HashSet::new();
         let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
         let mut wan_scrub_trace: Option<TraceId> = None;
-        let removed = if rls_policies.is_empty()
+        let (removed, answer) = if rls_policies.is_empty()
             && let Some(wc) = where_clause
             && let Some(simple_uid) = extract_simple_col_eq_str(wc, "user_id")
         {
@@ -24867,10 +24924,11 @@ impl TrajectDb {
             let cutoff = db.wal.last_lsn();
             db.wal.sync_pending()?;
             db.columnar.record_tape_column_delete(&simple_uid, cutoff)?;
-            soft_delete_user_segments_inner(&mut db, plan, |sid| {
+            let n = soft_delete_user_segments_inner(&mut db, plan, |sid| {
                 self.branches.is_segment_pinned(sid)
             })?
-            .1
+            .1;
+            (n, n)
         } else if rls_policies.is_empty()
             && let Some(wc) = where_clause
             && let Some(simple_tid_s) = extract_simple_col_eq_str(wc, "trace_id")
@@ -24901,10 +24959,16 @@ impl TrajectDb {
             let cutoff = db.wal.last_lsn();
             db.wal.sync_pending()?;
             db.columnar.record_tape_trace_purge(tid, cutoff)?;
-            soft_delete_traces_segments_inner(&mut db, &set, |sid| {
+            let n = soft_delete_traces_segments_inner(&mut db, &set, |sid| {
                 self.branches.is_segment_pinned(sid)
             })?
-            .1
+            .1;
+            (n, n)
+        } else if visible_selection
+            .as_ref()
+            .is_some_and(|sel| sel.has_no_segment_work())
+        {
+            (0, 0)
         } else {
             // Resolve predicates (including RLS, subqueries and volatile functions) once.
             // Segment IDs and row offsets aren't portable across flush/replica boundaries,
@@ -24922,6 +24986,7 @@ impl TrajectDb {
             let mh = db.merkle.read_handle();
             let del_kr = db.config.resolved_key_ring();
             let mut remote_committed = false;
+            let mut untracked_deleted = 0usize;
             let purge_res = {
                 let DbInner {
                     columnar,
@@ -24992,6 +25057,75 @@ impl TrajectDb {
                                 cold_removed += 1;
                                 return Ok(());
                             }
+                            if let Some(ref sel) = visible_selection {
+                                let id = span_row_id(row)?;
+                                if *id != [0u8; 24] {
+                                    let is_visible_unique = sel.unique_ids.contains(id);
+                                    let is_hidden_unique =
+                                        !is_visible_unique && sel.hidden_unique_ids.contains(id);
+                                    if is_visible_unique || is_hidden_unique {
+                                        plan.add_row(*id, row);
+                                        if wan_feed_on {
+                                            let sp = Span::decode_bin(row)?;
+                                            if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
+                                                &sp,
+                                                wan_oidc_col.as_deref(),
+                                            ) {
+                                                wan_targets.push(t);
+                                            }
+                                        }
+                                        if cold {
+                                            cold_removed += 1;
+                                        } else {
+                                            rows.push(idx as u32);
+                                        }
+                                        return Ok(());
+                                    }
+                                    if !sel.multi_id_filter.contains(id) {
+                                        if cold {
+                                            kept.push(Span::decode_bin(row)?);
+                                        }
+                                        return Ok(());
+                                    }
+                                    let sp = Span::decode_bin(row)?;
+                                    let key = sp.lww_key();
+                                    let is_visible_multi = sel.multi_keys.contains(&key);
+                                    let hidden_multi = (!is_visible_multi)
+                                        .then(|| sel.hidden_multi_keys.get(&key).copied())
+                                        .flatten()
+                                        .filter(|&(tv, _)| {
+                                            !span_is_deleted(&sp) && span_lww_version(&sp) <= tv
+                                        });
+                                    if !is_visible_multi && hidden_multi.is_none() {
+                                        if cold {
+                                            kept.push(sp);
+                                        }
+                                        return Ok(());
+                                    }
+                                    let visible_survives =
+                                        hidden_multi.is_some_and(|(_, survives)| survives);
+                                    if visible_survives {
+                                        plan.add_hidden_row(*id, row);
+                                    } else {
+                                        plan.add_row(*id, row);
+                                    }
+                                    if wan_feed_on
+                                        && !visible_survives
+                                        && let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
+                                            &sp,
+                                            wan_oidc_col.as_deref(),
+                                        )
+                                    {
+                                        wan_targets.push(t);
+                                    }
+                                    if cold {
+                                        cold_removed += 1;
+                                    } else {
+                                        rows.push(idx as u32);
+                                    }
+                                    return Ok(());
+                                }
+                            }
                             let mut sp = Span::decode_bin(row)?;
                             if !rls_policies.is_empty()
                                 && !span_matches_rls_policies(&sp, rls_policies)
@@ -25021,6 +25155,9 @@ impl TrajectDb {
                                     }
                                     return Ok(());
                                 }
+                            }
+                            if visible_selection.is_some() {
+                                untracked_deleted += 1;
                             }
                             plan.add_row(pack_ivf_id(sp.trace_id, sp.span_id), row);
                             if wan_feed_on
@@ -25094,7 +25231,11 @@ impl TrajectDb {
                 }
                 return Err(e);
             }
-            total_deleted
+            let visible_deleted = match visible_selection {
+                Some(ref sel) => sel.visible_count + untracked_deleted,
+                None => total_deleted,
+            };
+            (total_deleted, visible_deleted)
         };
 
         let mut need_local_ivf_compact = false;
@@ -25135,7 +25276,7 @@ impl TrajectDb {
             rebuild_res = rebuild_res.and(ivf_res);
         }
         rebuild_res?;
-        Ok(removed)
+        Ok(answer)
     }
 
     /// Rebalance-safe span-only trace prune: writes a durable `WalRecordType::RebalancePruneSpans`
@@ -49490,6 +49631,7 @@ mod lww_tombstones;
 mod secondary_rebuild;
 mod maintenance;
 mod ivf_delta;
+mod visible_delete;
 
 pub(crate) use lww_tombstones::{
     LWW_TOMBSTONE_DIR, LWW_TOMBSTONE_MANIFEST, LwwTombstoneSnapshot, LwwTombstoneStore,
@@ -82743,8 +82885,12 @@ mod tests {
             ));
             db.ingest_spans(vec![b_tomb]).unwrap();
 
-            // LSN 5: Predicate DELETE removes ONLY Tenant A Part 2, promoting Tenant A Part 1 (LSN 1).
-            db.query("DELETE FROM spans WHERE status = 'OK'").unwrap();
+            // LSN 5: Predicate DELETE at replicated apply level 2 removes ONLY Tenant A Part 2,
+            // promoting Tenant A Part 1 (LSN 1) during WAL replay.
+            {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+                db.query("DELETE FROM spans WHERE status = 'OK'").unwrap();
+            }
         }
 
         // Restore durable tombstone manifest at floor LSN 2 to simulate crash before checkpoint.
