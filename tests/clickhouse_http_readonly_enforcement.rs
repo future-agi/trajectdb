@@ -188,7 +188,7 @@ fn clickhouse_http_readonly_1_blocks_all_mutations_and_allows_reads() {
     );
     assert_eq!(r_seed.status, 200, "seed insert: {}", r_seed.body_str());
 
-    // All mutations, DDL, admin statements, SET statements, and multi-statement/SETTINGS bypasses
+    // All mutations, DDL, admin statements, SET statements, and multi-statement/SETTINGS circumvention
     // MUST be rejected under readonly=1 with HTTP 403 + ClickHouse error code 164 (READONLY).
     type BlockedCase<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)], &'a [u8]);
     let blocked_cases: &[BlockedCase<'_>] = &[
