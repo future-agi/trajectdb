@@ -451,7 +451,7 @@ On a trusted local instance, save the response from `GET /api/v1/security/attest
 
 ## Tenant residency and WAN span replication {#configure-wan-span-replication}
 
-Use `SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;` and inspect it with `SHOW GEO RESIDENCY POLICIES;`. A geo-residency policy checks new writes; stored shard rows and the current geo-residency policy set travel with a Raft snapshot copy. Check each write and replication path before relying on regional restrictions.
+Use `SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;` and inspect it with `SHOW GEO RESIDENCY POLICIES;`. A geo-residency policy checks new writes; stored shard rows and tenant geo-residency policies (with per-tenant change watermarks merged so the newest change wins and policies for unnamed tenants stay in place) travel with a single-group Raft snapshot copy. A `v1.13.2` server ignores the rules in a copy. Check each write and replication path before relying on regional restrictions.
 
 With `--wan-bind` and `--wan-peers`, `serve` queues span changes for each peer:
 

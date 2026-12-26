@@ -4464,6 +4464,8 @@ pub struct TrajectDb {
     wan_mesh: Arc<RwLock<Option<Arc<WanReplicationMesh>>>>,
     /// Lock-free O(1) fast-path flag: true iff at least one `GeoResidencyPolicy` is registered.
     has_geo_policies: Arc<AtomicBool>,
+    /// Lock-free O(1) fast-path flag: true iff at least one `last_change` entry is recorded.
+    has_geo_last_change: Arc<AtomicBool>,
     /// Lock-free O(1) fast-path flag: true iff unregistered/untagged tenants fail closed on write.
     geo_default_deny: Arc<AtomicBool>,
     /// True O(1) incremental rollup materialized view engine persisted at `<storage_root>/streaming/incremental_mvs.timv`.
@@ -5617,30 +5619,38 @@ impl TrajectDb {
         // v1.11.0: Load KMS-encrypted Geo-Residency registry, Incremental Rollup MV snapshots,
         // Stream Source catalog, CDC Sink catalog, and External Lakehouse TEXT01 catalog.
         let geo_path = storage_root.join("cluster").join("geo_residency.tgeo");
-        let (geo_residency, geo_residency_disk_backed, has_geo_policies, geo_default_deny) =
-            if geo_path.exists() {
-                let reg = GeoResidencyRegistry::open(&geo_path, key_ring.clone())?;
-                if config.geo_default_deny_unregistered {
-                    reg.set_default_deny_unregistered(true)?;
-                }
-                let any = !reg.list_policies()?.is_empty();
-                let effective_default_deny = reg.default_deny_unregistered();
-                (
-                    Arc::new(RwLock::new(reg)),
-                    Arc::new(AtomicBool::new(true)),
-                    Arc::new(AtomicBool::new(any)),
-                    Arc::new(AtomicBool::new(effective_default_deny)),
-                )
-            } else {
-                let reg = GeoResidencyRegistry::new();
-                reg.set_default_deny_unregistered(config.geo_default_deny_unregistered)?;
-                (
-                    Arc::new(RwLock::new(reg)),
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(AtomicBool::new(config.geo_default_deny_unregistered)),
-                )
-            };
+        let (
+            geo_residency,
+            geo_residency_disk_backed,
+            has_geo_policies,
+            has_geo_last_change,
+            geo_default_deny,
+        ) = if geo_path.exists() {
+            let reg = GeoResidencyRegistry::open(&geo_path, key_ring.clone())?;
+            if config.geo_default_deny_unregistered {
+                reg.set_default_deny_unregistered(true)?;
+            }
+            let any = !reg.list_policies()?.is_empty();
+            let any_lc = reg.has_last_change();
+            let effective_default_deny = reg.default_deny_unregistered();
+            (
+                Arc::new(RwLock::new(reg)),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(any)),
+                Arc::new(AtomicBool::new(any_lc)),
+                Arc::new(AtomicBool::new(effective_default_deny)),
+            )
+        } else {
+            let reg = GeoResidencyRegistry::new();
+            reg.set_default_deny_unregistered(config.geo_default_deny_unregistered)?;
+            (
+                Arc::new(RwLock::new(reg)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(config.geo_default_deny_unregistered)),
+            )
+        };
 
         let streaming_dir = storage_root.join("streaming");
         let rollup_path = streaming_dir.join("incremental_mvs.timv");
@@ -9939,6 +9949,7 @@ impl TrajectDb {
             geo_residency_disk_backed,
             wan_mesh: Arc::new(RwLock::new(None)),
             has_geo_policies,
+            has_geo_last_change,
             geo_default_deny,
             rollup_engine,
             rollup_view_index,
@@ -66578,8 +66589,11 @@ impl TrajectDb {
                 .map(|v| !v.is_empty())
                 .unwrap_or(prev_has_policies);
             self.has_geo_policies.store(any_left, Ordering::Release);
+            self.has_geo_last_change
+                .store(reg.has_last_change(), Ordering::Release);
             return Err(e);
         }
+        self.has_geo_last_change.store(true, Ordering::Release);
         if let Some(mesh) = self.attached_wan_mesh() {
             let _ = mesh.stream().registry().upsert_policy(policy);
         }
@@ -66619,18 +66633,39 @@ impl TrajectDb {
             .tde_transition_lock
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let _ = self.require_unlocked_tde_keyring()?;
-        let reg = self
+        let kr = self.require_unlocked_tde_keyring()?;
+        let geo_path = self.geo_residency_path();
+        let local_default_deny = self.geo_default_deny.load(Ordering::Acquire);
+        let mut reg = self
             .geo_residency
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let canon = tenant_id.trim().to_ascii_lowercase();
-        let mut removed = reg.remove_policy(&canon)?;
-        if !removed && tenant_id.trim() != canon {
-            removed = reg.remove_policy(tenant_id.trim())?;
-        }
+        let disk_backed = self.geo_residency_disk_backed.load(Ordering::Acquire);
+        let removed = if !disk_backed && geo_path.exists() {
+            let mut opened = GeoResidencyRegistry::open(&geo_path, kr)?;
+            let (removed, _) =
+                opened.remove_policy_persisting(&canon, Some(local_default_deny), None)?;
+            *reg = opened;
+            self.geo_residency_disk_backed.store(true, Ordering::Release);
+            removed
+        } else if !disk_backed && self.geo_route_gate_enabled() {
+            let (removed, attached) = reg.remove_policy_persisting(
+                &canon,
+                Some(local_default_deny),
+                Some((geo_path, kr)),
+            )?;
+            if attached {
+                self.geo_residency_disk_backed.store(true, Ordering::Release);
+            }
+            removed
+        } else {
+            reg.remove_policy(&canon)?
+        };
         let any_left = !reg.list_policies()?.is_empty();
         self.has_geo_policies.store(any_left, Ordering::Release);
+        self.has_geo_last_change
+            .store(reg.has_last_change(), Ordering::Release);
         if let Some(mesh) = self.attached_wan_mesh() {
             let _ = mesh.stream().registry().remove_policy(&canon);
         }
@@ -66650,26 +66685,158 @@ impl TrajectDb {
             .collect())
     }
 
-    /// Export the current geo-residency policy set sorted deterministically by `tenant_id`
-    /// for Multi-Raft snapshot replication.
+    /// Return true iff this database holds at least one geo-residency policy or `last_change`
+    /// watermark (O(1) lock-free).
+    #[inline]
+    pub(crate) fn has_geo_residency_policies_or_changes(&self) -> bool {
+        self.has_geo_policies.load(Ordering::Acquire)
+            || self.has_geo_last_change.load(Ordering::Acquire)
+    }
+
+    /// Export the current geo-residency policy set (sorted deterministically by `tenant_id`)
+    /// and per-tenant `last_change` watermarks for Multi-Raft snapshot replication.
     pub(crate) fn export_geo_residency_policies_snapshot(
         &self,
-    ) -> Result<Vec<GeoResidencyPolicy>> {
+    ) -> Result<crate::cluster::geo_replication::GeoResidencySnapshot> {
         let reg = self
             .geo_residency
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        reg.list_policies()
+        reg.export_snapshot()
     }
 
-    /// Authoritatively replace all tenant geo-residency policies from a Multi-Raft snapshot,
-    /// persisting `<data>/cluster/geo_residency.tgeo` atomically (KMS-encrypted when TDE is
-    /// active) while preserving node-local `default_deny_unregistered` and the violation audit
-    /// chain. Skips audit intents and writable-mode checks so halted/catching-up replicas always
-    /// converge cleanly.
+    /// Merge tenant geo-residency policies and `last_change` watermarks from a Multi-Raft
+    /// snapshot per tenant, persisting `<data>/cluster/geo_residency.tgeo` atomically
+    /// (KMS-encrypted when TDE is active) while preserving node-local `default_deny_unregistered`
+    /// and the violation audit chain. Skips audit intents and writable-mode checks so
+    /// halted/catching-up replicas always converge cleanly.
+    ///
+    /// Returns `true` iff the merged local state kept any policy or watermark that differs from
+    /// the incoming snapshot copy (used by followers to decide whether the stored received
+    /// manifest may advertise `geo_policies: true`).
     pub(crate) fn apply_snapshot_geo_residency_policies(
         &self,
+        snapshot: crate::cluster::geo_replication::GeoResidencySnapshot,
+        applied_index_before: u64,
+    ) -> Result<bool> {
+        let _tde_guard = self
+            .tde_transition_lock
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let kr = self.require_unlocked_tde_keyring()?;
+        let geo_path = self.geo_residency_path();
+        let local_default_deny = self.geo_default_deny.load(Ordering::Acquire);
+        let mut reg = self
+            .geo_residency
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let disk_backed = self.geo_residency_disk_backed.load(Ordering::Acquire);
+        let outcome = if !disk_backed && geo_path.exists() {
+            let mut opened = GeoResidencyRegistry::open(&geo_path, kr)?;
+            let (outcome, _) = opened.merge_snapshot_persisting(
+                snapshot,
+                applied_index_before,
+                Some(local_default_deny),
+                None,
+            )?;
+            *reg = opened;
+            self.geo_residency_disk_backed.store(true, Ordering::Release);
+            outcome
+        } else if !disk_backed {
+            let (outcome, attached) = reg.merge_snapshot_persisting(
+                snapshot,
+                applied_index_before,
+                Some(local_default_deny),
+                Some((geo_path, kr)),
+            )?;
+            if attached {
+                self.geo_residency_disk_backed.store(true, Ordering::Release);
+            }
+            outcome
+        } else {
+            let (outcome, _) =
+                reg.merge_snapshot_persisting(snapshot, applied_index_before, None, None)?;
+            outcome
+        };
+
+        let merged_policies = outcome.merged_policies;
+        self.has_geo_policies
+            .store(!merged_policies.is_empty(), Ordering::Release);
+        self.has_geo_last_change
+            .store(outcome.has_last_change, Ordering::Release);
+
+        // Update the attached WAN stream's residency registry while holding `reg`, then release
+        // both `reg` and `_tde_guard` BEFORE calling `refresh_held_unregistered_state()` (which
+        // acquires `WanReplicationStream::state`, ordered before all engine locks).
+        let attached_mesh = self.attached_wan_mesh();
+        if let Some(ref mesh) = attached_mesh {
+            let _ = mesh.stream().registry().replace_policies(merged_policies);
+        }
+        drop(reg);
+        drop(_tde_guard);
+        if let Some(mesh) = attached_mesh {
+            mesh.stream().refresh_held_unregistered_state();
+        }
+        self.bump_data_generation();
+
+        if !outcome.changed_or_removed.is_empty() || !outcome.local_kept_diff.is_empty() {
+            let format_sample = |tenants: &[String]| -> String {
+                const MAX_NAMES: usize = 20;
+                let shown: Vec<&str> = tenants.iter().take(MAX_NAMES).map(String::as_str).collect();
+                if tenants.len() > MAX_NAMES {
+                    format!(
+                        "[{}, ... (+{} more)]",
+                        shown.join(", "),
+                        tenants.len() - MAX_NAMES
+                    )
+                } else {
+                    format!("[{}]", shown.join(", "))
+                }
+            };
+            let mut detail = format!(
+                "changed_or_removed={} {}, local_kept_diff={} {}",
+                outcome.changed_or_removed.len(),
+                format_sample(&outcome.changed_or_removed),
+                outcome.local_kept_diff.len(),
+                format_sample(&outcome.local_kept_diff),
+            );
+            if !outcome.local_kept_diff.is_empty() {
+                detail.push_str(
+                    "; reconcile differing tenants: send SET, or DROP ... IF EXISTS, through the coordinator",
+                );
+            }
+            eprintln!("[trajectdb][geo-residency][raft_snapshot] {detail}");
+            let _ = self.audit_logger.log_event(
+                "raft_snapshot",
+                "system",
+                "*",
+                "geo.residency.snapshot_merge",
+                detail,
+                "allow",
+            );
+        }
+        Ok(outcome.kept_diff_from_copy)
+    }
+
+    /// Test helper: inspect the `last_change` map recorded in this database's geo-residency
+    /// registry.
+    #[cfg(test)]
+    pub(crate) fn geo_residency_last_change_for_test(
+        &self,
+    ) -> BTreeMap<String, (Option<u64>, u64)> {
+        self.geo_residency
+            .read()
+            .map(|r| r.last_change_for_test())
+            .unwrap_or_default()
+    }
+
+    /// Test helper: seed fixed geo-residency policies and `last_change` watermarks deterministically
+    /// (persisting `TGEO01` on disk) without wall-clock dependence.
+    #[cfg(test)]
+    pub(crate) fn seed_geo_residency_state_for_test(
+        &self,
         policies: Vec<GeoResidencyPolicy>,
+        last_change: BTreeMap<String, (Option<u64>, u64)>,
     ) -> Result<()> {
         let _tde_guard = self
             .tde_transition_lock
@@ -66677,7 +66844,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let kr = self.require_unlocked_tde_keyring()?;
         let geo_path = self.geo_residency_path();
-        let any_new = !policies.is_empty();
+        let local_default_deny = self.geo_default_deny.load(Ordering::Acquire);
         let mut reg = self
             .geo_residency
             .write()
@@ -66685,27 +66852,30 @@ impl TrajectDb {
         let disk_backed = self.geo_residency_disk_backed.load(Ordering::Acquire);
         if !disk_backed && geo_path.exists() {
             let mut opened = GeoResidencyRegistry::open(&geo_path, kr)?;
-            if self.geo_default_deny.load(Ordering::Acquire) {
-                opened.set_default_deny_unregistered(true)?;
-            }
-            opened.replace_policies_persisting(policies.clone(), None)?;
-            self.geo_default_deny
-                .store(opened.default_deny_unregistered(), Ordering::Release);
+            opened.set_default_deny_unregistered(local_default_deny)?;
+            opened.seed_snapshot_state_for_test(policies.clone(), last_change, None)?;
             *reg = opened;
             self.geo_residency_disk_backed.store(true, Ordering::Release);
-        } else if !disk_backed && any_new {
-            reg.replace_policies_persisting(policies.clone(), Some((geo_path, kr)))?;
+        } else if !disk_backed && (!policies.is_empty() || !last_change.is_empty()) {
+            reg.set_default_deny_unregistered(local_default_deny)?;
+            reg.seed_snapshot_state_for_test(policies.clone(), last_change, Some((geo_path, kr)))?;
             self.geo_residency_disk_backed.store(true, Ordering::Release);
         } else {
-            reg.replace_policies_persisting(policies.clone(), None)?;
+            reg.seed_snapshot_state_for_test(policies.clone(), last_change, None)?;
         }
-        self.has_geo_policies.store(any_new, Ordering::Release);
-        drop(reg);
-        if let Some(mesh) = self.attached_wan_mesh() {
+        self.has_geo_policies
+            .store(!policies.is_empty(), Ordering::Release);
+        self.has_geo_last_change
+            .store(reg.has_last_change(), Ordering::Release);
+        let attached_mesh = self.attached_wan_mesh();
+        if let Some(ref mesh) = attached_mesh {
             let _ = mesh.stream().registry().replace_policies(policies);
+        }
+        drop(reg);
+        drop(_tde_guard);
+        if let Some(mesh) = attached_mesh {
             mesh.stream().refresh_held_unregistered_state();
         }
-        self.bump_data_generation();
         Ok(())
     }
 
@@ -67257,6 +67427,7 @@ impl TrajectDb {
         let geo_path = self.geo_residency_path();
         if geo_path.exists()
             || self.has_geo_policies.load(Ordering::Acquire)
+            || self.has_geo_last_change.load(Ordering::Acquire)
             || self.geo_default_deny.load(Ordering::Acquire)
         {
             let mut reg = self
