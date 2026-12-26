@@ -63537,6 +63537,11 @@ impl TrajectDb {
         Ok(removed)
     }
 
+    /// Read-only check whether an incremental rollup materialized view exists under `tenant_id`.
+    pub(crate) fn has_rollup_view(&self, name: &str, tenant_id: &str) -> Result<bool> {
+        self.rollup_engine.has_view(name, tenant_id)
+    }
+
     /// List incremental rollup materialized views (optionally scoped to `tenant_id`) with live stats.
     pub fn list_rollup_views(&self, tenant_id: Option<&str>) -> Result<Vec<JsonValue>> {
         self.mv_catalog.ensure_span_views_ready()?;

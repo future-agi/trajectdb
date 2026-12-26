@@ -4689,6 +4689,557 @@ pub(crate) fn pre_check_local_http_write_iceberg_export_target(
     Ok(true)
 }
 
+/// Fast predicate for replicated HTTP writes whose tenant scope and branch/rollup names are
+/// pre-checked on the shard leader by [`pre_check_local_http_write_branch_rollup_priority`].
+pub(crate) fn is_branch_rollup_or_priority_http_write(req: &HttpRequest) -> bool {
+    let trimmed = req
+        .path
+        .strip_prefix('/')
+        .unwrap_or(req.path.as_str())
+        .trim_end_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+    match req.method.as_str() {
+        "POST" => match req.path.as_str() {
+            "/api/v1/branches"
+            | "/api/v1/branches/merge"
+            | "/api/v1/branches/drop"
+            | "/api/v1/streaming/rollups"
+            | "/api/v1/training/per/priorities" => true,
+            "/api/v1/spans" | "/api/v1/spans/batch" => {
+                parse_query_param(&req.query, "branch").is_some()
+                    || req.headers.contains_key("x-trajectdb-branch")
+                    || req.body.windows(6).any(|w| w == b"branch")
+            }
+            "/v1/traces" => resolve_request_branch_opt(req, None)
+                .is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH),
+            _ => {
+                segs.len() == 5
+                    && segs[0] == "api"
+                    && segs[1] == "v1"
+                    && segs[2] == "branches"
+                    && segs[4] == "spans"
+            }
+        },
+        "DELETE" => {
+            req.path.starts_with("/api/v1/branches/")
+                || (segs.len() == 5
+                    && segs[0] == "api"
+                    && segs[1] == "v1"
+                    && segs[2] == "streaming"
+                    && segs[3] == "rollups")
+        }
+        _ => false,
+    }
+}
+
+fn pre_check_branch_spans_ingest(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    branch_override: Option<&str>,
+) -> crate::error::Result<bool> {
+    db.check_span_write_rbac(principal.resolved_role.as_deref())?;
+    if let Err(msg) = requested_lww_scope(parse_query_param(&req.query, "lww_scope"), principal) {
+        return Err(crate::error::DbError::PermissionDenied(msg));
+    }
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return Ok(false);
+    };
+    let Ok(mut val) = json::parse(body_str) else {
+        return Ok(false);
+    };
+    let resolved_branch = branch_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| resolve_request_branch_opt(req, Some(&val)))
+        .filter(|b| b != crate::storage::branching::MAIN_BRANCH);
+    let Some(br) = resolved_branch else {
+        return Ok(false);
+    };
+    const MAX_INGEST_BATCH_SPANS: usize = 10_000;
+    let raw_rls_policies = resolve_span_raw_json_rls_policies(db, principal)
+        .map_err(crate::error::DbError::PermissionDenied)?;
+    let raw_rls_role = principal.resolved_role.as_deref().unwrap_or("");
+    let span_exts = db.builtin_table_extensions("spans");
+    let mut spans = Vec::new();
+    if let JsonValue::Array(ref mut arr) = val {
+        if arr.len() > MAX_INGEST_BATCH_SPANS {
+            return Ok(false);
+        }
+        spans.reserve(arr.len());
+        for item in arr.iter_mut() {
+            if !raw_rls_policies.is_empty()
+                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
+                    item,
+                    &raw_rls_policies,
+                    raw_rls_role,
+                )
+            {
+                return Err(crate::error::DbError::PermissionDenied(e.to_string()));
+            }
+            strip_spoofed_internal_raw_id_attrs(item);
+            let Ok(mut s) = Span::from_json(item) else {
+                return Ok(false);
+            };
+            apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
+            spans.push(s);
+        }
+    } else if let JsonValue::Object(ref mut obj) = val
+        && let Some(JsonValue::Array(arr)) = obj.get_mut("spans")
+    {
+        if arr.len() > MAX_INGEST_BATCH_SPANS {
+            return Ok(false);
+        }
+        spans.reserve(arr.len());
+        for item in arr.iter_mut() {
+            if !raw_rls_policies.is_empty()
+                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
+                    item,
+                    &raw_rls_policies,
+                    raw_rls_role,
+                )
+            {
+                return Err(crate::error::DbError::PermissionDenied(e.to_string()));
+            }
+            strip_spoofed_internal_raw_id_attrs(item);
+            let Ok(mut s) = Span::from_json(item) else {
+                return Ok(false);
+            };
+            apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
+            spans.push(s);
+        }
+    } else {
+        if !raw_rls_policies.is_empty()
+            && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
+                &val,
+                &raw_rls_policies,
+                raw_rls_role,
+            )
+        {
+            return Err(crate::error::DbError::PermissionDenied(e.to_string()));
+        }
+        strip_spoofed_internal_raw_id_attrs(&mut val);
+        let Ok(mut s) = Span::from_json(&val) else {
+            return Ok(false);
+        };
+        apply_span_builtin_extensions_with_exts(&span_exts, &val, &mut s);
+        spans.push(s);
+    }
+    if let Err(msg) = check_span_write_rls_scope(db, principal, &mut spans) {
+        return Err(crate::error::DbError::PermissionDenied(msg));
+    }
+    let body_tenant = json_opt_tenant(&val).ok().flatten();
+    let q_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let scope = match resolve_branch_tenant_required_scoped(
+        db,
+        principal,
+        body_tenant.as_deref().or(q_tenant.as_deref()),
+    ) {
+        Ok(s) => s,
+        Err(crate::error::DbError::InvalidArgument(_)) => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    if !spans.is_empty() {
+        let t = db.resolve_existing_branch_tenant(&br, &scope);
+        match db.branches.check_branch_exists(&br, &t) {
+            Ok(()) | Err(crate::error::DbError::InvalidArgument(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn pre_check_otlp_branch_ingest(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<bool> {
+    let Some(br) = resolve_request_branch_opt(req, None)
+        .filter(|b| b != crate::storage::branching::MAIN_BRANCH)
+    else {
+        return Ok(false);
+    };
+    db.check_span_write_rbac(principal.resolved_role.as_deref())?;
+    if let Err(msg) = requested_lww_scope(parse_query_param(&req.query, "lww_scope"), principal) {
+        return Err(crate::error::DbError::PermissionDenied(msg));
+    }
+    let body_cow: std::borrow::Cow<'_, [u8]> = if let Some(ce) = req.headers.get("content-encoding")
+    {
+        match crate::server::http::decompress_http_request_body(
+            &req.body,
+            ce,
+            crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+        ) {
+            Ok(decompressed) => std::borrow::Cow::Owned(decompressed),
+            Err(_) => return Ok(false),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(&req.body)
+    };
+    let body_bytes: &[u8] = body_cow.as_ref();
+    let parsed_spans = if req.is_otlp_protobuf() {
+        crate::ingest::otlp::parse_otlp_protobuf(body_bytes)
+    } else {
+        let Ok(s) = std::str::from_utf8(body_bytes) else {
+            return Ok(false);
+        };
+        if s.contains("__trajectdb_raw_") {
+            let Ok(mut parsed) = json::parse(s) else {
+                return Ok(false);
+            };
+            strip_spoofed_otlp_json_value(&mut parsed);
+            crate::ingest::otlp::parse_otlp_json(&parsed.to_canonical_string())
+        } else {
+            crate::ingest::otlp::parse_otlp_json(s)
+        }
+    };
+    let Ok(mut spans) = parsed_spans else {
+        return Ok(false);
+    };
+    if let Err(msg) = check_span_write_rls_scope(db, principal, &mut spans) {
+        return Err(crate::error::DbError::PermissionDenied(msg));
+    }
+    if !principal.can_write {
+        return Err(crate::error::DbError::PermissionDenied(
+            "forbidden: role lacks write privileges".into(),
+        ));
+    }
+    let req_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let scope = match resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref()) {
+        Ok(s) => s,
+        Err(crate::error::DbError::InvalidArgument(_)) => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    if !spans.is_empty() {
+        let eff_tenant = db.resolve_existing_branch_tenant(&br, &scope);
+        match db.branches.check_branch_exists(&br, &eff_tenant) {
+            Ok(()) | Err(crate::error::DbError::InvalidArgument(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// Read-only leader pre-check for branch, streaming rollup, and training-priority REST writes.
+///
+/// Reuses the route handlers' tenant-scope and object-lookup functions so caller tenant refusals
+/// (403) and missing branch/parent/rollup refusals (404, honoring `if_exists`) are answered before
+/// entering the Multi-Raft log. Unreadable or invalid request payloads pass through untouched so
+/// normal handler validation produces the exact client error.
+///
+/// Returns `Ok(true)` when a catalog- or apply-level-dependent check ran for the request, and
+/// `Ok(false)` when the request did not require this check (or had an unreadable payload).
+pub(crate) fn pre_check_local_http_write_branch_rollup_priority(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<bool> {
+    let trimmed = req
+        .path
+        .strip_prefix('/')
+        .unwrap_or(req.path.as_str())
+        .trim_end_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+
+    let pass_invalid = |res: crate::error::Result<()>| -> crate::error::Result<bool> {
+        match res {
+            Ok(()) | Err(crate::error::DbError::InvalidArgument(_)) => Ok(true),
+            Err(e) => Err(e),
+        }
+    };
+
+    match req.method.as_str() {
+        "POST" => match req.path.as_str() {
+            "/api/v1/branches" => {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let Ok(name) = json_req_str(&val, &["name", "branch", "branch_name"], "name")
+                else {
+                    return Ok(false);
+                };
+                let description = val
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if description.len() > 4096 {
+                    return Ok(false);
+                }
+                let Ok(req_tenant) = json_opt_tenant(&val) else {
+                    return Ok(false);
+                };
+                let eff_scope = match resolve_branch_tenant_required_scoped(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(crate::error::DbError::InvalidArgument(_)) => return Ok(true),
+                    Err(e) => return Err(e),
+                };
+                let parent = val
+                    .get("parent")
+                    .or_else(|| val.get("parent_branch"))
+                    .or_else(|| val.get("from"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(p) = parent
+                    && p != crate::storage::branching::MAIN_BRANCH
+                {
+                    if name == crate::storage::branching::MAIN_BRANCH
+                        || crate::storage::branching::validate_branch_name(name).is_err()
+                        || crate::storage::branching::validate_branch_name(p).is_err()
+                        || crate::storage::branching::validate_tenant_id(&eff_scope.canonical)
+                            .is_err()
+                    {
+                        return Ok(true);
+                    }
+                    if eff_scope
+                        .legacy_bare
+                        .as_deref()
+                        .is_some_and(|legacy| db.branches.has_branch(name, legacy))
+                        || db.branches.has_branch(name, &eff_scope.canonical)
+                    {
+                        return Ok(true);
+                    }
+                    let parent_tenant = db.resolve_existing_branch_tenant(p, &eff_scope);
+                    if crate::storage::branching::validate_tenant_id(&parent_tenant).is_err() {
+                        return Ok(true);
+                    }
+                    if !db.branches.has_branch(p, &parent_tenant) {
+                        return Err(crate::error::DbError::NotFound(format!(
+                            "parent branch '{p}' not found for tenant '{}'",
+                            eff_scope.canonical
+                        )));
+                    }
+                }
+                Ok(true)
+            }
+            "/api/v1/branches/merge" => {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let Ok(source) = json_req_str(&val, &["source", "source_branch"], "source")
+                else {
+                    return Ok(false);
+                };
+                let Ok(target) = json_req_str(&val, &["target", "target_branch"], "target")
+                else {
+                    return Ok(false);
+                };
+                if parse_merge_policy_json(&val).is_err() {
+                    return Ok(false);
+                }
+                let Ok(req_tenant) = json_opt_tenant(&val) else {
+                    return Ok(false);
+                };
+                let eff_scope = match resolve_branch_tenant_required_scoped(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(crate::error::DbError::InvalidArgument(_)) => return Ok(true),
+                    Err(e) => return Err(e),
+                };
+                let source_tenant = db.resolve_existing_branch_tenant(source, &eff_scope);
+                let target_tenant = db.resolve_existing_branch_tenant(target, &eff_scope);
+                if source == target
+                    || crate::storage::branching::validate_branch_name(source).is_err()
+                    || crate::storage::branching::validate_branch_name(target).is_err()
+                    || crate::storage::branching::validate_tenant_id(&source_tenant).is_err()
+                    || crate::storage::branching::validate_tenant_id(&target_tenant).is_err()
+                {
+                    return Ok(true);
+                }
+                pass_invalid(
+                    db.branches
+                        .check_branch_exists(source, &source_tenant)
+                        .and_then(|()| db.branches.check_branch_exists(target, &target_tenant)),
+                )
+            }
+            "/api/v1/branches/drop" => {
+                if !principal.is_admin {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: admin/superuser privilege required".into(),
+                    ));
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let Ok(name) = json_req_str(&val, &["name", "branch", "branch_name"], "name")
+                else {
+                    return Ok(false);
+                };
+                let Ok(req_tenant) = json_opt_tenant(&val) else {
+                    return Ok(false);
+                };
+                let Ok(if_exists) = json_opt_bool(&val, "if_exists", false) else {
+                    return Ok(false);
+                };
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    return Ok(false);
+                }
+                let eff_scope = match resolve_branch_tenant_required_scoped(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(crate::error::DbError::InvalidArgument(_)) => return Ok(true),
+                    Err(e) => return Err(e),
+                };
+                if if_exists || clean_name == crate::storage::branching::MAIN_BRANCH {
+                    return Ok(true);
+                }
+                let eff_tenant = db.resolve_existing_branch_tenant(clean_name, &eff_scope);
+                pass_invalid(db.branches.check_branch_exists(clean_name, &eff_tenant))
+            }
+            "/api/v1/streaming/rollups" => {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                if req.body.len() > MAX_HTTP_V110_CONTROL_BODY_BYTES {
+                    return Ok(false);
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let Ok(req_tenant) = json_opt_tenant(&val) else {
+                    return Ok(false);
+                };
+                pass_invalid(
+                    resolve_v190_tenant_filter(db, principal, req_tenant.as_deref()).map(|_| ()),
+                )
+            }
+            "/api/v1/training/per/priorities" => {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                if req.body.len() > MAX_HTTP_PER_BODY_BYTES {
+                    return Ok(false);
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let Ok(req_tenant) = json_opt_tenant(&val) else {
+                    return Ok(false);
+                };
+                pass_invalid(
+                    resolve_v190_tenant_required(db, principal, req_tenant.as_deref()).map(|_| ()),
+                )
+            }
+            "/api/v1/spans" | "/api/v1/spans/batch" => {
+                pre_check_branch_spans_ingest(db, req, principal, None)
+            }
+            "/v1/traces" => pre_check_otlp_branch_ingest(db, req, principal),
+            _ if segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "branches"
+                && segs[4] == "spans" =>
+            {
+                let name = url_decode_path_segment(segs[3]);
+                pre_check_branch_spans_ingest(db, req, principal, Some(&name))
+            }
+            _ => Ok(false),
+        },
+        "DELETE" => {
+            if req.path.starts_with("/api/v1/branches/") {
+                if !principal.is_admin {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: admin/superuser privilege required".into(),
+                    ));
+                }
+                let raw_name = req.path["/api/v1/branches/".len()..].trim_end_matches('/');
+                let name = url_decode_path_segment(raw_name);
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    return Ok(false);
+                }
+                let req_tenant = parse_query_param(&req.query, "tenant")
+                    .or_else(|| parse_query_param(&req.query, "tenant_id"));
+                let if_exists = matches!(
+                    parse_query_param(&req.query, "if_exists").as_deref(),
+                    Some("1") | Some("true") | Some("TRUE")
+                );
+                let eff_scope = match resolve_branch_tenant_required_scoped(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(crate::error::DbError::InvalidArgument(_)) => return Ok(true),
+                    Err(e) => return Err(e),
+                };
+                if if_exists || clean_name == crate::storage::branching::MAIN_BRANCH {
+                    return Ok(true);
+                }
+                let eff_tenant = db.resolve_existing_branch_tenant(clean_name, &eff_scope);
+                return pass_invalid(db.branches.check_branch_exists(clean_name, &eff_tenant));
+            }
+            if segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "streaming"
+                && segs[3] == "rollups"
+            {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                let name = url_decode_path_segment(segs[4]);
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    return Ok(false);
+                }
+                let req_tenant = parse_query_param(&req.query, "tenant_id")
+                    .or_else(|| parse_query_param(&req.query, "tenant"));
+                let if_exists = parse_query_bool_flag(&req.query, "if_exists", false);
+                return pass_invalid(
+                    resolve_drop_rollup_view_target(
+                        db,
+                        clean_name,
+                        req_tenant.as_deref(),
+                        if_exists,
+                        principal,
+                    )
+                    .map(|_| ()),
+                );
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
 pub(crate) fn pre_check_local_http_write_geo_residency(
     db: &TrajectDb,
     method: &str,
@@ -30721,6 +31272,56 @@ fn exec_query_rollup_view_json(
     Ok(qr.to_json())
 }
 
+/// Resolve the owning tenant of a rollup view to drop without mutating state.
+/// Shared between the leader pre-check and `exec_drop_rollup_view_json` so refusal
+/// behavior (including `if_exists` and cross-tenant checks) stays identical.
+fn resolve_drop_rollup_view_target(
+    db: &TrajectDb,
+    clean_name: &str,
+    req_tenant: Option<&str>,
+    if_exists: bool,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<Option<String>> {
+    let tenant_scope = resolve_v190_tenant_filter(db, principal, req_tenant)?;
+    let target = if let Some(tid) = tenant_scope {
+        if db.has_rollup_view(clean_name, &tid)? {
+            Some(tid)
+        } else {
+            if !principal.is_admin {
+                // Fail closed with 403 if a non-admin tries to drop a rollup view owned by another tenant.
+                match db.resolve_rollup_tenant_for_admin(clean_name) {
+                    Ok(owner) if owner != tid => {
+                        return Err(crate::error::DbError::PermissionDenied(format!(
+                            "cross-tenant access denied: cannot drop rollup view '{clean_name}'"
+                        )));
+                    }
+                    Err(crate::error::DbError::InvalidArgument(_)) => {
+                        return Err(crate::error::DbError::PermissionDenied(format!(
+                            "cross-tenant access denied: cannot drop rollup view '{clean_name}'"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+    } else if db.has_rollup_view(clean_name, "")? {
+        Some(String::new())
+    } else {
+        match db.resolve_rollup_tenant_for_admin(clean_name) {
+            Ok(owner_tid) => Some(owner_tid),
+            Err(crate::error::DbError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        }
+    };
+    if target.is_none() && !if_exists {
+        return Err(crate::error::DbError::NotFound(format!(
+            "rollup view '{clean_name}' not found"
+        )));
+    }
+    Ok(target)
+}
+
 fn exec_drop_rollup_view_json(
     db: &TrajectDb,
     name: &str,
@@ -30739,34 +31340,12 @@ fn exec_drop_rollup_view_json(
             "rollup view name cannot be empty".into(),
         ));
     }
-    let tenant_scope = resolve_v190_tenant_filter(db, principal, req_tenant)?;
-    let dropped = if let Some(tid) = tenant_scope {
-        let removed = db.drop_rollup_view(clean_name, &tid)?;
-        if !removed && !principal.is_admin {
-            // Fail closed with 403 if a non-admin tries to drop a rollup view owned by another tenant!
-            match db.resolve_rollup_tenant_for_admin(clean_name) {
-                Ok(owner) if owner != tid => {
-                    return Err(crate::error::DbError::PermissionDenied(format!(
-                        "cross-tenant access denied: cannot drop rollup view '{clean_name}'"
-                    )));
-                }
-                Err(crate::error::DbError::InvalidArgument(_)) => {
-                    return Err(crate::error::DbError::PermissionDenied(format!(
-                        "cross-tenant access denied: cannot drop rollup view '{clean_name}'"
-                    )));
-                }
-                _ => {}
-            }
-        }
-        removed
-    } else if db.drop_rollup_view(clean_name, "")? {
-        true
-    } else {
-        match db.resolve_rollup_tenant_for_admin(clean_name) {
-            Ok(owner_tid) => db.drop_rollup_view(clean_name, &owner_tid)?,
-            Err(crate::error::DbError::NotFound(_)) => false,
-            Err(e) => return Err(e),
-        }
+    db.ensure_writable()?;
+    let target =
+        resolve_drop_rollup_view_target(db, clean_name, req_tenant, if_exists, principal)?;
+    let dropped = match target {
+        Some(owner_tid) => db.drop_rollup_view(clean_name, &owner_tid)?,
+        None => false,
     };
     if !dropped && !if_exists {
         return Err(crate::error::DbError::NotFound(format!(

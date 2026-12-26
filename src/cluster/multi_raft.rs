@@ -16199,6 +16199,10 @@ impl ShardRaftGroup {
         // `rt.effective_apply_level()` before appending so an adoption or truncation between
         // pre-check and stamp fails retryably instead of mis-stamping the entry.
         let mut pre_check_apply_level: Option<u32> = None;
+        // Refusal from the leader pre-check for branch, rollup, and training-priority REST writes.
+        // Deferred until after the proposer `Idempotency-Key` lookup so repeated drops still replay
+        // their cached 200 receipt.
+        let mut deferred_http_write_precheck_err: Option<DbError> = None;
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
@@ -16756,6 +16760,26 @@ impl ShardRaftGroup {
                     )?;
                     pre_check_apply_level = Some(effective_level);
                 }
+                if crate::server::routes::is_branch_rollup_or_priority_http_write(&auth_req)
+                    && self.leader_ready_for_catalog_check()?
+                {
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                    match crate::server::routes::pre_check_local_http_write_branch_rollup_priority(
+                        &self.db,
+                        &auth_req,
+                        &verified,
+                    ) {
+                        Ok(true) => {
+                            pre_check_apply_level = Some(effective_level);
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            pre_check_apply_level = Some(effective_level);
+                            deferred_http_write_precheck_err = Some(e);
+                        }
+                    }
+                }
                 writes_spans = is_span_ingest_http_write(&auth_req.method, &auth_req.path);
                 if writes_spans && http_write_needs_non_finite_float(&auth_req, self.apply_level())
                 {
@@ -16835,7 +16859,9 @@ impl ShardRaftGroup {
                     );
                 geo_trace_ids.extend(http_geo_tids);
                 geo_overlay_spans.extend(http_overlay_spans);
-                geo_precheck_http = Some((auth_req.clone(), verified.clone()));
+                if deferred_http_write_precheck_err.is_none() {
+                    geo_precheck_http = Some((auth_req.clone(), verified.clone()));
+                }
                 // At apply level 2+, enforce deterministic (cache-free) geo-residency checks for
                 // structured write routes on the leader BEFORE appending `ApplyLocalHttpWrite` to
                 // the Raft log, so disallowed writes are refused without entering the log while
@@ -17836,6 +17862,18 @@ impl ShardRaftGroup {
                         idemp_guard = Some(ProposerHttpIdempGuard::new(self, ck.clone(), cur_term));
                     }
                 }
+            }
+            if let Some(err) = deferred_http_write_precheck_err.take() {
+                if let Some(checked_level) = pre_check_apply_level
+                    && checked_level != stamp_level
+                {
+                    *apply_level_changed = true;
+                    return Err(DbError::ResourceExhausted(format!(
+                        "shard {} apply level changed from {checked_level} to {stamp_level} during proposal; retry write",
+                        self.shard_id
+                    )));
+                }
+                return Err(err);
             }
             self.normalize_dataset_http_command(&mut cmd, &rt)?;
             // Span batches with `parts`: keep them once `span_parts_v1` is active, or activate it
