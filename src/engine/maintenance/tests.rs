@@ -1662,6 +1662,14 @@ fn count_tseg_files(dir: &std::path::Path) -> usize {
         .count()
 }
 
+fn sql_path(p: &std::path::Path) -> String {
+    // `validate_local_admin_path` rejects backslashes; normalize Windows separators
+    // and escape single quotes so SQL path literals stay valid on every platform.
+    let raw = p.display().to_string();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', "/").replace('\'', "''")
+}
+
 #[test]
 fn archive_to_tape_crash_child() {
     let Some(dir) = std::env::var_os(ARCHIVE_TAPE_CRASH_DIR_ENV) else {
@@ -1670,8 +1678,12 @@ fn archive_to_tape_crash_child() {
     let dir = PathBuf::from(dir);
     let db = TrajectDb::open(archive_crash_config(&dir)).expect("open archive crash child db");
     let tape = dir.join("archive.ttape");
-    let _ = db.query(&format!("ARCHIVE TO TAPE '{}'", tape.display()));
-    panic!("armed archive_to_tape crash point was not reached");
+    match db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape))) {
+        Ok(_) => panic!("armed archive_to_tape crash point was not reached (query succeeded)"),
+        Err(err) => {
+            panic!("armed archive_to_tape crash point was not reached (query error: {err:?})")
+        }
+    }
 }
 
 fn run_archive_to_tape_crash_child(dir: &std::path::Path, point: &str) {
@@ -1772,7 +1784,7 @@ fn assert_archive_to_tape_crash_recovery(point: &str, expect_rewritten_segment: 
     // A subsequent ARCHIVE TO TAPE must complete cleanly and still hold 9 spans in 1 `.tseg` file.
     let tape = dir.join("after_recovery.ttape");
     reopened
-        .query(&format!("ARCHIVE TO TAPE '{}'", tape.display()))
+        .query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape)))
         .unwrap();
     assert_eq!(count(&reopened), 9);
     assert_eq!(count_tseg_files(&dir), 1);
@@ -1811,9 +1823,25 @@ fn archive_to_tape_manifest_swap_error_preserves_segment_and_tier_records() {
     let manifest_tmp = dir.join("segments").join("MANIFEST.tmp");
     fs::create_dir(&manifest_tmp).unwrap();
     let tape = dir.join("blocked.ttape");
+    let swap_err = db
+        .query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape)))
+        .expect_err("MANIFEST swap must fail when MANIFEST.tmp is a directory");
+    // `write_manifest_refs` opens `MANIFEST.tmp` via `File::create`, which fails with
+    // `IsADirectory` on Unix and `PermissionDenied` on Windows (never `InvalidArgument`).
     assert!(
-        db.query(&format!("ARCHIVE TO TAPE '{}'", tape.display()))
-            .is_err()
+        matches!(
+            swap_err,
+            crate::error::DbError::Io(ref io_err)
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::IsADirectory | std::io::ErrorKind::PermissionDenied
+                )
+        ),
+        "expected MANIFEST.tmp swap I/O error (IsADirectory/PermissionDenied), got {swap_err:?}"
+    );
+    assert!(
+        !tape.exists(),
+        "failed MANIFEST swap must abort before writing the tape file"
     );
     assert_eq!(
         count(&db),
@@ -1836,7 +1864,7 @@ fn archive_to_tape_manifest_swap_error_preserves_segment_and_tier_records() {
 
     // After unblocking MANIFEST commits, ARCHIVE TO TAPE commits segment 2 with an accurate tier record.
     fs::remove_dir(&manifest_tmp).unwrap();
-    db.query(&format!("ARCHIVE TO TAPE '{}'", tape.display()))
+    db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape)))
         .unwrap();
     assert_eq!(count(&db), 9);
     assert_eq!(count_tseg_files(&dir), 1);
