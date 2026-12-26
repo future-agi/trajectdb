@@ -1,7 +1,12 @@
 //! Snapshot relocation for mixed-generation tapes and retention archives.
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use trajectdb::cluster::apply_level::{ApplyLevelScope, LEVEL_BACKUP_STAGING_NAME};
 use trajectdb::codec::json::{JsonValue, parse};
+use trajectdb::error::DbError;
+use trajectdb::server::http::HttpRequest;
+use trajectdb::server::routes::handle_request;
 use trajectdb::storage::backup::{create_backup, restore_backup, verify_backup};
 use trajectdb::storage::tiering::{RetentionPolicy, StorageTier, TierManager};
 use trajectdb::{DbConfig, Span, SpanId, TraceId, TrajectDb};
@@ -498,28 +503,25 @@ fn long_offloaded_tapes_backup_verify_and_restore() {
     let snap = s.0.join("snapshot");
     let dest = s.0.join("restored");
     let inside_name = "a".repeat(244);
-    let outside_name = "b".repeat(242);
+    let outside_name_1 = "b".repeat(242);
+    let outside_name_2 = "d".repeat(245);
     let inside_tape = data.join("backups").join(&inside_name);
-    let outside_tape = s.0.join(&outside_name);
+    let outside_tape_1 = s.0.join(&outside_name_1);
+    let outside_tape_2 = s.0.join(&outside_name_2);
 
     let db = s.open(&data);
     fs::create_dir_all(data.join("backups")).unwrap();
 
     insert(&db, "inside-244");
-    db.query(&format!(
-        "ARCHIVE TO TAPE '{}' OFFLOAD",
-        inside_tape.display()
-    ))
-    .unwrap();
+    db.archive_to_tape(&inside_tape, None, true).unwrap();
 
     insert(&db, "outside-242");
-    db.query(&format!(
-        "ARCHIVE TO TAPE '{}' OFFLOAD",
-        outside_tape.display()
-    ))
-    .unwrap();
+    db.archive_to_tape(&outside_tape_1, None, true).unwrap();
 
-    assert_eq!(db.tier_records().unwrap().len(), 2);
+    insert(&db, "outside-245");
+    db.archive_to_tape(&outside_tape_2, None, true).unwrap();
+
+    assert_eq!(db.tier_records().unwrap().len(), 3);
     db.backup_to(&snap).unwrap();
     drop(db);
 
@@ -533,12 +535,19 @@ fn long_offloaded_tapes_backup_verify_and_restore() {
     );
     assert_eq!(
         mapped
-            .get(outside_tape.to_str().unwrap())
+            .get(outside_tape_1.to_str().unwrap())
             .and_then(JsonValue::as_str),
         Some("backups/archived_tapes/0_archive.ttape")
     );
+    assert_eq!(
+        mapped
+            .get(outside_tape_2.to_str().unwrap())
+            .and_then(JsonValue::as_str),
+        Some("backups/archived_tapes/1_archive.ttape")
+    );
 
-    fs::remove_file(&outside_tape).unwrap();
+    fs::remove_file(&outside_tape_1).unwrap();
+    fs::remove_file(&outside_tape_2).unwrap();
     verify_backup(&snap).unwrap();
     restore_backup(&snap, &dest).unwrap();
     assert_no_tmp_files(&s.0);
@@ -553,7 +562,7 @@ fn long_offloaded_tapes_backup_verify_and_restore() {
         Some(0)
     );
     let records = restored.tier_records().unwrap();
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), 3);
     for rec in records {
         let tape = rec.tape_path.expect("archived tape path recorded");
         assert!(
@@ -567,7 +576,10 @@ fn long_offloaded_tapes_backup_verify_and_restore() {
         .unwrap()
         .rows;
     let names: Vec<Option<&str>> = rows.iter().map(|r| r[0].as_str()).collect();
-    assert_eq!(names, vec![Some("inside-244"), Some("outside-242")]);
+    assert_eq!(
+        names,
+        vec![Some("inside-244"), Some("outside-242"), Some("outside-245")]
+    );
     drop(restored);
     assert_no_tmp_files(&s.0);
 }
@@ -583,11 +595,7 @@ fn outside_tape_241_letters_keeps_indexed_name() {
 
     let db = s.open(&data);
     insert(&db, "outside-241");
-    db.query(&format!(
-        "ARCHIVE TO TAPE '{}' OFFLOAD",
-        outside_tape.display()
-    ))
-    .unwrap();
+    db.archive_to_tape(&outside_tape, None, true).unwrap();
     db.backup_to(&snap).unwrap();
     drop(db);
 
@@ -624,4 +632,224 @@ fn outside_tape_241_letters_keeps_indexed_name() {
     );
     drop(restored);
     assert_no_tmp_files(&s.0);
+}
+
+fn assert_no_copy_staging_files(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_copy_staging = name.starts_with(".copy-") && name.ends_with(".restore.tmp");
+        assert!(
+            !is_copy_staging && name != "BACKUP_MANIFEST.json.tmp",
+            "unexpected staging temporary file left behind: {}",
+            path.display()
+        );
+        if entry.file_type().unwrap().is_dir() {
+            assert_no_copy_staging_files(&path);
+        }
+    }
+}
+
+#[test]
+fn in_tree_tape_named_copy_restore_tmp_beside_sibling_verifies_and_restores() {
+    let s = Scratch::new();
+    let data = s.0.join("data");
+    let snap = s.0.join("snapshot");
+    let dest = s.0.join("restored");
+    let staging_named = data.join("backups").join(".copy.restore.tmp");
+    let sibling = data.join("backups").join("sibling.ttape");
+
+    let mut cfg = DbConfig::new(&data);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    fs::create_dir_all(data.join("backups")).unwrap();
+
+    insert(&db, "staging-named");
+    db.archive_to_tape(&staging_named, None, true).unwrap();
+
+    insert(&db, "sibling");
+    db.archive_to_tape(&sibling, None, true).unwrap();
+
+    assert_eq!(db.tier_records().unwrap().len(), 2);
+    db.backup_to(&snap).unwrap();
+    drop(db);
+
+    assert!(snap.join("backups/.copy.restore.tmp").is_file());
+    assert!(snap.join("backups/sibling.ttape").is_file());
+    assert_no_copy_staging_files(&snap);
+
+    fs::remove_dir_all(&data).unwrap();
+    verify_backup(&snap).unwrap();
+    restore_backup(&snap, &dest).unwrap();
+    assert_no_copy_staging_files(&dest);
+
+    let mut restored_cfg = DbConfig::new(&dest);
+    restored_cfg.auto_sketch_embeddings = false;
+    let restored = TrajectDb::open(restored_cfg).unwrap();
+    assert_eq!(
+        restored
+            .query("SELECT count(*) FROM spans")
+            .unwrap()
+            .rows[0][0]
+            .as_u64(),
+        Some(0)
+    );
+    let records = restored.tier_records().unwrap();
+    assert_eq!(records.len(), 2);
+    for rec in records {
+        let tape = rec.tape_path.expect("archived tape path recorded");
+        assert!(
+            Path::new(&tape).starts_with(&dest),
+            "tape must resolve under restored dir: {tape}"
+        );
+        restored.restore_from_tape(&tape).unwrap();
+    }
+    let rows = restored
+        .query("SELECT name FROM spans ORDER BY name")
+        .unwrap()
+        .rows;
+    let names: Vec<Option<&str>> = rows.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(names, vec![Some("sibling"), Some("staging-named")]);
+}
+
+fn post_migration(db: &TrajectDb, version: &str, statements: &[&str]) -> (u16, String, Vec<(String, String)>) {
+    let mut payload = BTreeMap::new();
+    payload.insert("version".into(), JsonValue::String(version.into()));
+    payload.insert("name".into(), JsonValue::String(version.into()));
+    payload.insert(
+        "statements".into(),
+        JsonValue::Array(
+            statements
+                .iter()
+                .map(|s| JsonValue::String((*s).into()))
+                .collect(),
+        ),
+    );
+    let mut headers = HashMap::new();
+    headers.insert("authorization".into(), "Bearer admin_backup_mig_key".into());
+    headers.insert("content-type".into(), "application/json".into());
+    let req = HttpRequest {
+        method: "POST".into(),
+        path: "/api/v1/admin/migrations/record".into(),
+        query: String::new(),
+        headers,
+        body: JsonValue::Object(payload).to_canonical_string().into_bytes(),
+    };
+    let resp = handle_request(db, &req);
+    (
+        resp.status,
+        String::from_utf8_lossy(&resp.body).into_owned(),
+        resp.extra_headers,
+    )
+}
+
+#[test]
+fn migration_backup_with_244_letter_export_respects_apply_level() {
+    let mig_stmts = [
+        "BACKUP TO 'b1'",
+        "CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id",
+    ];
+    let name_244 = "a".repeat(244);
+
+    // Level 2 (below LEVEL_BACKUP_STAGING_NAME): keeps v1.13.2 `<file>.restore.tmp` staging.
+    // First attempt fails with an I/O error before creating `t`; second attempt fails with
+    // "non-empty" because the aborted backup already populated `backups/b1`.
+    {
+        let s = Scratch::new();
+        let data = s.0.join("data-l2");
+        let mut cfg = DbConfig::new(&data);
+        cfg.api_keys = vec!["admin_backup_mig_key".into()];
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        insert(&db, "exported");
+        db.query(&format!("COPY spans TO '{name_244}'")).unwrap();
+
+        let _l2 = ApplyLevelScope::enter(LEVEL_BACKUP_STAGING_NAME - 1);
+        let (status1, body1, headers1) = post_migration(&db, "001_backup_t", &mig_stmts);
+        assert_eq!(status1, 500, "first level-2 attempt must fail with I/O error: {body1}");
+        assert!(
+            body1.contains("I/O error"),
+            "expected I/O error body on first level-2 attempt, got: {body1}"
+        );
+        assert!(
+            headers1
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("X-TrajectDB-Error-Class") && v == "storage_io"),
+            "expected io error class header, got: {headers1:?}"
+        );
+        assert!(
+            db.query("SELECT count() FROM t").is_err(),
+            "failed level-2 backup must stop before CREATE TABLE t"
+        );
+        assert!(!data.join("backups/b1/BACKUP_MANIFEST.json").exists());
+
+        let (status2, body2, _) = post_migration(&db, "001_backup_t", &mig_stmts);
+        assert_eq!(status2, 400, "second level-2 attempt must fail as non-empty: {body2}");
+        assert!(
+            body2.contains("non-empty"),
+            "expected non-empty error on second level-2 attempt, got: {body2}"
+        );
+        assert!(
+            db.query("SELECT count() FROM t").is_err(),
+            "second failed level-2 backup must still not create table t"
+        );
+    }
+
+    // Level 3 and direct (unscoped) migrations both go through cleanly.
+    for scoped in [true, false] {
+        let s = Scratch::new();
+        let data = s.0.join(if scoped { "data-l3" } else { "data-direct" });
+        let mut cfg = DbConfig::new(&data);
+        cfg.api_keys = vec!["admin_backup_mig_key".into()];
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        insert(&db, "exported");
+        db.query(&format!("COPY spans TO '{name_244}'")).unwrap();
+
+        let _guard = scoped.then(|| ApplyLevelScope::enter(LEVEL_BACKUP_STAGING_NAME));
+        let (status, body, _) = post_migration(&db, "001_backup_t", &mig_stmts);
+        assert_eq!(status, 200, "level-3/direct migration must succeed (scoped={scoped}): {body}");
+        assert_eq!(
+            db.query("SELECT count() FROM t").unwrap().rows[0][0],
+            JsonValue::Int(0)
+        );
+        let b1 = data.join("backups/b1");
+        verify_backup(&b1).unwrap();
+        assert_no_tmp_files(&b1);
+    }
+
+    // Outside >241-byte tape name capping is also gated by LEVEL_BACKUP_STAGING_NAME.
+    {
+        let s = Scratch::new();
+        let data = s.0.join("data-tape-level");
+        let outside_tape = s.0.join("b".repeat(242));
+        let db = s.open(&data);
+        insert(&db, "outside-242");
+        db.archive_to_tape(&outside_tape, None, true).unwrap();
+
+        {
+            let _l2 = ApplyLevelScope::enter(LEVEL_BACKUP_STAGING_NAME - 1);
+            let err = db.backup_to(s.0.join("snap-l2")).unwrap_err();
+            assert!(
+                matches!(err, DbError::Io(_)),
+                "level 2 must keep uncapped outside tape name and fail with Io, got: {err}"
+            );
+        }
+        {
+            let _l3 = ApplyLevelScope::enter(LEVEL_BACKUP_STAGING_NAME);
+            let snap_l3 = s.0.join("snap-l3");
+            db.backup_to(&snap_l3).unwrap();
+            let manifest = read_json(&snap_l3.join("BACKUP_MANIFEST.json"));
+            assert_eq!(
+                manifest
+                    .get("archived_tapes")
+                    .and_then(|m| m.get(outside_tape.to_str().unwrap()))
+                    .and_then(JsonValue::as_str),
+                Some("backups/archived_tapes/0_archive.ttape")
+            );
+            verify_backup(&snap_l3).unwrap();
+        }
+    }
 }

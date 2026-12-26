@@ -4,6 +4,7 @@
 //! - ClickHouse `system.query_log` / Postgres `pg_stat_statements` Query Audit Log.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -656,12 +657,13 @@ fn capture_tapes(
         .map(|rel| rel.to_lowercase())
         .filter(|rel| rel.starts_with("backups/archived_tapes/"))
         .collect();
+    let cap_outside_name = use_short_backup_staging_name();
     let mut next = 0usize;
     for (path, aliases) in external {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .filter(|n| n.len() <= 241)
+            .filter(|n| !cap_outside_name || n.len() <= 241)
             .unwrap_or("archive.ttape");
         let rel = loop {
             let candidate = format!("backups/archived_tapes/{next}_{name}");
@@ -692,8 +694,20 @@ fn validate_safe_rel_path(rel: &str) -> Result<()> {
     Ok(())
 }
 
-fn temp_restore_path(dst_file: &Path) -> PathBuf {
-    dst_file.with_file_name(".copy.restore.tmp")
+fn use_short_backup_staging_name() -> bool {
+    crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_BACKUP_STAGING_NAME,
+    )
+}
+
+fn temp_restore_path(dst_file: &Path, staging_name: Option<&str>) -> PathBuf {
+    if let Some(name) = staging_name {
+        dst_file.with_file_name(name)
+    } else {
+        let mut os: OsString = dst_file.as_os_str().to_os_string();
+        os.push(".restore.tmp");
+        PathBuf::from(os)
+    }
 }
 
 fn sync_directory_tree(dir: &Path) -> Result<()> {
@@ -829,8 +843,10 @@ fn stream_copy_and_hash(src_file: &Path, dst_tmp: &Path) -> Result<(u64, String)
     stream_reader_and_hash(File::open(src_file)?, dst_tmp)
 }
 
-fn stream_reader_and_hash(mut reader: impl Read, dst_tmp: &Path) -> Result<(u64, String)> {
-    let mut writer = File::create(dst_tmp)?;
+fn stream_reader_to_file_and_hash(
+    mut reader: impl Read,
+    mut writer: File,
+) -> Result<(u64, String)> {
     let mut hasher = Blake3Hasher::new();
     let mut buf = [0u8; STREAM_BUF_BYTES];
     let mut total = 0u64;
@@ -845,6 +861,21 @@ fn stream_reader_and_hash(mut reader: impl Read, dst_tmp: &Path) -> Result<(u64,
     }
     writer.sync_data()?;
     Ok((total, Hash256(hasher.finalize()).to_hex()))
+}
+
+fn stream_reader_and_hash(reader: impl Read, dst_tmp: &Path) -> Result<(u64, String)> {
+    stream_reader_to_file_and_hash(reader, File::create(dst_tmp)?)
+}
+
+fn stream_reader_and_hash_new(reader: impl Read, dst_tmp: &Path) -> Result<(u64, String)> {
+    let writer = OpenOptions::new().write(true).create_new(true).open(dst_tmp)?;
+    match stream_reader_to_file_and_hash(reader, writer) {
+        Ok(pair) => Ok(pair),
+        Err(e) => {
+            let _ = fs::remove_file(dst_tmp);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -940,6 +971,7 @@ pub(crate) struct BackupSnapshot {
     pending: PendingManifest,
     files: Vec<CapturedFile>,
     archived_tapes: BTreeMap<String, JsonValue>,
+    staging_name: Option<String>,
     _pins: Option<BackupPins>,
 }
 
@@ -1198,6 +1230,19 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
     }
     let archived_tapes = capture_tapes(&src_canon, &mut sources)?;
     let tape_files: HashSet<_> = archived_tapes.values().filter_map(JsonValue::as_str).collect();
+    let staging_name = use_short_backup_staging_name().then(|| loop {
+        let candidate = format!(
+            ".copy-{}.restore.tmp",
+            crate::model::ids::SpanId::new_random().to_hex()
+        );
+        if !sources.keys().any(|rel| {
+            rel.rsplit('/')
+                .next()
+                .is_some_and(|f| f.eq_ignore_ascii_case(&candidate))
+        }) {
+            break candidate;
+        }
+    });
 
     #[cfg(test)]
     VANISH_AFTER_LISTING.with_borrow_mut(|rels| {
@@ -1242,6 +1287,7 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
         pending,
         files: captured,
         archived_tapes,
+        staging_name,
         _pins: pins,
     })
 }
@@ -1271,21 +1317,30 @@ impl BackupSnapshot {
             if let Some(p) = dst_file.parent() {
                 fs::create_dir_all(p)?;
             }
-            let tmp = temp_restore_path(&dst_file);
+            let tmp = temp_restore_path(&dst_file, self.staging_name.as_deref());
+            if tmp == dst_file
+                || self.staging_name.as_deref().is_some_and(|staging| {
+                    dst_file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(staging))
+                })
+            {
+                return Err(DbError::Corruption(format!(
+                    "backup entry '{rel}' collides with staging file '{}'",
+                    tmp.display()
+                )));
+            }
             let reader = match file.source {
                 CapturedSource::Path(path) => File::open(path)?,
                 CapturedSource::Tape(file) => file,
             }
             .take(file.len);
-            let (file_bytes, hash) = match stream_reader_and_hash(reader, &tmp) {
-                Ok(pair) if pair.0 == file.len => pair,
-                Ok(_) => {
+            let (file_bytes, hash) = match stream_reader_and_hash_new(reader, &tmp)? {
+                pair if pair.0 == file.len => pair,
+                _ => {
                     let _ = fs::remove_file(&tmp);
                     return Err(DbError::Storage(format!("backup input '{rel}' was truncated")));
-                }
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e);
                 }
             };
             if let Err(err) = fs::rename(&tmp, &dst_file) {
@@ -2748,6 +2803,91 @@ mod tests {
         ] {
             assert!(!should_skip_backup_rel(kept), "{kept}");
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_staging_name_respects_apply_level_and_guards_collisions() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_BACKUP_STAGING_NAME};
+
+        assert_eq!(LEVEL_BACKUP_STAGING_NAME, 3);
+        let sample = Path::new("exports/file.csv");
+        assert_eq!(
+            temp_restore_path(sample, Some(".copy-0123456789abcdef.restore.tmp")),
+            Path::new("exports/.copy-0123456789abcdef.restore.tmp")
+        );
+        assert_eq!(
+            temp_restore_path(sample, None),
+            Path::new("exports/file.csv.restore.tmp")
+        );
+        assert!(should_skip_backup_rel("exports/.copy-0123456789abcdef.restore.tmp"));
+
+        let root = std::env::temp_dir().join(format!(
+            "backup-staging-guard-{}",
+            SpanId::new_random().to_hex()
+        ));
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("payload.bin");
+        fs::write(&src_file, b"important").unwrap();
+
+        // Capture below LEVEL_BACKUP_STAGING_NAME keeps the legacy `<file>.restore.tmp` rule.
+        {
+            let _l2 = ApplyLevelScope::enter(LEVEL_BACKUP_STAGING_NAME - 1);
+            let snap_l2 = capture_backup(&src_dir, &root.join("cap-l2"), false).unwrap();
+            assert!(snap_l2.staging_name.is_none());
+        }
+        // Capture at LEVEL_BACKUP_STAGING_NAME (and direct calls) uses `.copy-<16 hex>.restore.tmp`.
+        for scoped in [false, true] {
+            let _guard = scoped.then(|| ApplyLevelScope::enter(LEVEL_BACKUP_STAGING_NAME));
+            let dst = root.join(format!("cap-l3-{scoped}"));
+            let snap = capture_backup(&src_dir, &dst, false).unwrap();
+            let name = snap.staging_name.as_deref().expect("random staging name");
+            let token = name
+                .strip_prefix(".copy-")
+                .and_then(|s| s.strip_suffix(".restore.tmp"))
+                .expect("expected .copy-<16 hex>.restore.tmp shape");
+            assert_eq!(token.len(), 16, "{name}");
+            assert!(token.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+        }
+
+        // Direct BackupSnapshot::copy rejects any entry whose basename matches staging_name.
+        let staging = ".copy-0123456789abcdef.restore.tmp";
+        for colliding in [
+            format!("backups/{staging}"),
+            format!("backups/{}", staging.to_ascii_uppercase()),
+        ] {
+            let dst = root.join(format!("dst-{}", SpanId::new_random().to_hex()));
+            fs::create_dir_all(&dst).unwrap();
+            let pending = PendingManifest::reserve(&dst).unwrap();
+            let snapshot = BackupSnapshot {
+                dst: dst.clone(),
+                pending,
+                files: vec![CapturedFile {
+                    rel: colliding,
+                    source: CapturedSource::Path(src_file.clone()),
+                    len: 9,
+                }],
+                archived_tapes: BTreeMap::new(),
+                staging_name: Some(staging.to_string()),
+                _pins: None,
+            };
+            let err = snapshot.copy().unwrap_err();
+            assert!(matches!(err, DbError::Corruption(_)), "{err}");
+            assert!(!dst.join("BACKUP_MANIFEST.json").exists());
+            assert!(!dst.join("BACKUP_MANIFEST.json.tmp").exists());
+        }
+
+        // Atomic create_new staging never overwrites or removes a pre-existing file.
+        let existing = root.join(staging);
+        fs::write(&existing, b"keep-me").unwrap();
+        let err = stream_reader_and_hash_new(std::io::Cursor::new(b"overwrite"), &existing)
+            .unwrap_err();
+        assert!(
+            matches!(&err, DbError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{err}"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
         fs::remove_dir_all(root).unwrap();
     }
 }
