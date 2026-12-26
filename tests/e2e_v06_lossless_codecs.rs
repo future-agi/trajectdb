@@ -286,7 +286,7 @@ fn test_2_fastcdc_multimodal_blob_dedup_passthrough_and_restart() {
     assert_eq!(shifted_blob.len(), 37);
     shifted_blob.extend_from_slice(&orig_blob);
 
-    // Synthetic PNG and JPEG payloads (magic-byte bypass -> zero-CPU Raw passthrough)
+    // Synthetic PNG and JPEG payloads (magic-byte circumvention -> zero-CPU Raw passthrough)
     let mut fake_png = b"\x89PNG\r\n\x1a\n".to_vec();
     fake_png.extend(vec![0xAB; 12_000]);
     let mut fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
@@ -331,7 +331,7 @@ fn test_2_fastcdc_multimodal_blob_dedup_passthrough_and_restart() {
         assert_eq!(jpeg_info.media_format, "jpeg");
         jpeg_hash = jpeg_info.blob_hash;
 
-        // Verify direct Merkle chunk codec for PNG is strictly Raw (magic-byte bypass!)
+        // Verify direct Merkle chunk codec for PNG is strictly Raw (magic-byte circumvention!)
         let merkle_dir = dir.join("merkle_direct");
         let mut ms = MerkleDagStore::open(&merkle_dir)
             .unwrap()
@@ -352,7 +352,7 @@ fn test_2_fastcdc_multimodal_blob_dedup_passthrough_and_restart() {
         db.flush().unwrap();
     }
 
-    // Restart DB and verify 100% bit-exact recovery + zip-bomb cap + VERIFY INTEGRITY
+    // Restart DB and verify 100% bit-exact recovery + oversized compressed payload cap + VERIFY INTEGRITY
     {
         let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
         assert_eq!(

@@ -1275,15 +1275,15 @@ fn test_spans_clear_column_masks_by_write_order_across_flush_restart_protocols_a
         }
     };
 
-    let rt0 = now_unix_nanos();
-    let rt_clear = rt0 + 1_000_000;
+    let sec = now_unix_nanos();
+    let rt_clear = sec + 1_000_000;
     let cmds = vec![
         MultiRaftCmd::execute_ddl(
             0,
             "ALTER TABLE spans ADD COLUMN cc Int64 DEFAULT 7".into(),
             None,
         ),
-        span_write("raft-before-inflight", rt0, rt0 + 3_600_000_000_000, 301),
+        span_write("raft-before-inflight", sec, sec + 3_600_000_000_000, 301),
         MultiRaftCmd::execute_ddl(0, "ALTER TABLE spans CLEAR COLUMN cc".into(), None),
         span_write(
             "raft-after-backfill",

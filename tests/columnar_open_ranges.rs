@@ -1,4 +1,4 @@
-//! TRA-80 compatibility and range accounting for initial and repeated cold opens.
+//! Compatibility and range accounting for initial and repeated cold opens.
 //! Inputs are assembled in memory so neither object-store nor file caches mask I/O.
 
 use std::collections::BTreeMap;
@@ -116,6 +116,7 @@ fn zone() -> SegmentZoneMap {
         unicode_folded_blooms: true,
         payload_bloom_effective_text: true,
         may_have_duplicate_span_ids: false,
+        replaces_segment_id: None,
     }
 }
 
