@@ -57,6 +57,9 @@ export interface TrajectClientOptions {
   caCertPath?: string;
   clientCertPath?: string;
   clientKeyPath?: string;
+  caCertPem?: string | Buffer;
+  clientCertPem?: string | Buffer;
+  clientKeyPem?: string | Buffer;
   rejectUnauthorized?: boolean;
   batchExport?: boolean;
   batchSize?: number;
@@ -64,6 +67,10 @@ export interface TrajectClientOptions {
   maxQueueSize?: number;
   onDrop?: (span: SpanPayload) => void;
   onExportError?: (batch: SpanPayload[], error: unknown) => void;
+}
+
+export interface RequestWriteOptions {
+  idempotencyKey?: string;
 }
 
 export interface SpanPayload {
@@ -603,9 +610,6 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
       signal?.removeEventListener("abort", onAbort);
       resolve(true);
     }, ms);
-    if (typeof (timer as { unref?: () => void }).unref === "function") {
-      (timer as { unref: () => void }).unref();
-    }
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
@@ -960,6 +964,21 @@ export class AmbiguousWriteError extends Error {
   }
 }
 
+interface QueuedSpanEntry {
+  span: SpanPayload;
+  json: string;
+}
+
+function isRetryableOutageError(err: unknown): boolean {
+  if (err instanceof AmbiguousWriteError) {
+    return true;
+  }
+  if (err instanceof TrajectHttpError) {
+    return RETRYABLE_STATUS.has(err.status);
+  }
+  return err instanceof Error;
+}
+
 export class BatchSpanProcessor {
   private readonly client: TrajectClient;
   private readonly maxBatchSize: number;
@@ -967,11 +986,15 @@ export class BatchSpanProcessor {
   private readonly maxQueueSize: number;
   private readonly onDrop?: (span: SpanPayload) => void;
   private readonly onExportError?: (batch: SpanPayload[], error: unknown) => void;
-  private readonly queue: SpanPayload[] = [];
+  private readonly queue: QueuedSpanEntry[] = [];
+  private pendingBatch?: { items: QueuedSpanEntry[]; idempotencyKey: string };
+  private outageAttempt = 0;
+  private outageUntilMs = 0;
   private timer?: ReturnType<typeof setInterval>;
   private activeDrain?: Promise<void>;
   private activeAbort?: AbortController;
   private closed = false;
+  private aborted = false;
   exportedSpans = 0;
   droppedSpans = 0;
   failedSpans = 0;
@@ -984,6 +1007,9 @@ export class BatchSpanProcessor {
     this.onDrop = opts.onDrop;
     this.onExportError = opts.onExportError;
     this.timer = setInterval(() => {
+      if (this.pendingBatch && Date.now() < this.outageUntilMs) {
+        return;
+      }
       void this.triggerDrain();
     }, this.flushIntervalMs);
     if (typeof (this.timer as { unref?: () => void }).unref === "function") {
@@ -1025,42 +1051,79 @@ export class BatchSpanProcessor {
 
   enqueue(span: SpanPayload): boolean {
     const normalized = normalizeSpanPayload(span);
+    const frozenJson = stringifyJsonLossless(normalized);
+    const snapshot = parseJsonLossless(frozenJson) as SpanPayload;
     if (this.closed || this.queue.length >= this.maxQueueSize) {
       this.droppedSpans += 1;
-      this.notifyDrop(normalized);
+      this.notifyDrop(snapshot);
       return false;
     }
-    this.queue.push(normalized);
-    if (this.queue.length >= this.maxBatchSize) {
+    this.queue.push({ span: snapshot, json: frozenJson });
+    if (this.queue.length >= this.maxBatchSize && (!this.pendingBatch || Date.now() >= this.outageUntilMs)) {
       void this.triggerDrain();
     }
     return true;
   }
 
-  private triggerDrain(deadlineMs?: number): Promise<void> {
+  private triggerDrain(deadlineMs?: number, allowRequeue = true, enforceRequestTimeout = false): Promise<void> {
     if (this.activeDrain) {
       return this.activeDrain;
     }
     const run = (async () => {
-      while (this.queue.length > 0) {
+      while (!this.aborted && (this.pendingBatch !== undefined || this.queue.length > 0)) {
         if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
           break;
         }
-        const batch = this.queue.splice(0, this.maxBatchSize);
+        let items: QueuedSpanEntry[];
+        let idempotencyKey: string;
+        if (this.pendingBatch !== undefined) {
+          items = this.pendingBatch.items;
+          idempotencyKey = this.pendingBatch.idempotencyKey;
+          this.pendingBatch = undefined;
+        } else {
+          items = this.queue.splice(0, this.maxBatchSize);
+          idempotencyKey = crypto.randomUUID();
+        }
         const controller = new AbortController();
         this.activeAbort = controller;
         const remainingMs =
-          deadlineMs !== undefined ? Math.max(20, deadlineMs - Date.now()) : undefined;
+          enforceRequestTimeout && deadlineMs !== undefined
+            ? Math.max(20, deadlineMs - Date.now())
+            : undefined;
+        const rawBody = `{"spans":[${items.map((e) => e.json).join(",")}]}`;
         try {
-          await this.client._ingestSpansInternal(batch, {
+          await this.client._ingestSpansRawInternal(rawBody, {
+            idempotencyKey,
             signal: controller.signal,
             timeoutMs: remainingMs,
           });
-          this.exportedSpans += batch.length;
+          this.exportedSpans += items.length;
+          this.outageAttempt = 0;
+          this.outageUntilMs = 0;
         } catch (err) {
-          this.failedSpans += batch.length;
-          this.notifyExportError(batch, err);
-          if (controller.signal.aborted) {
+          if (
+            allowRequeue &&
+            this.client._maxRetries > 0 &&
+            !this.closed &&
+            !this.aborted &&
+            !controller.signal.aborted &&
+            isRetryableOutageError(err)
+          ) {
+            this.pendingBatch = { items, idempotencyKey };
+            const backoffMs = Math.min(
+              this.client._backoffMaxMs,
+              this.client._backoffBaseMs * 2 ** Math.min(this.outageAttempt, 10)
+            );
+            this.outageAttempt += 1;
+            this.outageUntilMs = Date.now() + backoffMs;
+            break;
+          }
+          this.failedSpans += items.length;
+          this.notifyExportError(
+            items.map((e) => e.span),
+            err
+          );
+          if (controller.signal.aborted || this.aborted) {
             break;
           }
         } finally {
@@ -1070,29 +1133,53 @@ export class BatchSpanProcessor {
         }
       }
     })();
-    this.activeDrain = run.finally(() => {
-      if (this.activeDrain === run) {
+    const tracked = run.finally(() => {
+      if (this.activeDrain === tracked) {
         this.activeDrain = undefined;
       }
     });
-    return this.activeDrain;
+    this.activeDrain = tracked;
+    return tracked;
   }
 
   async flush(timeoutMs = 10_000): Promise<void> {
     const deadlineMs = Date.now() + Math.max(0, timeoutMs);
-    const drain = this.triggerDrain(deadlineMs);
     if (timeoutMs <= 0) {
-      return drain;
+      await this.triggerDrain(deadlineMs);
+      return;
     }
-    await Promise.race([
-      drain,
-      new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, timeoutMs);
-        if (typeof (t as { unref?: () => void }).unref === "function") {
-          (t as { unref: () => void }).unref();
-        }
-      }),
-    ]);
+    let attemptedOwnDrain = false;
+    while (!this.aborted) {
+      const rem = deadlineMs - Date.now();
+      if (rem <= 0) {
+        break;
+      }
+      const hadActive = Boolean(this.activeDrain);
+      if (!hadActive && this.queue.length === 0 && !this.pendingBatch) {
+        break;
+      }
+      if (!hadActive && attemptedOwnDrain && this.pendingBatch) {
+        // Outage retained pendingBatch on our own drain; avoid spinning until deadline.
+        break;
+      }
+      const drain = hadActive ? this.activeDrain! : this.triggerDrain(deadlineMs);
+      if (!hadActive) {
+        attemptedOwnDrain = true;
+      }
+      let timerId: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        drain,
+        new Promise<void>((resolve) => {
+          timerId = setTimeout(resolve, rem);
+        }),
+      ]);
+      if (timerId !== undefined) {
+        clearTimeout(timerId);
+      }
+      if (!hadActive && !this.activeDrain && this.queue.length === 0 && !this.pendingBatch) {
+        break;
+      }
+    }
   }
 
   async close(timeoutMs = 10_000): Promise<void> {
@@ -1107,31 +1194,60 @@ export class BatchSpanProcessor {
     }
     const totalMs = Math.max(0, timeoutMs);
     const deadlineMs = Date.now() + totalMs;
-    const drain = this.triggerDrain(deadlineMs);
     if (totalMs === 0) {
+      this.aborted = true;
       this.activeAbort?.abort();
+      if (this.activeDrain) {
+        await this.activeDrain;
+      }
     } else {
-      const graceMs = Math.max(10, Math.floor(totalMs * 0.7));
-      let finished = false;
-      const marked = drain.then(() => {
-        finished = true;
-      });
-      await Promise.race([
-        marked,
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, graceMs);
-          if (typeof (t as { unref?: () => void }).unref === "function") {
-            (t as { unref: () => void }).unref();
+      const graceEndMs = Date.now() + Math.max(10, Math.floor(totalMs * 0.7));
+      while (!this.aborted) {
+        const remGrace = graceEndMs - Date.now();
+        if (remGrace <= 0) {
+          this.aborted = true;
+          this.activeAbort?.abort();
+          if (this.activeDrain) {
+            await this.activeDrain;
           }
-        }),
-      ]);
-      if (!finished) {
-        this.activeAbort?.abort();
+          break;
+        }
+        const hadActive = Boolean(this.activeDrain);
+        if (!hadActive && this.queue.length === 0 && !this.pendingBatch) {
+          break;
+        }
+        const drain = hadActive ? this.activeDrain! : this.triggerDrain(deadlineMs, false, true);
+        let finished = false;
+        const marked = drain.then(() => {
+          finished = true;
+        });
+        let timerId: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          marked,
+          new Promise<void>((resolve) => {
+            timerId = setTimeout(resolve, remGrace);
+          }),
+        ]);
+        if (timerId !== undefined) {
+          clearTimeout(timerId);
+        }
+        if (!finished) {
+          this.aborted = true;
+          this.activeAbort?.abort();
+          await drain;
+          break;
+        }
       }
     }
-    await drain;
+    const leftover: SpanPayload[] = [];
+    if (this.pendingBatch) {
+      leftover.push(...this.pendingBatch.items.map((e) => e.span));
+      this.pendingBatch = undefined;
+    }
     if (this.queue.length > 0) {
-      const leftover = this.queue.splice(0, this.queue.length);
+      leftover.push(...this.queue.splice(0, this.queue.length).map((e) => e.span));
+    }
+    if (leftover.length > 0) {
       const err = new Error("TrajectDB BatchSpanProcessor closed with unsent spans");
       this.failedSpans += leftover.length;
       this.notifyExportError(leftover, err);
@@ -1162,9 +1278,9 @@ export class TrajectClient {
       this.httpsAgent = new https.Agent({
         keepAlive: true,
         maxSockets: 16,
-        ca: opts.caCertPath ? fs.readFileSync(opts.caCertPath) : undefined,
-        cert: opts.clientCertPath ? fs.readFileSync(opts.clientCertPath) : undefined,
-        key: opts.clientKeyPath ? fs.readFileSync(opts.clientKeyPath) : undefined,
+        ca: opts.caCertPem ?? (opts.caCertPath ? fs.readFileSync(opts.caCertPath) : undefined),
+        cert: opts.clientCertPem ?? (opts.clientCertPath ? fs.readFileSync(opts.clientCertPath) : undefined),
+        key: opts.clientKeyPem ?? (opts.clientKeyPath ? fs.readFileSync(opts.clientKeyPath) : undefined),
         rejectUnauthorized: opts.rejectUnauthorized ?? true,
       });
     } else {
@@ -1197,9 +1313,33 @@ export class TrajectClient {
     return this.batchProcessor.enqueue(span);
   }
 
+  /** @internal */
+  get _maxRetries(): number {
+    return this.maxRetries;
+  }
+
+  /** @internal */
+  get _backoffBaseMs(): number {
+    return this.backoffBaseMs;
+  }
+
+  /** @internal */
+  get _backoffMaxMs(): number {
+    return this.backoffMaxMs;
+  }
+
+  /**
+   * Close the client. When `batchExport: true` is enabled, initiates a bounded
+   * flush of queued spans and destroys HTTP agents after the flush finishes.
+   * Prefer `await client.closeAsync()` when you want to await flush completion.
+   */
   close(): void {
     if (this.batchProcessor) {
-      void this.batchProcessor.shutdown(0);
+      void this.batchProcessor.shutdown(10_000).finally(() => {
+        this.httpAgent?.destroy();
+        this.httpsAgent?.destroy();
+      });
+      return;
     }
     this.httpAgent?.destroy();
     this.httpsAgent?.destroy();
@@ -1216,13 +1356,28 @@ export class TrajectClient {
   /** @internal */
   async _ingestSpansInternal(
     spans: SpanPayload[],
-    opts: { signal?: AbortSignal; timeoutMs?: number } = {}
+    opts: { idempotencyKey?: string; signal?: AbortSignal; timeoutMs?: number } = {}
   ): Promise<Record<string, unknown>> {
     const normalized = spans.map(normalizeSpanPayload);
     const r = await this.requestRaw(
       "POST",
       "/api/v1/spans/batch",
       { spans: normalized },
+      "application/json",
+      opts
+    );
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
+  }
+
+  /** @internal */
+  async _ingestSpansRawInternal(
+    rawJson: string,
+    opts: { idempotencyKey?: string; signal?: AbortSignal; timeoutMs?: number } = {}
+  ): Promise<Record<string, unknown>> {
+    const r = await this.requestRaw(
+      "POST",
+      "/api/v1/spans/batch",
+      rawJson,
       "application/json",
       opts
     );
@@ -1304,9 +1459,12 @@ export class TrajectClient {
           if (idempotencyKey) {
             headers["Idempotency-Key"] = idempotencyKey;
           }
+          const rawHost = this.url.hostname;
+          const cleanHost =
+            rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
           const reqOpts: https.RequestOptions = {
             protocol: this.url.protocol,
-            hostname: this.url.hostname,
+            hostname: cleanHost,
             port: this.url.port || (this.url.protocol === "https:" ? 443 : 80),
             path: targetPath,
             method: upperMethod,
@@ -1418,8 +1576,16 @@ export class TrajectClient {
           if (keptGoing) continue;
         }
 
-        if (res.status >= 400) {
-          const bodyStr = res.data.toString("utf8");
+        if (res.status < 200 || res.status >= 300) {
+          let bodyStr = res.data.toString("utf8");
+          if (res.status >= 300 && res.status < 400) {
+            const locRaw = res.headers["location"];
+            const loc = Array.isArray(locRaw) ? locRaw[0] : locRaw;
+            if (loc) {
+              const prefix = `Unexpected HTTP ${res.status} redirect to ${loc}`;
+              bodyStr = bodyStr ? `${prefix}: ${bodyStr}` : prefix;
+            }
+          }
           if (RETRYABLE_STATUS.has(res.status) && outcomeAmbiguous && idempotencyKey) {
             throw new AmbiguousWriteError(
               `TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
@@ -1472,7 +1638,10 @@ export class TrajectClient {
     return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
-  async ingestSpan(span: SpanPayload): Promise<Record<string, unknown>> {
+  async ingestSpan(
+    span: SpanPayload,
+    opts?: RequestWriteOptions
+  ): Promise<Record<string, unknown>> {
     const nowNs = BigInt(Date.now()) * 1_000_000n;
     const enriched = normalizeSpanPayload({
       span_id: newSpanId(),
@@ -1481,38 +1650,98 @@ export class TrajectClient {
       status: "OK",
       ...span,
     });
-    const r = await this.requestRaw("POST", "/api/v1/spans", enriched);
+    const r = await this.requestRaw(
+      "POST",
+      "/api/v1/spans",
+      enriched,
+      undefined,
+      opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined
+    );
     return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
-  async ingestSpans(spans: SpanPayload[]): Promise<Record<string, unknown>> {
+  async ingestSpans(
+    spans: SpanPayload[],
+    opts?: RequestWriteOptions
+  ): Promise<Record<string, unknown>> {
     const normalized = spans.map(normalizeSpanPayload);
-    const r = await this.requestRaw("POST", "/api/v1/spans/batch", { spans: normalized });
+    const r = await this.requestRaw(
+      "POST",
+      "/api/v1/spans/batch",
+      { spans: normalized },
+      undefined,
+      opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined
+    );
     return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
-  async ingestOtlpJson(otlp: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const r = await this.requestRaw("POST", "/v1/traces", otlp);
+  async ingestOtlpJson(
+    otlp: Record<string, unknown>,
+    opts?: RequestWriteOptions
+  ): Promise<Record<string, unknown>> {
+    const r = await this.requestRaw(
+      "POST",
+      "/v1/traces",
+      otlp,
+      undefined,
+      opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined
+    );
     return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
-  async logVoiceSession(session: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const r = await this.requestRaw("POST", "/api/v1/voice/sessions", session);
+  async logVoiceSession(
+    session: Record<string, unknown>,
+    opts?: RequestWriteOptions
+  ): Promise<Record<string, unknown>> {
+    const r = await this.requestRaw(
+      "POST",
+      "/api/v1/voice/sessions",
+      session,
+      undefined,
+      opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined
+    );
     return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
-  async logVoiceTurn(turn: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const r = await this.requestRaw("POST", "/api/v1/voice/turns", turn);
+  async logVoiceTurn(
+    turn: Record<string, unknown>,
+    opts?: RequestWriteOptions
+  ): Promise<Record<string, unknown>> {
+    const r = await this.requestRaw(
+      "POST",
+      "/api/v1/voice/turns",
+      turn,
+      undefined,
+      opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined
+    );
     return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
-  async logSensorFrame(frame: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const r = await this.requestRaw("POST", "/api/v1/robotics/frames", frame);
+  async logSensorFrame(
+    frame: Record<string, unknown>,
+    opts?: RequestWriteOptions
+  ): Promise<Record<string, unknown>> {
+    const r = await this.requestRaw(
+      "POST",
+      "/api/v1/robotics/frames",
+      frame,
+      undefined,
+      opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined
+    );
     return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
-  async query<Row = Record<string, unknown>>(sql: string): Promise<QueryResponse<Row>> {
-    const r = await this.requestRaw("POST", "/api/v1/query", { query: sql });
+  async query<Row = Record<string, unknown>>(
+    sql: string,
+    opts?: RequestWriteOptions
+  ): Promise<QueryResponse<Row>> {
+    const r = await this.requestRaw(
+      "POST",
+      "/api/v1/query",
+      { query: sql },
+      undefined,
+      opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined
+    );
     return parseJsonLossless(r.data.toString("utf8")) as QueryResponse<Row>;
   }
 
@@ -1524,7 +1753,19 @@ export class TrajectClient {
   async exportParquet(sql: string, outPath?: string): Promise<Buffer> {
     const r = await this.requestRaw("POST", "/api/v1/export/parquet", { sql });
     if (outPath) {
-      fs.writeFileSync(outPath, r.data);
+      const dir = path.dirname(outPath);
+      const tmpPath = path.join(dir, `.${path.basename(outPath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+      try {
+        fs.writeFileSync(tmpPath, r.data);
+        fs.renameSync(tmpPath, outPath);
+      } catch (err) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup errors
+        }
+        throw err;
+      }
     }
     return r.data;
   }

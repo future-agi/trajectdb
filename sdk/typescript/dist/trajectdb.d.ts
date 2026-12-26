@@ -26,6 +26,9 @@ export interface TrajectClientOptions {
     caCertPath?: string;
     clientCertPath?: string;
     clientKeyPath?: string;
+    caCertPem?: string | Buffer;
+    clientCertPem?: string | Buffer;
+    clientKeyPem?: string | Buffer;
     rejectUnauthorized?: boolean;
     batchExport?: boolean;
     batchSize?: number;
@@ -33,6 +36,9 @@ export interface TrajectClientOptions {
     maxQueueSize?: number;
     onDrop?: (span: SpanPayload) => void;
     onExportError?: (batch: SpanPayload[], error: unknown) => void;
+}
+export interface RequestWriteOptions {
+    idempotencyKey?: string;
 }
 export interface SpanPayload {
     trace_id: string;
@@ -406,10 +412,14 @@ export declare class BatchSpanProcessor {
     private readonly onDrop?;
     private readonly onExportError?;
     private readonly queue;
+    private pendingBatch?;
+    private outageAttempt;
+    private outageUntilMs;
     private timer?;
     private activeDrain?;
     private activeAbort?;
     private closed;
+    private aborted;
     exportedSpans: number;
     droppedSpans: number;
     failedSpans: number;
@@ -439,22 +449,40 @@ export declare class TrajectClient {
     get failedSpans(): number;
     get droppedSpans(): number;
     enqueueSpan(span: SpanPayload): boolean;
+    /** @internal */
+    get _maxRetries(): number;
+    /** @internal */
+    get _backoffBaseMs(): number;
+    /** @internal */
+    get _backoffMaxMs(): number;
+    /**
+     * Close the client. When `batchExport: true` is enabled, initiates a bounded
+     * flush of queued spans and destroys HTTP agents after the flush finishes.
+     * Prefer `await client.closeAsync()` when you want to await flush completion.
+     */
     close(): void;
     closeAsync(timeoutMs?: number): Promise<void>;
     /** @internal */
     _ingestSpansInternal(spans: SpanPayload[], opts?: {
+        idempotencyKey?: string;
+        signal?: AbortSignal;
+        timeoutMs?: number;
+    }): Promise<Record<string, unknown>>;
+    /** @internal */
+    _ingestSpansRawInternal(rawJson: string, opts?: {
+        idempotencyKey?: string;
         signal?: AbortSignal;
         timeoutMs?: number;
     }): Promise<Record<string, unknown>>;
     private requestRaw;
     health(): Promise<Record<string, unknown>>;
-    ingestSpan(span: SpanPayload): Promise<Record<string, unknown>>;
-    ingestSpans(spans: SpanPayload[]): Promise<Record<string, unknown>>;
-    ingestOtlpJson(otlp: Record<string, unknown>): Promise<Record<string, unknown>>;
-    logVoiceSession(session: Record<string, unknown>): Promise<Record<string, unknown>>;
-    logVoiceTurn(turn: Record<string, unknown>): Promise<Record<string, unknown>>;
-    logSensorFrame(frame: Record<string, unknown>): Promise<Record<string, unknown>>;
-    query<Row = Record<string, unknown>>(sql: string): Promise<QueryResponse<Row>>;
+    ingestSpan(span: SpanPayload, opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    ingestSpans(spans: SpanPayload[], opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    ingestOtlpJson(otlp: Record<string, unknown>, opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    logVoiceSession(session: Record<string, unknown>, opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    logVoiceTurn(turn: Record<string, unknown>, opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    logSensorFrame(frame: Record<string, unknown>, opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    query<Row = Record<string, unknown>>(sql: string, opts?: RequestWriteOptions): Promise<QueryResponse<Row>>;
     queryArrowIpc(sql: string): Promise<Buffer>;
     exportParquet(sql: string, outPath?: string): Promise<Buffer>;
     flush(): Promise<Record<string, unknown>>;

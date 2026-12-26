@@ -301,7 +301,16 @@ async function idbWrite(key, bytes) {
   const idb = await openPlaygroundIdb();
   try {
     await new Promise((resolve, reject) => {
-      const tx = idb.transaction(IDB_STORE, "readwrite");
+      let tx;
+      try {
+        tx = idb.transaction(IDB_STORE, "readwrite", { durability: "strict" });
+      } catch (err) {
+        if (err instanceof TypeError) {
+          tx = idb.transaction(IDB_STORE, "readwrite");
+        } else {
+          throw err;
+        }
+      }
       if (bytes === null) {
         tx.objectStore(IDB_STORE).delete(key);
       } else {

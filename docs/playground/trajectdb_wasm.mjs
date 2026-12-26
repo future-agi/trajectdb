@@ -53,6 +53,158 @@ export class OpfsLockError extends Error {
 }
 
 /**
+ * Error thrown when an IndexedDB database/key is already open by another handle or tab/worker,
+ * or when a concurrent external write modified the stored snapshot before saveToIndexedDb().
+ */
+export class IndexedDbLockError extends Error {
+  constructor(target, message, { code = "IDB_LOCK_HELD", cause = undefined } = {}) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "IndexedDbLockError";
+    this.code = code;
+    this.target = target;
+  }
+}
+
+const _activeIdbLocks = new Map();
+const _pendingIdbWebLockReleases = new Map();
+
+function validateOpenOptions(methodName, options, { allowAutoFlush = false } = {}) {
+  if (options === undefined || options === null) {
+    return;
+  }
+  if (typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError(`${methodName}() options must be a plain object`);
+  }
+  const allowed = allowAutoFlush
+    ? new Set(["encryptionKeyHex", "autoFlushOnWrite", "autoFlushOnPageHide", "onFlushError"])
+    : new Set(["encryptionKeyHex"]);
+  for (const key of Object.keys(options)) {
+    if (!allowed.has(key)) {
+      if (!allowAutoFlush && (key === "autoFlushOnWrite" || key === "autoFlushOnPageHide" || key === "onFlushError")) {
+        throw new TypeError(
+          `${methodName}() does not support '${key}'; use openFromOpfsWithWal() for automatic OPFS WAL flushing.`
+        );
+      }
+      const hint = /encrypt|key/i.test(key) ? " Did you mean 'encryptionKeyHex'?" : "";
+      throw new TypeError(`${methodName}() received unsupported option '${key}'.${hint}`);
+    }
+  }
+}
+
+async function acquireIdbLock(dbName, key) {
+  const target = `${dbName}:${key}`;
+  if (_activeIdbLocks.has(target)) {
+    throw new IndexedDbLockError(
+      target,
+      `IndexedDB database '${target}' is already open by another handle in this page or worker; close the existing handle before opening it again.`
+    );
+  }
+  const token = Symbol(target);
+  _activeIdbLocks.set(target, token);
+
+  let releaseWebLock = null;
+  let webLockDone = null;
+  const lockName = `trajectdb:idb:${target}`;
+
+  try {
+    const pendingRelease = _pendingIdbWebLockReleases.get(target);
+    if (pendingRelease) {
+      await pendingRelease;
+    }
+
+    const locksApi = globalThis.navigator && globalThis.navigator.locks;
+    if (locksApi && typeof locksApi.request === "function") {
+      const acquired = await new Promise((resolve, reject) => {
+        let settled = false;
+        let reqPromise;
+        try {
+          reqPromise = locksApi.request(
+            lockName,
+            { mode: "exclusive", ifAvailable: true },
+            (lock) => {
+              if (!lock) {
+                if (!settled) {
+                  settled = true;
+                  resolve(false);
+                }
+                return;
+              }
+              return new Promise((release) => {
+                releaseWebLock = release;
+                if (!settled) {
+                  settled = true;
+                  resolve(true);
+                }
+              });
+            }
+          );
+        } catch (syncErr) {
+          if (!settled) {
+            settled = true;
+            reject(syncErr);
+          }
+          return;
+        }
+        if (reqPromise && typeof reqPromise.then === "function") {
+          webLockDone = reqPromise.then(
+            () => {},
+            () => {}
+          );
+          reqPromise.catch((err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+        }
+      });
+
+      if (!acquired) {
+        throw new IndexedDbLockError(
+          target,
+          `IndexedDB database '${target}' is already open in another tab or worker (exclusive Web Lock '${lockName}' is held); close the other handle before opening it here.`
+        );
+      }
+    }
+  } catch (err) {
+    if (_activeIdbLocks.get(target) === token) {
+      _activeIdbLocks.delete(target);
+    }
+    if (releaseWebLock) {
+      const fn = releaseWebLock;
+      releaseWebLock = null;
+      fn();
+    }
+    throw err;
+  }
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (_activeIdbLocks.get(target) === token) {
+      _activeIdbLocks.delete(target);
+    }
+    if (releaseWebLock) {
+      const fn = releaseWebLock;
+      releaseWebLock = null;
+      if (webLockDone) {
+        const donePromise = webLockDone;
+        _pendingIdbWebLockReleases.set(target, donePromise);
+        donePromise.finally(() => {
+          if (_pendingIdbWebLockReleases.get(target) === donePromise) {
+            _pendingIdbWebLockReleases.delete(target);
+          }
+        });
+      }
+      fn();
+    }
+  };
+
+  return { target, dbName, key, release };
+}
+
+/**
  * Error thrown when `saveWalToOpfs()` is called after `checkpoint()` before `saveToOpfs()`
  * has persisted a matching snapshot for the current checkpoint generation.
  */
@@ -515,10 +667,27 @@ export class TrajectEdgeWasm {
   }
 
   /** Open a new empty in-memory local-AI database. */
-  open() {
+  open(options = undefined) {
+    if (arguments.length > 1) {
+      throw new TypeError("open() accepts at most one options argument ({ encryptionKeyHex })");
+    }
+    validateOpenOptions("open", options, { allowAutoFlush: false });
     const handle = this._normPtr(this._exports.traject_edge_open());
     if (!handle) throw new Error(this._lastError());
-    return new TrajectEdgeInstance(this, handle);
+    const db = new TrajectEdgeInstance(this, handle);
+    if (
+      options != null &&
+      options.encryptionKeyHex !== undefined &&
+      options.encryptionKeyHex !== null
+    ) {
+      try {
+        db.setEncryptionKeyHex(options.encryptionKeyHex);
+      } catch (keyErr) {
+        db.close();
+        throw keyErr;
+      }
+    }
+    return db;
   }
 
   /**
@@ -526,6 +695,7 @@ export class TrajectEdgeWasm {
    * `.tedge` Uint8Array snapshot (e.g. from IndexedDB or OPFS).
    */
   openBytes(snapshotBytes, options = {}) {
+    validateOpenOptions("openBytes", options, { allowAutoFlush: false });
     const u8 = snapshotBytes instanceof Uint8Array ? snapshotBytes : new Uint8Array(snapshotBytes);
     const hasKeyOpt =
       options != null &&
@@ -574,7 +744,15 @@ export class TrajectEdgeWasm {
   }
 
   async _openFromOpfsInternal(filename, options, withWal) {
+    validateOpenOptions(withWal ? "openFromOpfsWithWal" : "openFromOpfs", options, {
+      allowAutoFlush: Boolean(withWal),
+    });
     const normName = normalizeOpfsFilename(filename);
+    while (_pendingOpfsWalFlushes.has(normName)) {
+      const pendingWalFlush = _pendingOpfsWalFlushes.get(normName);
+      if (!pendingWalFlush) break;
+      await pendingWalFlush;
+    }
     const lock = await acquireOpfsLock(normName);
     let db = null;
     try {
@@ -604,10 +782,14 @@ export class TrajectEdgeWasm {
         return fresh;
       };
 
+      const snapOpts =
+        options != null && options.encryptionKeyHex !== undefined
+          ? { encryptionKeyHex: options.encryptionKeyHex }
+          : {};
       const tryOpenPrev = (primaryReason, primaryErr = undefined) => {
         if (prevBuf && isValidSnapshotHeader(prevBuf)) {
           try {
-            return this.openBytes(prevBuf, options);
+            return this.openBytes(prevBuf, snapOpts);
           } catch {
             // Fall through and throw corruption error below.
           }
@@ -632,7 +814,7 @@ export class TrajectEdgeWasm {
         db = tryOpenPrev(`corrupt or truncated (${snapBuf.length} bytes, invalid header)`);
       } else {
         try {
-          db = this.openBytes(snapBuf, options);
+          db = this.openBytes(snapBuf, snapOpts);
         } catch (openErr) {
           const msg = openErr && openErr.message ? String(openErr.message) : "";
           if (NON_FALLBACK_SNAPSHOT_RE.test(msg) || !CORRUPT_SNAPSHOT_RE.test(msg)) {
@@ -658,6 +840,7 @@ export class TrajectEdgeWasm {
         _activeOpfsWalOwners.set(normName, db);
         db._opfsWalFilename = normName;
         db._autoFlushOnWrite = options?.autoFlushOnWrite !== false;
+        db._onFlushError = typeof options?.onFlushError === "function" ? options.onFlushError : null;
         try {
           db._lastSavedWalBytes = new Uint8Array(db.exportWalBytes());
         } catch (_) {
@@ -734,26 +917,34 @@ export class TrajectEdgeWasm {
     return this._openFromOpfsInternal(filename, options, true);
   }
 
-  /** Load a `.tedge` snapshot from Browser IndexedDB, or open fresh if missing. */
+  /**
+   * Load a `.tedge` snapshot from Browser IndexedDB, or open fresh if missing.
+   * Acquires an exclusive in-page and Web Lock for `(dbName, key)` until `close()` / `free()` is called
+   * and records the stored snapshot fingerprint so concurrent overwrites are rejected.
+   */
   async openFromIndexedDb(dbName = "trajectdb_edge", key = "default", options = {}) {
-    const bytes = await idbGet(dbName, key);
-    if (bytes && bytes.length > 0) {
-      return this.openBytes(bytes, options);
-    }
-    const db = this.open();
-    if (
-      options != null &&
-      options.encryptionKeyHex !== undefined &&
-      options.encryptionKeyHex !== null
-    ) {
-      try {
-        db.setEncryptionKeyHex(options.encryptionKeyHex);
-      } catch (keyErr) {
-        db.close();
-        throw keyErr;
+    validateOpenOptions("openFromIndexedDb", options, { allowAutoFlush: false });
+    const idbLock = await acquireIdbLock(dbName, key);
+    let db = null;
+    try {
+      const bytes = await idbGet(dbName, key);
+      const storedBytes = bytes ? (bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)) : null;
+      const expectedFp = fingerprintBytes(storedBytes);
+      if (storedBytes && storedBytes.length > 0) {
+        db = this.openBytes(storedBytes, options);
+      } else {
+        db = this.open(options);
       }
+      db._attachIdbLock(idbLock, expectedFp);
+      return db;
+    } catch (err) {
+      if (db) {
+        db.close();
+      } else {
+        idbLock.release();
+      }
+      throw err;
     }
-    return db;
   }
 }
 
@@ -774,10 +965,55 @@ export class TrajectEdgeInstance {
     this._handle = handle;
     this._opfsLock = null;
     this._opfsFilename = null;
+    this._opfsWriteInFlight = 0;
     this._opfsExpectedSnapFp = undefined;
     this._opfsExpectedWalFp = undefined;
     this._opfsCheckpointPending = false;
     this._opfsCheckpointSavedFiles = new Set();
+    this._idbLock = null;
+    this._idbTarget = null;
+    this._idbExpectedFp = undefined;
+    this._lastFlushError = null;
+    this._onFlushError = null;
+  }
+
+  get lastFlushError() {
+    return this._lastFlushError;
+  }
+
+  _recordFlushError(err) {
+    this._lastFlushError = err;
+    if (typeof this._onFlushError === "function") {
+      try {
+        this._onFlushError(err);
+      } catch (_) {}
+    }
+  }
+
+  _attachIdbLock(lock, expectedFp) {
+    this._releaseIdbLock();
+    this._idbLock = lock;
+    this._idbTarget = lock.target;
+    this._idbExpectedFp = expectedFp;
+    if (_opfsLockFinalizer) {
+      _opfsLockFinalizer.register(this, lock.release, lock);
+    }
+  }
+
+  _releaseIdbLock() {
+    if (this._idbLock) {
+      const lock = this._idbLock;
+      this._idbLock = null;
+      this._idbTarget = null;
+      if (_opfsLockFinalizer) {
+        try {
+          _opfsLockFinalizer.unregister(lock);
+        } catch {
+          // Ignore unregistration errors.
+        }
+      }
+      lock.release();
+    }
   }
 
   _attachOpfsLock(lock, snapFp) {
@@ -1021,6 +1257,14 @@ export class TrajectEdgeInstance {
       this._opfsCheckpointSavedFiles.add(normName);
       if (!this._opfsFilename || this._opfsFilename === normName) {
         this._opfsCheckpointPending = false;
+        if (this._handle && this._opfsWalFilename === normName && this._autoFlushOnWrite) {
+          try {
+            const walNow = this.exportWalBytes();
+            if (walNow && walNow.length > 0 && !this._walBytesMatchLastSaved(walNow)) {
+              this._scheduleOpfsWalAutoFlush();
+            }
+          } catch (_) {}
+        }
       }
       return bytes.length;
     } finally {
@@ -1031,9 +1275,24 @@ export class TrajectEdgeInstance {
   }
 
   async saveToIndexedDb(dbName = "trajectdb_edge", key = "default") {
-    const bytes = this.saveBytes();
-    await idbPut(dbName, key, bytes);
-    return bytes.length;
+    const target = `${dbName}:${key}`;
+    const transientLock = this._idbTarget === target ? null : await acquireIdbLock(dbName, key);
+    try {
+      const bytes = this.saveBytes();
+      const enforceExpectedFp = this._idbTarget === target && this._idbExpectedFp !== undefined;
+      await idbPut(dbName, key, bytes, {
+        expectedFp: enforceExpectedFp ? this._idbExpectedFp : undefined,
+        enforceExpectedFp,
+      });
+      if (this._idbTarget === target) {
+        this._idbExpectedFp = fingerprintBytes(bytes);
+      }
+      return bytes.length;
+    } finally {
+      if (transientLock) {
+        transientLock.release();
+      }
+    }
   }
 
   ingestSpan(span) {
@@ -1764,22 +2023,29 @@ export class TrajectEdgeInstance {
     }
     const snapshot = new Uint8Array(walBytes);
     const chain = this._opfsWriteChain || Promise.resolve();
+    this._opfsWriteInFlight += 1;
     const next = chain.then(async () => {
-      if (
-        _activeOpfsWalOwners.get(filename) !== this ||
-        this._opfsCheckpointPending ||
-        this._walBytesMatchLastSaved(snapshot)
-      ) {
-        return 0;
+      try {
+        if (
+          _activeOpfsWalOwners.get(filename) !== this ||
+          this._opfsCheckpointPending ||
+          this._walBytesMatchLastSaved(snapshot)
+        ) {
+          return 0;
+        }
+        const written = await this._writeWalBytesToOpfs(filename, snapshot, this._opfsExpectedWalFp);
+        this._opfsExpectedWalFp = fingerprintBytes(snapshot);
+        if (this._opfsWalFilename === filename) {
+          this._lastSavedWalBytes = snapshot;
+        }
+        return written;
+      } finally {
+        this._opfsWriteInFlight = Math.max(0, this._opfsWriteInFlight - 1);
       }
-      const written = await this._writeWalBytesToOpfs(filename, snapshot, this._opfsExpectedWalFp);
-      this._opfsExpectedWalFp = fingerprintBytes(snapshot);
-      if (this._opfsWalFilename === filename) {
-        this._lastSavedWalBytes = snapshot;
-      }
-      return written;
     });
-    this._opfsWriteChain = next.catch(() => {});
+    this._opfsWriteChain = next.catch((err) => {
+      this._recordFlushError(err);
+    });
     return this._opfsWriteChain;
   }
 
@@ -1843,12 +2109,14 @@ export class TrajectEdgeInstance {
     return walBytes.length;
   }
 
-  close() {
+  _closeInternal({ rethrowFlushError = false } = {}) {
     const isOwner =
       Boolean(this._opfsWalFilename) &&
       _activeOpfsWalOwners.get(this._opfsWalFilename) === this;
     this._detachOpfsAutoFlush();
     const filename = this._opfsWalFilename;
+    const lockFilename = filename || this._opfsFilename;
+    let closeWritePromise = null;
     if (this._handle && filename) {
       const pendingCheckpoint = Boolean(this._opfsCheckpointPending);
       this._opfsWalFilename = null;
@@ -1857,37 +2125,93 @@ export class TrajectEdgeInstance {
           const walBytes = this.exportWalBytes();
           if (walBytes && walBytes.length > 0 && !this._walBytesMatchLastSaved(walBytes)) {
             const snapshot = new Uint8Array(walBytes);
+            const expectedFp = this._opfsExpectedWalFp;
             const chain = this._opfsWriteChain || Promise.resolve();
-            this._opfsWriteChain = chain
-              .then(async () => {
-                await this._writeWalBytesToOpfs(filename, snapshot, this._opfsExpectedWalFp);
+            this._opfsWriteInFlight += 1;
+            const rawFlush = chain.then(async () => {
+              try {
+                await this._writeWalBytesToOpfs(filename, snapshot, expectedFp);
                 this._opfsExpectedWalFp = fingerprintBytes(snapshot);
-              })
-              .catch(() => {});
+              } finally {
+                this._opfsWriteInFlight = Math.max(0, this._opfsWriteInFlight - 1);
+              }
+            });
+            closeWritePromise = rawFlush;
+            this._opfsWriteChain = rawFlush.catch((err) => {
+              this._recordFlushError(err);
+            });
           }
-        } catch (_) {}
-      }
-      if (this._opfsWriteChain) {
-        const prev = _pendingOpfsWalFlushes.get(filename);
-        const cur = this._opfsWriteChain;
-        const tracked = prev ? prev.then(() => cur, () => cur) : cur;
-        _pendingOpfsWalFlushes.set(filename, tracked);
-        tracked.finally(() => {
-          if (_pendingOpfsWalFlushes.get(filename) === tracked) {
-            _pendingOpfsWalFlushes.delete(filename);
+        } catch (err) {
+          this._recordFlushError(err);
+          if (rethrowFlushError) {
+            closeWritePromise = Promise.reject(err);
           }
-        });
+        }
       }
       this._lastSavedWalBytes = null;
     }
-    this._releaseOpfsLock();
+    const hasPendingOpfsWrite = Boolean(closeWritePromise) || this._opfsWriteInFlight > 0;
+    const pendingChain = closeWritePromise || this._opfsWriteChain;
+    let releaseDone = null;
+    if (hasPendingOpfsWrite && pendingChain && this._opfsLock) {
+      // Keep the cross-tab Web Lock held until the final WAL flush settles.
+      const opfsLock = this._opfsLock;
+      this._opfsLock = null;
+      this._opfsFilename = null;
+      const releaseOpfs = () => {
+        if (_opfsLockFinalizer) {
+          try {
+            _opfsLockFinalizer.unregister(opfsLock);
+          } catch {
+            // Ignore unregistration errors.
+          }
+        }
+        opfsLock.release();
+      };
+      releaseDone = pendingChain.then(releaseOpfs, releaseOpfs);
+    } else {
+      this._releaseOpfsLock();
+    }
+    const flushTracker = releaseDone || (hasPendingOpfsWrite ? this._opfsWriteChain : null);
+    if (lockFilename && flushTracker) {
+      const prev = _pendingOpfsWalFlushes.get(lockFilename);
+      const tracked = prev ? prev.then(() => flushTracker, () => flushTracker) : flushTracker;
+      _pendingOpfsWalFlushes.set(lockFilename, tracked);
+      tracked.finally(() => {
+        if (_pendingOpfsWalFlushes.get(lockFilename) === tracked) {
+          _pendingOpfsWalFlushes.delete(lockFilename);
+        }
+      });
+    }
+    this._releaseIdbLock();
     if (this._handle) {
       this._rt._exports.traject_edge_close(this._handle);
       this._handle = 0;
     }
+    if (!rethrowFlushError && closeWritePromise) {
+      // Prevent unhandled rejection on synchronous close(); error is recorded via _recordFlushError.
+      closeWritePromise.catch(() => {});
+    }
+    if (rethrowFlushError && closeWritePromise) {
+      const waitRelease = releaseDone || Promise.resolve();
+      return waitRelease.then(() => closeWritePromise);
+    }
+    return releaseDone || this._opfsWriteChain || Promise.resolve();
   }
 
-  /** Alias for `close()` that releases both WASM memory and any held OPFS lock. */
+  close() {
+    this._closeInternal({ rethrowFlushError: false });
+  }
+
+  /**
+   * Close the handle and await any pending OPFS WAL flush before releasing the lock.
+   * Rejects if the final OPFS WAL write fails.
+   */
+  async closeAsync() {
+    await this._closeInternal({ rethrowFlushError: true });
+  }
+
+  /** Alias for `close()` that releases both WASM memory and any held OPFS/IndexedDB lock. */
   free() {
     this.close();
   }
@@ -1925,15 +2249,51 @@ async function idbGet(dbName, key) {
   }
 }
 
-async function idbPut(dbName, key, bytes) {
+function openIdbReadWriteTx(db, storeName) {
+  try {
+    return db.transaction(storeName, "readwrite", { durability: "strict" });
+  } catch (err) {
+    if (err instanceof TypeError) {
+      return db.transaction(storeName, "readwrite");
+    }
+    throw err;
+  }
+}
+
+async function idbPut(dbName, key, bytes, { expectedFp = undefined, enforceExpectedFp = false } = {}) {
   const db = await openIdb(dbName);
   try {
     await new Promise((resolve, reject) => {
-      const tx = db.transaction("snapshots", "readwrite");
-      tx.objectStore("snapshots").put(bytes, key);
+      let conflictErr = null;
+      const tx = openIdbReadWriteTx(db, "snapshots");
+      const store = tx.objectStore("snapshots");
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
+      tx.onerror = () => reject(conflictErr || tx.error);
+      tx.onabort = () => reject(conflictErr || tx.error || new Error("IndexedDB transaction aborted"));
+      if (enforceExpectedFp) {
+        const getReq = store.get(key);
+        getReq.onsuccess = () => {
+          const cur = getReq.result || null;
+          const curBytes = cur ? (cur instanceof Uint8Array ? cur : new Uint8Array(cur)) : null;
+          if (fingerprintBytes(curBytes) !== expectedFp) {
+            conflictErr = new IndexedDbLockError(
+              `${dbName}:${key}`,
+              `IndexedDB snapshot '${dbName}:${key}' was modified concurrently since this handle opened or last saved it; refusing to overwrite newer state.`,
+              { code: "IDB_CONCURRENT_WRITE" }
+            );
+            try {
+              tx.abort();
+            } catch (_) {
+              reject(conflictErr);
+            }
+            return;
+          }
+          store.put(bytes, key);
+        };
+        getReq.onerror = () => reject(getReq.error);
+      } else {
+        store.put(bytes, key);
+      }
     });
   } finally {
     db.close();
