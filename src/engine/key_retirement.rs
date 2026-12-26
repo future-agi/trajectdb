@@ -1007,7 +1007,7 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            match db.config.resolved_key_ring().filter(KeyRing::has_master_key) {
+            match self.unlocked_keyring_for(&db)? {
                 Some(kr) => {
                     if self.custom_tables.key_ring_clone().is_none() {
                         self.custom_tables.set_key_ring(Some(kr.clone()));
@@ -1541,6 +1541,119 @@ mod tests {
                 rec_b.destroyed_key_fingerprint_blake3
             );
         }
+
+        // 5. Locked master KeyRing fails closed with PermissionDenied instead of skipping.
+        {
+            let ring = KeyRing::new(1, master);
+            let mut cfg = DbConfig::new(root.join("locked_master"));
+            cfg.key_ring = Some(ring.clone());
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE ENCRYPTION KEY k_active").unwrap();
+            ring.lock_and_zeroize().unwrap();
+            let err = db
+                .apply_snapshot_shredded_keys(std::slice::from_ref(&rec_a))
+                .expect_err("locked master KeyRing must fail closed");
+            assert!(
+                matches!(err, DbError::PermissionDenied(_)),
+                "expected PermissionDenied for locked master KeyRing, got {err:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Direct `apply_snapshot_shredded_keys` call (no prior snapshot schema-extension bump) raises
+    /// `data_generation` and clears `query_cache` BEFORE writing audit records, so a cached SELECT
+    /// is never answered when the audit write fails.
+    #[test]
+    fn apply_snapshot_shredded_keys_invalidates_query_cache_before_audit_failure() {
+        let fault_path = |db: &TrajectDb| {
+            crate::security::enterprise::audit_anchor_paths(&db.audit_logger().path())
+                .1
+                .with_extension("json.tmp")
+        };
+        let master = crate::crypto::aead::derive_key_from_secret("snap-shred-cache-audit-fail");
+        let root = std::env::temp_dir().join(SpanId::new_random().to_hex());
+
+        let rec_k = {
+            let mut cfg = DbConfig::new(root.join("src"));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE ENCRYPTION KEY k").unwrap();
+            db.query(
+                "CREATE TABLE customers (id Int64, name String ENCRYPTED WITH KEY k) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO customers VALUES (1, 'Ada'), (2, 'Bob')")
+                .unwrap();
+            db.query("SHRED ENCRYPTION KEY k").unwrap();
+            db.finished_shredded_key_records()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.key_name == "k")
+                .unwrap()
+        };
+
+        let mut cfg = DbConfig::new(root.join("dst"));
+        cfg.key_ring = Some(KeyRing::new(1, master));
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE ENCRYPTION KEY k").unwrap();
+        db.query(
+            "CREATE TABLE customers (id Int64, name String ENCRYPTED WITH KEY k) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO customers VALUES (1, 'Ada'), (2, 'Bob')")
+            .unwrap();
+
+        let q = "SELECT name FROM customers ORDER BY id";
+        let r1 = db.query(q).unwrap();
+        assert_eq!(
+            r1.rows,
+            vec![
+                vec![JsonValue::String("Ada".into())],
+                vec![JsonValue::String("Bob".into())],
+            ]
+        );
+        let hits_before = db.stats().unwrap().query_cache_hits;
+        let r2 = db.query(q).unwrap();
+        assert_eq!(r2.rows, r1.rows);
+        assert!(db.stats().unwrap().query_cache_hits > hits_before);
+
+        let gen_before = db.inner.read().unwrap().data_generation.load(Ordering::SeqCst);
+        assert!(!db.inner.read().unwrap().query_cache.lock().unwrap().is_empty());
+
+        let audit_path = db.audit_logger().path();
+        let orig_perms = fs::metadata(&audit_path).unwrap().permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        fs::set_permissions(&audit_path, ro_perms).unwrap();
+        let fault = fault_path(&db);
+        fs::create_dir_all(&fault).unwrap();
+
+        assert!(
+            db.apply_snapshot_shredded_keys(std::slice::from_ref(&rec_k))
+                .is_err(),
+            "audit failure must fail apply_snapshot_shredded_keys"
+        );
+        assert!(
+            db.inner.read().unwrap().data_generation.load(Ordering::SeqCst) > gen_before,
+            "data_generation must advance before audit write fails"
+        );
+        assert!(
+            db.inner.read().unwrap().query_cache.lock().unwrap().is_empty(),
+            "query_cache must be cleared before audit write fails"
+        );
+        assert!(
+            db.query(q).is_err(),
+            "cached SELECT name must fail after step (e) even when step (f) audit write failed"
+        );
+
+        fs::remove_dir(&fault).unwrap();
+        fs::set_permissions(&audit_path, orig_perms).unwrap();
+
+        db.apply_snapshot_shredded_keys(&[rec_k]).unwrap();
+        let proof = db.prove_erasure("k").unwrap();
+        assert_eq!(proof.affected_tables, vec!["customers".to_string()]);
 
         let _ = fs::remove_dir_all(&root);
     }

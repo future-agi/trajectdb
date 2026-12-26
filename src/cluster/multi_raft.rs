@@ -72513,8 +72513,109 @@ mod tests {
             );
         }
 
-        // 2. Follower holding `k` with a cached `SELECT name` whose audit write fails during
-        //    snapshot install: the install fails and the cached SELECT is no longer answered.
+        // 2a. Follower holding `k` with a cached `SELECT name` receiving a stream chunk with
+        //     `builtin_schema_extensions_json: None` and `custom_tables_chunk_json: None` so
+        //     nothing pre-bumps `data_generation` before `apply_snapshot_shredded_keys` runs:
+        //     audit write failure still leaves `data_generation` bumped, `query_cache` cleared,
+        //     and the cached `SELECT` rejected.
+        {
+            let leader_rec_k = db_leader
+                .finished_shredded_key_records()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.key_name == "k")
+                .unwrap();
+            let db = open_db("follower_audit_fail_no_prebump");
+            db.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k").unwrap();
+            db.query(
+                "CREATE TABLE customers (id Int64, name String ENCRYPTED WITH KEY k) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO customers VALUES (1, 'Ada'), (2, 'Bob')")
+                .unwrap();
+            let q = "SELECT name FROM customers ORDER BY id";
+            let r1 = db.query(q).unwrap();
+            let hits_before = db.stats().unwrap().query_cache_hits;
+            let r2 = db.query(q).unwrap();
+            assert_eq!(r2.rows, r1.rows);
+            assert!(
+                db.stats().unwrap().query_cache_hits > hits_before,
+                "second SELECT name must hit query_cache before snapshot install"
+            );
+            let gen_before = db.data_generation();
+
+            let follower = open_group("follower_audit_fail_no_prebump", 4, 1, db.clone());
+            let audit_path = db.audit_logger().path();
+            let orig_perms = fs::metadata(&audit_path).unwrap().permissions();
+            let mut ro_perms = orig_perms.clone();
+            ro_perms.set_readonly(true);
+            fs::set_permissions(&audit_path, ro_perms).unwrap();
+            let fault = fault_path(&db);
+            fs::create_dir_all(&fault).unwrap();
+
+            let chunk = SnapshotStreamChunk {
+                snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                shard_id: 0,
+                chunk_seq: 0,
+                total_chunks: 1,
+                applied_index: snap_idx,
+                fencing_term: term,
+                fencing_leader_id: 1,
+                spans: Vec::new(),
+                scores: Vec::new(),
+                custom_tables_json: None,
+                custom_tables_chunk_json: None,
+                keyed_tables_json: None,
+                builtin_schema_extensions_json: None,
+                databases_json: None,
+                mv_catalog_json: None,
+                dictionaries_json: None,
+                active_features: BTreeMap::new(),
+                catalog_part: None,
+                lww_tombstones: Vec::new(),
+                shredded_keys: Some(vec![leader_rec_k]),
+            };
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: snap_idx,
+                last_included_term: snap_term,
+                data: chunk.to_bytes_at_level(Some(LEVEL_RETIRED_KEY_MAINTENANCE)),
+            };
+            assert!(
+                follower
+                    .handle_install_snapshot_chunk(&req, 0, 1, true)
+                    .is_err(),
+                "shredded_keys-only snapshot install must fail when audit write fails"
+            );
+            assert!(
+                follower.runtime.lock().unwrap().snapshot_install_pending(),
+                "follower must stay in snapshot_install_pending while audit write fails"
+            );
+            assert!(
+                db.data_generation() > gen_before,
+                "step (e) must advance data_generation before step (f) audit write fails"
+            );
+            assert!(
+                db.query(q).is_err(),
+                "cached SELECT name must fail even without prior schema-extension bump"
+            );
+
+            fs::remove_dir(&fault).unwrap();
+            fs::set_permissions(&audit_path, orig_perms).unwrap();
+            let resp = follower
+                .handle_install_snapshot_chunk(&req, 0, 1, true)
+                .unwrap();
+            assert!(resp.success);
+            assert_eq!(
+                db.prove_erasure("k").unwrap().affected_tables,
+                vec!["customers".to_string()]
+            );
+        }
+
+        // 2b. Follower holding `k` with a cached `SELECT name` whose audit write fails during
+        //     full leader snapshot install: the install fails and the cached SELECT is no longer
+        //     answered.
         {
             let db = open_db("follower_audit_fail");
             db.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k").unwrap();
