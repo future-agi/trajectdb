@@ -17,7 +17,46 @@ use trajectdb::multimodal::{MediaAsset, MediaModality};
 use trajectdb::server::http::HttpRequest;
 use trajectdb::server::routes::handle_request;
 use trajectdb::storage::ivf_vector::{IvfBuildConfig, IvfQuantBits, IvfVectorItem};
-use trajectdb::storage::object_store::InMemoryObjectStore;
+use trajectdb::storage::object_store::{InMemoryObjectStore, LocalFsObjectStore, ObjectStore};
+
+struct FaultyColdStore {
+    inner: LocalFsObjectStore,
+    fail_reads: AtomicBool,
+}
+
+impl ObjectStore for FaultyColdStore {
+    fn put(&self, key: &str, data: &[u8]) -> trajectdb::Result<()> {
+        self.inner.put(key, data)
+    }
+    fn put_if_none_match(&self, key: &str, data: &[u8]) -> trajectdb::Result<bool> {
+        self.inner.put_if_none_match(key, data)
+    }
+    fn get(&self, key: &str) -> trajectdb::Result<Vec<u8>> {
+        if self.fail_reads.load(Ordering::Acquire) {
+            return Err(trajectdb::DbError::Storage(format!(
+                "injected read failure on {key}"
+            )));
+        }
+        self.inner.get(key)
+    }
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> trajectdb::Result<Vec<u8>> {
+        if self.fail_reads.load(Ordering::Acquire) {
+            return Err(trajectdb::DbError::Storage(format!(
+                "injected range failure on {key}"
+            )));
+        }
+        self.inner.get_range(key, start, end_inclusive)
+    }
+    fn exists(&self, key: &str) -> trajectdb::Result<bool> {
+        self.inner.exists(key)
+    }
+    fn delete(&self, key: &str) -> trajectdb::Result<()> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> trajectdb::Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
 use trajectdb::storage::vector::{DistanceMetric, embed_text_sketch};
 use trajectdb::storage::wal::{WalEntry, WalRecordType};
 use trajectdb::{DbConfig, TrajectDb};
@@ -6804,10 +6843,10 @@ fn vector_search_expands_past_100_offloaded_hits_and_answers_k_10000() {
         );
         assert_eq!(st, 200, "{txt}");
         let hits = hit_span_ids(&j);
-        assert!(
-            !hits.is_empty() && hits.len() <= 10_000,
-            "k=10000 search must return live hits within cap, got {}",
-            hits.len()
+        assert_eq!(
+            hits.len(),
+            9_999,
+            "k=10000 with 10,101 vectors (1 on tape) must return exactly 9,999 live hits"
         );
         assert!(
             !hits.contains(&s_taped.to_hex()),
@@ -7031,6 +7070,63 @@ fn vector_and_hybrid_search_verify_multimodal_records_and_hide_after_aux_purge()
         );
     }
 
+    // Also verify all 4 untagged records survive a flush + restart.
+    db.flush().unwrap();
+    drop(db);
+    let mut cfg_reopen = DbConfig::new(tmp.path());
+    cfg_reopen.auto_sketch_embeddings = true;
+    cfg_reopen.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg_reopen).unwrap();
+    let vec_traces = |v: &[f32], tenant: Option<&str>| -> Vec<String> {
+        let vec_json = JsonValue::Array(v.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+            .to_canonical_string();
+        let body = match tenant {
+            Some(t) => format!(r#"{{"vector":{vec_json},"k":10,"tenant_id":"{t}"}}"#),
+            None => format!(r#"{{"vector":{vec_json},"k":10}}"#),
+        };
+        let (st, txt, j) = post_json(&db, "/api/v1/vectors/search", &body);
+        assert_eq!(st, 200, "{txt}");
+        j.get("hits")
+            .and_then(|h| h.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|h| h.get("trace_id").and_then(|s| s.as_str()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let hybrid_traces = |q: &str| -> Vec<String> {
+        let (st, txt, j) = post_json(
+            &db,
+            "/api/v1/search/hybrid",
+            &format!(r#"{{"query":"{q}","limit":10}}"#),
+        );
+        assert_eq!(st, 200, "{txt}");
+        j.as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|h| h.get("trace_id").and_then(|s| s.as_str()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for (label, tid, sketch, tok) in [
+        ("voice", t_voice, voice_sketch.as_slice(), tok_voice),
+        ("media", t_media, media_sketch.as_slice(), tok_media),
+        ("action", t_action, action_sketch.as_slice(), tok_action),
+        ("chunk", t_chunk, chunk_sketch.as_slice(), tok_chunk),
+    ] {
+        let tid_hex = tid.to_hex();
+        assert!(
+            vec_traces(sketch, None).contains(&tid_hex),
+            "after restart: {label} must still be found without tenant_id"
+        );
+        assert!(
+            hybrid_traces(tok).contains(&tid_hex),
+            "after restart: {label} must still be found in hybrid search"
+        );
+    }
+
     // Purge auxiliary multimodal records directly without mutating secondary indexes.
     let purged = db
         .purge_trace_aux_batch(&[t_voice, t_media, t_action, t_chunk, t_voice_p, t_chunk_p])
@@ -7078,47 +7174,7 @@ fn vector_and_hybrid_search_verify_multimodal_records_and_hide_after_aux_purge()
 
 #[test]
 fn vector_search_reports_rows_unreadable_when_cold_reads_fail_and_recovers() {
-    use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
     use trajectdb::storage::tiering::RetentionPolicy;
-
-    struct FaultyColdStore {
-        inner: LocalFsObjectStore,
-        fail_reads: AtomicBool,
-    }
-
-    impl ObjectStore for FaultyColdStore {
-        fn put(&self, key: &str, data: &[u8]) -> trajectdb::Result<()> {
-            self.inner.put(key, data)
-        }
-        fn put_if_none_match(&self, key: &str, data: &[u8]) -> trajectdb::Result<bool> {
-            self.inner.put_if_none_match(key, data)
-        }
-        fn get(&self, key: &str) -> trajectdb::Result<Vec<u8>> {
-            if self.fail_reads.load(Ordering::Acquire) {
-                return Err(trajectdb::DbError::Storage(format!(
-                    "injected read failure on {key}"
-                )));
-            }
-            self.inner.get(key)
-        }
-        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> trajectdb::Result<Vec<u8>> {
-            if self.fail_reads.load(Ordering::Acquire) {
-                return Err(trajectdb::DbError::Storage(format!(
-                    "injected range failure on {key}"
-                )));
-            }
-            self.inner.get_range(key, start, end_inclusive)
-        }
-        fn exists(&self, key: &str) -> trajectdb::Result<bool> {
-            self.inner.exists(key)
-        }
-        fn delete(&self, key: &str) -> trajectdb::Result<()> {
-            self.inner.delete(key)
-        }
-        fn list(&self, prefix: &str) -> trajectdb::Result<Vec<String>> {
-            self.inner.list(prefix)
-        }
-    }
 
     let db_dir = TempDirGuard::new("vec_live_faulty_cold_db");
     let cold_dir = TempDirGuard::new("vec_live_faulty_cold_store");
@@ -8160,4 +8216,640 @@ fn object_store_primary_failed_index_save_and_delete_all_and_voice_turn_erasure(
             "only bob's voice turn must return after DELETE USER 'alice' + hard stop: {txt}"
         );
     }
+}
+
+
+// ==============================================================================
+// Bounded live-row walk, tenant half-read isolation,
+// IVF delta with unreadable old segment, future start_ns track version ordering,
+// and hybrid search skipping unreadable hits behind initial limit window.
+// ==============================================================================
+
+#[test]
+fn vector_search_continues_past_unreadable_hit_and_finds_readable_file_in_same_trace() {
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    let db_dir = TempDirGuard::new("vec_live_t1_db");
+    let cold_dir = TempDirGuard::new("vec_live_t1_cold");
+
+    let t_c = TraceId::new_random();
+    let s_c = SpanId::new_random();
+    let t_l = TraceId::new_random();
+    let s_l = SpanId::new_random();
+    let t_mixed = TraceId::new_random();
+    let s_mixed_cold = SpanId::new_random();
+    let s_mixed_local = SpanId::new_random();
+
+    {
+        let store = Arc::new(FaultyColdStore {
+            inner: LocalFsObjectStore::new(cold_dir.path()).unwrap(),
+            fail_reads: AtomicBool::new(false),
+        });
+        let mut cfg = DbConfig::new(db_dir.path());
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.max_mmap_segments = 0;
+        cfg.cold_store = Some(store);
+        let db = TrajectDb::open(cfg).unwrap();
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "cold_only_live_t1".into(),
+            warm_after_secs: None,
+            cold_after_secs: Some(30),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: 0,
+        })
+        .unwrap();
+
+        // Segment 1 (moves to cold): C (tenant q, nearest to [1,0,0,0]) and mixed_cold on t_mixed.
+        let mut sp_c = mk_span(
+            t_c,
+            s_c,
+            "u_q",
+            "cold_c",
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            1_000_000_000,
+            None,
+            None,
+        );
+        sp_c.attributes
+            .insert("project_id".into(), JsonValue::String("q".into()));
+        let sp_mixed_cold = mk_span(
+            t_mixed,
+            s_mixed_cold,
+            "u_m",
+            "mixed_cold",
+            Some(vec![0.0, 0.0, 1.0, 0.0]),
+            1_000_000_100,
+            None,
+            None,
+        );
+        db.ingest_spans(vec![sp_c, sp_mixed_cold]).unwrap();
+        db.flush().unwrap();
+        let rep = db.apply_retention(None, None, Some(40_000_000_000)).unwrap();
+        assert!(
+            rep.get("moved_cold")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0)
+                >= 1,
+            "{rep:?}"
+        );
+
+        // Segment 2 (stays local): L (tenant p, second nearest to [1,0,0,0]) and mixed_local on t_mixed.
+        let mut sp_l = mk_span(
+            t_l,
+            s_l,
+            "u_p",
+            "live_l",
+            Some(vec![0.9, 0.1, 0.0, 0.0]),
+            100_000_000_000,
+            None,
+            None,
+        );
+        sp_l.attributes
+            .insert("project_id".into(), JsonValue::String("p".into()));
+        let sp_mixed_local = mk_span(
+            t_mixed,
+            s_mixed_local,
+            "u_m",
+            "mixed_local",
+            Some(vec![0.0, 0.0, 0.0, 1.0]),
+            100_000_000_100,
+            None,
+            None,
+        );
+        db.ingest_spans(vec![sp_l, sp_mixed_local]).unwrap();
+        db.flush().unwrap();
+    }
+
+    let faulty = Arc::new(FaultyColdStore {
+        inner: LocalFsObjectStore::new(cold_dir.path()).unwrap(),
+        fail_reads: AtomicBool::new(false),
+    });
+    let mut cfg = DbConfig::new(db_dir.path());
+    cfg.vector_dim = 4;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    cfg.max_mmap_segments = 0;
+    cfg.cold_store = Some(faulty.clone());
+    let db = TrajectDb::open(cfg).unwrap();
+
+    faulty.fail_reads.store(true, Ordering::Release);
+
+    // 1a: No tenant, k=1: unreadable C nearest, live L second -> L and rows_unreadable.
+    let (st1, txt1, j1) = post_json(
+        &db,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":1}"#,
+    );
+    assert_eq!(st1, 200, "{txt1}");
+    assert_eq!(
+        hit_span_ids(&j1),
+        vec![s_l.to_hex()],
+        "walk must continue past unreadable C and return live L: {txt1}"
+    );
+    assert_eq!(
+        j1.get("degraded_reason").and_then(|v| v.as_str()),
+        Some("rows_unreadable"),
+        "{txt1}"
+    );
+
+    // 1b: Tenant p, k=1: unreadable C (of q) nearest, live L (of p) second -> L and rows_unreadable.
+    let (st2, txt2, j2) = post_json(
+        &db,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":1,"tenant_id":"p"}"#,
+    );
+    assert_eq!(st2, 200, "{txt2}");
+    assert_eq!(
+        hit_span_ids(&j2),
+        vec![s_l.to_hex()],
+        "tenant p must skip unreadable C of q and return live L of p: {txt2}"
+    );
+    assert_eq!(
+        j2.get("degraded_reason").and_then(|v| v.as_str()),
+        Some("rows_unreadable"),
+        "{txt2}"
+    );
+
+    // 1c: Trace t_mixed has one unreadable cold file and one readable local file -> local span is found.
+    let (st3, txt3, j3) = post_json(
+        &db,
+        "/api/v1/vectors/search",
+        r#"{"vector":[0.0,0.0,0.0,1.0],"k":1}"#,
+    );
+    assert_eq!(st3, 200, "{txt3}");
+    assert_eq!(
+        hit_span_ids(&j3),
+        vec![s_mixed_local.to_hex()],
+        "span in readable file of half-unreadable trace must still be found without tenant: {txt3}"
+    );
+}
+
+#[test]
+fn tenant_search_hides_half_read_trace_and_ivf_delta_shows_span_with_unreadable_old_file() {
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    // Part A: Two versions of same span: old local with customer_id="p", new unreadable cold with
+    // customer_id="q" -> tenant "p" sees nothing and gets rows_unreadable.
+    {
+        let db_dir = TempDirGuard::new("vec_live_t2a_db");
+        let cold_dir = TempDirGuard::new("vec_live_t2a_cold");
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+
+        {
+            let store = Arc::new(FaultyColdStore {
+                inner: LocalFsObjectStore::new(cold_dir.path()).unwrap(),
+                fail_reads: AtomicBool::new(false),
+            });
+            let mut cfg = DbConfig::new(db_dir.path());
+            cfg.vector_dim = 4;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.max_mmap_segments = 0;
+            cfg.cold_store = Some(store);
+            let db = TrajectDb::open(cfg).unwrap();
+            db.set_retention_policy(RetentionPolicy {
+                policy_id: "cold_only_live_t2a".into(),
+                warm_after_secs: None,
+                cold_after_secs: Some(30),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: 0,
+            })
+            .unwrap();
+
+            // Write newer version (v2, customer_id="q") with early timestamp so retention moves it to cold.
+            let mut sp_v2_q = mk_span(
+                tid,
+                sid,
+                "u_q",
+                "v2_q",
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                1_000_000_000,
+                Some(2),
+                None,
+            );
+            sp_v2_q
+                .attributes
+                .insert("customer_id".into(), JsonValue::String("q".into()));
+            db.ingest_spans(vec![sp_v2_q]).unwrap();
+            db.flush().unwrap();
+            let rep = db.apply_retention(None, None, Some(40_000_000_000)).unwrap();
+            assert!(
+                rep.get("moved_cold")
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(0)
+                    >= 1,
+                "{rep:?}"
+            );
+
+            // Write older version (v1, customer_id="p") locally with recent timestamp so it stays hot.
+            let mut sp_v1_p = mk_span(
+                tid,
+                sid,
+                "u_p",
+                "v1_p",
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                100_000_000_000,
+                Some(1),
+                None,
+            );
+            sp_v1_p
+                .attributes
+                .insert("customer_id".into(), JsonValue::String("p".into()));
+            db.ingest_spans(vec![sp_v1_p]).unwrap();
+            db.flush().unwrap();
+        }
+
+        let faulty = Arc::new(FaultyColdStore {
+            inner: LocalFsObjectStore::new(cold_dir.path()).unwrap(),
+            fail_reads: AtomicBool::new(false),
+        });
+        let mut cfg = DbConfig::new(db_dir.path());
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.max_mmap_segments = 0;
+        cfg.cold_store = Some(faulty.clone());
+        let db = TrajectDb::open(cfg).unwrap();
+
+        faulty.fail_reads.store(true, Ordering::Release);
+        let (st, txt, j) = post_json(
+            &db,
+            "/api/v1/vectors/search",
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":5,"tenant_id":"p"}"#,
+        );
+        assert_eq!(st, 200, "{txt}");
+        assert!(
+            hit_span_ids(&j).is_empty(),
+            "tenant p must see nothing when newer version in cold file is unreadable: {txt}"
+        );
+        assert_eq!(
+            j.get("degraded_reason").and_then(|v| v.as_str()),
+            Some("rows_unreadable"),
+            "{txt}"
+        );
+    }
+
+    // Part B: An IVF delta hit of tenant p whose old file cannot be read is still shown.
+    {
+        let db_dir = TempDirGuard::new("vec_live_t2b_db");
+        let cold_dir = TempDirGuard::new("vec_live_t2b_cold");
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let t_bg = TraceId::new_random();
+        let s_bg = SpanId::new_random();
+
+        {
+            let store = Arc::new(FaultyColdStore {
+                inner: LocalFsObjectStore::new(cold_dir.path()).unwrap(),
+                fail_reads: AtomicBool::new(false),
+            });
+            let mut cfg = DbConfig::new(db_dir.path());
+            cfg.vector_dim = 4;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.max_mmap_segments = 0;
+            cfg.cold_store = Some(store);
+            let db = TrajectDb::open(cfg).unwrap();
+            db.set_retention_policy(RetentionPolicy {
+                policy_id: "cold_only_live_t2b".into(),
+                warm_after_secs: None,
+                cold_after_secs: Some(30),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: 0,
+            })
+            .unwrap();
+
+            // Old version of span (v1, tenant p) -> flush -> move to cold.
+            let mut sp_old = mk_span(
+                tid,
+                sid,
+                "u_p",
+                "old_ivf_p",
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
+                1_000_000_000,
+                Some(1),
+                None,
+            );
+            sp_old
+                .attributes
+                .insert("project_id".into(), JsonValue::String("p".into()));
+            db.ingest_spans(vec![sp_old]).unwrap();
+            db.flush().unwrap();
+            let rep = db.apply_retention(None, None, Some(40_000_000_000)).unwrap();
+            assert!(
+                rep.get("moved_cold")
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(0)
+                    >= 1,
+                "{rep:?}"
+            );
+
+            // Attach local IVF index containing the old vector + one background vector.
+            db.build_ivf_vector_index(
+                &[
+                    IvfVectorItem {
+                        trace_id: tid,
+                        span_id: sid,
+                        tenant_id: "p".into(),
+                        vector: vec![0.0, 1.0, 0.0, 0.0],
+                    },
+                    IvfVectorItem {
+                        trace_id: t_bg,
+                        span_id: s_bg,
+                        tenant_id: "p".into(),
+                        vector: vec![0.0, 0.0, 1.0, 0.0],
+                    },
+                ],
+                &IvfBuildConfig {
+                    dim: 4,
+                    nlist: 1,
+                    metric: DistanceMetric::Cosine,
+                    store_exact_f32: true,
+                    ..IvfBuildConfig::default()
+                },
+            )
+            .unwrap();
+
+            // Write newer replacement vector (v2, [1,0,0,0], tenant p) locally -> enters ivf_delta!
+            let mut sp_new = mk_span(
+                tid,
+                sid,
+                "u_p",
+                "new_delta_p",
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                100_000_000_000,
+                Some(2),
+                None,
+            );
+            sp_new
+                .attributes
+                .insert("project_id".into(), JsonValue::String("p".into()));
+            db.ingest_spans(vec![sp_new]).unwrap();
+            db.flush().unwrap();
+        }
+
+        let faulty = Arc::new(FaultyColdStore {
+            inner: LocalFsObjectStore::new(cold_dir.path()).unwrap(),
+            fail_reads: AtomicBool::new(false),
+        });
+        let mut cfg = DbConfig::new(db_dir.path());
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.max_mmap_segments = 0;
+        cfg.cold_store = Some(faulty.clone());
+        let db = TrajectDb::open(cfg).unwrap();
+
+        faulty.fail_reads.store(true, Ordering::Release);
+        let (st, txt, j) = post_json(
+            &db,
+            "/api/v1/vectors/search",
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":1,"tenant_id":"p"}"#,
+        );
+        assert_eq!(st, 200, "{txt}");
+        assert_eq!(
+            j.get("index").and_then(|v| v.as_str()),
+            Some("ivf"),
+            "{txt}"
+        );
+        assert_eq!(
+            hit_span_ids(&j),
+            vec![sid.to_hex()],
+            "IVF delta hit of tenant p must still be shown when old cold file cannot be read: {txt}"
+        );
+    }
+}
+
+#[test]
+fn media_track_future_start_ns_wins_over_older_version_trace_overwrite() {
+    use trajectdb::multimodal::MediaTrack;
+
+    let tmp = TempDirGuard::new("vec_live_t4_future_track");
+    let mut cfg = DbConfig::new(tmp.path());
+    cfg.auto_sketch_embeddings = true;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let future_ns = now_ns + 3_600 * 1_000_000_000;
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let tok = "futurestartnstracktok7741";
+
+    let trk1 = MediaTrack::from_json(
+        &json::parse(&format!(
+            r#"{{"track_id":"trk_future","user_id":"u1","trace_id":"{}","start_ns":{future_ns}}}"#,
+            t1.to_hex()
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    db.create_media_track(trk1).unwrap();
+    db.append_media_chunk("trk_future", 0, 1_000, b"\x01\x02", Some(tok), None)
+        .unwrap();
+    db.flush().unwrap();
+
+    let sketch = embed_text_sketch(tok, 128);
+    let q_body = format!(
+        r#"{{"vector":{},"k":5}}"#,
+        JsonValue::Array(sketch.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+            .to_canonical_string()
+    );
+
+    // Warm the track index and confirm chunk is found under t1.
+    let (st1, txt1, j1) = post_json(&db, "/api/v1/vectors/search", &q_body);
+    assert_eq!(st1, 200, "{txt1}");
+    let has_t1 = |j: &JsonValue| -> bool {
+        j.get("hits").and_then(|h| h.as_array()).is_some_and(|arr| {
+            arr.iter()
+                .any(|h| h.get("trace_id").and_then(|v| v.as_str()) == Some(t1.to_hex().as_str()))
+        })
+    };
+    assert!(has_t1(&j1), "chunk must be found under t1 initially: {txt1}");
+
+    // Send the same track_id again with another trace t2 and start_ns = now (smaller version).
+    let trk2 = MediaTrack::from_json(
+        &json::parse(&format!(
+            r#"{{"track_id":"trk_future","user_id":"u1","trace_id":"{}","start_ns":{now_ns}}}"#,
+            t2.to_hex()
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    db.create_media_track(trk2).unwrap();
+
+    // Still found under t1 (both live in memory and after reopen).
+    let (st2, txt2, j2) = post_json(&db, "/api/v1/vectors/search", &q_body);
+    assert_eq!(st2, 200, "{txt2}");
+    assert!(
+        has_t1(&j2),
+        "chunk must stay found under t1 after lower-version track put: {txt2}"
+    );
+
+    db.flush().unwrap();
+    drop(db);
+    let mut cfg2 = DbConfig::new(tmp.path());
+    cfg2.auto_sketch_embeddings = true;
+    cfg2.async_secondary_indexing = false;
+    let db2 = TrajectDb::open(cfg2).unwrap();
+    let (st3, txt3, j3) = post_json(&db2, "/api/v1/vectors/search", &q_body);
+    assert_eq!(st3, 200, "{txt3}");
+    assert!(
+        has_t1(&j3),
+        "chunk must stay found under t1 after reopen: {txt3}"
+    );
+}
+
+#[test]
+fn hybrid_search_skips_unreadable_hit_behind_limit_and_errors_within_limit() {
+    use trajectdb::multimodal::VoiceTurn;
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    let db_dir = TempDirGuard::new("hyb_live_t6_db");
+    let cold_dir = TempDirGuard::new("hyb_live_t6_cold");
+    let store = Arc::new(FaultyColdStore {
+        inner: LocalFsObjectStore::new(cold_dir.path()).unwrap(),
+        fail_reads: AtomicBool::new(false),
+    });
+
+    let mut cfg = DbConfig::new(db_dir.path());
+    cfg.auto_sketch_embeddings = true;
+    cfg.async_secondary_indexing = false;
+    cfg.max_mmap_segments = 0;
+    cfg.block_cache_bytes = 0;
+    cfg.cold_store = Some(store.clone());
+    let db = TrajectDb::open(cfg).unwrap();
+    db.set_retention_policy(RetentionPolicy {
+        policy_id: "cold_only_hyb_t6".into(),
+        warm_after_secs: None,
+        cold_after_secs: Some(30),
+        tape_after_secs: None,
+        expire_after_secs: None,
+        keep_eval_scores_forever: true,
+        rules: Vec::new(),
+        created_ns: 0,
+    })
+    .unwrap();
+
+    // Unreadable cold span C (lowest match frequency for tok_behind, highest for tok_front).
+    let s_c = SpanId::new_random();
+    let mut sp_c = mk_span(
+        TraceId::new_random(),
+        s_c,
+        "u_c",
+        "hyb_c",
+        None,
+        1_000_000_000,
+        None,
+        None,
+    );
+    sp_c.output_text = "hybfront88 hybfront88 hybfront88 hybfront88 filler1 filler2 filler3 filler4 filler5 filler6 filler7 filler8 filler9 hybbehind77".into();
+    db.ingest_spans(vec![sp_c]).unwrap();
+    db.flush().unwrap();
+    let rep = db.apply_retention(None, None, Some(40_000_000_000)).unwrap();
+    assert!(
+        rep.get("moved_cold")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0)
+            >= 1,
+        "{rep:?}"
+    );
+
+    // Live local span L (strong match for hybbehind77, weaker match for hybfront88).
+    let s_l = SpanId::new_random();
+    let mut sp_l = mk_span(
+        TraceId::new_random(),
+        s_l,
+        "u_l",
+        "hybbehind77 hybbehind77 hybbehind77",
+        None,
+        100_000_000_000,
+        None,
+        None,
+    );
+    sp_l.output_text = "hybbehind77 hybbehind77 hybbehind77 hybfront88".into();
+    db.ingest_spans(vec![sp_l]).unwrap();
+    db.flush().unwrap();
+
+    // Voice turn X (strong match for hybbehind77 so ranking for hybbehind77 is [L, X, C]).
+    let t_x = TraceId::new_random();
+    db.put_voice_turn(VoiceTurn {
+        turn_id: "vt_hyb_live_x".into(),
+        trace_id: t_x,
+        span_id: None,
+        user_id: "u_x".into(),
+        spoken_text: "hybbehind77 hybbehind77".into(),
+        ..VoiceTurn::default()
+    })
+    .unwrap();
+
+    // Confirm ranking order for hybbehind77 before purge/fault has L and X in top 2, C 3rd.
+    let (st_pre, txt_pre, j_pre) = post_json(
+        &db,
+        "/api/v1/search/hybrid",
+        r#"{"query":"hybbehind77","limit":3}"#,
+    );
+    assert_eq!(st_pre, 200, "{txt_pre}");
+    let pre_sids: Vec<String> = j_pre
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.get("span_id").and_then(|s| s.as_str()).map(str::to_string))
+        .collect();
+    assert_eq!(pre_sids.len(), 3, "expected 3 hits before purge: {txt_pre}");
+    assert_eq!(
+        pre_sids[2],
+        s_c.to_hex(),
+        "C must rank 3rd (behind limit=2) for hybbehind77: {txt_pre}"
+    );
+
+    // Purge voice turn X without mutating secondary indexes, then fail cold reads (no reopen!).
+    db.purge_trace_aux_batch(&[t_x]).unwrap();
+    store.fail_reads.store(true, Ordering::Release);
+
+    // Case 1: limit=2, ranking is [L, X (purged), C (unreadable, index 2 >= limit)] -> returns L without error!
+    let (st1, txt1, j1) = post_json(
+        &db,
+        "/api/v1/search/hybrid",
+        r#"{"query":"hybbehind77","limit":2}"#,
+    );
+    assert_eq!(st1, 200, "unreadable C behind limit=2 must be skipped without error: {txt1}");
+    let sids1: Vec<String> = j1
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.get("span_id").and_then(|s| s.as_str()).map(str::to_string))
+        .collect();
+    assert_eq!(
+        sids1,
+        vec![s_l.to_hex()],
+        "must return only live L when X is purged and C is unreadable behind limit=2: {txt1}"
+    );
+
+    // Case 2: C is among the first two for hybfront88 -> returns an error as today!
+    let (st2, txt2, _) = post_json(
+        &db,
+        "/api/v1/search/hybrid",
+        r#"{"query":"hybfront88","limit":2}"#,
+    );
+    assert_eq!(
+        st2, 500,
+        "unreadable C within first limit=2 entries must still fail with error: {txt2}"
+    );
 }

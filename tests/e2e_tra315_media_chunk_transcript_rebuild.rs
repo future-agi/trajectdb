@@ -264,6 +264,15 @@ fn test_tra315_media_chunk_transcripts_and_embeddings_survive_rebuilds_and_reope
             !hits.iter().any(|h| h.trace_id == tid),
             "[{op}] erased track must not remain in live search_hybrid"
         );
+        let q_sketch =
+            trajectdb::storage::vector::embed_text_sketch("I want to cancel my subscription", 128);
+        assert!(
+            db.search_vector_raw(&q_sketch, 10)
+                .unwrap()
+                .iter()
+                .all(|h| h.trace_id != tid),
+            "[{op}] erased track must be removed from raw HNSW"
+        );
         db.flush().unwrap();
         drop(db);
 
@@ -272,6 +281,13 @@ fn test_tra315_media_chunk_transcripts_and_embeddings_survive_rebuilds_and_reope
         assert!(
             !hits2.iter().any(|h| h.trace_id == tid),
             "[{op}] erased track must not resurrect after reopen"
+        );
+        assert!(
+            db2.search_vector_raw(&q_sketch, 10)
+                .unwrap()
+                .iter()
+                .all(|h| h.trace_id != tid),
+            "[{op}] erased track must remain absent from raw HNSW after reopen"
         );
     }
 }

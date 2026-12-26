@@ -2002,6 +2002,8 @@ pub(crate) struct DbInner {
     /// only after a compaction pass that reconciled every segment in one merge (see
     /// `HotCompactionReport::fully_reconciled`). When `false`, queries stay on the SIMD columnar path!
     pub lww_read_dedup_needed: AtomicBool,
+    #[cfg(test)]
+    pub(crate) vector_live_trace_reads: AtomicUsize,
     pub lww_unreconciled_path: PathBuf,
     pub pii_redactions_total: u64,
     pub recovery_report: WalRecoveryReport,
@@ -9334,6 +9336,8 @@ impl TrajectDb {
                 legacy_lww_tombstones,
                 durable_lww_tombstones: Arc::new(AtomicBool::new(use_durable_lww_at_open)),
                 lww_read_dedup_needed: AtomicBool::new(lww_read_dedup_init),
+                #[cfg(test)]
+                vector_live_trace_reads: AtomicUsize::new(0),
                 lww_unreconciled_path,
                 pii_redactions_total: 0,
                 recovery_report,
@@ -33954,7 +33958,7 @@ impl TrajectDb {
         });
         let (hits, stats) =
             index.search_with_stats_budgeted(query_vec, k, nprobe, tenant_id, qctx.as_ref())?;
-        let (delta_hits, _, rows_reason) = self.filter_live_vector_hits(k, tenant_id, |ask| {
+        let (delta_hits, _, rows_reason) = self.filter_live_vector_hits(k, None, |ask| {
             self.ivf_delta_hits(index, query_vec, ask, tenant_id)
         })?;
         let mut merged = ivf_delta::merge(hits, delta_hits, k);
@@ -34082,27 +34086,48 @@ impl TrajectDb {
         &self,
         pairs: &[(TraceId, SpanId)],
         tenant_id: Option<&str>,
-    ) -> Result<(Vec<HitCheckOutcome>, bool)> {
+        span_deadline: Option<std::time::Instant>,
+        mm_budget: &mut std::time::Duration,
+    ) -> Result<Vec<HitCheckOutcome>> {
         if pairs.is_empty() {
-            return Ok((Vec::new(), false));
+            return Ok(Vec::new());
         }
-        let outcomes = if self.is_stateless_s3() {
+        if self.is_stateless_s3() {
             let mut unique_traces: Vec<TraceId> = Vec::new();
-            let mut seen_traces: HashSet<TraceId> = HashSet::new();
-            for &(tid, _) in pairs {
-                if seen_traces.insert(tid) {
+            let mut wanted_by_trace: HashMap<TraceId, HashSet<SpanId>> = HashMap::new();
+            for &(tid, sid) in pairs {
+                let entry = wanted_by_trace.entry(tid).or_insert_with(|| {
                     unique_traces.push(tid);
-                }
+                    HashSet::new()
+                });
+                entry.insert(sid);
             }
-            let mut trace_rows: HashMap<TraceId, (Vec<Span>, Option<DbError>)> =
+            let mut trace_rows: HashMap<TraceId, TraceReadState> =
                 HashMap::with_capacity(unique_traces.len());
             for tid in unique_traces {
+                if span_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    trace_rows.insert(tid, TraceReadState::TimedOut);
+                    continue;
+                }
                 match self.get_trace_spans(&tid) {
-                    Ok(spans) => {
-                        trace_rows.insert(tid, (spans, None));
+                    Ok(mut spans) => {
+                        if let Some(wanted) = wanted_by_trace.get(&tid) {
+                            spans.retain(|sp| wanted.contains(&sp.span_id));
+                        }
+                        trace_rows.insert(tid, TraceReadState::Loaded { spans, err: None });
                     }
                     Err(e) => {
-                        trace_rows.insert(tid, (Vec::new(), Some(e)));
+                        if tenant_id.is_some() {
+                            trace_rows.insert(tid, TraceReadState::TenantHalfRead(e));
+                        } else {
+                            trace_rows.insert(
+                                tid,
+                                TraceReadState::Loaded {
+                                    spans: Vec::new(),
+                                    err: Some(e),
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -34110,23 +34135,20 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            db.resolve_vector_hit_outcomes(pairs, tenant_id, &trace_rows, false)
+            Ok(db.resolve_vector_hit_outcomes(pairs, tenant_id, &trace_rows, false, mm_budget))
         } else {
             let db = self
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            db.check_vector_hits_live(pairs, tenant_id)
-        };
-        let read_failed = outcomes
-            .iter()
-            .any(|o| matches!(o, HitCheckOutcome::Unknown { read_err: Some(_) }));
-        Ok((outcomes, read_failed))
+            Ok(db.check_vector_hits_live(pairs, tenant_id, span_deadline, mm_budget))
+        }
     }
 
     /// Filter in-memory vector hits so only hits whose span or multimodal record still lives are
-    /// returned. Never mutates the vector index. Holds the index lock only inside `fetch`, and
-    /// acquires the engine read lock once per portion of still-missing hits.
+    /// returned. Never mutates the vector index. `fetch` takes the index lock to query candidates,
+    /// and each portion acquires the engine read lock (and briefly takes the index read lock when
+    /// resolving hits without a span).
     fn filter_live_vector_hits<F>(
         &self,
         k: usize,
@@ -34137,6 +34159,7 @@ impl TrajectDb {
         F: FnMut(usize) -> Result<Vec<VectorHit>>,
     {
         const MAX_LIVE_VECTOR_ASK: usize = 10_000;
+        const PORTION_MAX_HITS: usize = 8;
         let k = k.min(MAX_LIVE_VECTOR_ASK);
         if k == 0 {
             return Ok((Vec::new(), 0, None));
@@ -34150,7 +34173,16 @@ impl TrajectDb {
         } else {
             k
         };
+        let max_query_ms = self
+            .inner
+            .read()
+            .ok()
+            .and_then(|db| db.config.max_query_ms);
+        let budget = vector_live_check_budget(max_query_ms);
+        let walk_deadline = std::time::Instant::now() + budget;
+        let mut mm_budget = budget;
         let mut ask = initial_ask;
+        let mut round = 0usize;
         let mut cache: HashMap<(TraceId, SpanId), CachedVectorVerdict> = HashMap::new();
 
         loop {
@@ -34160,7 +34192,7 @@ impl TrajectDb {
             let mut filtered_out = 0usize;
             let mut non_hidden_seen = 0usize;
             let mut saw_unknown = false;
-            let mut read_failed = false;
+            let mut timed_out_in_list = false;
 
             let mut pos = 0usize;
             while pos < raw_hits.len()
@@ -34179,7 +34211,11 @@ impl TrajectDb {
                         CachedVectorVerdict::Live {
                             raw_trace_id,
                             raw_span_id,
+                            degraded,
                         } => {
+                            if *degraded {
+                                saw_unknown = true;
+                            }
                             let mut h = raw_hits[pos].clone();
                             if h.raw_trace_id.is_none() {
                                 h.raw_trace_id = raw_trace_id.clone();
@@ -34205,23 +34241,87 @@ impl TrajectDb {
                 if pos >= raw_hits.len()
                     || accepted.len() >= k
                     || (want_t.is_some() && non_hidden_seen >= initial_ask)
-                    || read_failed
                 {
                     break;
                 }
 
+                // First list always reads its rows; longer lists stop reading new rows after the
+                // time limit and walk to the end of the current list taking known live hits.
+                if round > 0 && std::time::Instant::now() >= walk_deadline {
+                    timed_out_in_list = true;
+                    saw_unknown = true;
+                    while pos < raw_hits.len()
+                        && accepted.len() < k
+                        && (want_t.is_none() || non_hidden_seen < initial_ask)
+                    {
+                        let key = (raw_hits[pos].trace_id, raw_hits[pos].span_id);
+                        if let Some(verdict) = cache.get(&key) {
+                            match verdict {
+                                CachedVectorVerdict::Live {
+                                    raw_trace_id,
+                                    raw_span_id,
+                                    degraded,
+                                } => {
+                                    if *degraded {
+                                        saw_unknown = true;
+                                    }
+                                    let mut h = raw_hits[pos].clone();
+                                    if h.raw_trace_id.is_none() {
+                                        h.raw_trace_id = raw_trace_id.clone();
+                                    }
+                                    if h.raw_span_id.is_none() {
+                                        h.raw_span_id = raw_span_id.clone();
+                                    }
+                                    accepted.push(h);
+                                    non_hidden_seen += 1;
+                                }
+                                CachedVectorVerdict::OtherTenant => {
+                                    filtered_out += 1;
+                                    non_hidden_seen += 1;
+                                }
+                                CachedVectorVerdict::Gone => {}
+                                CachedVectorVerdict::Unknown => {
+                                    saw_unknown = true;
+                                }
+                            }
+                        } else {
+                            saw_unknown = true;
+                        }
+                        pos += 1;
+                    }
+                    break;
+                }
+
                 let missing = k - accepted.len();
-                let portion_cap = if want_t.is_some() {
-                    missing.min(initial_ask - non_hidden_seen)
+                let mut portion_cap = if round == 0 {
+                    missing.min(PORTION_MAX_HITS)
                 } else {
-                    missing
+                    PORTION_MAX_HITS
                 };
+                if want_t.is_some() {
+                    portion_cap = portion_cap.min(initial_ask - non_hidden_seen);
+                }
                 let mut portion_pairs: Vec<(TraceId, SpanId)> = Vec::with_capacity(portion_cap);
-                let mut portion_seen: HashSet<(TraceId, SpanId)> = HashSet::with_capacity(portion_cap);
+                let mut portion_seen: HashSet<(TraceId, SpanId)> =
+                    HashSet::with_capacity(portion_cap);
+                let mut portion_traces: HashSet<TraceId> = HashSet::with_capacity(portion_cap);
                 let mut scan = pos;
                 while scan < raw_hits.len() && portion_pairs.len() < portion_cap {
                     let key = (raw_hits[scan].trace_id, raw_hits[scan].span_id);
                     if !cache.contains_key(&key) && portion_seen.insert(key) {
+                        portion_pairs.push(key);
+                        portion_traces.insert(key.0);
+                    }
+                    scan += 1;
+                }
+                // Pull in all other open hits of this list that lie in the portion's traces so
+                // each trace is read at most once.
+                while scan < raw_hits.len() {
+                    let key = (raw_hits[scan].trace_id, raw_hits[scan].span_id);
+                    if portion_traces.contains(&key.0)
+                        && !cache.contains_key(&key)
+                        && portion_seen.insert(key)
+                    {
                         portion_pairs.push(key);
                     }
                     scan += 1;
@@ -34230,20 +34330,29 @@ impl TrajectDb {
                     break;
                 }
 
-                let (outcomes, portion_read_failed) =
-                    self.check_vector_portion_live(&portion_pairs, want_t)?;
-                if portion_read_failed {
-                    read_failed = true;
-                }
+                let span_deadline = if round == 0 { None } else { Some(walk_deadline) };
+                let outcomes = self.check_vector_portion_live(
+                    &portion_pairs,
+                    want_t,
+                    span_deadline,
+                    &mut mm_budget,
+                )?;
                 for (pair, outcome) in portion_pairs.into_iter().zip(outcomes) {
                     let cached = match outcome {
                         HitCheckOutcome::LiveSpan(sp) => CachedVectorVerdict::Live {
                             raw_trace_id: sp.raw_trace_id().map(str::to_string),
                             raw_span_id: sp.raw_span_id().map(str::to_string),
+                            degraded: false,
                         },
                         HitCheckOutcome::LiveMultimodal => CachedVectorVerdict::Live {
                             raw_trace_id: None,
                             raw_span_id: None,
+                            degraded: false,
+                        },
+                        HitCheckOutcome::LiveTimedOut => CachedVectorVerdict::Live {
+                            raw_trace_id: None,
+                            raw_span_id: None,
+                            degraded: true,
                         },
                         HitCheckOutcome::OtherTenant => CachedVectorVerdict::OtherTenant,
                         HitCheckOutcome::Gone => CachedVectorVerdict::Gone,
@@ -34253,17 +34362,43 @@ impl TrajectDb {
                 }
             }
 
-            let done = accepted.len() >= k
+            let satisfied = accepted.len() >= k
                 || (want_t.is_some() && non_hidden_seen >= initial_ask)
                 || returned < ask
-                || ask >= MAX_LIVE_VECTOR_ASK
-                || read_failed;
-            if done {
+                || ask >= MAX_LIVE_VECTOR_ASK;
+            if satisfied || timed_out_in_list {
                 let degraded = saw_unknown.then_some(VECTOR_REASON_ROWS_UNREADABLE);
                 return Ok((accepted, filtered_out, degraded));
             }
+
+            #[cfg(test)]
+            if round == 0 {
+                vector_hit_live_tests::pause_after_first_vector_list(self);
+            }
+
+            if std::time::Instant::now() >= walk_deadline {
+                return Ok((accepted, filtered_out, Some(VECTOR_REASON_ROWS_UNREADABLE)));
+            }
+
             ask = ask.saturating_mul(8).clamp(64, MAX_LIVE_VECTOR_ASK);
+            round += 1;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vector_live_trace_reads(&self) -> usize {
+        self.inner
+            .read()
+            .map(|db| db.vector_live_trace_reads.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn media_track_index_scans(&self) -> usize {
+        self.inner
+            .read()
+            .map(|db| db.eval_lsm.media_track_index_scans.load(Ordering::Relaxed))
+            .unwrap_or(0)
     }
 
     /// Answer a vector search from the in-memory HNSW index when no IVF index is attached.
@@ -34405,7 +34540,7 @@ impl TrajectDb {
                 let mut out = Vec::with_capacity(results.len());
                 for ((hits, stats), &(q_vec, tenant_id)) in results.into_iter().zip(queries) {
                     let (delta_hits, _, _) =
-                        self.filter_live_vector_hits(k_clamped, tenant_id, |ask| {
+                        self.filter_live_vector_hits(k_clamped, None, |ask| {
                             self.ivf_delta_hits(&index, q_vec, ask, tenant_id)
                         })?;
                     out.push((ivf_delta::merge(hits, delta_hits, k_clamped), stats));
@@ -34576,22 +34711,40 @@ impl TrajectDb {
         let mut ranked: Vec<_> = fused.into_iter().collect();
         ranked.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
 
+        let budget = vector_live_check_budget(db.config.max_query_ms);
+        let walk_deadline = std::time::Instant::now() + budget;
+        let mut mm_budget = budget;
         let mut out = Vec::with_capacity(limit.min(ranked.len()));
         let mut pos = 0usize;
         while out.len() < limit && pos < ranked.len() {
+            if pos >= limit && std::time::Instant::now() >= walk_deadline {
+                break;
+            }
             let missing = limit - out.len();
             let end = (pos + missing).min(ranked.len());
             let slice = &ranked[pos..end];
             let pairs: Vec<(TraceId, SpanId)> = slice.iter().map(|&(pair, _)| pair).collect();
-            let verdicts = db.check_vector_hits_live(&pairs, None);
+            let span_deadline = if pos < limit {
+                None
+            } else {
+                Some(walk_deadline)
+            };
+            let verdicts = db.check_vector_hits_live(&pairs, None, span_deadline, &mut mm_budget);
             for (
-                &((tid, sid), (rrf_score, bm25_rank, vector_rank, vector_similarity)),
-                verdict,
-            ) in slice.iter().zip(verdicts)
+                idx_in_slice,
+                (&((tid, sid), (rrf_score, bm25_rank, vector_rank, vector_similarity)), verdict),
+            ) in slice.iter().zip(verdicts).enumerate()
             {
+                let rank_idx = pos + idx_in_slice;
+                let in_initial_window = rank_idx < limit;
                 match verdict {
                     HitCheckOutcome::LiveSpan(mut s) => {
-                        hydrate_span_inner(&mut s, &db.merkle)?;
+                        if let Err(e) = hydrate_span_inner(&mut s, &db.merkle) {
+                            if in_initial_window {
+                                return Err(e);
+                            }
+                            continue;
+                        }
                         let raw_trace_id = s.raw_trace_id().map(str::to_string);
                         let raw_span_id = s.raw_span_id().map(str::to_string);
                         let snippet = if !s.status_message.is_empty() {
@@ -34621,7 +34774,7 @@ impl TrajectDb {
                             span_preview: preview,
                         });
                     }
-                    HitCheckOutcome::LiveMultimodal => {
+                    HitCheckOutcome::LiveMultimodal | HitCheckOutcome::LiveTimedOut => {
                         out.push(HybridSearchHit {
                             trace_id: tid,
                             span_id: sid,
@@ -34636,7 +34789,9 @@ impl TrajectDb {
                     }
                     HitCheckOutcome::Gone | HitCheckOutcome::OtherTenant => {}
                     HitCheckOutcome::Unknown { read_err: Some(e) } => {
-                        return Err(e);
+                        if in_initial_window {
+                            return Err(e);
+                        }
                     }
                     HitCheckOutcome::Unknown { read_err: None } => {}
                 }
@@ -47584,7 +47739,9 @@ pub struct VectorSearchOutcome {
     pub index: VectorSearchIndex,
     /// Set when the answer is degraded: `rows_unreadable` when one or more candidate hits were
     /// hidden because their rows or multimodal records could not be read or cold/remote storage is
-    /// not attached (replacing any other reason); otherwise `ivf_not_attached`,
+    /// not attached, or the check ran out of time; replacements can then be missing, and hits can
+    /// be shown whose row no longer exists (replacing any other reason); otherwise
+    /// `ivf_not_attached`,
     /// `ivf_remote_detached_after_exclusions`, or `ivf_dropped_after_corruption` with
     /// `index == Hnsw`, or `ivf_needs_rebuild` with `index == Ivf` (or HNSW fallback past the
     /// delta cap).
@@ -47600,8 +47757,9 @@ const IVF_REASON_REMOTE_DETACHED: &str = "ivf_remote_detached_after_exclusions";
 const IVF_REASON_CORRUPT: &str = "ivf_dropped_after_corruption";
 /// The attached local IVF index masks a larger share of its vectors than the rebuild threshold.
 const IVF_REASON_NEEDS_REBUILD: &str = "ivf_needs_rebuild";
-/// One or more candidate hits were hidden because their rows or multimodal records could not be
-/// read or cold/remote storage is not attached.
+/// Candidate rows or multimodal records could not be read, cold/remote storage is not attached,
+/// or the check ran out of time; replacements can then be missing, and hits can be shown whose
+/// row no longer exists.
 const VECTOR_REASON_ROWS_UNREADABLE: &str = "rows_unreadable";
 
 /// Why the IVF index of a data directory was dropped, so vector search can report why it
@@ -51931,12 +52089,29 @@ const VECTOR_TENANT_KEYS: [&str; 5] = [
     "tenant_id",
 ];
 
+#[inline]
+fn vector_live_check_budget(max_query_ms: Option<u64>) -> std::time::Duration {
+    const MAX_LIVE_CHECK_MS: u64 = 5_000;
+    let ms = max_query_ms.map_or(MAX_LIVE_CHECK_MS, |m| m.min(MAX_LIVE_CHECK_MS));
+    std::time::Duration::from_millis(ms)
+}
+
 enum HitCheckOutcome {
     LiveSpan(Box<Span>),
     LiveMultimodal,
+    LiveTimedOut,
     OtherTenant,
     Gone,
     Unknown { read_err: Option<DbError> },
+}
+
+enum TraceReadState {
+    Loaded {
+        spans: Vec<Span>,
+        err: Option<DbError>,
+    },
+    TenantHalfRead(DbError),
+    TimedOut,
 }
 
 #[derive(Clone)]
@@ -51944,6 +52119,7 @@ enum CachedVectorVerdict {
     Live {
         raw_trace_id: Option<String>,
         raw_span_id: Option<String>,
+        degraded: bool,
     },
     OtherTenant,
     Gone,
@@ -51953,39 +52129,55 @@ enum CachedVectorVerdict {
 impl DbInner {
     /// Verify whether each candidate `(TraceId, SpanId)` hit from an in-memory vector or hybrid
     /// index still has a live span row or multimodal record. Reads each unique trace once using
-    /// `read_trace_spans_for_proof`, merges versions and delete markers like
-    /// `load_trace_spans_inner`, notes failed reads and continues, and batches multimodal record
-    /// lookups into a single `eval_lsm.multimodal_records_for_traces` call.
+    /// `read_trace_spans_for_proof`, retains only the requested spans, looks up delete markers
+    /// directly without copying the tombstone map, and checks span-less multimodal records via
+    /// `eval_lsm.live_record_ids`.
     fn check_vector_hits_live(
         &self,
         pairs: &[(TraceId, SpanId)],
         tenant_id: Option<&str>,
+        span_deadline: Option<std::time::Instant>,
+        mm_budget: &mut std::time::Duration,
     ) -> Vec<HitCheckOutcome> {
         if pairs.is_empty() {
             return Vec::new();
         }
-        if tenant_id.is_some_and(|t| t.trim().is_empty()) {
+        let want_t = tenant_id.map(str::trim);
+        if want_t == Some("") {
             return (0..pairs.len())
                 .map(|_| HitCheckOutcome::OtherTenant)
                 .collect();
         }
 
         let mut unique_traces: Vec<TraceId> = Vec::new();
-        let mut seen_traces: HashSet<TraceId> = HashSet::new();
-        for &(tid, _) in pairs {
-            if seen_traces.insert(tid) {
+        let mut wanted_by_trace: HashMap<TraceId, HashSet<SpanId>> = HashMap::new();
+        for &(tid, sid) in pairs {
+            let set = wanted_by_trace.entry(tid).or_insert_with(|| {
                 unique_traces.push(tid);
-            }
+                HashSet::new()
+            });
+            set.insert(sid);
         }
 
         let tomb_kr = self.config.resolved_key_ring();
-        let tomb_snap = self.active_lww_tombstone_snapshot();
-        let mut trace_rows: HashMap<TraceId, (Vec<Span>, Option<DbError>)> =
+        let use_durable_tombs = self.use_durable_lww_tombstones();
+        let mut trace_rows: HashMap<TraceId, TraceReadState> =
             HashMap::with_capacity(unique_traces.len());
         for tid in unique_traces {
+            if span_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                trace_rows.insert(tid, TraceReadState::TimedOut);
+                continue;
+            }
+            #[cfg(test)]
+            self.vector_live_trace_reads.fetch_add(1, Ordering::Relaxed);
+
+            let wanted_sids = &wanted_by_trace[&tid];
             let mut map: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
             let mut rank = 0u128;
             let mut consider = |sp: Span| {
+                if !wanted_sids.contains(&sp.span_id) {
+                    return;
+                }
                 rank += 1;
                 let key = sp.lww_key();
                 let in_ver = span_lww_version(&sp);
@@ -52002,8 +52194,19 @@ impl DbInner {
                     }
                 }
             };
+
             let mut trace_err: Option<DbError> = None;
+            let mut failed_elapsed = std::time::Duration::ZERO;
+            let mut tenant_half_read: Option<DbError> = None;
+
             for seg in &self.columnar.segments {
+                if want_t.is_none()
+                    && failed_elapsed >= std::time::Duration::from_secs(1)
+                    && seg.is_remote()
+                {
+                    continue;
+                }
+                let t0 = std::time::Instant::now();
                 match seg.read_trace_spans_for_proof(&tid) {
                     Ok(spans) => {
                         for sp in spans {
@@ -52011,57 +52214,110 @@ impl DbInner {
                         }
                     }
                     Err(e) => {
+                        failed_elapsed = failed_elapsed.saturating_add(t0.elapsed());
+                        if want_t.is_some() {
+                            // A tenant search trusts no half-read trace: stop at the first failure.
+                            tenant_half_read = Some(e);
+                            break;
+                        }
                         if trace_err.is_none() {
                             trace_err = Some(e);
                         }
                     }
                 }
             }
+
+            if let Some(e) = tenant_half_read {
+                trace_rows.insert(tid, TraceReadState::TenantHalfRead(e));
+                continue;
+            }
+
             for sp in self.span_memtable.spans_for_trace(&tid) {
-                consider((*sp).clone());
+                if wanted_sids.contains(&sp.span_id) {
+                    consider((*sp).clone());
+                }
             }
-            let live_spans = if map.is_empty() {
-                Vec::new()
+
+            if map.is_empty() {
+                trace_rows.insert(
+                    tid,
+                    TraceReadState::Loaded {
+                        spans: Vec::new(),
+                        err: trace_err,
+                    },
+                );
+                continue;
+            }
+
+            let tombs_res: Result<HashMap<SpanLwwKey, u64>> = if use_durable_tombs {
+                self.lww_tombstones.lookup_many(map.keys(), tomb_kr.as_ref())
             } else {
-                match tomb_snap.lookup_many(map.keys(), tomb_kr.as_ref()) {
-                    Ok(tombs) => {
-                        let mut out: Vec<Span> = map
-                            .into_iter()
-                            .filter_map(|(k, mut merger)| {
-                                if let Some(&tv) = tombs.get(&k) {
-                                    merger.push(tv, true, u128::MAX, Span::default());
-                                }
-                                let (ver, del, _, sp) = merger.finalize();
-                                if !del && tombs.get(&k).is_none_or(|&tv| ver > tv) {
-                                    Some(sp)
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        out.sort_by_key(|a| (a.start_ns, a.step_index));
-                        out
+                let mut found = HashMap::new();
+                for k in map.keys() {
+                    if let Some(&tv) = self.legacy_lww_tombstones.get(k) {
+                        found.insert(k.clone(), tv);
                     }
-                    Err(e) => {
+                }
+                Ok(found)
+            };
+
+            match tombs_res {
+                Ok(tombs) => {
+                    let mut out: Vec<Span> = map
+                        .into_iter()
+                        .filter_map(|(k, mut merger)| {
+                            if let Some(&tv) = tombs.get(&k) {
+                                merger.push(tv, true, u128::MAX, Span::default());
+                            }
+                            let (ver, del, _, sp) = merger.finalize();
+                            if !del
+                                && wanted_sids.contains(&sp.span_id)
+                                && tombs.get(&k).is_none_or(|&tv| ver > tv)
+                            {
+                                Some(sp)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    out.sort_by_key(|a| (a.start_ns, a.step_index));
+                    trace_rows.insert(
+                        tid,
+                        TraceReadState::Loaded {
+                            spans: out,
+                            err: trace_err,
+                        },
+                    );
+                }
+                Err(e) => {
+                    if want_t.is_some() {
+                        trace_rows.insert(tid, TraceReadState::TenantHalfRead(e));
+                    } else {
                         if trace_err.is_none() {
                             trace_err = Some(e);
                         }
-                        Vec::new()
+                        trace_rows.insert(
+                            tid,
+                            TraceReadState::Loaded {
+                                spans: Vec::new(),
+                                err: trace_err,
+                            },
+                        );
                     }
                 }
-            };
-            trace_rows.insert(tid, (live_spans, trace_err));
+            }
         }
 
-        self.resolve_vector_hit_outcomes(pairs, tenant_id, &trace_rows, true)
+        self.resolve_vector_hit_outcomes(pairs, tenant_id, &trace_rows, true, mm_budget)
     }
 
     fn resolve_vector_hit_outcomes(
         &self,
         pairs: &[(TraceId, SpanId)],
         tenant_id: Option<&str>,
-        trace_rows: &HashMap<TraceId, (Vec<Span>, Option<DbError>)>,
+        trace_rows: &HashMap<TraceId, TraceReadState>,
         include_pending_cold: bool,
+        mm_budget: &mut std::time::Duration,
     ) -> Vec<HitCheckOutcome> {
         let want_t = tenant_id.map(str::trim);
         if want_t == Some("") {
@@ -52077,45 +52333,57 @@ impl DbInner {
         let mut unresolved_untenanted_span: Vec<(usize, Span)> = Vec::new();
 
         for (i, &(tid, sid)) in pairs.iter().enumerate() {
-            let spans = &trace_rows[&tid].0;
-            if let Some(wt) = want_t {
-                let mut first_span: Option<&Span> = None;
-                let mut span_has_tenant = false;
-                let mut matched_span: Option<&Span> = None;
-                for sp in spans.iter().filter(|sp| sp.span_id == sid) {
-                    if first_span.is_none() {
-                        first_span = Some(sp);
-                    }
-                    for key in VECTOR_TENANT_KEYS {
-                        if let Some(val) = sp
-                            .attributes
-                            .get(key)
-                            .and_then(crate::model::span::tenant_value)
-                        {
-                            span_has_tenant = true;
-                            if val.as_ref() == wt && matched_span.is_none() {
-                                matched_span = Some(sp);
+            match &trace_rows[&tid] {
+                TraceReadState::TimedOut => {
+                    results[i] = Some(HitCheckOutcome::Unknown { read_err: None });
+                }
+                TraceReadState::TenantHalfRead(e) => {
+                    results[i] = Some(HitCheckOutcome::Unknown {
+                        read_err: Some(e.clone_class()),
+                    });
+                }
+                TraceReadState::Loaded { spans, .. } => {
+                    if let Some(wt) = want_t {
+                        let mut first_span: Option<&Span> = None;
+                        let mut span_has_tenant = false;
+                        let mut matched_span: Option<&Span> = None;
+                        for sp in spans.iter().filter(|sp| sp.span_id == sid) {
+                            if first_span.is_none() {
+                                first_span = Some(sp);
+                            }
+                            for key in VECTOR_TENANT_KEYS {
+                                if let Some(val) = sp
+                                    .attributes
+                                    .get(key)
+                                    .and_then(crate::model::span::tenant_value)
+                                {
+                                    span_has_tenant = true;
+                                    if val.as_ref() == wt && matched_span.is_none() {
+                                        matched_span = Some(sp);
+                                    }
+                                }
                             }
                         }
-                    }
-                }
-                if let Some(first) = first_span {
-                    if span_has_tenant {
-                        if let Some(sp) = matched_span {
-                            results[i] = Some(HitCheckOutcome::LiveSpan(Box::new(sp.clone())));
+                        if let Some(first) = first_span {
+                            if span_has_tenant {
+                                if let Some(sp) = matched_span {
+                                    results[i] =
+                                        Some(HitCheckOutcome::LiveSpan(Box::new(sp.clone())));
+                                } else {
+                                    results[i] = Some(HitCheckOutcome::OtherTenant);
+                                }
+                            } else {
+                                unresolved_untenanted_span.push((i, first.clone()));
+                            }
                         } else {
-                            results[i] = Some(HitCheckOutcome::OtherTenant);
+                            unresolved_no_span.push(i);
                         }
+                    } else if let Some(sp) = spans.iter().find(|sp| sp.span_id == sid) {
+                        results[i] = Some(HitCheckOutcome::LiveSpan(Box::new(sp.clone())));
                     } else {
-                        unresolved_untenanted_span.push((i, first.clone()));
+                        unresolved_no_span.push(i);
                     }
-                } else {
-                    unresolved_no_span.push(i);
                 }
-            } else if let Some(sp) = spans.iter().find(|sp| sp.span_id == sid) {
-                results[i] = Some(HitCheckOutcome::LiveSpan(Box::new(sp.clone())));
-            } else {
-                unresolved_no_span.push(i);
             }
         }
 
@@ -52144,13 +52412,17 @@ impl DbInner {
                         .as_ref()
                         .ok()
                         .and_then(|idx| idx.multimodal_vector_tenants.get(&pairs[i]));
+                    let tid = pairs[i].0;
+                    let trace_err = match &trace_rows[&tid] {
+                        TraceReadState::Loaded { err, .. } => err.as_ref(),
+                        _ => None,
+                    };
                     match mm_entry {
                         Some(tags) if tags.iter().any(|t| t == wt) => {
                             need_mm_check.push((i, None));
                         }
                         Some(_) => {
-                            let tid = pairs[i].0;
-                            if let Some(ref e) = trace_rows[&tid].1 {
+                            if let Some(e) = trace_err {
                                 results[i] = Some(HitCheckOutcome::Unknown {
                                     read_err: Some(e.clone_class()),
                                 });
@@ -52159,8 +52431,7 @@ impl DbInner {
                             }
                         }
                         None => {
-                            let tid = pairs[i].0;
-                            if let Some(ref e) = trace_rows[&tid].1 {
+                            if let Some(e) = trace_err {
                                 results[i] = Some(HitCheckOutcome::Unknown {
                                     read_err: Some(e.clone_class()),
                                 });
@@ -52181,82 +52452,58 @@ impl DbInner {
         }
 
         if !need_mm_check.is_empty() {
-            let mm_traces: HashSet<TraceId> =
-                need_mm_check.iter().map(|&(i, _)| pairs[i].0).collect();
-            match self.eval_lsm.multimodal_records_for_traces(&mm_traces) {
-                Ok((media, actions, voices, chunks)) => {
-                    let mut mm_live_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
-                    let mut mm_spanless_traces: HashSet<TraceId> = HashSet::new();
-                    for a in media {
-                        if let Some(sid) = a.span_id {
-                            mm_live_ids.insert((a.trace_id, sid));
+            let mut mm_order: Vec<TraceId> = Vec::new();
+            let mut by_trace: HashMap<TraceId, Vec<(usize, Option<Span>)>> = HashMap::new();
+            for item in need_mm_check {
+                let tid = pairs[item.0].0;
+                by_trace
+                    .entry(tid)
+                    .or_insert_with(|| {
+                        mm_order.push(tid);
+                        Vec::new()
+                    })
+                    .push(item);
+            }
+
+            for tid in mm_order {
+                let items = by_trace.remove(&tid).unwrap_or_default();
+                let wanted_sids: HashSet<SpanId> =
+                    items.iter().map(|&(i, _)| pairs[i].1).collect();
+                let mm = self
+                    .eval_lsm
+                    .live_record_ids(tid, &wanted_sids, synth_ids_current, mm_budget);
+                let trace_err = match &trace_rows[&tid] {
+                    TraceReadState::Loaded { err, .. } => err.as_ref(),
+                    _ => None,
+                };
+                for (i, maybe_untenanted_span) in items {
+                    let sid = pairs[i].1;
+                    let live_mm = mm.found_ids.contains(&sid)
+                        || (maybe_untenanted_span.is_none()
+                            && !synth_ids_current
+                            && mm.has_spanless_record);
+                    if live_mm {
+                        results[i] = Some(match maybe_untenanted_span {
+                            Some(sp) => HitCheckOutcome::LiveSpan(Box::new(sp)),
+                            None => HitCheckOutcome::LiveMultimodal,
+                        });
+                    } else if mm.timed_out {
+                        let any_err = trace_err.or(mm.first_read_err.as_ref());
+                        if want_t.is_none() && any_err.is_none() && !has_pending_store {
+                            results[i] = Some(HitCheckOutcome::LiveTimedOut);
                         } else {
-                            mm_spanless_traces.insert(a.trace_id);
-                        }
-                        mm_live_ids.insert((
-                            a.trace_id,
-                            synthetic_multimodal_span_id("media", &a.asset_id),
-                        ));
-                    }
-                    for act in actions {
-                        if let Some(sid) = act.span_id {
-                            mm_live_ids.insert((act.trace_id, sid));
-                        } else {
-                            mm_spanless_traces.insert(act.trace_id);
-                        }
-                        mm_live_ids.insert((
-                            act.trace_id,
-                            synthetic_multimodal_span_id("action", &act.action_id),
-                        ));
-                    }
-                    for vt in voices {
-                        if let Some(sid) = vt.span_id {
-                            mm_live_ids.insert((vt.trace_id, sid));
-                        } else {
-                            mm_spanless_traces.insert(vt.trace_id);
-                        }
-                        mm_live_ids.insert((
-                            vt.trace_id,
-                            synthetic_multimodal_span_id("voice", &vt.turn_id),
-                        ));
-                    }
-                    for (tid, track_id, chunk) in chunks {
-                        mm_live_ids.insert((
-                            tid,
-                            synthetic_multimodal_span_id(
-                                "chunk",
-                                &format!("{track_id}:{}", chunk.chunk_index),
-                            ),
-                        ));
-                        mm_spanless_traces.insert(tid);
-                    }
-                    for (i, maybe_untenanted_span) in need_mm_check {
-                        let (tid, sid) = pairs[i];
-                        let live_mm = mm_live_ids.contains(&(tid, sid))
-                            || (maybe_untenanted_span.is_none()
-                                && !synth_ids_current
-                                && mm_spanless_traces.contains(&tid));
-                        if live_mm {
-                            results[i] = Some(match maybe_untenanted_span {
-                                Some(sp) => HitCheckOutcome::LiveSpan(Box::new(sp)),
-                                None => HitCheckOutcome::LiveMultimodal,
-                            });
-                        } else if let Some(ref e) = trace_rows[&tid].1 {
                             results[i] = Some(HitCheckOutcome::Unknown {
-                                read_err: Some(e.clone_class()),
+                                read_err: any_err.map(DbError::clone_class),
                             });
-                        } else if has_pending_store {
-                            results[i] = Some(HitCheckOutcome::Unknown { read_err: None });
-                        } else {
-                            results[i] = Some(HitCheckOutcome::Gone);
                         }
-                    }
-                }
-                Err(e) => {
-                    for (i, _) in need_mm_check {
+                    } else if let Some(e) = trace_err.or(mm.first_read_err.as_ref()) {
                         results[i] = Some(HitCheckOutcome::Unknown {
                             read_err: Some(e.clone_class()),
                         });
+                    } else if has_pending_store {
+                        results[i] = Some(HitCheckOutcome::Unknown { read_err: None });
+                    } else {
+                        results[i] = Some(HitCheckOutcome::Gone);
                     }
                 }
             }
