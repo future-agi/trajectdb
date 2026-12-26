@@ -67194,11 +67194,14 @@ fn eval_pure_constant_expr(expr: &Expr) -> Option<Result<JsonValue>> {
         return None;
     }
     let empty_row = BTreeMap::new();
-    let qctx = QueryExecutionContext::new(
-        Some(PURE_CONST_EVAL_MAX_MS),
-        PURE_CONST_EVAL_MAX_MEMORY_BYTES,
-        None,
-    );
+    let timeout_ms = if !in_replicated_apply_context()
+        && crate::cluster::apply_level::forwarded_apply_level().is_none()
+    {
+        Some(PURE_CONST_EVAL_MAX_MS)
+    } else {
+        None
+    };
+    let qctx = QueryExecutionContext::new(timeout_ms, PURE_CONST_EVAL_MAX_MEMORY_BYTES, None);
     let extras = EvalContextExtras {
         qctx: Some(qctx.clone()),
         regex_abort: regex_abort_hook_from_qctx(&qctx),
@@ -67210,6 +67213,12 @@ fn eval_pure_constant_expr(expr: &Expr) -> Option<Result<JsonValue>> {
     };
     let val = eval_expr(expr, &empty_row, &ctx);
     if let Some(err) = ctx.take_eval_error() {
+        // The 4 MiB constant-evaluation cap is identical on every replica, so exceeding it is a
+        // deterministic statement refusal rather than a node-local resource fault.
+        let err = match err {
+            DbError::ResourceExhausted(msg) => DbError::InvalidArgument(msg),
+            other => other,
+        };
         return Some(Err(err));
     }
     Some(Ok(val))

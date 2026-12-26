@@ -88218,8 +88218,8 @@ mod routed_replication_tests {
                     .is_err(),
                 "direct query with non-UTC currentUser() timezone must still fail per row"
             );
-            // Findings 2, 3, 5: pure-constant evaluator must treat computed temporal casts/literals
-            // and implicit-row search functions as non-constant (None), and bound range() memory.
+            // Pure-constant evaluator must treat computed temporal casts/literals and implicit-row
+            // search functions as non-constant (None), and bound range() memory deterministically.
             let parse_proj_expr = |expr_sql: &str| -> crate::query::ast::Expr {
                 let sql = format!("SELECT {expr_sql} FROM spans");
                 let crate::query::ast::Statement::Select(sel) =
@@ -88253,11 +88253,55 @@ mod routed_replication_tests {
             }
             let huge_range = parse_proj_expr("toString(range(100000000))");
             match crate::query::executor::eval_pure_constant_expr_for_test(&huge_range) {
-                Some(Err(DbError::ResourceExhausted(_))) => {}
+                Some(Err(DbError::InvalidArgument(_))) => {}
                 other => panic!(
-                    "eval_pure_constant_expr must fail closed with ResourceExhausted on huge range(), got: {other:?}"
+                    "eval_pure_constant_expr must fail closed with InvalidArgument on huge range(), got: {other:?}"
                 ),
             }
+
+            // Replicated level-3 follower apply: an oversized constant range() timezone expression
+            // must be deterministically refused as a client error without halting Multi-Raft apply.
+            let db_huge = Arc::new(TrajectDb::open(DbConfig::new(dir.join("l3_huge_tz"))).unwrap());
+            let group_huge = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19993".to_string())]),
+                dir.join("l3_huge_tz_raft"),
+                db_huge.clone(),
+            ))
+            .unwrap();
+            let entry_huge = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(
+                    1,
+                    "CREATE MATERIALIZED VIEW v_huge_tz AS SELECT span_id FROM spans WHERE toHour(start_time, toString(range(100000000))) = 0".into(),
+                    None,
+                )
+                .to_log_bytes(3),
+            };
+            let ae_huge = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![entry_huge],
+                leader_commit: 1,
+            };
+            let (resp_huge, should_apply_huge) =
+                group_huge.handle_append_entries_deferred(&ae_huge).unwrap();
+            assert!(resp_huge.success && should_apply_huge);
+            group_huge.apply_committed().unwrap();
+            assert!(
+                !db_huge.is_multi_raft_apply_halted(),
+                "level-3 follower must not halt on oversized constant timezone range()"
+            );
+            assert!(
+                db_huge.query("SELECT span_id FROM v_huge_tz").is_err(),
+                "view with oversized constant timezone expression must be refused"
+            );
+            drop(group_huge);
         }
 
         // 4. Level 1 & 2 HTTP INSERT INTO spans ... toDateTime64(..., 'America/New_York') is accepted

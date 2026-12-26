@@ -56646,19 +56646,13 @@ mod route_fence_cutover_tests {
                     let (body, extra_hdr) = if req.starts_with("GET /health") {
                         (
                             r#"{"status":"ok"}"#,
-                            format!("X-TrajectDB-Apply-Level: {apply_level}
-"),
+                            format!("X-TrajectDB-Apply-Level: {apply_level}\r\n"),
                         )
                     } else {
                         (r#"{"applied":false}"#, String::new())
                     };
                     let resp = format!(
-                        "HTTP/1.1 200 OK
-Content-Type: application/json
-{extra_hdr}Content-Length: {}
-Connection: close
-
-{body}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = s.write_all(resp.as_bytes());
