@@ -432,7 +432,7 @@ _NAME_USED_DLTENSOR_VERSIONED = ctypes.create_string_buffer(b"used_dltensor_vers
 
 # ── Global Export Registry & Module-Level Trampoline Callbacks (Zero Leak / Zero Double-Free) ────
 
-_EXPORTS_LOCK = threading.Lock()
+_EXPORTS_LOCK = threading.RLock()
 _NEXT_EXPORT_ID = 1
 _LIVE_DLPACK_EXPORTS: Dict[int, "_ExportHolder"] = {}
 
@@ -1120,21 +1120,22 @@ class ShmTensorView:
         with _EXPORTS_LOCK:
             token_id = _NEXT_EXPORT_ID
             _NEXT_EXPORT_ID += 1
-            if use_versioned:
-                managed: Union[DLManagedTensor, DLManagedTensorVersioned] = DLManagedTensorVersioned(
-                    version=DLPackVersion(DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION),
-                    manager_ctx=ctypes.c_void_p(token_id),
-                    deleter=_dlpack_versioned_deleter_trampoline,
-                    flags=flags,
-                    dl_tensor=dl_tensor,
-                )
-            else:
-                managed = DLManagedTensor(
-                    dl_tensor=dl_tensor,
-                    manager_ctx=ctypes.c_void_p(token_id),
-                    deleter=_dlpack_deleter_trampoline,
-                )
-            holder = _ExportHolder(managed, shape_arr, strides_arr, lease_ref, copied_buf)
+        if use_versioned:
+            managed: Union[DLManagedTensor, DLManagedTensorVersioned] = DLManagedTensorVersioned(
+                version=DLPackVersion(DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION),
+                manager_ctx=ctypes.c_void_p(token_id),
+                deleter=_dlpack_versioned_deleter_trampoline,
+                flags=flags,
+                dl_tensor=dl_tensor,
+            )
+        else:
+            managed = DLManagedTensor(
+                dl_tensor=dl_tensor,
+                manager_ctx=ctypes.c_void_p(token_id),
+                deleter=_dlpack_deleter_trampoline,
+            )
+        holder = _ExportHolder(managed, shape_arr, strides_arr, lease_ref, copied_buf)
+        with _EXPORTS_LOCK:
             _LIVE_DLPACK_EXPORTS[token_id] = holder
 
         try:
@@ -1769,21 +1770,22 @@ class TdbdlTensorView:
         with _EXPORTS_LOCK:
             token_id = _NEXT_EXPORT_ID
             _NEXT_EXPORT_ID += 1
-            if use_versioned:
-                managed: Union[DLManagedTensor, DLManagedTensorVersioned] = DLManagedTensorVersioned(
-                    version=DLPackVersion(DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION),
-                    manager_ctx=ctypes.c_void_p(token_id),
-                    deleter=_dlpack_versioned_deleter_trampoline,
-                    flags=flags,
-                    dl_tensor=dl_tensor,
-                )
-            else:
-                managed = DLManagedTensor(
-                    dl_tensor=dl_tensor,
-                    manager_ctx=ctypes.c_void_p(token_id),
-                    deleter=_dlpack_deleter_trampoline,
-                )
-            holder = _ExportHolder(managed, shape_arr, strides_arr, None, pinned_buf)
+        if use_versioned:
+            managed: Union[DLManagedTensor, DLManagedTensorVersioned] = DLManagedTensorVersioned(
+                version=DLPackVersion(DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION),
+                manager_ctx=ctypes.c_void_p(token_id),
+                deleter=_dlpack_versioned_deleter_trampoline,
+                flags=flags,
+                dl_tensor=dl_tensor,
+            )
+        else:
+            managed = DLManagedTensor(
+                dl_tensor=dl_tensor,
+                manager_ctx=ctypes.c_void_p(token_id),
+                deleter=_dlpack_deleter_trampoline,
+            )
+        holder = _ExportHolder(managed, shape_arr, strides_arr, None, pinned_buf)
+        with _EXPORTS_LOCK:
             _LIVE_DLPACK_EXPORTS[token_id] = holder
 
         try:
@@ -2272,6 +2274,75 @@ def _index_tdbdl1_frames(data: Union[bytes, bytearray, memoryview]) -> List[Tupl
         mv.release()
 
 
+def _index_tdbdl1_file(path: str) -> List[Tuple[int, int]]:
+    """Scan a `TDBDL1` file by seeking over frame headers without loading payload bytes."""
+    offsets: List[Tuple[int, int]] = []
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        total = f.tell()
+        off = 0
+        while off < total:
+            if total - off < TDBDL1_HEADER_SIZE:
+                raise ValueError(f"truncated TDBDL1 header at offset {off}")
+            f.seek(off)
+            hdr = f.read(TDBDL1_HEADER_SIZE)
+            if len(hdr) < TDBDL1_HEADER_SIZE:
+                raise ValueError(f"truncated TDBDL1 header at offset {off}")
+            magic, _f, _e, _r, _w, _nt, _bs, payload_bytes, _crc, _cl, _r0, _r1 = (
+                _TDBDL1_HEADER_STRUCT.unpack_from(hdr, 0)
+            )
+            if magic != TDBDL1_MAGIC:
+                raise ValueError(f"corrupt TDBDL1 magic at offset {off}: {magic!r}")
+            if payload_bytes > MAX_TENSOR_BYTES:
+                raise ValueError(f"TDBDL1 payload_bytes {payload_bytes} exceeds 4 GiB cap")
+            frame_len = TDBDL1_HEADER_SIZE + int(payload_bytes)
+            if off + frame_len > total:
+                raise ValueError(f"truncated TDBDL1 frame at offset {off}")
+            offsets.append((off, frame_len))
+            off += frame_len
+    return offsets
+
+
+def _make_tdbdl_file_slice_reader(
+    path: str,
+    spans: List[Tuple[int, int]],
+    verify_crc: bool,
+    framework: Optional[str],
+) -> Callable[[], Iterator[Any]]:
+    def _read() -> Iterator[Any]:
+        with open(path, "rb") as f:
+            for off, flen in spans:
+                f.seek(off)
+                raw = f.read(flen)
+                if len(raw) != flen:
+                    raise ValueError(f"truncated TDBDL1 frame at offset {off} in {path}")
+                batch, _ = decode_dlpack_stream_frame(raw, verify_crc=verify_crc)
+                yield _convert_batch_framework(batch, framework)
+
+    return _read
+
+
+def _make_tdbdl_bytes_slice_reader(
+    chunk_bytes: bytes,
+    rel_spans: List[Tuple[int, int]],
+    verify_crc: bool,
+    framework: Optional[str],
+) -> Callable[[], Iterator[Any]]:
+    def _read() -> Iterator[Any]:
+        mv = memoryview(chunk_bytes)
+        try:
+            for off, flen in rel_spans:
+                batch, _ = decode_dlpack_stream_frame(
+                    mv[off : off + flen],
+                    verify_crc=verify_crc,
+                )
+                yield _convert_batch_framework(batch, framework)
+        finally:
+            mv.release()
+
+    return _read
+
+
 def _snapshot_shm_batch_to_tdbdl1(batch: ShmTensorBatch) -> bytes:
     tensors: List[Tuple[str, DLDataType, Tuple[int, ...], bytes]] = []
     for name, view in batch.items():
@@ -2577,7 +2648,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 self._cursor = cursor_token
             self._batches_yielded += 1
 
-    def _iter_ring(self, wid: int, nworkers: int, eff_rank: int) -> Iterator[Any]:
+    def _iter_ring(self, wid: int, nworkers: int, eff_rank: int, eff_world: int) -> Iterator[Any]:
         rp = self.ring_path
         assigned_paths: List[str] = []
         if isinstance(rp, str):
@@ -2598,7 +2669,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             if path is not None:
                 assigned_paths = [path]
         elif isinstance(rp, (list, tuple)):
-            assigned_paths = list(rp[wid::nworkers])
+            assigned_paths = list(rp[eff_rank::eff_world])
 
         if not assigned_paths:
             return
@@ -2620,15 +2691,36 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                     self._record_batch_progress(batch.batch_seq, None)
                     yield _convert_batch_framework(batch, self.framework)
 
-    def _iter_tdbdl1_stream(self, stream_obj: Any, wid: int, nworkers: int) -> Iterator[Any]:
+    def _iter_tdbdl1_stream(
+        self,
+        stream_obj: Any,
+        wid: int,
+        nworkers: int,
+        eff_rank: int = 0,
+        eff_world: int = 1,
+    ) -> Iterator[Any]:
         resume_after = self._last_batch_seq
         idx = 0
         for batch in iter_dlpack_stream_frames(stream_obj, verify_crc=self.verify_crc):
-            if nworkers > 1 and (idx % nworkers) != wid:
+            hdr_rank = int(batch.rank)
+            hdr_world = int(batch.world_size)
+            if hdr_world == 1 and hdr_rank == 0:
+                # Single-rank unsharded stream: partition frames across effective (rank, worker).
+                keep = (eff_world <= 1) or ((idx % eff_world) == eff_rank)
+            elif hdr_world == eff_world and hdr_rank == eff_rank:
+                keep = True
+            elif hdr_world == self.world_size and hdr_rank == self.rank:
+                keep = (nworkers <= 1) or ((idx % nworkers) == wid)
+            else:
                 batch.release()
-                idx += 1
-                continue
+                raise ValueError(
+                    f"TDBDL1 frame header rank/world_size ({hdr_rank}/{hdr_world}) does not match "
+                    f"dataset ({self.rank}/{self.world_size}, effective {eff_rank}/{eff_world})"
+                )
             idx += 1
+            if not keep:
+                batch.release()
+                continue
             if batch.batch_seq <= resume_after:
                 batch.release()
                 continue
@@ -2763,10 +2855,12 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 self._cursor_epoch = self.epoch
         wid, nworkers, eff_rank, eff_world = self._effective_worker()
         if self.ring_path is not None:
-            yield from self._iter_ring(wid, nworkers, eff_rank)
+            yield from self._iter_ring(wid, nworkers, eff_rank, eff_world)
             return
         if self.stream_bytes is not None:
-            yield from self._iter_tdbdl1_stream(self.stream_bytes, wid, nworkers)
+            yield from self._iter_tdbdl1_stream(
+                self.stream_bytes, wid, nworkers, eff_rank=eff_rank, eff_world=eff_world
+            )
             return
         assert self.endpoint is not None
         if self.endpoint.startswith(("http://", "https://")):
@@ -2774,7 +2868,9 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             return
         local_path = self.endpoint[7:] if self.endpoint.startswith("file://") else self.endpoint
         with open(local_path, "rb") as f:
-            yield from self._iter_tdbdl1_stream(f, wid, nworkers)
+            yield from self._iter_tdbdl1_stream(
+                f, wid, nworkers, eff_rank=eff_rank, eff_world=eff_world
+            )
 
 
 class _PrefixedStream:
@@ -2990,14 +3086,8 @@ class TrajectDbRayDatasource:
         if parallelism < 1:
             raise ValueError(f"parallelism must be >= 1, got {parallelism}")
 
-        if self.stream_bytes is not None or self.stream_path is not None:
-            if self.stream_bytes is not None:
-                buf = self.stream_bytes
-            else:
-                assert self.stream_path is not None
-                with open(self.stream_path, "rb") as f:
-                    buf = f.read()
-            index = _index_tdbdl1_frames(buf)
+        if self.stream_path is not None:
+            index = _index_tdbdl1_file(self.stream_path)
             n = len(index)
             base = n // parallelism
             rem = n % parallelism
@@ -3007,34 +3097,58 @@ class TrajectDbRayDatasource:
                 length = base + (1 if r < rem else 0)
                 slice_spans = index[start : start + length]
                 size_bytes = sum(flen for (_, flen) in slice_spans)
-
-                def _make_tdbdl_reader(
-                    spans: List[Tuple[int, int]] = slice_spans,
-                    raw: bytes = buf,
-                ) -> Callable[[], Iterator[Any]]:
-                    def _read() -> Iterator[Any]:
-                        mv = memoryview(raw)
-                        try:
-                            for off, flen in spans:
-                                batch, _ = decode_dlpack_stream_frame(
-                                    mv[off : off + flen],
-                                    verify_crc=self.verify_crc,
-                                )
-                                yield _convert_batch_framework(batch, self.framework)
-                        finally:
-                            mv.release()
-
-                    return _read
-
                 tasks.append(
                     RayReadTask(
-                        read_fn=_make_tdbdl_reader(),
+                        read_fn=_make_tdbdl_file_slice_reader(
+                            self.stream_path,
+                            list(slice_spans),
+                            self.verify_crc,
+                            self.framework,
+                        ),
                         metadata={
                             "rank": r,
                             "world_size": parallelism,
                             "epoch": self.epoch,
                             "num_blocks": len(slice_spans),
                             "size_bytes": size_bytes,
+                        },
+                    )
+                )
+            return tasks
+
+        if self.stream_bytes is not None:
+            buf = self.stream_bytes
+            index = _index_tdbdl1_frames(buf)
+            n = len(index)
+            base = n // parallelism
+            rem = n % parallelism
+            tasks = []
+            for r in range(parallelism):
+                start = r * base + min(r, rem)
+                length = base + (1 if r < rem else 0)
+                slice_spans = index[start : start + length]
+                rel_spans: List[Tuple[int, int]] = []
+                parts: List[bytes] = []
+                rel_off = 0
+                for off, flen in slice_spans:
+                    parts.append(buf[off : off + flen])
+                    rel_spans.append((rel_off, flen))
+                    rel_off += flen
+                chunk_bytes = b"".join(parts)
+                tasks.append(
+                    RayReadTask(
+                        read_fn=_make_tdbdl_bytes_slice_reader(
+                            chunk_bytes,
+                            rel_spans,
+                            self.verify_crc,
+                            self.framework,
+                        ),
+                        metadata={
+                            "rank": r,
+                            "world_size": parallelism,
+                            "epoch": self.epoch,
+                            "num_blocks": len(slice_spans),
+                            "size_bytes": rel_off,
                         },
                     )
                 )
@@ -3061,45 +3175,34 @@ class TrajectDbRayDatasource:
                     for batch in loader:
                         with batch:
                             chunks.append(_snapshot_shm_batch_to_tdbdl1(batch))
-                buf = b"".join(chunks)
-                index = _index_tdbdl1_frames(buf)
-                n = len(index)
+                n = len(chunks)
                 base = n // parallelism
                 rem = n % parallelism
                 tasks = []
                 for r in range(parallelism):
                     start = r * base + min(r, rem)
                     length = base + (1 if r < rem else 0)
-                    slice_spans = index[start : start + length]
-                    size_bytes = sum(flen for (_, flen) in slice_spans)
-
-                    def _make_single_ring_reader(
-                        spans: List[Tuple[int, int]] = slice_spans,
-                        raw: bytes = buf,
-                    ) -> Callable[[], Iterator[Any]]:
-                        def _read() -> Iterator[Any]:
-                            mv = memoryview(raw)
-                            try:
-                                for off, flen in spans:
-                                    batch, _ = decode_dlpack_stream_frame(
-                                        mv[off : off + flen],
-                                        verify_crc=self.verify_crc,
-                                    )
-                                    yield _convert_batch_framework(batch, self.framework)
-                            finally:
-                                mv.release()
-
-                        return _read
-
+                    task_chunks = chunks[start : start + length]
+                    rel_spans: List[Tuple[int, int]] = []
+                    rel_off = 0
+                    for ch in task_chunks:
+                        rel_spans.append((rel_off, len(ch)))
+                        rel_off += len(ch)
+                    chunk_bytes = b"".join(task_chunks)
                     tasks.append(
                         RayReadTask(
-                            read_fn=_make_single_ring_reader(),
+                            read_fn=_make_tdbdl_bytes_slice_reader(
+                                chunk_bytes,
+                                rel_spans,
+                                self.verify_crc,
+                                self.framework,
+                            ),
                             metadata={
                                 "rank": r,
                                 "world_size": parallelism,
                                 "epoch": self.epoch,
-                                "num_blocks": len(slice_spans),
-                                "size_bytes": size_bytes,
+                                "num_blocks": len(task_chunks),
+                                "size_bytes": rel_off,
                             },
                         )
                     )

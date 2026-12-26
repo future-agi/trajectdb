@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
+import tempfile
 from pathlib import Path
 
 from setuptools import Distribution, setup
@@ -29,19 +31,70 @@ def _native_lib_names() -> list[str]:
     return ["libtrajectdb.so"]
 
 
+_CARGO_PKG_NAME_RE = re.compile(r'(?m)^\s*name\s*=\s*"trajectdb"\s*$')
+
+
+def _is_trajectdb_cargo_toml(cargo_toml: Path) -> bool:
+    if not cargo_toml.is_file():
+        return False
+    try:
+        text = cargo_toml.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(_CARGO_PKG_NAME_RE.search(text))
+
+
+def _is_temporary_path(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    temp_roots: list[Path] = []
+    for raw in (tempfile.gettempdir(), "/tmp", "/var/tmp"):
+        if raw:
+            try:
+                temp_roots.append(Path(raw).resolve())
+            except OSError:
+                pass
+    for root in temp_roots:
+        if resolved == root or root in resolved.parents:
+            return True
+    return False
+
+
 def _detect_repo_root() -> Path | None:
     sdk_dir = Path(__file__).resolve().parent
     candidate = sdk_dir.parent.parent
-    if (candidate / "Cargo.toml").is_file():
+    if sdk_dir == candidate / "sdk" / "python" and _is_trajectdb_cargo_toml(candidate / "Cargo.toml"):
         return candidate
     return None
+
+
+def _cargo_target_search_dirs(repo_root: Path | None) -> list[Path]:
+    dirs: list[Path] = []
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_target:
+        tpath = Path(env_target)
+        if not tpath.is_absolute():
+            base = repo_root if repo_root is not None else Path.cwd()
+            tpath = (base / tpath).resolve()
+        dirs.extend([tpath / "release", tpath / "edge", tpath / "debug"])
+    if repo_root is not None:
+        dirs.extend(
+            [
+                repo_root / "target" / "release",
+                repo_root / "target" / "edge",
+                repo_root / "target" / "debug",
+            ]
+        )
+    return dirs
 
 
 def _locate_prebuilt_native_lib(repo_root: Path | None) -> Path | None:
     names = _native_lib_names()
     env_lib = os.environ.get("TRAJECTDB_LIB_PATH")
-    if env_lib:
-        p = Path(env_lib)
+    if env_lib is not None and env_lib.strip():
+        p = Path(env_lib.strip())
         if p.is_file():
             return p
         if p.is_dir():
@@ -49,17 +102,14 @@ def _locate_prebuilt_native_lib(repo_root: Path | None) -> Path | None:
                 cand = p / nm
                 if cand.is_file():
                     return cand
+        raise RuntimeError(
+            f"TRAJECTDB_LIB_PATH={env_lib!r} does not resolve to a TrajectDB native library "
+            f"(expected one of: {', '.join(names)})"
+        )
 
     sdk_dir = Path(__file__).resolve().parent
     search_dirs: list[Path] = [sdk_dir]
-    if repo_root is not None:
-        search_dirs.extend(
-            [
-                repo_root / "target" / "release",
-                repo_root / "target" / "edge",
-                repo_root / "target" / "debug",
-            ]
-        )
+    search_dirs.extend(_cargo_target_search_dirs(repo_root))
     for d in search_dirs:
         for nm in names:
             cand = d / nm
@@ -117,9 +167,14 @@ class BuildPyWithNativeMeta(_build_py):
             self._extra_outputs.append(str(dst))
 
         meta_path = build_lib / "_trajectdb_build_meta.py"
+        persisted_root = (
+            REPO_ROOT
+            if (REPO_ROOT is not None and not _is_temporary_path(REPO_ROOT))
+            else None
+        )
         meta_lines = [
             '"""Auto-generated TrajectDB native library discovery metadata."""',
-            f"SOURCE_REPO_ROOT = {str(REPO_ROOT)!r}" if REPO_ROOT is not None else "SOURCE_REPO_ROOT = None",
+            f"SOURCE_REPO_ROOT = {str(persisted_root)!r}" if persisted_root is not None else "SOURCE_REPO_ROOT = None",
             f"BUNDLED_LIB_NAME = {bundled_name!r}",
             "",
         ]
