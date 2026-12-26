@@ -15738,6 +15738,21 @@ impl ShardRaftGroup {
             }
             _ => {}
         }
+        if matches!(
+            stmt,
+            Statement::DropTable { .. }
+                | Statement::TruncateTable { .. }
+                | Statement::AlterTable { .. }
+                | Statement::DropDatabase { .. }
+        ) && self.leader_ready_for_catalog_check()?
+        {
+            crate::query::executor::pre_check_statement_rights(
+                &self.db,
+                stmt,
+                active_role,
+                active_database,
+            )?;
+        }
         // Pre-authorize all dictionary lookup expressions (`dictGet*`, `dictHas`) on the leader
         // BEFORE proposing to Raft, so denied or missing dictionaries never enter consensus and
         // halt followers. While the shard apply level is below

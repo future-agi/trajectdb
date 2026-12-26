@@ -5706,6 +5706,119 @@ fn pre_check_ddl_authorization_at_level_inner(
     Ok(DdlPreCheckOutcome::Proceed)
 }
 
+/// Pre-check statement authorization for `DROP TABLE`, `TRUNCATE TABLE`, built-in `ALTER TABLE`,
+/// and `DROP DATABASE` on a Multi-Raft leader before appending the statement to the Raft log.
+pub(crate) fn pre_check_statement_rights(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    active_database: Option<&str>,
+) -> Result<()> {
+    match stmt {
+        Statement::DropTable { database, name, .. }
+        | Statement::TruncateTable { database, name, .. } => {
+            let caller = resolve_caller_identity(db, active_role)?;
+            let eff_db = database
+                .as_deref()
+                .or(active_database)
+                .unwrap_or("default");
+            if let Some(actual_name) = resolve_custom_table_name(db, name) {
+                match db.custom_tables().describe_table(&actual_name) {
+                    Ok(schema) => {
+                        let schema_db = if schema.database.is_empty() {
+                            "default"
+                        } else {
+                            schema.database.as_str()
+                        };
+                        if schema_db.eq_ignore_ascii_case(eff_db) {
+                            schema.check_owner_access(
+                                caller.role_name.as_deref(),
+                                caller.is_admin,
+                                caller.tenant_scope.as_deref(),
+                            )?;
+                        }
+                    }
+                    Err(DbError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            } else if eff_db.eq_ignore_ascii_case("default") && !caller.is_admin {
+                let (op, verb) = if matches!(stmt, Statement::DropTable { .. }) {
+                    ("DROP TABLE", "DROP")
+                } else {
+                    ("TRUNCATE TABLE", "TRUNCATE")
+                };
+                db.custom_tables().ensure_not_unavailable(name, op)?;
+                return Err(DbError::PermissionDenied(format!(
+                    "only an admin/superuser may {verb} legacy user table '{name}'"
+                )));
+            }
+        }
+        Statement::AlterTable {
+            database,
+            table,
+            actions,
+        } => {
+            let eff_db = database
+                .as_deref()
+                .or(active_database)
+                .unwrap_or("default");
+            if resolve_custom_table_name(db, table).is_none()
+                && eff_db.eq_ignore_ascii_case("default")
+                && let Some(builtin_tbl) = normalize_builtin_extensible_table(table)
+            {
+                let remove_ttl_only = !actions.is_empty()
+                    && actions
+                        .iter()
+                        .all(|a| matches!(a, AlterTableAction::RemoveTtl));
+                if !remove_ttl_only {
+                    let caller = resolve_caller_identity(db, active_role)?;
+                    for action in actions {
+                        match action {
+                            AlterTableAction::Update { .. }
+                            | AlterTableAction::DeleteWhere { .. } => {}
+                            AlterTableAction::AddColumn { .. }
+                            | AlterTableAction::DropColumn { .. }
+                            | AlterTableAction::ModifyColumn { .. }
+                            | AlterTableAction::RenameColumn { .. }
+                            | AlterTableAction::ClearColumn { .. } => {
+                                if !caller.is_admin {
+                                    return Err(DbError::PermissionDenied(format!(
+                                        "only an admin may alter built-in table '{builtin_tbl}'"
+                                    )));
+                                }
+                                db.check_builtin_schema_write_rbac(builtin_tbl, active_role)?;
+                            }
+                            AlterTableAction::AddIndex { .. }
+                            | AlterTableAction::DropIndex { .. }
+                            | AlterTableAction::MaterializeIndex { .. }
+                            | AlterTableAction::ClearIndex { .. }
+                            | AlterTableAction::AddProjection { .. }
+                            | AlterTableAction::DropProjection { .. }
+                            | AlterTableAction::MaterializeProjection { .. }
+                            | AlterTableAction::ClearProjection { .. }
+                            | AlterTableAction::ModifyTtl { .. }
+                            | AlterTableAction::RemoveTtl
+                            | AlterTableAction::ModifySetting { .. }
+                            | AlterTableAction::ModifyComment { .. } => {
+                                if !caller.is_admin {
+                                    return Err(DbError::PermissionDenied(format!(
+                                        "only an admin may alter built-in table '{builtin_tbl}'"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Statement::DropDatabase { .. } => {
+            db.check_database_admin_rbac(active_role)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// TRA-308 / TRA-238: leader-side check run before a Multi-Raft entry carrying `stmt` is
 /// proposed. Rejects string literals that `INSERT ... VALUES`, `UPDATE ... SET` or
 /// `ALTER TABLE ... UPDATE` would write into an `Array`, `Tuple` or `Map` column of a custom
