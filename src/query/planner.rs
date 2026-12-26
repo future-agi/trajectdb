@@ -219,7 +219,7 @@ impl QueryPlan {
 
 /// Extract sound literal >=3-byte substring pieces from a SQL `LIKE`/`ILIKE` pattern
 /// (splits on `%`, `_`, and `\` escapes so needles remain 100% sound with zero false negatives
-/// under both Standard SQL and ClickHouse `LIKE` backslash-escape dialects — `TRA-21`).
+/// under both Standard SQL and ClickHouse `LIKE` backslash-escape dialects).
 fn extract_like_literal_needles(pattern: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -257,7 +257,7 @@ fn extract_like_literal_needles(pattern: &str) -> Vec<String> {
 /// callers route the needle to `upper_*_trigram_needles` so pruning runs ONLY on segments
 /// where `!zm.has_upper_case_expansion` (keeping full bloom pruning on ASCII segments while
 /// preserving 100% soundness on `ß`->`SS`, `ﬁ`->`FI`, `ı`->`I`, `ſ`->`S`).
-/// A case mapping nested UNDER `UPPER` is never unwrapped (TRA-81): `UPPER(LOWER(x))` maps `ẞ`
+/// A case mapping nested UNDER `UPPER` is never unwrapped: `UPPER(LOWER(x))` maps `ẞ`
 /// (whose own uppercase does not expand, so its segment is not flagged) to `ß` and then to `SS`.
 fn unwrap_trigram_target(expr: &Expr) -> (&Expr, bool) {
     match expr {
@@ -612,7 +612,7 @@ fn extract_pushdown_hints_depth(expr: &Expr, hints: &mut PushdownHints, or_depth
                     }
                     // Numeric attribute comparisons also accept parseable
                     // strings such as "0503" and "5.03e2". The text Bloom
-                    // cannot prove absence of a numeric value (TRA-318).
+                    // cannot prove absence of a numeric value.
                     (BinOp::Eq, Literal::Int(_) | Literal::Float(_)) => {}
                     (BinOp::Eq, Literal::Bool(b)) if !is_array_path => {
                         hints.attr_eq_filters.push((
@@ -1541,6 +1541,17 @@ fn lookup_projection_alias<'a>(
     None
 }
 
+fn select_item_expands_wildcard(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Wildcard => true,
+        SelectItem::Expr { expr, .. } => match expr {
+            Expr::Column(c) => c.trim().ends_with(".*"),
+            Expr::Function { name, .. } => name == "__WILDCARD_EXCEPT__",
+            _ => false,
+        },
+    }
+}
+
 fn resolve_expr_aliases<'a>(
     expr: &'a Expr,
     projections: &'a [SelectItem],
@@ -1558,9 +1569,31 @@ fn resolve_expr_aliases<'a>(
                 (expr, None)
             }
         }
-        Expr::Literal(Literal::Int(ord)) if *ord >= 1 => {
-            let idx = (*ord - 1) as usize;
-            if let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx) {
+        Expr::Ordinal(ord) if *ord >= 1 => {
+            let idx = *ord - 1;
+            let legacy_ordinals =
+                crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
+            let has_preceding_wildcard = !legacy_ordinals
+                && projections
+                    .get(..=idx)
+                    .is_none_or(|prefix| prefix.iter().any(select_item_expands_wildcard));
+            if !has_preceding_wildcard
+                && let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx)
+            {
+                let (resolved, nested_alias) =
+                    resolve_expr_aliases(proj_expr, projections, depth + 1);
+                (resolved, alias.clone().or(nested_alias))
+            } else {
+                (expr, None)
+            }
+        }
+        Expr::Literal(Literal::Int(ord))
+            if *ord >= 1
+                && crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active() =>
+        {
+            if let Ok(idx) = usize::try_from(*ord - 1)
+                && let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx)
+            {
                 let (resolved, nested_alias) =
                     resolve_expr_aliases(proj_expr, projections, depth + 1);
                 (resolved, alias.clone().or(nested_alias))
@@ -2543,5 +2576,49 @@ mod tests {
         let mut hints_neg = PushdownHints::default();
         extract_pushdown_hints(&not_in, &mut hints_neg);
         assert!(hints_neg.trace_ids_in.is_empty());
+    }
+
+    #[test]
+    fn test_extract_hybrid_order_spec_handles_ordinal_and_ignores_constant() {
+        let stmt_vec = match crate::query::parser::parse_query(
+            "SELECT COSINE_DISTANCE(embedding, [1, 0, 0]) AS d, name FROM spans ORDER BY 1 LIMIT 5",
+        )
+        .unwrap()
+        {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected Select, got {other:?}"),
+        };
+        let spec_vec = extract_hybrid_order_spec(&stmt_vec)
+            .expect("ORDER BY 1 on COSINE_DISTANCE must resolve native vector top-k spec");
+        assert!(spec_vec.vector_metric.is_some());
+        assert_eq!(spec_vec.query_vector.as_deref(), Some(&[1.0f32, 0.0, 0.0][..]));
+
+        for sql in [
+            "SELECT *, COSINE_DISTANCE(embedding, [1, 0, 0]) AS d FROM spans ORDER BY 1 LIMIT 5",
+            "SELECT *, COSINE_DISTANCE(embedding, [1, 0, 0]) AS d FROM spans ORDER BY 2 LIMIT 5",
+            "SELECT s.*, COSINE_DISTANCE(embedding, [1, 0, 0]) AS d FROM spans s ORDER BY 2 LIMIT 5",
+        ] {
+            let stmt_wc = match crate::query::parser::parse_query(sql).unwrap() {
+                crate::query::ast::Statement::Select(s) => s,
+                other => panic!("expected Select, got {other:?}"),
+            };
+            assert!(
+                extract_hybrid_order_spec(&stmt_wc).is_none(),
+                "wildcard-preceded ordinal must not resolve to vector distance: {sql}"
+            );
+        }
+
+        let stmt_const = match crate::query::parser::parse_query(
+            "SELECT COSINE_DISTANCE(embedding, [1, 0, 0]) AS d, name FROM spans ORDER BY (1) LIMIT 5",
+        )
+        .unwrap()
+        {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected Select, got {other:?}"),
+        };
+        assert!(
+            extract_hybrid_order_spec(&stmt_const).is_none(),
+            "ORDER BY (1) is a constant integer expression, not column ordinal 1"
+        );
     }
 }

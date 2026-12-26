@@ -1,4 +1,4 @@
-//! End-to-End Verification Suite for TrajectDB v1.12.0 Track 3C:
+//! End-to-End Verification Suite for TrajectDB v1.12.0 Hybrid Search & CBO:
 //! 1. ACORN-style inline prefilter pushdown in `TIV2` RaBitQ++ (`Bits4` / `Bits2`) & `TIV1` (`Bits1`)
 //!    with >= 98% Recall@10 on 1% selective filters over 10,000 multi-tenant vectors, 0 cross-tenant
 //!    leaks, zero top-K starvation, and O(1) empty-prefilter fast-path.
