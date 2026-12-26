@@ -10915,88 +10915,6 @@ fn execute_statement_inner_body(
             _ => unreachable!(),
         });
     }
-    if crate::cluster::multi_raft::raft_migration_later_statement_already_applied() {
-        match &stmt {
-            Statement::DeleteFrom { table, .. }
-                if table.eq_ignore_ascii_case("spans")
-                    || resolve_custom_table_name(db, table).is_some() =>
-            {
-                return Ok(ok_status_res("DELETE", 0, start));
-            }
-            Statement::UpdateTable { table, .. }
-                if resolve_custom_table_name(db, table).is_some() =>
-            {
-                return Ok(ok_status_res("UPDATE", 0, start));
-            }
-            Statement::AlterTable { table, actions, .. }
-                if !actions.is_empty()
-                    && actions.iter().all(|a| {
-                        matches!(
-                            a,
-                            AlterTableAction::Update { .. } | AlterTableAction::DeleteWhere { .. }
-                        )
-                    })
-                    && resolve_custom_table_name(db, table).is_some() =>
-            {
-                return Ok(ok_status_res(&format!("ALTER TABLE {table}"), 0, start));
-            }
-            Statement::CreateMaterializedView { name, .. } if db.has_materialized_view(name)? => {
-                return Ok(QueryResult {
-                    columns: vec!["view_name".into(), "status".into(), "row_count".into()],
-                    rows: vec![vec![
-                        JsonValue::String(name.clone()),
-                        JsonValue::String("CREATED".into()),
-                        JsonValue::Int(0),
-                    ]],
-                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    segments_scanned: 0,
-                    segments_pruned: 0,
-                    text_output: None,
-                    extra_json: None,
-                });
-            }
-            Statement::CreateClickHouseMv { name, .. }
-                if db
-                    .mv_catalog()
-                    .get_mv(name)?
-                    .is_some_and(|def| def.name.eq_ignore_ascii_case(name))
-                    || db
-                        .mv_catalog()
-                        .get_mv(&name.to_ascii_lowercase())?
-                        .is_some_and(|def| def.name.eq_ignore_ascii_case(name)) =>
-            {
-                return Ok(QueryResult {
-                    columns: vec!["view_name".into(), "status".into(), "row_count".into()],
-                    rows: vec![vec![
-                        JsonValue::String(name.clone()),
-                        JsonValue::String("CREATED".into()),
-                        JsonValue::Int(0),
-                    ]],
-                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    segments_scanned: 0,
-                    segments_pruned: 0,
-                    text_output: None,
-                    extra_json: None,
-                });
-            }
-            Statement::RefreshMaterializedView { name } if db.has_materialized_view(name)? => {
-                return Ok(QueryResult {
-                    columns: vec!["view_name".into(), "status".into(), "row_count".into()],
-                    rows: vec![vec![
-                        JsonValue::String(name.clone()),
-                        JsonValue::String("REFRESHED".into()),
-                        JsonValue::Int(0),
-                    ]],
-                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    segments_scanned: 0,
-                    segments_pruned: 0,
-                    text_output: None,
-                    extra_json: None,
-                });
-            }
-            _ => {}
-        }
-    }
     match stmt {
         Statement::Select(sel) => execute_select(db, sel, start, active_role, session_id, qctx),
         Statement::SetOp {
@@ -11711,11 +11629,45 @@ fn execute_statement_inner_body(
             let _post_commit_qctx_guard = ActiveQueryExecCtxGuard::enter(&post_commit_qctx);
 
             if let Some(actual_name) = resolve_custom_table_name(db, &table) {
+                let mig_alter = crate::cluster::multi_raft::begin_migration_alter_table();
                 let mut affected = 0usize;
                 for (action_idx, action) in actions.into_iter().enumerate() {
                     crate::cluster::multi_raft::set_raft_apply_action_index(
                         (action_idx + 1) as u32,
                     );
+                    let mut resuming_action_flag: Option<bool> = None;
+                    if let Some(info) = mig_alter {
+                        if let Some((a_done, saved_flag)) = info.resume_action {
+                            if action_idx < a_done {
+                                continue;
+                            }
+                            if action_idx == a_done {
+                                resuming_action_flag = Some(saved_flag);
+                            }
+                        }
+                        if resuming_action_flag.is_none() {
+                            let flag = migration_end_state_there(
+                                db,
+                                MigrationEndStateTarget::AlterAction {
+                                    table: &table,
+                                    action: &action,
+                                },
+                                active_role,
+                            )?;
+                            crate::cluster::multi_raft::persist_migration_alter_action(
+                                db, action_idx, flag,
+                            )?;
+                            #[cfg(test)]
+                            crate::cluster::multi_raft::fire_migration_test_hook(
+                                crate::cluster::multi_raft::MigrationTestHookPoint::AfterStateWrite {
+                                    stmt_idx: info.stmt_idx,
+                                    action_idx: Some(action_idx),
+                                },
+                            )?;
+                        }
+                    }
+                    let action_for_replay_check =
+                        resuming_action_flag.is_some().then(|| action.clone());
                     let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
                     // After action 0 commits, clear the regex deadline in both the thread hook
                     // and `ctx.extras` so a later action is never aborted as a retryable timeout.
@@ -11725,6 +11677,7 @@ fn execute_statement_inner_body(
                     if action_idx > 0 {
                         ctx.extras = eval_ctx_extras_from_qctx(action_qctx);
                     }
+                    let action_res: Result<()> = (|| -> Result<()> {
                     match action {
                         AlterTableAction::AddColumn {
                             if_not_exists,
@@ -12030,9 +11983,6 @@ fn execute_statement_inner_body(
                             mut assignments,
                             mut where_clause,
                         } => {
-                            if crate::cluster::multi_raft::raft_migration_later_statement_already_applied() {
-                                continue;
-                            }
                             let schema = db.custom_tables().describe_table(&actual_name)?;
                             schema.check_owner_access(
                                 caller.role_name.as_deref(),
@@ -12112,9 +12062,6 @@ fn execute_statement_inner_body(
                             affected += updated;
                         }
                         AlterTableAction::DeleteWhere { mut where_clause } => {
-                            if crate::cluster::multi_raft::raft_migration_later_statement_already_applied() {
-                                continue;
-                            }
                             let schema = db.custom_tables().describe_table(&actual_name)?;
                             schema.check_owner_access(
                                 caller.role_name.as_deref(),
@@ -12182,8 +12129,39 @@ fn execute_statement_inner_body(
                             affected += deleted;
                         }
                     }
+                    Ok(())
+                    })();
+                    if let Err(err) = action_res {
+                        if resuming_action_flag == Some(false)
+                            && let Some(ref replay_action) = action_for_replay_check
+                            && crate::cluster::multi_raft::migration_alter_error_would_be_recorded(
+                                &err,
+                            )
+                            && migration_end_state_there(
+                                db,
+                                MigrationEndStateTarget::AlterAction {
+                                    table: &table,
+                                    action: replay_action,
+                                },
+                                active_role,
+                            )?
+                        {
+                            affected += 1;
+                        } else {
+                            return Err(err);
+                        }
+                    }
                     if _post_commit_regex_guard.as_ref().is_some_and(|g| g.tripped()) {
                         return Err(regex_abort_error(action_qctx));
+                    }
+                    #[cfg(test)]
+                    if let Some(info) = mig_alter {
+                        crate::cluster::multi_raft::fire_migration_test_hook(
+                            crate::cluster::multi_raft::MigrationTestHookPoint::AfterEffect {
+                                stmt_idx: info.stmt_idx,
+                                action_idx: Some(action_idx),
+                            },
+                        )?;
                     }
                     alter_action_test_pause();
                 }
@@ -12193,11 +12171,45 @@ fn execute_statement_inner_body(
             }
 
             if let Some(builtin_tbl) = normalize_builtin_extensible_table(&table) {
+                let mig_alter = crate::cluster::multi_raft::begin_migration_alter_table();
                 let mut affected = 0usize;
                 for (action_idx, action) in actions.into_iter().enumerate() {
                     crate::cluster::multi_raft::set_raft_apply_action_index(
                         (action_idx + 1) as u32,
                     );
+                    let mut resuming_action_flag: Option<bool> = None;
+                    if let Some(info) = mig_alter {
+                        if let Some((a_done, saved_flag)) = info.resume_action {
+                            if action_idx < a_done {
+                                continue;
+                            }
+                            if action_idx == a_done {
+                                resuming_action_flag = Some(saved_flag);
+                            }
+                        }
+                        if resuming_action_flag.is_none() {
+                            let flag = migration_end_state_there(
+                                db,
+                                MigrationEndStateTarget::AlterAction {
+                                    table: &table,
+                                    action: &action,
+                                },
+                                active_role,
+                            )?;
+                            crate::cluster::multi_raft::persist_migration_alter_action(
+                                db, action_idx, flag,
+                            )?;
+                            #[cfg(test)]
+                            crate::cluster::multi_raft::fire_migration_test_hook(
+                                crate::cluster::multi_raft::MigrationTestHookPoint::AfterStateWrite {
+                                    stmt_idx: info.stmt_idx,
+                                    action_idx: Some(action_idx),
+                                },
+                            )?;
+                        }
+                    }
+                    let action_for_replay_check =
+                        resuming_action_flag.is_some().then(|| action.clone());
                     let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
                     // After action 0 commits, clear the regex deadline in both the thread hook
                     // and `ctx.extras` so a later action is never aborted as a retryable timeout.
@@ -12207,6 +12219,7 @@ fn execute_statement_inner_body(
                     if action_idx > 0 {
                         ctx.extras = eval_ctx_extras_from_qctx(action_qctx);
                     }
+                    let action_res: Result<()> = (|| -> Result<()> {
                     match action {
                         AlterTableAction::AddColumn {
                             if_not_exists,
@@ -12387,8 +12400,39 @@ fn execute_statement_inner_body(
                             )));
                         }
                     }
+                    Ok(())
+                    })();
+                    if let Err(err) = action_res {
+                        if resuming_action_flag == Some(false)
+                            && let Some(ref replay_action) = action_for_replay_check
+                            && crate::cluster::multi_raft::migration_alter_error_would_be_recorded(
+                                &err,
+                            )
+                            && migration_end_state_there(
+                                db,
+                                MigrationEndStateTarget::AlterAction {
+                                    table: &table,
+                                    action: replay_action,
+                                },
+                                active_role,
+                            )?
+                        {
+                            affected += 1;
+                        } else {
+                            return Err(err);
+                        }
+                    }
                     if _post_commit_regex_guard.as_ref().is_some_and(|g| g.tripped()) {
                         return Err(regex_abort_error(action_qctx));
+                    }
+                    #[cfg(test)]
+                    if let Some(info) = mig_alter {
+                        crate::cluster::multi_raft::fire_migration_test_hook(
+                            crate::cluster::multi_raft::MigrationTestHookPoint::AfterEffect {
+                                stmt_idx: info.stmt_idx,
+                                action_idx: Some(action_idx),
+                            },
+                        )?;
                     }
                     alter_action_test_pause();
                 }
@@ -24092,6 +24136,406 @@ pub(crate) fn expr_to_sql(expr: &Expr) -> String {
 
 fn resolve_custom_table_name(db: &TrajectDb, name: &str) -> Option<String> {
     db.custom_tables().sql_table_name(name)
+}
+
+pub(crate) enum MigrationEndStateTarget<'a> {
+    Stmt(&'a Statement),
+    AlterAction {
+        table: &'a str,
+        action: &'a AlterTableAction,
+    },
+}
+
+/// Inspect the live catalog (never error text) to decide whether the catalog end state of a
+/// migration statement or `ALTER TABLE` action is currently present. Used both before executing
+/// the statement/action (stored in `migration_entry.state`) and after a recorded replay failure.
+pub(crate) fn migration_end_state_there(
+    db: &TrajectDb,
+    target: MigrationEndStateTarget<'_>,
+    active_role: Option<&str>,
+) -> Result<bool> {
+    migration_end_state_there_depth(db, target, active_role, 0)
+}
+
+fn migration_end_state_there_depth(
+    db: &TrajectDb,
+    target: MigrationEndStateTarget<'_>,
+    active_role: Option<&str>,
+    depth: usize,
+) -> Result<bool> {
+    if depth >= 4 {
+        return Ok(false);
+    }
+    let has_user_table = |name: &str| -> bool {
+        db.list_user_table_schemas()
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(name))
+    };
+    let has_any_table = |name: &str| -> bool {
+        resolve_custom_table_name(db, name).is_some() || has_user_table(name)
+    };
+    let has_sql_view_or_mv = |name: &str| -> Result<bool> {
+        let (_, obj) = crate::query::namespace::split_name(name, "default");
+        Ok(db
+            .list_materialized_views()?
+            .iter()
+            .any(|mv| mv.name.eq_ignore_ascii_case(name) || mv.name.eq_ignore_ascii_case(obj)))
+    };
+    let has_ch_mv = |name: &str| -> Result<bool> {
+        let (_, obj) = crate::query::namespace::split_name(name, "default");
+        Ok(db.mv_catalog().get_mv(name)?.is_some()
+            || db.mv_catalog().get_mv(&name.to_ascii_lowercase())?.is_some()
+            || db.mv_catalog().get_mv(obj)?.is_some()
+            || db.mv_catalog().get_mv(&obj.to_ascii_lowercase())?.is_some())
+    };
+    let has_dictionary = |name: &str| -> Result<bool> {
+        let (_, obj) = crate::query::namespace::split_name(name, "default");
+        Ok(db.dictionaries().get_dictionary(name)?.is_some()
+            || db.dictionaries().get_dictionary(obj)?.is_some())
+    };
+
+    match target {
+        MigrationEndStateTarget::AlterAction { table, action } => {
+            if let Some(actual_name) = resolve_custom_table_name(db, table) {
+                let Ok(schema) = db.custom_tables().describe_table(&actual_name) else {
+                    return Ok(false);
+                };
+                let has_col = |c: &str| schema.columns.iter().any(|col| col.name.eq_ignore_ascii_case(c));
+                return Ok(match action {
+                    AlterTableAction::AddColumn { column, .. } => has_col(&column.name),
+                    AlterTableAction::DropColumn { name, .. } => !has_col(name),
+                    AlterTableAction::RenameColumn {
+                        old_name, new_name, ..
+                    } => {
+                        if old_name.eq_ignore_ascii_case(new_name) {
+                            has_col(new_name)
+                        } else {
+                            !has_col(old_name) && has_col(new_name)
+                        }
+                    }
+                    AlterTableAction::ModifyColumn { name, ch_type, .. } => {
+                        let Ok(want_ty) = CustomColType::parse_ch_type(ch_type) else {
+                            return Ok(false);
+                        };
+                        schema
+                            .columns
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(name) && c.col_type == want_ty)
+                    }
+                    AlterTableAction::AddIndex { index, .. } => schema
+                        .indexes
+                        .iter()
+                        .any(|i| i.name.eq_ignore_ascii_case(&index.name)),
+                    AlterTableAction::DropIndex { name, .. } => !schema
+                        .indexes
+                        .iter()
+                        .any(|i| i.name.eq_ignore_ascii_case(name)),
+                    AlterTableAction::AddProjection { projection, .. } => schema
+                        .projections
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(&projection.name)),
+                    AlterTableAction::DropProjection { name, .. } => !schema
+                        .projections
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(name)),
+                    AlterTableAction::ModifyTtl { ttl } => {
+                        schema.ttl.as_deref() == Some(ttl.as_str())
+                    }
+                    AlterTableAction::RemoveTtl => schema.ttl.is_none(),
+                    AlterTableAction::ModifySetting { settings } => settings
+                        .iter()
+                        .all(|(k, v)| schema.settings.get(k).map(String::as_str) == Some(v.as_str())),
+                    AlterTableAction::ModifyComment { comment } => {
+                        schema.comment.as_deref() == Some(comment.as_str())
+                    }
+                    AlterTableAction::ClearColumn { .. }
+                    | AlterTableAction::MaterializeIndex { .. }
+                    | AlterTableAction::ClearIndex { .. }
+                    | AlterTableAction::MaterializeProjection { .. }
+                    | AlterTableAction::ClearProjection { .. }
+                    | AlterTableAction::Update { .. }
+                    | AlterTableAction::DeleteWhere { .. } => false,
+                });
+            }
+            if let Some(builtin_tbl) = normalize_builtin_extensible_table(table) {
+                let exts = db.builtin_table_extensions(builtin_tbl);
+                let has_ext = |c: &str| exts.iter().any(|e| e.name.eq_ignore_ascii_case(c));
+                return Ok(match action {
+                    AlterTableAction::AddColumn { column, .. } => has_ext(&column.name),
+                    AlterTableAction::DropColumn { name, .. } => !has_ext(name),
+                    AlterTableAction::RenameColumn {
+                        old_name, new_name, ..
+                    } => {
+                        if old_name.eq_ignore_ascii_case(new_name) {
+                            has_ext(new_name)
+                        } else {
+                            !has_ext(old_name) && has_ext(new_name)
+                        }
+                    }
+                    AlterTableAction::ModifyColumn { name, ch_type, .. } => {
+                        let Ok(want_ty) = CustomColType::parse_ch_type(ch_type) else {
+                            return Ok(false);
+                        };
+                        exts.iter()
+                            .any(|e| e.name.eq_ignore_ascii_case(name) && e.col_type == want_ty)
+                    }
+                    _ => false,
+                });
+            }
+            if let Some(cols) = db.get_user_table_schema(&table.to_ascii_lowercase()) {
+                let has_col = |c: &str| cols.iter().any(|(n, _)| n.eq_ignore_ascii_case(c));
+                return Ok(match action {
+                    AlterTableAction::AddColumn { column, .. } => has_col(&column.name),
+                    AlterTableAction::DropColumn { name, .. } => !has_col(name),
+                    AlterTableAction::RenameColumn {
+                        old_name, new_name, ..
+                    } => {
+                        if old_name.eq_ignore_ascii_case(new_name) {
+                            has_col(new_name)
+                        } else {
+                            !has_col(old_name) && has_col(new_name)
+                        }
+                    }
+                    _ => false,
+                });
+            }
+            Ok(false)
+        }
+        MigrationEndStateTarget::Stmt(stmt) => match stmt {
+            Statement::CreateTable { name, .. } | Statement::CreateCustomTable { name, .. } => {
+                Ok(has_any_table(name))
+            }
+            Statement::DropTable { name, .. } => Ok(!has_any_table(name)),
+            Statement::RenameTable {
+                old_name, new_name, ..
+            } => {
+                if old_name.eq_ignore_ascii_case(new_name) {
+                    Ok(resolve_custom_table_name(db, new_name).is_some())
+                } else {
+                    Ok(resolve_custom_table_name(db, old_name).is_none()
+                        && resolve_custom_table_name(db, new_name).is_some())
+                }
+            }
+            Statement::AlterTable { table, actions, .. } => {
+                if actions.len() == 1 {
+                    migration_end_state_there_depth(
+                        db,
+                        MigrationEndStateTarget::AlterAction {
+                            table,
+                            action: &actions[0],
+                        },
+                        active_role,
+                        depth + 1,
+                    )
+                } else {
+                    Ok(false)
+                }
+            }
+            Statement::CreateView { name, .. } | Statement::CreateMaterializedView { name, .. } => {
+                has_sql_view_or_mv(name)
+            }
+            Statement::CreateClickHouseMv { name, .. } => has_ch_mv(name),
+            Statement::DropMaterializedView { name, .. } => {
+                Ok(!has_ch_mv(name)? && !has_sql_view_or_mv(name)?)
+            }
+            Statement::CreateDictionary { name, .. } => has_dictionary(name),
+            Statement::DropDictionary { name, .. } => Ok(!has_dictionary(name)?),
+            Statement::CreateIndex { index_name, .. } => Ok(db
+                .list_indexes()?
+                .iter()
+                .any(|i| i.index_name.eq_ignore_ascii_case(index_name))),
+            Statement::DropIndex { index_name } => Ok(!db
+                .list_indexes()?
+                .iter()
+                .any(|i| i.index_name.eq_ignore_ascii_case(index_name))),
+            Statement::CreateRole { role_name, .. } => Ok(db.role_exists(role_name)),
+            Statement::DropRole { role_name } => Ok(!db.role_exists(role_name)),
+            Statement::CreatePolicy { policy_name, .. } => Ok(db
+                .list_policies()?
+                .iter()
+                .any(|p| p.policy_name.eq_ignore_ascii_case(policy_name))),
+            Statement::DropPolicy { policy_name } => Ok(!db
+                .list_policies()?
+                .iter()
+                .any(|p| p.policy_name.eq_ignore_ascii_case(policy_name))),
+            Statement::CreateEncryptionKey { name, .. } => {
+                let clean = crate::crypto::aead::validate_named_key_name(name)
+                    .unwrap_or_else(|_| name.to_string());
+                Ok(db
+                    .list_named_encryption_keys()?
+                    .iter()
+                    .any(|k| k.name.eq_ignore_ascii_case(&clean)))
+            }
+            Statement::ShredEncryptionKey { name, .. } => {
+                let clean = crate::crypto::aead::validate_named_key_name(name)
+                    .unwrap_or_else(|_| name.to_string());
+                Ok(!db
+                    .list_named_encryption_keys()?
+                    .iter()
+                    .any(|k| k.name.eq_ignore_ascii_case(&clean)))
+            }
+            Statement::CreateTrigger { trigger_name, .. } => Ok(db
+                .list_triggers()?
+                .iter()
+                .any(|t| t.trigger_name.eq_ignore_ascii_case(trigger_name))),
+            Statement::DropTrigger { trigger_name } => Ok(!db
+                .list_triggers()?
+                .iter()
+                .any(|t| t.trigger_name.eq_ignore_ascii_case(trigger_name))),
+            Statement::CreateDatabase { name, .. } => Ok(db
+                .list_databases()
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(name))),
+            Statement::DropDatabase { name, .. } => Ok(!db
+                .list_databases()
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(name))),
+            Statement::CreateExternalTable {
+                name,
+                is_format_syntax,
+                tenant,
+                ..
+            } => {
+                let filter = if *is_format_syntax {
+                    Some(
+                        tenant
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("default"),
+                    )
+                } else {
+                    None
+                };
+                Ok(db.list_external_tables(filter)?.iter().any(|t| {
+                    t.get("name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                }))
+            }
+            Statement::DropExternalTable { name, .. } => {
+                Ok(!db.list_external_tables(None)?.iter().any(|t| {
+                    t.get("name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                }))
+            }
+            Statement::CreateBranch { name, tenant, .. } => {
+                let Ok(eff_scope) =
+                    resolve_branch_tenant_scope_required(db, tenant.as_deref(), active_role)
+                else {
+                    return Ok(false);
+                };
+                Ok(db
+                    .list_branches_scoped(Some(&eff_scope))
+                    .iter()
+                    .any(|b| b.name.eq_ignore_ascii_case(name)))
+            }
+            Statement::DropBranch { name, tenant, .. } => {
+                let Ok(eff_scope) =
+                    resolve_branch_tenant_scope_required(db, tenant.as_deref(), active_role)
+                else {
+                    return Ok(false);
+                };
+                Ok(!db
+                    .list_branches_scoped(Some(&eff_scope))
+                    .iter()
+                    .any(|b| b.name.eq_ignore_ascii_case(name)))
+            }
+            Statement::CreateContinuousAlert { name, tenant, .. } => {
+                let eff_tenant = if tenant.as_deref()
+                    == Some(crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE)
+                {
+                    crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE.to_string()
+                } else {
+                    resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string())
+                };
+                Ok(db
+                    .list_continuous_alerts(Some(&eff_tenant))
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case(name)))
+            }
+            Statement::DropContinuousAlert { name, tenant, .. } => {
+                let eff_tenant = if tenant.as_deref()
+                    == Some(crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE)
+                {
+                    crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE.to_string()
+                } else {
+                    resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string())
+                };
+                Ok(!db
+                    .list_continuous_alerts(Some(&eff_tenant))
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case(name)))
+            }
+            Statement::CreateRollupView { name, tenant, .. } => {
+                let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                Ok(db.list_rollup_views(Some(&eff_tenant))?.iter().any(|v| {
+                    v.get("name")
+                        .and_then(|n| n.as_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                }))
+            }
+            Statement::DropRollupView { name, tenant, .. } => {
+                let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                Ok(!db.list_rollup_views(Some(&eff_tenant))?.iter().any(|v| {
+                    v.get("name")
+                        .and_then(|n| n.as_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                }))
+            }
+            Statement::SetGeoResidencyPolicy { tenant_id, .. } => {
+                Ok(db.list_geo_residency_policies()?.iter().any(|p| {
+                    p.get("tenant_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|t| t.eq_ignore_ascii_case(tenant_id))
+                }))
+            }
+            Statement::DropGeoResidencyPolicy { tenant_id, .. } => {
+                Ok(!db.list_geo_residency_policies()?.iter().any(|p| {
+                    p.get("tenant_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|t| t.eq_ignore_ascii_case(tenant_id))
+                }))
+            }
+            Statement::ExecutePrepared { name, params } => {
+                let Some(template) = db.get_prepared_statement(active_role, name)? else {
+                    return Ok(false);
+                };
+                let Ok(bound_sql) = crate::security::bind_prepared_params(&template, params) else {
+                    return Ok(false);
+                };
+                let Ok(bound_stmt) = crate::query::parser::parse_query(&bound_sql) else {
+                    return Ok(false);
+                };
+                migration_end_state_there_depth(
+                    db,
+                    MigrationEndStateTarget::Stmt(&bound_stmt),
+                    active_role,
+                    depth + 1,
+                )
+            }
+            Statement::ExplainAnalyze(inner) => migration_end_state_there_depth(
+                db,
+                MigrationEndStateTarget::Stmt(inner),
+                active_role,
+                depth + 1,
+            ),
+            _ => Ok(false),
+        },
+    }
 }
 
 /// `TRA-40`: a custom table whose `catalog.json` entry failed to load is held unavailable, not

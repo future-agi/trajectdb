@@ -26231,14 +26231,32 @@ impl TrajectDb {
         db.eval_lsm.raft_entry_progress(shard_id, raft_index)
     }
 
-    /// Return `true` when a SQL materialized view named `name` (case-insensitive) exists in the
-    /// metadata store.
-    pub(crate) fn has_materialized_view(&self, name: &str) -> Result<bool> {
-        let db = self
+    /// Sync pending local Merkle and WAL buffers before writing a migration checkpoint file
+    /// when `wal_sync_mode` is not `Always`. Takes `self.inner` alone (never `memtable_flush_gate`)
+    /// so lock ordering is preserved and a power cut cannot drop a statement already marked done.
+    pub(crate) fn sync_for_migration_checkpoint(&self) -> Result<()> {
+        let mut db = self
             .inner
-            .read()
+            .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        Ok(db.eval_lsm.get_materialized_view(name)?.is_some())
+        if db.config.wal_sync_mode != crate::storage::wal::SyncMode::Always {
+            db.merkle.sync_local_only()?;
+            db.wal.sync_pending()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_wal_write_for_test(
+        &self,
+        kind: std::io::ErrorKind,
+        after_partial: bool,
+    ) {
+        self.inner
+            .write()
+            .unwrap()
+            .wal
+            .fail_next_write_for_test(kind, after_partial);
     }
 
     /// O(1) schema-only lookup for a single relational user table (never clones rows).

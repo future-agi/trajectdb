@@ -18509,6 +18509,15 @@ fn handle_admin_record_migration(
         return HttpResponse::error_json(e.http_status(), &e.to_string());
     }
 
+    let mig_handle = crate::cluster::multi_raft::current_raft_apply_migration_handle();
+    let mut checkpoint = match MigrationCheckpointSession::open(
+        mig_handle,
+        exec_stmts.as_ref().map_or(0, Vec::len),
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
     // Resume progress: outside replicated apply, the statements of this version that already ran
     // on this node and stayed applied are skipped. A Multi-Raft log entry (or any replicated copy
     // of this request) runs every statement as before: the progress is local to each node, so it
@@ -18806,36 +18815,213 @@ fn handle_admin_record_migration(
             || crate::cluster::multi_raft::raft_apply_semantics_at_least(
                 MIGRATION_AUTO_INVERSE_SEMANTICS_LEVEL,
             );
+
+        // Step 6 replay of a previously saved recorded failure: restore the saved statement
+        // counter, re-run all inverses from the statements that succeeded before the failure, and
+        // return the saved status with `X-TrajectDB-Error-Class: deterministic_client` (unless an
+        // inverse itself hits a local fault).
+        if let Some((saved_status, failed_stmt_idx, saved_counter)) = checkpoint.saved_failure() {
+            crate::cluster::multi_raft::set_current_raft_apply_stmt_index(saved_counter);
+            let mut inverses_rev: Vec<String> = Vec::new();
+            for (i, parsed_stmt) in parsed_stmts
+                .iter()
+                .enumerate()
+                .take(failed_stmt_idx.min(parsed_stmts.len()))
+            {
+                if checkpoint.saved_letter(i) == Some('N') {
+                    let down_sql = down_stmts
+                        .as_ref()
+                        .and_then(|down| down.get(i))
+                        .map(String::as_str);
+                    if let Some(inv) = migration_inverse_from_stmt_text(
+                        parsed_stmt,
+                        down_sql,
+                        auto_alter_inverses,
+                    ) {
+                        inverses_rev.push(inv);
+                    }
+                }
+            }
+            inverses_rev.reverse();
+            let mut rolled_back_inverses = Vec::new();
+            let mut inverse_local_class: Option<&'static str> = None;
+            for inv in &inverses_rev {
+                let inv_is_analyze = crate::query::parser::parse_query(inv)
+                    .ok()
+                    .and_then(|p| {
+                        crate::query::executor::resolve_analyze_table_stmt(db, &p, role)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some();
+                match run_migration_inverse(db, inv, role, dml_role.as_deref(), &mig_session) {
+                    Ok(_) => rolled_back_inverses.push(inv.clone()),
+                    Err(inv_err) => {
+                        let cls = migration_stmt_error_class(&inv_err, inv_is_analyze);
+                        if cls != "deterministic_client" && inverse_local_class.is_none() {
+                            inverse_local_class = Some(cls);
+                        }
+                    }
+                }
+            }
+            let err_msg = if failed_stmt_idx < stmts.len() {
+                format!(
+                    "migration '{version}' statement {}/{} failed",
+                    failed_stmt_idx + 1,
+                    stmts.len()
+                )
+            } else {
+                format!(
+                    "migration '{version}' left an uncommitted transaction open; rolled back"
+                )
+            };
+            let mut resp = BTreeMap::new();
+            resp.insert("error".into(), JsonValue::String(err_msg));
+            resp.insert(
+                "created_inverses".into(),
+                JsonValue::Array(inverses_rev.into_iter().map(JsonValue::String).collect()),
+            );
+            resp.insert(
+                "rolled_back_inverses".into(),
+                JsonValue::Array(
+                    rolled_back_inverses
+                        .into_iter()
+                        .map(JsonValue::String)
+                        .collect(),
+                ),
+            );
+            return HttpResponse::json(saved_status, JsonValue::Object(resp).to_canonical_string())
+                .with_header(
+                    "X-TrajectDB-Error-Class",
+                    migration_inverse_failure_class(inverse_local_class),
+                );
+        }
+
+        // Step 4: skip statements `0..k` from `migration_entry.state` (re-running only in-memory
+        // statements), rebuild `created_inverses` and `has_irreversible` from saved letters, and
+        // restore `CURRENT_RAFT_APPLY_STMT_INDEX`.
+        let checkpoint_k = match checkpoint.replay_completed_prefix(
+            db,
+            &stmts,
+            &parsed_stmts,
+            role,
+            &mig_session,
+        ) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+        for (i, parsed_stmt) in parsed_stmts.iter().enumerate().take(checkpoint_k) {
+            match checkpoint.saved_letter(i) {
+                Some('N') => {
+                    let down_sql = down_stmts
+                        .as_ref()
+                        .and_then(|down| down.get(i))
+                        .map(String::as_str);
+                    if let Some(inv) = migration_inverse_from_stmt_text(
+                        parsed_stmt,
+                        down_sql,
+                        auto_alter_inverses,
+                    ) {
+                        created_inverses.push(inv);
+                    }
+                }
+                Some('I') => has_irreversible = true,
+                _ => {}
+            }
+        }
+        let effective_start = resume_from.max(checkpoint_k);
+
         for (idx, (stmt, parsed_stmt)) in stmts.iter().zip(parsed_stmts.iter()).enumerate() {
-            if idx < resume_from {
+            if idx < effective_start {
                 continue;
             }
-            let (inverse_if_created, stmt_irreversible) =
-                classify_migration_stmt_before_exec(db, parsed_stmt);
-            let auto_inverse = if stmt_irreversible && auto_alter_inverses {
-                automatic_migration_inverse(db, parsed_stmt)
-            } else {
-                None
+            let (inverse_if_created, stmt_irreversible, stmt_letter) =
+                if let Some(saved_letter) = checkpoint.saved_letter(idx) {
+                    let down_sql = down_stmts
+                        .as_ref()
+                        .and_then(|down| down.get(idx))
+                        .map(String::as_str);
+                    let inv = if saved_letter == 'N' {
+                        migration_inverse_from_stmt_text(
+                            parsed_stmt,
+                            down_sql,
+                            auto_alter_inverses,
+                        )
+                    } else {
+                        None
+                    };
+                    (inv, saved_letter == 'I', saved_letter)
+                } else {
+                    let (inverse_if_created, stmt_irreversible) =
+                        classify_migration_stmt_before_exec(db, parsed_stmt);
+                    let auto_inverse = if stmt_irreversible && auto_alter_inverses {
+                        automatic_migration_inverse(db, parsed_stmt)
+                    } else {
+                        None
+                    };
+                    let (inverse_if_created, stmt_irreversible) = match auto_inverse {
+                        Some(inverse) => (Some(inverse), false),
+                        None => (inverse_if_created, stmt_irreversible),
+                    };
+                    // A user-supplied `down` statement replaces the automatic inverse and makes
+                    // the statement reversible. It is listed and run like an automatic inverse: in
+                    // reverse statement order when a later statement fails, and through the
+                    // coordinator's rollback when another shard fails. A statement that changes
+                    // nothing on this node, such as `CREATE ... IF NOT EXISTS` over an existing
+                    // object or a read, keeps no inverse, so its `down` statement is not run here.
+                    let changes_nothing = inverse_if_created.is_none() && !stmt_irreversible;
+                    let (inverse_if_created, stmt_irreversible) = match down_stmts
+                        .as_ref()
+                        .and_then(|down| down.get(idx))
+                        .filter(|sql| !sql.is_empty() && !changes_nothing)
+                    {
+                        Some(down_sql) => (Some(down_sql.clone()), false),
+                        None => (inverse_if_created, stmt_irreversible),
+                    };
+                    let letter = if inverse_if_created.is_some() {
+                        'N'
+                    } else if stmt_irreversible {
+                        'I'
+                    } else {
+                        '-'
+                    };
+                    (inverse_if_created, stmt_irreversible, letter)
+                };
+
+            let in_tx_before = db.in_transaction_in(&mig_session);
+            let prep = match checkpoint.before_statement(
+                db,
+                idx,
+                parsed_stmt,
+                stmt_letter,
+                role,
+                in_tx_before,
+            ) {
+                Ok(p) => p,
+                Err(resp) => {
+                    let _ = db.rollback_tx_in(&mig_session);
+                    return resp;
+                }
             };
-            let (inverse_if_created, stmt_irreversible) = match auto_inverse {
-                Some(inverse) => (Some(inverse), false),
-                None => (inverse_if_created, stmt_irreversible),
-            };
-            // A user-supplied `down` statement replaces the automatic inverse and makes the
-            // statement reversible. It is listed and run like an automatic inverse: in reverse
-            // statement order when a later statement fails, and through the coordinator's
-            // rollback when another shard fails. A statement that changes nothing on this node,
-            // such as `CREATE ... IF NOT EXISTS` over an existing object or a read, keeps no
-            // inverse, so its `down` statement is not run here.
-            let changes_nothing = inverse_if_created.is_none() && !stmt_irreversible;
-            let (inverse_if_created, stmt_irreversible) = match down_stmts
-                .as_ref()
-                .and_then(|down| down.get(idx))
-                .filter(|sql| !sql.is_empty() && !changes_nothing)
+
+            // Step 5.1: an interrupted non-relational new-object CREATE is reset via its
+            // `DROP ... IF EXISTS` inverse with the statement counter restored before re-running.
+            if prep.is_replaying_started
+                && stmt_letter == 'N'
+                && is_non_relational_new_object_create(parsed_stmt)
+                && let Some(ref drop_inv) = inverse_if_created
             {
-                Some(down_sql) => (Some(down_sql.clone()), false),
-                None => (inverse_if_created, stmt_irreversible),
-            };
+                let counter_before_drop =
+                    crate::cluster::multi_raft::current_raft_apply_stmt_index();
+                if let Err(drop_err) =
+                    run_migration_inverse(db, drop_inv, role, dml_role.as_deref(), &mig_session)
+                {
+                    let _ = db.rollback_tx_in(&mig_session);
+                    return migration_node_local_response(500, &drop_err.to_string());
+                }
+                crate::cluster::multi_raft::set_current_raft_apply_stmt_index(counter_before_drop);
+            }
+
             // Migration statements are applied on every node in an isolated session (never sharing
             // `__default__`). They run in autocommit: on error only an open explicit transaction is
             // rolled back, and statements that completed before the failing one STAY applied. On
@@ -18846,12 +19032,15 @@ fn handle_admin_record_migration(
             // checks off, so the full check runs first unless this request is itself being
             // applied from a replicated log (`TRA-181`). It checks the caller's subquery table
             // grants first, with the role normalized as the statement's execution normalizes it.
+            let _alter_ctx =
+                checkpoint.arm_alter_ctx(idx, prep.resume_action, req, in_tx_before, false);
             let run = crate::query::executor::pre_check_dml_correlation(
                 db,
                 parsed_stmt,
                 dml_role.as_deref(),
             )
             .and_then(|()| db.query_in_session_replicated_apply(stmt, role, &mig_session));
+            drop(_alter_ctx);
             if let Err(e) = run {
                 // Classify before running inverses so a prepared statement used by `EXECUTE`
                 // is still present even if a `down` entry deallocates it.
@@ -18860,86 +19049,153 @@ fn handle_admin_record_migration(
                         .ok()
                         .flatten()
                         .is_some();
-                // Read before the rollback below: whether a transaction is still open after the
-                // failing statement (or after a refused pre-check, which ran nothing).
-                let tx_open = db.in_transaction_in(&mig_session);
-                let _ = db.rollback_tx_in(&mig_session);
-                if track_progress {
-                    // A transaction open before this statement is cut at its start even when
-                    // the failing statement closed it: a failed COMMIT ends the transaction
-                    // without applying what it staged.
-                    save_migration_progress(
-                        db,
-                        version,
-                        saved_len,
-                        &steps,
-                        first_created_at,
-                        crate::storage::migrations::failed_statement_tx_cut(
-                            open_tx_from,
-                            tx_open,
-                            resume_from,
-                        ),
-                    );
-                }
-                let mut inverses_rev = created_inverses;
-                inverses_rev.reverse();
-                let mut rolled_back_inverses = Vec::new();
-                let mut inverse_local_class: Option<&'static str> = None;
-                for inv in &inverses_rev {
-                    let inv_is_analyze = crate::query::parser::parse_query(inv)
-                        .ok()
-                        .and_then(|p| {
-                            crate::query::executor::resolve_analyze_table_stmt(db, &p, role)
-                                .ok()
-                                .flatten()
-                        })
-                        .is_some();
-                    match run_migration_inverse(db, inv, role, dml_role.as_deref(), &mig_session) {
-                        Ok(_) => rolled_back_inverses.push(inv.clone()),
-                        Err(inv_err) => {
-                            let cls = migration_stmt_error_class(&inv_err, inv_is_analyze);
-                            if cls != "deterministic_client" && inverse_local_class.is_none() {
-                                inverse_local_class = Some(cls);
-                            }
-                        }
-                    }
-                }
+                let stmt_cls = migration_stmt_error_class(&e, is_analyze_table_stmt);
                 let err_msg = format!(
                     "migration '{version}' statement {}/{} failed: {e}",
                     idx + 1,
                     stmts.len()
                 );
-                let _ = db.audit_logger().log_event(
-                    role.unwrap_or("admin"),
-                    role.unwrap_or("admin"),
-                    "*",
-                    "migration.failed",
-                    err_msg.clone(),
-                    "error",
-                );
-                let mut resp = BTreeMap::new();
-                resp.insert("error".into(), JsonValue::String(err_msg));
-                resp.insert(
-                    "created_inverses".into(),
-                    JsonValue::Array(inverses_rev.into_iter().map(JsonValue::String).collect()),
-                );
-                resp.insert(
-                    "rolled_back_inverses".into(),
-                    JsonValue::Array(
-                        rolled_back_inverses
-                            .into_iter()
-                            .map(JsonValue::String)
-                            .collect(),
-                    ),
-                );
-                return HttpResponse::json(
-                    e.http_status(),
-                    JsonValue::Object(resp).to_canonical_string(),
+                let candidate_resp = HttpResponse::error_json(e.http_status(), &err_msg)
+                    .with_header("X-TrajectDB-Error-Class", stmt_cls);
+                let recorded_decision =
+                    crate::cluster::multi_raft::migration_reply_would_be_recorded(
+                        req,
+                        &candidate_resp,
+                    );
+
+                // Step 5.3: if this was the interrupted statement, failed with a recorded error,
+                // and its end state did not exist before but exists now, treat it as finished.
+                let mut treated_finished = false;
+                if recorded_decision == Some(true)
+                    && prep.is_resumed_interrupted
+                    && !prep.saved_end_state_existed
+                    && !in_tx_before
+                {
+                    match crate::query::executor::migration_end_state_there(
+                        db,
+                        crate::query::executor::MigrationEndStateTarget::Stmt(parsed_stmt),
+                        role,
+                    ) {
+                        Ok(true) => treated_finished = true,
+                        Ok(false) => {}
+                        Err(check_err) => {
+                            let _ = db.rollback_tx_in(&mig_session);
+                            return migration_node_local_response(500, &check_err.to_string());
+                        }
+                    }
+                }
+
+                if !treated_finished {
+                    // Step 6: when the failure halts the server (node-local fault), roll back only
+                    // any open transaction, run NO inverse, save NO failure, and return `node_local`.
+                    if recorded_decision == Some(false) {
+                        let _ = db.rollback_tx_in(&mig_session);
+                        return migration_node_local_response(e.http_status(), &err_msg);
+                    }
+                    // Read before the rollback below: whether a transaction is still open after the
+                    // failing statement (or after a refused pre-check, which ran nothing).
+                    let tx_open = db.in_transaction_in(&mig_session);
+                    let _ = db.rollback_tx_in(&mig_session);
+                    if recorded_decision == Some(true)
+                        && let Err(resp) =
+                            checkpoint.save_recorded_failure(db, e.http_status(), idx)
+                    {
+                        return resp;
+                    }
+                    if track_progress {
+                        // A transaction open before this statement is cut at its start even when
+                        // the failing statement closed it: a failed COMMIT ends the transaction
+                        // without applying what it staged.
+                        save_migration_progress(
+                            db,
+                            version,
+                            saved_len,
+                            &steps,
+                            first_created_at,
+                            crate::storage::migrations::failed_statement_tx_cut(
+                                open_tx_from,
+                                tx_open,
+                                resume_from,
+                            ),
+                        );
+                    }
+                    let mut inverses_rev = created_inverses;
+                    inverses_rev.reverse();
+                    let mut rolled_back_inverses = Vec::new();
+                    let mut inverse_local_class: Option<&'static str> = None;
+                    for inv in &inverses_rev {
+                        let inv_is_analyze = crate::query::parser::parse_query(inv)
+                            .ok()
+                            .and_then(|p| {
+                                crate::query::executor::resolve_analyze_table_stmt(db, &p, role)
+                                    .ok()
+                                    .flatten()
+                            })
+                            .is_some();
+                        match run_migration_inverse(
+                            db,
+                            inv,
+                            role,
+                            dml_role.as_deref(),
+                            &mig_session,
+                        ) {
+                            Ok(_) => rolled_back_inverses.push(inv.clone()),
+                            Err(inv_err) => {
+                                let cls = migration_stmt_error_class(&inv_err, inv_is_analyze);
+                                if cls != "deterministic_client" && inverse_local_class.is_none() {
+                                    inverse_local_class = Some(cls);
+                                }
+                            }
+                        }
+                    }
+                    let _ = db.audit_logger().log_event(
+                        role.unwrap_or("admin"),
+                        role.unwrap_or("admin"),
+                        "*",
+                        "migration.failed",
+                        err_msg.clone(),
+                        "error",
+                    );
+                    let mut resp = BTreeMap::new();
+                    resp.insert("error".into(), JsonValue::String(err_msg));
+                    resp.insert(
+                        "created_inverses".into(),
+                        JsonValue::Array(inverses_rev.into_iter().map(JsonValue::String).collect()),
+                    );
+                    resp.insert(
+                        "rolled_back_inverses".into(),
+                        JsonValue::Array(
+                            rolled_back_inverses
+                                .into_iter()
+                                .map(JsonValue::String)
+                                .collect(),
+                        ),
+                    );
+                    return HttpResponse::json(
+                        e.http_status(),
+                        JsonValue::Object(resp).to_canonical_string(),
+                    )
+                    .with_header(
+                        "X-TrajectDB-Error-Class",
+                        migration_failure_reply_class(
+                            &e,
+                            is_analyze_table_stmt,
+                            inverse_local_class,
+                        ),
+                    );
+                }
+            }
+            #[cfg(test)]
+            if checkpoint.is_active()
+                && let Err(e) = crate::cluster::multi_raft::fire_migration_test_hook(
+                    crate::cluster::multi_raft::MigrationTestHookPoint::AfterEffect {
+                        stmt_idx: idx,
+                        action_idx: None,
+                    },
                 )
-                .with_header(
-                    "X-TrajectDB-Error-Class",
-                    migration_failure_reply_class(&e, is_analyze_table_stmt, inverse_local_class),
-                );
+            {
+                let _ = db.rollback_tx_in(&mig_session);
+                return migration_node_local_response(500, &e.to_string());
             }
             if stmt_irreversible {
                 has_irreversible = true;
@@ -18978,6 +19234,9 @@ fn handle_admin_record_migration(
         }
         if db.in_transaction_in(&mig_session) {
             let _ = db.rollback_tx_in(&mig_session);
+            if let Err(resp) = checkpoint.save_recorded_failure(db, 400, stmts.len()) {
+                return resp;
+            }
             if track_progress {
                 save_migration_progress(
                     db,
@@ -19045,6 +19304,9 @@ fn handle_admin_record_migration(
                     "X-TrajectDB-Error-Class",
                     migration_inverse_failure_class(inverse_local_class),
                 );
+        }
+        if let Err(resp) = checkpoint.after_all_statements(db, stmts.len()) {
+            return resp;
         }
         stmts.len()
     } else {
@@ -19491,7 +19753,7 @@ fn is_deterministic_migration_analyze_permission_refusal(
     is_deterministic_rbac_or_rls && !is_local_state
 }
 
-fn migration_stmt_error_class(
+pub(crate) fn migration_stmt_error_class(
     stmt_err: &crate::error::DbError,
     is_analyze_table_stmt: bool,
 ) -> &'static str {
@@ -19689,6 +19951,404 @@ fn classify_migration_stmt_before_exec(
     }
 }
 
+/// Statements whose effect lives only in process memory and must therefore re-run when
+/// skipping statements `0..k` from `migration_entry.state` (`PREPARE`, `DEALLOCATE`, including
+/// inside `EXPLAIN ANALYZE`, and `SYSTEM STOP/START MERGES` — never `USE`, `SET ROLE`, or
+/// `LISTEN`).
+fn should_rerun_in_memory_migration_stmt(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::{Statement, SystemCommand};
+    match stmt {
+        Statement::PrepareStmt { .. }
+        | Statement::DeallocatePrepared { .. }
+        | Statement::SystemCmd(SystemCommand::StopMerges { .. })
+        | Statement::SystemCmd(SystemCommand::StartMerges { .. }) => true,
+        Statement::ExplainAnalyze(inner) => should_rerun_in_memory_migration_stmt(inner),
+        _ => false,
+    }
+}
+
+/// `true` when `stmt` creates a new non-relational object whose interrupted first run is reset
+/// with `DROP ... IF EXISTS` before re-running (custom table, `traces` custom table, view,
+/// materialized view, ClickHouse materialized view, or dictionary).
+fn is_non_relational_new_object_create(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::Statement;
+    match stmt {
+        Statement::CreateCustomTable { .. }
+        | Statement::CreateView { .. }
+        | Statement::CreateMaterializedView { .. }
+        | Statement::CreateClickHouseMv { .. }
+        | Statement::CreateDictionary { .. } => true,
+        Statement::CreateTable { name, .. } => name.eq_ignore_ascii_case("traces"),
+        _ => false,
+    }
+}
+
+/// Build the inverse SQL purely from the parsed statement text (and optional `down` entry when
+/// enabled), without inspecting the live catalog. Used when rebuilding `created_inverses` from
+/// saved `'N'` letters in `migration_entry.state`.
+fn migration_inverse_from_stmt_text(
+    stmt: &crate::query::ast::Statement,
+    down_sql: Option<&str>,
+    auto_alter_inverses: bool,
+) -> Option<String> {
+    if let Some(d) = down_sql.filter(|s| !s.is_empty()) {
+        return Some(d.to_string());
+    }
+    use crate::query::ast::{AlterTableAction, Statement};
+    match stmt {
+        Statement::CreateTable { name, .. } => {
+            Some(format!("DROP TABLE IF EXISTS {}", quote_migration_ident(name)))
+        }
+        Statement::CreateCustomTable { database, name, .. } => {
+            let qn = match database {
+                Some(db_name) if !db_name.is_empty() => format!(
+                    "{}.{}",
+                    quote_migration_ident(db_name),
+                    quote_migration_ident(name)
+                ),
+                _ => quote_migration_ident(name),
+            };
+            Some(format!("DROP TABLE IF EXISTS {qn}"))
+        }
+        Statement::CreateView { name, .. } => Some(format!(
+            "DROP VIEW IF EXISTS {}",
+            quote_migration_object_name(name)
+        )),
+        Statement::CreateMaterializedView { name, .. }
+        | Statement::CreateClickHouseMv { name, .. } => Some(format!(
+            "DROP MATERIALIZED VIEW IF EXISTS {}",
+            quote_migration_object_name(name)
+        )),
+        Statement::CreateDictionary { name, .. } => Some(format!(
+            "DROP DICTIONARY IF EXISTS {}",
+            quote_migration_object_name(name)
+        )),
+        Statement::AlterTable {
+            database,
+            table,
+            actions,
+        } if auto_alter_inverses && actions.len() == 1 => {
+            let target = match database {
+                Some(db_name) if !db_name.is_empty() => format!(
+                    "{}.{}",
+                    quote_migration_ident(db_name),
+                    quote_migration_ident(table)
+                ),
+                _ => quote_migration_ident(table),
+            };
+            match &actions[0] {
+                AlterTableAction::AddColumn { column, .. } => Some(format!(
+                    "ALTER TABLE {target} DROP COLUMN IF EXISTS {}",
+                    quote_migration_ident(&column.name)
+                )),
+                AlterTableAction::RenameColumn {
+                    if_exists: false,
+                    old_name,
+                    new_name,
+                } => Some(format!(
+                    "ALTER TABLE {target} RENAME COLUMN {} TO {}",
+                    quote_migration_ident(new_name),
+                    quote_migration_ident(old_name)
+                )),
+                _ => None,
+            }
+        }
+        Statement::RenameTable {
+            old_database: None,
+            old_name,
+            new_database: None,
+            new_name,
+        } if auto_alter_inverses => Some(format!(
+            "RENAME TABLE {} TO {}",
+            quote_migration_ident(new_name),
+            quote_migration_ident(old_name)
+        )),
+        _ => None,
+    }
+}
+
+fn migration_node_local_response(status: u16, msg: &str) -> HttpResponse {
+    HttpResponse::error_json(status, msg).with_header("X-TrajectDB-Error-Class", "node_local")
+}
+
+struct PreparedCheckpointStmt {
+    is_resumed_interrupted: bool,
+    is_replaying_started: bool,
+    saved_end_state_existed: bool,
+    resume_action: Option<(usize, bool)>,
+}
+
+/// Shared Multi-Raft migration checkpoint driver (`migration_entry.state`) used by both the
+/// record and rollback handlers. Inactive when no handle is attached (outside Multi-Raft apply
+/// or on a shared store), leaving single-node and shared-store behaviour completely unchanged.
+struct MigrationCheckpointSession {
+    handle: Option<crate::cluster::multi_raft::MigrationApplyHandle>,
+    state: crate::cluster::multi_raft::MigrationEntryState,
+    resumed: Option<crate::cluster::multi_raft::MigrationEntryState>,
+}
+
+impl MigrationCheckpointSession {
+    fn open(
+        handle: Option<crate::cluster::multi_raft::MigrationApplyHandle>,
+        stmts_len: usize,
+    ) -> std::result::Result<Self, HttpResponse> {
+        let Some(h) = handle else {
+            return Ok(Self {
+                handle: None,
+                state: crate::cluster::multi_raft::MigrationEntryState {
+                    index: 0,
+                    term: 0,
+                    done: 0,
+                    stmt_counter: 0,
+                    letters: Vec::new(),
+                    end_state_existed: false,
+                    action_done: None,
+                    failed: None,
+                },
+                resumed: None,
+            });
+        };
+        let mut resumed = None;
+        if h.may_have_run_before {
+            match crate::cluster::multi_raft::load_migration_entry_state(&h.path) {
+                Ok(Some(st)) if st.index == h.index && st.term == h.term => {
+                    if st.done > stmts_len
+                        || st.letters.len() > stmts_len
+                        || st.failed.is_some_and(|(_, fi)| fi > stmts_len)
+                    {
+                        return Err(migration_node_local_response(
+                            500,
+                            &format!(
+                                "corrupt migration checkpoint file '{}': statement index out of bounds",
+                                h.path.display()
+                            ),
+                        ));
+                    }
+                    resumed = Some(st);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(migration_node_local_response(500, &e.to_string()));
+                }
+            }
+        }
+        let state = resumed.clone().unwrap_or(
+            crate::cluster::multi_raft::MigrationEntryState {
+                index: h.index,
+                term: h.term,
+                done: 0,
+                stmt_counter: 0,
+                letters: Vec::new(),
+                end_state_existed: false,
+                action_done: None,
+                failed: None,
+            },
+        );
+        Ok(Self {
+            handle: Some(h),
+            state,
+            resumed,
+        })
+    }
+
+    fn is_active(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    fn saved_failure(&self) -> Option<(u16, usize, u32)> {
+        let st = self.resumed.as_ref()?;
+        let (status, failed_stmt) = st.failed?;
+        Some((status, failed_stmt, st.stmt_counter))
+    }
+
+    fn saved_letter(&self, idx: usize) -> Option<char> {
+        self.resumed
+            .as_ref()
+            .and_then(|s| s.letters.get(idx).copied())
+    }
+
+    /// Skip statements `0..k` from the loaded checkpoint while re-running only in-memory
+    /// statements (`PREPARE`, `DEALLOCATE`, `SYSTEM STOP/START MERGES`), then restore
+    /// `CURRENT_RAFT_APPLY_STMT_INDEX` from the checkpoint.
+    fn replay_completed_prefix(
+        &self,
+        db: &TrajectDb,
+        stmts: &[String],
+        parsed_stmts: &[crate::query::ast::Statement],
+        role: Option<&str>,
+        session: &str,
+    ) -> std::result::Result<usize, HttpResponse> {
+        let Some(ref saved) = self.resumed else {
+            return Ok(0);
+        };
+        let k = saved.done;
+        for i in 0..k {
+            if should_rerun_in_memory_migration_stmt(&parsed_stmts[i])
+                && let Err(e) = db.query_in_session_replicated_apply(&stmts[i], role, session)
+            {
+                let _ = db.rollback_tx_in(session);
+                return Err(migration_node_local_response(500, &e.to_string()));
+            }
+        }
+        crate::cluster::multi_raft::set_current_raft_apply_stmt_index(saved.stmt_counter);
+        Ok(k)
+    }
+
+    fn before_statement(
+        &mut self,
+        db: &TrajectDb,
+        idx: usize,
+        parsed_stmt: &crate::query::ast::Statement,
+        letter: char,
+        role: Option<&str>,
+        in_tx: bool,
+    ) -> std::result::Result<PreparedCheckpointStmt, HttpResponse> {
+        let Some(ref h) = self.handle else {
+            return Ok(PreparedCheckpointStmt {
+                is_resumed_interrupted: false,
+                is_replaying_started: false,
+                saved_end_state_existed: false,
+                resume_action: None,
+            });
+        };
+        let is_replaying_started = self
+            .resumed
+            .as_ref()
+            .is_some_and(|s| idx >= s.done && idx < s.letters.len());
+        if let Some(ref s) = self.resumed
+            && idx == s.done
+            && s.letters.len() > idx
+        {
+            return Ok(PreparedCheckpointStmt {
+                is_resumed_interrupted: true,
+                is_replaying_started: true,
+                saved_end_state_existed: s.end_state_existed,
+                resume_action: s.action_done.map(|a| (a, s.end_state_existed)),
+            });
+        }
+        if !in_tx {
+            self.state.done = idx;
+            self.state.stmt_counter = crate::cluster::multi_raft::current_raft_apply_stmt_index();
+        }
+        self.state.action_done = None;
+        if idx == self.state.letters.len() {
+            self.state.letters.push(letter);
+        }
+        let end_state_existed = if in_tx {
+            false
+        } else {
+            match crate::query::executor::migration_end_state_there(
+                db,
+                crate::query::executor::MigrationEndStateTarget::Stmt(parsed_stmt),
+                role,
+            ) {
+                Ok(v) => v,
+                Err(e) => return Err(migration_node_local_response(500, &e.to_string())),
+            }
+        };
+        self.state.end_state_existed = end_state_existed;
+        if let Err(e) =
+            crate::cluster::multi_raft::persist_migration_entry_state(db, &h.path, &self.state)
+        {
+            return Err(migration_node_local_response(500, &e.to_string()));
+        }
+        #[cfg(test)]
+        if let Err(e) = crate::cluster::multi_raft::fire_migration_test_hook(
+            crate::cluster::multi_raft::MigrationTestHookPoint::AfterStateWrite {
+                stmt_idx: idx,
+                action_idx: None,
+            },
+        ) {
+            return Err(migration_node_local_response(500, &e.to_string()));
+        }
+        Ok(PreparedCheckpointStmt {
+            is_resumed_interrupted: false,
+            is_replaying_started,
+            saved_end_state_existed: end_state_existed,
+            resume_action: None,
+        })
+    }
+
+    fn arm_alter_ctx(
+        &self,
+        stmt_idx: usize,
+        resume_action: Option<(usize, bool)>,
+        req: &HttpRequest,
+        in_tx: bool,
+        is_rollback: bool,
+    ) -> Option<crate::cluster::multi_raft::ScopedMigrationAlterCtx> {
+        if !self.is_active() || in_tx {
+            return None;
+        }
+        Some(crate::cluster::multi_raft::ScopedMigrationAlterCtx::enter(
+            self.state.clone(),
+            stmt_idx,
+            resume_action,
+            &req.method,
+            &req.path,
+            is_rollback,
+        ))
+    }
+
+    fn save_recorded_failure(
+        &mut self,
+        db: &TrajectDb,
+        status: u16,
+        failed_stmt_idx: usize,
+    ) -> std::result::Result<(), HttpResponse> {
+        let Some(ref h) = self.handle else {
+            return Ok(());
+        };
+        self.state.stmt_counter = crate::cluster::multi_raft::current_raft_apply_stmt_index();
+        self.state.action_done = None;
+        self.state.end_state_existed = false;
+        self.state.failed = Some((status, failed_stmt_idx));
+        if let Err(e) =
+            crate::cluster::multi_raft::persist_migration_entry_state(db, &h.path, &self.state)
+        {
+            return Err(migration_node_local_response(500, &e.to_string()));
+        }
+        #[cfg(test)]
+        if let Err(e) = crate::cluster::multi_raft::fire_migration_test_hook(
+            crate::cluster::multi_raft::MigrationTestHookPoint::AfterFailureSaved {
+                stmt_idx: failed_stmt_idx,
+            },
+        ) {
+            return Err(migration_node_local_response(500, &e.to_string()));
+        }
+        Ok(())
+    }
+
+    fn after_all_statements(
+        &mut self,
+        db: &TrajectDb,
+        total_stmts: usize,
+    ) -> std::result::Result<(), HttpResponse> {
+        let Some(ref h) = self.handle else {
+            return Ok(());
+        };
+        self.state.done = total_stmts;
+        self.state.stmt_counter = crate::cluster::multi_raft::current_raft_apply_stmt_index();
+        self.state.action_done = None;
+        self.state.end_state_existed = false;
+        if let Err(e) =
+            crate::cluster::multi_raft::persist_migration_entry_state(db, &h.path, &self.state)
+        {
+            return Err(migration_node_local_response(500, &e.to_string()));
+        }
+        #[cfg(test)]
+        if let Err(e) = crate::cluster::multi_raft::fire_migration_test_hook(
+            crate::cluster::multi_raft::MigrationTestHookPoint::AfterStateWrite {
+                stmt_idx: total_stmts,
+                action_idx: None,
+            },
+        ) {
+            return Err(migration_node_local_response(500, &e.to_string()));
+        }
+        Ok(())
+    }
+}
+
 fn handle_admin_rollback_migration(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -19721,21 +20381,25 @@ fn handle_admin_rollback_migration(
         .unwrap_or_default();
     // Pre-parse every inverse statement before mutating state so malformed rollback payloads fail
     // fast without partial execution or deleting the applied migration record.
+    let mut parsed_inverses_all = Vec::with_capacity(inverse_sqls.len());
     for (idx, sql) in inverse_sqls.iter().enumerate() {
-        if let Err(e) = crate::query::parser::parse_query(sql) {
-            let mut resp = BTreeMap::new();
-            resp.insert("version".into(), JsonValue::String(version.to_string()));
-            resp.insert("removed".into(), JsonValue::Bool(false));
-            resp.insert("inverse_executed".into(), JsonValue::Int(0));
-            resp.insert(
-                "error".into(),
-                JsonValue::String(format!(
-                    "migration '{version}' inverse statement {}/{} parse failed: {e}",
-                    idx + 1,
-                    inverse_sqls.len()
-                )),
-            );
-            return HttpResponse::json(400, JsonValue::Object(resp).to_canonical_string());
+        match crate::query::parser::parse_query(sql) {
+            Ok(parsed_stmt) => parsed_inverses_all.push(parsed_stmt),
+            Err(e) => {
+                let mut resp = BTreeMap::new();
+                resp.insert("version".into(), JsonValue::String(version.to_string()));
+                resp.insert("removed".into(), JsonValue::Bool(false));
+                resp.insert("inverse_executed".into(), JsonValue::Int(0));
+                resp.insert(
+                    "error".into(),
+                    JsonValue::String(format!(
+                        "migration '{version}' inverse statement {}/{} parse failed: {e}",
+                        idx + 1,
+                        inverse_sqls.len()
+                    )),
+                );
+                return HttpResponse::json(400, JsonValue::Object(resp).to_canonical_string());
+            }
         }
     }
     // `"clear_progress": true` only clears this node's resume progress for `version`, so the next
@@ -19794,6 +20458,11 @@ fn handle_admin_rollback_migration(
     if let Err(e) = db.require_audit_intent(role, &format!("migration.rollback:{version}")) {
         return HttpResponse::error_json(e.http_status(), &e.to_string());
     }
+    let mig_handle = crate::cluster::multi_raft::current_raft_apply_migration_handle();
+    let mut checkpoint = match MigrationCheckpointSession::open(mig_handle, inverse_sqls.len()) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     if !crate::engine::in_replicated_apply()
         && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
     {
@@ -19807,16 +20476,9 @@ fn handle_admin_rollback_migration(
         } else {
             crate::query::executor::DictPrecheckMode::SelectUpfront
         };
-        let mut parsed_inverses = Vec::with_capacity(inverse_sqls.len());
-        for sql in &inverse_sqls {
-            match crate::query::parser::parse_query(sql) {
-                Ok(parsed) => parsed_inverses.push(parsed),
-                Err(e) => return HttpResponse::error_json(400, &e.to_string()),
-            }
-        }
         if let Err(e) = crate::query::executor::pre_check_statements_dict_reads_batch(
             db,
-            &parsed_inverses,
+            &parsed_inverses_all,
             role,
             dict_mode,
             crate::query::lexer::SqlDialect::Standard,
@@ -19824,64 +20486,173 @@ fn handle_admin_rollback_migration(
             return HttpResponse::error_json(e.http_status(), &e.to_string());
         }
     }
-    let mut rolled_back_stmts = 0usize;
     let rb_session = format!(
         "__admin_mig_rb_{}_{}__",
         version,
         crate::engine::next_stateless_tx_session_id("migrb")
             .trim_start_matches(crate::engine::STATELESS_TX_SESSION_PREFIX)
     );
+    let checkpoint_k = match checkpoint.replay_completed_prefix(
+        db,
+        &inverse_sqls,
+        &parsed_inverses_all,
+        role,
+        &rb_session,
+    ) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let mut rolled_back_stmts = checkpoint_k;
     let dml_role = role.map(str::to_ascii_lowercase);
-    for (idx, sql) in inverse_sqls.iter().enumerate() {
+    for (idx, (sql, parsed_stmt)) in inverse_sqls
+        .iter()
+        .zip(parsed_inverses_all.iter())
+        .enumerate()
+    {
+        if idx < checkpoint_k {
+            continue;
+        }
+        let (drop_if_new, stmt_letter) = if let Some(saved_letter) = checkpoint.saved_letter(idx) {
+            let inv = if saved_letter == 'N' {
+                migration_inverse_from_stmt_text(parsed_stmt, None, false)
+            } else {
+                None
+            };
+            (inv, saved_letter)
+        } else {
+            let (inv_if_created, stmt_irrev) = classify_migration_stmt_before_exec(db, parsed_stmt);
+            let letter = if inv_if_created.is_some() {
+                'N'
+            } else if stmt_irrev {
+                'I'
+            } else {
+                '-'
+            };
+            (inv_if_created, letter)
+        };
+        let in_tx_before = db.in_transaction_in(&rb_session);
+        let prep = match checkpoint.before_statement(
+            db,
+            idx,
+            parsed_stmt,
+            stmt_letter,
+            role,
+            in_tx_before,
+        ) {
+            Ok(p) => p,
+            Err(resp) => {
+                let _ = db.rollback_tx_in(&rb_session);
+                return resp;
+            }
+        };
+        if prep.is_replaying_started
+            && stmt_letter == 'N'
+            && is_non_relational_new_object_create(parsed_stmt)
+            && let Some(ref drop_inv) = drop_if_new
+        {
+            let counter_before_drop = crate::cluster::multi_raft::current_raft_apply_stmt_index();
+            if let Err(drop_err) =
+                run_migration_inverse(db, drop_inv, role, dml_role.as_deref(), &rb_session)
+            {
+                let _ = db.rollback_tx_in(&rb_session);
+                return migration_node_local_response(500, &drop_err.to_string());
+            }
+            crate::cluster::multi_raft::set_current_raft_apply_stmt_index(counter_before_drop);
+        }
         // Replicated apply runs with the newer DML correlation checks off, so the full check runs
         // first unless this request is itself being applied from a replicated log (`TRA-181`).
         // It checks the caller's subquery table grants first, with the role normalized as the
         // statement's execution normalizes it.
-        let run = crate::query::parser::parse_query(sql)
-            .and_then(|parsed| {
-                let caller = dml_role.as_deref();
-                crate::query::executor::pre_check_dml_correlation(db, &parsed, caller)
-            })
-            .and_then(|()| db.query_in_session_replicated_apply(sql, role, &rb_session));
+        let _alter_ctx =
+            checkpoint.arm_alter_ctx(idx, prep.resume_action, req, in_tx_before, true);
+        let run = crate::query::executor::pre_check_dml_correlation(
+            db,
+            parsed_stmt,
+            dml_role.as_deref(),
+        )
+        .and_then(|()| db.query_in_session_replicated_apply(sql, role, &rb_session));
+        drop(_alter_ctx);
         match run {
             Ok(_) => rolled_back_stmts += 1,
             Err(e) => {
-                let _ = db.rollback_tx_in(&rb_session);
+                let rb_is_analyze =
+                    crate::query::executor::resolve_analyze_table_stmt(db, parsed_stmt, role)
+                        .ok()
+                        .flatten()
+                        .is_some();
                 let err_msg = format!(
                     "migration '{version}' inverse statement {}/{} ({sql}) failed: {e}",
                     idx + 1,
                     inverse_sqls.len()
                 );
-                let _ = db.audit_logger().log_event(
-                    role.unwrap_or("admin"),
-                    role.unwrap_or("admin"),
-                    "*",
-                    "migration.rollback_failed",
-                    err_msg.clone(),
-                    "error",
-                );
-                let mut resp = BTreeMap::new();
-                resp.insert("version".into(), JsonValue::String(version.to_string()));
-                resp.insert("removed".into(), JsonValue::Bool(false));
-                resp.insert(
+                let mut resp_map = BTreeMap::new();
+                resp_map.insert("version".into(), JsonValue::String(version.to_string()));
+                resp_map.insert("removed".into(), JsonValue::Bool(false));
+                resp_map.insert(
                     "inverse_executed".into(),
                     JsonValue::Int(rolled_back_stmts as i64),
                 );
-                let rb_is_analyze = crate::query::parser::parse_query(sql)
-                    .ok()
-                    .and_then(|p| {
-                        crate::query::executor::resolve_analyze_table_stmt(db, &p, role)
-                            .ok()
-                            .flatten()
-                    })
-                    .is_some();
-                resp.insert("error".into(), JsonValue::String(err_msg));
-                return HttpResponse::json(500, JsonValue::Object(resp).to_canonical_string())
-                    .with_header(
-                        "X-TrajectDB-Error-Class",
-                        migration_stmt_error_class(&e, rb_is_analyze),
+                resp_map.insert("error".into(), JsonValue::String(err_msg.clone()));
+                let candidate_resp =
+                    HttpResponse::json(500, JsonValue::Object(resp_map).to_canonical_string())
+                        .with_header(
+                            "X-TrajectDB-Error-Class",
+                            migration_stmt_error_class(&e, rb_is_analyze),
+                        );
+                let recorded_decision =
+                    crate::cluster::multi_raft::migration_reply_would_be_recorded(
+                        req,
+                        &candidate_resp,
                     );
+                let mut treated_finished = false;
+                if recorded_decision == Some(true)
+                    && prep.is_resumed_interrupted
+                    && !prep.saved_end_state_existed
+                    && !in_tx_before
+                {
+                    match crate::query::executor::migration_end_state_there(
+                        db,
+                        crate::query::executor::MigrationEndStateTarget::Stmt(parsed_stmt),
+                        role,
+                    ) {
+                        Ok(true) => treated_finished = true,
+                        Ok(false) => {}
+                        Err(check_err) => {
+                            let _ = db.rollback_tx_in(&rb_session);
+                            return migration_node_local_response(500, &check_err.to_string());
+                        }
+                    }
+                }
+                if treated_finished {
+                    rolled_back_stmts += 1;
+                } else {
+                    let _ = db.rollback_tx_in(&rb_session);
+                    if recorded_decision == Some(false) {
+                        return migration_node_local_response(500, &err_msg);
+                    }
+                    let _ = db.audit_logger().log_event(
+                        role.unwrap_or("admin"),
+                        role.unwrap_or("admin"),
+                        "*",
+                        "migration.rollback_failed",
+                        err_msg,
+                        "error",
+                    );
+                    return candidate_resp;
+                }
             }
+        }
+        #[cfg(test)]
+        if checkpoint.is_active()
+            && let Err(e) = crate::cluster::multi_raft::fire_migration_test_hook(
+                crate::cluster::multi_raft::MigrationTestHookPoint::AfterEffect {
+                    stmt_idx: idx,
+                    action_idx: None,
+                },
+            )
+        {
+            let _ = db.rollback_tx_in(&rb_session);
+            return migration_node_local_response(500, &e.to_string());
         }
     }
     if db.in_transaction_in(&rb_session) {
@@ -19907,6 +20678,9 @@ fn handle_admin_rollback_migration(
         resp.insert("error".into(), JsonValue::String(err_msg));
         return HttpResponse::json(500, JsonValue::Object(resp).to_canonical_string())
             .with_header("X-TrajectDB-Error-Class", "deterministic_client");
+    }
+    if let Err(resp) = checkpoint.after_all_statements(db, inverse_sqls.len()) {
+        return resp;
     }
     let removed = match db.migrations().remove_applied(version) {
         Ok(b) => b,
