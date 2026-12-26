@@ -18,6 +18,7 @@ use trajectdb::model::ids::{SpanId, TraceId, ATTR_PARTIAL_MASK};
 use trajectdb::model::span::{Span, SpanLwwMerger, SpanStatus};
 use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
 use trajectdb::storage::stateless_ingest::StatelessS3Config;
+use trajectdb::storage::wal::WalRecordType;
 use trajectdb::{DbConfig, TrajectDb};
 
 struct TempDirGuard(PathBuf);
@@ -1524,5 +1525,322 @@ fn cross_segment_intermediate_version_beats_late_lower_wal_row() {
         assert_eq!(rows[0][3].as_i64(), Some(1_700_000_001_000_000_000));
         assert_eq!(rows[0][4].as_i64(), Some(1_700_000_006_000_000_000));
         assert_eq!(rows[0][5].as_str(), Some("OK"));
+    }
+}
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn decode_hydrated_wal_span(payload: &[u8]) -> Span {
+    let prefix = b"TDBHSPAN";
+    assert!(
+        payload.starts_with(prefix),
+        "expected hydrated WAL span prefix, got {} bytes",
+        payload.len()
+    );
+    let json_str = std::str::from_utf8(&payload[prefix.len()..]).expect("utf8 hydrated span json");
+    let jv = json::parse(json_str).expect("valid hydrated span json");
+    Span::from_internal_json(&jv).expect("Span::from_internal_json")
+}
+
+fn assert_erased_delete_stays_deleted_on_late_follower(
+    tag: &str,
+    tid: &str,
+    expected_sid: &str,
+    part1_body: &str,
+    part2_delete_body: &str,
+) {
+    let leader_dir = TempDirGuard::new(&format!("{tag}_leader"));
+    let follower_dir = TempDirGuard::new(&format!("{tag}_follower"));
+    let q = format!("SELECT span_id, input_text FROM spans WHERE trace_id = '{tid}'");
+
+    {
+        let leader = TrajectDb::open(test_db_cfg(leader_dir.path())).unwrap();
+        let follower = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+
+        let (st1, b1) = post_spans_http(&leader, part1_body);
+        assert_eq!(st1, 201, "part 1 POST failed: {b1}");
+        let before_delete = leader.query(&q).unwrap().rows;
+        assert_eq!(
+            before_delete.len(),
+            1,
+            "part 1 must be queryable before delete"
+        );
+        assert_eq!(before_delete[0][0].as_str(), Some(expected_sid));
+        assert!(
+            before_delete[0][1]
+                .as_str()
+                .is_some_and(|s| s.contains("my prompt")),
+            "part 1 prompt must be present before delete"
+        );
+
+        let (st2, b2) = post_spans_http(&leader, part2_delete_body);
+        assert_eq!(st2, 201, "part 2 delete POST failed: {b2}");
+
+        leader.query("DELETE USER 'alice'").unwrap();
+        assert!(
+            leader.query(&q).unwrap().rows.is_empty(),
+            "leader must show 0 rows after delete and user purge"
+        );
+
+        let wal_entries = leader.wal_entries_since(0, 10_000).unwrap();
+        assert!(
+            wal_entries
+                .iter()
+                .all(|e| !bytes_contain(&e.payload, b"alice-answer-1")),
+            "WAL page must not contain erased output text"
+        );
+
+        follower.apply_replicated_wal_entries(wal_entries).unwrap();
+        assert!(
+            follower.query(&q).unwrap().rows.is_empty(),
+            "late follower must show 0 rows live after erased delete replay"
+        );
+        // Drop follower without calling flush() to verify un-flushed reopen.
+    }
+
+    {
+        let reopened = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+        assert!(
+            reopened.query(&q).unwrap().rows.is_empty(),
+            "late follower must show 0 rows after reopen without flush"
+        );
+        reopened.flush().unwrap();
+    }
+
+    {
+        let after_flush = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+        assert!(
+            after_flush.query(&q).unwrap().rows.is_empty(),
+            "late follower must show 0 rows after flush and reopen"
+        );
+    }
+}
+
+#[test]
+fn erased_delete_stays_deleted_on_follower() {
+    let tid = "b234567890abcdef1234567890abcdef";
+    let sid = "b111222233334444";
+    assert_erased_delete_stays_deleted_on_late_follower(
+        "erased_del_basic",
+        tid,
+        sid,
+        &format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"a","input":"my prompt"}}"#),
+        &format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"user_id":"alice","output":"alice-answer-1"}}"#
+        ),
+    );
+}
+
+#[test]
+fn erased_delete_stays_deleted_after_flushed_part_one() {
+    let leader_dir = TempDirGuard::new("erased_del_flushed_p1_leader");
+    let follower_dir = TempDirGuard::new("erased_del_flushed_p1_follower");
+    let tid = "c134567890abcdef1234567890abcdef";
+    let sid = "c111222233334444";
+    let q = format!("SELECT span_id, input_text FROM spans WHERE trace_id = '{tid}'");
+
+    {
+        let leader = TrajectDb::open(test_db_cfg(leader_dir.path())).unwrap();
+        let follower = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+
+        let (st1, b1) = post_spans_http(
+            &leader,
+            &format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"a","input":"my prompt"}}"#),
+        );
+        assert_eq!(st1, 201, "part 1 POST failed: {b1}");
+        let lsn_after_part1 = leader.wal_last_lsn();
+        let page1 = leader.wal_entries_since(0, 10_000).unwrap();
+        follower.apply_replicated_wal_entries(page1).unwrap();
+        assert_eq!(
+            follower.query(&q).unwrap().rows.len(),
+            1,
+            "follower must see part 1 before flushing it"
+        );
+        follower.flush().unwrap();
+
+        let (st2, b2) = post_spans_http(
+            &leader,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"user_id":"alice","output":"alice-answer-1"}}"#
+            ),
+        );
+        assert_eq!(st2, 201, "part 2 delete POST failed: {b2}");
+        leader.query("DELETE USER 'alice'").unwrap();
+
+        let rest = leader.wal_entries_since(lsn_after_part1, 10_000).unwrap();
+        assert!(
+            rest.iter()
+                .all(|e| !bytes_contain(&e.payload, b"alice-answer-1")),
+            "replicated tail must not contain erased output text"
+        );
+        follower.apply_replicated_wal_entries(rest).unwrap();
+        assert!(
+            follower.query(&q).unwrap().rows.is_empty(),
+            "follower must show 0 rows live after applying erased delete over flushed part 1"
+        );
+        // Reopen follower without flushing the delete + user purge WAL entries.
+    }
+
+    {
+        let reopened = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+        assert!(
+            reopened.query(&q).unwrap().rows.is_empty(),
+            "reopened follower must keep flushed part 1 deleted without flush"
+        );
+    }
+}
+
+#[test]
+fn erased_delete_stays_deleted_with_project_version_and_raw_span_id() {
+    let tid = "c234567890abcdef1234567890abcdef";
+    assert_erased_delete_stays_deleted_on_late_follower(
+        "erased_del_tenant_ver_raw_sid",
+        tid,
+        "step-1",
+        &format!(
+            r#"{{"trace_id":"{tid}","span_id":"step-1","project_id":"p1","_version":5,"name":"a","input":"my prompt"}}"#
+        ),
+        &format!(
+            r#"{{"trace_id":"{tid}","span_id":"step-1","project_id":"p1","_version":5,"is_deleted":true,"user_id":"alice","output":"alice-answer-1"}}"#
+        ),
+    );
+}
+
+#[test]
+fn erased_delete_placeholder_is_minimal() {
+    let leader_dir = TempDirGuard::new("erased_del_minimal_leader");
+    let leader = TrajectDb::open(test_db_cfg(leader_dir.path())).unwrap();
+
+    let (st, body) = post_spans_http(
+        &leader,
+        r#"{"trace_id":"order-4711","span_id":"step-1","parent_span_id":"step-0","is_deleted":true,"user_id":"alice","output":"alice-delete-output","_version":"9223372036854775808"}"#,
+    );
+    assert_eq!(st, 201, "delete POST failed: {body}");
+    leader.query("DELETE USER 'alice'").unwrap();
+
+    let wal_entries = leader.wal_entries_since(0, 10_000).unwrap();
+    let span_entries: Vec<_> = wal_entries
+        .iter()
+        .filter(|e| e.record_type == WalRecordType::Span)
+        .collect();
+    assert_eq!(
+        span_entries.len(),
+        1,
+        "expected exactly one span WAL entry"
+    );
+
+    let payload = &span_entries[0].payload;
+    assert!(
+        !bytes_contain(payload, b"alice-delete-output"),
+        "erased delete placeholder must drop output text"
+    );
+    assert!(
+        !bytes_contain(payload, b"order-4711"),
+        "erased delete placeholder must drop raw trace_id"
+    );
+    assert!(
+        !bytes_contain(payload, b"step-0"),
+        "erased delete placeholder must drop parent_span_id"
+    );
+    assert!(
+        !bytes_contain(payload, b"alice"),
+        "erased delete placeholder must drop user_id"
+    );
+    assert!(
+        bytes_contain(payload, b"step-1"),
+        "erased delete placeholder must retain raw span_id"
+    );
+    assert!(
+        bytes_contain(payload, b"9223372036854775808"),
+        "erased delete placeholder must retain full unsigned _version"
+    );
+
+    let sp = decode_hydrated_wal_span(payload);
+    assert!(
+        sp.is_lww_deleted(),
+        "erased delete placeholder must keep is_deleted flag"
+    );
+    assert_eq!(sp.display_span_id(), "step-1");
+    assert_eq!(sp.lww_version(), 9_223_372_036_854_775_808u64);
+    assert!(sp.parent_span_id.is_none());
+    assert!(sp.user_id.is_empty());
+}
+
+#[test]
+fn erased_placeholder_has_no_attribute_names() {
+    let leader_dir = TempDirGuard::new("erased_placeholder_no_attr_names_leader");
+    let follower_dir = TempDirGuard::new("erased_placeholder_no_attr_names_follower");
+    let tid = "d234567890abcdef1234567890abcdef";
+    let sid = "d111222233334444";
+    let q = format!("SELECT span_id FROM spans WHERE trace_id = '{tid}'");
+
+    {
+        let leader = TrajectDb::open(test_db_cfg(leader_dir.path())).unwrap();
+        let follower = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+
+        let (st, body) = post_spans_http(
+            &leader,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"alice","output":"alice-answer-2","attributes":{{"note_about_alice":null}}}}"#
+            ),
+        );
+        assert_eq!(st, 201, "non-delete POST failed: {body}");
+        assert_eq!(
+            leader.query(&q).unwrap().rows.len(),
+            1,
+            "non-delete span must be visible before user purge"
+        );
+        leader.query("DELETE USER 'alice'").unwrap();
+
+        let wal_entries = leader.wal_entries_since(0, 10_000).unwrap();
+        assert!(
+            wal_entries
+                .iter()
+                .all(|e| !bytes_contain(&e.payload, b"note_about_alice")),
+            "no WAL payload may carry cleared attribute names of an erased row"
+        );
+        assert!(
+            wal_entries
+                .iter()
+                .all(|e| !bytes_contain(&e.payload, b"alice-answer-2")),
+            "no WAL payload may carry erased output text"
+        );
+
+        let span_entries: Vec<_> = wal_entries
+            .iter()
+            .filter(|e| e.record_type == WalRecordType::Span)
+            .collect();
+        assert_eq!(
+            span_entries.len(),
+            1,
+            "expected exactly one span WAL entry"
+        );
+        assert!(
+            bytes_contain(&span_entries[0].payload, ATTR_PARTIAL_MASK.as_bytes()),
+            "non-delete placeholder must retain __trajectdb_partial_mask"
+        );
+
+        let sp = decode_hydrated_wal_span(&span_entries[0].payload);
+        let mask = sp
+            .partial_mask()
+            .expect("non-delete placeholder must decode a partial mask");
+        assert!(
+            mask.cleared_attrs.is_empty(),
+            "non-delete placeholder partial mask must have empty cleared_attrs"
+        );
+        assert_eq!(
+            sp.user_id, "alice",
+            "non-delete placeholder must keep user_id for purge matching"
+        );
+
+        follower.apply_replicated_wal_entries(wal_entries).unwrap();
+        assert!(follower.query(&q).unwrap().rows.is_empty());
+    }
+
+    {
+        let reopened = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+        assert!(reopened.query(&q).unwrap().rows.is_empty());
     }
 }
