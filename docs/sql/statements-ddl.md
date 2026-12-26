@@ -555,7 +555,7 @@ test "$joined" = "$(printf 'demo\t42')"
 lake_query "DROP EXTERNAL TABLE lake_evals"
 ```
 
-Registration checks the configured root or mount. A registration survives a restart, but each new process must receive the policy again. See the [lake tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra271_local_lake.rs) for both formats and [HTTP and MCP setup](../interfaces/http-rest-api.md#local-parquet-and-iceberg-queries) for service access.
+Registration checks the configured root or mount. A registration survives a restart, but each new process must receive the policy again. See the [lake tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_local_lake.rs) for both formats and [HTTP and MCP setup](../interfaces/http-rest-api.md#local-parquet-and-iceberg-queries) for service access.
 
 ### Query an Iceberg export {#local-iceberg}
 
@@ -594,6 +594,8 @@ SELECT * FROM rollup('minute_model_stats');
 SHOW ROLLUP VIEWS;
 DROP ROLLUP VIEW IF EXISTS minute_model_stats;
 ```
+
+On a multi-shard coordinator, raw `rollup('<name>')` reads and `JOIN`s reading `rollup('<name>')` return `400`; only `SUM` of count and sum columns, `MIN` of min columns, and `MAX` of max columns combine per-shard partial groups exactly (see [coordinator routing classes](../interfaces/http-rest-api.md#coordinator-routing-classes)).
 
 A rollup view applies last-write-wins (LWW) updates and deletes per span. The span identity is the tenant scope, `trace_id`, `span_id` and raw span ID. For each span it has counted, the view keeps a record of the version, the delete flag and the span's contribution. A resend with the same version and delete flag changes nothing, and an older version is ignored, except in the cases described below. A newer version replaces the span's earlier contribution. A tombstone (`is_deleted`) removes it and is never counted, whether it arrives through LWW ingest or plain ingest. `COUNT`, `SUM` and `AVG` are retracted exactly. `MIN`, `MAX`, quantile sketches (`DDSKETCH`, `QUANTILE`) and `HLL` cannot be retracted. Once an update or delete reaches a span that such a view has counted, every read of the view fails with a `non-retractable` error until you drop and recreate the view.
 
@@ -643,7 +645,7 @@ VERIFY COMPLIANCE;
 
 ### Rollout forests
 
-`ROLLOUT_FOREST` performs zero-decompression RLVR / GRPO / Bellman / GAE / RLOO rollout forest extraction. It accepts `prompt_group` and `project_id` filters, numeric `gamma` and `gae_lambda`, a `method` name (`grpo`, `bellman`, `gae` or `rloo`) and a nonnegative `hydrate_top_k`. The returned columns describe nodes and their rewards. Each trace's reward is attached at its final context head, and earlier heads that are its ancestors become interior nodes. When a trace's heads do not nest, for example parallel sub-agents logged under one trace, the reward is attached at each leaf head. `POST /api/v1/rl/rollout-forest` and the Arrow Flight `rl_rollout_forest:` command return the same rows. See [ATQL](atql-and-ai-queries.md) for trajectory comparisons.
+`ROLLOUT_FOREST` performs zero-decompression RLVR / GRPO / Bellman / GAE / RLOO rollout forest extraction. It accepts `prompt_group` and `project_id` filters, numeric `gamma` and `gae_lambda`, a `method` name (`grpo`, `bellman`, `gae` or `rloo`) and a nonnegative `hydrate_top_k`. The returned columns describe nodes and their rewards. Each trace's reward is attached at its final context head, and earlier heads that are its ancestors become interior nodes. When a trace's heads do not nest, for example parallel sub-agents logged under one trace, the reward is attached at each leaf head. `POST /api/v1/rl/rollout-forest` and the Arrow Flight `rl_rollout_forest:` command return the same rows. On a multi-shard coordinator, `ROLLOUT_FOREST` returns `400` unless querying a custom table named `rollout_forest` without arguments; run rollout forest extraction on a single node (see [coordinator routing classes](../interfaces/http-rest-api.md#coordinator-routing-classes)). See [ATQL](atql-and-ai-queries.md) for trajectory comparisons.
 
 <!-- test -->
 ```sql

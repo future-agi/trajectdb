@@ -5615,9 +5615,14 @@ pub struct WanReplicationStream {
     /// by the engine while it holds an engine write/flush gate (which must not wait on `state`)
     /// and drained under `state` by [`WanReplicationStream::flush_staged_local_spans`].
     staged: Mutex<Vec<StagedLocalWanEvent>>,
+    /// Whether at least one peer region has been registered on this stream.
+    has_peers: AtomicBool,
     /// Count of local spans dropped before entering the outbound WAN log (missing/invalid tenant
     /// attributes or local write residency denial).
     enqueue_dropped_records: AtomicU64,
+    /// Count of edge-pushed span texts omitted from outbound WAN records (exceeded per-span/push
+    /// size budget or could not be read from local storage).
+    texts_not_sent: AtomicU64,
     /// Count of inbound records quarantined/skipped due to span tenant mismatch/ambiguity.
     inbound_records_quarantined: AtomicU64,
 }
@@ -5757,7 +5762,9 @@ impl WanReplicationStream {
                 residency_block_dedup: HashMap::new(),
             }),
             staged: Mutex::new(Vec::new()),
+            has_peers: AtomicBool::new(false),
             enqueue_dropped_records: AtomicU64::new(0),
+            texts_not_sent: AtomicU64::new(0),
             inbound_records_quarantined: AtomicU64::new(0),
         })
     }
@@ -5766,9 +5773,26 @@ impl WanReplicationStream {
         &self.local_region
     }
 
+    /// Returns `true` once at least one remote peer region is registered on this stream.
+    pub fn has_peers(&self) -> bool {
+        self.has_peers.load(AtomicOrdering::Acquire)
+    }
+
     /// Cumulative count of local spans dropped before entering the outbound WAN log.
     pub fn enqueue_dropped_records(&self) -> u64 {
         self.enqueue_dropped_records.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Cumulative count of edge-pushed span texts omitted from outbound WAN records.
+    pub fn texts_not_sent(&self) -> u64 {
+        self.texts_not_sent.load(AtomicOrdering::Relaxed)
+    }
+
+    pub(crate) fn record_texts_not_sent(&self, count: u64) {
+        if count > 0 {
+            self.texts_not_sent
+                .fetch_add(count, AtomicOrdering::Relaxed);
+        }
     }
 
     /// Cumulative count of inbound records quarantined/skipped on tenant mismatch or invalidity.
@@ -5778,17 +5802,21 @@ impl WanReplicationStream {
     }
 
     /// Queue already-ingested local spans into the outbound WAN WAL stream without re-ingesting
-    /// them into `self.db` (`TRA-85`). Per-peer residency egress filtering still runs on ship.
+    /// them into `self.db`. Per-peer residency egress filtering still runs on ship.
     /// With no registered peer nothing is queued (returns 0). A span carrying an LWW delete
     /// marker is queued as a tombstone, so the peer deletes the row instead of storing it.
     /// With a durable outbound log the records are synced to disk before this returns.
     pub fn enqueue_local_spans(&self, spans: &[Span]) -> Result<usize> {
+        let mut cleaned: Vec<Span> = spans.to_vec();
+        for sp in &mut cleaned {
+            sp.clear_loaded_text_pointers();
+        }
         let mut st = self
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         self.drain_staged_events_locked(&mut st)?;
-        self.enqueue_local_spans_locked(&mut st, spans)
+        self.enqueue_local_spans_locked(&mut st, &cleaned)
     }
 
     /// Hold committed local span changes (live versions and tombstones) for
@@ -6214,6 +6242,7 @@ impl WanReplicationStream {
             }
             let stored_ver = raw_span.lww_version();
             let mut span = raw_span.clone();
+            span.unmark_unloaded_texts();
             span.attributes.remove(ATTR_GEO_TENANT_COL);
             span.attributes.remove(ATTR_WAN_TENANT_PROVENANCE);
             if is_custom_oidc_only
@@ -6485,6 +6514,7 @@ impl WanReplicationStream {
             eprintln!("[trajectdb] WAN peer '{peer_region}' needs a full resync but the cursor could not be persisted: {e}");
         }
         st.peers.insert(peer_region, p);
+        self.has_peers.store(true, AtomicOrdering::Release);
         Ok(())
     }
 
@@ -10100,6 +10130,11 @@ impl WanReplicationMesh {
         &self.stream
     }
 
+    /// Returns `true` when at least one remote peer region is registered on this mesh.
+    pub fn has_peers(&self) -> bool {
+        self.stream.has_peers()
+    }
+
     /// Add a remote active-active peer region endpoint.
     pub fn add_peer(
         &self,
@@ -10143,7 +10178,7 @@ impl WanReplicationMesh {
         Ok(stamp)
     }
 
-    /// Queue already-ingested local spans for outbound WAN replication (`TRA-85`).
+    /// Queue already-ingested local spans for outbound WAN replication.
     pub fn enqueue_local_spans(&self, spans: &[Span]) -> Result<usize> {
         self.stream.enqueue_local_spans(spans)
     }
@@ -11947,7 +11982,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-419: `--wan-allowed-peers REGION=SAN` (`allowed_peer_identities`) replaces the default
+    /// `--wan-allowed-peers REGION=SAN` (`allowed_peer_identities`) replaces the default
     /// `<region>` / `wan.<region>` SAN rule. A listed region accepts only its exact SAN, and a region
     /// missing from the allowlist is refused even when the certificate carries the default-rule SANs.
     #[test]

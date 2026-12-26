@@ -1,4 +1,4 @@
-//! Frontier-Lab Benchmark Contamination & Canary Leak Detector.
+//! Evaluation Benchmark Contamination & Canary Leak Detector.
 //!
 //! Indexes held-out evaluation benchmarks (e.g. SWE-bench, GPQA, AIME, custom eval datasets)
 //! using normalized word n-gram sets, 64-permutation BLAKE3 MinHash signatures, and exact canary
