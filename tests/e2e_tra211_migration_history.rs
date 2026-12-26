@@ -727,3 +727,555 @@ fn clickhouse_bad_truncate_leaves_two_shard_logs_unchanged() {
         assert_no_replica_apply_errors(&shard_rafts[sid as usize], sid);
     }
 }
+
+/// Plain HTTP/1.1 HEAD returning the status code.
+fn http_head(addr: &str, path: &str) -> Option<u16> {
+    let mut stream = TcpStream::connect(addr).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .ok()?;
+    write!(
+        stream,
+        "HEAD {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let head = raw.split("\r\n\r\n").next()?;
+    head.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[test]
+fn single_shard_multiraft_readonly_sql_rl_mine_and_head_skip_raft_log() {
+    let mut c = Cluster::fixture();
+    let raft: Vec<String> = (0..3).map(|_| free_addr()).collect();
+    let peers = format!("1={},2={},3={}", raft[0], raft[1], raft[2]);
+    for (i, addr) in raft.iter().enumerate() {
+        let data = c.dir.join(format!("raft_ro_p2_{i}"));
+        let node_id = (i + 1).to_string();
+        let url = c.spawn(&[
+            "serve",
+            "--data",
+            data.to_str().unwrap(),
+            "--multi-raft-shard-id",
+            "0",
+            "--multi-raft-node-id",
+            &node_id,
+            "--multi-raft-bind",
+            addr,
+            "--multi-raft-peers",
+            &peers,
+            "--multi-raft-heartbeat-ms",
+            "40",
+            "--multi-raft-election-timeout-ms",
+            "300",
+        ]);
+        c.endpoints.push(url);
+    }
+    for url in &c.endpoints {
+        wait_healthy(url);
+    }
+    let leader = wait_for_shard_leader(&raft, 0);
+    wait_until(Duration::from_secs(15), "shard 0 voters caught up", || {
+        let ci = raft_group_status(&leader, 0)
+            .get("commit_index")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        ci >= 1
+            && raft.iter().all(|addr| {
+                raft_group_status(addr, 0)
+                    .get("last_applied")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0)
+                    >= ci
+            })
+    });
+
+    let map = format!(
+        "0=1@{}|{}+2@{}|{}+3@{}|{}",
+        c.endpoints[0], raft[0], c.endpoints[1], raft[1], c.endpoints[2], raft[2]
+    );
+    let reads = format!(
+        "0={}|{}|{}",
+        c.endpoints[0], c.endpoints[1], c.endpoints[2]
+    );
+    c.start_coordinator(&["--multi-raft-shards", &map, "--shards", &reads]);
+    let coord_addr = c.coord.strip_prefix("http://").unwrap().to_string();
+
+    let max_commit_index = || -> u64 {
+        raft.iter()
+            .filter_map(|addr| {
+                let (code, body) = http_get(addr, "/raft/group/0/status")?;
+                if code != 200 {
+                    return None;
+                }
+                json::parse(&body)
+                    .ok()?
+                    .get("commit_index")
+                    .and_then(JsonValue::as_u64)
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let wait_all_applied = |target_idx: u64| {
+        wait_until(
+            Duration::from_secs(15),
+            "all shard 0 voters applied target_idx",
+            || {
+                raft.iter().all(|addr| {
+                    raft_group_status(addr, 0)
+                        .get("last_applied")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0)
+                        >= target_idx
+                })
+            },
+        );
+    };
+
+    // Seed one trace, one event, and a custom table so both error and success read paths run.
+    let seed_tid = "0102030405060708090a0b0c0d0e0f10";
+    let seed_span = format!(
+        r#"{{"trace_id":"{seed_tid}","span_id":"1112131415161718","name":"seed-span","kind":"INTERNAL","start_time_ns":1700000000000000000,"end_time_ns":1700000001000000000}}"#
+    );
+    let (st, body) =
+        http_post(&coord_addr, "/api/v1/spans", "application/json", &seed_span).expect("seed span");
+    assert!(st == 200 || st == 201, "seed span failed ({st}): {body}");
+
+    let (st, body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"NOTIFY 'ops_ch', 'event-1'"}"#,
+    )
+    .expect("NOTIFY seed");
+    assert_eq!(st, 200, "NOTIFY seed failed: {body}");
+
+    let (st, body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"CREATE TABLE items (id Int64, val String) ENGINE = MergeTree ORDER BY id"}"#,
+    )
+    .expect("CREATE TABLE items");
+    assert_eq!(st, 200, "CREATE TABLE items failed: {body}");
+
+    let initial_idx = max_commit_index();
+    wait_all_applied(initial_idx);
+    assert_no_replica_apply_errors(&raft, 0);
+
+    // Positive control: plain SELECT 1 succeeds without advancing the Raft log.
+    let (sel_status, sel_body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"SELECT 1"}"#,
+    )
+    .expect("SELECT 1 through coordinator");
+    assert_eq!(sel_status, 200, "{sel_body}");
+    assert_eq!(max_commit_index(), initial_idx);
+
+    // Client-error read-only queries (missing database/table/trace) must execute on the read path
+    // without entering the Raft log or stopping any follower.
+    let (st, body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"USE nosuchdb"}"#,
+    )
+    .expect("USE nosuchdb");
+    assert_eq!(st, 400, "USE nosuchdb expected 400: {body}");
+    assert_eq!(max_commit_index(), initial_idx, "USE nosuchdb must not advance commit_index");
+
+    for sql in ["BEGIN", "SET ROLE NONE"] {
+        let payload = format!(r#"{{"query":"{sql}"}}"#);
+        let (st, body) =
+            http_post(&coord_addr, "/api/v1/query", "application/json", &payload).expect(sql);
+        assert_eq!(st, 400, "{sql}: {body}");
+        assert!(body.contains("0A000"), "{sql} expected 0A000: {body}");
+        assert_eq!(max_commit_index(), initial_idx, "{sql} must not advance commit_index");
+    }
+
+    let (st, body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"CHECK TABLE nosuchtable"}"#,
+    )
+    .expect("CHECK TABLE nosuchtable");
+    assert!(
+        st == 400 || st == 404,
+        "CHECK TABLE nosuchtable expected 400/404, got {st}: {body}"
+    );
+    assert_eq!(max_commit_index(), initial_idx, "CHECK TABLE nosuchtable must not advance log");
+
+    let (st, body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"PROVE TRACE '00000000000000000000000000000099'"}"#,
+    )
+    .expect("PROVE TRACE missing");
+    assert!(
+        st == 400 || st == 404,
+        "PROVE TRACE missing expected 400/404, got {st}: {body}"
+    );
+    assert_eq!(max_commit_index(), initial_idx, "PROVE TRACE missing must not advance log");
+
+    let (st, body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"DIFF TRAJECTORIES '00000000000000000000000000000001' VS '00000000000000000000000000000002'"}"#,
+    )
+    .expect("DIFF TRAJECTORIES");
+    assert!(st == 400 || st == 404, "DIFF expected 400/404, got {st}: {body}");
+    assert_eq!(max_commit_index(), initial_idx, "DIFF must not advance commit_index");
+
+    // Successful read-only analytical, proof, listen, check, and mining SQL must also skip Raft.
+    let prove_existing = format!("PROVE TRACE '{seed_tid}'");
+    for (sql, expected_substr) in [
+        ("USE default", ""),
+        ("CHECK TABLE spans", ""),
+        (prove_existing.as_str(), "trace_inclusion"),
+        ("DETECT AGENT_LOOPS", ""),
+        ("DISCOVER CAUSAL_FORKS LIMIT 5", ""),
+        ("SCAN MERKLE_PII", ""),
+        ("MINE DPO PAIRS", ""),
+        ("MINE GRPO GROUPS", ""),
+        ("LISTEN 'ops_ch'", "event-1"),
+    ] {
+        let payload = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.into()).to_canonical_string()
+        );
+        let (st, body) = http_post(&coord_addr, "/api/v1/query", "application/json", &payload)
+            .unwrap_or_else(|| panic!("{sql} failed"));
+        assert_eq!(st, 200, "{sql}: {body}");
+        if !expected_substr.is_empty() {
+            assert!(
+                body.contains(expected_substr),
+                "{sql} expected {expected_substr} in: {body}"
+            );
+        }
+        assert_eq!(
+            max_commit_index(),
+            initial_idx,
+            "read-only {sql} must not advance Raft commit_index"
+        );
+    }
+
+    // Step 7: RL mining HTTP endpoints must route as reads off the Raft log.
+    for (path, payload) in [
+        ("/api/v1/rl/mine/dpo", r#"{"min_margin":0.2}"#),
+        ("/api/v1/rl/mine/grpo", r#"{"min_std":0.01}"#),
+    ] {
+        let (st, body) =
+            http_post(&coord_addr, path, "application/json", payload).expect("RL mine");
+        assert_eq!(st, 200, "{path}: {body}");
+        assert_eq!(
+            max_commit_index(),
+            initial_idx,
+            "{path} must not advance Raft commit_index"
+        );
+    }
+
+    // Step 8: HEAD /api/v1/traces/<id> must route as a read off the Raft log.
+    for path in ["/api/v1/traces/x", &format!("/api/v1/traces/{seed_tid}")] {
+        let st = http_head(&coord_addr, path).unwrap_or_else(|| panic!("HEAD {path} failed"));
+        assert!(st < 500, "HEAD {path} returned unexpected 5xx: {st}");
+        assert_eq!(
+            max_commit_index(),
+            initial_idx,
+            "HEAD {path} must not advance Raft commit_index"
+        );
+    }
+
+    // Every replica must remain healthy with zero apply errors, and the next span must replicate.
+    assert_no_replica_apply_errors(&raft, 0);
+    for ep in &c.endpoints {
+        let addr = ep.strip_prefix("http://").unwrap();
+        let (st, body) = http_get(addr, "/readyz").expect("/readyz");
+        assert_eq!(st, 200, "replica {ep} /readyz not 200: {body}");
+    }
+
+    let next_span = r#"{"trace_id":"2122232425262728292a2b2c2d2e2f30","span_id":"3132333435363738","name":"after-reads","kind":"INTERNAL","start_time_ns":1700000002000000000,"end_time_ns":1700000003000000000}"#;
+    let (st, body) =
+        http_post(&coord_addr, "/api/v1/spans", "application/json", next_span).expect("next span");
+    assert!(st == 200 || st == 201, "next span failed ({st}): {body}");
+    wait_until(
+        Duration::from_secs(15),
+        "all 3 voters store both spans",
+        || {
+            raft.iter().all(|addr| {
+                raft_group_status(addr, 0)
+                    .get("total_spans")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0)
+                    >= 2
+            })
+        },
+    );
+    assert_no_replica_apply_errors(&raft, 0);
+
+    // Mutating operations (REPLAY, SQL INSERT, ClickHouse INSERT FORMAT JSONEachRow) must still
+    // add one Raft log entry each and replicate cleanly.
+    let before_replay = max_commit_index();
+    let replay_payload = format!(r#"{{"query":"REPLAY '{seed_tid}' FROM STEP 0"}}"#);
+    let (st, body) = http_post(&coord_addr, "/api/v1/query", "application/json", &replay_payload)
+        .expect("REPLAY");
+    assert_eq!(st, 200, "REPLAY failed: {body}");
+    let after_replay = max_commit_index();
+    assert_eq!(
+        after_replay,
+        before_replay + 1,
+        "REPLAY must commit one entry to the Raft log"
+    );
+
+    let (st, body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"INSERT INTO items VALUES (1, 'a')"}"#,
+    )
+    .expect("SQL INSERT");
+    assert_eq!(st, 200, "SQL INSERT failed: {body}");
+    let after_insert = max_commit_index();
+    assert_eq!(
+        after_insert,
+        after_replay + 1,
+        "SQL INSERT must commit one entry to the Raft log"
+    );
+
+    let (st, body) = http_post(
+        &coord_addr,
+        "/",
+        "text/plain",
+        "INSERT INTO items FORMAT JSONEachRow\n{\"id\":2,\"val\":\"b\"}\n",
+    )
+    .expect("ClickHouse JSONEachRow INSERT");
+    assert_eq!(st, 200, "ClickHouse INSERT FORMAT JSONEachRow failed: {body}");
+    let after_ch_insert = max_commit_index();
+    assert_eq!(
+        after_ch_insert,
+        after_insert + 1,
+        "ClickHouse INSERT FORMAT JSONEachRow must commit one entry to the Raft log"
+    );
+
+    wait_all_applied(after_ch_insert);
+    assert_no_replica_apply_errors(&raft, 0);
+
+    let (st, body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"SELECT count() AS c FROM items"}"#,
+    )
+    .expect("SELECT count() FROM items");
+    assert_eq!(st, 200, "SELECT count() FROM items failed: {body}");
+    let parsed = json::parse(&body).unwrap();
+    let cnt = parsed
+        .get("rows")
+        .and_then(JsonValue::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.get("c"))
+        .and_then(JsonValue::as_u64);
+    assert_eq!(cnt, Some(2), "expected 2 rows in items: {body}");
+}
+
+#[test]
+fn single_shard_multiraft_with_readers_routes_prove_trace_and_listen_to_leader() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let mut c = Cluster::fixture();
+    let raft: Vec<String> = (0..3).map(|_| free_addr()).collect();
+    let peers = format!("1={},2={},3={}", raft[0], raft[1], raft[2]);
+    for (i, addr) in raft.iter().enumerate() {
+        let data = c.dir.join(format!("raft_readers_{i}"));
+        let node_id = (i + 1).to_string();
+        let url = c.spawn(&[
+            "serve",
+            "--data",
+            data.to_str().unwrap(),
+            "--multi-raft-shard-id",
+            "0",
+            "--multi-raft-node-id",
+            &node_id,
+            "--multi-raft-bind",
+            addr,
+            "--multi-raft-peers",
+            &peers,
+            "--multi-raft-heartbeat-ms",
+            "40",
+            "--multi-raft-election-timeout-ms",
+            "300",
+        ]);
+        c.endpoints.push(url);
+    }
+    for url in &c.endpoints {
+        wait_healthy(url);
+    }
+    let leader = wait_for_shard_leader(&raft, 0);
+    wait_until(Duration::from_secs(15), "shard 0 voters caught up", || {
+        let ci = raft_group_status(&leader, 0)
+            .get("commit_index")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        ci >= 1
+            && raft.iter().all(|addr| {
+                raft_group_status(addr, 0)
+                    .get("last_applied")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0)
+                    >= ci
+            })
+    });
+
+    // Mock reader server: answers SELECT 1 with a sentinel so we verify reader routing is active,
+    // and rejects any other SQL with 500 + increments `unexpected_hits`.
+    let reader_select_hits = Arc::new(AtomicU64::new(0));
+    let reader_unexpected_hits = Arc::new(AtomicU64::new(0));
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let reader_addr = listener.local_addr().unwrap();
+    let sel_hits_t = Arc::clone(&reader_select_hits);
+    let unexp_hits_t = Arc::clone(&reader_unexpected_hits);
+    let stop_t = Arc::clone(&reader_stop);
+    let reader_thread = thread::spawn(move || {
+        while !stop_t.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let (status, resp_body) = if req_text.starts_with("GET /readyz")
+                        || req_text.starts_with("GET /health")
+                    {
+                        (200u16, r#"{"ready":true}"#.to_string())
+                    } else if req_text.contains("SELECT 1") {
+                        sel_hits_t.fetch_add(1, Ordering::AcqRel);
+                        (
+                            200u16,
+                            r#"{"columns":["reader_sentinel"],"rows":[{"reader_sentinel":999}],"row_count":1}"#.to_string(),
+                        )
+                    } else {
+                        unexp_hits_t.fetch_add(1, Ordering::AcqRel);
+                        (500u16, r#"{"error":"reader cannot serve this statement"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nX-TrajectDB-Served-Shard: 0\r\nX-TrajectDB-Raft-Index: 99\r\nX-TrajectDB-Checkpoint-Age-Ms: 5\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let map = format!(
+        "0=1@{}|{}+2@{}|{}+3@{}|{}",
+        c.endpoints[0], raft[0], c.endpoints[1], raft[1], c.endpoints[2], raft[2]
+    );
+    let reads = format!(
+        "0={}|{}|{}",
+        c.endpoints[0], c.endpoints[1], c.endpoints[2]
+    );
+    let reader_ep = format!("http://{reader_addr}");
+    c.start_coordinator(&[
+        "--multi-raft-shards",
+        &map,
+        "--shards",
+        &reads,
+        "--reader-endpoints",
+        &reader_ep,
+        "--read-routing-policy",
+        "readers-only",
+    ]);
+    let coord_addr = c.coord.strip_prefix("http://").unwrap().to_string();
+
+    // Seed a trace and an event through the coordinator (writes replicate via Multi-Raft leader).
+    let tid = "a1a2a3a4a5a6a7a8a9aaabacadaeafb0";
+    let span = format!(
+        r#"{{"trace_id":"{tid}","span_id":"b1b2b3b4b5b6b7b8","name":"reader-split-seed","kind":"INTERNAL","start_time_ns":1700000000000000000,"end_time_ns":1700000001000000000}}"#
+    );
+    let (st, body) =
+        http_post(&coord_addr, "/api/v1/spans", "application/json", &span).expect("seed span");
+    assert!(st == 200 || st == 201, "seed span failed ({st}): {body}");
+    let (st, body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"NOTIFY 'reader_ch', 'live-evt'"}"#,
+    )
+    .expect("seed NOTIFY");
+    assert_eq!(st, 200, "seed NOTIFY failed: {body}");
+
+    let commit_before = raft_group_status(&leader, 0)
+        .get("commit_index")
+        .and_then(JsonValue::as_u64)
+        .unwrap();
+    wait_until(Duration::from_secs(15), "voters caught up to commit_before", || {
+        raft.iter().all(|addr| {
+            raft_group_status(addr, 0)
+                .get("last_applied")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0)
+                >= commit_before
+        })
+    });
+
+    // Positive control: SELECT 1 is served by the configured reader server.
+    let (st, body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"SELECT 1"}"#,
+    )
+    .expect("SELECT 1 via reader");
+    assert_eq!(st, 200, "SELECT 1 failed: {body}");
+    assert!(body.contains("999"), "SELECT 1 must hit mock reader: {body}");
+    assert!(reader_select_hits.load(Ordering::Acquire) >= 1);
+
+    // PROVE TRACE and LISTEN must route directly to the shard leader instead of reader servers
+    // without entering the Raft log.
+    let prove_payload = format!(r#"{{"query":"PROVE TRACE '{tid}'"}}"#);
+    let (st, body) = http_post(&coord_addr, "/api/v1/query", "application/json", &prove_payload)
+        .expect("PROVE TRACE with readers");
+    assert_eq!(st, 200, "PROVE TRACE with readers failed: {body}");
+    assert!(body.contains("trace_inclusion"), "PROVE TRACE body: {body}");
+
+    let (st, body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"LISTEN 'reader_ch'"}"#,
+    )
+    .expect("LISTEN with readers");
+    assert_eq!(st, 200, "LISTEN with readers failed: {body}");
+    assert!(body.contains("live-evt"), "LISTEN body: {body}");
+
+    assert_eq!(
+        reader_unexpected_hits.load(Ordering::Acquire),
+        0,
+        "PROVE TRACE and LISTEN must never be sent to reader servers"
+    );
+    assert_eq!(
+        raft_group_status(&leader, 0)
+            .get("commit_index")
+            .and_then(JsonValue::as_u64),
+        Some(commit_before),
+        "PROVE TRACE and LISTEN must not advance Raft commit_index"
+    );
+    assert_no_replica_apply_errors(&raft, 0);
+
+    reader_stop.store(true, Ordering::Release);
+    let _ = reader_thread.join();
+}

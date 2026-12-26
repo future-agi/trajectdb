@@ -7459,7 +7459,15 @@ fn is_write_request(req: &HttpRequest) -> bool {
             | "/api/v1/export/parquet"
             | "/",
         ) => sql_request_is_mutating(req),
-        ("POST", "/api/v1/flight/rl" | "/api/v1/arrow/rl" | "/api/v1/cluster" | "/api/v1/failures/cluster") => false,
+        (
+            "POST",
+            "/api/v1/flight/rl"
+                | "/api/v1/arrow/rl"
+                | "/api/v1/rl/mine/dpo"
+                | "/api/v1/rl/mine/grpo"
+                | "/api/v1/cluster"
+                | "/api/v1/failures/cluster",
+        ) => false,
         // MCP JSON-RPC 2.0 endpoint: fence `trajectdb_store_memory` and mutating `trajectdb_query_sql`
         ("POST", "/mcp") => {
             let Ok(s) = std::str::from_utf8(&req.body) else {
@@ -7784,9 +7792,10 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("POST", "/api/v1/security/kms/rotate") => broadcast_write_all_shards(state, req, &fwd_hdrs),
         ("POST", "/api/v1/security/oidc") => broadcast_oidc_settings(state, req, &fwd_hdrs),
         ("POST", "/api/v1/datasets/promote") => coordinator_promote_dataset(state, req, &fwd_hdrs),
-        ("POST", "/api/v1/vectors/build")
-        | ("POST", "/api/v1/rl/mine/dpo")
-        | ("POST", "/api/v1/rl/mine/grpo") => forward_write_to_first_shard(state, req, &fwd_hdrs),
+        ("POST", "/api/v1/vectors/build") => forward_write_to_first_shard(state, req, &fwd_hdrs),
+        ("POST", "/api/v1/rl/mine/dpo") | ("POST", "/api/v1/rl/mine/grpo") => {
+            forward_read_to_first_shard_leader_first(state, req, &fwd_hdrs)
+        }
         ("GET", "/api/v1/datasets") => fanout_merge_datasets_list(state, req, &fwd_hdrs),
         // Each shard keeps its own audit ledger: read and verify all of them, not shard 0 only.
         ("GET", "/api/v1/audit/logs") => scatter_gather_audit_logs(state, req, &fwd_hdrs),
@@ -8162,7 +8171,9 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                 );
             }
             if segs.len() >= 4 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "traces" {
-                let _wg = if !req.method.eq_ignore_ascii_case("GET") {
+                let _wg = if !req.method.eq_ignore_ascii_case("GET")
+                    && !req.method.eq_ignore_ascii_case("HEAD")
+                {
                     Some(state.enter_write_snapshot())
                 } else {
                     None
@@ -12477,6 +12488,7 @@ fn forward_to_key_shard_inner(
     allow_readers_only: bool,
 ) -> HttpResponse {
     let is_read = method.eq_ignore_ascii_case("GET")
+        || method.eq_ignore_ascii_case("HEAD")
         || (method.eq_ignore_ascii_case("POST")
             && path
                 .split('?')
@@ -17947,7 +17959,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         parsed_stmt,
         Some(crate::query::ast::Statement::ProveErasure { .. })
     );
-    let is_read_only_select = single_shard_meta
+    let is_scatter_gather_select = single_shard_meta
         || sharded_show.is_some()
         || explain_mode.is_some()
         || hybrid_search_limit.is_some()
@@ -17957,6 +17969,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 | Some(crate::query::ast::Statement::SetOp { .. })
                 | Some(crate::query::ast::Statement::Stats)
         );
+    let is_read_only_select = is_scatter_gather_select
+        || parsed_stmt
+            .as_ref()
+            .is_some_and(crate::query::executor::is_read_only_sql_stmt);
     // Any non-read-only SQL executed via single-shard Coordinator (DELETE, CREATE POLICY/ROLE,
     // GRANT, PURGE, REFRESH MV, etc.) must linearize & invalidate `CoordQueryCache`!
     let _single_shard_mut_guard = if !is_read_only_select && !sql_text.is_empty() {
@@ -18035,8 +18051,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     if dml_subquery_refused && (shards.len() > 1 || has_rebalance_shard_pre) {
         return Err((400, CROSS_SHARD_DML_SUBQUERY_ERR.to_string()));
     }
+    // Keep the narrow scatter-gather flag for reader splitting because reader servers cannot
+    // answer leader-local read statements such as PROVE TRACE or LISTEN.
     let (use_readers, allow_writer_fallback) =
-        resolve_read_split_mode(state, is_read_only_select, fwd_hdrs);
+        resolve_read_split_mode(state, is_scatter_gather_select, fwd_hdrs);
     // Bounded staleness for Multi-Raft reader replies (0: unbounded).
     let reader_staleness_bound_ms = if use_readers && state.multi_raft_router.is_some() {
         effective_reader_staleness_bound_ms(
@@ -18322,7 +18340,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                     "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP or unsupported distributed aggregate (route by trace_id or use a mergeable aggregate)".into(),
                 ));
             }
-        } else if !is_read_only_select && !is_prove_erasure && !sql_text.is_empty() {
+        } else if !is_scatter_gather_select && !is_prove_erasure && !sql_text.is_empty() {
             return Err((
                 400,
                 "distributed scatter-gather only allows read-only SELECT, HYBRID SEARCH, EXPLAIN, EXPLAIN ANALYZE, and STATS statements across multiple shards".into(),
@@ -57893,6 +57911,267 @@ mod route_fence_cutover_tests {
         }
         drop(srvs);
         drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn readonly_rl_mine_and_head_classify_as_non_write_requests() {
+        let mk = |method: &str, path: &str, body: &str| HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            headers: Default::default(),
+            body: body.as_bytes().to_vec(),
+        };
+
+        assert!(!is_write_request(&mk("POST", "/api/v1/rl/mine/dpo", "{}")));
+        assert!(!is_write_request(&mk("POST", "/api/v1/rl/mine/grpo", "{}")));
+        assert!(!is_write_request(&mk("HEAD", "/api/v1/traces/x", "")));
+
+        // REPLAY stores a replay checkpoint and INSERT mutates state, so both stay writes.
+        assert!(is_write_request(&mk(
+            "POST",
+            "/api/v1/query",
+            r#"{"query":"REPLAY '0102030405060708090a0b0c0d0e0f10' FROM STEP 0"}"#,
+        )));
+        assert!(is_write_request(&mk(
+            "POST",
+            "/api/v1/query",
+            r#"{"query":"INSERT INTO items VALUES (1)"}"#,
+        )));
+    }
+
+    #[test]
+    fn coordinator_reader_split_routes_prove_trace_and_listen_to_shard_leader() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_coord_reader_split_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db0 =
+            crate::engine::TrajectDb::open(crate::engine::DbConfig::new(dir.join("s0"))).unwrap();
+        let tid = TraceId::parse_flexible("0102030405060708090a0b0c0d0e0f10").unwrap();
+        let span_val = json::parse(
+            r#"{"trace_id":"0102030405060708090a0b0c0d0e0f10","span_id":"1112131415161718","name":"prove-seed","kind":"INTERNAL","start_time_ns":1700000000000000000,"end_time_ns":1700000001000000000}"#,
+        )
+        .unwrap();
+        let span = Span::from_json(&span_val).unwrap();
+        db0.ingest_spans(vec![span]).unwrap();
+        db0.notify("ops_ch", "leader-event").unwrap();
+
+        let shard0 = crate::server::http::spawn_server(db0.clone(), "127.0.0.1:0", 4).unwrap();
+
+        // Mock reader server: answers SELECT queries with a sentinel row so we can confirm reader
+        // routing is active, and fails with 500 + bumps `unexpected_hits` for any other query.
+        let reader_select_hits = Arc::new(AtomicU64::new(0));
+        let reader_unexpected_hits = Arc::new(AtomicU64::new(0));
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let reader_addr = listener.local_addr().unwrap();
+        let sel_hits_t = Arc::clone(&reader_select_hits);
+        let unexp_hits_t = Arc::clone(&reader_unexpected_hits);
+        let stop_t = Arc::clone(&reader_stop);
+        let reader_thread = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = vec![0u8; 16 * 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let (status, resp_body) = if req_text.starts_with("GET /readyz")
+                            || req_text.starts_with("GET /health")
+                        {
+                            (200u16, r#"{"ready":true}"#.to_string())
+                        } else if req_text.contains("SELECT 1") {
+                            sel_hits_t.fetch_add(1, Ordering::AcqRel);
+                            (
+                                200u16,
+                                r#"{"columns":["reader_sentinel"],"rows":[{"reader_sentinel":777}],"row_count":1}"#.to_string(),
+                            )
+                        } else {
+                            unexp_hits_t.fetch_add(1, Ordering::AcqRel);
+                            (500u16, r#"{"error":"reader cannot serve leader-local query"}"#.to_string())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nX-TrajectDB-Served-Shard: 0\r\nX-TrajectDB-Raft-Index: 1\r\nX-TrajectDB-Checkpoint-Age-Ms: 5\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let send = |addr: &str, method: &str, path: &str, body: &str| -> (u16, String) {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            let _ = s.read_to_string(&mut raw);
+            let code = raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            let (_, resp_body) = raw.split_once("\r\n\r\n").unwrap_or(("", ""));
+            (code, resp_body.to_string())
+        };
+
+        for policy in [ReadRoutingPolicy::PreferReaders, ReadRoutingPolicy::ReadersOnly] {
+            reader_select_hits.store(0, Ordering::Release);
+            reader_unexpected_hits.store(0, Ordering::Release);
+
+            let mut ring = ConsistentHashRing::new(16);
+            ring.add_shard(0, vec![format!("http://{}", shard0.addr)]);
+            let cfg = CoordinatorConfig::new("127.0.0.1:0")
+                .with_read_routing_policy(policy)
+                .with_reader_pool(vec![format!("http://{reader_addr}")]);
+            let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+
+            // Positive control: SELECT 1 routes to the reader server.
+            let (st_sel, body_sel) =
+                send(&coord.addr, "POST", "/api/v1/query", r#"{"query":"SELECT 1"}"#);
+            assert_eq!(st_sel, 200, "{policy:?} SELECT 1: {body_sel}");
+            assert!(
+                body_sel.contains("777"),
+                "{policy:?} SELECT 1 should be served by mock reader: {body_sel}"
+            );
+            assert!(
+                reader_select_hits.load(Ordering::Acquire) >= 1,
+                "{policy:?} SELECT 1 must hit mock reader"
+            );
+
+            // PROVE TRACE must route directly to the shard writer instead of reader servers.
+            let prove_body = format!(
+                r#"{{"query":"PROVE TRACE '{}'"}}"#,
+                tid.to_hex()
+            );
+            let (st_prove, body_prove) = send(&coord.addr, "POST", "/api/v1/query", &prove_body);
+            assert_eq!(st_prove, 200, "{policy:?} PROVE TRACE: {body_prove}");
+            assert!(
+                body_prove.contains("trace_inclusion"),
+                "{policy:?} PROVE TRACE must return inclusion proof: {body_prove}"
+            );
+
+            // LISTEN must route directly to the shard writer instead of reader servers.
+            let (st_listen, body_listen) = send(
+                &coord.addr,
+                "POST",
+                "/api/v1/query",
+                r#"{"query":"LISTEN 'ops_ch'"}"#,
+            );
+            assert_eq!(st_listen, 200, "{policy:?} LISTEN: {body_listen}");
+            assert!(
+                body_listen.contains("leader-event"),
+                "{policy:?} LISTEN must return shard event: {body_listen}"
+            );
+
+            assert_eq!(
+                reader_unexpected_hits.load(Ordering::Acquire),
+                0,
+                "{policy:?} PROVE TRACE and LISTEN must never hit reader servers"
+            );
+
+            // RL mining POST routes answer cleanly from shard 0 leader read path.
+            for path in ["/api/v1/rl/mine/dpo", "/api/v1/rl/mine/grpo"] {
+                let (st_mine, body_mine) = send(&coord.addr, "POST", path, "{}");
+                assert_eq!(st_mine, 200, "{policy:?} {path}: {body_mine}");
+            }
+
+            drop(coord);
+        }
+
+        reader_stop.store(true, Ordering::Release);
+        let _ = reader_thread.join();
+        drop(shard0);
+        drop(db0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_shard_scatter_gather_still_rejects_single_shard_readonly_statements() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_coord_multishard_ro_gate_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db0 =
+            crate::engine::TrajectDb::open(crate::engine::DbConfig::new(dir.join("s0"))).unwrap();
+        let db1 =
+            crate::engine::TrajectDb::open(crate::engine::DbConfig::new(dir.join("s1"))).unwrap();
+        let shard0 = crate::server::http::spawn_server(db0.clone(), "127.0.0.1:0", 4).unwrap();
+        let shard1 = crate::server::http::spawn_server(db1.clone(), "127.0.0.1:0", 4).unwrap();
+        let ring = parse_shard_spec(&format!(
+            "0=http://{},1=http://{}",
+            shard0.addr, shard1.addr
+        ))
+        .unwrap();
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        let post_query = |sql: &str| -> (u16, String) {
+            let body = format!(
+                r#"{{"query":{}}}"#,
+                JsonValue::String(sql.into()).to_canonical_string()
+            );
+            let mut s = std::net::TcpStream::connect(&coord.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let req = format!(
+                "POST /api/v1/query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            let _ = s.read_to_string(&mut raw);
+            let code = raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            let (_, resp_body) = raw.split_once("\r\n\r\n").unwrap_or(("", ""));
+            (code, resp_body.to_string())
+        };
+
+        // Positive control: SELECT 1 succeeds across multiple shards.
+        let (st_ok, body_ok) = post_query("SELECT 1");
+        assert_eq!(st_ok, 200, "SELECT 1 on 2 shards: {body_ok}");
+
+        // Non-scatter-gather read-only SQL must remain rejected with 400 across multiple shards.
+        for sql in [
+            "DIFF TRAJECTORIES '00000000000000000000000000000001' VS '00000000000000000000000000000002'",
+            "DETECT AGENT_LOOPS",
+            "PROVE TRACE '00000000000000000000000000000001'",
+            "LISTEN 'ops_ch'",
+            "USE nosuchdb",
+            "CHECK TABLE spans",
+        ] {
+            let (st, body) = post_query(sql);
+            assert_eq!(
+                st, 400,
+                "multi-shard scatter-gather must reject '{sql}' with 400, got {st}: {body}"
+            );
+        }
+
+        drop(coord);
+        drop(shard0);
+        drop(shard1);
+        drop(db0);
+        drop(db1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
