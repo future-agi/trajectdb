@@ -25601,9 +25601,11 @@ impl TrajectDb {
                                     .filter(|&i| !seg.is_row_deleted(i))
                                     .map(|i| i as u32)
                                     .collect();
-                                plan.local_actions.push((sid, live_row_ids, false));
+                                plan.local_actions
+                                    .push((sid, seg.path.clone(), live_row_ids, false));
                             } else {
-                                plan.local_actions.push((sid, Vec::new(), true));
+                                plan.local_actions
+                                    .push((sid, seg.path.clone(), Vec::new(), true));
                             }
                             return Ok((Vec::new(), 0));
                         }
@@ -25745,7 +25747,8 @@ impl TrajectDb {
                         })?;
                         if !rows.is_empty() {
                             let drop_all = rows.len() as u64 >= live_before;
-                            plan.local_actions.push((sid, rows, drop_all));
+                            plan.local_actions
+                                .push((sid, seg.path.clone(), rows, drop_all));
                         }
                         Ok((kept, cold_removed))
                     },
@@ -25771,25 +25774,13 @@ impl TrajectDb {
                     return Err(e);
                 }
             };
-            let local_res: Result<()> = (|| {
-                for (seg_id, rows, drop_all) in plan.local_actions {
-                    if drop_all && !self.branches.is_segment_pinned(seg_id) {
-                        let live = db
-                            .columnar
-                            .segments
-                            .iter()
-                            .find(|s| s.zonemap.segment_id == seg_id)
-                            .map_or(0, |s| s.live_row_count() as usize);
-                        db.columnar.remove_segment_by_id(seg_id)?;
-                        db.tier_manager.records.remove(&seg_id);
-                        total_deleted += live;
-                    } else {
-                        let newly = db.columnar.soft_delete_rows_in_segment(seg_id, &rows)?;
-                        total_deleted += newly as usize;
-                    }
-                }
-                Ok(())
-            })();
+            let local_res = apply_local_span_delete_actions(
+                &mut db,
+                plan.local_actions,
+                |sid| self.branches.is_segment_pinned(sid),
+                &mut total_deleted,
+            )
+            .map(|_| ());
             if let Err(e) = local_res {
                 if total_deleted == 0
                     && let Some(snap) = plan.prev_journal_snap.take()
@@ -48219,7 +48210,7 @@ fn pack_ivf_id(trace_id: TraceId, span_id: SpanId) -> [u8; 24] {
 
 struct UserSegmentDeletes<'a> {
     target: SpanUserMatch<'a>,
-    local_actions: Vec<(u64, Vec<u32>, bool)>,
+    local_actions: Vec<(u64, PathBuf, Vec<u32>, bool)>,
     cold_ids: HashSet<u64>,
 }
 
@@ -48315,7 +48306,8 @@ fn plan_user_segment_deletes<'a>(
             plan.cold_ids.insert(seg.zonemap.segment_id);
         } else {
             let drop_all = matching.len() as u64 >= live_before;
-            plan.local_actions.push((seg.zonemap.segment_id, matching, drop_all));
+            plan.local_actions
+                .push((seg.zonemap.segment_id, seg.path.clone(), matching, drop_all));
         }
     }
     Ok(plan)
@@ -68460,6 +68452,51 @@ fn extract_simple_col_eq_str(expr: &crate::query::ast::Expr, target_col: &str) -
     None
 }
 
+/// Apply planned local segment deletes by exact `(segment_id, path)`.
+/// Updates `rows_removed` after each completed action so callers inspecting partial progress
+/// after an error observe every row already deleted. Returns the count of whole segments removed.
+fn apply_local_span_delete_actions<F: Fn(u64) -> bool>(
+    db: &mut DbInner,
+    local_actions: Vec<(u64, PathBuf, Vec<u32>, bool)>,
+    is_pinned: F,
+    rows_removed: &mut usize,
+) -> Result<usize> {
+    let mut segs_removed = 0usize;
+    for (seg_id, seg_path, rows, drop_all) in local_actions {
+        if drop_all && !is_pinned(seg_id) {
+            let live = db
+                .columnar
+                .segments
+                .iter()
+                .find(|s| s.zonemap.segment_id == seg_id && s.path == seg_path)
+                .map_or(0, |s| s.live_row_count() as usize);
+            // Never delete any returned remote object handle here: the shared object-store
+            // manifest may still reference it and removing the object breaks reopen.
+            let (removed, _remote) = db
+                .columnar
+                .remove_segment_by_id_and_path_returning_remote(seg_id, &seg_path)?;
+            if !db
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == seg_id)
+            {
+                db.tier_manager.records.remove(&seg_id);
+            }
+            if removed {
+                segs_removed += 1;
+                *rows_removed += live;
+            }
+        } else {
+            let newly = db
+                .columnar
+                .soft_delete_rows_in_segment_by_path(seg_id, &seg_path, &rows)?;
+            *rows_removed += newly as usize;
+        }
+    }
+    Ok(segs_removed)
+}
+
 /// Apply the plan built by scanning ID columns in unpruned segments and checking
 /// legacy candidates. The caller holds the exclusive write lock during both phases.
 /// Use `.tdv` locally, retire fully deleted unpinned segments and rewrite cold matches.
@@ -68470,25 +68507,9 @@ fn soft_delete_user_segments_inner<F: Fn(u64) -> bool>(
     is_pinned: F,
 ) -> Result<(usize, usize)> {
     let UserSegmentDeletes { target, local_actions, cold_ids } = plan;
-    let mut segs_rewritten = 0usize;
     let mut rows_removed = 0usize;
-    for (seg_id, rows, drop_all) in local_actions {
-        if drop_all && !is_pinned(seg_id) {
-            let live = db
-                .columnar
-                .segments
-                .iter()
-                .find(|s| s.zonemap.segment_id == seg_id)
-                .map_or(0, |s| s.live_row_count() as usize);
-            db.columnar.remove_segment_by_id(seg_id)?;
-            db.tier_manager.records.remove(&seg_id);
-            segs_rewritten += 1;
-            rows_removed += live;
-        } else {
-            let newly = db.columnar.soft_delete_rows_in_segment(seg_id, &rows)?;
-            rows_removed += newly as usize;
-        }
-    }
+    let mut segs_rewritten =
+        apply_local_span_delete_actions(db, local_actions, is_pinned, &mut rows_removed)?;
 
     if !cold_ids.is_empty() {
         let (cr, cd) = db.columnar.purge_matching_pruned(
@@ -68512,7 +68533,7 @@ fn soft_delete_traces_segments_inner<F: Fn(u64) -> bool>(
 ) -> Result<(usize, usize)> {
     use crate::storage::columnar_seg::ColMask;
 
-    let mut local_actions: Vec<(u64, Vec<u32>, bool)> = Vec::new();
+    let mut local_actions: Vec<(u64, PathBuf, Vec<u32>, bool)> = Vec::new();
     let mut cold_ids: HashSet<u64> = HashSet::new();
     let mut cm = ColMask::default();
     cm.add(ColMask::TRACE_ID);
@@ -68545,29 +68566,13 @@ fn soft_delete_traces_segments_inner<F: Fn(u64) -> bool>(
         }
         if !matching.is_empty() {
             let drop_all = (matching.len() as u64) >= live_before;
-            local_actions.push((seg.zonemap.segment_id, matching, drop_all));
+            local_actions.push((seg.zonemap.segment_id, seg.path.clone(), matching, drop_all));
         }
     }
 
-    let mut segs_rewritten = 0usize;
     let mut rows_removed = 0usize;
-    for (seg_id, rows, drop_all) in local_actions {
-        if drop_all && !is_pinned(seg_id) {
-            let live = db
-                .columnar
-                .segments
-                .iter()
-                .find(|s| s.zonemap.segment_id == seg_id)
-                .map_or(0, |s| s.live_row_count() as usize);
-            db.columnar.remove_segment_by_id(seg_id)?;
-            db.tier_manager.records.remove(&seg_id);
-            segs_rewritten += 1;
-            rows_removed += live;
-        } else {
-            let newly = db.columnar.soft_delete_rows_in_segment(seg_id, &rows)?;
-            rows_removed += newly as usize;
-        }
-    }
+    let mut segs_rewritten =
+        apply_local_span_delete_actions(db, local_actions, is_pinned, &mut rows_removed)?;
 
     if !cold_ids.is_empty() {
         let (cr, cd) = db.columnar.purge_matching_pruned(

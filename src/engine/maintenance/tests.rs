@@ -4449,3 +4449,272 @@ fn span_delete_replay_segments_matches_duplicate_id_by_path() {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+
+#[test]
+fn duplicate_segment_id_delete_user_table_across_apply_levels() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::storage::compactor::StatelessCompactor;
+    use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use crate::storage::tiering::{SegmentTierRecord, StorageTier};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct TogglePutFailStore {
+        inner: InMemoryObjectStore,
+        fail_puts: AtomicBool,
+    }
+
+    impl ObjectStore for TogglePutFailStore {
+        fn uri_root(&self) -> Result<Option<String>> {
+            self.inner.uri_root()
+        }
+        fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            if self.fail_puts.load(Ordering::SeqCst) {
+                return Err(DbError::Storage("injected put failure".into()));
+            }
+            self.inner.put(key, bytes)
+        }
+        fn put_if_none_match(&self, key: &str, bytes: &[u8]) -> Result<bool> {
+            if self.fail_puts.load(Ordering::SeqCst) {
+                return Err(DbError::Storage("injected cas failure".into()));
+            }
+            self.inner.put_if_none_match(key, bytes)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let base_ns = crate::model::ids::now_unix_nanos().saturating_sub(10_000_000_000);
+    let mk_spans = |nums: &[u64], u_spans: &[u64]| -> Vec<Span> {
+        nums.iter()
+            .map(|&n| Span {
+                trace_id: TraceId::parse_flexible(&format!("{n:032x}")).unwrap(),
+                span_id: SpanId::parse_flexible(&format!("{n:016x}")).unwrap(),
+                name: format!("span-{n:02}"),
+                user_id: if u_spans.contains(&n) { "u" } else { "other" }.to_string(),
+                start_ns: base_ns + n * 1_000_000,
+                end_ns: base_ns + n * 1_000_000 + 500_000,
+                ..Default::default()
+            })
+            .collect()
+    };
+    let expected_names = |nums: &[u64]| -> Vec<String> {
+        let mut v: Vec<String> = nums.iter().map(|n| format!("span-{n:02}")).collect();
+        v.sort();
+        v
+    };
+
+    let cases: &[(&str, &[u64], i64, &[u64])] = &[
+        ("u_5", &[5], 1, &[1, 2, 3, 4, 6]),
+        ("u_5_6", &[5, 6], 2, &[1, 2, 3, 4]),
+        ("u_4_5", &[4, 5], 2, &[1, 2, 3, 6]),
+        ("u_4_5_6", &[4, 5, 6], 3, &[1, 2, 3]),
+    ];
+
+    for apply_level in [1u32, 2u32, 3u32] {
+        for &(case_name, u_spans, want_answer, want_surviving) in cases {
+            let label = format!("level_{apply_level}_{case_name}");
+            let root = std::env::temp_dir().join(format!(
+                "dup-id-delete-apply-{label}-{}",
+                TraceId::new_random().to_hex()
+            ));
+            let writer_dir = root.join("writer");
+            let comp_dir = root.join("comp");
+            let reader_dir = root.join("reader");
+            let prefix = format!("maint/dup-id-delete-{label}");
+
+            let inner_store = Arc::new(TogglePutFailStore {
+                inner: InMemoryObjectStore::new(),
+                fail_puts: AtomicBool::new(false),
+            });
+            let store: Arc<dyn ObjectStore> = inner_store.clone();
+
+            let open_writer = || {
+                let mut cfg = DbConfig::new(&writer_dir).with_manifest_poll_interval_ms(60_000);
+                cfg.cold_store = Some(Arc::clone(&store));
+                cfg.object_store_primary = true;
+                cfg.object_store_prefix = prefix.clone();
+                TrajectDb::open(cfg).unwrap()
+            };
+
+            let writer = open_writer();
+            writer.ingest_spans(mk_spans(&[1, 2], u_spans)).unwrap();
+            writer.flush().unwrap();
+            writer.ingest_spans(mk_spans(&[3, 4], u_spans)).unwrap();
+            writer.flush().unwrap();
+
+            writer.ingest_spans(mk_spans(&[5, 6], u_spans)).unwrap();
+            inner_store.fail_puts.store(true, Ordering::SeqCst);
+            assert!(writer.flush().is_err());
+            inner_store.fail_puts.store(false, Ordering::SeqCst);
+
+            let compactor = StatelessCompactor::new(
+                "comp-maint",
+                Arc::clone(&store),
+                &prefix,
+                &comp_dir,
+                None,
+            )
+            .unwrap();
+            let rep = compactor.compact_once(8, 100_000).unwrap();
+            assert!(rep.committed);
+            assert_eq!(compactor.gc_retired_segments(0).unwrap().len(), 2);
+
+            writer.refresh_object_store_manifest().unwrap();
+
+            {
+                let mut inner = writer.inner.write().unwrap();
+                assert_eq!(inner.columnar.segments.len(), 2, "{label}: expected 2 mounted files");
+                assert_eq!(inner.columnar.segments[0].zonemap.segment_id, 3);
+                assert_eq!(inner.columnar.segments[1].zonemap.segment_id, 3);
+                assert!(inner.columnar.segments[0].is_cold_remote());
+                assert!(!inner.columnar.segments[1].is_cold_remote());
+                assert_ne!(
+                    inner.columnar.segments[0].path,
+                    inner.columnar.segments[1].path
+                );
+                // Seed a tier record for segment_id=3 to verify it is retained whenever a
+                // duplicate-ID sibling remains mounted after dropping the local file.
+                inner.tier_manager.records.entry(3).or_insert(SegmentTierRecord {
+                    segment_id: 3,
+                    file_name: "seg_00000003.tseg".to_string(),
+                    tier: StorageTier::Hot,
+                    min_start_ns: base_ns,
+                    max_start_ns: base_ns + 10_000_000,
+                    size_bytes: 1024,
+                    row_count: 2,
+                    cold_key: None,
+                    tape_path: None,
+                    updated_ns: base_ns,
+                });
+            }
+
+            let answer = {
+                let _scope = ApplyLevelScope::enter(apply_level);
+                let res = writer
+                    .query("DELETE FROM spans WHERE user_id = 'u'")
+                    .unwrap();
+                res.rows[0][1].as_i64().unwrap()
+            };
+            assert_eq!(answer, want_answer, "{label}: unexpected deleted row count");
+
+            if u_spans == [5, 6] {
+                let inner = writer.inner.read().unwrap();
+                assert_eq!(
+                    inner.columnar.segments.len(),
+                    1,
+                    "{label}: only the bucket segment 3 must remain mounted"
+                );
+                assert!(
+                    inner.columnar.segments[0].is_cold_remote(),
+                    "{label}: surviving segment 3 must be the bucket file"
+                );
+                assert!(
+                    inner.tier_manager.records.contains_key(&3),
+                    "{label}: tier record for segment_id=3 must stay while bucket file is still mounted"
+                );
+            }
+
+            let want = expected_names(want_surviving);
+            assert_eq!(
+                query_span_names(&writer),
+                want,
+                "{label}: surviving spans mismatch before flush"
+            );
+            writer.flush().unwrap();
+            assert_eq!(
+                query_span_names(&writer),
+                want,
+                "{label}: surviving spans mismatch after flush"
+            );
+            drop(writer);
+
+            let reopened = open_writer();
+            assert_eq!(
+                query_span_names(&reopened),
+                want,
+                "{label}: surviving spans mismatch after reopen"
+            );
+            drop(reopened);
+
+            let mut rcfg = DbConfig::new(&reader_dir)
+                .with_read_only(true)
+                .with_manifest_poll_interval_ms(60_000);
+            rcfg.cold_store = Some(Arc::clone(&store));
+            rcfg.object_store_primary = true;
+            rcfg.object_store_prefix = prefix;
+            let reader = TrajectDb::open(rcfg).unwrap();
+            assert_eq!(
+                query_span_names(&reader),
+                want,
+                "{label}: surviving spans mismatch in new reader"
+            );
+            drop(reader);
+
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    // Also verify the converse: when a fully deleted local segment is the ONLY mounted file with
+    // its segment_id, its tier record IS removed.
+    let solo_dir = std::env::temp_dir().join(format!(
+        "dup-id-delete-solo-tier-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let solo_db = TrajectDb::open(archive_crash_config(&solo_dir)).unwrap();
+    solo_db.ingest_spans(mk_spans(&[1, 2], &[1, 2])).unwrap();
+    solo_db.flush().unwrap();
+    {
+        let mut inner = solo_db.inner.write().unwrap();
+        assert_eq!(inner.columnar.segments.len(), 1);
+        let sid = inner.columnar.segments[0].zonemap.segment_id;
+        inner.tier_manager.records.entry(sid).or_insert(SegmentTierRecord {
+            segment_id: sid,
+            file_name: format!("seg_{sid:08}.tseg"),
+            tier: StorageTier::Hot,
+            min_start_ns: base_ns,
+            max_start_ns: base_ns + 10_000_000,
+            size_bytes: 1024,
+            row_count: 2,
+            cold_key: None,
+            tape_path: None,
+            updated_ns: base_ns,
+        });
+    }
+    let deleted = solo_db
+        .query("DELETE FROM spans WHERE user_id = 'u'")
+        .unwrap()
+        .rows[0][1]
+        .as_i64()
+        .unwrap();
+    assert_eq!(deleted, 2);
+    {
+        let inner = solo_db.inner.read().unwrap();
+        assert!(inner.columnar.segments.is_empty());
+        assert!(
+            inner.tier_manager.records.is_empty(),
+            "tier record must be removed once no mounted file carries that segment_id"
+        );
+    }
+    drop(solo_db);
+    fs::remove_dir_all(solo_dir).unwrap();
+}
