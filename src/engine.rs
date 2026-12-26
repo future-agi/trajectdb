@@ -8113,7 +8113,10 @@ impl TrajectDb {
             let vt = match eval_lsm.get_voice_turn(&key) {
                 Ok(Some(vt)) => vt,
                 Ok(None) => continue,
-                Err(_) => {
+                Err(e) => {
+                    eprintln!(
+                        "[trajectdb] skipped secondary indexing for replayed voice turn '{key}' after lookup error: {e}"
+                    );
                     fulltext_complete = false;
                     continue;
                 }
@@ -11160,6 +11163,26 @@ impl TrajectDb {
     #[doc(hidden)]
     pub fn open_dup_scan_rows_for_test(&self) -> u64 {
         self.open_dup_scan_rows
+    }
+
+    /// Test hook: check whether the in-memory full-text index contains a live document for
+    /// `(tenant_scope, trace_id, span_id)` without falling back to an exact storage scan.
+    #[doc(hidden)]
+    pub fn fulltext_has_scoped_document_for_test(
+        &self,
+        tenant_scope: &str,
+        trace_id: TraceId,
+        span_id: SpanId,
+    ) -> bool {
+        self.sync_secondary_indexes();
+        let Ok(db) = self.inner.read() else {
+            return false;
+        };
+        let Ok(idx) = db.indexes.read() else {
+            return false;
+        };
+        idx.fulltext
+            .has_scoped_document(tenant_scope, trace_id, span_id)
     }
 
     /// Generate a comprehensive diagnostic health & maintenance report (powers `trajectdb doctor`
@@ -30872,6 +30895,7 @@ impl TrajectDb {
         let mut rebuild_after_purge = false;
         let mut replicated_ivf_excluded_ids: HashSet<[u8; 24]> = HashSet::new();
         let mut replicated_ivf_excluded_traces: HashSet<TraceId> = HashSet::new();
+        let mut replicated_extra_lsm_ids: Vec<(TraceId, SpanId)> = Vec::new();
         // Invalidate once before the first role/policy mutation. On any
         // early return a reader must reload effective state, never stale grants.
         let mut auth_dirty = false;
@@ -31302,73 +31326,93 @@ impl TrajectDb {
                 WalRecordType::VoiceTurn => {
                     if let Ok(vt) = VoiceTurn::decode_bin(&entry.payload) {
                         db.wal.append(WalRecordType::VoiceTurn, &entry.payload)?;
+                        let lsm_key =
+                            (!db.config.disable_inmem_secondary_indexes).then(|| vt.lsm_key());
                         db.eval_lsm.put_voice_turn_raw(&vt, entry.payload)?;
-                        if !db.config.disable_inmem_secondary_indexes
-                            && let Ok(mut idx) = db.indexes.write()
-                        {
-                            let sid = vt.span_id.unwrap_or_else(|| {
-                                synthetic_multimodal_span_id("voice", &vt.turn_id)
-                            });
-                            let txt = vt.searchable_text();
-                            let profile = idx.compression_profile;
-                            let idx_ref = &mut *idx;
-                            if !txt.trim().is_empty() {
-                                let mut jpaths = Vec::new();
-                                for (k, v) in vt.attributes.iter().take(32) {
-                                    v.flatten_paths(k, &mut jpaths);
+                        if let Some(key) = lsm_key {
+                            let live_vt = match db.eval_lsm.get_voice_turn(&key) {
+                                Ok(Some(live)) => Some(live),
+                                Ok(None) => None,
+                                Err(e) => {
+                                    eprintln!(
+                                        "[trajectdb] skipped secondary indexing for replicated voice turn '{key}' after lookup error: {e}"
+                                    );
+                                    if let Ok(mut idx) = db.indexes.write() {
+                                        idx.fulltext_complete = false;
+                                    }
+                                    None
                                 }
-                                idx_ref.fulltext.append_to_document(
-                                    vt.trace_id,
-                                    sid,
-                                    &[txt.as_str()],
-                                    &jpaths,
-                                );
-                                idx_ref.dirty = true;
-                            }
-                            let insert_res = vt.embedding.as_deref().map_or(
-                                MultimodalVectorInsert::Skipped,
-                                |emb| {
-                                    insert_multimodal_vector_for_dim(
+                            };
+                            if let Some(vt) = live_vt
+                                && let Ok(mut idx) = db.indexes.write()
+                            {
+                                let sid = vt.span_id.unwrap_or_else(|| {
+                                    synthetic_multimodal_span_id("voice", &vt.turn_id)
+                                });
+                                let txt = vt.searchable_text();
+                                let profile = idx.compression_profile;
+                                let idx_ref = &mut *idx;
+                                if !txt.trim().is_empty() {
+                                    let mut jpaths = Vec::new();
+                                    for (k, v) in vt.attributes.iter().take(32) {
+                                        v.flatten_paths(k, &mut jpaths);
+                                    }
+                                    idx_ref.fulltext.append_to_document(
                                         vt.trace_id,
                                         sid,
-                                        emb,
-                                        vt.span_id.is_none(),
-                                        &mut idx_ref.vector,
-                                        &mut idx_ref.vector_partitions,
-                                        &mut idx_ref.vector_partition_dims,
-                                        profile,
-                                    )
-                                },
-                            );
-                            if insert_res == MultimodalVectorInsert::Inserted {
-                                if vt.span_id.is_some()
-                                    && voice_turn_uses_primary_vector_slot(&vt, idx_ref.vector.dim())
+                                        &[txt.as_str()],
+                                        &jpaths,
+                                    );
+                                    idx_ref.dirty = true;
+                                }
+                                let insert_res = vt.embedding.as_deref().map_or(
+                                    MultimodalVectorInsert::Skipped,
+                                    |emb| {
+                                        insert_multimodal_vector_for_dim(
+                                            vt.trace_id,
+                                            sid,
+                                            emb,
+                                            vt.span_id.is_none(),
+                                            &mut idx_ref.vector,
+                                            &mut idx_ref.vector_partitions,
+                                            &mut idx_ref.vector_partition_dims,
+                                            profile,
+                                        )
+                                    },
+                                );
+                                if insert_res == MultimodalVectorInsert::Inserted {
+                                    if vt.span_id.is_some()
+                                        && voice_turn_uses_primary_vector_slot(
+                                            &vt,
+                                            idx_ref.vector.dim(),
+                                        )
+                                    {
+                                        idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
+                                    }
+                                    let tags = extract_multimodal_tenant_tags(&vt.attributes);
+                                    if !tags.is_empty() {
+                                        idx_ref
+                                            .multimodal_vector_tenants
+                                            .insert((vt.trace_id, sid), tags);
+                                    }
+                                    idx_ref.dirty = true;
+                                } else if insert_res == MultimodalVectorInsert::Skipped
+                                    && db.config.auto_sketch_embeddings
+                                    && !txt.trim().is_empty()
                                 {
-                                    idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
+                                    let emb = embed_text_sketch(&txt, idx_ref.vector.dim());
+                                    idx_ref.vector.insert(vt.trace_id, sid, &emb);
+                                    if vt.span_id.is_some() {
+                                        idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
+                                    }
+                                    let tags = extract_multimodal_tenant_tags(&vt.attributes);
+                                    if !tags.is_empty() {
+                                        idx_ref
+                                            .multimodal_vector_tenants
+                                            .insert((vt.trace_id, sid), tags);
+                                    }
+                                    idx_ref.dirty = true;
                                 }
-                                let tags = extract_multimodal_tenant_tags(&vt.attributes);
-                                if !tags.is_empty() {
-                                    idx_ref
-                                        .multimodal_vector_tenants
-                                        .insert((vt.trace_id, sid), tags);
-                                }
-                                idx_ref.dirty = true;
-                            } else if insert_res == MultimodalVectorInsert::Skipped
-                                && db.config.auto_sketch_embeddings
-                                && !txt.trim().is_empty()
-                            {
-                                let emb = embed_text_sketch(&txt, idx_ref.vector.dim());
-                                idx_ref.vector.insert(vt.trace_id, sid, &emb);
-                                if vt.span_id.is_some() {
-                                    idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
-                                }
-                                let tags = extract_multimodal_tenant_tags(&vt.attributes);
-                                if !tags.is_empty() {
-                                    idx_ref
-                                        .multimodal_vector_tenants
-                                        .insert((vt.trace_id, sid), tags);
-                                }
-                                idx_ref.dirty = true;
                             }
                         }
                         applied += 1;
@@ -31625,6 +31669,22 @@ impl TrajectDb {
                             &ext_tombstones,
                             &local_branch_markers,
                         )?;
+                        if !db.config.disable_inmem_secondary_indexes
+                            && let Some(ref plan) = purge.plan
+                        {
+                            match db.eval_lsm.secondary_ids_for_purge_keys(
+                                &plan.tombstones,
+                                synthetic_multimodal_span_id,
+                            ) {
+                                Ok(ids) => replicated_extra_lsm_ids.extend(ids),
+                                Err(e) => {
+                                    eprintln!(
+                                        "[trajectdb] rebuilding secondary indexes after replicated user-purge key lookup error: {e}"
+                                    );
+                                    rebuild_after_purge = true;
+                                }
+                            }
+                        }
                         if pending_score_deletes {
                             // Make the score keys durable before erasing their span links.
                             db.wal.sync()?;
@@ -32030,16 +32090,56 @@ impl TrajectDb {
             }
             db.last_replicated_lsn = db.last_replicated_lsn.max(last_lsn);
         }
-        if rebuild_after_purge
+        let need_rebuild = rebuild_after_purge
             || !replicated_ivf_excluded_ids.is_empty()
-            || !replicated_ivf_excluded_traces.is_empty()
-        {
+            || !replicated_ivf_excluded_traces.is_empty();
+        if need_rebuild {
+            if !replicated_extra_lsm_ids.is_empty() {
+                for &(tid, sid) in &replicated_extra_lsm_ids {
+                    replicated_ivf_excluded_ids.insert(pack_ivf_id(tid, sid));
+                }
+                record_ivf_exclusions_durable(
+                    &db.config.data_dir,
+                    &replicated_ivf_excluded_ids,
+                    &HashSet::new(),
+                    db.config.resolved_key_ring().as_ref(),
+                )?;
+            }
             db.indexer.sync_barrier();
             rebuild_secondary_indexes_inner_with_ivf_exclusions(
                 &mut db,
                 &replicated_ivf_excluded_ids,
                 &replicated_ivf_excluded_traces,
             )?;
+        } else if !replicated_extra_lsm_ids.is_empty() {
+            let can_prune = db
+                .indexes
+                .read()
+                .is_ok_and(|idx| idx.multimodal_synth_ids_current && idx.ivf_vector.is_none());
+            if can_prune {
+                prune_secondary_indexes_for_erasure(
+                    &mut db,
+                    &HashSet::new(),
+                    &HashSet::new(),
+                    &replicated_extra_lsm_ids,
+                )?;
+            } else {
+                for &(tid, sid) in &replicated_extra_lsm_ids {
+                    replicated_ivf_excluded_ids.insert(pack_ivf_id(tid, sid));
+                }
+                record_ivf_exclusions_durable(
+                    &db.config.data_dir,
+                    &replicated_ivf_excluded_ids,
+                    &HashSet::new(),
+                    db.config.resolved_key_ring().as_ref(),
+                )?;
+                db.indexer.sync_barrier();
+                rebuild_secondary_indexes_inner_with_ivf_exclusions(
+                    &mut db,
+                    &replicated_ivf_excluded_ids,
+                    &replicated_ivf_excluded_traces,
+                )?;
+            }
         }
         if auth_dirty {
             self.rebuild_auth_cache_locked(&db);
