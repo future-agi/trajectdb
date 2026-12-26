@@ -1054,7 +1054,7 @@ fn multi_raft_retried_dataset_promote_converges_after_replica_restart() {
 
     // 3b. Force leader failover by stopping the original leader. The new leader has a fresh
     // term-scoped proposer cache and appends a second entry with the same Idempotency-Key.
-    // At apply level 2, BOTH the non-restarted survivor and the restarted follower bypass
+    // At apply level 2, BOTH the non-restarted survivor and the restarted follower circumvention
     // process-local db.idempotency during apply and converge deterministically to version 2!
     let old_leader = nodes.remove(leader_idx);
     old_leader.stop();

@@ -1,9 +1,9 @@
-"""Real-broker integration checks for TRA-4 and TRA-280.
+"""Real-broker integration checks for Kafka and NATS consumers.
 
 Use an unpacked Apache Kafka distribution, nats-server, JAVA_HOME, nats-py and confluent-kafka.
 python tests/support/stream_brokers.py --kafka /path/to/kafka --nats /path/to/nats-server
-The ignored Rust test tra04_real_kafka_and_nats_brokers_drive_the_shipped_serve_binary in
-tests/e2e_tra04_stream_consumers.rs runs this script against the cargo-built serve binary;
+The ignored Rust test real_kafka_and_nats_brokers_drive_the_shipped_serve_binary in
+tests/e2e_stream_consumers.rs runs this script against the cargo-built serve binary;
 see its doc comment for the environment variables.
 The script always creates fresh brokers with temporary on-disk stores on loopback.
 """
