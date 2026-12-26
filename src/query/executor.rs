@@ -4496,16 +4496,15 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
                 if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
                     && !stored_ttl_allow_non_utc_tz_active()
                 {
-                    validate_temporal_fn_tz_arg_static(name.as_str(), args)?;
+                    validate_temporal_fn_tz_arg_static(name.as_str(), args, false)?;
                 }
             } else if matches!(name.as_str(), "TOSTARTOFWEEK" | "TOLASTDAYOFWEEK") {
                 parse_week_mode_and_tz_args(name, args)?;
             } else if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
                 && !stored_ttl_allow_non_utc_tz_active()
-                && (temporal_fn_tz_arg_index(&name.to_ascii_uppercase(), args).is_some()
-                    || name.eq_ignore_ascii_case("TODAYOFWEEK"))
+                && temporal_fn_tz_arg_index(&name.to_ascii_uppercase(), args).is_some()
             {
-                validate_temporal_fn_tz_arg_static(name.as_str(), args)?;
+                validate_temporal_fn_tz_arg_static(name.as_str(), args, false)?;
             } else if matches!(name.as_str(), "DATEDIFF" | "DATE_DIFF")
                 && let Some(Expr::Literal(Literal::Str(unit))) = args.first()
             {
@@ -4652,6 +4651,14 @@ fn validate_constant_regexes_in_select(stmt: &SelectStmt) -> Result<()> {
     for ob in &stmt.order_by {
         if let Some(ref oe) = ob.expr {
             validate_constant_regexes_in_expr(oe)?;
+        }
+    }
+    for aj in &stmt.array_joins {
+        validate_temporal_fn_tz_args_in_expr(&aj.expr, false)?;
+    }
+    if let Some((_, ref limit_by_exprs)) = stmt.limit_by {
+        for lbe in limit_by_exprs {
+            validate_temporal_fn_tz_args_in_expr(lbe, false)?;
         }
     }
     for (_, right_sel) in &stmt.set_ops {
@@ -5711,34 +5718,22 @@ fn pre_check_ddl_authorization_at_level_inner(
     Ok(DdlPreCheckOutcome::Proceed)
 }
 
-/// TRA-308 / TRA-238: leader-side check run before a Multi-Raft entry carrying `stmt` is
-/// proposed. Rejects string literals that `INSERT ... VALUES`, `UPDATE ... SET` or
-/// `ALTER TABLE ... UPDATE` would write into an `Array`, `Tuple` or `Map` column of a custom
-/// table when they are not JSON text of that shape (TRA-308). For `UPDATE ... SET` and
-/// `ALTER TABLE ... UPDATE` it also rejects a literal, or an `[...]` array of literals, assigned
-/// to a `Vector(N)` column unless it is exactly `N` finite numbers (TRA-238), whether or not any
-/// row matches. An entry whose leader did not stamp it for strict value checks is applied with
-/// the earlier coercion on every replica, so for such entries this is where those writes are
-/// refused. Other expressions, whose values are known only per row, are judged at apply when
-/// the leader stamped the entry, which it does only while every peer advertises that check
-/// (`STRICT_WRITE_VALUES_CAPABILITY`); a stamped entry with such a value is refused on every
-/// replica with nothing written.
 fn alter_schema_changed_columns(actions: &[AlterTableAction]) -> HashSet<String> {
     let mut changed = HashSet::new();
     for action in actions {
         match action {
             AlterTableAction::AddColumn { column, .. } => {
-                changed.insert(column.name.to_ascii_lowercase());
+                changed.insert(column.name.clone());
             }
             AlterTableAction::DropColumn { name, .. }
             | AlterTableAction::ModifyColumn { name, .. } => {
-                changed.insert(name.to_ascii_lowercase());
+                changed.insert(name.clone());
             }
             AlterTableAction::RenameColumn {
                 old_name, new_name, ..
             } => {
-                changed.insert(old_name.to_ascii_lowercase());
-                changed.insert(new_name.to_ascii_lowercase());
+                changed.insert(old_name.clone());
+                changed.insert(new_name.clone());
             }
             _ => {}
         }
@@ -5848,6 +5843,18 @@ pub(crate) fn stmt_touches_enum_column_for_role(
 }
 
 #[cfg(test)]
+/// TRA-308 / TRA-238: leader-side check run before a Multi-Raft entry carrying `stmt` is
+/// proposed. Rejects string literals that `INSERT ... VALUES`, `UPDATE ... SET` or
+/// `ALTER TABLE ... UPDATE` would write into an `Array`, `Tuple` or `Map` column of a custom
+/// table when they are not JSON text of that shape (TRA-308). For `UPDATE ... SET` and
+/// `ALTER TABLE ... UPDATE` it also rejects a literal, or an `[...]` array of literals, assigned
+/// to a `Vector(N)` column unless it is exactly `N` finite numbers (TRA-238), whether or not any
+/// row matches. An entry whose leader did not stamp it for strict value checks is applied with
+/// the earlier coercion on every replica, so for such entries this is where those writes are
+/// refused. Other expressions, whose values are known only per row, are judged at apply when
+/// the leader stamped the entry, which it does only while every peer advertises that check
+/// (`STRICT_WRITE_VALUES_CAPABILITY`); a stamped entry with such a value is refused on every
+/// replica with nothing written.
 pub(crate) fn pre_check_container_text(db: &TrajectDb, stmt: &Statement) -> Result<()> {
     pre_check_container_text_at_level(db, stmt, crate::cluster::apply_level::current_apply_level())
 }
@@ -5922,7 +5929,7 @@ pub(crate) fn pre_check_container_text_at_level_for_role(
     fn enum_row(assignments: &[(String, Expr)], skip_cols: &HashSet<String>) -> CustomRow {
         assignments
             .iter()
-            .filter(|(col, _)| !skip_cols.contains(&col.to_ascii_lowercase()))
+            .filter(|(col, _)| !skip_cols.contains(col.as_str()))
             .filter_map(|(col, expr)| pre_check_enum_literal(expr).map(|v| (col.clone(), v)))
             .collect()
     }
@@ -6564,7 +6571,7 @@ pub(crate) fn pre_check_container_text_for_columns_with_level(
                         .iter()
                         .map(|a| {
                             a.iter()
-                                .filter(|(col, _)| !changed_cols.contains(&col.to_ascii_lowercase()))
+                                .filter(|(col, _)| !changed_cols.contains(col.as_str()))
                                 .filter_map(|(col, expr)| {
                                     pre_check_enum_literal(expr).map(|v| (col.clone(), v))
                                 })
@@ -10395,6 +10402,9 @@ pub(crate) fn eval_stateless_insert_expr(expr: &Expr) -> Option<JsonValue> {
     if !expr_is_stateless_for_insert(expr) {
         return None;
     }
+    if validate_temporal_fn_tz_args_in_expr(expr, false).is_err() {
+        return None;
+    }
     let ctx = EvalContext::default();
     let empty_row = BTreeMap::new();
     let val = eval_expr(expr, &empty_row, &ctx);
@@ -10615,7 +10625,7 @@ pub(crate) fn materialize_builtin_insert_for_replication(
     let rls_policies = check_dml_table_and_rls(db, active_role, table)?;
     for tuple in values {
         for expr in tuple {
-            validate_temporal_fn_tz_args_in_expr(expr)?;
+            validate_temporal_fn_tz_args_in_expr(expr, false)?;
         }
     }
     let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
@@ -11370,13 +11380,21 @@ fn execute_statement_inner_body(
                     let empty_row = BTreeMap::new();
                     for c in columns {
                         let col_type = CustomColType::parse_ch_type(&c.ch_type)?;
+                        let col_exists = db.builtin_column_exists(builtin_tbl, &c.name);
                         let (default_value, default_expr) = match c.default_expr {
                             Some(ref dexpr) if expr_is_dynamic_default(dexpr) => {
                                 (None, Some(expr_to_sql(dexpr)))
                             }
                             Some(ref dexpr) => {
-                                validate_temporal_fn_tz_args_in_expr(dexpr)?;
-                                let val = eval_expr(dexpr, &empty_row, &empty_ctx);
+                                let val = if col_exists {
+                                    with_stored_ttl_allow_non_utc_tz(|| {
+                                        validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
+                                        Ok::<_, DbError>(eval_expr(dexpr, &empty_row, &empty_ctx))
+                                    })?
+                                } else {
+                                    validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
+                                    eval_expr(dexpr, &empty_row, &empty_ctx)
+                                };
                                 if crate::cluster::apply_level::apply_semantics_at_least(
                                     crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
                                 ) && let Some(msg) = empty_ctx.permission_error.get()
@@ -11388,11 +11406,12 @@ fn execute_statement_inner_body(
                                     && (matches!(
                                         err,
                                         DbError::Timeout(_) | DbError::QueryCancelled(_)
-                                    ) || matches!(
-                                        &err,
-                                        DbError::InvalidArgument(msg)
-                                            if msg.contains("non-UTC timezone argument")
-                                    ))
+                                    ) || (!col_exists
+                                        && matches!(
+                                            &err,
+                                            DbError::InvalidArgument(msg)
+                                                if msg.contains("non-UTC timezone argument")
+                                        )))
                                 {
                                     return Err(err);
                                 }
@@ -11504,6 +11523,10 @@ fn execute_statement_inner_body(
                 dict_access,
                 ..EvalContext::default()
             };
+            let table_exists = if_not_exists
+                && db
+                    .custom_tables()
+                    .table_exists_in_database_exact(&name, db_name)?;
             let empty_row = BTreeMap::new();
             let mut custom_cols = Vec::with_capacity(columns.len());
             for c in columns {
@@ -11513,8 +11536,15 @@ fn execute_statement_inner_body(
                     if expr_is_dynamic_default(dexpr) {
                         def = def.with_default_expr(expr_to_sql(dexpr));
                     } else {
-                        validate_temporal_fn_tz_args_in_expr(dexpr)?;
-                        let val = eval_expr(dexpr, &empty_row, &empty_ctx);
+                        let val = if table_exists {
+                            with_stored_ttl_allow_non_utc_tz(|| {
+                                validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
+                                Ok::<_, DbError>(eval_expr(dexpr, &empty_row, &empty_ctx))
+                            })?
+                        } else {
+                            validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
+                            eval_expr(dexpr, &empty_row, &empty_ctx)
+                        };
                         if crate::cluster::apply_level::apply_semantics_at_least(
                             crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
                         ) && let Some(msg) = empty_ctx.permission_error.get()
@@ -11524,11 +11554,12 @@ fn execute_statement_inner_body(
                         if let Some(err) = empty_ctx.take_eval_error()
                             && !in_replicated_apply_context()
                             && (matches!(err, DbError::Timeout(_) | DbError::QueryCancelled(_))
-                                || matches!(
-                                    &err,
-                                    DbError::InvalidArgument(msg)
-                                        if msg.contains("non-UTC timezone argument")
-                                ))
+                                || (!table_exists
+                                    && matches!(
+                                        &err,
+                                        DbError::InvalidArgument(msg)
+                                            if msg.contains("non-UTC timezone argument")
+                                    )))
                         {
                             return Err(err);
                         }
@@ -11593,7 +11624,13 @@ fn execute_statement_inner_body(
                 schema = schema.with_primary_key(primary_key);
             }
             if qctx.clickhouse_dialect && let Some(rule) = &ttl {
-                crate::storage::custom_tables::parse_ttl_for_dialect(rule, &schema, true)?;
+                if table_exists {
+                    with_stored_ttl_allow_non_utc_tz(|| {
+                        crate::storage::custom_tables::parse_ttl_for_dialect(rule, &schema, true)
+                    })?;
+                } else {
+                    crate::storage::custom_tables::parse_ttl_for_dialect(rule, &schema, true)?;
+                }
             }
             if ttl.is_some() {
                 schema = schema.with_ttl(ttl);
@@ -11711,14 +11748,34 @@ fn execute_statement_inner_body(
                             ..
                         } => {
                             let col_type = CustomColType::parse_ch_type(&column.ch_type)?;
+                            let col_exists = if_not_exists
+                                && db
+                                    .custom_tables()
+                                    .describe_table(&actual_name)
+                                    .map(|s| s.columns.iter().any(|c| c.name == column.name))
+                                    .unwrap_or(false);
                             let mut def = CustomColDef::new(column.name, col_type);
                             if let Some(ref dexpr) = column.default_expr {
                                 if expr_is_dynamic_default(dexpr) {
                                     def = def.with_default_expr(expr_to_sql(dexpr));
                                 } else {
-                                    validate_temporal_fn_tz_args_in_expr(dexpr)?;
-                                    let val = eval_expr(dexpr, &empty_row, &ctx);
-                                    if let Some(err) = ctx.take_eval_error() {
+                                    let val = if col_exists {
+                                        with_stored_ttl_allow_non_utc_tz(|| {
+                                            validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
+                                            Ok::<_, DbError>(eval_expr(dexpr, &empty_row, &ctx))
+                                        })?
+                                    } else {
+                                        validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
+                                        eval_expr(dexpr, &empty_row, &ctx)
+                                    };
+                                    if let Some(err) = ctx.take_eval_error()
+                                        && !(col_exists
+                                            && matches!(
+                                                &err,
+                                                DbError::InvalidArgument(msg)
+                                                    if msg.contains("non-UTC timezone argument")
+                                            ))
+                                    {
                                         return Err(err);
                                     }
                                     def = def.with_default(val);
@@ -11784,7 +11841,7 @@ fn execute_statement_inner_body(
                                     (None, Some(expr_to_sql(dexpr)))
                                 }
                                 Some(ref dexpr) => {
-                                    validate_temporal_fn_tz_args_in_expr(dexpr)?;
+                                    validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
                                     let val = eval_expr(dexpr, &empty_row, &ctx);
                                     if let Some(err) = ctx.take_eval_error() {
                                         return Err(err);
@@ -12199,14 +12256,30 @@ fn execute_statement_inner_body(
                                 )));
                             }
                             let col_type = CustomColType::parse_ch_type(&column.ch_type)?;
+                            let col_exists = if_not_exists
+                                && db.builtin_column_exists(builtin_tbl, &column.name);
                             let (default_value, default_expr) = match column.default_expr {
                                 Some(ref dexpr) if expr_is_dynamic_default(dexpr) => {
                                     (None, Some(expr_to_sql(dexpr)))
                                 }
                                 Some(ref dexpr) => {
-                                    validate_temporal_fn_tz_args_in_expr(dexpr)?;
-                                    let val = eval_expr(dexpr, &empty_row, &ctx);
-                                    if let Some(err) = ctx.take_eval_error() {
+                                    let val = if col_exists {
+                                        with_stored_ttl_allow_non_utc_tz(|| {
+                                            validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
+                                            Ok::<_, DbError>(eval_expr(dexpr, &empty_row, &ctx))
+                                        })?
+                                    } else {
+                                        validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
+                                        eval_expr(dexpr, &empty_row, &ctx)
+                                    };
+                                    if let Some(err) = ctx.take_eval_error()
+                                        && !(col_exists
+                                            && matches!(
+                                                &err,
+                                                DbError::InvalidArgument(msg)
+                                                    if msg.contains("non-UTC timezone argument")
+                                            ))
+                                    {
                                         return Err(err);
                                     }
                                     (Some(val), None)
@@ -12264,7 +12337,7 @@ fn execute_statement_inner_body(
                                     (None, Some(expr_to_sql(dexpr)))
                                 }
                                 Some(ref dexpr) => {
-                                    validate_temporal_fn_tz_args_in_expr(dexpr)?;
+                                    validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
                                     let val = eval_expr(dexpr, &empty_row, &ctx);
                                     if let Some(err) = ctx.take_eval_error() {
                                         return Err(err);
@@ -12771,7 +12844,7 @@ fn execute_statement_inner_body(
             let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
             for tuple in &values {
                 for expr in tuple {
-                    validate_temporal_fn_tz_args_in_expr(expr)?;
+                    validate_temporal_fn_tz_args_in_expr(expr, false)?;
                 }
             }
             let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
@@ -16491,7 +16564,7 @@ fn execute_statement_inner_body(
                 }
                 let attr_type = DictionaryAttrType::parse(&col.ch_type)?;
                 let default_value = if let Some(ref dexpr) = col.default_expr {
-                    validate_temporal_fn_tz_args_in_expr(dexpr)?;
+                    validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
                     let jv = eval_expr(dexpr, &empty_row, &empty_ctx);
                     if legacy_l1_apply {
                         let _ = empty_ctx.take_eval_error();
@@ -56411,9 +56484,11 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 && crate::cluster::apply_level::forwarded_apply_level().is_none()
                 && !stored_ttl_allow_non_utc_tz_active()
                 && !matches!(fn_upper.as_str(), "TODATETIME" | "TODATETIME64")
+                && !(is_zone_ignorable_parse_fn(&fn_upper)
+                    && args.first().is_some_and(zone_cannot_matter))
                 && let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
                 && let Some(tz_arg) = args.get(tz_idx)
-                && !check_temporal_fn_tz_arg_runtime(name, tz_arg, row, ctx)
+                && !check_temporal_fn_tz_arg_runtime(name, &fn_upper, args.len(), tz_arg, row, ctx)
             {
                 return JsonValue::Null;
             }
@@ -59012,10 +59087,18 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
                     && crate::cluster::apply_level::forwarded_apply_level().is_none()
                     && !stored_ttl_allow_non_utc_tz_active()
-                    && !matches!(v, JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_))
+                    && !zone_cannot_matter(a)
+                    && !runtime_val_zone_cannot_matter(&v)
                     && let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
                     && let Some(tz_arg) = args.get(tz_idx)
-                    && !check_temporal_fn_tz_arg_runtime(name, tz_arg, row, ctx)
+                    && !check_temporal_fn_tz_arg_runtime(
+                        name,
+                        &fn_upper,
+                        args.len(),
+                        tz_arg,
+                        row,
+                        ctx,
+                    )
                 {
                     return JsonValue::Null;
                 }
@@ -66784,143 +66867,7 @@ pub(crate) fn with_stored_ttl_allow_non_utc_tz<R>(f: impl FnOnce() -> R) -> R {
 /// timezone name. Column-dependent or non-constant timezone arguments are refused so new delete
 /// rules cannot silently delete the wrong rows.
 pub(crate) fn validate_new_ttl_where_expr_tz(expr: &Expr) -> Result<()> {
-    if crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
-        || stored_ttl_allow_non_utc_tz_active()
-    {
-        return Ok(());
-    }
-    validate_new_ttl_where_expr_tz_rec(expr)
-}
-
-fn validate_new_ttl_where_expr_tz_rec(expr: &Expr) -> Result<()> {
-    match expr {
-        Expr::Binary { left, right, .. } => {
-            validate_new_ttl_where_expr_tz_rec(left)?;
-            validate_new_ttl_where_expr_tz_rec(right)?;
-        }
-        Expr::Function { name, args } => {
-            for a in args {
-                validate_new_ttl_where_expr_tz_rec(a)?;
-            }
-            let fn_upper = name.to_ascii_uppercase();
-            let tz_idx = match temporal_fn_tz_arg_index(&fn_upper, args) {
-                Some(idx) => Some(idx),
-                None if fn_upper == "TODAYOFWEEK" && args.len() == 2 => {
-                    if let Some(arg1) = args.get(1) {
-                        match eval_pure_constant_expr(arg1) {
-                            Some(Ok(
-                                JsonValue::Null | JsonValue::Int(_) | JsonValue::UInt(_),
-                            )) => None,
-                            Some(Err(err)) => return Err(err),
-                            // Non-integer constant (e.g. string timezone) or dynamic/column-dependent
-                            // second argument: treat as timezone argument so non-UTC/dynamic zones fail.
-                            _ => Some(1),
-                        }
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            };
-            if let Some(tz_idx) = tz_idx {
-                if args.len() > tz_idx + 1 {
-                    return Err(DbError::InvalidArgument(format!(
-                        "{name} expects at most {} arguments, got {}",
-                        tz_idx + 1,
-                        args.len()
-                    )));
-                }
-                if matches!(fn_upper.as_str(), "TODATETIME" | "TODATETIME64")
-                    && args
-                        .first()
-                        .is_some_and(temporal_fn_first_arg_is_numeric_constant)
-                {
-                    return Ok(());
-                }
-            }
-            if let Some(tz_idx) = tz_idx
-                && let Some(tz_arg) = args.get(tz_idx)
-            {
-                match tz_arg {
-                    Expr::Literal(Literal::Null) => {}
-                    Expr::Literal(Literal::Str(tz)) if is_utc_timezone_name(tz) => {}
-                    Expr::Literal(_) => {
-                        return Err(DbError::InvalidArgument(format!(
-                            "{name} non-UTC timezone argument is not supported"
-                        )));
-                    }
-                    other => match eval_pure_constant_expr(other) {
-                        Some(Ok(JsonValue::Null)) => {}
-                        Some(Ok(JsonValue::String(s))) if is_utc_timezone_name(&s) => {}
-                        Some(Ok(_)) => {
-                            return Err(DbError::InvalidArgument(format!(
-                                "{name} non-UTC timezone argument is not supported"
-                            )));
-                        }
-                        Some(Err(err)) => return Err(err),
-                        None => {
-                            return Err(DbError::InvalidArgument(format!(
-                                "{name} non-UTC or dynamic timezone argument is not supported in TTL DELETE WHERE"
-                            )));
-                        }
-                    },
-                }
-            }
-        }
-        Expr::Not(e)
-        | Expr::UnaryNeg(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull { expr: e, .. }
-        | Expr::InList { expr: e, .. }
-        | Expr::NotInList { expr: e, .. }
-        | Expr::CountDistinct(e)
-        | Expr::Lambda { body: e, .. } => {
-            validate_new_ttl_where_expr_tz_rec(e)?;
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            validate_new_ttl_where_expr_tz_rec(expr)?;
-            validate_new_ttl_where_expr_tz_rec(low)?;
-            validate_new_ttl_where_expr_tz_rec(high)?;
-        }
-        Expr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                validate_new_ttl_where_expr_tz_rec(op)?;
-            }
-            for (c, v) in branches {
-                validate_new_ttl_where_expr_tz_rec(c)?;
-                validate_new_ttl_where_expr_tz_rec(v)?;
-            }
-            if let Some(e) = else_expr {
-                validate_new_ttl_where_expr_tz_rec(e)?;
-            }
-        }
-        Expr::Window {
-            args,
-            partition_by_exprs,
-            order_by,
-            ..
-        } => {
-            for a in args {
-                validate_new_ttl_where_expr_tz_rec(a)?;
-            }
-            for pe in partition_by_exprs {
-                validate_new_ttl_where_expr_tz_rec(pe)?;
-            }
-            for ob in order_by {
-                if let Some(ref e) = ob.expr {
-                    validate_new_ttl_where_expr_tz_rec(e)?;
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+    validate_temporal_fn_tz_args_in_expr(expr, true)
 }
 
 #[inline]
@@ -66951,6 +66898,201 @@ fn is_utc_timezone_name(tz: &str) -> bool {
     )
 }
 
+fn is_text_cast_target(target_type: &str) -> bool {
+    let Ok(mut ty) = CustomColType::parse_ch_type(normalize_cast_target_type(target_type)) else {
+        return false;
+    };
+    loop {
+        match ty {
+            CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+                ty = *inner;
+            }
+            CustomColType::String | CustomColType::FixedString(_) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn is_numeric_cast_target(target_type: &str) -> bool {
+    let Ok(mut ty) = CustomColType::parse_ch_type(normalize_cast_target_type(target_type)) else {
+        return false;
+    };
+    loop {
+        match ty {
+            CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+                ty = *inner;
+            }
+            CustomColType::Int8
+            | CustomColType::Int16
+            | CustomColType::Int32
+            | CustomColType::Int64
+            | CustomColType::Int128
+            | CustomColType::UInt8
+            | CustomColType::UInt16
+            | CustomColType::UInt32
+            | CustomColType::UInt64
+            | CustomColType::UInt128
+            | CustomColType::Float32
+            | CustomColType::Float64
+            | CustomColType::Decimal { .. } => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Return the written literal inside `expr`, unwrapping casts to text types (`String`/`FixedString`
+/// optionally wrapped in `Nullable`/`LowCardinality`).
+fn written_literal(expr: &Expr) -> Option<&Literal> {
+    match expr {
+        Expr::Literal(lit) => Some(lit),
+        Expr::Cast {
+            expr: inner,
+            target_type,
+        } if is_text_cast_target(target_type) => written_literal(inner),
+        _ => None,
+    }
+}
+
+fn is_zone_ignorable_parse_fn(fn_upper: &str) -> bool {
+    matches!(
+        fn_upper,
+        "TODATETIME"
+            | "TODATETIME64"
+            | "PARSEDATETIMEBESTEFFORT"
+            | "PARSEDATETIMEBESTEFFORTORNULL"
+            | "PARSEDATETIMEBESTEFFORTORZERO"
+            | "PARSEDATETIME64BESTEFFORT"
+            | "PARSEDATETIME64BESTEFFORTORNULL"
+            | "PARSEDATETIME64BESTEFFORTORZERO"
+    )
+}
+
+fn is_epoch_digit_str(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && (t.bytes().all(|b| b.is_ascii_digit())
+            || (t.starts_with('-')
+                && t.len() > 1
+                && t[1..].bytes().all(|b| b.is_ascii_digit())))
+        && t.parse::<i64>().is_ok()
+}
+
+fn is_timestamp_str_with_explicit_offset(s: &str) -> bool {
+    let t = s.trim();
+    let Some(sep_idx) = t.find(['T', 't', ' ']) else {
+        return false;
+    };
+    let date_part = &t[..sep_idx];
+    let time_and_tz = t[sep_idx + 1..].trim_start();
+    if date_part.len() < 8 || !time_and_tz.contains(':') {
+        return false;
+    }
+    if time_and_tz.ends_with('Z') || time_and_tz.ends_with('z') {
+        return true;
+    }
+    let bytes = time_and_tz.as_bytes();
+    if bytes.len() >= 6 {
+        let suffix = &bytes[bytes.len() - 6..];
+        if matches!(suffix[0], b'+' | b'-')
+            && suffix[1].is_ascii_digit()
+            && suffix[2].is_ascii_digit()
+            && suffix[3] == b':'
+            && suffix[4].is_ascii_digit()
+            && suffix[5].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn expr_is_syntactic_number(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_)) => true,
+        Expr::UnaryNeg(inner) => expr_is_syntactic_number(inner),
+        Expr::Binary { left, op, right } => {
+            matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+            ) && expr_is_syntactic_number(left)
+                && expr_is_syntactic_number(right)
+        }
+        Expr::Cast {
+            expr: inner,
+            target_type,
+        } if is_numeric_cast_target(target_type) => {
+            expr_is_syntactic_number(inner)
+                || matches!(written_literal(inner), Some(Literal::Str(s)) if is_epoch_digit_str(s))
+        }
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            if up == "INTDIV" {
+                args.len() == 2
+                    && expr_is_syntactic_number(&args[0])
+                    && expr_is_syntactic_number(&args[1])
+            } else if matches!(
+                up.as_str(),
+                "TOINT8"
+                    | "TOINT16"
+                    | "TOINT32"
+                    | "TOINT64"
+                    | "TOUINT8"
+                    | "TOUINT16"
+                    | "TOUINT32"
+                    | "TOUINT64"
+                    | "TOFLOAT32"
+                    | "TOFLOAT64"
+            ) {
+                args.len() == 1
+                    && (expr_is_syntactic_number(&args[0])
+                        || matches!(
+                            written_literal(&args[0]),
+                            Some(Literal::Str(s)) if is_epoch_digit_str(s)
+                        ))
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Syntactic-only check (no evaluation) for `toDateTime`, `toDateTime64`, and the
+/// `parseDateTime*BestEffort*` family: returns `true` when the first argument's instant is
+/// independent of any timezone argument (NULL, `now()`, `now64(...)`, numeric expressions,
+/// epoch-digit strings, or timestamp strings with an explicit offset).
+fn zone_cannot_matter(expr: &Expr) -> bool {
+    if expr_is_syntactic_number(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Literal(Literal::Null) => true,
+        Expr::Literal(Literal::Str(s)) => {
+            is_epoch_digit_str(s) || is_timestamp_str_with_explicit_offset(s)
+        }
+        Expr::Cast { .. } => match written_literal(expr) {
+            Some(Literal::Null) => true,
+            Some(Literal::Str(s)) => {
+                is_epoch_digit_str(s) || is_timestamp_str_with_explicit_offset(s)
+            }
+            _ => false,
+        },
+        Expr::Function { name, .. } => {
+            let up = name.to_ascii_uppercase();
+            matches!(up.as_str(), "NOW" | "NOW64")
+        }
+        _ => false,
+    }
+}
+
+fn runtime_val_zone_cannot_matter(v: &JsonValue) -> bool {
+    match v {
+        JsonValue::Null | JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => true,
+        JsonValue::String(s) => is_epoch_digit_str(s) || is_timestamp_str_with_explicit_offset(s),
+        _ => false,
+    }
+}
+
 fn temporal_fn_tz_arg_index(fn_upper: &str, args: &[Expr]) -> Option<usize> {
     match fn_upper {
         "TODATETIME"
@@ -66968,13 +67110,8 @@ fn temporal_fn_tz_arg_index(fn_upper: &str, args: &[Expr]) -> Option<usize> {
         "TODAYOFWEEK" => {
             if args.len() >= 3 {
                 Some(2)
-            } else if args
-                .get(1)
-                .is_some_and(|a| matches!(a, Expr::Literal(Literal::Str(_))))
-            {
-                Some(1)
             } else {
-                None
+                Some(1)
             }
         }
         "TOHOUR"
@@ -67004,285 +67141,37 @@ fn temporal_fn_tz_arg_index(fn_upper: &str, args: &[Expr]) -> Option<usize> {
     }
 }
 
-/// Returns `true` when `name` reads server, catalog, dictionary, session, or implicit row state
-/// whose result depends on the current row or can differ between servers or sessions.
-fn is_server_or_session_function_name(name: &str) -> bool {
-    let up = name.to_ascii_uppercase();
-    up.starts_with("DICT")
-        || up.starts_with("__")
-        || matches!(
-            up.as_str(),
-            "VERSION"
-                | "DATABASE"
-                | "CURRENT_DATABASE"
-                | "CURRENTDATABASE"
-                | "SCHEMA"
-                | "CURRENT_SCHEMA"
-                | "CURRENT_SCHEMAS"
-                | "CURRENT_CATALOG"
-                | "TIMEZONE"
-                | "SERVERTIMEZONE"
-                | "SERVER_TIMEZONE"
-                | "DISPLAYNAME"
-                | "DISPLAY_NAME"
-                | "REVISION"
-                | "UPTIME"
-                | "HOSTNAME"
-                | "HOST_NAME"
-                | "FQDN"
-                | "CURRENTUSER"
-                | "CURRENT_USER"
-                | "SESSION_USER"
-                | "SYSTEM_USER"
-                | "USER"
-                | "CURRENT_ROLE"
-                | "GETSETTING"
-                | "CURRENT_SETTING"
-                | "PG_GET_USERBYID"
-                | "PG_BACKEND_PID"
-                | "PG_GET_EXPR"
-                | "PG_GET_INDEXDEF"
-                | "PG_GET_CONSTRAINTDEF"
-                | "PG_GET_SERIAL_SEQUENCE"
-                | "OBJ_DESCRIPTION"
-                | "COL_DESCRIPTION"
-                | "SHOBJ_DESCRIPTION"
-                | "INET_CLIENT_ADDR"
-                | "SERVERUUID"
-                | "CONNECTIONID"
-                | "QUERYID"
-                | "BM25"
-                | "BM25_SCORE"
-                | "RRF"
-                | "RECIPROCAL_RANK_FUSION"
-                | "HYBRID_SCORE"
-                | "MERKLE_LCA"
-                | "DIVERGENCE_POINT"
-                | "MERKLE_PREFIX_SHARE"
-                | "TOTYPENAME"
-                | "INDEXHINT"
-                | "SEARCH_TEXT"
-                | "TEXT_SEARCH"
-                | "ANY_ATTR_CONTAINS"
-                | "SEARCH_ALL_ATTRS"
-                | "PHRASE_SEARCH"
-                | "FUZZY_SEARCH"
-                | "CURRENT_TIME"
-                | "LOCALTIME"
-                | "LOCALTIMESTAMP"
-                | "TOMORROW"
-                | "RAND64"
-                | "RANDCANONICAL"
-                | "RANDCONSTANT"
-                | "RANDOMSTRING"
-                | "RANDOMPRINTABLEASCII"
-                | "RANDOMSTRINGUTF8"
-        )
-}
-
-fn expr_is_pure_statement_constant_rec(expr: &Expr, bound_params: &[String]) -> bool {
-    match expr {
-        Expr::Literal(_) => true,
-        Expr::Column(name) => bound_params.iter().any(|p| p == name),
-        Expr::Ordinal(_)
-        | Expr::JsonExtract { .. }
-        | Expr::CountDistinct(_)
-        | Expr::Window { .. }
-        | Expr::InSubquery { .. }
-        | Expr::NotInSubquery { .. }
-        | Expr::Exists(_)
-        | Expr::ScalarSubquery(_)
-        | Expr::Matches(_)
-        | Expr::SimilarTo { .. }
-        | Expr::Trajectory(_)
-        | Expr::QualifiedTrajectory(_) => false,
-        Expr::Lambda { params, body } => {
-            let mut next = bound_params.to_vec();
-            next.extend(params.iter().cloned());
-            expr_is_pure_statement_constant_rec(body, &next)
-        }
-        Expr::Function { name, args } => {
-            let up = name.to_ascii_uppercase();
-            if is_volatile_function_name(name)
-                || is_server_or_session_function_name(name)
-                || is_known_agg_function(&up)
-                || is_mv_state_function(&up)
-                || is_internal_dremel_agg_function(&up)
-                || matches!(up.as_str(), "ARRAYJOIN" | "UNNEST")
-            {
-                return false;
-            }
-            if matches!(up.as_str(), "DATE_LIT" | "TIMESTAMP_LIT") {
-                return args.len() == 1
-                    && matches!(
-                        &args[0],
-                        Expr::Literal(Literal::Str(s)) if !is_volatile_temporal_literal_str(s)
-                    );
-            }
-            args.iter()
-                .all(|a| expr_is_pure_statement_constant_rec(a, bound_params))
-        }
-        Expr::Cast {
-            expr: inner,
-            target_type,
-        } => {
-            if is_temporal_cast_target(target_type) {
-                return match inner.as_ref() {
-                    Expr::Literal(Literal::Str(s)) => !is_volatile_temporal_literal_str(s),
-                    Expr::Literal(
-                        Literal::Null
-                        | Literal::Bool(_)
-                        | Literal::Int(_)
-                        | Literal::UInt(_)
-                        | Literal::Float(_),
-                    ) => true,
-                    Expr::UnaryNeg(n) => matches!(
-                        n.as_ref(),
-                        Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_))
-                    ),
-                    _ => false,
-                };
-            }
-            expr_is_pure_statement_constant_rec(inner, bound_params)
-        }
-        Expr::UnaryNeg(e)
-        | Expr::Not(e)
-        | Expr::IsNull { expr: e, .. }
-        | Expr::InList { expr: e, .. }
-        | Expr::NotInList { expr: e, .. } => expr_is_pure_statement_constant_rec(e, bound_params),
-        Expr::Binary { left, right, .. } => {
-            expr_is_pure_statement_constant_rec(left, bound_params)
-                && expr_is_pure_statement_constant_rec(right, bound_params)
-        }
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            expr_is_pure_statement_constant_rec(e, bound_params)
-                && expr_is_pure_statement_constant_rec(low, bound_params)
-                && expr_is_pure_statement_constant_rec(high, bound_params)
-        }
-        Expr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            operand
-                .as_deref()
-                .is_none_or(|o| expr_is_pure_statement_constant_rec(o, bound_params))
-                && branches.iter().all(|(c, v)| {
-                    expr_is_pure_statement_constant_rec(c, bound_params)
-                        && expr_is_pure_statement_constant_rec(v, bound_params)
-                })
-                && else_expr
-                    .as_deref()
-                    .is_none_or(|e| expr_is_pure_statement_constant_rec(e, bound_params))
-        }
-    }
-}
-
-/// Memory cap for evaluating a single statement-constant argument before any row is read
-/// (protects direct, coordinator, and replicated pre-checks against unbounded `range()`/`repeat()`).
-const PURE_CONST_EVAL_MAX_MEMORY_BYTES: usize = 4 * 1024 * 1024;
-/// Cooperative wall-clock budget for statement-constant evaluation outside replicated apply.
-const PURE_CONST_EVAL_MAX_MS: u64 = 1_000;
-
-/// Evaluate `expr` once before any row is read when it is a pure statement constant (no column,
-/// no subquery, no volatile call, and no server/session/dictionary/implicit-row function). Returns
-/// `None` when `expr` depends on row, query, or server/session state.
-fn eval_pure_constant_expr(expr: &Expr) -> Option<Result<JsonValue>> {
-    if !expr_is_pure_statement_constant_rec(expr, &[]) {
-        return None;
-    }
-    let empty_row = BTreeMap::new();
-    let timeout_ms = if !in_replicated_apply_context()
-        && crate::cluster::apply_level::forwarded_apply_level().is_none()
-    {
-        Some(PURE_CONST_EVAL_MAX_MS)
-    } else {
-        None
-    };
-    let qctx = QueryExecutionContext::new(timeout_ms, PURE_CONST_EVAL_MAX_MEMORY_BYTES, None);
-    let extras = EvalContextExtras {
-        qctx: Some(qctx.clone()),
-        regex_abort: regex_abort_hook_from_qctx(&qctx),
-        ..EvalContextExtras::default()
-    };
-    let ctx = EvalContext {
-        extras: Some(Box::new(extras)),
-        ..EvalContext::default()
-    };
-    let val = eval_expr(expr, &empty_row, &ctx);
-    if let Some(err) = ctx.take_eval_error() {
-        // The 4 MiB constant-evaluation cap is identical on every replica, so exceeding it is a
-        // deterministic statement refusal rather than a node-local resource fault.
-        let err = match err {
-            DbError::ResourceExhausted(msg) => DbError::InvalidArgument(msg),
-            other => other,
-        };
-        return Some(Err(err));
-    }
-    Some(Ok(val))
-}
-
-#[cfg(test)]
-pub(crate) fn eval_pure_constant_expr_for_test(expr: &Expr) -> Option<Result<JsonValue>> {
-    eval_pure_constant_expr(expr)
-}
-
 fn check_temporal_fn_tz_arg_runtime(
     fn_name: &str,
+    fn_upper: &str,
+    arg_count: usize,
     tz_arg: &Expr,
     row: &RowMap,
     ctx: &EvalContext,
 ) -> bool {
     let tz_val = eval_expr(tz_arg, row, ctx);
-    if !matches!(tz_val, JsonValue::Null) {
-        let is_utc = matches!(&tz_val, JsonValue::String(s) if is_utc_timezone_name(s));
-        if !is_utc {
+    let is_dow_2arg = fn_upper == "TODAYOFWEEK" && arg_count == 2;
+    match &tz_val {
+        JsonValue::Null => true,
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) if is_dow_2arg => true,
+        JsonValue::String(s) if is_utc_timezone_name(s) => true,
+        _ => {
             ctx.record_eval_error(DbError::InvalidArgument(format!(
                 "{fn_name} non-UTC timezone argument is not supported"
             )));
-            return false;
+            false
         }
     }
-    true
 }
 
-fn temporal_fn_first_arg_is_numeric_constant(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_)) => true,
-        Expr::UnaryNeg(inner) => matches!(
-            inner.as_ref(),
-            Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_))
-        ),
-        other => matches!(
-            eval_pure_constant_expr(other),
-            Some(Ok(
-                JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_)
-            ))
-        ),
-    }
-}
-
-fn validate_temporal_fn_tz_arg_static(fn_name: &str, args: &[Expr]) -> Result<()> {
+fn validate_temporal_fn_tz_arg_static(
+    fn_name: &str,
+    args: &[Expr],
+    reject_unknown_zone: bool,
+) -> Result<()> {
     let fn_upper = fn_name.to_ascii_uppercase();
-    let tz_idx = match temporal_fn_tz_arg_index(&fn_upper, args) {
-        Some(idx) => idx,
-        None if fn_upper == "TODAYOFWEEK" && args.len() == 2 => {
-            if let Some(arg1) = args.get(1)
-                && let Some(res) = eval_pure_constant_expr(arg1)
-            {
-                let val = res?;
-                if matches!(val, JsonValue::String(_)) {
-                    1
-                } else {
-                    return Ok(());
-                }
-            } else {
-                return Ok(());
-            }
-        }
-        None => return Ok(()),
+    let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args) else {
+        return Ok(());
     };
     if args.len() > tz_idx + 1 {
         return Err(DbError::InvalidArgument(format!(
@@ -67291,57 +67180,51 @@ fn validate_temporal_fn_tz_arg_static(fn_name: &str, args: &[Expr]) -> Result<()
             args.len()
         )));
     }
-    if matches!(fn_upper.as_str(), "TODATETIME" | "TODATETIME64")
-        && args
-            .first()
-            .is_some_and(temporal_fn_first_arg_is_numeric_constant)
-    {
+    if is_zone_ignorable_parse_fn(&fn_upper) && args.first().is_some_and(zone_cannot_matter) {
         return Ok(());
     }
-    if let Some(tz_arg) = args.get(tz_idx) {
-        match tz_arg {
-            Expr::Literal(Literal::Str(tz)) if is_utc_timezone_name(tz) => {}
-            Expr::Literal(Literal::Null) => {}
-            Expr::Literal(_) => {
+    let Some(tz_arg) = args.get(tz_idx) else {
+        return Ok(());
+    };
+    let is_dow_2arg = fn_upper == "TODAYOFWEEK" && args.len() == 2;
+    match written_literal(tz_arg) {
+        Some(Literal::Null) => {}
+        Some(Literal::Str(tz)) if is_utc_timezone_name(tz) => {}
+        Some(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_)) if is_dow_2arg => {}
+        Some(_) => {
+            return Err(DbError::InvalidArgument(format!(
+                "{fn_name} non-UTC timezone argument is not supported"
+            )));
+        }
+        None => {
+            if reject_unknown_zone {
                 return Err(DbError::InvalidArgument(format!(
-                    "{fn_name} non-UTC timezone argument is not supported"
+                    "{fn_name} non-UTC or dynamic timezone argument is not supported in TTL DELETE WHERE"
                 )));
-            }
-            other => {
-                if let Some(res) = eval_pure_constant_expr(other) {
-                    let val = res?;
-                    match val {
-                        JsonValue::Null => {}
-                        JsonValue::String(s) if is_utc_timezone_name(&s) => {}
-                        _ => {
-                            return Err(DbError::InvalidArgument(format!(
-                                "{fn_name} non-UTC timezone argument is not supported"
-                            )));
-                        }
-                    }
-                }
             }
         }
     }
     Ok(())
 }
 
-fn validate_temporal_fn_tz_args_in_expr(expr: &Expr) -> Result<()> {
-    if crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active() {
+fn validate_temporal_fn_tz_args_in_expr(expr: &Expr, reject_unknown_zone: bool) -> Result<()> {
+    if crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
+        || stored_ttl_allow_non_utc_tz_active()
+    {
         return Ok(());
     }
     match expr {
         Expr::Binary { left, right, .. } => {
-            validate_temporal_fn_tz_args_in_expr(left)?;
-            validate_temporal_fn_tz_args_in_expr(right)?;
+            validate_temporal_fn_tz_args_in_expr(left, reject_unknown_zone)?;
+            validate_temporal_fn_tz_args_in_expr(right, reject_unknown_zone)?;
         }
         Expr::Function { name, args } => {
             for a in args {
-                validate_temporal_fn_tz_args_in_expr(a)?;
+                validate_temporal_fn_tz_args_in_expr(a, reject_unknown_zone)?;
             }
             let up = name.to_ascii_uppercase();
-            if up == "DATE_TRUNC" || temporal_fn_tz_arg_index(&up, args).is_some() || up == "TODAYOFWEEK" {
-                validate_temporal_fn_tz_arg_static(name.as_str(), args)?;
+            if temporal_fn_tz_arg_index(&up, args).is_some() {
+                validate_temporal_fn_tz_arg_static(name.as_str(), args, reject_unknown_zone)?;
             }
         }
         Expr::Not(e)
@@ -67352,14 +67235,14 @@ fn validate_temporal_fn_tz_args_in_expr(expr: &Expr) -> Result<()> {
         | Expr::NotInList { expr: e, .. }
         | Expr::CountDistinct(e)
         | Expr::Lambda { body: e, .. } => {
-            validate_temporal_fn_tz_args_in_expr(e)?;
+            validate_temporal_fn_tz_args_in_expr(e, reject_unknown_zone)?;
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            validate_temporal_fn_tz_args_in_expr(expr)?;
-            validate_temporal_fn_tz_args_in_expr(low)?;
-            validate_temporal_fn_tz_args_in_expr(high)?;
+            validate_temporal_fn_tz_args_in_expr(expr, reject_unknown_zone)?;
+            validate_temporal_fn_tz_args_in_expr(low, reject_unknown_zone)?;
+            validate_temporal_fn_tz_args_in_expr(high, reject_unknown_zone)?;
         }
         Expr::Case {
             operand,
@@ -67367,18 +67250,18 @@ fn validate_temporal_fn_tz_args_in_expr(expr: &Expr) -> Result<()> {
             else_expr,
         } => {
             if let Some(op) = operand {
-                validate_temporal_fn_tz_args_in_expr(op)?;
+                validate_temporal_fn_tz_args_in_expr(op, reject_unknown_zone)?;
             }
             for (c, v) in branches {
-                validate_temporal_fn_tz_args_in_expr(c)?;
-                validate_temporal_fn_tz_args_in_expr(v)?;
+                validate_temporal_fn_tz_args_in_expr(c, reject_unknown_zone)?;
+                validate_temporal_fn_tz_args_in_expr(v, reject_unknown_zone)?;
             }
             if let Some(e) = else_expr {
-                validate_temporal_fn_tz_args_in_expr(e)?;
+                validate_temporal_fn_tz_args_in_expr(e, reject_unknown_zone)?;
             }
         }
         Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
-            validate_temporal_fn_tz_args_in_expr(expr)?;
+            validate_temporal_fn_tz_args_in_expr(expr, reject_unknown_zone)?;
             validate_constant_regexes_in_select(subquery)?;
         }
         Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
@@ -67391,14 +67274,14 @@ fn validate_temporal_fn_tz_args_in_expr(expr: &Expr) -> Result<()> {
             ..
         } => {
             for a in args {
-                validate_temporal_fn_tz_args_in_expr(a)?;
+                validate_temporal_fn_tz_args_in_expr(a, reject_unknown_zone)?;
             }
             for pe in partition_by_exprs {
-                validate_temporal_fn_tz_args_in_expr(pe)?;
+                validate_temporal_fn_tz_args_in_expr(pe, reject_unknown_zone)?;
             }
             for ob in order_by {
                 if let Some(ref e) = ob.expr {
-                    validate_temporal_fn_tz_args_in_expr(e)?;
+                    validate_temporal_fn_tz_args_in_expr(e, reject_unknown_zone)?;
                 }
             }
         }

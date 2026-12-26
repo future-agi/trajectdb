@@ -6861,6 +6861,26 @@ fn try_route_sql_insert(
                 }
             });
             let Some(jv) = evaluated else {
+                if is_builtin_span || is_builtin_score {
+                    for check_row in &values {
+                        for check_expr in check_row {
+                            if eval_const_insert_expr(check_expr).is_none()
+                                && crate::query::executor::eval_stateless_insert_expr(check_expr)
+                                    .is_none()
+                                && crate::cluster::apply_level::with_worker_legacy_strict_temporal_timezone_arg(
+                                    true,
+                                    || crate::query::executor::eval_stateless_insert_expr(check_expr),
+                                )
+                                .is_some()
+                            {
+                                return Some(HttpResponse::error_json(
+                                    400,
+                                    "non-UTC timezone argument is not supported",
+                                ));
+                            }
+                        }
+                    }
+                }
                 // Fallback: non-constant expression -> acquire write-epoch snapshot so
                 // `CoordQueryCache` is invalidated and rebalance cutover/dual-write is respected!
                 let (_write_guard, ring, dual) = match state.enter_write_snapshot() {
@@ -56680,6 +56700,16 @@ mod route_fence_cutover_tests {
             central_migration_value_check(coord_e.state(), &endpoints_e, &[], bad_add, "v_e3")
                 .expect("coordinator at level 3 must refuse ADD COLUMN x + UPDATE state = 'timeout'");
         assert_eq!(refused_bad_add.status, 400);
+        let bad_case_add = br#"{"version":"v_e3_case","statements":["CREATE TABLE jobs (id Int64, state Enum8('ok'=0, 'err'=1)) ENGINE = MergeTree ORDER BY id","ALTER TABLE jobs ADD COLUMN State String, UPDATE state = 'timeout' WHERE id = 1"]}"#;
+        let refused_bad_case = central_migration_value_check(
+            coord_e.state(),
+            &endpoints_e,
+            &[],
+            bad_case_add,
+            "v_e3_case",
+        )
+        .expect("coordinator at level 3 must refuse ADD COLUMN State String + UPDATE state = 'timeout'");
+        assert_eq!(refused_bad_case.status, 400);
         drop(coord_e);
 
         let enum_ep_l2 = spawn_health_level_stub(2);
@@ -57777,6 +57807,231 @@ mod route_fence_cutover_tests {
             );
             assert_eq!(qr.rows[0][0].as_str(), Some("s_keep"), "replica {idx}");
             assert_eq!(qr.rows[0][1].as_f64(), Some(0.9), "replica {idx}");
+        }
+
+        drop(coord);
+        for n in &nodes {
+            n.stop();
+        }
+        drop(srvs);
+        drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_two_shards_level2_spans_scores_timezone_routing_and_refusal() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_2s_l2_tz_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut dbs = Vec::new();
+        let mut srvs = Vec::new();
+        let mut nodes = Vec::new();
+        let mut groups = Vec::new();
+        for sid in 0..2u32 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("s{sid}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            let srv = crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap();
+            let mut ncfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                (sid + 1) as u64,
+                "127.0.0.1:0",
+                dir.join(format!("raft_s{sid}")),
+            );
+            ncfg.heartbeat_ms = 35;
+            ncfg.election_timeout_ms = 180;
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(ncfg).unwrap();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                sid,
+                (sid + 1) as u64,
+                node.addr(),
+                HashMap::new(),
+                dir.join(format!("raft_s{sid}/shard_{sid}")),
+                db.clone(),
+            );
+            scfg.apply_level_max_override = Some(2);
+            let grp = node.add_shard_with_config(scfg).unwrap();
+            dbs.push(db);
+            srvs.push(srv);
+            nodes.push(node);
+            groups.push(grp);
+        }
+
+        for sid in 0..2usize {
+            wait_until(&format!("shard {sid} leader at level 2"), || {
+                nodes[sid]
+                    .shard_status(sid as u32)
+                    .is_ok_and(|s| s.role == crate::cluster::raft::RaftRole::Leader)
+                    && groups[sid].apply_level() == 2
+            });
+        }
+
+        let mut replica_map = HashMap::new();
+        let mut ring = ConsistentHashRing::new(64);
+        for sid in 0..2u32 {
+            let idx = sid as usize;
+            let ep = format!("http://{}", srvs[idx].addr);
+            ring.add_shard(sid, vec![ep.clone()]);
+            replica_map.insert(
+                sid,
+                vec![ShardReplicaEndpoint::new(
+                    (sid + 1) as u64,
+                    sid,
+                    ep,
+                    nodes[idx].addr().to_string(),
+                )],
+            );
+        }
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            replica_map,
+            None,
+            "localhost",
+        ));
+        let coord = spawn_coordinator_with_config(
+            ring.clone(),
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        let post_query = |sql: &str| -> (u16, String) {
+            let body = format!(
+                r#"{{"query":{}}}"#,
+                JsonValue::String(sql.to_string())
+            );
+            let mut s = TcpStream::connect(&coord.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let raw = format!(
+                "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                coord.addr,
+                body.len()
+            );
+            s.write_all(raw.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            let txt = String::from_utf8_lossy(&buf).to_string();
+            let (hdr, b) = txt.split_once("\r\n\r\n").unwrap_or((&txt, ""));
+            let code = hdr
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            (code, b.to_string())
+        };
+
+        // Pick a trace ID whose consistent-hash owner is shard 1 so any fallback to shard 0
+        // would place the span on the wrong shard and immediately fail the assertion.
+        let mut trace_for_shard1 = String::new();
+        for n in 1..10_000u32 {
+            let tid = format!("{n:032x}");
+            if ring.route_span(Some(&tid), None).map(|s| s.shard_id) == Some(1) {
+                trace_for_shard1 = tid;
+                break;
+            }
+        }
+        assert!(!trace_for_shard1.is_empty(), "must find a trace_id routed to shard 1");
+
+        // 1. All 8 `zone_cannot_matter` expressions with `'America/New_York'` must succeed as
+        //    INSERT INTO spans through the 2-shard coordinator and land on the shard of the trace.
+        let ok_first_args = [
+            "1767225600 + 3600",
+            "'1767225600'",
+            "CAST('1767225600' AS Int64)",
+            "toInt64('1767225600')",
+            "intDiv(1767225600000, 1000)",
+            "NULL",
+            "now64(3)",
+            "'2026-12-18T12:34:56.789Z'",
+        ];
+        for (i, arg0) in ok_first_args.iter().enumerate() {
+            let sid_hex = format!("{:016x}", i + 1);
+            let sql = format!(
+                "INSERT INTO spans (trace_id, span_id, name, start_time) VALUES ('{trace_for_shard1}', '{sid_hex}', 'ok_{i}', toDateTime64({arg0}, 3, 'America/New_York'))"
+            );
+            let (code, body) = post_query(&sql);
+            assert_eq!(code, 200, "coord INSERT INTO spans ({arg0}) must succeed: {body}");
+        }
+        assert_eq!(
+            dbs[1].query("SELECT count(*) FROM spans").unwrap().rows,
+            vec![vec![JsonValue::Int(ok_first_args.len() as i64)]],
+            "all 8 spans must land on shard 1 (owner of trace_for_shard1)"
+        );
+        assert_eq!(
+            dbs[0].query("SELECT count(*) FROM spans").unwrap().rows,
+            vec![vec![JsonValue::Int(0)]],
+            "shard 0 must receive 0 spans for trace_for_shard1"
+        );
+
+        // 2. Refused expressions (`toDate('2026-01-01')`, `'2026-12-18 12:34:56'`) -> HTTP 400,
+        //    nothing added on either shard.
+        for (i, bad_arg0) in ["toDate('2026-01-01')", "'2026-12-18 12:34:56'"].iter().enumerate() {
+            let sid_hex = format!("{:016x}", 100 + i);
+            let sql = format!(
+                "INSERT INTO spans (trace_id, span_id, name, start_time) VALUES ('{trace_for_shard1}', '{sid_hex}', 'bad_{i}', toDateTime64({bad_arg0}, 3, 'America/New_York'))"
+            );
+            let (code, body) = post_query(&sql);
+            assert_eq!(code, 400, "coord INSERT INTO spans ({bad_arg0}) must return 400: {body}");
+            assert!(
+                body.contains("non-UTC timezone argument is not supported"),
+                "expected non-UTC error message: {body}"
+            );
+        }
+
+        // 3. Two-row INSERT INTO spans where ONLY the second row has a non-UTC zone -> 400,
+        //    nothing stored on either shard.
+        let two_row_spans = format!(
+            "INSERT INTO spans (trace_id, span_id, name, start_time) VALUES              ('{trace_for_shard1}', '0000000000000201', 'r1_ok', 1767225600000000000),              ('{trace_for_shard1}', '0000000000000202', 'r2_ny', toDateTime64('2026-12-18 12:34:56.789', 3, 'America/New_York'))"
+        );
+        let (code, body) = post_query(&two_row_spans);
+        assert_eq!(code, 400, "2-row spans INSERT with zone on 2nd row must return 400: {body}");
+        assert!(body.contains("non-UTC timezone argument is not supported"), "{body}");
+
+        // 4. `currentUser()` in front of the non-UTC zone -> 400, nothing stored.
+        let cur_user_spans = format!(
+            "INSERT INTO spans (trace_id, span_id, name, user_id, start_time) VALUES              ('{trace_for_shard1}', '0000000000000203', 'r_cu', currentUser(), toDateTime64('2026-12-18 12:34:56.789', 3, 'America/New_York'))"
+        );
+        let (code, body) = post_query(&cur_user_spans);
+        assert_eq!(code, 400, "spans INSERT with currentUser() before zone must return 400: {body}");
+        assert!(body.contains("non-UTC timezone argument is not supported"), "{body}");
+
+        assert_eq!(
+            dbs[1].query("SELECT count(*) FROM spans").unwrap().rows,
+            vec![vec![JsonValue::Int(ok_first_args.len() as i64)]],
+            "refused spans inserts must not store anything on shard 1"
+        );
+        assert_eq!(
+            dbs[0].query("SELECT count(*) FROM spans").unwrap().rows,
+            vec![vec![JsonValue::Int(0)]],
+            "refused spans inserts must not store anything on shard 0"
+        );
+
+        // 5. Two-row INSERT INTO scores where ONLY the second row has a non-UTC zone -> 400,
+        //    nothing stored on either shard.
+        let two_row_scores = format!(
+            "INSERT INTO scores (trace_id, span_id, name, value, comment) VALUES              ('{trace_for_shard1}', '0000000000000001', 'q1', 0.9, 'ok'),              ('{trace_for_shard1}', '0000000000000001', 'q2', 0.8, formatDateTime('2026-12-18 12:34:56', '%H', 'America/New_York'))"
+        );
+        let (code, body) = post_query(&two_row_scores);
+        assert_eq!(code, 400, "2-row scores INSERT with zone on 2nd row must return 400: {body}");
+        assert!(body.contains("non-UTC timezone argument is not supported"), "{body}");
+        for (sid, db) in dbs.iter().enumerate() {
+            assert_eq!(
+                db.query("SELECT count(*) FROM scores").unwrap().rows,
+                vec![vec![JsonValue::Int(0)]],
+                "refused scores insert must store nothing on shard {sid}"
+            );
         }
 
         drop(coord);
