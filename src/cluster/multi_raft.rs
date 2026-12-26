@@ -7265,16 +7265,43 @@ fn sql_catalog_effect(sql: &str, dialect: crate::query::lexer::SqlDialect) -> Ca
     }
 }
 
-/// Catalog effect of proposing `cmd` ([`CatalogEffect`]). Any request it cannot place counts as
-/// a change, which only orders it more strictly.
-fn map_iceberg_export_precheck_err(err: DbError) -> DbError {
-    match err {
-        DbError::Corruption(msg) | DbError::Codec(msg) => DbError::InvalidArgument(msg),
-        DbError::Io(io) => DbError::InvalidArgument(io.to_string()),
-        other => other,
-    }
+const ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX: &str =
+    "Iceberg export refused before the log, the leader cannot read the target: ";
+
+fn iceberg_export_target_label(body: &[u8]) -> String {
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+        .and_then(|v| {
+            v.get("path")
+                .or_else(|| v.get("prefix"))
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "<unknown>".into())
 }
 
+fn map_iceberg_export_precheck_err(shard_id: u32, body: &[u8], err: DbError) -> DbError {
+    let (kind, detail) = match err {
+        DbError::Corruption(msg) => ("corruption", msg),
+        DbError::Codec(msg) => ("codec", msg),
+        DbError::Io(io) => ("io", io.to_string()),
+        DbError::Storage(msg) => ("storage", msg),
+        DbError::Http(msg) => ("http", msg),
+        DbError::Timeout(msg) => ("timeout", msg),
+        DbError::Json(msg) => ("json", msg),
+        other => return other,
+    };
+    let target = iceberg_export_target_label(body);
+    eprintln!(
+        "WARN: Multi-Raft shard {shard_id} refused Iceberg export before the log          (target={target:?}, kind={kind}): {detail}"
+    );
+    DbError::InvalidArgument(format!("{ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX}{detail}"))
+}
+
+/// Catalog effect of proposing `cmd` ([`CatalogEffect`]). Any request it cannot place counts as
+/// a change, which only orders it more strictly.
 fn catalog_effect(cmd: &MultiRaftCmd) -> CatalogEffect {
     match cmd {
         MultiRaftCmd::ExecuteDdl { sql, .. } => {
@@ -16115,88 +16142,6 @@ impl ShardRaftGroup {
                 return Ok(LocalProposeResult::NotLeader(nl));
             }
         }
-        // Pre-check `POST /api/v1/iceberg/export` targets BEFORE taking `catalog_order`, because
-        // reading local metadata or object storage can perform slow I/O and must not block other
-        // proposals waiting on `catalog_order`. Map storage/parse errors to `InvalidArgument` so
-        // clients receive a definite pre-proposal refusal rather than "outcome unknown".
-        let mut prechecked_iceberg_export_level: Option<u32> = None;
-        if let MultiRaftCmd::ApplyLocalHttpWrite {
-            method,
-            path,
-            query,
-            body_b64,
-            headers,
-            auth_token,
-            ..
-        } = &cmd
-            && method.eq_ignore_ascii_case("POST")
-            && path.trim_end_matches('/') == "/api/v1/iceberg/export"
-            && self.leader_ready_for_catalog_check().is_ok_and(|ready| ready)
-        {
-            let body = if body_b64.is_empty() {
-                Vec::new()
-            } else {
-                crate::codec::base64::base64_decode(body_b64)?
-            };
-            let mut auth_headers: HashMap<String, String> = headers
-                .iter()
-                .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-                .collect();
-            let coord_verified_admin = auth_headers
-                .remove("x-trajectdb-coord-verified-admin")
-                .as_deref()
-                == Some("1");
-            let query_creds =
-                crate::server::routes::split_query_string_credentials(query.as_str());
-            let effective_token = auth_token.as_deref().or(query_creds.password.as_deref());
-            if let Some(ref qu) = query_creds.user
-                && !auth_headers.contains_key("x-clickhouse-user")
-            {
-                auth_headers.insert("x-clickhouse-user".into(), qu.clone());
-            }
-            let ch_user_non_default = auth_headers
-                .get("x-clickhouse-user")
-                .map(|u| u.trim())
-                .is_some_and(|u| !u.is_empty() && !u.eq_ignore_ascii_case("default"));
-            let has_caller_token = effective_token.is_some_and(|t| !t.is_empty())
-                || auth_headers.contains_key("authorization")
-                || auth_headers.contains_key("x-api-key")
-                || auth_headers.contains_key("x-clickhouse-key")
-                || ch_user_non_default;
-            if !(has_caller_token && !self.db.requires_auth() && !coord_verified_admin) {
-                if let Some(tok) = effective_token
-                    && !tok.is_empty()
-                {
-                    auth_headers.insert("authorization".into(), format!("Bearer {tok}"));
-                }
-                let pre_req = HttpRequest {
-                    method: method.clone(),
-                    path: path.clone(),
-                    query: query.clone(),
-                    headers: auth_headers,
-                    body,
-                };
-                if let Some(principal) =
-                    crate::server::routes::peek_authenticated_principal_for_precheck(
-                        &self.db,
-                        &pre_req,
-                    )
-                    && principal.is_admin
-                {
-                    let export_level = self.effective_apply_level_snapshot();
-                    if crate::server::routes::pre_check_local_http_write_iceberg_export_target(
-                        &self.db,
-                        &pre_req,
-                        &principal,
-                        export_level,
-                    )
-                    .map_err(map_iceberg_export_precheck_err)?
-                    {
-                        prechecked_iceberg_export_level = Some(export_level);
-                    }
-                }
-            }
-        }
         // Order this proposal against schema changes (`CatalogEffect`): hold `catalog_order` from
         // here until the entry is appended, and first wait until every schema change appended
         // before it has applied here, so the pre-checks below read the catalog this entry will
@@ -16954,20 +16899,18 @@ impl ShardRaftGroup {
                 }
                 if auth_req.method.eq_ignore_ascii_case("POST")
                     && auth_req.path.trim_end_matches('/') == "/api/v1/iceberg/export"
+                    && self.leader_ready_for_catalog_check()?
+                    && crate::server::routes::pre_check_local_http_write_iceberg_export_target(
+                        &self.db,
+                        &auth_req,
+                        &verified,
+                        effective_level,
+                    )
+                    .map_err(|err| {
+                        map_iceberg_export_precheck_err(self.shard_id, &auth_req.body, err)
+                    })?
                 {
-                    if let Some(checked_level) = prechecked_iceberg_export_level {
-                        pre_check_apply_level = Some(checked_level);
-                    } else if self.leader_ready_for_catalog_check()?
-                        && crate::server::routes::pre_check_local_http_write_iceberg_export_target(
-                            &self.db,
-                            &auth_req,
-                            &verified,
-                            effective_level,
-                        )
-                        .map_err(map_iceberg_export_precheck_err)?
-                    {
-                        pre_check_apply_level = Some(effective_level);
-                    }
+                    pre_check_apply_level = Some(effective_level);
                 }
                 let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
                 if method.eq_ignore_ascii_case("POST")
@@ -89179,7 +89122,10 @@ mod routed_replication_tests {
             "DELETE FROM t_del WHERE id IN (SELECT trace_id FROM spans WHERE trace_id NOT IN \
              (SELECT i.trace_id FROM spans AS i WHERE i.model = spans.model AND MATCHES '{long_bytes_query}'))"
         );
+        let del_sql_bm25_tuned = "DELETE FROM t_bm25 WHERE id IN (SELECT trace_id FROM spans WHERE trace_id NOT IN \
+             (SELECT i.trace_id FROM spans AS i WHERE i.model = spans.model AND BM25_SCORE('w1 -keep', 2.0, 0.5) > 0))";
 
+        let mut bm25_l3_rows_by_layout: Vec<Vec<Vec<JsonValue>>> = Vec::new();
         for (seg_label, flush_each) in [("1seg", false), ("6segs", true)] {
             let (db, group) = open_single_leader_at_level(
                 &dir,
@@ -89223,38 +89169,92 @@ mod routed_replication_tests {
                 }
             }
 
-            // On 6 flushed segments (worker threads), an operand with no letters/digits (`---`)
-            // preserves the v1.13.2 error at levels 1 and 2 and skips the check at level 3.
-            if flush_each {
-                let bad_operand_sql = "DELETE FROM t_bad WHERE id IN (SELECT trace_id FROM spans WHERE trace_id NOT IN \
-                    (SELECT i.trace_id FROM spans AS i WHERE i.model = spans.model AND MATCHES '---'))";
-                for (level, expect_err) in [(1u32, true), (2u32, true), (3u32, false)] {
-                    db.query("DROP TABLE IF EXISTS t_bad").unwrap();
-                    db.query("CREATE TABLE t_bad (id String) ENGINE = MergeTree ORDER BY id")
-                        .unwrap();
-                    for tid in &tids {
-                        db.query(&format!(
-                            "INSERT INTO t_bad (id) VALUES ('{}')",
-                            tid.to_hex()
-                        ))
-                        .unwrap();
+            // At level 3, correlated `BM25_SCORE('w1 -keep', 2.0, 0.5) > 0` inside DELETE applies
+            // identically across 1 flushed segment and 6 flushed segments (pool worker threads).
+            db.query("DROP TABLE IF EXISTS t_bm25").unwrap();
+            db.query("CREATE TABLE t_bm25 (id String) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            for tid in &tids {
+                db.query(&format!(
+                    "INSERT INTO t_bm25 (id) VALUES ('{}')",
+                    tid.to_hex()
+                ))
+                .unwrap();
+            }
+            let entry_bm25 = RaftLogEntry {
+                index: log_idx,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(1, del_sql_bm25_tuned.into(), None)
+                    .to_log_bytes(3),
+            };
+            let out_bm25 = group.apply_single_entry(&entry_bm25, true).unwrap();
+            assert!(
+                out_bm25.apply_error.is_none(),
+                "{seg_label} level-3 DELETE correlated BM25_SCORE('w1 -keep', 2.0, 0.5) failed: {:?}",
+                out_bm25.apply_error
+            );
+            bm25_l3_rows_by_layout.push(db.query("SELECT id FROM t_bm25 ORDER BY id").unwrap().rows);
+        }
+        assert_eq!(
+            bm25_l3_rows_by_layout[0], bm25_l3_rows_by_layout[1],
+            "level-3 correlated BM25_SCORE('w1 -keep', 2.0, 0.5) must produce identical rows for 1 vs 6 segments"
+        );
+
+        // Deterministically invoke `validate_fulltext_query_operands` on a real scoped pool helper
+        // thread (caller waits for a pool worker, avoiding scheduler races):
+        // - Levels 1 and 2: accept 513-word and >65,536-byte queries, reject `---` (v1.13.2 rule).
+        // - Level 3: skip the check altogether (`---` also returns Ok).
+        let run_on_pool_helper = |q: &str| -> std::result::Result<(), String> {
+            let helper_ran = std::sync::atomic::AtomicBool::new(false);
+            let helper_res: Mutex<Option<std::result::Result<(), String>>> = Mutex::new(None);
+            let _ = crate::query::morsel::run_scoped_map(4, 4, |_| {
+                if crate::query::morsel::in_scoped_pool_worker() {
+                    let res =
+                        crate::query::executor::validate_fulltext_query_operands("MATCHES", q)
+                            .map_err(|e| e.to_string());
+                    *helper_res.lock().unwrap() = Some(res);
+                    helper_ran.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !helper_ran.load(std::sync::atomic::Ordering::Acquire)
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
                     }
-                    let entry_bad = RaftLogEntry {
-                        index: log_idx,
-                        term: 1,
-                        command: MultiRaftCmd::execute_ddl(1, bad_operand_sql.into(), None)
-                            .to_log_bytes(level),
-                    };
-                    log_idx += 1;
-                    let out_bad = group.apply_single_entry(&entry_bad, true).unwrap();
-                    assert_eq!(
-                        out_bad.apply_error.is_some(),
-                        expect_err,
-                        "6segs level-{level} invalid operand `---` apply_error={:?}",
-                        out_bad.apply_error
+                }
+            });
+            assert!(
+                helper_ran.load(std::sync::atomic::Ordering::Acquire),
+                "expected a real scoped pool helper thread to run"
+            );
+            helper_res.into_inner().unwrap().unwrap()
+        };
+
+        for (level, expect_dash_err) in [(1u32, true), (2u32, true), (3u32, false)] {
+            with_raft_apply_entry_for_test(0, 500 + u64::from(level), || {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                assert!(
+                    run_on_pool_helper(&query_513).is_ok(),
+                    "level-{level} pool helper must accept 513-word MATCHES"
+                );
+                assert!(
+                    run_on_pool_helper(&long_bytes_query).is_ok(),
+                    "level-{level} pool helper must accept >65,536-byte MATCHES"
+                );
+                let dash_res = run_on_pool_helper("---");
+                assert_eq!(
+                    dash_res.is_err(),
+                    expect_dash_err,
+                    "level-{level} pool helper `---` unexpected result: {dash_res:?}"
+                );
+                if expect_dash_err {
+                    let err_msg = dash_res.unwrap_err();
+                    assert!(
+                        err_msg.contains("has no letters, digits or '_'"),
+                        "level-{level} pool helper `---` must report uncapped operand error, got: {err_msg}"
                     );
                 }
-            }
+            });
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -89710,8 +89710,13 @@ mod routed_replication_tests {
             .propose_cmd_local(mk_export_cmd(&damaged_gz_dir), None)
             .unwrap_err();
         assert!(
-            matches!(err_dmg, DbError::InvalidArgument(_)),
-            "level-3 leader must refuse damaged gzip metadata before log as InvalidArgument, got {err_dmg:?}"
+            matches!(
+                err_dmg,
+                DbError::InvalidArgument(ref m)
+                    if m.starts_with(ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX)
+                        && m.contains("missing a valid gzip header")
+            ),
+            "level-3 leader must refuse damaged gzip metadata before log with exact text, got {err_dmg:?}"
         );
         assert_eq!(
             group_l3.status().unwrap().log_len,
@@ -89733,8 +89738,13 @@ mod routed_replication_tests {
                 .propose_cmd_local(mk_export_cmd(&corrupt_json_dir), None)
                 .unwrap_err();
             assert!(
-                matches!(err_json, DbError::InvalidArgument(_)),
-                "{label} leader must refuse corrupt plain metadata before log as InvalidArgument, got {err_json:?}"
+                matches!(
+                    err_json,
+                    DbError::InvalidArgument(ref m)
+                        if m.starts_with(ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX)
+                            && m.contains("invalid Iceberg metadata")
+                ),
+                "{label} leader must refuse corrupt plain metadata before log with exact text, got {err_json:?}"
             );
             assert_eq!(grp.status().unwrap().log_len, log_before);
         }
@@ -89745,28 +89755,17 @@ mod routed_replication_tests {
     }
 
     #[test]
-    fn test_iceberg_export_precheck_bad_path_lock_order_and_error_mapping() {
-        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
+    fn test_iceberg_export_precheck_bad_path_and_error_mapping() {
+        use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
 
-        // Custom ObjectStore that verifies `catalog_order` is NOT held during the export pre-check
-        // and injects Io / Corruption / Codec errors on demand.
-        struct ExportPrecheckProbeStore {
-            group_slot: Mutex<Option<Arc<ShardRaftGroup>>>,
-            saw_unlocked_catalog_order: AtomicBool,
-            // 0 = Ok(empty), 1 = Io, 2 = Corruption, 3 = Codec
+        // Custom ObjectStore that injects each object-store / parse error variant on demand.
+        struct ExportPrecheckFaultStore {
+            // 0 = Ok(empty), 1 = Io, 2 = Corruption, 3 = Codec, 4 = Storage, 5 = Http, 6 = Timeout, 7 = Json
             fault_mode: AtomicU8,
         }
 
-        impl ExportPrecheckProbeStore {
-            fn check_lock_and_fault(&self) -> Result<()> {
-                if let Some(grp) = self.group_slot.lock().unwrap().as_ref() {
-                    assert!(
-                        grp.catalog_order.try_write().is_ok(),
-                        "Iceberg export pre-check MUST run before catalog_order is taken"
-                    );
-                    self.saw_unlocked_catalog_order
-                        .store(true, AtomicOrdering::SeqCst);
-                }
+        impl ExportPrecheckFaultStore {
+            fn inject_fault(&self) -> Result<()> {
                 match self.fault_mode.load(AtomicOrdering::SeqCst) {
                     1 => Err(DbError::Io(std::io::Error::new(
                         std::io::ErrorKind::ConnectionReset,
@@ -89778,12 +89777,24 @@ mod routed_replication_tests {
                     3 => Err(DbError::Codec(
                         "injected corrupt avro manifest codec".into(),
                     )),
+                    4 => Err(DbError::Storage(
+                        "injected s3 bucket HTTP 403/503 storage error".into(),
+                    )),
+                    5 => Err(DbError::Http(
+                        "injected upstream http 502 error".into(),
+                    )),
+                    6 => Err(DbError::Timeout(
+                        "injected object store request timeout".into(),
+                    )),
+                    7 => Err(DbError::Json(
+                        "injected malformed json response".into(),
+                    )),
                     _ => Ok(()),
                 }
             }
         }
 
-        impl crate::storage::object_store::ObjectStore for ExportPrecheckProbeStore {
+        impl crate::storage::object_store::ObjectStore for ExportPrecheckFaultStore {
             fn put(&self, _key: &str, _data: &[u8]) -> Result<()> {
                 Ok(())
             }
@@ -89791,35 +89802,33 @@ mod routed_replication_tests {
                 Ok(true)
             }
             fn get(&self, _key: &str) -> Result<Vec<u8>> {
-                self.check_lock_and_fault()?;
+                self.inject_fault()?;
                 Err(DbError::NotFound("not found".into()))
             }
             fn get_range(&self, _key: &str, _start: u64, _end_inclusive: u64) -> Result<Vec<u8>> {
-                self.check_lock_and_fault()?;
+                self.inject_fault()?;
                 Err(DbError::NotFound("not found".into()))
             }
             fn exists(&self, _key: &str) -> Result<bool> {
-                self.check_lock_and_fault()?;
+                self.inject_fault()?;
                 Ok(false)
             }
             fn delete(&self, _key: &str) -> Result<()> {
                 Ok(())
             }
             fn list(&self, _prefix: &str) -> Result<Vec<String>> {
-                self.check_lock_and_fault()?;
+                self.inject_fault()?;
                 Ok(Vec::new())
             }
         }
 
-        let dir = temp_dir("iceberg_export_precheck_lock_err");
-        let probe_store = Arc::new(ExportPrecheckProbeStore {
-            group_slot: Mutex::new(None),
-            saw_unlocked_catalog_order: AtomicBool::new(false),
+        let dir = temp_dir("iceberg_export_precheck_err_map");
+        let fault_store = Arc::new(ExportPrecheckFaultStore {
             fault_mode: AtomicU8::new(0),
         });
 
         let mut db_cfg = DbConfig::new(dir.join("db"));
-        db_cfg.cold_store = Some(probe_store.clone());
+        db_cfg.cold_store = Some(fault_store.clone());
         let lake_root = dir.join("lake_root");
         fs::create_dir_all(&lake_root).unwrap();
         db_cfg.copy_allowed_dir = Some(lake_root.clone());
@@ -89853,7 +89862,6 @@ mod routed_replication_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(group.status().unwrap().role, RaftRole::Leader);
-        *probe_store.group_slot.lock().unwrap() = Some(group.clone());
 
         let mut replicas = HashMap::new();
         replicas.insert(
@@ -89883,16 +89891,24 @@ mod routed_replication_tests {
             }
         };
 
-        // 1. Bad local export paths must be refused with InvalidArgument BEFORE entering Raft log.
+        // 1. Bad local export paths must be refused with InvalidArgument carrying the exact
+        //    `validate_local_export_path` error text BEFORE entering the Raft log.
         let outside_path = dir.join("outside_allowed").to_string_lossy().replace('\\', "/");
-        for bad_path in ["../escape_tbl", "bad\\backslash", outside_path.as_str()] {
+        for (bad_path, expected_text) in [
+            ("../escape_tbl", "path cannot contain '..' traversal"),
+            (
+                "bad\\backslash",
+                "path cannot contain NUL, backslashes, or control characters",
+            ),
+            (outside_path.as_str(), "is outside allowed export directory"),
+        ] {
             let log_before = group.status().unwrap().log_len;
             let err = group
                 .propose_cmd_local(mk_cmd(bad_path, false), None)
                 .expect_err("bad local export path must be refused before log");
             assert!(
-                matches!(err, DbError::InvalidArgument(_)),
-                "bad local export path `{bad_path}` must return InvalidArgument, got {err:?}"
+                matches!(err, DbError::InvalidArgument(ref m) if m.contains(expected_text)),
+                "bad local export path `{bad_path}` must return InvalidArgument containing `{expected_text}`, got {err:?}"
             );
             assert_eq!(
                 group.status().unwrap().log_len,
@@ -89901,30 +89917,32 @@ mod routed_replication_tests {
             );
         }
 
-        // 2. Io, Corruption, and Codec errors from object-store pre-check must run BEFORE
-        //    `catalog_order` is taken and map to `InvalidArgument` without proposing, so
-        //    `ShardLeaderRouter` never reports "outcome unknown".
+        // 2. Io, Corruption, Codec, Storage, Http, Timeout, and Json errors from the export
+        //    pre-check map to InvalidArgument prefixed with ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX
+        //    without proposing, so ShardLeaderRouter never reports "outcome unknown".
         for (mode, label, needle) in [
             (1u8, "Io", "injected object store io error"),
             (2u8, "Corruption", "injected corrupt object store metadata"),
             (3u8, "Codec", "injected corrupt avro manifest codec"),
+            (4u8, "Storage", "injected s3 bucket HTTP 403/503 storage error"),
+            (5u8, "Http", "injected upstream http 502 error"),
+            (6u8, "Timeout", "injected object store request timeout"),
+            (7u8, "Json", "injected malformed json response"),
         ] {
-            probe_store.fault_mode.store(mode, AtomicOrdering::SeqCst);
-            probe_store
-                .saw_unlocked_catalog_order
-                .store(false, AtomicOrdering::SeqCst);
+            fault_store.fault_mode.store(mode, AtomicOrdering::SeqCst);
             let log_before = group.status().unwrap().log_len;
 
             let local_err = group
                 .propose_cmd_local(mk_cmd("bucket_prefix", true), None)
                 .expect_err("faulting pre-check must fail before log");
             assert!(
-                probe_store.saw_unlocked_catalog_order.load(AtomicOrdering::SeqCst),
-                "{label}: pre-check must observe catalog_order unlocked"
-            );
-            assert!(
-                matches!(local_err, DbError::InvalidArgument(ref m) if m.contains(needle)),
-                "{label}: expected InvalidArgument containing `{needle}`, got {local_err:?}"
+                matches!(
+                    local_err,
+                    DbError::InvalidArgument(ref m)
+                        if m.starts_with(ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX)
+                            && m.contains(needle)
+                ),
+                "{label}: expected prefixed InvalidArgument containing `{needle}`, got {local_err:?}"
             );
             assert_eq!(
                 group.status().unwrap().log_len,
@@ -89941,8 +89959,13 @@ mod routed_replication_tests {
                 )
                 .expect_err("router must receive definite pre-check refusal");
             assert!(
-                matches!(router_err, DbError::InvalidArgument(ref m) if m.contains(needle)),
-                "{label}: router must receive InvalidArgument (never outcome unknown), got {router_err:?}"
+                matches!(
+                    router_err,
+                    DbError::InvalidArgument(ref m)
+                        if m.starts_with(ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX)
+                            && m.contains(needle)
+                ),
+                "{label}: router must receive prefixed InvalidArgument (never outcome unknown), got {router_err:?}"
             );
             assert!(
                 !router_err.to_string().contains(PROPOSE_OUTCOME_UNKNOWN_MSG),
@@ -89955,200 +89978,7 @@ mod routed_replication_tests {
             );
         }
 
-        *probe_store.group_slot.lock().unwrap() = None;
         node.stop();
-        drop(group);
-        drop(db);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_iceberg_export_precheck_auth_no_duplicate_audit_and_non_admin_skips_probe() {
-        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-
-        struct AuthProbeStore {
-            group_slot: Mutex<Option<Arc<ShardRaftGroup>>>,
-            probed: AtomicBool,
-            saw_unlocked_catalog_order: AtomicBool,
-            inner: crate::storage::object_store::InMemoryObjectStore,
-        }
-
-        impl AuthProbeStore {
-            fn record_probe(&self) {
-                self.probed.store(true, AtomicOrdering::SeqCst);
-                if let Some(grp) = self.group_slot.lock().unwrap().as_ref()
-                    && grp.catalog_order.try_write().is_ok()
-                {
-                    self.saw_unlocked_catalog_order
-                        .store(true, AtomicOrdering::SeqCst);
-                }
-            }
-        }
-
-        impl crate::storage::object_store::ObjectStore for AuthProbeStore {
-            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
-                self.inner.put(key, data)
-            }
-            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
-                self.inner.put_if_none_match(key, data)
-            }
-            fn get(&self, key: &str) -> Result<Vec<u8>> {
-                self.record_probe();
-                self.inner.get(key)
-            }
-            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
-                self.record_probe();
-                self.inner.get_range(key, start, end_inclusive)
-            }
-            fn exists(&self, key: &str) -> Result<bool> {
-                self.record_probe();
-                self.inner.exists(key)
-            }
-            fn delete(&self, key: &str) -> Result<()> {
-                self.inner.delete(key)
-            }
-            fn list(&self, prefix: &str) -> Result<Vec<String>> {
-                self.record_probe();
-                self.inner.list(prefix)
-            }
-        }
-
-        let dir = temp_dir("iceberg_export_precheck_auth_audit");
-        let probe_store = Arc::new(AuthProbeStore {
-            group_slot: Mutex::new(None),
-            probed: AtomicBool::new(false),
-            saw_unlocked_catalog_order: AtomicBool::new(false),
-            inner: crate::storage::object_store::InMemoryObjectStore::new(),
-        });
-
-        let mut db_cfg = DbConfig::new(dir.join("db"));
-        db_cfg.api_keys = vec!["sk_export_admin_12345".into()];
-        db_cfg.cold_store = Some(probe_store.clone());
-        let (db, group) = open_single_leader_at_level(&dir, "auth_l3", 3, db_cfg);
-        *probe_store.group_slot.lock().unwrap() = Some(group.clone());
-
-        db.query("CREATE ROLE non_admin_role API_KEY 'sk_export_reader_12345'")
-            .unwrap();
-
-        let count_audit = |action: &str| -> usize {
-            let path = db.audit_logger().path();
-            let text = fs::read_to_string(path).unwrap_or_default();
-            text.lines()
-                .filter(|line| line.contains(&format!(r#""action":"{action}""#)))
-                .count()
-        };
-
-        let mk_cmd = |token: Option<&str>| {
-            let mut body = BTreeMap::new();
-            body.insert("prefix".into(), JsonValue::String("auth_prefix".into()));
-            body.insert("object_store".into(), JsonValue::Bool(true));
-            body.insert("table_name".into(), JsonValue::String("spans".into()));
-            body.insert("query".into(), JsonValue::String("SELECT 1 AS id".into()));
-            MultiRaftCmd::ApplyLocalHttpWrite {
-                fencing_term: 0,
-                method: "POST".into(),
-                path: "/api/v1/iceberg/export".into(),
-                query: String::new(),
-                body_b64: base64_encode(JsonValue::Object(body).to_canonical_string().as_bytes()),
-                headers: BTreeMap::new(),
-                auth_token: token.map(str::to_string),
-                principal: None,
-            }
-        };
-
-        // 1. Valid admin API key: runs export pre-check BEFORE catalog_order and emits exactly 1
-        //    `auth.success` audit record (never 2) and 0 `auth.denied`.
-        let succ_before = count_audit("auth.success");
-        let deny_before = count_audit("auth.denied");
-        probe_store.probed.store(false, AtomicOrdering::SeqCst);
-        probe_store
-            .saw_unlocked_catalog_order
-            .store(false, AtomicOrdering::SeqCst);
-        let res = group
-            .propose_cmd_local(mk_cmd(Some("sk_export_admin_12345")), None)
-            .expect("valid admin export must propose cleanly");
-        assert!(res.is_ok(), "unexpected admin propose result: {res:?}");
-        assert!(
-            probe_store.probed.load(AtomicOrdering::SeqCst),
-            "valid admin must run export pre-check"
-        );
-        assert!(
-            probe_store
-                .saw_unlocked_catalog_order
-                .load(AtomicOrdering::SeqCst),
-            "valid admin export pre-check must run before catalog_order is taken"
-        );
-        assert_eq!(
-            count_audit("auth.success") - succ_before,
-            1,
-            "valid admin export must emit exactly 1 auth.success (not 2)"
-        );
-        assert_eq!(
-            count_audit("auth.denied") - deny_before,
-            0,
-            "valid admin export must emit 0 auth.denied"
-        );
-
-        // 2. Invalid API key and missing API key: must NOT run export pre-check and must emit
-        //    exactly 1 `auth.denied` each (never 2).
-        for (label, tok) in [
-            ("invalid_key", Some("sk_export_wrong_99999")),
-            ("missing_key", None),
-        ] {
-            let deny_before = count_audit("auth.denied");
-            let succ_before = count_audit("auth.success");
-            probe_store.probed.store(false, AtomicOrdering::SeqCst);
-            let err = group
-                .propose_cmd_local(mk_cmd(tok), None)
-                .expect_err("unauthenticated export must fail");
-            assert!(
-                matches!(err, DbError::PermissionDenied(_)),
-                "{label}: expected PermissionDenied, got {err:?}"
-            );
-            assert!(
-                !probe_store.probed.load(AtomicOrdering::SeqCst),
-                "{label}: must NOT run export pre-check"
-            );
-            assert_eq!(
-                count_audit("auth.denied") - deny_before,
-                1,
-                "{label}: must emit exactly 1 auth.denied (not 2)"
-            );
-            assert_eq!(
-                count_audit("auth.success") - succ_before,
-                0,
-                "{label}: must emit 0 auth.success"
-            );
-        }
-
-        // 3. Non-admin API key: must NOT run export pre-check, returns PermissionDenied, and emits
-        //    exactly 1 `auth.success` (from real auth) and 0 `auth.denied`.
-        let succ_before = count_audit("auth.success");
-        let deny_before = count_audit("auth.denied");
-        probe_store.probed.store(false, AtomicOrdering::SeqCst);
-        let err_non_admin = group
-            .propose_cmd_local(mk_cmd(Some("sk_export_reader_12345")), None)
-            .expect_err("non-admin export must be refused");
-        assert!(
-            matches!(err_non_admin, DbError::PermissionDenied(_)),
-            "non-admin export expected PermissionDenied, got {err_non_admin:?}"
-        );
-        assert!(
-            !probe_store.probed.load(AtomicOrdering::SeqCst),
-            "non-admin export must NOT run export pre-check"
-        );
-        assert_eq!(
-            count_audit("auth.success") - succ_before,
-            1,
-            "non-admin export must emit exactly 1 auth.success (not 2)"
-        );
-        assert_eq!(
-            count_audit("auth.denied") - deny_before,
-            0,
-            "non-admin export must emit 0 auth.denied"
-        );
-
-        *probe_store.group_slot.lock().unwrap() = None;
         drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
@@ -90408,8 +90238,13 @@ mod routed_replication_tests {
             .propose_cmd_local(mk_export_cmd(&corrupt_uuid_dir), None)
             .unwrap_err();
         assert!(
-            matches!(err_l3, DbError::InvalidArgument(_)),
-            "level-3 leader must refuse corrupt 00000-<uuid>.metadata.json as InvalidArgument: {err_l3:?}"
+            matches!(
+                err_l3,
+                DbError::InvalidArgument(ref m)
+                    if m.starts_with(ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX)
+                        && m.contains("invalid Iceberg metadata")
+            ),
+            "level-3 leader must refuse corrupt 00000-<uuid>.metadata.json with exact text: {err_l3:?}"
         );
         assert_eq!(group_l3.status().unwrap().log_len, l3_log_before);
         let ok_l2_fresh = group_l2

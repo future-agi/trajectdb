@@ -348,43 +348,6 @@ pub fn authenticate_http_request(
     )
 }
 
-/// Side-effect-free authentication check used by pre-`catalog_order` leader pre-checks so they can
-/// verify whether the caller is an admin without emitting duplicate `auth.success` audit events.
-pub(crate) fn peek_authenticated_principal_for_precheck(
-    db: &TrajectDb,
-    req: &HttpRequest,
-) -> Option<AuthenticatedPrincipal> {
-    let has_forbidden_segment = req.path.split('/').any(|seg| {
-        if seg == "." || seg == ".." {
-            return true;
-        }
-        let decoded = url_decode_path_segment(seg);
-        decoded == "."
-            || decoded == ".."
-            || decoded.bytes().any(|b| b < 0x20 || b == 0x7f)
-    });
-    if !req.path.starts_with('/')
-        || req.path.contains("//")
-        || has_forbidden_segment
-        || req.path.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return None;
-    }
-    if crate::server::http::check_cross_site_request_with_policy(
-        req,
-        db.requires_auth(),
-        false,
-        false,
-        &crate::server::http::HttpSecurityPolicy::default(),
-    )
-    .is_err()
-    {
-        return None;
-    }
-    let supplied_key = extract_supplied_api_key(req, false);
-    db.peek_http_bearer_no_audit(supplied_key.as_deref())
-}
-
 /// Classify the public routes that [`authenticate_http_request_with_policy`] serves as the
 /// unprivileged anonymous principal: `(health_or_metrics_probe, static_ui)`. All of them are
 /// `GET` routes whose handlers never read the request body.
