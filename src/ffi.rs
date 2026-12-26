@@ -589,8 +589,10 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
 
 /// Search the disk-paged `.tivf` (or HNSW fallback) vector index in-process. The response's
 /// `index` (repeated as `index_used`) is `ivf` for the `.tivf` index, or `hnsw` when none is
-/// attached and the in-memory HNSW index answered; `degraded_reason` says why when the answer
-/// did not come from an IVF index in good condition. With `"require_index":"ivf"` the call
+/// attached and the in-memory HNSW index answered; `degraded_reason` is `rows_unreadable` when
+/// candidate hits were hidden because their rows or multimodal records could not be read or
+/// cold/remote storage is not attached, or otherwise says why the answer did not come from an IVF
+/// index in good condition. With `"require_index":"ivf"` the call
 /// returns NULL with an error instead of an HNSW answer.
 ///
 /// # Safety

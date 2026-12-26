@@ -3165,6 +3165,9 @@ mod lww_scope_tests;
 #[cfg(test)]
 mod wan_erasure_race_tests;
 
+#[cfg(test)]
+mod vector_hit_live_tests;
+
 impl AuthLookupCache {
     fn build(
         static_api_keys: &[String],
@@ -16797,6 +16800,8 @@ impl TrajectDb {
         // disjoint `trace_id` stripes while queries execute in parallel!
         // Bracketing with `self.data_generation` strictly inside `in_flight_inserts` guarantees
         // 100% linearizable read-your-own-writes and monotonic query-cache invalidation!
+        #[cfg(test)]
+        vector_hit_live_tests::pause_before_memtable_insert(self);
         let memtable_dup = if let Some(prep_batch) = local_prepared_batch {
             self.span_memtable.insert_prepared_batch_with_epoch(
                 prep_batch,
@@ -33062,16 +33067,30 @@ impl TrajectDb {
 
     pub fn search_vector_text(&self, query_text: &str, k: usize) -> Result<Vec<VectorHit>> {
         self.sync_secondary_indexes();
-        let db = self
-            .inner
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let idx = db
-            .indexes
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let emb = embed_text_sketch(query_text, idx.vector.dim());
-        Ok(idx.vector.search(&emb, k.min(10_000)))
+        let dim = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let idx = db
+                .indexes
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            idx.vector.dim()
+        };
+        let emb = embed_text_sketch(query_text, dim);
+        let (hits, _, _) = self.filter_live_vector_hits(k, None, |ask| {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let idx = db
+                .indexes
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            Ok(idx.vector.search(&emb, ask))
+        })?;
+        Ok(hits)
     }
 
     pub fn search_vector_raw(&self, query_vec: &[f32], k: usize) -> Result<Vec<VectorHit>> {
@@ -33863,7 +33882,7 @@ impl TrajectDb {
                         })
                         .unwrap_or(false);
                     if has_partition {
-                        let (hits, stats) =
+                        let (hits, stats, _) =
                             self.search_vector_hnsw_fallback(query_vec, k, tenant_id)?;
                         return Ok((hits, stats, VectorSearchIndex::Hnsw.as_str()));
                     }
@@ -33874,16 +33893,16 @@ impl TrajectDb {
                     )));
                 }
                 if self.is_ivf_delta_overflowed()? {
-                    let (hits, stats) =
+                    let (hits, stats, _) =
                         self.search_vector_hnsw_fallback(query_vec, k, tenant_id)?;
                     return Ok((hits, stats, VectorSearchIndex::Hnsw.as_str()));
                 }
-                let (hits, stats) =
+                let (hits, stats, _) =
                     self.search_attached_ivf(&index, query_vec, k, nprobe, tenant_id)?;
                 Ok((hits, stats, VectorSearchIndex::Ivf.as_str()))
             }
             None => {
-                let (hits, stats) = self.search_vector_hnsw_fallback(query_vec, k, tenant_id)?;
+                let (hits, stats, _) = self.search_vector_hnsw_fallback(query_vec, k, tenant_id)?;
                 Ok((hits, stats, VectorSearchIndex::Hnsw.as_str()))
             }
         }
@@ -33924,7 +33943,7 @@ impl TrajectDb {
         k: usize,
         nprobe: usize,
         tenant_id: Option<&str>,
-    ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
+    ) -> Result<(Vec<VectorHit>, IvfSearchStats, Option<&'static str>)> {
         let k = k.min(10_000);
         let qctx = self.inner.read().ok().map(|db| {
             crate::query::executor::QueryExecutionContext::new(
@@ -33935,11 +33954,12 @@ impl TrajectDb {
         });
         let (hits, stats) =
             index.search_with_stats_budgeted(query_vec, k, nprobe, tenant_id, qctx.as_ref())?;
-        let mut delta_hits = self.ivf_delta_hits(index, query_vec, k, tenant_id)?;
-        self.attach_span_raw_ids_to_vector_hits(&mut delta_hits);
+        let (delta_hits, _, rows_reason) = self.filter_live_vector_hits(k, tenant_id, |ask| {
+            self.ivf_delta_hits(index, query_vec, ask, tenant_id)
+        })?;
         let mut merged = ivf_delta::merge(hits, delta_hits, k);
         self.attach_span_raw_ids_to_vector_hits(&mut merged);
-        Ok((merged, stats))
+        Ok((merged, stats, rows_reason))
     }
 
     /// Vector search that reports which index answered. With `require_ivf`, it returns
@@ -33972,13 +33992,13 @@ impl TrajectDb {
                             })
                             .unwrap_or(false);
                         if has_partition {
-                            let (hits, stats) =
+                            let (hits, stats, rows_reason) =
                                 self.search_vector_hnsw_fallback(query_vec, k, tenant_id)?;
                             return Ok(Some(VectorSearchOutcome {
                                 hits,
                                 stats,
                                 index: VectorSearchIndex::Hnsw,
-                                degraded_reason: Some(IVF_REASON_NOT_ATTACHED),
+                                degraded_reason: rows_reason.or(Some(IVF_REASON_NOT_ATTACHED)),
                             }));
                         }
                     }
@@ -33992,18 +34012,19 @@ impl TrajectDb {
                     if require_ivf {
                         return Ok(None);
                     }
-                    let (hits, stats) =
+                    let (hits, stats, rows_reason) =
                         self.search_vector_hnsw_fallback(query_vec, k, tenant_id)?;
                     return Ok(Some(VectorSearchOutcome {
                         hits,
                         stats,
                         index: VectorSearchIndex::Hnsw,
-                        degraded_reason: Some(IVF_REASON_NEEDS_REBUILD),
+                        degraded_reason: rows_reason.or(Some(IVF_REASON_NEEDS_REBUILD)),
                     }));
                 }
-                let degraded_reason = index.needs_rebuild().then_some(IVF_REASON_NEEDS_REBUILD);
-                let (hits, stats) =
+                let (hits, stats, rows_reason) =
                     self.search_attached_ivf(&index, query_vec, k, nprobe, tenant_id)?;
+                let degraded_reason = rows_reason
+                    .or_else(|| index.needs_rebuild().then_some(IVF_REASON_NEEDS_REBUILD));
                 Ok(Some(VectorSearchOutcome {
                     hits,
                     stats,
@@ -34013,12 +34034,13 @@ impl TrajectDb {
             }
             None if require_ivf || self.is_stateless_s3() => Ok(None),
             None => {
-                let (hits, stats) = self.search_vector_hnsw_fallback(query_vec, k, tenant_id)?;
+                let (hits, stats, rows_reason) =
+                    self.search_vector_hnsw_fallback(query_vec, k, tenant_id)?;
                 Ok(Some(VectorSearchOutcome {
                     hits,
                     stats,
                     index: VectorSearchIndex::Hnsw,
-                    degraded_reason: Some(unavailable_reason),
+                    degraded_reason: rows_reason.or(Some(unavailable_reason)),
                 }))
             }
         }
@@ -34053,6 +34075,197 @@ impl TrajectDb {
         Ok((ivf, reason))
     }
 
+    /// Check a portion of candidate `(TraceId, SpanId)` hits against live spans and multimodal
+    /// records. On a stateless S3 node rows are fetched via [`Self::get_trace_spans`]; otherwise
+    /// the engine read lock is held only for this portion.
+    fn check_vector_portion_live(
+        &self,
+        pairs: &[(TraceId, SpanId)],
+        tenant_id: Option<&str>,
+    ) -> Result<(Vec<HitCheckOutcome>, bool)> {
+        if pairs.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let outcomes = if self.is_stateless_s3() {
+            let mut unique_traces: Vec<TraceId> = Vec::new();
+            let mut seen_traces: HashSet<TraceId> = HashSet::new();
+            for &(tid, _) in pairs {
+                if seen_traces.insert(tid) {
+                    unique_traces.push(tid);
+                }
+            }
+            let mut trace_rows: HashMap<TraceId, (Vec<Span>, Option<DbError>)> =
+                HashMap::with_capacity(unique_traces.len());
+            for tid in unique_traces {
+                match self.get_trace_spans(&tid) {
+                    Ok(spans) => {
+                        trace_rows.insert(tid, (spans, None));
+                    }
+                    Err(e) => {
+                        trace_rows.insert(tid, (Vec::new(), Some(e)));
+                    }
+                }
+            }
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.resolve_vector_hit_outcomes(pairs, tenant_id, &trace_rows, false)
+        } else {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.check_vector_hits_live(pairs, tenant_id)
+        };
+        let read_failed = outcomes
+            .iter()
+            .any(|o| matches!(o, HitCheckOutcome::Unknown { read_err: Some(_) }));
+        Ok((outcomes, read_failed))
+    }
+
+    /// Filter in-memory vector hits so only hits whose span or multimodal record still lives are
+    /// returned. Never mutates the vector index. Holds the index lock only inside `fetch`, and
+    /// acquires the engine read lock once per portion of still-missing hits.
+    fn filter_live_vector_hits<F>(
+        &self,
+        k: usize,
+        tenant_id: Option<&str>,
+        mut fetch: F,
+    ) -> Result<(Vec<VectorHit>, usize, Option<&'static str>)>
+    where
+        F: FnMut(usize) -> Result<Vec<VectorHit>>,
+    {
+        const MAX_LIVE_VECTOR_ASK: usize = 10_000;
+        let k = k.min(MAX_LIVE_VECTOR_ASK);
+        if k == 0 {
+            return Ok((Vec::new(), 0, None));
+        }
+        let want_t = match tenant_id.map(str::trim) {
+            Some("") => return Ok((Vec::new(), 0, None)),
+            other => other,
+        };
+        let initial_ask = if want_t.is_some() {
+            (k.saturating_mul(8)).clamp(64, MAX_LIVE_VECTOR_ASK)
+        } else {
+            k
+        };
+        let mut ask = initial_ask;
+        let mut cache: HashMap<(TraceId, SpanId), CachedVectorVerdict> = HashMap::new();
+
+        loop {
+            let raw_hits = fetch(ask)?;
+            let returned = raw_hits.len();
+            let mut accepted: Vec<VectorHit> = Vec::with_capacity(k.min(returned));
+            let mut filtered_out = 0usize;
+            let mut non_hidden_seen = 0usize;
+            let mut saw_unknown = false;
+            let mut read_failed = false;
+
+            let mut pos = 0usize;
+            while pos < raw_hits.len()
+                && accepted.len() < k
+                && (want_t.is_none() || non_hidden_seen < initial_ask)
+            {
+                while pos < raw_hits.len()
+                    && accepted.len() < k
+                    && (want_t.is_none() || non_hidden_seen < initial_ask)
+                {
+                    let key = (raw_hits[pos].trace_id, raw_hits[pos].span_id);
+                    let Some(verdict) = cache.get(&key) else {
+                        break;
+                    };
+                    match verdict {
+                        CachedVectorVerdict::Live {
+                            raw_trace_id,
+                            raw_span_id,
+                        } => {
+                            let mut h = raw_hits[pos].clone();
+                            if h.raw_trace_id.is_none() {
+                                h.raw_trace_id = raw_trace_id.clone();
+                            }
+                            if h.raw_span_id.is_none() {
+                                h.raw_span_id = raw_span_id.clone();
+                            }
+                            accepted.push(h);
+                            non_hidden_seen += 1;
+                        }
+                        CachedVectorVerdict::OtherTenant => {
+                            filtered_out += 1;
+                            non_hidden_seen += 1;
+                        }
+                        CachedVectorVerdict::Gone => {}
+                        CachedVectorVerdict::Unknown => {
+                            saw_unknown = true;
+                        }
+                    }
+                    pos += 1;
+                }
+
+                if pos >= raw_hits.len()
+                    || accepted.len() >= k
+                    || (want_t.is_some() && non_hidden_seen >= initial_ask)
+                    || read_failed
+                {
+                    break;
+                }
+
+                let missing = k - accepted.len();
+                let portion_cap = if want_t.is_some() {
+                    missing.min(initial_ask - non_hidden_seen)
+                } else {
+                    missing
+                };
+                let mut portion_pairs: Vec<(TraceId, SpanId)> = Vec::with_capacity(portion_cap);
+                let mut portion_seen: HashSet<(TraceId, SpanId)> = HashSet::with_capacity(portion_cap);
+                let mut scan = pos;
+                while scan < raw_hits.len() && portion_pairs.len() < portion_cap {
+                    let key = (raw_hits[scan].trace_id, raw_hits[scan].span_id);
+                    if !cache.contains_key(&key) && portion_seen.insert(key) {
+                        portion_pairs.push(key);
+                    }
+                    scan += 1;
+                }
+                if portion_pairs.is_empty() {
+                    break;
+                }
+
+                let (outcomes, portion_read_failed) =
+                    self.check_vector_portion_live(&portion_pairs, want_t)?;
+                if portion_read_failed {
+                    read_failed = true;
+                }
+                for (pair, outcome) in portion_pairs.into_iter().zip(outcomes) {
+                    let cached = match outcome {
+                        HitCheckOutcome::LiveSpan(sp) => CachedVectorVerdict::Live {
+                            raw_trace_id: sp.raw_trace_id().map(str::to_string),
+                            raw_span_id: sp.raw_span_id().map(str::to_string),
+                        },
+                        HitCheckOutcome::LiveMultimodal => CachedVectorVerdict::Live {
+                            raw_trace_id: None,
+                            raw_span_id: None,
+                        },
+                        HitCheckOutcome::OtherTenant => CachedVectorVerdict::OtherTenant,
+                        HitCheckOutcome::Gone => CachedVectorVerdict::Gone,
+                        HitCheckOutcome::Unknown { .. } => CachedVectorVerdict::Unknown,
+                    };
+                    cache.insert(pair, cached);
+                }
+            }
+
+            let done = accepted.len() >= k
+                || (want_t.is_some() && non_hidden_seen >= initial_ask)
+                || returned < ask
+                || ask >= MAX_LIVE_VECTOR_ASK
+                || read_failed;
+            if done {
+                let degraded = saw_unknown.then_some(VECTOR_REASON_ROWS_UNREADABLE);
+                return Ok((accepted, filtered_out, degraded));
+            }
+            ask = ask.saturating_mul(8).clamp(64, MAX_LIVE_VECTOR_ASK);
+        }
+    }
+
     /// Answer a vector search from the in-memory HNSW index when no IVF index is attached.
     /// Every answer is counted in `trajectdb_vector_index_fallback_total`.
     fn search_vector_hnsw_fallback(
@@ -34060,7 +34273,7 @@ impl TrajectDb {
         query_vec: &[f32],
         k: usize,
         tenant_id: Option<&str>,
-    ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
+    ) -> Result<(Vec<VectorHit>, IvfSearchStats, Option<&'static str>)> {
         if query_vec.iter().any(|x| !x.is_finite()) {
             return Err(DbError::InvalidArgument(
                 "query vector contains non-finite (NaN/Inf) element".into(),
@@ -34090,81 +34303,28 @@ impl TrajectDb {
         }
         self.vector_index_fallback_total
             .fetch_add(1, Ordering::Relaxed);
-        // Fail-closed on tenant-filtered HNSW fallback: never return unfiltered HNSW
-        // hits when a caller explicitly requested `tenant_id = Some(...)`!
-        if let Some(want_t) = tenant_id {
-            let want_t = want_t.trim();
-            if want_t.is_empty() {
-                return Ok((Vec::new(), IvfSearchStats::default()));
-            }
-            let over_k = (k.saturating_mul(8)).clamp(64, 10_000);
-            let raw_hits = self.search_vector_raw(query_vec, over_k)?;
-            let mut filtered = Vec::with_capacity(k.min(raw_hits.len()));
-            let mut filtered_out = 0usize;
-            const TENANT_KEYS: [&str; 5] = [
-                "project_id",
-                "org_id",
-                "workspace_id",
-                "customer_id",
-                "tenant_id",
-            ];
-            for h in raw_hits {
-                let matches_tenant = match self.get_trace_spans(&h.trace_id) {
-                    Err(_) => false,
-                    Ok(spans) => {
-                        let mut span_has_tenant = false;
-                        let mut span_matches = false;
-                        for sp in spans.iter().filter(|sp| sp.span_id == h.span_id) {
-                            for key in TENANT_KEYS {
-                                if let Some(val) = sp
-                                    .attributes
-                                    .get(key)
-                                    .and_then(crate::model::span::tenant_value)
-                                {
-                                    span_has_tenant = true;
-                                    if val.as_ref() == want_t {
-                                        span_matches = true;
-                                    }
-                                }
-                            }
-                        }
-                        if span_has_tenant {
-                            span_matches
-                        } else {
-                            self.inner
-                                .read()
-                                .ok()
-                                .and_then(|db| {
-                                    db.indexes.read().ok().map(|idx| {
-                                        idx.multimodal_vector_tenants
-                                            .get(&(h.trace_id, h.span_id))
-                                            .is_some_and(|tags| tags.iter().any(|t| t == want_t))
-                                    })
-                                })
-                                .unwrap_or(false)
-                        }
-                    }
-                };
-                if matches_tenant {
-                    filtered.push(h);
-                    if filtered.len() >= k {
-                        break;
-                    }
-                } else {
-                    filtered_out += 1;
-                }
-            }
-            let st = IvfSearchStats {
-                tenant_filtered_out: filtered_out,
-                ..Default::default()
-            };
-            self.attach_span_raw_ids_to_vector_hits(&mut filtered);
-            Ok((filtered, st))
-        } else {
-            let mut hits = self.search_vector_raw(query_vec, k)?;
-            self.attach_span_raw_ids_to_vector_hits(&mut hits);
-            Ok((hits, IvfSearchStats::default()))
+        if let Some(want_t) = tenant_id
+            && want_t.trim().is_empty()
+        {
+            return Ok((Vec::new(), IvfSearchStats::default(), None));
         }
+        let (hits, filtered_out, degraded_reason) =
+            self.filter_live_vector_hits(k, tenant_id, |ask| {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let idx = db
+                    .indexes
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                Ok(idx.search_hnsw_for_dim(query_vec, ask))
+            })?;
+        let st = IvfSearchStats {
+            tenant_filtered_out: filtered_out,
+            ..Default::default()
+        };
+        Ok((hits, st, degraded_reason))
     }
 
     /// Exact hits, best first and at most `k`, for live spans whose current vector the attached
@@ -34244,7 +34404,10 @@ impl TrajectDb {
                 )?;
                 let mut out = Vec::with_capacity(results.len());
                 for ((hits, stats), &(q_vec, tenant_id)) in results.into_iter().zip(queries) {
-                    let delta_hits = self.ivf_delta_hits(&index, q_vec, k_clamped, tenant_id)?;
+                    let (delta_hits, _, _) =
+                        self.filter_live_vector_hits(k_clamped, tenant_id, |ask| {
+                            self.ivf_delta_hits(&index, q_vec, ask, tenant_id)
+                        })?;
                     out.push((ivf_delta::merge(hits, delta_hits, k_clamped), stats));
                 }
                 Ok(out)
@@ -34412,51 +34575,76 @@ impl TrajectDb {
 
         let mut ranked: Vec<_> = fused.into_iter().collect();
         ranked.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
-        ranked.truncate(limit);
 
-        let mut out = Vec::with_capacity(ranked.len());
-        for ((tid, sid), (rrf_score, bm25_rank, vector_rank, vector_similarity)) in ranked {
-            let (preview, raw_trace_id, raw_span_id) = if let Some(mut s) =
-                load_trace_spans_inner(&db, &tid)?
-                    .into_iter()
-                    .find(|s| s.span_id == sid)
+        let mut out = Vec::with_capacity(limit.min(ranked.len()));
+        let mut pos = 0usize;
+        while out.len() < limit && pos < ranked.len() {
+            let missing = limit - out.len();
+            let end = (pos + missing).min(ranked.len());
+            let slice = &ranked[pos..end];
+            let pairs: Vec<(TraceId, SpanId)> = slice.iter().map(|&(pair, _)| pair).collect();
+            let verdicts = db.check_vector_hits_live(&pairs, None);
+            for (
+                &((tid, sid), (rrf_score, bm25_rank, vector_rank, vector_similarity)),
+                verdict,
+            ) in slice.iter().zip(verdicts)
             {
-                hydrate_span_inner(&mut s, &db.merkle)?;
-                let raw_tid = s.raw_trace_id().map(str::to_string);
-                let raw_sid = s.raw_span_id().map(str::to_string);
-                let snippet = if !s.status_message.is_empty() {
-                    s.status_message.clone()
-                } else if !s.output_text.is_empty() {
-                    s.output_text.clone()
-                } else if !s.tool_result.is_empty() {
-                    s.tool_result.clone()
-                } else {
-                    s.name.clone()
-                };
-                (
-                    format!(
-                        "[{} {}] {}",
-                        s.kind.as_str(),
-                        s.tool_name,
-                        snippet.chars().take(120).collect::<String>()
-                    ),
-                    raw_tid,
-                    raw_sid,
-                )
-            } else {
-                (String::new(), None, None)
-            };
-            out.push(HybridSearchHit {
-                trace_id: tid,
-                span_id: sid,
-                raw_trace_id,
-                raw_span_id,
-                rrf_score,
-                bm25_rank,
-                vector_rank,
-                vector_similarity,
-                span_preview: preview,
-            });
+                match verdict {
+                    HitCheckOutcome::LiveSpan(mut s) => {
+                        hydrate_span_inner(&mut s, &db.merkle)?;
+                        let raw_trace_id = s.raw_trace_id().map(str::to_string);
+                        let raw_span_id = s.raw_span_id().map(str::to_string);
+                        let snippet = if !s.status_message.is_empty() {
+                            s.status_message.clone()
+                        } else if !s.output_text.is_empty() {
+                            s.output_text.clone()
+                        } else if !s.tool_result.is_empty() {
+                            s.tool_result.clone()
+                        } else {
+                            s.name.clone()
+                        };
+                        let preview = format!(
+                            "[{} {}] {}",
+                            s.kind.as_str(),
+                            s.tool_name,
+                            snippet.chars().take(120).collect::<String>()
+                        );
+                        out.push(HybridSearchHit {
+                            trace_id: tid,
+                            span_id: sid,
+                            raw_trace_id,
+                            raw_span_id,
+                            rrf_score,
+                            bm25_rank,
+                            vector_rank,
+                            vector_similarity,
+                            span_preview: preview,
+                        });
+                    }
+                    HitCheckOutcome::LiveMultimodal => {
+                        out.push(HybridSearchHit {
+                            trace_id: tid,
+                            span_id: sid,
+                            raw_trace_id: None,
+                            raw_span_id: None,
+                            rrf_score,
+                            bm25_rank,
+                            vector_rank,
+                            vector_similarity,
+                            span_preview: String::new(),
+                        });
+                    }
+                    HitCheckOutcome::Gone | HitCheckOutcome::OtherTenant => {}
+                    HitCheckOutcome::Unknown { read_err: Some(e) } => {
+                        return Err(e);
+                    }
+                    HitCheckOutcome::Unknown { read_err: None } => {}
+                }
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            pos = end;
         }
         Ok(out)
     }
@@ -47394,10 +47582,12 @@ pub struct VectorSearchOutcome {
     pub stats: IvfSearchStats,
     /// The index that produced `hits`.
     pub index: VectorSearchIndex,
-    /// Set when the answer did not come from an IVF index in good condition:
-    /// `ivf_not_attached`, `ivf_remote_detached_after_exclusions`,
-    /// `ivf_dropped_after_corruption` with `index == Hnsw`,
-    /// and `ivf_needs_rebuild` with `index == Ivf`.
+    /// Set when the answer is degraded: `rows_unreadable` when one or more candidate hits were
+    /// hidden because their rows or multimodal records could not be read or cold/remote storage is
+    /// not attached (replacing any other reason); otherwise `ivf_not_attached`,
+    /// `ivf_remote_detached_after_exclusions`, or `ivf_dropped_after_corruption` with
+    /// `index == Hnsw`, or `ivf_needs_rebuild` with `index == Ivf` (or HNSW fallback past the
+    /// delta cap).
     pub degraded_reason: Option<&'static str>,
 }
 
@@ -47410,6 +47600,9 @@ const IVF_REASON_REMOTE_DETACHED: &str = "ivf_remote_detached_after_exclusions";
 const IVF_REASON_CORRUPT: &str = "ivf_dropped_after_corruption";
 /// The attached local IVF index masks a larger share of its vectors than the rebuild threshold.
 const IVF_REASON_NEEDS_REBUILD: &str = "ivf_needs_rebuild";
+/// One or more candidate hits were hidden because their rows or multimodal records could not be
+/// read or cold/remote storage is not attached.
+const VECTOR_REASON_ROWS_UNREADABLE: &str = "rows_unreadable";
 
 /// Why the IVF index of a data directory was dropped, so vector search can report why it
 /// answers from HNSW. Building or attaching an IVF index on that directory clears the entry.
@@ -51728,6 +51921,352 @@ pub(crate) fn load_trace_spans_inner(db: &DbInner, trace_id: &TraceId) -> Result
         .collect();
     out.sort_by_key(|a| (a.start_ns, a.step_index));
     Ok(out)
+}
+
+const VECTOR_TENANT_KEYS: [&str; 5] = [
+    "project_id",
+    "org_id",
+    "workspace_id",
+    "customer_id",
+    "tenant_id",
+];
+
+enum HitCheckOutcome {
+    LiveSpan(Box<Span>),
+    LiveMultimodal,
+    OtherTenant,
+    Gone,
+    Unknown { read_err: Option<DbError> },
+}
+
+#[derive(Clone)]
+enum CachedVectorVerdict {
+    Live {
+        raw_trace_id: Option<String>,
+        raw_span_id: Option<String>,
+    },
+    OtherTenant,
+    Gone,
+    Unknown,
+}
+
+impl DbInner {
+    /// Verify whether each candidate `(TraceId, SpanId)` hit from an in-memory vector or hybrid
+    /// index still has a live span row or multimodal record. Reads each unique trace once using
+    /// `read_trace_spans_for_proof`, merges versions and delete markers like
+    /// `load_trace_spans_inner`, notes failed reads and continues, and batches multimodal record
+    /// lookups into a single `eval_lsm.multimodal_records_for_traces` call.
+    fn check_vector_hits_live(
+        &self,
+        pairs: &[(TraceId, SpanId)],
+        tenant_id: Option<&str>,
+    ) -> Vec<HitCheckOutcome> {
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        if tenant_id.is_some_and(|t| t.trim().is_empty()) {
+            return (0..pairs.len())
+                .map(|_| HitCheckOutcome::OtherTenant)
+                .collect();
+        }
+
+        let mut unique_traces: Vec<TraceId> = Vec::new();
+        let mut seen_traces: HashSet<TraceId> = HashSet::new();
+        for &(tid, _) in pairs {
+            if seen_traces.insert(tid) {
+                unique_traces.push(tid);
+            }
+        }
+
+        let tomb_kr = self.config.resolved_key_ring();
+        let tomb_snap = self.active_lww_tombstone_snapshot();
+        let mut trace_rows: HashMap<TraceId, (Vec<Span>, Option<DbError>)> =
+            HashMap::with_capacity(unique_traces.len());
+        for tid in unique_traces {
+            let mut map: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
+            let mut rank = 0u128;
+            let mut consider = |sp: Span| {
+                rank += 1;
+                let key = sp.lww_key();
+                let in_ver = span_lww_version(&sp);
+                let in_del = span_is_deleted(&sp);
+                match map.get_mut(&key) {
+                    Some(merger) => {
+                        merger.push(in_ver, in_del, rank, sp);
+                    }
+                    None => {
+                        map.insert(
+                            key,
+                            crate::model::span::SpanLwwMerger::new(in_ver, in_del, rank, sp),
+                        );
+                    }
+                }
+            };
+            let mut trace_err: Option<DbError> = None;
+            for seg in &self.columnar.segments {
+                match seg.read_trace_spans_for_proof(&tid) {
+                    Ok(spans) => {
+                        for sp in spans {
+                            consider(sp);
+                        }
+                    }
+                    Err(e) => {
+                        if trace_err.is_none() {
+                            trace_err = Some(e);
+                        }
+                    }
+                }
+            }
+            for sp in self.span_memtable.spans_for_trace(&tid) {
+                consider((*sp).clone());
+            }
+            let live_spans = if map.is_empty() {
+                Vec::new()
+            } else {
+                match tomb_snap.lookup_many(map.keys(), tomb_kr.as_ref()) {
+                    Ok(tombs) => {
+                        let mut out: Vec<Span> = map
+                            .into_iter()
+                            .filter_map(|(k, mut merger)| {
+                                if let Some(&tv) = tombs.get(&k) {
+                                    merger.push(tv, true, u128::MAX, Span::default());
+                                }
+                                let (ver, del, _, sp) = merger.finalize();
+                                if !del && tombs.get(&k).is_none_or(|&tv| ver > tv) {
+                                    Some(sp)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        out.sort_by_key(|a| (a.start_ns, a.step_index));
+                        out
+                    }
+                    Err(e) => {
+                        if trace_err.is_none() {
+                            trace_err = Some(e);
+                        }
+                        Vec::new()
+                    }
+                }
+            };
+            trace_rows.insert(tid, (live_spans, trace_err));
+        }
+
+        self.resolve_vector_hit_outcomes(pairs, tenant_id, &trace_rows, true)
+    }
+
+    fn resolve_vector_hit_outcomes(
+        &self,
+        pairs: &[(TraceId, SpanId)],
+        tenant_id: Option<&str>,
+        trace_rows: &HashMap<TraceId, (Vec<Span>, Option<DbError>)>,
+        include_pending_cold: bool,
+    ) -> Vec<HitCheckOutcome> {
+        let want_t = tenant_id.map(str::trim);
+        if want_t == Some("") {
+            return (0..pairs.len())
+                .map(|_| HitCheckOutcome::OtherTenant)
+                .collect();
+        }
+        let has_pending_store = (include_pending_cold && self.columnar.has_pending_cold())
+            || self.eval_lsm.has_pending_remote_ssts();
+
+        let mut results: Vec<Option<HitCheckOutcome>> = (0..pairs.len()).map(|_| None).collect();
+        let mut unresolved_no_span: Vec<usize> = Vec::new();
+        let mut unresolved_untenanted_span: Vec<(usize, Span)> = Vec::new();
+
+        for (i, &(tid, sid)) in pairs.iter().enumerate() {
+            let spans = &trace_rows[&tid].0;
+            if let Some(wt) = want_t {
+                let mut first_span: Option<&Span> = None;
+                let mut span_has_tenant = false;
+                let mut matched_span: Option<&Span> = None;
+                for sp in spans.iter().filter(|sp| sp.span_id == sid) {
+                    if first_span.is_none() {
+                        first_span = Some(sp);
+                    }
+                    for key in VECTOR_TENANT_KEYS {
+                        if let Some(val) = sp
+                            .attributes
+                            .get(key)
+                            .and_then(crate::model::span::tenant_value)
+                        {
+                            span_has_tenant = true;
+                            if val.as_ref() == wt && matched_span.is_none() {
+                                matched_span = Some(sp);
+                            }
+                        }
+                    }
+                }
+                if let Some(first) = first_span {
+                    if span_has_tenant {
+                        if let Some(sp) = matched_span {
+                            results[i] = Some(HitCheckOutcome::LiveSpan(Box::new(sp.clone())));
+                        } else {
+                            results[i] = Some(HitCheckOutcome::OtherTenant);
+                        }
+                    } else {
+                        unresolved_untenanted_span.push((i, first.clone()));
+                    }
+                } else {
+                    unresolved_no_span.push(i);
+                }
+            } else if let Some(sp) = spans.iter().find(|sp| sp.span_id == sid) {
+                results[i] = Some(HitCheckOutcome::LiveSpan(Box::new(sp.clone())));
+            } else {
+                unresolved_no_span.push(i);
+            }
+        }
+
+        let mut need_mm_check: Vec<(usize, Option<Span>)> = Vec::new();
+        let mut synth_ids_current = true;
+        if !unresolved_no_span.is_empty() || !unresolved_untenanted_span.is_empty() {
+            let idx_guard = self.indexes.read();
+            if let Ok(idx) = &idx_guard {
+                synth_ids_current = idx.multimodal_synth_ids_current;
+            }
+            if let Some(wt) = want_t {
+                for (i, sp) in unresolved_untenanted_span {
+                    let names_want = idx_guard.as_ref().ok().is_some_and(|idx| {
+                        idx.multimodal_vector_tenants
+                            .get(&pairs[i])
+                            .is_some_and(|tags| tags.iter().any(|t| t == wt))
+                    });
+                    if names_want {
+                        need_mm_check.push((i, Some(sp)));
+                    } else {
+                        results[i] = Some(HitCheckOutcome::OtherTenant);
+                    }
+                }
+                for i in unresolved_no_span {
+                    let mm_entry = idx_guard
+                        .as_ref()
+                        .ok()
+                        .and_then(|idx| idx.multimodal_vector_tenants.get(&pairs[i]));
+                    match mm_entry {
+                        Some(tags) if tags.iter().any(|t| t == wt) => {
+                            need_mm_check.push((i, None));
+                        }
+                        Some(_) => {
+                            let tid = pairs[i].0;
+                            if let Some(ref e) = trace_rows[&tid].1 {
+                                results[i] = Some(HitCheckOutcome::Unknown {
+                                    read_err: Some(e.clone_class()),
+                                });
+                            } else {
+                                results[i] = Some(HitCheckOutcome::OtherTenant);
+                            }
+                        }
+                        None => {
+                            let tid = pairs[i].0;
+                            if let Some(ref e) = trace_rows[&tid].1 {
+                                results[i] = Some(HitCheckOutcome::Unknown {
+                                    read_err: Some(e.clone_class()),
+                                });
+                            } else if has_pending_store {
+                                results[i] = Some(HitCheckOutcome::Unknown { read_err: None });
+                            } else {
+                                results[i] = Some(HitCheckOutcome::Gone);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for i in unresolved_no_span {
+                    need_mm_check.push((i, None));
+                }
+            }
+            drop(idx_guard);
+        }
+
+        if !need_mm_check.is_empty() {
+            let mm_traces: HashSet<TraceId> =
+                need_mm_check.iter().map(|&(i, _)| pairs[i].0).collect();
+            match self.eval_lsm.multimodal_records_for_traces(&mm_traces) {
+                Ok((media, actions, voices, chunks)) => {
+                    let mut mm_live_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+                    let mut mm_spanless_traces: HashSet<TraceId> = HashSet::new();
+                    for a in media {
+                        if let Some(sid) = a.span_id {
+                            mm_live_ids.insert((a.trace_id, sid));
+                        } else {
+                            mm_spanless_traces.insert(a.trace_id);
+                        }
+                        mm_live_ids.insert((
+                            a.trace_id,
+                            synthetic_multimodal_span_id("media", &a.asset_id),
+                        ));
+                    }
+                    for act in actions {
+                        if let Some(sid) = act.span_id {
+                            mm_live_ids.insert((act.trace_id, sid));
+                        } else {
+                            mm_spanless_traces.insert(act.trace_id);
+                        }
+                        mm_live_ids.insert((
+                            act.trace_id,
+                            synthetic_multimodal_span_id("action", &act.action_id),
+                        ));
+                    }
+                    for vt in voices {
+                        if let Some(sid) = vt.span_id {
+                            mm_live_ids.insert((vt.trace_id, sid));
+                        } else {
+                            mm_spanless_traces.insert(vt.trace_id);
+                        }
+                        mm_live_ids.insert((
+                            vt.trace_id,
+                            synthetic_multimodal_span_id("voice", &vt.turn_id),
+                        ));
+                    }
+                    for (tid, track_id, chunk) in chunks {
+                        mm_live_ids.insert((
+                            tid,
+                            synthetic_multimodal_span_id(
+                                "chunk",
+                                &format!("{track_id}:{}", chunk.chunk_index),
+                            ),
+                        ));
+                        mm_spanless_traces.insert(tid);
+                    }
+                    for (i, maybe_untenanted_span) in need_mm_check {
+                        let (tid, sid) = pairs[i];
+                        let live_mm = mm_live_ids.contains(&(tid, sid))
+                            || (maybe_untenanted_span.is_none()
+                                && !synth_ids_current
+                                && mm_spanless_traces.contains(&tid));
+                        if live_mm {
+                            results[i] = Some(match maybe_untenanted_span {
+                                Some(sp) => HitCheckOutcome::LiveSpan(Box::new(sp)),
+                                None => HitCheckOutcome::LiveMultimodal,
+                            });
+                        } else if let Some(ref e) = trace_rows[&tid].1 {
+                            results[i] = Some(HitCheckOutcome::Unknown {
+                                read_err: Some(e.clone_class()),
+                            });
+                        } else if has_pending_store {
+                            results[i] = Some(HitCheckOutcome::Unknown { read_err: None });
+                        } else {
+                            results[i] = Some(HitCheckOutcome::Gone);
+                        }
+                    }
+                }
+                Err(e) => {
+                    for (i, _) in need_mm_check {
+                        results[i] = Some(HitCheckOutcome::Unknown {
+                            read_err: Some(e.clone_class()),
+                        });
+                    }
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or(HitCheckOutcome::Gone))
+            .collect()
+    }
 }
 
 pub(crate) fn check_contamination_on_views_inner(
