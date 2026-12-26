@@ -1378,6 +1378,27 @@ struct GeoRegistryInner {
     key_ring: Option<KeyRing>,
 }
 
+fn normalize_geo_policy_map(
+    policies: Vec<GeoResidencyPolicy>,
+) -> Result<BTreeMap<String, GeoResidencyPolicy>> {
+    let mut next_policies = BTreeMap::new();
+    for mut policy in policies {
+        policy.tenant_id = validate_tenant_id(&policy.tenant_id)?;
+        policy.mode = policy.mode.normalize()?;
+        if policy.policy_version == 0 {
+            policy.policy_version = 1;
+        }
+        if next_policies.contains_key(&policy.tenant_id) {
+            return Err(DbError::Corruption(format!(
+                "duplicate geo-residency policy for tenant '{}'",
+                policy.tenant_id
+            )));
+        }
+        next_policies.insert(policy.tenant_id.clone(), policy);
+    }
+    Ok(next_policies)
+}
+
 fn serialize_geo_registry_with_eviction(
     state: &mut GeoRegistryInner,
     violations_blocked: u64,
@@ -1714,6 +1735,66 @@ impl GeoResidencyRegistry {
         *g = staged;
         self.policy_gen.fetch_add(1, AtomicOrdering::Release);
         Ok(true)
+    }
+
+    /// Atomically replace the full set of tenant geo-residency policies, preserving
+    /// `default_deny_unregistered`, violation audit chain continuity, and counters.
+    /// Validates and persists `TGEO01` BEFORE mutating in-memory state.
+    pub fn replace_policies(&self, policies: Vec<GeoResidencyPolicy>) -> Result<()> {
+        let next_policies = normalize_geo_policy_map(policies)?;
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut staged = g.clone();
+        staged.policies = next_policies;
+        if let Some(ref path) = self.catalog_path {
+            let sealed = serialize_geo_registry_with_eviction(
+                &mut staged,
+                self.violations_blocked.load(AtomicOrdering::Relaxed),
+            )?;
+            atomic_write_file_0600(path, &sealed)?;
+        }
+        *g = staged;
+        self.policy_gen.fetch_add(1, AtomicOrdering::Release);
+        Ok(())
+    }
+
+    /// Atomically replace the full set of tenant geo-residency policies, optionally attaching
+    /// a durable `TGEO01` path and KMS [`KeyRing`] when transitioning from an in-memory registry
+    /// to a disk-backed catalog in one atomic write. Preserves `default_deny_unregistered`,
+    /// violation audit chain continuity, and counters, and fails closed without mutating
+    /// in-memory state if validation or disk persistence fails.
+    pub(crate) fn replace_policies_persisting(
+        &mut self,
+        policies: Vec<GeoResidencyPolicy>,
+        attach_disk: Option<(PathBuf, Option<KeyRing>)>,
+    ) -> Result<()> {
+        let next_policies = normalize_geo_policy_map(policies)?;
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut staged = g.clone();
+        staged.policies = next_policies;
+        if let Some(ref path) = self.catalog_path {
+            let sealed = serialize_geo_registry_with_eviction(
+                &mut staged,
+                self.violations_blocked.load(AtomicOrdering::Relaxed),
+            )?;
+            atomic_write_file_0600(path, &sealed)?;
+        } else if let Some((path, key_ring)) = attach_disk {
+            staged.key_ring = key_ring;
+            let sealed = serialize_geo_registry_with_eviction(
+                &mut staged,
+                self.violations_blocked.load(AtomicOrdering::Relaxed),
+            )?;
+            atomic_write_file_0600(&path, &sealed)?;
+            self.catalog_path = Some(path);
+        }
+        *g = staged;
+        self.policy_gen.fetch_add(1, AtomicOrdering::Release);
+        Ok(())
     }
 
     /// Lookup a tenant's registered geo-residency policy (canonical case-insensitive lookup).

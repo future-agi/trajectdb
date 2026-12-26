@@ -5026,6 +5026,37 @@ fn decode_lww_tombstones_json(v: &JsonValue, what: &str) -> Result<Vec<(SpanLwwK
     Ok(out)
 }
 
+fn encode_geo_residency_policies_json(
+    policies: &[crate::cluster::geo_replication::GeoResidencyPolicy],
+) -> JsonValue {
+    JsonValue::Array(policies.iter().map(|p| p.to_json()).collect())
+}
+
+fn decode_geo_residency_policies_json(
+    v: &JsonValue,
+    what: &str,
+) -> Result<Option<Vec<crate::cluster::geo_replication::GeoResidencyPolicy>>> {
+    let Some(raw) = v.get("geo_residency_policies") else {
+        return Ok(None);
+    };
+    let arr = raw.as_array().ok_or_else(|| {
+        DbError::Corruption(format!("{what} field 'geo_residency_policies' is not an array"))
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
+    for item in arr {
+        let policy = crate::cluster::geo_replication::GeoResidencyPolicy::from_json(item)?;
+        if !seen.insert(policy.tenant_id.clone()) {
+            return Err(DbError::Corruption(format!(
+                "{what} carries duplicate geo-residency policy for tenant '{}'",
+                policy.tenant_id
+            )));
+        }
+        out.push(policy);
+    }
+    Ok(Some(out))
+}
+
 struct ShardSnapshotPayload {
     /// Payload format version. A payload without the marker decodes as `1`.
     snapshot_format_version: u32,
@@ -5042,6 +5073,10 @@ struct ShardSnapshotPayload {
     mv_catalog_json: Option<String>,
     dictionaries_json: Option<String>,
     lww_tombstones: Vec<(SpanLwwKey, u64)>,
+    /// Authoritative geo-residency policy set at `applied_index`. `None` indicates an older
+    /// snapshot that omitted this field (leave local policies untouched); `Some(vec![])` indicates
+    /// the leader held zero policies so followers clear stale policies.
+    geo_residency_policies: Option<Vec<crate::cluster::geo_replication::GeoResidencyPolicy>>,
 }
 
 /// Whether a Multi-Raft snapshot at `apply_level` with `active_features` encodes and decodes
@@ -5166,6 +5201,12 @@ impl ShardSnapshotPayload {
             m.insert(
                 "lww_tombstones".into(),
                 encode_lww_tombstones_json(&self.lww_tombstones),
+            );
+        }
+        if let Some(ref policies) = self.geo_residency_policies {
+            m.insert(
+                "geo_residency_policies".into(),
+                encode_geo_residency_policies_json(policies),
             );
         }
         let effective_level =
@@ -5306,6 +5347,8 @@ impl ShardSnapshotPayload {
             .and_then(|x| x.as_str())
             .map(|s| s.to_string());
         let lww_tombstones = decode_lww_tombstones_json(&v, "multi-raft snapshot")?;
+        let geo_residency_policies =
+            decode_geo_residency_policies_json(&v, "multi-raft snapshot")?;
         Ok((
             Self {
                 snapshot_format_version,
@@ -5322,6 +5365,7 @@ impl ShardSnapshotPayload {
                 mv_catalog_json,
                 dictionaries_json,
                 lww_tombstones,
+                geo_residency_policies,
             },
             apply_level,
             use_internal_floats,
@@ -5445,6 +5489,11 @@ struct SnapshotStreamChunk {
     /// Durable LWW span tombstone watermarks `(key, deleted_version)` carried by level-2+
     /// snapshots so catch-up replicas converge on the exact durable tombstone store.
     lww_tombstones: Vec<(SpanLwwKey, u64)>,
+    /// Authoritative geo-residency policy set (or one bounded ~1 MiB batch of it) at
+    /// `applied_index`. `None` on chunks that do not carry geo-residency policies and on snapshots
+    /// from earlier builds (which leave follower policies untouched); `Some(vec![])` carries an
+    /// authoritative empty set so followers clear stale policies. Earlier builds ignore this key.
+    geo_residency_policies: Option<Vec<crate::cluster::geo_replication::GeoResidencyPolicy>>,
 }
 
 /// MV catalog and dictionary state split into a definitions document and bounded parts,
@@ -5516,6 +5565,7 @@ struct StreamCatalogImport {
     dict: Option<crate::storage::dictionaries::DictStateImport>,
     table_id_remap: HashMap<String, String>,
     dict_json_installed: bool,
+    geo_residency_policies: Option<Vec<crate::cluster::geo_replication::GeoResidencyPolicy>>,
 }
 
 impl SnapshotStreamChunk {
@@ -5529,6 +5579,7 @@ impl SnapshotStreamChunk {
             || self.mv_catalog_json.is_some()
             || self.dictionaries_json.is_some()
             || self.catalog_part.is_some()
+            || self.geo_residency_policies.is_some()
     }
 
     /// Encode the chunk without an apply level, as builds that predate apply levels wrote it.
@@ -5673,6 +5724,12 @@ impl SnapshotStreamChunk {
             m.insert(
                 "lww_tombstones".into(),
                 encode_lww_tombstones_json(&self.lww_tombstones),
+            );
+        }
+        if let Some(ref policies) = self.geo_residency_policies {
+            m.insert(
+                "geo_residency_policies".into(),
+                encode_geo_residency_policies_json(policies),
             );
         }
         let root = JsonValue::Object(m);
@@ -5922,6 +5979,8 @@ impl SnapshotStreamChunk {
             })
             .unwrap_or_default();
         let lww_tombstones = decode_lww_tombstones_json(&v, "stream snapshot chunk")?;
+        let geo_residency_policies =
+            decode_geo_residency_policies_json(&v, "stream snapshot chunk")?;
         let chunk = Self {
             snapshot_format_version,
             shard_id,
@@ -5942,6 +6001,7 @@ impl SnapshotStreamChunk {
             active_features,
             catalog_part,
             lww_tombstones,
+            geo_residency_policies,
         };
         Ok(Some((chunk, stamped_level)))
     }
@@ -6046,6 +6106,7 @@ fn legacy_catalog_chunks_from_parts(
             active_features: template.active_features.clone(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let raw = chunk.to_raw_json_at_level(template_apply_level);
         if raw.len() > max_raw_bytes {
@@ -12172,11 +12233,18 @@ impl ShardRaftGroup {
             import.dict_json_installed = true;
             self.db.bump_data_generation();
         }
+        if let Some(ref policies) = part.geo_residency_policies {
+            import
+                .geo_residency_policies
+                .get_or_insert_with(Vec::new)
+                .extend(policies.iter().cloned());
+        }
         Ok(())
     }
 
-    /// Install the MV catalog, then the dictionaries, rebuilt from stream parts. Each replaces
-    /// the whole local state, as a single-chunk import does, also when it holds nothing.
+    /// Install the MV catalog, then the dictionaries, rebuilt from stream parts, and replace
+    /// geo-residency policies if the stream carried them. Each replaces the whole local state,
+    /// as a single-chunk import does, also when it holds nothing.
     fn finish_stream_snapshot_catalog(&self, import: StreamCatalogImport) -> Result<()> {
         if let Some(mv) = import.mv {
             self.db.mv_catalog().finish_state_import(mv)?;
@@ -12187,6 +12255,9 @@ impl ShardRaftGroup {
                 .dictionaries()
                 .finish_state_import_with_id_remap(dict, &import.table_id_remap)?;
             self.db.bump_data_generation();
+        }
+        if let Some(policies) = import.geo_residency_policies {
+            self.db.apply_snapshot_geo_residency_policies(policies)?;
         }
         Ok(())
     }
@@ -12415,6 +12486,10 @@ impl ShardRaftGroup {
                 .dictionaries()
                 .import_state_bytes_with_id_remap(dict_json.as_bytes(), &table_id_remap)?;
             self.db.bump_data_generation();
+        }
+        if let Some(ref policies) = snap.geo_residency_policies {
+            self.db
+                .apply_snapshot_geo_residency_policies(policies.clone())?;
         }
         Ok(SnapshotInstallOwnership {
             traces: snap_all_traces,
@@ -30133,6 +30208,7 @@ where
                     active_features: tmpl.active_features.clone(),
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 },
                 tmpl.apply_level,
             )
@@ -30892,6 +30968,36 @@ fn stream_custom_table_snapshot_section(
     }
 }
 
+/// Split authoritative geo-residency policies into batches of about `target_raw_bytes`
+/// canonical JSON bytes each (a single policy larger than the target travels alone).
+/// Always invokes `emit` at least once—passing `Vec::new()` when `policies` is empty—so
+/// upgraded receivers distinguish an authoritative empty policy set (`Some(vec![])`, e.g.
+/// after `DROP GEO RESIDENCY POLICY`) from an older snapshot that omitted the field (`None`).
+fn emit_geo_residency_policy_chunks(
+    policies: Vec<crate::cluster::geo_replication::GeoResidencyPolicy>,
+    target_raw_bytes: usize,
+    mut emit: impl FnMut(Vec<crate::cluster::geo_replication::GeoResidencyPolicy>) -> Result<()>,
+) -> Result<()> {
+    if policies.is_empty() {
+        return emit(Vec::new());
+    }
+    let mut batch: Vec<crate::cluster::geo_replication::GeoResidencyPolicy> = Vec::new();
+    let mut batch_bytes = 0usize;
+    for policy in policies {
+        let pol_bytes = policy.to_json().to_canonical_string().len().saturating_add(1);
+        if !batch.is_empty() && batch_bytes.saturating_add(pol_bytes) > target_raw_bytes {
+            emit(std::mem::take(&mut batch))?;
+            batch_bytes = 0;
+        }
+        batch_bytes = batch_bytes.saturating_add(pol_bytes);
+        batch.push(policy);
+    }
+    if !batch.is_empty() {
+        emit(batch)?;
+    }
+    Ok(())
+}
+
 /// Export all `EvalScore` records in `db` whose `trace_id` belongs to `owned_traces`
 /// so per-shard Multi-Raft snapshots replicate ONLY this shard's scores!
 #[allow(clippy::too_many_arguments)]
@@ -30953,6 +31059,7 @@ fn compact_snapshot_io(
         snapshot_apply_level,
         active_features,
         durable_tombstone_snapshot,
+        geo_residency_policies,
         expected_pin_rows,
     ) = {
         let _apply_guard = apply_lock
@@ -31007,6 +31114,7 @@ fn compact_snapshot_io(
             } else {
                 None
             };
+        let geo_residency_policies = db.export_geo_residency_policies_snapshot()?;
         let expected_pin_rows = db.pin_export_snapshot(&export_key)?;
         (
             target_idx,
@@ -31018,6 +31126,7 @@ fn compact_snapshot_io(
             snapshot_apply_level,
             active_features,
             durable_tombstone_snapshot,
+            geo_residency_policies,
             expected_pin_rows,
         )
     };
@@ -31046,6 +31155,7 @@ fn compact_snapshot_io(
          databases_json: Option<String>,
          catalog_part: Option<SnapshotCatalogPart>,
          lww_tombstones: Vec<(SpanLwwKey, u64)>,
+         geo_residency_policies: Option<Vec<crate::cluster::geo_replication::GeoResidencyPolicy>>,
          seq: usize|
          -> Result<()> {
             // Shared-database shard-scoped snapshots carry format version 4 so a node rolled back
@@ -31082,6 +31192,7 @@ fn compact_snapshot_io(
                 active_features: active_features.clone(),
                 catalog_part,
                 lww_tombstones,
+                geo_residency_policies,
             };
             let bytes = chunk.to_bytes_at_level(Some(snapshot_apply_level));
             let disk_bytes = encrypt_snapshot_chunk_for_disk(
@@ -31131,6 +31242,7 @@ fn compact_snapshot_io(
             None,
             None,
             Vec::new(),
+            None,
             seq,
         )
     };
@@ -31372,6 +31484,7 @@ fn compact_snapshot_io(
                     None,
                     None,
                     batch,
+                    None,
                     chunk_count,
                 )?;
                 chunk_count += 1;
@@ -31394,9 +31507,36 @@ fn compact_snapshot_io(
         Some(databases_json),
         None,
         Vec::new(),
+        None,
         chunk_count,
     )?;
     chunk_count += 1;
+
+    // Emit the authoritative geo-residency policy set in bounded ~1 MiB chunks (always at least
+    // one chunk carrying `Some(vec![])` when empty so followers clear stale policies after a
+    // missed `DROP GEO RESIDENCY POLICY`). Stays before the trailing MV/dictionary catalog parts.
+    const SNAPSHOT_STREAM_GEO_POLICIES_CHUNK_RAW_BYTES: usize = 1024 * 1024;
+    emit_geo_residency_policy_chunks(
+        geo_residency_policies,
+        SNAPSHOT_STREAM_GEO_POLICIES_CHUNK_RAW_BYTES,
+        |batch| {
+            write_chunk_file_with_catalog(
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Some(batch),
+                chunk_count,
+            )?;
+            chunk_count += 1;
+            Ok(())
+        },
+    )?;
 
     // The MV catalog, then the dictionaries, each as a definitions chunk followed by parts of
     // about 1 MiB JSON (one group, identity chunk or row larger than that travels alone). These
@@ -31413,6 +31553,7 @@ fn compact_snapshot_io(
             None,
             Some(part),
             Vec::new(),
+            None,
             chunk_count,
         )?;
         chunk_count += 1;
@@ -32519,6 +32660,7 @@ mod tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         InstallSnapshotReq {
             term,
@@ -32718,6 +32860,7 @@ mod tests {
                         databases_json: None, mv_catalog_json: None, dictionaries_json: None,
                         active_features: BTreeMap::new(), catalog_part: None,
                         lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
                     }
                     .to_bytes()
                 } else {
@@ -32730,6 +32873,7 @@ mod tests {
                         builtin_schema_extensions_json: None, databases_json: None,
                         mv_catalog_json: None, dictionaries_json: None,
                         lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
                     }
                     .to_bytes()
                 }
@@ -35501,6 +35645,7 @@ mod tests {
                     mv_catalog_json: None, dictionaries_json: None,
                     active_features: BTreeMap::new(), catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -35516,6 +35661,7 @@ mod tests {
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 group.install_snapshot_into_db(&snap, &HashSet::new())?;
             }
@@ -35571,6 +35717,7 @@ mod tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let owned = group.install_snapshot_into_db(&snap1, &HashSet::new())?;
         assert!(owned.traces.contains(&TraceId::ZERO));
@@ -35592,6 +35739,7 @@ mod tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         group.install_snapshot_into_db(&snap2, &owned.traces)?;
         assert!(
@@ -35701,6 +35849,7 @@ mod tests {
                         active_features: BTreeMap::new(),
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
                     };
                     let req1 = InstallSnapshotReq {
                         term: 1,
@@ -35726,6 +35875,7 @@ mod tests {
                         mv_catalog_json: None,
                         dictionaries_json: None,
                         lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
                     };
                     let owned = group.install_snapshot_into_db(&snap1, &HashSet::new())?;
                     assert!(owned.traces.contains(&tid));
@@ -35784,6 +35934,7 @@ mod tests {
                         active_features: BTreeMap::new(),
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
                     };
                     let req2 = InstallSnapshotReq {
                         term: 1,
@@ -35809,6 +35960,7 @@ mod tests {
                         mv_catalog_json: None,
                         dictionaries_json: None,
                         lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
                     };
                     group.install_snapshot_into_db(&snap2, &HashSet::from([tid]))?;
                 }
@@ -35944,6 +36096,7 @@ mod tests {
                     active_features: BTreeMap::new(),
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 let req1 = InstallSnapshotReq {
                     term: 1,
@@ -35969,6 +36122,7 @@ mod tests {
                     mv_catalog_json: None,
                     dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 let req1 = InstallSnapshotReq {
                     term: 1,
@@ -36113,6 +36267,7 @@ mod tests {
                     active_features: BTreeMap::new(),
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 let req2 = InstallSnapshotReq {
                     term: 2,
@@ -36138,6 +36293,7 @@ mod tests {
                     mv_catalog_json: None,
                     dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 let req2 = InstallSnapshotReq {
                     term: 2,
@@ -36347,6 +36503,7 @@ mod tests {
                         active_features: BTreeMap::new(),
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
                     };
                     let req = InstallSnapshotReq {
                         term: 2,
@@ -36381,6 +36538,7 @@ mod tests {
                     active_features: BTreeMap::new(),
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 2,
@@ -36411,6 +36569,7 @@ mod tests {
                     mv_catalog_json: None,
                     dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 2,
@@ -36515,6 +36674,7 @@ mod tests {
                     mv_catalog_json: None, dictionaries_json: None,
                     active_features: BTreeMap::new(), catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -36530,6 +36690,7 @@ mod tests {
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 group.install_snapshot_into_db(&snap, &HashSet::new())?;
             }
@@ -36794,6 +36955,7 @@ mod tests {
                     mv_catalog_json: None, dictionaries_json: None,
                     active_features: BTreeMap::new(), catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -36809,6 +36971,7 @@ mod tests {
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 group.install_snapshot_into_db(&snap, &HashSet::from([tid]))?;
                 assert!(db.get_trace_spans(&tid)?.is_empty());
@@ -36902,6 +37065,7 @@ mod tests {
             mv_catalog_json: None, dictionaries_json: None,
             active_features: BTreeMap::new(), catalog_part: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let req = InstallSnapshotReq {
             term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -37020,6 +37184,7 @@ mod tests {
                 mv_catalog_json: None, dictionaries_json: None,
                 snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
                 lww_tombstones: Vec::new(),
+                geo_residency_policies: None,
             };
             group.install_snapshot_into_db(&snap, &HashSet::from([k_tid]))?;
             let after = db.stats()?;
@@ -37096,6 +37261,7 @@ mod tests {
                 mv_catalog_json: None, dictionaries_json: None,
                 active_features: BTreeMap::new(), catalog_part: None,
                 lww_tombstones: Vec::new(),
+                geo_residency_policies: None,
             };
             InstallSnapshotReq {
                 term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -37224,6 +37390,7 @@ mod tests {
             mv_catalog_json: None, dictionaries_json: None, active_features: BTreeMap::new(),
             catalog_part,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         // A receiver that only knows the v2 tag cannot read a chunk that carries a part.
         let raw = String::from_utf8(chunk(1, Some(parts[0].clone())).to_raw_json()).unwrap();
@@ -39433,6 +39600,7 @@ mod tests {
                     active_features: BTreeMap::new(),
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 }
                 .to_bytes()
             } else {
@@ -39445,6 +39613,7 @@ mod tests {
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 }
                 .to_bytes()
             };
@@ -39605,6 +39774,7 @@ mod tests {
             builtin_schema_extensions_json: None, databases_json: None,
             mv_catalog_json: None, dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         }
         .to_bytes();
         assert_eq!(
@@ -41814,6 +41984,7 @@ mod tests {
             active_features: features.iter().map(|(f, i)| ((*f).to_string(), *i)).collect(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         // A feature this build does not apply is left out on decode.
         let decoded = SnapshotStreamChunk::try_from_bytes(
@@ -65505,6 +65676,7 @@ mod tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let repair_req = InstallSnapshotReq {
             term: 1,
@@ -67521,6 +67693,7 @@ mod tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let single_bytes = single_payload.to_bytes_at_level(Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS));
         let follower_single_db = span_parts_db(&dir.join("follower_single"));
@@ -67619,6 +67792,7 @@ mod tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let lvl1_chunk_text =
             String::from_utf8(lvl1_chunk.to_raw_json_at_level(Some(APPLY_LEVEL_MIN))).unwrap();
@@ -67999,6 +68173,7 @@ mod tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let single_bytes =
             single_lvl1_feat.to_bytes_at_level_with_features(Some(APPLY_LEVEL_MIN), &active_features_map);
@@ -68292,6 +68467,7 @@ mod tests {
             mv_catalog_json: Some(assembled_l2),
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let single_bytes = single_payload.to_bytes_at_level(Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS));
         let follower_single_db = span_parts_db(&dir.join("follower_single"));
@@ -68378,6 +68554,7 @@ mod tests {
             mv_catalog_json: Some(l1_whole),
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let l1_bytes = single_l1.to_bytes_at_level(Some(APPLY_LEVEL_MIN));
         assert!(
@@ -75667,6 +75844,7 @@ mod routed_replication_tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let req = InstallSnapshotReq {
             term: 1,
@@ -76004,6 +76182,7 @@ mod routed_replication_tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let req = InstallSnapshotReq {
             term: 1,
@@ -76228,6 +76407,7 @@ mod routed_replication_tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let req = InstallSnapshotReq {
             term: 1,
@@ -76295,6 +76475,7 @@ mod routed_replication_tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let upgrade_req = InstallSnapshotReq {
             term: 1,
@@ -79234,6 +79415,7 @@ mod routed_replication_tests {
                 String::from_utf8(src_db.dictionaries().export_state_bytes().unwrap()).unwrap(),
             ),
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         group.install_snapshot_into_db(&snap, &HashSet::new()).unwrap();
         let installed_val = dst_db
@@ -79401,6 +79583,7 @@ mod routed_replication_tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         group.install_snapshot_into_db(&snap, &HashSet::new()).unwrap();
 
@@ -83882,6 +84065,7 @@ mod routed_replication_tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: vec![(key_snap.clone(), 5)],
+            geo_residency_policies: None,
         };
         let mut raw_val = {
             let bytes = snap.to_bytes();
@@ -83961,6 +84145,7 @@ mod routed_replication_tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let mut raw_val2 = {
             let bytes = snap2.to_bytes();
@@ -84110,6 +84295,7 @@ mod routed_replication_tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: vec![(purged_key.clone(), 4)],
+            geo_residency_policies: None,
         };
 
         let owned = HashSet::from([tid_purged]);
@@ -84239,6 +84425,7 @@ mod routed_replication_tests {
                 mv_catalog_json: None,
                 dictionaries_json: None,
                 lww_tombstones: vec![(purged_key.clone(), 4)],
+                geo_residency_policies: None,
             };
             let owned = HashSet::new();
             let _ = group.install_snapshot_into_db_at_level(
@@ -86193,8 +86380,9 @@ mod routed_replication_tests {
             );
         }
 
-        // Level-1 Raft log apply after those installs still sees a cache miss on `tid_eu`,
-        // confirming neither snapshot format looked up the tenant from local storage.
+        // Level-1 Raft log apply after those installs still sees a cache miss on `tid_eu` because
+        // `eu_span` was already present on disk and skipped during replay (step 3b independently
+        // verified that snapshot install never falls back to local storage).
         let sc_l1_after = mk_score("sc_l1_miss_after_snap");
         let l1_cmd_after = MultiRaftCmd::IngestScoreBatch {
             fencing_term: 2,
@@ -86341,6 +86529,15 @@ mod routed_replication_tests {
                 installed_scores.iter().any(|s| s.score_id == score_id),
                 "streamed={streamed}: score must be installed on empty default-deny DB"
             );
+            {
+                let _snap_guard =
+                    crate::engine::SnapshotInstallGuard::enter_with_apply_level(Some(1));
+                assert_eq!(
+                    empty_db.lookup_cached_trace_tenant(&tid_eu).as_deref(),
+                    Some("eu-corp"),
+                    "streamed={streamed}: snapshot install must populate trace_tenant_cache for newly imported spans"
+                );
+            }
             // New writes and rebalance imports (`StoredRow` outside snapshot install) are still refused.
             let write_err = empty_db
                 .ingest_spans_lww(vec![eu_span.clone()])
@@ -86362,6 +86559,736 @@ mod routed_replication_tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+
+
+    #[test]
+    fn snapshot_carries_geo_residency_policies_across_both_formats_and_restart() {
+        use crate::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+
+        let dir = temp_dir("snap_geo_policies_formats_restart");
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+
+        let make_span = |seed: u64, tenant: Option<&str>| {
+            let mut attrs = BTreeMap::new();
+            if let Some(t) = tenant {
+                attrs.insert("tenant_id".into(), JsonValue::String(t.into()));
+            }
+            Span {
+                trace_id: TraceId::from_hex(&format!("{seed:032x}")).unwrap(),
+                span_id: SpanId::from_hex(&format!("{seed:016x}")).unwrap(),
+                name: format!("span_{seed}"),
+                start_ns: 1_000 + seed,
+                end_ns: 2_000 + seed,
+                attributes: attrs,
+                ..Span::default()
+            }
+        };
+
+        let open_us_db = |path: &std::path::Path| {
+            let mut cfg = DbConfig::new(path);
+            cfg.region_id = Some("us-east-1".into());
+            TrajectDb::open(cfg).expect("open us-east-1 db")
+        };
+
+        let make_snap_bytes =
+            |streamed: bool, idx: u64, policies: Option<Vec<GeoResidencyPolicy>>| -> Vec<u8> {
+                if streamed {
+                    let chunk = SnapshotStreamChunk {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 7,
+                        chunk_seq: 0,
+                        total_chunks: 1,
+                        applied_index: idx,
+                        fencing_term: 2,
+                        fencing_leader_id: 1,
+                        spans: Vec::new(),
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        custom_tables_chunk_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        active_features: BTreeMap::new(),
+                        catalog_part: None,
+                        lww_tombstones: Vec::new(),
+                        geo_residency_policies: policies,
+                    };
+                    let raw = String::from_utf8(chunk.to_raw_json_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX)))
+                        .unwrap();
+                    assert!(
+                        raw.contains(&format!("\"format\":\"{SNAPSHOT_STREAM_CHUNK_TAG}\"")),
+                        "geo-residency chunk must stay on v2 chunk tag so older peers ignore the new field: {raw}"
+                    );
+                    if chunk.geo_residency_policies.is_none() {
+                        assert!(
+                            !raw.contains("geo_residency_policies"),
+                            "None must omit geo_residency_policies key on wire"
+                        );
+                    } else {
+                        assert!(
+                            raw.contains("\"geo_residency_policies\":["),
+                            "Some must serialize geo_residency_policies array on wire: {raw}"
+                        );
+                    }
+                    chunk.to_bytes_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX))
+                } else {
+                    let payload = ShardSnapshotPayload {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 7,
+                        applied_index: idx,
+                        fencing_term: 2,
+                        fencing_leader_id: 1,
+                        spans: Vec::new(),
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        lww_tombstones: Vec::new(),
+                        geo_residency_policies: policies,
+                    };
+                    payload.to_bytes_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX))
+                }
+            };
+
+        let install = |group: &ShardRaftGroup,
+                       streamed: bool,
+                       idx: u64,
+                       policies: Option<Vec<GeoResidencyPolicy>>| {
+            let data = make_snap_bytes(streamed, idx, policies);
+            let total_len = if streamed { 1 } else { data.len() };
+            let req = InstallSnapshotReq {
+                term: 2,
+                leader_id: 1,
+                last_included_index: idx,
+                last_included_term: 2,
+                data,
+            };
+            let resp = group
+                .handle_install_snapshot_chunk(&req, 0, total_len, true)
+                .unwrap_or_else(|e| panic!("streamed={streamed} idx={idx} install failed: {e:?}"));
+            assert!(resp.success, "streamed={streamed} idx={idx}: expected success");
+            assert_eq!(group.status().unwrap().snapshot_index, idx);
+        };
+
+        let mut p_acme_eu =
+            GeoResidencyPolicy::strict_pinned("acme", eu.clone(), vec![eu.clone()])
+                .unwrap()
+                .with_compliance_tags(vec!["GDPR".into()])
+                .with_require_tls(true);
+        p_acme_eu.created_ns = 1_111_000;
+        p_acme_eu.updated_ns = 2_222_000;
+        p_acme_eu.policy_version = 3;
+
+        let mut p_acme_us =
+            GeoResidencyPolicy::strict_pinned("acme", us.clone(), vec![us.clone()]).unwrap();
+        p_acme_us.created_ns = 1_111_000;
+        p_acme_us.updated_ns = 3_333_000;
+        p_acme_us.policy_version = 4;
+
+        let mut p_beta_eu =
+            GeoResidencyPolicy::strict_pinned("beta", eu.clone(), vec![eu.clone()]).unwrap();
+        p_beta_eu.created_ns = 4_444_000;
+        p_beta_eu.updated_ns = 4_444_000;
+        p_beta_eu.policy_version = 1;
+
+        let p_gamma_eu =
+            GeoResidencyPolicy::strict_pinned("gamma", eu.clone(), vec![eu.clone()]).unwrap();
+
+        for streamed in [false, true] {
+            let sub = if streamed { "streamed" } else { "legacy" };
+            let db_dir = dir.join(format!("db_{sub}"));
+            let raft_dir = dir.join(format!("raft_{sub}"));
+
+            let open_pair = || {
+                let db = Arc::new(open_us_db(&db_dir));
+                let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                    7,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    raft_dir.clone(),
+                    Arc::clone(&db),
+                ))
+                .expect("open shard group");
+                (db, group)
+            };
+
+            // 1. Missed SET GEO RESIDENCY POLICY on fresh follower.
+            let (db, group) = open_pair();
+            install(&group, streamed, 5, Some(vec![p_acme_eu.clone()]));
+            assert_eq!(
+                db.list_geo_residency_policies().unwrap(),
+                vec![p_acme_eu.to_json()],
+                "{sub}: follower must receive exact policy fields"
+            );
+            // Forbidden `acme` write is refused (and records a violation in local audit chain);
+            // unregistered tenant still allowed because default_deny remained false.
+            let err = db
+                .ingest_spans(vec![make_span(1, Some("acme"))])
+                .expect_err("acme write must be refused after snapshot set");
+            assert!(
+                matches!(err, DbError::PermissionDenied(ref m) if m.contains("geo_residency_violation")),
+                "{sub}: unexpected err {err:?}"
+            );
+            db.ingest_spans(vec![make_span(2, Some("unregistered_ok"))])
+                .expect("unregistered tenant must stay allowed when default_deny=false");
+            let status_before_update = db.geo_replication_status().unwrap();
+            let blocked_before = status_before_update
+                .get("violations_blocked")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            assert!(blocked_before >= 1, "{sub}: expected recorded violation");
+            drop(group);
+            drop(db);
+
+            // Reopen after step 1: policy and default_deny=false persist on disk.
+            let (db, group) = open_pair();
+            assert_eq!(
+                db.list_geo_residency_policies().unwrap(),
+                vec![p_acme_eu.to_json()],
+                "{sub}: policy must survive restart"
+            );
+            assert!(db.ingest_spans(vec![make_span(3, Some("acme"))]).is_err());
+            db.ingest_spans(vec![make_span(4, Some("unregistered_ok_2"))])
+                .expect("default_deny must remain false after restart");
+
+            // 2. Modified policy P1 -> P2 plus second tenant `beta`.
+            install(&group, streamed, 6, Some(vec![p_acme_us.clone(), p_beta_eu.clone()]));
+            assert_eq!(
+                db.list_geo_residency_policies().unwrap(),
+                vec![p_acme_us.to_json(), p_beta_eu.to_json()],
+                "{sub}: updated policies must replace old set"
+            );
+            db.ingest_spans(vec![make_span(5, Some("acme"))])
+                .expect("acme write must now succeed in us-east-1");
+            assert!(
+                db.ingest_spans(vec![make_span(6, Some("beta"))]).is_err(),
+                "{sub}: beta write must be refused in us-east-1"
+            );
+            let st_after = db.geo_replication_status().unwrap();
+            assert_eq!(
+                st_after.get("audit_chain_valid").and_then(|v| v.as_bool()),
+                Some(true),
+                "{sub}: local violation audit chain must remain valid"
+            );
+            assert!(
+                st_after
+                    .get("violations_blocked")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    > blocked_before,
+                "{sub}: local violation counters must be preserved across snapshot replace"
+            );
+            drop(group);
+            drop(db);
+
+            // 3. Backward-compat v1.13.2 snapshot with `geo_residency_policies: None` leaves
+            //    existing follower policies untouched.
+            let (db, group) = open_pair();
+            install(&group, streamed, 7, None);
+            assert_eq!(
+                db.list_geo_residency_policies().unwrap(),
+                vec![p_acme_us.to_json(), p_beta_eu.to_json()],
+                "{sub}: legacy snapshot omitting geo_residency_policies must leave local policies untouched"
+            );
+
+            // 4. Missed DROP GEO RESIDENCY POLICY (`Some(vec![])`) clears stale policies durably.
+            install(&group, streamed, 8, Some(Vec::new()));
+            assert!(
+                db.list_geo_residency_policies().unwrap().is_empty(),
+                "{sub}: Some(vec![]) must clear stale policies"
+            );
+            db.ingest_spans(vec![
+                make_span(7, Some("beta")),
+                make_span(8, None),
+            ])
+            .expect("writes must succeed after policies cleared by snapshot");
+            drop(group);
+            drop(db);
+
+            let (db, group) = open_pair();
+            assert!(
+                db.list_geo_residency_policies().unwrap().is_empty(),
+                "{sub}: cleared policy set must persist across restart"
+            );
+            db.ingest_spans(vec![
+                make_span(9, Some("beta")),
+                make_span(10, None),
+            ])
+            .expect("writes must succeed after restart with cleared policies");
+
+            // 5. `install_pending.state` crash-recovery reopen finishes replacing & persisting
+            //    geo-residency policies and removes the pending marker.
+            let pending_path = group.persist_dir.join(INSTALL_PENDING_STATE_FILE);
+            drop(group);
+            persist_install_pending(&pending_path, 9).unwrap();
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir.clone(),
+                Arc::clone(&db),
+            ))
+            .expect("reopen group with install_pending");
+            assert!(group.is_snapshot_install_pending());
+            assert!(db.is_multi_raft_apply_halted());
+            install(&group, streamed, 9, Some(vec![p_gamma_eu.clone()]));
+            assert!(!pending_path.exists());
+            assert!(!group.is_snapshot_install_pending());
+            assert!(!db.is_multi_raft_apply_halted());
+            assert_eq!(
+                db.list_geo_residency_policies().unwrap(),
+                vec![p_gamma_eu.to_json()]
+            );
+            assert!(db.ingest_spans(vec![make_span(11, Some("gamma"))]).is_err());
+            drop(group);
+            drop(db);
+
+            let reopened = open_us_db(&db_dir);
+            assert_eq!(
+                reopened.list_geo_residency_policies().unwrap(),
+                vec![p_gamma_eu.to_json()],
+                "{sub}: policy installed via install_pending repair must persist across restart"
+            );
+            assert!(
+                reopened
+                    .ingest_spans(vec![make_span(12, Some("gamma"))])
+                    .is_err()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_empty_geo_policies_preserves_disk_state_and_default_deny_and_tde() {
+        use crate::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let dir = temp_dir("snap_geo_policies_empty_deny_tde");
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let p_acme_us =
+            GeoResidencyPolicy::strict_pinned("acme", us.clone(), vec![us.clone()]).unwrap();
+        let p_acme_eu =
+            GeoResidencyPolicy::strict_pinned("acme", eu.clone(), vec![eu.clone()]).unwrap();
+
+        let make_span = |seed: u64, tenant: Option<&str>| {
+            let mut attrs = BTreeMap::new();
+            if let Some(t) = tenant {
+                attrs.insert("tenant_id".into(), JsonValue::String(t.into()));
+            }
+            Span {
+                trace_id: TraceId::from_hex(&format!("{seed:032x}")).unwrap(),
+                span_id: SpanId::from_hex(&format!("{seed:016x}")).unwrap(),
+                name: format!("span_{seed}"),
+                start_ns: 1_000 + seed,
+                end_ns: 2_000 + seed,
+                attributes: attrs,
+                ..Span::default()
+            }
+        };
+
+        // 1. Fresh follower with no `geo_residency.tgeo` receiving `Some(vec![])` in either
+        //    format must NOT create a spurious `geo_residency.tgeo` file or activate level-1
+        //    legacy disk-backed enforcement.
+        for streamed in [false, true] {
+            let sub = if streamed { "empty_streamed" } else { "empty_legacy" };
+            let db_dir = dir.join(format!("db_{sub}"));
+            let mut cfg = DbConfig::new(&db_dir);
+            cfg.region_id = Some("us-east-1".into());
+            let db = Arc::new(TrajectDb::open(cfg).unwrap());
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join(format!("raft_{sub}")),
+                Arc::clone(&db),
+            ))
+            .unwrap();
+            let data = if streamed {
+                SnapshotStreamChunk {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 7,
+                    chunk_seq: 0,
+                    total_chunks: 1,
+                    applied_index: 2,
+                    fencing_term: 1,
+                    fencing_leader_id: 1,
+                    spans: Vec::new(),
+                    scores: Vec::new(),
+                    custom_tables_json: None,
+                    custom_tables_chunk_json: None,
+                    keyed_tables_json: None,
+                    builtin_schema_extensions_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    active_features: BTreeMap::new(),
+                    catalog_part: None,
+                    lww_tombstones: Vec::new(),
+                    geo_residency_policies: Some(Vec::new()),
+                }
+                .to_bytes_at_level(Some(1))
+            } else {
+                ShardSnapshotPayload {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 7,
+                    applied_index: 2,
+                    fencing_term: 1,
+                    fencing_leader_id: 1,
+                    spans: Vec::new(),
+                    scores: Vec::new(),
+                    custom_tables_json: None,
+                    keyed_tables_json: None,
+                    builtin_schema_extensions_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    lww_tombstones: Vec::new(),
+                    geo_residency_policies: Some(Vec::new()),
+                }
+                .to_bytes_at_level(Some(1))
+            };
+            let total_len = if streamed { 1 } else { data.len() };
+            let req = InstallSnapshotReq {
+                term: 1,
+                leader_id: 1,
+                last_included_index: 2,
+                last_included_term: 1,
+                data,
+            };
+            assert!(
+                group
+                    .handle_install_snapshot_chunk(&req, 0, total_len, true)
+                    .unwrap()
+                    .success
+            );
+            assert!(
+                !db_dir.join("cluster").join("geo_residency.tgeo").exists(),
+                "{sub}: empty policy snapshot must not create spurious geo_residency.tgeo"
+            );
+            {
+                let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                assert!(
+                    !db.geo_residency_enforcement_active(),
+                    "{sub}: level-1 enforcement must stay inactive when no geo policies ever existed"
+                );
+            }
+            db.ingest_spans(vec![make_span(1, None)])
+                .expect("untenanted write must remain allowed");
+        }
+
+        // 2. Follower with `geo_default_deny_unregistered = true` preserves default-deny across
+        //    non-empty install, empty install, and restart.
+        {
+            let db_dir = dir.join("db_default_deny");
+            let raft_dir = dir.join("raft_default_deny");
+            let mut cfg = DbConfig::new(&db_dir).with_geo_default_deny_unregistered(true);
+            cfg.region_id = Some("us-east-1".into());
+            let db = Arc::new(TrajectDb::open(cfg).unwrap());
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir.clone(),
+                Arc::clone(&db),
+            ))
+            .unwrap();
+            for (idx, policies) in [(2u64, vec![p_acme_us.clone()]), (3u64, Vec::new())] {
+                let data = SnapshotStreamChunk {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 7,
+                    chunk_seq: 0,
+                    total_chunks: 1,
+                    applied_index: idx,
+                    fencing_term: 1,
+                    fencing_leader_id: 1,
+                    spans: Vec::new(),
+                    scores: Vec::new(),
+                    custom_tables_json: None,
+                    custom_tables_chunk_json: None,
+                    keyed_tables_json: None,
+                    builtin_schema_extensions_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    active_features: BTreeMap::new(),
+                    catalog_part: None,
+                    lww_tombstones: Vec::new(),
+                    geo_residency_policies: Some(policies),
+                }
+                .to_bytes_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX));
+                let req = InstallSnapshotReq {
+                    term: 1,
+                    leader_id: 1,
+                    last_included_index: idx,
+                    last_included_term: 1,
+                    data,
+                };
+                assert!(
+                    group
+                        .handle_install_snapshot_chunk(&req, 0, 1, true)
+                        .unwrap()
+                        .success
+                );
+            }
+            assert!(
+                db.ingest_spans(vec![make_span(20, Some("unreg"))]).is_err(),
+                "default_deny must stay active after snapshot clear"
+            );
+            drop(group);
+            drop(db);
+
+            // Reopen WITHOUT setting config flag explicitly: persisted TGEO01 keeps default_deny=true.
+            let mut cfg_reopen = DbConfig::new(&db_dir);
+            cfg_reopen.region_id = Some("us-east-1".into());
+            let reopened = TrajectDb::open(cfg_reopen).unwrap();
+            assert!(reopened.list_geo_residency_policies().unwrap().is_empty());
+            assert!(
+                reopened
+                    .ingest_spans(vec![make_span(21, Some("unreg"))])
+                    .is_err(),
+                "persisted default_deny=true must survive restart"
+            );
+        }
+
+        // 3. TDE (KMS KeyRing) seals snapshot-installed `geo_residency.tgeo` encrypted at rest.
+        {
+            let master = derive_key_from_secret("snap-geo-policy-tde-master");
+            let db_dir = dir.join("db_tde");
+            let raft_dir = dir.join("raft_tde");
+            let mut cfg = DbConfig::new(&db_dir);
+            cfg.region_id = Some("us-east-1".into());
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            let db = Arc::new(TrajectDb::open(cfg).unwrap());
+            let mut rcfg = ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir,
+                Arc::clone(&db),
+            );
+            rcfg.key_ring = Some(KeyRing::new(1, master));
+            let group = ShardRaftGroup::open(rcfg).unwrap();
+            let data = SnapshotStreamChunk {
+                snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                shard_id: 7,
+                chunk_seq: 0,
+                total_chunks: 1,
+                applied_index: 2,
+                fencing_term: 1,
+                fencing_leader_id: 1,
+                spans: Vec::new(),
+                scores: Vec::new(),
+                custom_tables_json: None,
+                custom_tables_chunk_json: None,
+                keyed_tables_json: None,
+                builtin_schema_extensions_json: None,
+                databases_json: None,
+                mv_catalog_json: None,
+                dictionaries_json: None,
+                active_features: BTreeMap::new(),
+                catalog_part: None,
+                lww_tombstones: Vec::new(),
+                geo_residency_policies: Some(vec![p_acme_eu.clone()]),
+            }
+            .to_bytes_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX));
+            let req = InstallSnapshotReq {
+                term: 1,
+                leader_id: 1,
+                last_included_index: 2,
+                last_included_term: 1,
+                data,
+            };
+            assert!(
+                group
+                    .handle_install_snapshot_chunk(&req, 0, 1, true)
+                    .unwrap()
+                    .success
+            );
+            drop(group);
+            drop(db);
+
+            let tgeo_bytes = fs::read(db_dir.join("cluster").join("geo_residency.tgeo")).unwrap();
+            assert!(tgeo_bytes.len() >= 7 && (tgeo_bytes[6] & 0x01) != 0, "TGEO01 must be TDE-encrypted");
+
+            let mut cfg_reopen = DbConfig::new(&db_dir);
+            cfg_reopen.region_id = Some("us-east-1".into());
+            cfg_reopen.key_ring = Some(KeyRing::new(1, master));
+            let reopened = TrajectDb::open(cfg_reopen).unwrap();
+            assert_eq!(
+                reopened.list_geo_residency_policies().unwrap(),
+                vec![p_acme_eu.to_json()]
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_stream_geo_policies_multi_chunk_and_corruption_guards() {
+        use crate::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+
+        let dir = temp_dir("snap_geo_policies_multichunk_corrupt");
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let p1 = GeoResidencyPolicy::strict_pinned("alpha", us.clone(), vec![us.clone()]).unwrap();
+        let p2 = GeoResidencyPolicy::strict_pinned("beta", eu.clone(), vec![eu.clone()]).unwrap();
+        let p3 = GeoResidencyPolicy::strict_pinned("gamma", eu.clone(), vec![eu.clone()]).unwrap();
+
+        // 1. `emit_geo_residency_policy_chunks`: empty emits 1 empty batch; small target splits.
+        let mut empty_batches = Vec::new();
+        emit_geo_residency_policy_chunks(Vec::new(), 1024, |b| {
+            empty_batches.push(b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(empty_batches, vec![Vec::<GeoResidencyPolicy>::new()]);
+
+        let mut split_batches = Vec::new();
+        emit_geo_residency_policy_chunks(vec![p1.clone(), p2.clone(), p3.clone()], 1, |b| {
+            split_batches.push(b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(split_batches.len(), 3);
+
+        // 2. Multi-chunk stream install combines batches atomically across chunks and persists.
+        let db_dir = dir.join("db_multi");
+        let raft_dir = dir.join("raft_multi");
+        let mut cfg = DbConfig::new(&db_dir);
+        cfg.region_id = Some("us-east-1".into());
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            7,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            raft_dir,
+            Arc::clone(&db),
+        ))
+        .unwrap();
+
+        let mk_chunk = |seq: usize, total: usize, idx: u64, batch: Vec<GeoResidencyPolicy>| {
+            SnapshotStreamChunk {
+                snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                shard_id: 7,
+                chunk_seq: seq,
+                total_chunks: total,
+                applied_index: idx,
+                fencing_term: 1,
+                fencing_leader_id: 1,
+                spans: Vec::new(),
+                scores: Vec::new(),
+                custom_tables_json: None,
+                custom_tables_chunk_json: None,
+                keyed_tables_json: None,
+                builtin_schema_extensions_json: None,
+                databases_json: None,
+                mv_catalog_json: None,
+                dictionaries_json: None,
+                active_features: BTreeMap::new(),
+                catalog_part: None,
+                lww_tombstones: Vec::new(),
+                geo_residency_policies: Some(batch),
+            }
+            .to_bytes_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX))
+        };
+
+        for (seq, batch) in [(0usize, vec![p1.clone()]), (1usize, vec![p2.clone()])] {
+            let req = InstallSnapshotReq {
+                term: 1,
+                leader_id: 1,
+                last_included_index: 5,
+                last_included_term: 1,
+                data: mk_chunk(seq, 2, 5, batch),
+            };
+            let resp = group
+                .handle_install_snapshot_chunk(&req, seq, 2, seq == 1)
+                .unwrap();
+            assert!(resp.success);
+        }
+        assert_eq!(
+            db.list_geo_residency_policies().unwrap(),
+            vec![p1.to_json(), p2.to_json()]
+        );
+
+        // 3. Cross-chunk duplicate tenant fails closed without mutating existing policies.
+        let req_dup0 = InstallSnapshotReq {
+            term: 1,
+            leader_id: 1,
+            last_included_index: 6,
+            last_included_term: 1,
+            data: mk_chunk(0, 2, 6, vec![p3.clone()]),
+        };
+        assert!(
+            group
+                .handle_install_snapshot_chunk(&req_dup0, 0, 2, false)
+                .unwrap()
+                .success
+        );
+        let req_dup1 = InstallSnapshotReq {
+            term: 1,
+            leader_id: 1,
+            last_included_index: 6,
+            last_included_term: 1,
+            data: mk_chunk(1, 2, 6, vec![p3.clone()]),
+        };
+        let dup_err = group
+            .handle_install_snapshot_chunk(&req_dup1, 1, 2, true)
+            .expect_err("cross-chunk duplicate tenant policy must fail closed");
+        assert!(
+            matches!(dup_err, DbError::Corruption(ref m) if m.contains("duplicate geo-residency policy")),
+            "unexpected dup err: {dup_err:?}"
+        );
+        assert_eq!(
+            db.list_geo_residency_policies().unwrap(),
+            vec![p1.to_json(), p2.to_json()],
+            "failed duplicate install must leave prior policies untouched"
+        );
+
+        // 4. Corrupt / malformed `geo_residency_policies` fields fail closed in both decoders.
+        let bad_legacy = format!(
+            r#"{{"format":"{SNAPSHOT_FORMAT_TAG}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"applied_index":1,"spans":[],"geo_residency_policies":"not-an-array"}}"#
+        );
+        assert!(matches!(
+            ShardSnapshotPayload::from_bytes(bad_legacy.as_bytes(), 7),
+            Err(DbError::Corruption(_))
+        ));
+        let bad_stream = format!(
+            r#"{{"format":"{SNAPSHOT_STREAM_CHUNK_TAG}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":1,"spans":[],"geo_residency_policies":42}}"#
+        );
+        assert!(matches!(
+            SnapshotStreamChunk::try_from_bytes(bad_stream.as_bytes(), 7),
+            Err(DbError::Corruption(_))
+        ));
+        let dup_in_chunk = format!(
+            r#"{{"format":"{SNAPSHOT_STREAM_CHUNK_TAG}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":1,"spans":[],"geo_residency_policies":[{},{}]}}"#,
+            p1.to_json().to_canonical_string(),
+            p1.to_json().to_canonical_string(),
+        );
+        assert!(matches!(
+            SnapshotStreamChunk::try_from_bytes(dup_in_chunk.as_bytes(), 7),
+            Err(DbError::Corruption(_))
+        ));
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn ambiguous_row_mutation_update_never_resends_or_double_applies() {
@@ -87928,6 +88855,7 @@ mod routed_replication_tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let chunk1 = SnapshotStreamChunk {
             snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
@@ -87949,6 +88877,7 @@ mod routed_replication_tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let req0 = InstallSnapshotReq {
             term: 2,
@@ -88469,6 +89398,7 @@ mod routed_replication_tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
 
         // Positive control: valid single-shot snapshot installs cleanly and clears marker.
@@ -88845,6 +89775,7 @@ mod routed_replication_tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let s3_resp = group_b
             .handle_install_snapshot(&InstallSnapshotReq {
@@ -89668,6 +90599,7 @@ mod routed_replication_tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let (old_single_resp, old_single_installed) = group_b
             .handle_install_snapshot_reporting(&InstallSnapshotReq {

@@ -66516,6 +66516,65 @@ impl TrajectDb {
             .collect())
     }
 
+    /// Export the current geo-residency policy set sorted deterministically by `tenant_id`
+    /// for Multi-Raft snapshot replication.
+    pub(crate) fn export_geo_residency_policies_snapshot(
+        &self,
+    ) -> Result<Vec<GeoResidencyPolicy>> {
+        let reg = self
+            .geo_residency
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        reg.list_policies()
+    }
+
+    /// Authoritatively replace all tenant geo-residency policies from a Multi-Raft snapshot,
+    /// persisting `<data>/cluster/geo_residency.tgeo` atomically (KMS-encrypted when TDE is
+    /// active) while preserving node-local `default_deny_unregistered` and the violation audit
+    /// chain. Skips audit intents and writable-mode checks so halted/catching-up replicas always
+    /// converge cleanly.
+    pub(crate) fn apply_snapshot_geo_residency_policies(
+        &self,
+        policies: Vec<GeoResidencyPolicy>,
+    ) -> Result<()> {
+        let _tde_guard = self
+            .tde_transition_lock
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let kr = self.require_unlocked_tde_keyring()?;
+        let geo_path = self.geo_residency_path();
+        let any_new = !policies.is_empty();
+        let mut reg = self
+            .geo_residency
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let disk_backed = self.geo_residency_disk_backed.load(Ordering::Acquire);
+        if !disk_backed && geo_path.exists() {
+            let mut opened = GeoResidencyRegistry::open(&geo_path, kr)?;
+            if self.geo_default_deny.load(Ordering::Acquire) {
+                opened.set_default_deny_unregistered(true)?;
+            }
+            opened.replace_policies_persisting(policies.clone(), None)?;
+            self.geo_default_deny
+                .store(opened.default_deny_unregistered(), Ordering::Release);
+            *reg = opened;
+            self.geo_residency_disk_backed.store(true, Ordering::Release);
+        } else if !disk_backed && any_new {
+            reg.replace_policies_persisting(policies.clone(), Some((geo_path, kr)))?;
+            self.geo_residency_disk_backed.store(true, Ordering::Release);
+        } else {
+            reg.replace_policies_persisting(policies.clone(), None)?;
+        }
+        self.has_geo_policies.store(any_new, Ordering::Release);
+        drop(reg);
+        if let Some(mesh) = self.attached_wan_mesh() {
+            let _ = mesh.stream().registry().replace_policies(policies);
+            mesh.stream().refresh_held_unregistered_state();
+        }
+        self.bump_data_generation();
+        Ok(())
+    }
+
     /// Return live cross-region geo-residency & replication status telemetry.
     /// Attach a live [`WanReplicationMesh`] to this database so local writes feed the outbound
     /// WAN stream and `geo_replication_status` reports per-peer RPO lag.
