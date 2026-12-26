@@ -5982,7 +5982,13 @@ pub fn otlp_ingest_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
         DbError::PermissionDenied(_) => HttpResponse::error_json(403, &e.to_string()),
         DbError::PayloadTooLarge(_) => HttpResponse::error_json(413, &e.to_string()),
         DbError::ResourceExhausted(_) => {
-            HttpResponse::error_json(429, &e.to_string()).with_header("Retry-After", "1")
+            let resp =
+                HttpResponse::error_json(429, &e.to_string()).with_header("Retry-After", "1");
+            if e.is_fixed_limit() {
+                resp.with_header("X-TrajectDB-Error-Class", "limit_reached")
+            } else {
+                resp
+            }
         }
         DbError::Http(_) => {
             HttpResponse::error_json(502, &e.to_string()).with_header("Retry-After", "1")
@@ -9041,6 +9047,7 @@ pub(crate) fn db_error_http_class(e: &crate::error::DbError) -> (u16, &'static s
         }
         DbError::QueryCancelled(_) => (499, "cancelled"),
         DbError::PayloadTooLarge(_) => (413, "payload_too_large"),
+        DbError::ResourceExhausted(_) if e.is_fixed_limit() => (429, "limit_reached"),
         DbError::ResourceExhausted(_) => (429, "resource_exhausted"),
         DbError::PermissionDenied(_) => (403, "permission_denied"),
         // During Raft apply, a `QueryExec` that reports this replica's own state (a pending view
@@ -10495,7 +10502,7 @@ fn clickhouse_mapped_db_error(
     let resp = with_unavailable_retry_after(resp, e);
     let cls = db_error_http_class(e).1;
     let classed = if status >= 500 {
-        is_node_local_error_class(cls)
+        is_node_local_error_class(cls) || cls == "limit_reached"
     } else {
         status == 400 && cls != "permission_denied"
     };
@@ -19759,7 +19766,11 @@ fn migration_error_class(e: &crate::error::DbError) -> &'static str {
         DbError::Timeout(_) => "timeout",
         DbError::QueryCancelled(_) => "node_local",
         DbError::PayloadTooLarge(_) => "payload_too_large",
+        DbError::ResourceExhausted(_) if e.is_fixed_limit() => "limit_reached",
         DbError::ResourceExhausted(_) => "resource_exhausted",
+        DbError::PermissionDenied(msg) if msg.starts_with("geo_residency_violation: ") => {
+            "geo_residency_violation"
+        }
         DbError::PermissionDenied(_) => "permission_denied",
         DbError::Conflict(_) => "conflict",
     }
@@ -19854,7 +19865,11 @@ fn migration_failure_reply_class(
     let class = migration_stmt_error_class(stmt_err, is_analyze_table_stmt);
     match class {
         "deterministic_client" => migration_inverse_failure_class(inverse_local_class),
-        "permission_denied" | "conflict" | "payload_too_large"
+        "limit_reached" => match inverse_local_class {
+            None => "limit_reached",
+            Some(_) => migration_inverse_failure_class(inverse_local_class),
+        },
+        "permission_denied" | "geo_residency_violation" | "conflict" | "payload_too_large"
             if inverse_local_class.is_some() =>
         {
             migration_inverse_failure_class(inverse_local_class)
@@ -19867,12 +19882,19 @@ fn migration_failure_reply_class(
 /// tagged `deterministic_client`, or a transaction left open) once this replica ran its inverses.
 /// `deterministic_client` when every inverse succeeded or failed deterministically; otherwise the
 /// class of the first inverse that failed for a local reason, so Multi-Raft apply halts. Classes
-/// that the apply classifier does not halt on below HTTP 500 (`permission_denied`, `conflict`,
-/// `payload_too_large`) are reported as `node_local`.
+/// that the apply classifier does not halt on when recorded (`permission_denied`,
+/// `geo_residency_violation`, `conflict`, `payload_too_large`, `limit_reached`) are reported as
+/// `node_local`.
 fn migration_inverse_failure_class(inverse_local_class: Option<&'static str>) -> &'static str {
     match inverse_local_class {
         None => "deterministic_client",
-        Some("permission_denied" | "conflict" | "payload_too_large") => "node_local",
+        Some(
+            "permission_denied"
+            | "geo_residency_violation"
+            | "conflict"
+            | "payload_too_large"
+            | "limit_reached",
+        ) => "node_local",
         Some(other) => other,
     }
 }
@@ -21165,6 +21187,7 @@ fn db_err_json_resp(e: &crate::error::DbError) -> HttpResponse {
 }
 
 fn db_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
+    let is_fixed_limit = e.is_fixed_limit();
     let is_geo_violation = matches!(
         &e,
         crate::error::DbError::PermissionDenied(m) if m.starts_with("geo_residency_violation:")
@@ -21178,7 +21201,12 @@ fn db_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
         other => other.http_status(),
     };
     let mut resp = HttpResponse::error_json(status, &e.to_string());
-    if is_geo_violation
+    if is_fixed_limit {
+        resp.extra_headers.push((
+            "X-TrajectDB-Error-Class".into(),
+            "limit_reached".into(),
+        ));
+    } else if is_geo_violation
         && crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
         )
@@ -36132,8 +36160,10 @@ mod edge_sync_tests {
             ("resource_exhausted", "resource_exhausted"),
             ("node_local", "node_local"),
             ("permission_denied", "node_local"),
+            ("geo_residency_violation", "node_local"),
             ("conflict", "node_local"),
             ("payload_too_large", "node_local"),
+            ("limit_reached", "node_local"),
         ] {
             assert_eq!(
                 migration_inverse_failure_class(Some(local)),
@@ -36168,17 +36198,54 @@ mod edge_sync_tests {
             migration_failure_reply_class(&missing, false, Some("lock_poisoned")),
             "lock_poisoned"
         );
-        for cls in ["permission_denied", "conflict", "payload_too_large"] {
+        for cls in [
+            "permission_denied",
+            "geo_residency_violation",
+            "conflict",
+            "payload_too_large",
+            "limit_reached",
+        ] {
             assert_eq!(
                 migration_failure_reply_class(&parse, false, Some(cls)),
                 "node_local",
                 "inverse class '{cls}' must map to a class that halts below HTTP 500"
             );
         }
-        // A 403/409/413 statement refusal whose inverse failed locally also reports the inverse's
-        // halting class so Multi-Raft does not advance with unrolled objects left behind.
+        // Fixed-limit refusals keep `limit_reached` when every inverse succeeded, and report the
+        // inverse's halting class when any inverse failed locally.
+        let fixed_limit = DbError::ResourceExhausted(
+            "per-tenant branch quota reached for tenant 'default' (MAX_BRANCHES_PER_TENANT = 128); drop unused branches first".into(),
+        );
+        assert_eq!(
+            migration_failure_reply_class(&fixed_limit, false, None),
+            "limit_reached"
+        );
+        assert_eq!(
+            migration_failure_reply_class(&fixed_limit, false, Some("storage_io")),
+            "storage_io"
+        );
+        assert_eq!(
+            migration_failure_reply_class(&fixed_limit, false, Some("permission_denied")),
+            "node_local"
+        );
+        assert_eq!(
+            migration_failure_reply_class(&fixed_limit, false, Some("geo_residency_violation")),
+            "node_local"
+        );
+        // A 403/409/413 (and geo_residency_violation) statement refusal whose inverse failed
+        // locally also reports the inverse's halting class so Multi-Raft does not advance with
+        // unrolled objects left behind.
+        let geo_err = DbError::PermissionDenied(
+            "geo_residency_violation: empty tenant_id denied write to region 'us-east-1'".into(),
+        );
+        assert_eq!(migration_error_class(&geo_err), "geo_residency_violation");
+        assert_eq!(
+            migration_failure_reply_class(&geo_err, false, None),
+            "geo_residency_violation"
+        );
         for stmt_err in [
             DbError::PermissionDenied("denied".into()),
+            geo_err,
             DbError::Conflict("conflict".into()),
             DbError::PayloadTooLarge("too large".into()),
         ] {
@@ -36190,7 +36257,37 @@ mod edge_sync_tests {
                 migration_failure_reply_class(&stmt_err, false, Some("permission_denied")),
                 "node_local"
             );
+            assert_eq!(
+                migration_failure_reply_class(&stmt_err, false, Some("geo_residency_violation")),
+                "node_local"
+            );
         }
+        // Verify HTTP class header attachment on fixed-limit vs transient ResourceExhausted.
+        let transient_re = DbError::ResourceExhausted("memory".into());
+        assert_eq!(db_error_http_class(&fixed_limit), (429, "limit_reached"));
+        assert_eq!(db_error_http_class(&transient_re), (429, "resource_exhausted"));
+        let ch_lim = clickhouse_mapped_db_error(&fixed_limit, "q_lim", "TabSeparated");
+        assert_eq!(ch_lim.status, 500);
+        assert_eq!(unavailable_header(&ch_lim, "X-TrajectDB-Error-Class"), Some("limit_reached"));
+        assert!(String::from_utf8_lossy(&ch_lim.body).contains("Code: 241."));
+        let rest_lim = db_err_to_http_resp(DbError::ResourceExhausted(
+            "branch limit reached (MAX_BRANCHES = 4096); drop unused branches first".into(),
+        ));
+        assert_eq!(rest_lim.status, 429);
+        assert_eq!(unavailable_header(&rest_lim, "X-TrajectDB-Error-Class"), Some("limit_reached"));
+        let rest_trans = db_err_to_http_resp(DbError::ResourceExhausted("memory".into()));
+        assert_eq!(rest_trans.status, 429);
+        assert_eq!(unavailable_header(&rest_trans, "X-TrajectDB-Error-Class"), None);
+        let otlp_lim = otlp_ingest_err_to_http_resp(DbError::ResourceExhausted(
+            "branch 'b1' overlay spans (100001) exceed MAX_OVERLAY_SPANS_PER_BRANCH (100000)".into(),
+        ));
+        assert_eq!(otlp_lim.status, 429);
+        assert_eq!(unavailable_header(&otlp_lim, "Retry-After"), Some("1"));
+        assert_eq!(unavailable_header(&otlp_lim, "X-TrajectDB-Error-Class"), Some("limit_reached"));
+        let otlp_trans = otlp_ingest_err_to_http_resp(DbError::ResourceExhausted("memory".into()));
+        assert_eq!(otlp_trans.status, 429);
+        assert_eq!(unavailable_header(&otlp_trans, "Retry-After"), Some("1"));
+        assert_eq!(unavailable_header(&otlp_trans, "X-TrajectDB-Error-Class"), None);
         let io = DbError::Storage("disk".into());
         assert_eq!(
             migration_failure_reply_class(&io, false, Some("timeout")),

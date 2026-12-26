@@ -2531,6 +2531,16 @@ impl BranchCatalog {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
+        let key = (tenant_id.to_string(), name.to_string());
+        let check_exists_first = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
+        );
+        if check_exists_first && g.branches.contains_key(&key) {
+            return Err(DbError::InvalidArgument(format!(
+                "branch '{name}' already exists for tenant '{tenant_id}'"
+            )));
+        }
+
         if g.branches.len() >= MAX_BRANCHES {
             return Err(DbError::ResourceExhausted(format!(
                 "branch limit reached (MAX_BRANCHES = {MAX_BRANCHES}); drop unused branches first"
@@ -2548,8 +2558,7 @@ impl BranchCatalog {
             )));
         }
 
-        let key = (tenant_id.to_string(), name.to_string());
-        if g.branches.contains_key(&key) {
+        if !check_exists_first && g.branches.contains_key(&key) {
             return Err(DbError::InvalidArgument(format!(
                 "branch '{name}' already exists for tenant '{tenant_id}'"
             )));
