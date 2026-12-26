@@ -428,6 +428,7 @@ export interface QueryExternalLakeOptions {
 }
 
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+const EXPLICIT_RETRY_AFTER_STATUS = new Set([429, 503]);
 
 const READ_ONLY_POST_PATHS = new Set([
   "/api/v1/export/parquet",
@@ -1233,7 +1234,12 @@ export class TrajectClient {
     reqPath: string,
     body?: Buffer | string | object,
     contentType?: string,
-    extraOpts?: { idempotencyKey?: string; signal?: AbortSignal; timeoutMs?: number }
+    extraOpts?: {
+      idempotencyKey?: string;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+      retryOnlyExplicitRetryAfter?: boolean;
+    }
   ): Promise<{ status: number; headers: http.IncomingHttpHeaders; data: Buffer }> {
     const payload =
       body === undefined
@@ -1247,14 +1253,15 @@ export class TrajectClient {
     const upperMethod = method.toUpperCase();
     let mutating = upperMethod === "PUT" || upperMethod === "PATCH" || upperMethod === "DELETE";
     let idempotencyKey = extraOpts?.idempotencyKey;
-    let canRetryAfterSend = true;
+    const retryOnlyExplicitRetryAfter = Boolean(extraOpts?.retryOnlyExplicitRetryAfter);
+    let canRetryAfterSend = !retryOnlyExplicitRetryAfter;
     if (upperMethod === "POST") {
       const cls = classifyPostRoute(reqPath, body);
       mutating = cls.mutating;
       if (!idempotencyKey && cls.serverDeduped) {
         idempotencyKey = crypto.randomUUID();
       }
-      canRetryAfterSend = cls.autoRetryable || Boolean(idempotencyKey);
+      canRetryAfterSend = !retryOnlyExplicitRetryAfter && (cls.autoRetryable || Boolean(idempotencyKey));
     }
 
     const basePath = this.url.pathname.replace(/\/$/, "");
@@ -1374,7 +1381,8 @@ export class TrajectClient {
           typeof retryAfterRaw === "string"
             ? retryAfterRaw.trim().length > 0
             : Array.isArray(retryAfterRaw) && retryAfterRaw.some((v) => v.trim().length > 0);
-        const isInflight409 = res.status === 409 && Boolean(idempotencyKey) && hasRetryAfter;
+        const isInflight409 =
+          !retryOnlyExplicitRetryAfter && res.status === 409 && Boolean(idempotencyKey) && hasRetryAfter;
 
         if (isInflight409) {
           outcomeAmbiguous = true;
@@ -1396,7 +1404,10 @@ export class TrajectClient {
           );
         }
 
-        if (RETRYABLE_STATUS.has(res.status) && canRetryAfterSend && attempt < this.maxRetries) {
+        const retryableStatusAfterSend = retryOnlyExplicitRetryAfter
+          ? EXPLICIT_RETRY_AFTER_STATUS.has(res.status) && hasRetryAfter
+          : RETRYABLE_STATUS.has(res.status) && canRetryAfterSend;
+        if (retryableStatusAfterSend && attempt < this.maxRetries) {
           const parsedDelay = parseRetryAfterMs(retryAfterRaw, this.backoffMaxMs);
           const delayMs =
             parsedDelay !== undefined
@@ -2194,7 +2205,14 @@ export class TrajectClient {
     if (opts.tenant_id !== undefined) params.push(`tenant_id=${encodeURIComponent(opts.tenant_id)}`);
     if (opts.if_exists) params.push("if_exists=true");
     const qs = params.length > 0 ? `?${params.join("&")}` : "";
-    const r = await this.requestRaw("DELETE", `/api/v1/streaming/rollups/${nameEnc}${qs}`);
+    const hasTenant = typeof opts.tenant_id === "string" && opts.tenant_id.trim().length > 0;
+    const r = await this.requestRaw(
+      "DELETE",
+      `/api/v1/streaming/rollups/${nameEnc}${qs}`,
+      undefined,
+      undefined,
+      { retryOnlyExplicitRetryAfter: !hasTenant }
+    );
     return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
@@ -2385,7 +2403,13 @@ export class TrajectClient {
     if (opts.tenant_id !== undefined) params.push(`tenant_id=${encodeURIComponent(opts.tenant_id)}`);
     if (opts.if_exists) params.push("if_exists=true");
     const qs = params.length > 0 ? `?${params.join("&")}` : "";
-    const r = await this.requestRaw("DELETE", `/api/v1/lake/external-tables/${nameEnc}${qs}`);
+    const r = await this.requestRaw(
+      "DELETE",
+      `/api/v1/lake/external-tables/${nameEnc}${qs}`,
+      undefined,
+      undefined,
+      { retryOnlyExplicitRetryAfter: true }
+    );
     return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 

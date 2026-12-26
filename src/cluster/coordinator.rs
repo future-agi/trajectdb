@@ -44249,8 +44249,10 @@ fn run_post_cutover_roll_forward_inner(
                     ));
                 }
             }
-            // Source shard confirmed 100% pruned -> remove from `pending_prune_sources` & persist!
-            let remaining_after = {
+            // Source shard confirmed 100% pruned -> remove from `pending_prune_sources` and persist
+            // locally. Leave Raft `rebalance.pruning` unchanged until the final clear so a slower
+            // peer coordinator cannot rewrite an active record over a finished migration.
+            {
                 let Ok(mut g) = state.active_migration.write() else {
                     return Err((500, "rebalance lock poisoned".into()));
                 };
@@ -44261,32 +44263,6 @@ fn run_post_cutover_roll_forward_inner(
                     );
                     let _ = state.persist_migration_snapshot(Some(mig));
                     state.cache_epoch.fetch_add(1, Ordering::AcqRel);
-                    mig.pending_prune_sources.clone()
-                } else {
-                    Vec::new()
-                }
-            };
-            if has_raft_control_plane(state) {
-                let pr_meta = build_raft_pruning_metadata_json(
-                    !remaining_after.is_empty(),
-                    &snapshot.migration_id,
-                    snapshot.new_shard_id,
-                    &snapshot.new_endpoints,
-                    &snapshot.source_shards,
-                    &remaining_after,
-                    snapshot.prune_source,
-                );
-                if let Err(e) = propose_catalog_command_via_raft(
-                    state,
-                    &ClusterCatalogCommand::SetMetadata {
-                        key: "rebalance.pruning".into(),
-                        value: pr_meta,
-                    },
-                    Duration::from_secs(5),
-                ) {
-                    eprintln!(
-                        "[trajectdb-coord] warning: Raft rebalance.pruning progress checkpoint failed (will retry on final clear): {e}"
-                    );
                 }
             }
         }
@@ -45187,6 +45163,7 @@ fn apply_rebalance_catalog_metadata(
     ring_w: &mut ConsistentHashRing,
     require_https_shards: bool,
 ) {
+    let mut dw_active_mig_id: Option<String> = None;
     if let Some(dw_raw) = dw_raw_opt
         && let Ok(dw_val) = json::parse(dw_raw)
     {
@@ -45195,6 +45172,11 @@ fn apply_rebalance_catalog_metadata(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if dw_active {
+            dw_active_mig_id = dw_val
+                .get("migration_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             if let Some(new_sid) = dw_val.get("shard_id").and_then(|v| v.as_u64())
                 && let Some(raw_eps) = dw_val.get("endpoints").and_then(|v| v.as_array())
             {
@@ -45208,10 +45190,7 @@ fn apply_rebalance_catalog_metadata(
                             norm_eps.push(norm);
                         }
                     }
-                    let dw_mig_id = dw_val
-                        .get("migration_id")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty());
+                    let dw_mig_id = dw_active_mig_id.as_deref();
                     let dw_unknown_register = dw_val
                         .get("register_outcome_unknown")
                         .and_then(|v| v.as_bool())
@@ -45232,21 +45211,20 @@ fn apply_rebalance_catalog_metadata(
                     if !norm_eps.is_empty() && active_same_target {
                         // `rebalance.dual_write` holds one migration at a time, so this
                         // coordinator can miss the clear between an aborted migration and a retry
-                        // to the same shard. It adopts the retry's id, and its endpoints when they
-                        // differ, in place, so the retry's own clear also ends this dual-write and
-                        // writes go to the retry's target. Phase, sources and the unknown-outcome
-                        // flag are kept.
+                        // to the same shard. It adopts the retry's id and rebuilds `target_ring`
+                        // and `new_endpoints` from the current ring in place, so the retry's own
+                        // clear also ends this dual-write and writes route to the retry's target
+                        // even if another shard joined in between. Phase, sources and the
+                        // unknown-outcome flag are kept.
                         if let Some(id) = dw_mig_id
                             && let Some(ref mut m) = *mig_w
                             && m.migration_id != id
                         {
                             m.migration_id = id.to_string();
-                            if m.new_endpoints != norm_eps {
-                                let mut t_ring = ring_w.clone();
-                                t_ring.add_shard(new_sid, norm_eps.clone());
-                                m.target_ring = t_ring;
-                                m.new_endpoints = norm_eps;
-                            }
+                            let mut t_ring = ring_w.clone();
+                            t_ring.add_shard(new_sid, norm_eps.clone());
+                            m.target_ring = t_ring;
+                            m.new_endpoints = norm_eps;
                         }
                     } else if !norm_eps.is_empty() && !already_aborted_same {
                         let mut t_ring = ring_w.clone();
@@ -45314,6 +45292,7 @@ fn apply_rebalance_catalog_metadata(
         }
     }
 
+    let mut cleared_pruning: Option<(String, u32)> = None;
     if let Some(pr_raw) = pr_raw_opt
         && let Ok(pr_val) = json::parse(pr_raw)
     {
@@ -45400,6 +45379,14 @@ fn apply_rebalance_catalog_metadata(
                 }
             }
         } else {
+            if !pr_mig_id.is_empty()
+                && let Some(pr_sid) = pr_val
+                    .get("shard_id")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+            {
+                cleared_pruning = Some((pr_mig_id.clone(), pr_sid));
+            }
             let prune_source = pr_val
                 .get("prune_source")
                 .and_then(|v| v.as_bool())
@@ -45407,17 +45394,44 @@ fn apply_rebalance_catalog_metadata(
             let all_sources =
                 parse_shard_endpoint_pairs(pr_val.get("source_shards"), require_https_shards);
             if let Some(ref mut mig) = *mig_w
-                && mig.phase == RebalancePhase::Pruning
-                && (pr_mig_id.is_empty() || mig.migration_id == pr_mig_id)
+                && ((mig.phase == RebalancePhase::Pruning
+                    && (pr_mig_id.is_empty() || mig.migration_id == pr_mig_id))
+                    || (matches!(
+                        mig.phase,
+                        RebalancePhase::Preparing | RebalancePhase::Verifying
+                    ) && !pr_mig_id.is_empty()
+                        && mig.migration_id == pr_mig_id
+                        && catalog_sids.contains(&mig.new_shard_id)))
             {
+                if matches!(
+                    mig.phase,
+                    RebalancePhase::Preparing | RebalancePhase::Verifying
+                ) {
+                    mig.target_ring = ring_w.clone();
+                }
+                mig.dual_write_active = false;
                 mig.pending_prune_sources.clear();
                 mig.prune_source = prune_source;
-                if !all_sources.is_empty() {
+                let has_sources = !all_sources.is_empty();
+                if has_sources {
                     mig.source_shards = all_sources;
                 }
+                mig.register_outcome_unknown = false;
                 mig.last_error = None;
                 mig.phase = RebalancePhase::Committed;
                 mig.completed_ns = Some(now_unix_nanos());
+                let _ = state.persist_migration_snapshot(Some(mig));
+                if !prune_source
+                    && has_sources
+                    && !ret_w.iter().any(|r| r.migration_id == mig.migration_id)
+                {
+                    ret_w.push(RetainedSourceExclusion {
+                        migration_id: mig.migration_id.clone(),
+                        new_shard_id: mig.new_shard_id,
+                        target_ring: mig.target_ring.clone(),
+                        source_shards: mig.source_shards.clone(),
+                    });
+                }
             } else if !prune_source
                 && !all_sources.is_empty()
                 && let Some(new_sid) = pr_val.get("shard_id").and_then(|v| v.as_u64())
@@ -45455,6 +45469,50 @@ fn apply_rebalance_catalog_metadata(
                     m.phase = RebalancePhase::Committed;
                     *mig_w = Some(m);
                 }
+            }
+        }
+    }
+    // If a later migration has overwritten `rebalance.pruning` and finished, end a superseded
+    // local `Preparing` or `Verifying` record once the foreign cleared record proves it ran later
+    // (its shard is listed in the catalog and either matches our target shard or was absent from
+    // our `target_ring`), provided `rebalance.dual_write` is no longer active for our migration.
+    if let Some((pr_mig_id, pr_sid)) = cleared_pruning
+        && let Some(ref mut mig) = *mig_w
+        && mig.migration_id != pr_mig_id
+        && dw_active_mig_id.as_deref() != Some(mig.migration_id.as_str())
+    {
+        let proves_later = catalog_sids.contains(&pr_sid)
+            && (pr_sid == mig.new_shard_id
+                || !mig
+                    .target_ring
+                    .all_shards()
+                    .iter()
+                    .any(|s| s.shard_id == pr_sid));
+        if proves_later {
+            if catalog_sids.contains(&mig.new_shard_id) {
+                if matches!(
+                    mig.phase,
+                    RebalancePhase::Preparing | RebalancePhase::Verifying
+                ) {
+                    mig.dual_write_active = false;
+                    mig.register_outcome_unknown = false;
+                    mig.target_ring = ring_w.clone();
+                    mig.last_error = None;
+                    mig.phase = RebalancePhase::Committed;
+                    mig.completed_ns = Some(now_unix_nanos());
+                    let _ = state.persist_migration_snapshot(Some(mig));
+                }
+            } else if mig.phase == RebalancePhase::Preparing
+                && mig.source_shards.is_empty()
+                && !mig.register_outcome_unknown
+                && !state.rebalance_cutover_started.load(Ordering::Acquire)
+            {
+                mig.dual_write_active = false;
+                mig.phase = RebalancePhase::Aborted(
+                    "rebalance superseded by later migration before cutover".into(),
+                );
+                mig.completed_ns = Some(now_unix_nanos());
+                let _ = state.persist_migration_snapshot(Some(mig));
             }
         }
     }
@@ -54895,6 +54953,572 @@ Content-Length: {}
         drop(coord);
     }
 
+    /// A coordinator whose local migration is `Preparing` or `Verifying` must end it once
+    /// `rebalance.pruning` is cleared — either for its own id (with the target shard listed), or
+    /// for a later migration whose cleared record proves it ran afterwards — while ignoring
+    /// earlier-move clears, preserving active `Pruning` transitions, rebuilding `target_ring` on
+    /// same-shard retries, and persisting the terminal state.
+    #[test]
+    fn test_catalog_sync_commits_preparing_migration_when_pruning_already_cleared() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "trajectdb_cat_sync_finish_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let coord = spawn_coordinator_with_config(
+            ring.clone(),
+            CoordinatorConfig::new("127.0.0.1:0").with_state_dir(&state_dir),
+        )
+        .unwrap();
+        let st: &CoordinatorState = coord.state();
+        let target_ep = "http://127.0.0.1:12".to_string();
+        let updated_target_ep = "http://127.0.0.1:22".to_string();
+        let shard4_ep = "http://127.0.0.1:14".to_string();
+        let mut target_ring = ring.clone();
+        target_ring.add_shard(3, vec![target_ep.clone()]);
+        let mut updated_target_ring = ring.clone();
+        updated_target_ring.add_shard(3, vec![updated_target_ep.clone()]);
+        let mut ring_014 = ring.clone();
+        ring_014.add_shard(4, vec![shard4_ep.clone()]);
+        let mut ring_0134 = target_ring.clone();
+        ring_0134.add_shard(4, vec![shard4_ep.clone()]);
+        let sources: Vec<(u32, Vec<String>)> = ring
+            .all_shards()
+            .iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect();
+        let mig_id = "rebal-3-finish";
+        let active_dw = build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_ep),
+            mig_id,
+            false,
+        );
+        let cleared_dw = build_raft_dual_write_cleared_json(3, mig_id);
+        let cleared_pr = build_raft_pruning_metadata_json(
+            false,
+            mig_id,
+            3,
+            std::slice::from_ref(&target_ep),
+            &[],
+            &[],
+            true,
+        );
+        let sync = |dw: Option<&str>,
+                    pr: Option<&str>,
+                    catalog: &[u32],
+                    ring_in: &ConsistentHashRing,
+                    retained: &mut Vec<RetainedSourceExclusion>,
+                    mig: &mut Option<ActiveMigration>| {
+            let mut ring_w = ring_in.clone();
+            apply_rebalance_catalog_metadata(
+                st,
+                dw,
+                pr,
+                None,
+                &catalog.iter().copied().collect::<HashSet<u32>>(),
+                retained,
+                mig,
+                &mut ring_w,
+                false,
+            );
+        };
+
+        // 1. Sibling coordinator observes the active dual-write before cutover.
+        let mut retained = Vec::new();
+        let mut preparing = None;
+        sync(
+            Some(active_dw.as_str()),
+            None,
+            &[0, 1],
+            &ring,
+            &mut retained,
+            &mut preparing,
+        );
+        let m = preparing.as_ref().expect("preparing migration installed");
+        assert_eq!(m.migration_id, mig_id);
+        assert_eq!(m.phase, RebalancePhase::Preparing);
+        assert!(m.dual_write_active);
+
+        // 2. While the target shard is not yet in the catalog, a cleared `rebalance.pruning`
+        //    record must not mark the migration Committed.
+        let mut before_cutover = preparing.clone();
+        sync(
+            None,
+            Some(cleared_pr.as_str()),
+            &[0, 1],
+            &ring,
+            &mut retained,
+            &mut before_cutover,
+        );
+        let m = before_cutover.as_ref().expect("migration kept");
+        assert_eq!(m.phase, RebalancePhase::Preparing);
+        assert!(m.dual_write_active);
+
+        // 3. Final catalog arrives with target shard registered, a differing ring, and both
+        //    metadata keys cleared: commits, clears dual-write & register_outcome_unknown,
+        //    updates target_ring, and persists the Committed state.
+        let mut finished = preparing.clone();
+        if let Some(ref mut m) = finished {
+            m.register_outcome_unknown = true;
+        }
+        sync(
+            Some(cleared_dw.as_str()),
+            Some(cleared_pr.as_str()),
+            &[0, 1, 3],
+            &updated_target_ring,
+            &mut retained,
+            &mut finished,
+        );
+        let m = finished.as_ref().expect("committed migration kept");
+        assert_eq!(m.migration_id, mig_id);
+        assert_eq!(m.phase, RebalancePhase::Committed);
+        assert!(!m.dual_write_active);
+        assert!(!m.register_outcome_unknown);
+        assert!(m.completed_ns.is_some());
+        assert!(!m.phase.is_in_flight());
+        assert_eq!(
+            m.target_ring
+                .all_shards()
+                .iter()
+                .find(|s| s.shard_id == 3)
+                .map(|s| s.endpoints.clone()),
+            Some(vec![updated_target_ep.clone()]),
+            "target_ring must adopt the synced catalog ring"
+        );
+        let persisted = load_active_migration_from_dir(&state_dir)
+            .expect("load persisted migration")
+            .expect("committed migration persisted");
+        assert_eq!(persisted.phase, RebalancePhase::Committed);
+        assert!(!persisted.dual_write_active);
+        assert!(!persisted.register_outcome_unknown);
+
+        // 4. Even if `rebalance.dual_write` is still active when the final catalog arrives,
+        //    the finished-move branch clears `dual_write_active` and transitions to Committed.
+        let mut finished_stale_dw = preparing.clone();
+        if let Some(ref mut m) = finished_stale_dw {
+            m.register_outcome_unknown = true;
+        }
+        sync(
+            Some(active_dw.as_str()),
+            Some(cleared_pr.as_str()),
+            &[0, 1, 3],
+            &target_ring,
+            &mut retained,
+            &mut finished_stale_dw,
+        );
+        let m = finished_stale_dw.as_ref().expect("committed migration kept");
+        assert_eq!(m.phase, RebalancePhase::Committed);
+        assert!(!m.dual_write_active);
+        assert!(!m.register_outcome_unknown);
+        assert!(m.completed_ns.is_some());
+
+        // 5. Cleared `rebalance.pruning` naming another migration or another shard does not end
+        //    this migration.
+        for unrelated_pr in [
+            build_raft_pruning_metadata_json(
+                false,
+                "rebal-3-other",
+                3,
+                std::slice::from_ref(&target_ep),
+                &[],
+                &[],
+                true,
+            ),
+            build_raft_pruning_metadata_json(
+                false,
+                "",
+                2,
+                std::slice::from_ref(&target_ep),
+                &[],
+                &[],
+                true,
+            ),
+        ] {
+            let mut kept = preparing.clone();
+            sync(
+                Some(active_dw.as_str()),
+                Some(unrelated_pr.as_str()),
+                &[0, 1, 3],
+                &target_ring,
+                &mut retained,
+                &mut kept,
+            );
+            let m = kept.as_ref().expect("migration kept");
+            assert_eq!(m.phase, RebalancePhase::Preparing);
+            assert!(m.dual_write_active);
+        }
+
+        // 6. A `prune_source: false` move that finishes before this coordinator polls commits
+        //    the migration, clears dual-write, and retains source exclusions.
+        let cleared_pr_no_prune = build_raft_pruning_metadata_json(
+            false,
+            mig_id,
+            3,
+            std::slice::from_ref(&target_ep),
+            &sources,
+            &[],
+            false,
+        );
+        let mut retained_no_prune = Vec::new();
+        let mut finished_no_prune = preparing.clone();
+        sync(
+            Some(cleared_dw.as_str()),
+            Some(cleared_pr_no_prune.as_str()),
+            &[0, 1, 3],
+            &target_ring,
+            &mut retained_no_prune,
+            &mut finished_no_prune,
+        );
+        let m = finished_no_prune.as_ref().expect("committed migration kept");
+        assert_eq!(m.phase, RebalancePhase::Committed);
+        assert!(!m.dual_write_active);
+        assert!(!m.prune_source);
+        assert_eq!(m.source_shards, sources);
+        assert!(
+            retained_no_prune
+                .iter()
+                .any(|r| r.migration_id == mig_id && r.new_shard_id == 3 && r.source_shards == sources),
+            "retained source exclusions must be recorded for a prune_source=false move"
+        );
+
+        // 7. Later move B (shard 4) overwrote both records after A (shard 3) finished:
+        //    one sync with {0, 1, 3, 4} and both records cleared for B commits A, clears
+        //    dual-write & register_outcome_unknown, updates target_ring to include shard 4,
+        //    takes no other fields from B, and persists Committed.
+        let b_mig_id = "rebal-4-later";
+        let b_cleared_dw = build_raft_dual_write_cleared_json(4, b_mig_id);
+        let b_cleared_pr = build_raft_pruning_metadata_json(
+            false,
+            b_mig_id,
+            4,
+            std::slice::from_ref(&shard4_ep),
+            &sources,
+            &[],
+            false,
+        );
+        let mut retained_after_b = Vec::new();
+        let mut superseded_committed = preparing.clone();
+        if let Some(ref mut m) = superseded_committed {
+            m.register_outcome_unknown = true;
+        }
+        sync(
+            Some(b_cleared_dw.as_str()),
+            Some(b_cleared_pr.as_str()),
+            &[0, 1, 3, 4],
+            &ring_0134,
+            &mut retained_after_b,
+            &mut superseded_committed,
+        );
+        let m = superseded_committed
+            .as_ref()
+            .expect("superseded migration kept as Committed");
+        assert_eq!(m.phase, RebalancePhase::Committed);
+        assert!(!m.dual_write_active);
+        assert!(!m.register_outcome_unknown);
+        assert_eq!(m.migration_id, mig_id);
+        assert_eq!(m.new_shard_id, 3);
+        assert!(m.prune_source, "must not copy foreign prune_source");
+        assert!(m.source_shards.is_empty(), "must not copy foreign source_shards");
+        assert!(
+            m.target_ring.all_shards().iter().any(|s| s.shard_id == 4),
+            "target_ring must include shard 4 from the synced catalog ring"
+        );
+        assert!(
+            retained_after_b.iter().any(|r| r.migration_id == b_mig_id && r.new_shard_id == 4),
+            "foreign prune_source=false retained exclusions are still recorded"
+        );
+        let persisted = load_active_migration_from_dir(&state_dir)
+            .expect("load persisted superseded migration")
+            .expect("superseded committed migration persisted");
+        assert_eq!(persisted.phase, RebalancePhase::Committed);
+        assert!(!persisted.dual_write_active);
+
+        // 8. A to 3 aborted and a second try to 3 finished: one sync with cleared records for
+        //    the retry ends A so it is no longer in flight.
+        let retry_mig_id = "rebal-3-retry";
+        let retry_cleared_dw = build_raft_dual_write_cleared_json(3, retry_mig_id);
+        let retry_cleared_pr = build_raft_pruning_metadata_json(
+            false,
+            retry_mig_id,
+            3,
+            std::slice::from_ref(&target_ep),
+            &[],
+            &[],
+            true,
+        );
+        let mut after_retry = preparing.clone();
+        sync(
+            Some(retry_cleared_dw.as_str()),
+            Some(retry_cleared_pr.as_str()),
+            &[0, 1, 3],
+            &target_ring,
+            &mut retained,
+            &mut after_retry,
+        );
+        let m = after_retry.as_ref().expect("migration kept");
+        assert!(!m.phase.is_in_flight());
+        assert_eq!(m.phase, RebalancePhase::Committed);
+        assert!(!m.dual_write_active);
+
+        // 9. A to 3 aborted and B to 4 finished: one sync with {0, 1, 4} aborts a plain sibling
+        //    Preparing record and persists Aborted; when source_shards is set or
+        //    register_outcome_unknown is true, it stays Preparing.
+        let b_cleared_pr_prune = build_raft_pruning_metadata_json(
+            false,
+            b_mig_id,
+            4,
+            std::slice::from_ref(&shard4_ep),
+            &[],
+            &[],
+            true,
+        );
+        let mut aborted_sibling = preparing.clone();
+        sync(
+            Some(b_cleared_dw.as_str()),
+            Some(b_cleared_pr_prune.as_str()),
+            &[0, 1, 4],
+            &ring_014,
+            &mut retained,
+            &mut aborted_sibling,
+        );
+        let m = aborted_sibling.as_ref().expect("aborted migration kept");
+        assert!(
+            matches!(m.phase, RebalancePhase::Aborted(_)),
+            "expected Aborted, got {:?}",
+            m.phase
+        );
+        assert!(!m.dual_write_active);
+        assert!(m.completed_ns.is_some());
+        let persisted = load_active_migration_from_dir(&state_dir)
+            .expect("load persisted aborted migration")
+            .expect("superseded aborted migration persisted");
+        assert!(matches!(persisted.phase, RebalancePhase::Aborted(_)));
+        assert!(!persisted.dual_write_active);
+
+        let mut with_sources = preparing.clone();
+        if let Some(ref mut m) = with_sources {
+            m.source_shards = sources.clone();
+        }
+        sync(
+            Some(b_cleared_dw.as_str()),
+            Some(b_cleared_pr_prune.as_str()),
+            &[0, 1, 4],
+            &ring_014,
+            &mut retained,
+            &mut with_sources,
+        );
+        let m = with_sources.as_ref().expect("migration with sources kept");
+        assert_eq!(m.phase, RebalancePhase::Preparing);
+        assert!(m.dual_write_active);
+
+        let mut with_unknown = preparing.clone();
+        if let Some(ref mut m) = with_unknown {
+            m.register_outcome_unknown = true;
+        }
+        sync(
+            Some(b_cleared_dw.as_str()),
+            Some(b_cleared_pr_prune.as_str()),
+            &[0, 1, 4],
+            &ring_014,
+            &mut retained,
+            &mut with_unknown,
+        );
+        let m = with_unknown
+            .as_ref()
+            .expect("migration with register_outcome_unknown kept");
+        assert_eq!(m.phase, RebalancePhase::Preparing);
+        assert!(m.dual_write_active);
+
+        // 10. A cleared record of an earlier move to 3 (both when 3 is not listed and when 3 is
+        //     listed and already in the local target_ring) keeps the current Preparing migration
+        //     and leaves dual-write enabled.
+        let earlier_dw = build_raft_dual_write_cleared_json(3, "rebal-3-earlier");
+        let earlier_pr = build_raft_pruning_metadata_json(
+            false,
+            "rebal-3-earlier",
+            3,
+            std::slice::from_ref(&target_ep),
+            &[],
+            &[],
+            true,
+        );
+        let mut cur_to_4_no_3 = ActiveMigration::new(4, vec![shard4_ep.clone()], ring_014.clone());
+        cur_to_4_no_3.migration_id = "rebal-4-current".into();
+        let mut mig_4a = Some(cur_to_4_no_3);
+        sync(
+            Some(earlier_dw.as_str()),
+            Some(earlier_pr.as_str()),
+            &[0, 1],
+            &ring,
+            &mut retained,
+            &mut mig_4a,
+        );
+        let m = mig_4a.as_ref().expect("current migration kept");
+        assert_eq!(m.phase, RebalancePhase::Preparing);
+        assert!(m.dual_write_active);
+
+        // Same-shard retry while earlier move to 3 aborted (3 not listed).
+        let mut retry_3_active = preparing.clone();
+        sync(
+            Some(earlier_dw.as_str()),
+            Some(earlier_pr.as_str()),
+            &[0, 1],
+            &ring,
+            &mut retained,
+            &mut retry_3_active,
+        );
+        let m = retry_3_active.as_ref().expect("retry migration kept");
+        assert_eq!(m.phase, RebalancePhase::Preparing);
+        assert!(m.dual_write_active);
+
+        // Earlier move to 3 finished and is already in our target_ring {0, 1, 3, 4}.
+        let mut cur_to_4_with_3 =
+            ActiveMigration::new(4, vec![shard4_ep.clone()], ring_0134.clone());
+        cur_to_4_with_3.migration_id = "rebal-4-current".into();
+        let mut mig_4b = Some(cur_to_4_with_3);
+        sync(
+            Some(earlier_dw.as_str()),
+            Some(earlier_pr.as_str()),
+            &[0, 1, 3],
+            &target_ring,
+            &mut retained,
+            &mut mig_4b,
+        );
+        let m = mig_4b.as_ref().expect("current migration kept");
+        assert_eq!(m.phase, RebalancePhase::Preparing);
+        assert!(m.dual_write_active);
+
+        // 11. An active pruning record of this migration's own id next to a dual-write record
+        //     of somebody else transitions to Pruning, not Committed.
+        let pending = [sources[0].clone()];
+        let own_active_pr = build_raft_pruning_metadata_json(
+            true,
+            mig_id,
+            3,
+            std::slice::from_ref(&target_ep),
+            &sources,
+            &pending,
+            true,
+        );
+        let other_cleared_dw = build_raft_dual_write_cleared_json(4, "rebal-4-other");
+        let mut active_pruning_case = preparing.clone();
+        sync(
+            Some(other_cleared_dw.as_str()),
+            Some(own_active_pr.as_str()),
+            &[0, 1, 3],
+            &target_ring,
+            &mut retained,
+            &mut active_pruning_case,
+        );
+        let m = active_pruning_case.as_ref().expect("pruning migration kept");
+        assert_eq!(m.phase, RebalancePhase::Pruning);
+        assert_eq!(m.migration_id, mig_id);
+        assert!(!m.dual_write_active);
+
+        // 12. Verifying migration with its own cleared record commits (updating target_ring and
+        //     clearing register_outcome_unknown); with the target not listed, or with an empty
+        //     pruning migration_id, it remains Verifying.
+        let mut verifying = ActiveMigration::new(3, vec![target_ep.clone()], target_ring.clone());
+        verifying.migration_id = mig_id.into();
+        verifying.phase = RebalancePhase::Verifying;
+        verifying.dual_write_active = true;
+        verifying.register_outcome_unknown = true;
+
+        let mut verifying_unlisted = Some(verifying.clone());
+        sync(
+            Some(active_dw.as_str()),
+            Some(cleared_pr.as_str()),
+            &[0, 1],
+            &ring,
+            &mut retained,
+            &mut verifying_unlisted,
+        );
+        assert_eq!(
+            verifying_unlisted.as_ref().map(|m| &m.phase),
+            Some(&RebalancePhase::Verifying)
+        );
+
+        let empty_id_cleared_pr = build_raft_pruning_metadata_json(
+            false,
+            "",
+            3,
+            std::slice::from_ref(&target_ep),
+            &[],
+            &[],
+            true,
+        );
+        let mut verifying_empty_id = Some(verifying.clone());
+        sync(
+            Some(active_dw.as_str()),
+            Some(empty_id_cleared_pr.as_str()),
+            &[0, 1, 3],
+            &updated_target_ring,
+            &mut retained,
+            &mut verifying_empty_id,
+        );
+        assert_eq!(
+            verifying_empty_id.as_ref().map(|m| &m.phase),
+            Some(&RebalancePhase::Verifying)
+        );
+
+        let mut verifying_committed = Some(verifying);
+        sync(
+            Some(cleared_dw.as_str()),
+            Some(cleared_pr.as_str()),
+            &[0, 1, 3],
+            &updated_target_ring,
+            &mut retained,
+            &mut verifying_committed,
+        );
+        let m = verifying_committed
+            .as_ref()
+            .expect("committed verifying migration kept");
+        assert_eq!(m.phase, RebalancePhase::Committed);
+        assert!(!m.dual_write_active);
+        assert!(!m.register_outcome_unknown);
+        assert_eq!(
+            m.target_ring
+                .all_shards()
+                .iter()
+                .find(|s| s.shard_id == 3)
+                .map(|s| s.endpoints.clone()),
+            Some(vec![updated_target_ep]),
+            "Verifying -> Committed must refresh target_ring"
+        );
+
+        // 13. Adopting a retry's migration_id for the same shard rebuilds target_ring from the
+        //     current ring even when the target endpoints are unchanged (e.g. shard 4 joined in
+        //     between).
+        let retry_same_ep_dw = build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_ep),
+            retry_mig_id,
+            false,
+        );
+        let mut retry_adopted = preparing;
+        sync(
+            Some(retry_same_ep_dw.as_str()),
+            Some(b_cleared_pr_prune.as_str()),
+            &[0, 1, 4],
+            &ring_014,
+            &mut retained,
+            &mut retry_adopted,
+        );
+        let m = retry_adopted.as_ref().expect("retry migration adopted");
+        assert_eq!(m.migration_id, retry_mig_id);
+        assert_eq!(m.phase, RebalancePhase::Preparing);
+        assert!(m.dual_write_active);
+        assert!(
+            m.target_ring.all_shards().iter().any(|s| s.shard_id == 4),
+            "retry adoption must rebuild target_ring from the current ring even with identical endpoints"
+        );
+
+        drop(coord);
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
     /// The coordinator parses migration `sql` with the level-aware splitter so nested block
     /// comments accepted by level-2 shards (and standalone replicas) are accepted at the
     /// coordinator instead of returning HTTP 400, while level-1 shards retain flat comment
@@ -55483,6 +56107,112 @@ mod route_fence_cutover_tests {
             .expect("the source was pruned");
         assert!(fence < prune);
         assert!(position_of(&target_seen, &fence_line).is_some());
+        drop(coord);
+    }
+
+    /// Roll-forward pruning across multiple source shards emits only the final `active: false`
+    /// `rebalance.pruning` clear proposal, with no intermediate per-shard `active: true`
+    /// progress writes.
+    #[test]
+    fn roll_forward_pruning_emits_only_final_inactive_pruning_proposal() {
+        let (src0, src0_seen) = spawn_rollforward_shard(7, None);
+        let (src1, src1_seen) = spawn_rollforward_shard(7, None);
+        let (target, _) = spawn_rollforward_shard(7, None);
+        let topology = format!(
+            r#"{{"epoch":8,"shards":{{"0":["{src0}"],"1":["{src1}"],"3":["{target}"]}},"metadata":{{}}}}"#
+        );
+        let (raft, raft_seen) = spawn_route_stub(move |line| {
+            if line.starts_with("POST /propose") {
+                (200, r#"{"epoch":9}"#.to_string())
+            } else {
+                (200, topology.clone())
+            }
+        });
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![raft];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(
+            parse_shard_spec(&format!("0={src0},1={src1}")).unwrap(),
+            cfg,
+        )
+        .unwrap();
+        let st: &CoordinatorState = coord.state();
+        st.roll_forward_in_progress.store(true, Ordering::Release);
+
+        let mut t_ring = parse_shard_spec(&format!("0={src0},1={src1}")).unwrap();
+        t_ring.add_shard(3, vec![target.clone()]);
+        let mut m1 = ActiveMigration::new(3, vec![target], t_ring);
+        m1.migration_id = "m1".into();
+        m1.phase = RebalancePhase::Pruning;
+        m1.dual_write_active = false;
+        m1.source_shards = vec![(0, vec![src0]), (1, vec![src1])];
+        m1.pending_prune_sources = m1.source_shards.clone();
+        m1.prune_source = true;
+        m1.route_fence_epoch = 7;
+        *st.active_migration.write().unwrap() = Some(m1);
+
+        run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(1))
+            .expect("roll-forward over two source shards must complete");
+        assert_eq!(phase_of(st), Some(RebalancePhase::Committed));
+        assert!(
+            position_of(&src0_seen, "POST /api/v1/internal/shard/prune_traces").is_some(),
+            "source shard 0 must be pruned"
+        );
+        assert!(
+            position_of(&src1_seen, "POST /api/v1/internal/shard/prune_traces").is_some(),
+            "source shard 1 must be pruned"
+        );
+
+        let pruning_proposals: Vec<JsonValue> = raft_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.starts_with("POST /propose"))
+            .filter_map(|req| req.split_once("\r\n\r\n").map(|(_, body)| body))
+            .filter_map(|body| json::parse(body).ok())
+            .filter(|cmd| {
+                cmd.get("op").and_then(|v| v.as_str()) == Some("set_meta")
+                    && cmd.get("key").and_then(|v| v.as_str()) == Some("rebalance.pruning")
+            })
+            .map(|cmd| {
+                let raw = cmd
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .expect("rebalance.pruning value must be a JSON string");
+                json::parse(raw).expect("rebalance.pruning value must parse as JSON")
+            })
+            .collect();
+
+        assert_eq!(
+            pruning_proposals.len(),
+            1,
+            "expected exactly one rebalance.pruning proposal (no per-shard progress writes): {pruning_proposals:?}"
+        );
+        assert_eq!(
+            pruning_proposals[0].get("active").and_then(|v| v.as_bool()),
+            Some(false),
+            "the sole rebalance.pruning proposal must be the final active:false clear: {:?}",
+            pruning_proposals[0]
+        );
+        assert_eq!(
+            pruning_proposals[0]
+                .get("migration_id")
+                .and_then(|v| v.as_str()),
+            Some("m1"),
+            "the clear proposal must name m1: {:?}",
+            pruning_proposals[0]
+        );
+        assert_eq!(
+            pruning_proposals[0]
+                .get("pending_prune_sources")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(0),
+            "the clear proposal must have empty pending_prune_sources: {:?}",
+            pruning_proposals[0]
+        );
+
+        st.roll_forward_in_progress.store(false, Ordering::Release);
         drop(coord);
     }
 
