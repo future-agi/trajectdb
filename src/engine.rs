@@ -14550,12 +14550,14 @@ impl TrajectDb {
         }
     }
 
-    /// Record, on a storage node whose database belongs to Raft shard `shard_id`, that it has
-    /// applied every entry its group had committed as of `at_ns`: the time a follower received
-    /// a leader commit index it has since applied, or the time a leader holding a quorum ended
-    /// an apply pass caught up. The next checkpoint this writer publishes carries the
-    /// latest such time as [`RaftCheckpoint::captured_ns`], so readers can bound how stale the
-    /// published data is. Only node-local publication metadata changes, never replicated state.
+    /// Record, on a storage node whose database belongs to Raft shard `shard_id`, its freshness
+    /// time `at_ns`: on a leader holding a quorum, the time it ended an apply pass having applied
+    /// every entry its group had committed; on a follower, the later time it received from its
+    /// current-term leader a commit index or `apply_results.through` index it has since applied
+    /// (meaning it has applied everything the leader had applied by then). The next checkpoint
+    /// this writer publishes carries the latest such time as [`RaftCheckpoint::captured_ns`], so
+    /// readers can bound how stale the published data is. Only node-local publication metadata
+    /// changes, never replicated state.
     pub(crate) fn note_raft_caught_up(&self, shard_id: u32, at_ns: u64) {
         if let Some(state) = self.raft_checkpoint.get()
             && state.shard_id == shard_id
