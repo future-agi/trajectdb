@@ -4475,6 +4475,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         false
     };
 
+    cfg.multi_raft_member = multi_raft_setup.is_some();
     let db = match TrajectDb::open_with_canonical_mv_non_finite(
         cfg,
         canonical_mv_non_finite_on_open,

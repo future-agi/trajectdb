@@ -3387,8 +3387,15 @@ where
         for (_, mut mixed) in by_bucket {
             if mixed.len() >= min_req {
                 mixed.sort_by_key(|s| s.zonemap.segment_id);
-                mixed.truncate(max_per_cycle);
-                return mixed;
+                for chunk in mixed.chunks(max_per_cycle) {
+                    if chunk.len() >= min_req
+                        && discover_tenant_repack_work(chunk, config)
+                            .map(|w| w.is_some())
+                            .unwrap_or(true)
+                    {
+                        return chunk.to_vec();
+                    }
+                }
             }
         }
         return Vec::new();
@@ -3569,6 +3576,7 @@ where
             &snapshot,
             &all_sorted,
             &runs,
+            2,
             MAX_SPANS_PER_COMPACTION_BATCH,
             MAX_DISK_BYTES_PER_COMPACTED_SEG,
             tidx_batch_budget,
@@ -3793,24 +3801,17 @@ where
             },
         );
         run_issues.log_if_overlap_stopped_merge("compact_local_unpinned_tenant");
-        for (run_start, run_end) in raw_runs {
-            let safe_end = crate::storage::columnar_seg::trim_run_end_by_may_end(
-                &all_sorted,
-                run_start,
-                run_end,
-                |&idx| {
-                    let z = &snapshot[idx].zonemap;
-                    (z.min_lsn, z.max_lsn)
-                },
-            );
-            if safe_end > run_start {
-                runs.push(
-                    all_sorted[run_start..safe_end]
-                        .iter()
-                        .map(|&idx| snapshot[idx].clone())
-                        .collect(),
-                );
-            }
+        for batch in crate::storage::columnar_seg::plan_bounded_write_order_batches(
+            &snapshot,
+            &all_sorted,
+            &raw_runs,
+            1,
+            usize::MAX,
+            u64::MAX,
+            u64::MAX,
+            |_| 0,
+        ) {
+            runs.push(batch.into_iter().map(|idx| snapshot[idx].clone()).collect());
         }
     }
     drop(snapshot);
@@ -4010,13 +4011,6 @@ fn compact_span_tenant_tuple(s: &Span) -> (&str, &str, &str, &str) {
     (primary, org, ws, cust)
 }
 
-/// Build tenant-pure / tenant-partitioned replacement `.tseg` segments 100% OFF-LOCK from a
-/// snapshot of mixed segments (`selected`, sorted by `segment_id ASC`).
-///
-/// `reserve_slot` is invoked briefly only when allocating a new `(segment_id, allow_mmap)` slot
-/// for each output segment, allowing callers (such as `engine.rs`) to perform all reading, LWW
-/// deduplication, sorting, compression, and disk writes without blocking concurrent readers!
-#[allow(clippy::too_many_arguments)]
 struct TenantRepackWork {
     tenant_rows_by_seg: BTreeMap<String, Vec<(usize, Vec<u32>)>>,
     tenant_total_rows: BTreeMap<String, usize>,
@@ -4073,6 +4067,13 @@ fn discover_tenant_repack_work(
     }))
 }
 
+/// Build tenant-pure / tenant-partitioned replacement `.tseg` segments 100% OFF-LOCK from a
+/// snapshot of mixed segments (`selected`).
+///
+/// `reserve_slot` is invoked briefly only when allocating a new `(segment_id, allow_mmap)` slot
+/// for each output segment, allowing callers (such as `engine.rs`) to perform all reading, LWW
+/// deduplication, sorting, compression, and disk writes without blocking concurrent readers!
+#[allow(clippy::too_many_arguments)]
 pub fn build_tenant_repack_offlock<F>(
     selected: &[Arc<ColumnarSegment>],
     total_store_segments: usize,
@@ -4218,17 +4219,17 @@ where
         // P1-4: Global cross-group LWW reconciliation across ALL selected segments BEFORE
         // partitioning into tenant groups, so a tombstone in group `""` (or a migrated tenant)
         // ALWAYS suppresses an older live span with the same `SpanLwwKey` in another tenant group!
+        let order_key_of = |s: &ColumnarSegment| {
+            if write_order {
+                crate::storage::columnar_seg::segment_write_order_key(s)
+            } else {
+                (0, s.zonemap.segment_id)
+            }
+        };
         let mut ordered_selected: Vec<((u64, u64), usize)> = selected
             .iter()
             .enumerate()
-            .map(|(i, s)| {
-                let order_key = if write_order {
-                    crate::storage::columnar_seg::segment_write_order_key(s)
-                } else {
-                    (0, s.zonemap.segment_id)
-                };
-                (order_key, i)
-            })
+            .map(|(i, s)| (order_key_of(s), i))
             .collect();
         ordered_selected.sort_by_key(|&(order_key, _)| order_key);
 
@@ -4335,12 +4336,7 @@ where
                 .map(|(idx, mut rids)| {
                     rids.sort_unstable();
                     rids.dedup();
-                    let order_key = if write_order {
-                        crate::storage::columnar_seg::segment_write_order_key(&selected[idx])
-                    } else {
-                        (0, selected[idx].zonemap.segment_id)
-                    };
-                    (order_key, idx, rids)
+                    (order_key_of(&selected[idx]), idx, rids)
                 })
                 .collect();
             ordered_seg_rids.sort_by_key(|&(order_key, _, _)| order_key);

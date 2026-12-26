@@ -1545,7 +1545,37 @@ fn local_vacuum_reclaims_deletes_in_equal_max_lsn_group_preserving_order() {
             .iter()
             .map(|s| s.deleted_row_count())
             .sum();
-        assert_eq!(remaining_deleted, 0, "zero deleted rows may remain after reclaim");
+        assert!(
+            remaining_deleted > 0,
+            "first file must keep its deleted rows during VACUUM when a later staying file in the same max_lsn group holds a living copy of the same span"
+        );
+        drop(store_after);
+
+        // One FINAL then removes the remaining deleted rows and still shows the newer copy.
+        let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("reopen part2 db for FINAL");
+        db.query("OPTIMIZE TABLE spans FINAL")
+            .expect("FINAL removes remaining deleted rows");
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    shared_tid.to_hex(),
+                    shared_sid.to_hex()
+                )
+            ),
+            "equal_grp_new",
+            "after FINAL: SQL SELECT must still show the newer copy"
+        );
+        drop(db);
+
+        let store_final = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        let final_deleted: u64 = store_final
+            .segments
+            .iter()
+            .map(|s| s.deleted_row_count())
+            .sum();
+        assert_eq!(final_deleted, 0, "FINAL must remove all remaining deleted rows");
     }
 }
 
@@ -1752,12 +1782,17 @@ fn local_sixteen_flushes_delete_vacuum_final_clears_lww_unreconciled() {
             trajectdb::storage::columnar_seg::ColumnarStore::open(db_dir.join("segments")).unwrap();
         let mut ordered = store.segments.clone();
         ordered.sort_by_key(|s| (s.zonemap.max_lsn, s.zonemap.segment_id));
+        let full_files: Vec<_> = ordered
+            .iter()
+            .filter(|s| s.zonemap.row_count >= 131_072)
+            .collect();
         assert!(
-            ordered.len() >= 2,
-            "16x33k flushes after VACUUM must produce at least 2 full files, got {}",
-            ordered.len()
+            full_files.len() >= 2,
+            "16x33k flushes after VACUUM must produce at least 2 full files (>= 131,072 rows), got {} (counts={:?})",
+            full_files.len(),
+            ordered.iter().map(|s| s.zonemap.row_count).collect::<Vec<_>>()
         );
-        let second = &ordered[1];
+        let second = full_files[1];
         let mut mask = trajectdb::storage::columnar_seg::ColMask::default();
         mask.add(trajectdb::storage::columnar_seg::ColMask::TRACE_ID);
         let proj = second.read_projected_columns(mask).unwrap();
@@ -2266,4 +2301,831 @@ fn manifest_raft_checkpoint_keeps_legacy_order_on_shard_reader_refresh_and_empty
         "reopened shard mounting manifest with raft_checkpoint must keep legacy order"
     );
     drop(shard_reopen_db);
+}
+
+
+#[test]
+fn local_vacuum_equal_max_lsn_real_case_local_and_cold_third_file() {
+    let tmp = DirGuard::new("vacuum_real_case_local_and_cold");
+    let base_ns = 1_750_910_000_000_000_000u64;
+
+    let build_padded = |extra: Vec<Span>, tag: &str| {
+        let mut rows = extra;
+        for i in 0..120u64 {
+            rows.push(plain_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + 10_000 + i,
+                &format!("pad_{tag}_{i}"),
+                SpanStatus::Ok,
+                &format!("unique_real_case_tok_{tag}_{i:04}_r_{}", i * 29),
+            ));
+        }
+        rows
+    };
+
+    for third_is_cold in [false, true] {
+        let case_dir = tmp.0.join(if third_is_cold { "cold_third" } else { "all_local" });
+        let db_dir = case_dir.join("db");
+        let segs_dir = db_dir.join("segments");
+        let cold_dir = case_dir.join("cold");
+        fs::create_dir_all(&segs_dir).unwrap();
+        fs::create_dir_all(&cold_dir).unwrap();
+        let cold_store = Arc::new(LocalFsObjectStore::new(&cold_dir).unwrap());
+
+        let tid_x = TraceId([0xA1; 16]);
+        let sid_x = SpanId([0xB1; 8]);
+        let tid_del = TraceId([0xA2; 16]);
+        let sid_del = SpanId([0xB2; 8]);
+
+        // Files: [1,7], [1,14] (older X + deleted row), [1,14] (newer X), [1,14] (filler).
+        let mut store = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        store
+            .flush_spans(&build_padded(vec![], "f1"), 1, 7)
+            .unwrap();
+        store
+            .flush_spans(
+                &build_padded(
+                    vec![
+                        plain_span(tid_x, sid_x, base_ns + 10, "x_older", SpanStatus::Ok, "old_x"),
+                        plain_span(
+                            tid_del,
+                            sid_del,
+                            base_ns + 11,
+                            "victim_row",
+                            SpanStatus::Ok,
+                            "del",
+                        ),
+                    ],
+                    "f2",
+                ),
+                1,
+                14,
+            )
+            .unwrap();
+        let (f3_id, f3_path) = {
+            let s3 = store
+                .flush_spans(
+                    &build_padded(
+                        vec![plain_span(
+                            tid_x,
+                            sid_x,
+                            base_ns + 20,
+                            "x_newer",
+                            SpanStatus::Ok,
+                            "new_x",
+                        )],
+                        "f3",
+                    ),
+                    1,
+                    14,
+                )
+                .unwrap();
+            (s3.zonemap.segment_id, s3.path.clone())
+        };
+        store
+            .flush_spans(&build_padded(vec![], "f4"), 1, 14)
+            .unwrap();
+
+        let min_tidx = store
+            .segments
+            .iter()
+            .map(|s| fs::metadata(tidx_path_for_segment(&s.path)).unwrap().len())
+            .min()
+            .unwrap();
+
+        if third_is_cold {
+            let remote_key = format!("cold/seg_{f3_id:06}.tseg");
+            cold_store
+                .put(&remote_key, &fs::read(&f3_path).unwrap())
+                .unwrap();
+            let tidx_local = tidx_path_for_segment(&f3_path);
+            if tidx_local.exists() {
+                cold_store
+                    .put(
+                        &format!("cold/seg_{f3_id:06}.tidx"),
+                        &fs::read(&tidx_local).unwrap(),
+                    )
+                    .unwrap();
+            }
+            assert!(
+                store
+                    .mark_segment_cold(f3_id, remote_key, cold_store.clone())
+                    .unwrap()
+            );
+        }
+        drop(store);
+        fs::write(db_dir.join("lww_unreconciled"), b"1").unwrap();
+
+        let mut cfg = local_db_cfg(&db_dir);
+        if third_is_cold {
+            cfg.cold_store = Some(cold_store.clone());
+        }
+        let db = TrajectDb::open(cfg).expect("open real case db");
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            tid_del.to_hex()
+        ))
+        .expect("DELETE victim from 2nd file");
+
+        let cap = min_tidx.max(16);
+        {
+            let _guard = override_max_tidx_file_bytes_for_test(cap);
+            db.query("VACUUM").expect("VACUUM real case");
+        }
+
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid_x.to_hex(),
+                    sid_x.to_hex()
+                )
+            ),
+            "x_newer",
+            "SELECT must still show newer X after VACUUM (third_is_cold={third_is_cold})"
+        );
+        assert_eq!(
+            single_i64_cell(
+                &db,
+                &format!(
+                    "SELECT count() FROM spans WHERE trace_id = '{}'",
+                    tid_del.to_hex()
+                )
+            ),
+            0,
+            "deleted row must stay hidden (third_is_cold={third_is_cold})"
+        );
+    }
+}
+
+#[test]
+fn local_vacuum_off_lock_cold_read_allows_concurrent_select_and_ingest() {
+    use std::sync::{Condvar, Mutex};
+
+    struct BlockingGate {
+        armed: bool,
+        entered: bool,
+        released: bool,
+    }
+
+    struct BlockingRangeStore {
+        inner: Arc<LocalFsObjectStore>,
+        gate: Arc<(Mutex<BlockingGate>, Condvar)>,
+    }
+
+    impl ObjectStore for BlockingRangeStore {
+        fn put(&self, key: &str, data: &[u8]) -> trajectdb::Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> trajectdb::Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> trajectdb::Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> trajectdb::Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> trajectdb::Result<Vec<u8>> {
+            let (mu, cv) = &*self.gate;
+            let mut g = mu.lock().unwrap();
+            if g.armed && !g.released {
+                g.entered = true;
+                cv.notify_all();
+                while !g.released {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            drop(g);
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> trajectdb::Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> trajectdb::Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> trajectdb::Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let tmp = DirGuard::new("vacuum_off_lock_blocking_get_range");
+    let db_dir = tmp.0.join("db");
+    let segs_dir = db_dir.join("segments");
+    let cold_dir = tmp.0.join("cold");
+    fs::create_dir_all(&segs_dir).unwrap();
+    fs::create_dir_all(&cold_dir).unwrap();
+
+    let inner_store = Arc::new(LocalFsObjectStore::new(&cold_dir).unwrap());
+    let gate = Arc::new((
+        Mutex::new(BlockingGate {
+            armed: false,
+            entered: false,
+            released: false,
+        }),
+        Condvar::new(),
+    ));
+    let blocking_store: Arc<dyn ObjectStore> = Arc::new(BlockingRangeStore {
+        inner: inner_store.clone(),
+        gate: gate.clone(),
+    });
+
+    let base_ns = 1_750_920_000_000_000_000u64;
+    let shared_tid = TraceId([0xC1; 16]);
+    let shared_sid = SpanId([0xD1; 8]);
+    let victim_tid = TraceId([0xC2; 16]);
+    let victim_sid = SpanId([0xD2; 8]);
+
+    let make_padded = |extra: Vec<Span>, tag: &str| {
+        let mut rows = extra;
+        for i in 0..120u64 {
+            rows.push(plain_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + 5_000 + i,
+                &format!("pad_{tag}_{i}"),
+                SpanStatus::Ok,
+                &format!("unique_offlock_tok_{tag}_{i:04}_z_{}", i * 31),
+            ));
+        }
+        rows
+    };
+
+    let mut store = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+    store
+        .flush_spans(
+            &make_padded(
+                vec![
+                    plain_span(shared_tid, shared_sid, base_ns, "older_x", SpanStatus::Ok, "old"),
+                    plain_span(victim_tid, victim_sid, base_ns + 1, "victim", SpanStatus::Ok, "v"),
+                ],
+                "s1",
+            ),
+            10,
+            50,
+        )
+        .unwrap();
+    let (s2_id, s2_path) = {
+        let s2 = store
+            .flush_spans(
+                &make_padded(
+                    vec![plain_span(
+                        shared_tid,
+                        shared_sid,
+                        base_ns + 2,
+                        "newer_x",
+                        SpanStatus::Ok,
+                        "new",
+                    )],
+                    "s2",
+                ),
+                10,
+                50,
+            )
+            .unwrap();
+        (s2.zonemap.segment_id, s2.path.clone())
+    };
+    let min_tidx = store
+        .segments
+        .iter()
+        .map(|s| fs::metadata(tidx_path_for_segment(&s.path)).unwrap().len())
+        .min()
+        .unwrap();
+
+    let remote_key = format!("cold/seg_{s2_id:06}.tseg");
+    inner_store
+        .put(&remote_key, &fs::read(&s2_path).unwrap())
+        .unwrap();
+    let tidx_local = tidx_path_for_segment(&s2_path);
+    if tidx_local.exists() {
+        inner_store
+            .put(
+                &format!("cold/seg_{s2_id:06}.tidx"),
+                &fs::read(&tidx_local).unwrap(),
+            )
+            .unwrap();
+    }
+    assert!(
+        store
+            .mark_segment_cold(s2_id, remote_key, blocking_store.clone())
+            .unwrap()
+    );
+    drop(store);
+    fs::write(db_dir.join("lww_unreconciled"), b"1").unwrap();
+
+    let mut cfg = local_db_cfg(&db_dir);
+    cfg.cold_store = Some(blocking_store.clone());
+    let db = Arc::new(TrajectDb::open(cfg).expect("open db with blocking cold store"));
+    db.query(&format!(
+        "DELETE FROM spans WHERE trace_id = '{}'",
+        victim_tid.to_hex()
+    ))
+    .expect("DELETE victim from local file 1");
+
+    // Arm the blocking cold store right before VACUUM starts.
+    {
+        let (mu, _) = &*gate;
+        mu.lock().unwrap().armed = true;
+    }
+
+    let cap = min_tidx.max(16);
+    let _guard = override_max_tidx_file_bytes_for_test(cap);
+
+    let db_vac = db.clone();
+    let vac_handle = std::thread::spawn(move || db_vac.query("VACUUM"));
+
+    // Wait until VACUUM is blocked inside `get_range` on the cold file (must happen off-lock!).
+    {
+        let (mu, cv) = &*gate;
+        let mut g = mu.lock().unwrap();
+        let (g_after, wait_res) = cv
+            .wait_timeout_while(g, std::time::Duration::from_secs(15), |st| !st.entered)
+            .unwrap();
+        g = g_after;
+        assert!(
+            !wait_res.timed_out() && g.entered,
+            "VACUUM must enter get_range to check the cold staying segment off-lock"
+        );
+    }
+
+    // While VACUUM is blocked inside get_range, both a SELECT and an ingest MUST complete!
+    let live_tid = TraceId([0xC9; 16]);
+    let live_sid = SpanId([0xD9; 8]);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let db_conc = db.clone();
+    std::thread::spawn(move || {
+        // SELECT on local data (avoids touching the blocked cold segment)
+        let cnt = single_i64_cell(
+            &db_conc,
+            &format!(
+                "SELECT count() FROM spans WHERE trace_id = '{}'",
+                victim_tid.to_hex()
+            ),
+        );
+        assert_eq!(cnt, 0);
+        // Concurrent ingest into memtable
+        db_conc
+            .ingest_spans(vec![plain_span(
+                live_tid,
+                live_sid,
+                base_ns + 50_000,
+                "concurrent_live",
+                SpanStatus::Ok,
+                "conc",
+            )])
+            .expect("concurrent ingest must succeed while VACUUM reads cold file off-lock");
+        let got = single_string_cell(
+            &db_conc,
+            &format!(
+                "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                live_tid.to_hex(),
+                live_sid.to_hex()
+            ),
+        );
+        assert_eq!(got, "concurrent_live");
+        let _ = done_tx.send(());
+    });
+
+    let conc_ok = done_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .is_ok();
+
+    // Always release the barrier before asserting so the VACUUM thread exits cleanly even on failure.
+    {
+        let (mu, cv) = &*gate;
+        let mut g = mu.lock().unwrap();
+        g.released = true;
+        cv.notify_all();
+    }
+    vac_handle.join().unwrap().expect("VACUUM must succeed after barrier release");
+    assert!(
+        conc_ok,
+        "SELECT and ingest must finish without blocking while VACUUM is waiting in cold get_range"
+    );
+    assert_eq!(
+        single_string_cell(
+            &db,
+            &format!(
+                "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                shared_tid.to_hex(),
+                shared_sid.to_hex()
+            )
+        ),
+        "newer_x"
+    );
+}
+
+#[test]
+fn local_final_reconciles_v1132_overlapping_layout_and_32_flushes() {
+    let tmp = DirGuard::new("final_v1132_overlaps");
+    let base_ns = 1_750_930_000_000_000_000u64;
+
+    // Subcase A: 5 files written in v1.13.2 order: [1,7], [8,14], [15,16], [1,14], [1,14].
+    // Span X: older in 1st ([1,7]), newer in 2nd ([8,14]).
+    // Span Y: older in 1st [1,14] (4th file), newer in [15,16] (3rd file).
+    {
+        let db_dir = tmp.0.join("v1132_5_files");
+        let segs_dir = db_dir.join("segments");
+        fs::create_dir_all(&segs_dir).unwrap();
+
+        let tid_x = TraceId([0xE1; 16]);
+        let sid_x = SpanId([0xE1; 8]);
+        let tid_y = TraceId([0xE2; 16]);
+        let sid_y = SpanId([0xE2; 8]);
+
+        let mut store = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        // 1: [1,7] older X
+        store
+            .flush_spans(
+                &[plain_span(tid_x, sid_x, base_ns + 1, "x_old", SpanStatus::Ok, "ox")],
+                1,
+                7,
+            )
+            .unwrap();
+        // 2: [8,14] newer X
+        store
+            .flush_spans(
+                &[plain_span(tid_x, sid_x, base_ns + 2, "x_new", SpanStatus::Ok, "nx")],
+                8,
+                14,
+            )
+            .unwrap();
+        // 3: [15,16] newer Y
+        store
+            .flush_spans(
+                &[plain_span(tid_y, sid_y, base_ns + 3, "y_new", SpanStatus::Ok, "ny")],
+                15,
+                16,
+            )
+            .unwrap();
+        // 4: [1,14] older Y
+        store
+            .flush_spans(
+                &[plain_span(tid_y, sid_y, base_ns + 4, "y_old", SpanStatus::Ok, "oy")],
+                1,
+                14,
+            )
+            .unwrap();
+        // 5: [1,14] filler
+        store
+            .flush_spans(
+                &[plain_span(
+                    TraceId([0xE3; 16]),
+                    SpanId([0xE3; 8]),
+                    base_ns + 5,
+                    "filler",
+                    SpanStatus::Ok,
+                    "f",
+                )],
+                1,
+                14,
+            )
+            .unwrap();
+        drop(store);
+        fs::write(db_dir.join("lww_unreconciled"), b"1").unwrap();
+
+        let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("open 5-file v1.13.2 db");
+        db.query("OPTIMIZE TABLE spans FINAL")
+            .expect("one FINAL must reconcile all overlapping local files");
+
+        assert!(
+            !db_dir.join("lww_unreconciled").exists(),
+            "one FINAL must clear lww_unreconciled on v1.13.2 overlapping layout"
+        );
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid_x.to_hex(),
+                    sid_x.to_hex()
+                )
+            ),
+            "x_new"
+        );
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid_y.to_hex(),
+                    sid_y.to_hex()
+                )
+            ),
+            "y_new"
+        );
+        drop(db);
+
+        let store_after = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        let total_rows: u64 = store_after.segments.iter().map(|s| s.live_row_count()).sum();
+        assert_eq!(total_rows, 3, "exactly one row per unique span (X, Y, filler) must remain");
+    }
+
+    // Subcase B: 9 overlapping files covering 32 flushes (v1.13.2 layout).
+    {
+        let db_dir = tmp.0.join("v1132_9_files_32_flushes");
+        let segs_dir = db_dir.join("segments");
+        fs::create_dir_all(&segs_dir).unwrap();
+
+        let tid_a = TraceId([0xF1; 16]);
+        let sid_a = SpanId([0xF1; 8]);
+        let tid_b = TraceId([0xF2; 16]);
+        let sid_b = SpanId([0xF2; 8]);
+
+        let ranges: &[(u64, u64)] = &[
+            (1, 7),
+            (8, 14),
+            (15, 21),
+            (22, 28),
+            (29, 32),
+            (1, 14),
+            (1, 14),
+            (15, 28),
+            (15, 28),
+        ];
+        let mut store = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        for (idx, &(lo, hi)) in ranges.iter().enumerate() {
+            let mut batch = vec![plain_span(
+                TraceId([0xF3 + (idx as u8); 16]),
+                SpanId([0x10 + (idx as u8); 8]),
+                base_ns + (idx as u64) * 10,
+                &format!("unique_{idx}"),
+                SpanStatus::Ok,
+                "u",
+            )];
+            if idx == 0 {
+                batch.push(plain_span(tid_a, sid_a, base_ns + 1, "a_old", SpanStatus::Ok, "oa"));
+            } else if idx == 1 {
+                batch.push(plain_span(tid_a, sid_a, base_ns + 2, "a_new", SpanStatus::Ok, "na"));
+            } else if idx == 4 {
+                batch.push(plain_span(tid_b, sid_b, base_ns + 3, "b_new", SpanStatus::Ok, "nb"));
+            } else if idx == 7 {
+                batch.push(plain_span(tid_b, sid_b, base_ns + 4, "b_old", SpanStatus::Ok, "ob"));
+            }
+            store.flush_spans(&batch, lo, hi).unwrap();
+        }
+        drop(store);
+        fs::write(db_dir.join("lww_unreconciled"), b"1").unwrap();
+
+        let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("open 9-file 32-flush db");
+        db.query("OPTIMIZE TABLE spans FINAL")
+            .expect("one FINAL must reconcile all 9 overlapping files");
+
+        assert!(
+            !db_dir.join("lww_unreconciled").exists(),
+            "one FINAL must clear lww_unreconciled on the 9-file 32-flush layout"
+        );
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid_a.to_hex(),
+                    sid_a.to_hex()
+                )
+            ),
+            "a_new"
+        );
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid_b.to_hex(),
+                    sid_b.to_hex()
+                )
+            ),
+            "b_new"
+        );
+        drop(db);
+
+        let store_after = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        let total_rows: u64 = store_after.segments.iter().map(|s| s.live_row_count()).sum();
+        assert_eq!(
+            total_rows,
+            (ranges.len() + 2) as u64,
+            "exactly one row per unique span must remain after FINAL on 9 files"
+        );
+    }
+}
+
+#[test]
+fn compact_tenant_partitioned_preserves_cold_and_watermark_lww_state() {
+    let tmp = DirGuard::new("compact_tp_cold_and_watermark");
+    let base_ns = 1_750_940_000_000_000_000u64;
+
+    // Subcase A: Mounted cold file via `db.compact_tenant_partitioned(262_144)`.
+    {
+        let db_dir = tmp.0.join("cold_case_db");
+        let segs_dir = db_dir.join("segments");
+        let cold_dir = tmp.0.join("cold_case_store");
+        fs::create_dir_all(&segs_dir).unwrap();
+        fs::create_dir_all(&cold_dir).unwrap();
+        let cold_store = Arc::new(LocalFsObjectStore::new(&cold_dir).unwrap());
+
+        let tid_x = TraceId([0x61; 16]);
+        let sid_x = SpanId([0x61; 8]);
+
+        let mut store = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        store
+            .flush_spans(
+                &[plain_span(tid_x, sid_x, base_ns + 1, "x_old_local", SpanStatus::Ok, "ol")],
+                1,
+                7,
+            )
+            .unwrap();
+        let (cold_id, cold_path) = {
+            let s2 = store
+                .flush_spans(
+                    &[plain_span(tid_x, sid_x, base_ns + 2, "x_new_cold", SpanStatus::Ok, "nc")],
+                    8,
+                    14,
+                )
+                .unwrap();
+            (s2.zonemap.segment_id, s2.path.clone())
+        };
+        store
+            .flush_spans(
+                &[plain_span(
+                    TraceId([0x62; 16]),
+                    SpanId([0x62; 8]),
+                    base_ns + 3,
+                    "after_cold",
+                    SpanStatus::Ok,
+                    "ac",
+                )],
+                15,
+                20,
+            )
+            .unwrap();
+
+        let remote_key = format!("cold/seg_{cold_id:06}.tseg");
+        cold_store
+            .put(&remote_key, &fs::read(&cold_path).unwrap())
+            .unwrap();
+        let tidx_local = tidx_path_for_segment(&cold_path);
+        if tidx_local.exists() {
+            cold_store
+                .put(
+                    &format!("cold/seg_{cold_id:06}.tidx"),
+                    &fs::read(&tidx_local).unwrap(),
+                )
+                .unwrap();
+        }
+        assert!(
+            store
+                .mark_segment_cold(cold_id, remote_key, cold_store.clone())
+                .unwrap()
+        );
+        drop(store);
+        fs::write(db_dir.join("lww_unreconciled"), b"1").unwrap();
+
+        let mut cfg = local_db_cfg(&db_dir);
+        cfg.cold_store = Some(cold_store.clone());
+        let db = TrajectDb::open(cfg).expect("open db with mounted cold file");
+        db.compact_tenant_partitioned(262_144)
+            .expect("compact_tenant_partitioned with mounted cold file");
+
+        assert!(
+            db_dir.join("lww_unreconciled").exists(),
+            "lww_unreconciled must stay when a mounted cold segment is present"
+        );
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid_x.to_hex(),
+                    sid_x.to_hex()
+                )
+            ),
+            "x_new_cold"
+        );
+        drop(db);
+
+        let mut store_after =
+            trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        store_after.attach_cold_store(cold_store.clone()).unwrap();
+        assert!(
+            store_after
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == cold_id && s.is_cold_remote()),
+            "mounted cold segment must keep its exact segment number {cold_id}"
+        );
+        let mut x_copies = 0usize;
+        let mut id_mask = trajectdb::storage::columnar_seg::ColMask::default();
+        id_mask.add(trajectdb::storage::columnar_seg::ColMask::TRACE_ID);
+        id_mask.add(trajectdb::storage::columnar_seg::ColMask::SPAN_ID);
+        for seg in &store_after.segments {
+            let proj = seg.read_projected_columns(id_mask).unwrap();
+            if let (Some(tids), Some(sids)) = (proj.trace_ids.as_ref(), proj.span_ids.as_ref()) {
+                for (i, (&t, &s)) in tids.iter().zip(sids.iter()).enumerate() {
+                    if !seg.is_row_deleted(i) && t == tid_x && s == sid_x {
+                        x_copies += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            x_copies, 2,
+            "both copies of X (older local + newer cold) must stay stored"
+        );
+    }
+
+    // Subcase B: Active incremental Iceberg schedule watermark via `db.compact_tenant_partitioned(262_144)`.
+    {
+        let db_dir = tmp.0.join("watermark_case_db");
+        let lake_dir = db_dir.join("exports").join("lake_wm");
+        fs::create_dir_all(&lake_dir).unwrap();
+
+        let tid_x = TraceId([0x71; 16]);
+        let sid_x = SpanId([0x71; 8]);
+
+        let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("open watermark db");
+        let sched = trajectdb::storage::iceberg::IcebergRefreshSchedule::new(
+            "spans-wm-barrier",
+            "spans",
+            lake_dir.to_string_lossy().as_ref(),
+            false,
+            "SELECT * FROM spans",
+            60,
+        )
+        .unwrap();
+        db.add_iceberg_refresh_schedule(sched).unwrap();
+
+        // Batch 1 (below watermark): older copy of X.
+        db.ingest_spans(vec![plain_span(
+            tid_x,
+            sid_x,
+            base_ns + 1,
+            "x_before_wm",
+            SpanStatus::Ok,
+            "old_wm",
+        )])
+        .unwrap();
+        db.flush().unwrap();
+
+        let status = db
+            .run_iceberg_refresh_schedule_now("spans-wm-barrier")
+            .expect("run iceberg schedule to establish watermark");
+        assert!(status.watermark_lsn > 0);
+
+        // Batch 2 (above watermark): newer copy of X.
+        db.ingest_spans(vec![plain_span(
+            tid_x,
+            sid_x,
+            base_ns + 2,
+            "x_after_wm",
+            SpanStatus::Ok,
+            "new_wm",
+        )])
+        .unwrap();
+        db.flush().unwrap();
+        assert!(db_dir.join("lww_unreconciled").exists());
+
+        db.compact_tenant_partitioned(262_144)
+            .expect("compact_tenant_partitioned with iceberg watermark");
+
+        assert!(
+            db_dir.join("lww_unreconciled").exists(),
+            "lww_unreconciled must stay when an incremental Iceberg watermark barrier splits the store"
+        );
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid_x.to_hex(),
+                    sid_x.to_hex()
+                )
+            ),
+            "x_after_wm"
+        );
+        drop(db);
+
+        let store_after =
+            trajectdb::storage::columnar_seg::ColumnarStore::open(db_dir.join("segments")).unwrap();
+        let mut x_copies = 0usize;
+        let mut id_mask = trajectdb::storage::columnar_seg::ColMask::default();
+        id_mask.add(trajectdb::storage::columnar_seg::ColMask::TRACE_ID);
+        id_mask.add(trajectdb::storage::columnar_seg::ColMask::SPAN_ID);
+        for seg in &store_after.segments {
+            let proj = seg.read_projected_columns(id_mask).unwrap();
+            if let (Some(tids), Some(sids)) = (proj.trace_ids.as_ref(), proj.span_ids.as_ref()) {
+                for (i, (&t, &s)) in tids.iter().zip(sids.iter()).enumerate() {
+                    if !seg.is_row_deleted(i) && t == tid_x && s == sid_x {
+                        x_copies += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            x_copies, 2,
+            "both copies of X across the Iceberg watermark barrier must stay stored"
+        );
+    }
 }

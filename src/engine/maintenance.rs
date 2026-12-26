@@ -47,6 +47,10 @@ impl TrajectDb {
             #[cfg(test)]
             self.pause_maintenance("merge");
             let mut output = plan.build_cancellable(Some(&self.shutdown_cancel))?;
+            if output.inputs.is_empty() {
+                return Ok(0);
+            }
+            let compacted = output.inputs.len();
             // Staged outputs now sit in segments/ without being in the catalog.
             #[cfg(test)]
             self.pause_maintenance("merge_built");
@@ -155,7 +159,7 @@ impl TrajectDb {
             if cleared_unreconciled_lww && self.mv_catalog.has_spans_mvs() {
                 self.mv_catalog.invalidate_span_coverage();
             }
-            return Ok(report.compacted);
+            return Ok(compacted);
         }
         Err(DbError::Storage(
             "compaction inputs kept changing; retry maintenance".into(),

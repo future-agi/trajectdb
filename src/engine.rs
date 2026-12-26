@@ -302,6 +302,9 @@ pub struct DbConfig {
     /// Object-Store-First stateless compute mode: boot directly from versioned S3 manifests
     /// (`{object_store_prefix}/manifests/v{epoch:016}.json`) and commit flushes atomically via S3 CAS!
     pub object_store_primary: bool,
+    /// True when this database is opened as a Multi-Raft cluster shard member (so first-start
+    /// ordering and startup logging use legacy segment-ID order immediately before Raft opens).
+    pub multi_raft_member: bool,
     /// ObjectStore namespace prefix for Object-Store-First manifests and segments (default `"trajectdb"`).
     pub object_store_prefix: String,
     /// Bounded local RAM LRU cache budget in bytes for remote ObjectStore byte-range reads (default 64 MiB; 0 disables).
@@ -446,6 +449,7 @@ impl DbConfig {
             dictionary_allowed_file_dirs: Vec::new(),
             cold_store: None,
             object_store_primary: false,
+            multi_raft_member: false,
             object_store_prefix: "trajectdb".to_string(),
             block_cache_bytes: 64 * 1024 * 1024,
             nvme_cache_dir: None,
@@ -5836,6 +5840,7 @@ impl TrajectDb {
             replay_apply_level.unwrap_or(u32::MAX),
         ));
         columnar.set_raft_apply_level(Arc::clone(&raft_apply_level));
+        columnar.set_multi_raft_member(config.multi_raft_member);
         let mut initial_stateless_eval_dir: Option<PathBuf> = None;
         let eval_open_dir = if read_only && stateless_s3.is_some() {
             if let Ok(entries) = fs::read_dir(&storage_root) {
@@ -35538,10 +35543,9 @@ impl TrajectDb {
                 // TRA-80: a legacy trace Bloom miss must not hide a foreign tenant's span.
                 verify_legacy_segment_crcs(&db.columnar.segments)?;
                 db.columnar
-                    .segments
-                    .iter()
+                    .in_write_order()
+                    .into_iter()
                     .filter(|seg| seg.zonemap.may_match_trace(&trace_id))
-                    .cloned()
                     .collect()
             } else {
                 Vec::new()

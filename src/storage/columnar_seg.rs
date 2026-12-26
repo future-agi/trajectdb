@@ -667,33 +667,6 @@ pub(crate) fn may_end_write_order_batch(
     next_max > last.1 && (next_min != last.0 || first.0 == last.0)
 }
 
-/// Trim the end of `all_sorted[run_start..run_end]` to the longest prefix that satisfies
-/// [`may_end_write_order_batch`] with respect to `all_sorted.get(end)`.
-pub(crate) fn trim_run_end_by_may_end<T, F>(
-    all_sorted: &[T],
-    run_start: usize,
-    run_end: usize,
-    lsn_range_of: F,
-) -> usize
-where
-    F: Fn(&T) -> (u64, u64),
-{
-    if run_start >= run_end {
-        return run_start;
-    }
-    let first = lsn_range_of(&all_sorted[run_start]);
-    let mut end = run_end;
-    while end > run_start {
-        let last = lsn_range_of(&all_sorted[end - 1]);
-        let next = all_sorted.get(end).map(&lsn_range_of);
-        if may_end_write_order_batch(first, last, next) {
-            return end;
-        }
-        end -= 1;
-    }
-    run_start
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WriteOrderOverlapExample {
     pub prev_seg_id: u64,
@@ -706,7 +679,6 @@ pub(crate) struct WriteOrderOverlapExample {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WriteOrderRunIssues {
-    pub unknown_lsn_count: usize,
     pub overlap_count: usize,
     pub first_overlap: Option<WriteOrderOverlapExample>,
     pub overlap_stopped_merge: bool,
@@ -777,7 +749,6 @@ where
     for (pos, &idx) in sorted.iter().enumerate() {
         let (min_lsn, max_lsn, seg_id) = key_of(&items[idx]);
         if max_lsn == 0 || min_lsn > max_lsn {
-            issues.unknown_lsn_count += 1;
             if let Some(rs) = run_start.take() {
                 runs.push((rs, pos));
             }
@@ -840,16 +811,18 @@ where
     (sorted, runs, issues)
 }
 
-/// Shared local write-order batch planner used by both `plan_hot_merge_with_barriers` and
-/// `compact_local_unpinned_segments_with_barriers`.
+/// Shared local write-order batch planner used by hot merge, local unpinned compaction, and both
+/// per-tenant compaction planners.
 ///
 /// Within each contiguous run `(run_start, run_end)`, greedily packs segments within
 /// `(max_rows, max_bytes, max_tidx_bytes)` and closes a batch only at an end satisfying
 /// [`may_end_write_order_batch`], cutting back to the start of any `min_lsn` chain otherwise.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_bounded_write_order_batches<F>(
     segments: &[Arc<ColumnarSegment>],
     all_sorted: &[usize],
     runs: &[(usize, usize)],
+    min_batch_len: usize,
     max_rows: usize,
     max_bytes: u64,
     max_tidx_bytes: u64,
@@ -894,7 +867,7 @@ where
             }
 
             if let Some(valid_end) = last_valid_end {
-                if valid_end.saturating_sub(batch_start) >= 2 {
+                if valid_end.saturating_sub(batch_start) >= min_batch_len {
                     batches.push(all_sorted[batch_start..valid_end].to_vec());
                 }
                 pos = valid_end;
@@ -7834,6 +7807,10 @@ pub struct ColumnarStore {
     /// legacy segment-ID order on shards (even before their Raft group opens on an empty disk)
     /// and read-only readers without writing into `raft_apply_level`.
     manifest_has_raft_checkpoint: bool,
+    /// Set when the store is opened as a Multi-Raft cluster shard member so first-start logs and
+    /// early reads before the Raft group attaches use legacy segment-ID order without writing into
+    /// `raft_apply_level`.
+    multi_raft_member: bool,
     /// Plaintext cold-segment objects replaced by a TDE re-encrypt (`TRA-414`). They are deleted
     /// only once the caller's whole upgrade has succeeded, so a backup taken before the upgrade
     /// can still read them if a later step fails.
@@ -8107,6 +8084,7 @@ impl ColumnarStore {
             compression_profile: CompressionProfile::Balanced,
             raft_apply_level: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
             manifest_has_raft_checkpoint: false,
+            multi_raft_member: false,
             tde_retired_cold_objects: Vec::new(),
             held_remote_deletes,
             pending_remote_deletes,
@@ -8185,13 +8163,18 @@ impl ColumnarStore {
         self.manifest_has_raft_checkpoint = has_checkpoint;
     }
 
+    pub(crate) fn set_multi_raft_member(&mut self, is_member: bool) {
+        self.multi_raft_member = is_member;
+    }
+
     /// True when this store orders equal-version spans and compaction batches by write order
     /// `(max_lsn, segment_id)`. Disabled whenever a Raft shard owns the store, a mounted/refreshed
     /// manifest carries a `raft_checkpoint`, or a forwarded replicated apply level is active on
     /// the current thread so cluster replicas preserve exact legacy ordering.
     #[inline]
     pub(crate) fn write_order(&self) -> bool {
-        !self.manifest_has_raft_checkpoint
+        !self.multi_raft_member
+            && !self.manifest_has_raft_checkpoint
             && self
                 .raft_apply_level
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -8209,6 +8192,9 @@ impl ColumnarStore {
             .load(std::sync::atomic::Ordering::Acquire);
         if lvl != u32::MAX {
             return ("segment_id", format!("raft_apply_level={lvl}"));
+        }
+        if self.multi_raft_member {
+            return ("segment_id", "multi-raft shard".to_string());
         }
         if let Some(fwd) = crate::cluster::apply_level::forwarded_apply_level() {
             return ("segment_id", format!("forwarded_apply_level={fwd}"));
@@ -10302,7 +10288,10 @@ impl ColumnarStore {
         watermark_barriers: &[u64],
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
-        if !self.write_order() {
+        let covers_all = watermark_barriers.is_empty()
+            && self.pending_cold.is_empty()
+            && self.segments.iter().all(|s| !s.is_cold_remote());
+        if !self.write_order() || covers_all {
             if !watermark_barriers.is_empty() {
                 return self.compact_tenant_partitioned_by_watermark_buckets(
                     target_rows,
@@ -10337,36 +10326,27 @@ impl ColumnarStore {
             },
         );
         run_issues.log_if_overlap_stopped_merge("compact_tenant_partitioned");
-        let mut runs: Vec<Vec<u64>> = Vec::new();
-        for (run_start, run_end) in raw_runs {
-            let safe_end = trim_run_end_by_may_end(&all_sorted, run_start, run_end, |&idx| {
-                let z = &self.segments[idx].zonemap;
-                (z.min_lsn, z.max_lsn)
-            });
-            if safe_end > run_start {
-                let seg_ids: Vec<u64> = all_sorted[run_start..safe_end]
-                    .iter()
-                    .map(|&idx| self.segments[idx].zonemap.segment_id)
-                    .collect();
-                runs.push(seg_ids);
-            }
-        }
+        let planned = plan_bounded_write_order_batches(
+            &self.segments,
+            &all_sorted,
+            &raw_runs,
+            1,
+            usize::MAX,
+            u64::MAX,
+            u64::MAX,
+            |_| 0,
+        );
+        let runs: Vec<Vec<u64>> = planned
+            .into_iter()
+            .map(|batch| {
+                batch
+                    .into_iter()
+                    .map(|idx| self.segments[idx].zonemap.segment_id)
+                    .collect()
+            })
+            .collect();
 
-        if watermark_barriers.is_empty()
-            && runs.len() == 1
-            && runs[0].len() == self.segments.len()
-        {
-            return self.compact_tenant_partitioned_hot_indices(
-                target_rows,
-                all_sorted,
-                false,
-                shutdown_cancel,
-            );
-        }
-
-        let multi_run =
-            runs.len() > 1 || runs.iter().map(Vec::len).sum::<usize>() < self.segments.len();
-        let force_retain = multi_run || watermark_barriers.iter().any(|&w| w > 0);
+        let force_retain = true;
         let mut total_compacted = 0usize;
         let mut all_superseded = Vec::new();
         for seg_ids in runs {

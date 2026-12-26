@@ -127,6 +127,7 @@ Set the client's (and any proxy's) request timeout above the duration of that st
 
 - the store has a cold segment (pending or mounted from an object store);
 - the node runs in object-store-primary or stateless S3 mode;
+- an incremental Iceberg schedule on `spans` holds a watermark barrier;
 - merges are paused (`SYSTEM STOP MERGES`);
 - one tenant scope's rows land in more than one project group of the pass.
 
