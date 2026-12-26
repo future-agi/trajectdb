@@ -4321,6 +4321,7 @@ pub struct TrajectDb {
     /// Shared/exclusive flush barrier coordinating parallel off-`DbInner` memtable appends with
     /// exclusive flush/drain/purge operations.
     /// When nesting these locks, acquire them in this order:
+    /// `retention_run_lock` (outermost, taken only by `apply_retention`) ->
     /// `otlp_dedup_locks[ascending]` (never nested with `dedup_import_lock`) ->
     /// `dedup_import_lock` -> `tde_transition_lock` -> `s3_publish_lock` -> `mv_erasure_gate` ->
     /// the materialized-view source gate of the table written (`mv_catalog.source_write`, which
@@ -4365,6 +4366,9 @@ pub struct TrajectDb {
     s3_publish_lock: Arc<Mutex<()>>,
     /// Serializes use of the private local repack directory, not ordinary flushes.
     repack_lock: Arc<Mutex<()>>,
+    /// Serializes full `apply_retention` runs (from initial flush through deferred bucket deletes)
+    /// so concurrent retention calls never upload and delete the same cold object key.
+    retention_run_lock: Arc<Mutex<()>>,
     /// Fingerprint of `(has_pending_cold, has_pending_remote_ssts, pitr_base/backups metadata)`
     /// for the most recent failed legacy-upload migration attempt, avoiding repeated full scans
     /// on every `VACUUM` while a persistently unreadable backup remains unchanged.
@@ -9736,6 +9740,7 @@ impl TrajectDb {
             auth_cache: Arc::new(RwLock::new(initial_auth_cache)),
             s3_publish_lock,
             repack_lock: Arc::new(Mutex::new(())),
+            retention_run_lock: Arc::new(Mutex::new(())),
             legacy_migration_failed_fp: Arc::new(AtomicU64::new(0)),
             span_chunk_health_cache: Arc::new(Mutex::new(None)),
             span_chunk_health_flight: Arc::new(Mutex::new(())),
@@ -22171,13 +22176,18 @@ impl TrajectDb {
         let mut staged = Vec::new();
         // Segment entries precede the chunk files in the archive.
         for (&sid, hash) in archived_seg_ids.iter().zip(hashes) {
-            if offload_local && !self.branches.is_segment_pinned(sid) {
+            if offload_local
+                && !self.branches.is_segment_pinned(sid)
+                && db.columnar.segment_id_mounted_once(sid)
+            {
                 staged.push((db.stage_tape_offload(sid, hash, &tp_str, now)?, hash));
                 offloaded.push(sid);
             }
         }
         for sid in archived_seg_ids {
-            if let Some(rec) = db.tier_manager.records.get_mut(&sid) {
+            if db.columnar.segment_id_mounted_once(sid)
+                && let Some(rec) = db.tier_manager.records.get_mut(&sid)
+            {
                 rec.tape_path = Some(tp_str.clone());
                 rec.updated_ns = now;
             }
@@ -22550,6 +22560,10 @@ impl TrajectDb {
         now_ns: Option<u64>,
     ) -> Result<JsonValue> {
         self.ensure_writable()?;
+        let _retention_guard = self
+            .retention_run_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         self.flush()?;
         let now = now_ns.unwrap_or_else(now_unix_nanos);
 
@@ -22564,7 +22578,6 @@ impl TrajectDb {
         // Zero-live segments are dropped directly; partially-deleted Cold/Tape segments are
         // materialized into fresh live-only `.tseg` files (preserving tier metadata).
         let mut phase0_deferred_remotes = Vec::new();
-        let mut phase0_strict_cold_deletes: Vec<(String, Arc<dyn ObjectStore>)> = Vec::new();
         let phase0_res: Result<()> = (|| {
             let mut db = self
                 .inner
@@ -22622,7 +22635,7 @@ impl TrajectDb {
                                 db.tier_manager.records.remove(&sid);
                             }
                             if let Some(remote) = remote_opt {
-                                phase0_strict_cold_deletes.push(remote);
+                                phase0_deferred_remotes.push(remote);
                             }
                             reclaimed += 1;
                         }
@@ -22653,26 +22666,7 @@ impl TrajectDb {
             Ok(())
         })();
         delete_deferred_reclaimed_remotes(phase0_deferred_remotes);
-        let mut phase0_cold_delete_err: Option<DbError> = None;
-        for (rkey, store) in phase0_strict_cold_deletes {
-            if let Err(err) = store.delete(&rkey) {
-                if phase0_cold_delete_err.is_none() {
-                    phase0_cold_delete_err = Some(err);
-                } else {
-                    eprintln!(
-                        "[trajectdb] warning: failed to delete zero-live remote segment '{rkey}': {err}"
-                    );
-                }
-            } else {
-                let _ = store.delete(
-                    &crate::storage::fst_index::tidx_key_for_segment_key(&rkey),
-                );
-            }
-        }
         phase0_res?;
-        if let Some(err) = phase0_cold_delete_err {
-            return Err(err);
-        }
 
         // Phase 1: Snapshot candidate segments under brief READ lock (never hold write lock over network I/O!)
         let (policy, node_id, default_tape_dir, attached_cold, seg_meta) = {
@@ -22680,7 +22674,7 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let meta: Vec<(u64, PathBuf, String, u64, bool, u64)> = db
+            let meta: Vec<(u64, PathBuf, String, u64, bool, u64, bool)> = db
                 .columnar
                 .segments
                 .iter()
@@ -22692,13 +22686,15 @@ impl TrajectDb {
                         .and_then(|n| n.to_str())
                         .unwrap_or("seg.tseg")
                         .to_string();
+                    let sid = s.zonemap.segment_id;
                     (
-                        s.zonemap.segment_id,
+                        sid,
                         s.path.clone(),
                         fname,
                         s.zonemap.max_start_ns,
                         s.is_cold_remote(),
                         s.deleted_row_count(),
+                        db.columnar.segment_id_mounted_once(sid),
                     )
                 })
                 .collect();
@@ -22721,7 +22717,7 @@ impl TrajectDb {
         let mut expire_sids: Vec<(u64, PathBuf)> = Vec::new();
         let mut rule_eval_expire_sids: Vec<(u64, PathBuf)> = Vec::new();
 
-        for (sid, path, fname, max_start, is_cold_remote, del_cnt) in seg_meta {
+        for (sid, path, fname, max_start, is_cold_remote, del_cnt, mounted_once) in seg_meta {
             let age_secs = now.saturating_sub(max_start) / 1_000_000_000;
             let target_tier = policy.evaluate_tier(age_secs);
             let is_pinned = self.branches.is_segment_pinned(sid);
@@ -22733,8 +22729,8 @@ impl TrajectDb {
                     }
                 }
                 StorageTier::Cold => {
-                    if is_cold_remote || del_cnt > 0 {
-                        continue; // already offloaded, or needs `.tdv` reclamation first
+                    if is_cold_remote || del_cnt > 0 || !mounted_once {
+                        continue; // already offloaded, needs `.tdv` reclamation first, or shares a numeric segment_id
                     }
                     let cold_key = format!("cold/{node_id}/segments/{fname}");
                     if let Some(store) = cold_store {
@@ -22763,7 +22759,7 @@ impl TrajectDb {
                     }
                 }
                 StorageTier::ArchiveTape => {
-                    if !is_pinned && del_cnt == 0 && path.exists() {
+                    if !is_pinned && del_cnt == 0 && mounted_once && path.exists() {
                         tape_entries.push((format!("segments/{fname}"), fs::read(&path)?));
                         tape_sids.push(sid);
                     }
@@ -22811,6 +22807,7 @@ impl TrajectDb {
         for (sid, cold_key, use_attached) in cold_uploaded {
             let pinned_unattached = !use_attached && self.branches.is_segment_pinned(sid);
             let still_present = !pinned_unattached
+                && db.columnar.segment_id_mounted_once(sid)
                 && db.columnar.segments.iter().any(|s| {
                     s.zonemap.segment_id == sid
                         && !s.is_cold_remote()
@@ -22822,9 +22819,11 @@ impl TrajectDb {
                 stale_cold_keys.push((cold_key, use_attached));
             }
         }
+        cold_meta_only.retain(|&sid| db.columnar.segment_id_mounted_once(sid));
         let tape_all_clean = tape_path_written.is_some()
             && tape_sids.iter().all(|&sid| {
                 !self.branches.is_segment_pinned(sid)
+                    && db.columnar.segment_id_mounted_once(sid)
                     && db.columnar.segments.iter().any(|s| {
                         s.zonemap.segment_id == sid
                             && !s.is_cold_remote()
@@ -23184,7 +23183,25 @@ impl TrajectDb {
                 rec.updated_ns = now;
             }
         }
+        let all_expire_by_path: HashSet<(u64, &Path)> = if expiry_by_file {
+            all_expire_sids
+                .iter()
+                .map(|(sid, path)| (*sid, path.as_path()))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         for (sid, _) in &all_expire_sids {
+            if expiry_by_file
+                && !db
+                    .columnar
+                    .segments
+                    .iter()
+                    .filter(|s| s.zonemap.segment_id == *sid)
+                    .all(|s| all_expire_by_path.contains(&(*sid, s.path.as_path())))
+            {
+                continue;
+            }
             if let Some(rec) = db.tier_manager.records.get_mut(sid) {
                 rec.tier = StorageTier::Expired;
                 rec.updated_ns = now;
@@ -23291,17 +23308,19 @@ impl TrajectDb {
             }
             for mp in mixed_pinned_soft_deletes {
                 if !mp.drop_rows.is_empty() {
-                    if expiry_by_file {
+                    let newly = if expiry_by_file {
                         db.columnar.soft_delete_rows_in_segment_by_path(
                             mp.sid,
                             &mp.path,
                             &mp.drop_rows,
-                        )?;
+                        )?
                     } else {
-                        db.columnar.soft_delete_rows_in_segment(mp.sid, &mp.drop_rows)?;
+                        db.columnar.soft_delete_rows_in_segment(mp.sid, &mp.drop_rows)?
+                    };
+                    if !expiry_by_file || newly > 0 {
+                        committed_expired_ivf_ids.extend(mp.drop_ids);
+                        expired += 1;
                     }
-                    committed_expired_ivf_ids.extend(mp.drop_ids);
-                    expired += 1;
                 }
             }
             for (sid, seg_path) in expire_unlink_sids {
@@ -23344,19 +23363,21 @@ impl TrajectDb {
                 if let Some((matched_path, live_rows)) = matched
                     && !live_rows.is_empty()
                 {
-                    if expiry_by_file {
+                    let newly = if expiry_by_file {
                         db.columnar.soft_delete_rows_in_segment_by_path(
                             sid,
                             &matched_path,
                             &live_rows,
-                        )?;
+                        )?
                     } else {
-                        db.columnar.soft_delete_rows_in_segment(sid, &live_rows)?;
+                        db.columnar.soft_delete_rows_in_segment(sid, &live_rows)?
+                    };
+                    if !expiry_by_file || newly > 0 {
+                        if let Some(ids) = full_expire_drop_ids.remove(&(sid, matched_path)) {
+                            committed_expired_ivf_ids.extend(ids);
+                        }
+                        expired += 1;
                     }
-                    if let Some(ids) = full_expire_drop_ids.remove(&(sid, matched_path)) {
-                        committed_expired_ivf_ids.extend(ids);
-                    }
-                    expired += 1;
                 }
             }
             Ok(())

@@ -2519,7 +2519,8 @@ fn mount_duplicate_id_local_segment(
     let stage = dir.join(format!("dup_stage_{peer_fname}"));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage).unwrap();
-    let written = ColumnarSegment::write(&stage, seg_id, 1, spans.len() as u64, spans).unwrap();
+    let max_lsn = db.flushed_lsn().max(1);
+    let written = ColumnarSegment::write(&stage, seg_id, 1, max_lsn, spans).unwrap();
     let src_path = written.path.clone();
     drop(written);
 
@@ -2922,80 +2923,367 @@ fn retention_and_reclaim_execute_bucket_deletes_outside_write_lock() {
 
 #[test]
 fn apply_retention_skips_missing_duplicate_id_segment_without_error() {
-    use crate::storage::object_store::InMemoryObjectStore;
-    use crate::storage::tiering::{RetentionPolicy, RetentionRule};
+    use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use crate::storage::tiering::{RetentionPolicy, RetentionRule, StorageTier};
 
     let now = crate::model::ids::now_unix_nanos();
     let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
     let cold_ns = now.saturating_sub(120 * 1_000_000_000);
+    let fresh_ns = now.saturating_sub(10 * 1_000_000_000);
 
-    let dir = std::env::temp_dir().join(format!(
-        "ret-dup-id-missing-skip-{}",
-        TraceId::new_random().to_hex()
-    ));
-    let cfg = archive_crash_config(&dir);
-    let db = TrajectDb::open(cfg.clone()).unwrap();
-
-    // Segment A (`seg_00000001.tseg`, id=1): 2 days old -> scheduled in `mixed_rewrites`.
-    let mixed_spans = vec![
-        unversioned_span_at(old_ns + 1_000, "keep", "keep_0"),
-        unversioned_span_at(old_ns + 2_000, "old", "old_0"),
-    ];
-    db.ingest_spans(mixed_spans).unwrap();
-    db.flush().unwrap();
-
-    // Segment B (`seg_00000001_cold.tseg`, also id=1): 120s old -> scheduled in `live_cold_uploaded`
-    // (unattached cold offload removes the first segment matching id=1 before `mixed_rewrites` runs,
-    // leaving Segment A already gone when `mixed_rewrites` reaches it).
-    let peer_spans = vec![
-        unversioned_span_at(cold_ns + 1_000, "peer", "peer_0"),
-        unversioned_span_at(cold_ns + 2_000, "peer", "peer_1"),
-    ];
-    mount_duplicate_id_local_segment(&db, &dir, 1, "seg_00000001_cold.tseg", &peer_spans);
-
-    db.set_retention_policy(RetentionPolicy {
-        policy_id: "cold_and_expire".into(),
+    let keep_rule = || RetentionRule {
+        rule_id: "keep_user".into(),
+        match_field: "user_id".into(),
+        match_value: Some("keep".into()),
         warm_after_secs: None,
-        cold_after_secs: Some(60),
+        cold_after_secs: None,
         tape_after_secs: None,
-        expire_after_secs: Some(86_400),
-        keep_eval_scores_forever: true,
-        rules: vec![RetentionRule {
-            rule_id: "keep_user".into(),
-            match_field: "user_id".into(),
-            match_value: Some("keep".into()),
+        expire_after_secs: None,
+        never_expire: true,
+    };
+
+    // Case 1: Cold tier with unattached store, attached store, and no store (metadata-only).
+    // A duplicate-ID cold candidate must stay where it is so Segment A is rewritten cleanly
+    // (keep=1, old_0=0, peer=2) both before and after reopen.
+    for mode in ["unattached_cold", "attached_cold", "meta_only_cold"] {
+        let dir = std::env::temp_dir().join(format!(
+            "ret-dup-id-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let attached_store = Arc::new(InMemoryObjectStore::new());
+        let mut cfg = archive_crash_config(&dir);
+        if mode == "attached_cold" {
+            cfg.cold_store = Some(Arc::clone(&attached_store) as Arc<dyn ObjectStore>);
+        }
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        let mixed_spans = vec![
+            unversioned_span_at(old_ns + 1_000, "keep", "keep_0"),
+            unversioned_span_at(old_ns + 2_000, "old", "old_0"),
+        ];
+        db.ingest_spans(mixed_spans).unwrap();
+        db.flush().unwrap();
+
+        let peer_spans = vec![
+            unversioned_span_at(cold_ns + 1_000, "peer", "peer_0"),
+            unversioned_span_at(cold_ns + 2_000, "peer", "peer_1"),
+        ];
+        mount_duplicate_id_local_segment(&db, &dir, 1, "seg_00000001_cold.tseg", &peer_spans);
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "cold_and_expire".into(),
+            warm_after_secs: None,
+            cold_after_secs: Some(60),
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![keep_rule()],
+            created_ns: now,
+        })
+        .unwrap();
+
+        let unattached_store = InMemoryObjectStore::new();
+        let rep = match mode {
+            "unattached_cold" => db.apply_retention(Some(&unattached_store), None, Some(now)),
+            _ => db.apply_retention(None, None, Some(now)),
+        }
+        .unwrap_or_else(|e| panic!("{mode}: apply_retention failed: {e}"));
+
+        assert_eq!(
+            rep.get("moved_cold").and_then(JsonValue::as_i64),
+            Some(0),
+            "{mode}: duplicate-ID segment must not move to cold: {rep:?}"
+        );
+        assert_eq!(
+            rep.get("expired").and_then(JsonValue::as_i64),
+            Some(1),
+            "{mode}: mixed Segment A must be rewritten without being removed by cold offload: {rep:?}"
+        );
+        assert!(
+            unattached_store.list("cold/").unwrap().is_empty()
+                && attached_store.list("cold/").unwrap().is_empty(),
+            "{mode}: duplicate-ID segment must not upload a cold object"
+        );
+        if mode == "meta_only_cold" {
+            let rec1 = db
+                .tier_records()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.segment_id == 1)
+                .expect("tier record for surviving segment_id=1");
+            assert_ne!(
+                rec1.tier,
+                StorageTier::Cold,
+                "{mode}: duplicate-ID segment must not change tier record to Cold"
+            );
+        }
+
+        let manifest_txt = fs::read_to_string(dir.join("segments").join("MANIFEST")).unwrap();
+        assert!(
+            manifest_txt.contains("seg_00000001_cold.tseg"),
+            "{mode}: sibling seg_00000001_cold.tseg must remain in MANIFEST; manifest={manifest_txt}"
+        );
+        assert_eq!(
+            query_span_names(&db),
+            vec!["keep_0", "peer_0", "peer_1"],
+            "{mode}: keep=1, old_0=0, peer=2 before reopen"
+        );
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_eq!(
+            query_span_names(&reopened),
+            vec!["keep_0", "peer_0", "peer_1"],
+            "{mode}: keep=1, old_0=0, peer=2 after reopen"
+        );
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Case 2: Tape tier in `apply_retention` with duplicate-ID sibling.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "ret-dup-id-tape-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = archive_crash_config(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        let mixed_spans = vec![
+            unversioned_span_at(old_ns + 1_000, "keep", "keep_0"),
+            unversioned_span_at(old_ns + 2_000, "old", "old_0"),
+        ];
+        db.ingest_spans(mixed_spans).unwrap();
+        db.flush().unwrap();
+
+        let peer_spans = vec![
+            unversioned_span_at(cold_ns + 1_000, "peer", "peer_0"),
+            unversioned_span_at(cold_ns + 2_000, "peer", "peer_1"),
+        ];
+        mount_duplicate_id_local_segment(&db, &dir, 1, "seg_00000001_tape.tseg", &peer_spans);
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "tape_and_expire".into(),
             warm_after_secs: None,
             cold_after_secs: None,
+            tape_after_secs: Some(60),
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![keep_rule()],
+            created_ns: now,
+        })
+        .unwrap();
+
+        let tape_dir = dir.join("retention_tapes");
+        fs::create_dir_all(&tape_dir).unwrap();
+        let rep = db
+            .apply_retention(None, Some(&tape_dir), Some(now))
+            .expect("tape retention with duplicate-ID sibling must succeed");
+        assert_eq!(
+            rep.get("moved_tape").and_then(JsonValue::as_i64),
+            Some(0),
+            "duplicate-ID segment must not move to tape: {rep:?}"
+        );
+        assert_eq!(
+            rep.get("expired").and_then(JsonValue::as_i64),
+            Some(1),
+            "mixed Segment A must rewrite cleanly: {rep:?}"
+        );
+        let manifest_txt = fs::read_to_string(dir.join("segments").join("MANIFEST")).unwrap();
+        assert!(
+            manifest_txt.contains("seg_00000001_tape.tseg"),
+            "sibling seg_00000001_tape.tseg must remain in MANIFEST; manifest={manifest_txt}"
+        );
+        assert_eq!(
+            query_span_names(&db),
+            vec!["keep_0", "peer_0", "peer_1"],
+            "tape retention: keep=1, old_0=0, peer=2 before reopen"
+        );
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_eq!(
+            query_span_names(&reopened),
+            vec!["keep_0", "peer_0", "peer_1"],
+            "tape retention: keep=1, old_0=0, peer=2 after reopen"
+        );
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Case 3: `ARCHIVE TO TAPE ... OFFLOAD` writes duplicate-ID segment to tape without
+    // offloading/removing either duplicate-ID file, while still offloading a unique-ID file.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "ret-dup-id-archive-offload-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = archive_crash_config(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        let keep_spans = vec![
+            unversioned_span_at(fresh_ns + 1_000, "keep", "keep_0"),
+            unversioned_span_at(fresh_ns + 2_000, "keep", "keep_1"),
+        ];
+        db.ingest_spans(keep_spans).unwrap();
+        db.flush().unwrap();
+
+        let solo_spans = vec![unversioned_span_at(old_ns + 1_000, "solo", "solo_0")];
+        db.ingest_spans(solo_spans).unwrap();
+        db.flush().unwrap();
+
+        let peer_spans = vec![
+            unversioned_span_at(old_ns + 2_000, "peer", "peer_0"),
+            unversioned_span_at(old_ns + 3_000, "peer", "peer_1"),
+        ];
+        mount_duplicate_id_local_segment(&db, &dir, 1, "seg_00000001_old.tseg", &peer_spans);
+
+        let tape = dir.join("dup_offload.ttape");
+        let cutoff = now.saturating_sub(3_600 * 1_000_000_000);
+        db.archive_to_tape(&tape, Some(cutoff), true)
+            .expect("ARCHIVE TO TAPE ... OFFLOAD must succeed");
+        assert!(tape.exists(), "tape archive must be created");
+
+        let manifest_txt = fs::read_to_string(dir.join("segments").join("MANIFEST")).unwrap();
+        assert!(
+            manifest_txt.contains("seg_00000001.tseg")
+                && manifest_txt.contains("seg_00000001_old.tseg"),
+            "duplicate-ID files must stay mounted after ARCHIVE TO TAPE ... OFFLOAD; manifest={manifest_txt}"
+        );
+        assert!(
+            !manifest_txt.contains("seg_00000002.tseg"),
+            "unique-ID archived segment 2 should still offload; manifest={manifest_txt}"
+        );
+        let recs = db.tier_records().unwrap();
+        let rec1 = recs.iter().find(|r| r.segment_id == 1).expect("record 1");
+        assert!(
+            rec1.tape_path.is_none() && rec1.tier != StorageTier::ArchiveTape,
+            "duplicate-ID segment 1 tier record must not be marked offloaded to tape: {rec1:?}"
+        );
+        let rec2 = recs.iter().find(|r| r.segment_id == 2).expect("record 2");
+        assert_eq!(rec2.tier, StorageTier::ArchiveTape);
+
+        assert_eq!(
+            query_span_names(&db),
+            vec!["keep_0", "keep_1", "peer_0", "peer_1"]
+        );
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_eq!(
+            query_span_names(&reopened),
+            vec!["keep_0", "keep_1", "peer_0", "peer_1"]
+        );
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Case 4: Write-lock recheck catches a duplicate-ID sibling mounted during Phase 2 cold upload
+    // and cleans up the stale uploaded object without moving either file to cold.
+    {
+        use std::sync::atomic::AtomicBool;
+        struct DupInjectingPutStore {
+            inner: Arc<InMemoryObjectStore>,
+            injected: AtomicBool,
+            db_slot: Arc<std::sync::RwLock<Option<TrajectDb>>>,
+            dir: PathBuf,
+            peer_spans: Vec<Span>,
+        }
+        impl ObjectStore for DupInjectingPutStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)?;
+                if !self.injected.swap(true, Ordering::SeqCst)
+                    && let Some(ref db) = *self.db_slot.read().unwrap()
+                {
+                    mount_duplicate_id_local_segment(
+                        db,
+                        &self.dir,
+                        1,
+                        "seg_00000001_race.tseg",
+                        &self.peer_spans,
+                    );
+                }
+                Ok(())
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn head_size(&self, key: &str) -> Result<Option<u64>> {
+                self.inner.head_size(key)
+            }
+            fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+                self.inner.last_modified_secs(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ret-dup-id-writelock-recheck-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let db_slot = Arc::new(std::sync::RwLock::new(None));
+        let store = Arc::new(DupInjectingPutStore {
+            inner: Arc::clone(&mem),
+            injected: AtomicBool::new(false),
+            db_slot: Arc::clone(&db_slot),
+            dir: dir.clone(),
+            peer_spans: vec![unversioned_span_at(fresh_ns + 1_000, "race", "race_0")],
+        });
+        let mut cfg = archive_crash_config(&dir);
+        cfg.cold_store = Some(Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        *db_slot.write().unwrap() = Some(db.clone());
+
+        db.ingest_spans(vec![unversioned_span_at(cold_ns + 1_000, "orig", "orig_0")])
+            .unwrap();
+        db.flush().unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "cold_only".into(),
+            warm_after_secs: None,
+            cold_after_secs: Some(60),
             tape_after_secs: None,
             expire_after_secs: None,
-            never_expire: true,
-        }],
-        created_ns: now,
-    })
-    .unwrap();
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: now,
+        })
+        .unwrap();
 
-    let cold_store = InMemoryObjectStore::new();
-    let rep = db
-        .apply_retention(Some(&cold_store), None, Some(now))
-        .expect("mixed_rewrites must skip an already-removed duplicate-ID segment without error");
-    assert_eq!(rep.get("moved_cold").and_then(JsonValue::as_i64), Some(1));
-    assert_eq!(rep.get("expired").and_then(JsonValue::as_i64), Some(0));
+        let rep = db.apply_retention(None, None, Some(now)).unwrap();
+        assert_eq!(
+            rep.get("moved_cold").and_then(JsonValue::as_i64),
+            Some(0),
+            "write-lock recheck must skip cold transition once a duplicate ID is mounted: {rep:?}"
+        );
+        assert!(
+            mem.list("cold/").unwrap().is_empty(),
+            "stale cold upload must be cleaned up when write-lock recheck rejects duplicate ID"
+        );
+        assert_eq!(query_span_names(&db), vec!["orig_0", "race_0"]);
+        *db_slot.write().unwrap() = None;
+        drop(db);
 
-    let manifest_txt = fs::read_to_string(dir.join("segments").join("MANIFEST")).unwrap();
-    assert!(
-        manifest_txt.contains("seg_00000001_cold.tseg"),
-        "sibling segment seg_00000001_cold.tseg must remain in MANIFEST; manifest={manifest_txt}"
-    );
-    assert_eq!(
-        db.query("SELECT count() FROM spans WHERE user_id = 'peer'")
-            .unwrap()
-            .rows[0][0]
-            .as_i64()
-            .unwrap(),
-        2
-    );
-    drop(db);
-    fs::remove_dir_all(dir).unwrap();
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_eq!(query_span_names(&reopened), vec!["orig_0", "race_0"]);
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 
@@ -3251,11 +3539,43 @@ fn apply_retention_old_and_new_duplicate_id_files_across_apply_levels() {
                     vec!["fresh_0"],
                     "{label}: only the new span must remain after retention"
                 );
+                let rec1 = db
+                    .tier_records()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.segment_id == 1)
+                    .expect("tier record for living sibling segment_id=1");
+                assert_ne!(
+                    rec1.tier,
+                    crate::storage::tiering::StorageTier::Expired,
+                    "{label}: living sibling tier record must not be marked EXPIRED: {rec1:?}"
+                );
             } else {
                 assert_eq!(
                     rep.get("expired_spans").and_then(JsonValue::as_i64),
                     Some(3),
                     "{label}: below level 3 numeric segment_id logs all 3 rows across both files: {rep:?}"
+                );
+                let expected_before_reopen = if old_first {
+                    vec!["fresh_0"]
+                } else {
+                    vec!["old_0", "old_1"]
+                };
+                assert_eq!(
+                    query_span_names(&db),
+                    expected_before_reopen,
+                    "{label}: below level 3 remove_segment_by_id removes segments[0] before reopen"
+                );
+                let rec1 = db
+                    .tier_records()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.segment_id == 1)
+                    .expect("tier record for segment_id=1");
+                assert_eq!(
+                    rec1.tier,
+                    crate::storage::tiering::StorageTier::Expired,
+                    "{label}: below level 3 keeps v1.13.2 tier record update: {rec1:?}"
                 );
             }
             drop(db);
@@ -3267,6 +3587,17 @@ fn apply_retention_old_and_new_duplicate_id_files_across_apply_levels() {
                     vec!["fresh_0"],
                     "{label}: only the new span must remain after reopen"
                 );
+                let rec1 = reopened
+                    .tier_records()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.segment_id == 1)
+                    .expect("tier record for living sibling after reopen");
+                assert_ne!(
+                    rec1.tier,
+                    crate::storage::tiering::StorageTier::Expired,
+                    "{label}: living sibling tier record must stay non-EXPIRED after reopen: {rec1:?}"
+                );
             } else {
                 assert_eq!(
                     count(&reopened),
@@ -3277,6 +3608,51 @@ fn apply_retention_old_and_new_duplicate_id_files_across_apply_levels() {
             drop(reopened);
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    // When EVERY mounted file sharing segment_id=1 expires at level 3, tier_records() marks it EXPIRED.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "ret-both-old-dup-id-tier-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = archive_crash_config(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(vec![unversioned_span_at(old_ns + 1_000, "old", "old_a")])
+            .unwrap();
+        db.flush().unwrap();
+        mount_duplicate_id_local_segment(
+            &db,
+            &dir,
+            1,
+            "seg_00000001_old_b.tseg",
+            &[unversioned_span_at(old_ns + 2_000, "old", "old_b")],
+        );
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "expire_1d".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: now,
+        })
+        .unwrap();
+        {
+            let _scope = ApplyLevelScope::enter(3);
+            db.apply_retention(None, None, Some(now)).unwrap();
+        }
+        let rec1 = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.segment_id == 1)
+            .expect("tier record for segment_id=1");
+        assert_eq!(rec1.tier, crate::storage::tiering::StorageTier::Expired);
+        assert_eq!(count(&db), 0);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -3291,10 +3667,18 @@ fn apply_retention_branch_pinned_and_phase0_duplicate_id_files_by_path_at_level_
     let fresh_ns = now.saturating_sub(60 * 1_000_000_000);
 
     // Case 1 & 2: branch-pinned duplicate-ID segments where segments[0] is fresh and segments[1]
-    // is either fully expired or mixed. Level 3 must soft-delete only segments[1]'s expired rows.
+    // is either fully expired or mixed across direct and apply levels 1, 2, 3.
     for is_mixed in [false, true] {
+      for apply_level in [None, Some(1u32), Some(2u32), Some(3u32)] {
+        let label = format!(
+            "mixed={is_mixed}-{}",
+            match apply_level {
+                None => "direct".to_string(),
+                Some(lvl) => format!("level-{lvl}"),
+            }
+        );
         let dir = std::env::temp_dir().join(format!(
-            "ret-pinned-dup-id-mixed-{is_mixed}-{}",
+            "ret-pinned-dup-id-{label}-{}",
             TraceId::new_random().to_hex()
         ));
         let cfg = archive_crash_config(&dir);
@@ -3367,26 +3751,58 @@ fn apply_retention_branch_pinned_and_phase0_duplicate_id_files_by_path_at_level_
         .unwrap();
 
         let rep = {
-            let _scope = ApplyLevelScope::enter(3);
+            let _scope = apply_level.map(ApplyLevelScope::enter);
             db.apply_retention(None, None, Some(now)).unwrap()
         };
-        let expected_expired_spans = if is_mixed { 1 } else { 2 };
-        let expected_names: Vec<&str> = if is_mixed {
-            vec!["keep_0", "peer_0", "peer_1"]
-        } else {
-            vec!["peer_0", "peer_1"]
-        };
+        let (expected_expired_spans, expected_before, expected_after): (i64, Vec<&str>, Vec<&str>) =
+            match apply_level {
+                None | Some(3) => {
+                    let names = if is_mixed {
+                        vec!["keep_0", "peer_0", "peer_1"]
+                    } else {
+                        vec!["peer_0", "peer_1"]
+                    };
+                    (if is_mixed { 1 } else { 2 }, names.clone(), names)
+                }
+                Some(1) => {
+                    let all = if is_mixed {
+                        vec!["keep_0", "old_0", "peer_0", "peer_1"]
+                    } else {
+                        vec!["old_0", "old_1", "peer_0", "peer_1"]
+                    };
+                    (0, all.clone(), all)
+                }
+                Some(2) => {
+                    if is_mixed {
+                        let all = vec!["keep_0", "old_0", "peer_0", "peer_1"];
+                        (0, all.clone(), all)
+                    } else {
+                        (4, vec!["old_0", "old_1"], Vec::new())
+                    }
+                }
+                Some(other) => panic!("unexpected apply level {other}"),
+            };
         assert_eq!(
             rep.get("expired_spans").and_then(JsonValue::as_i64),
-            Some(expected_expired_spans)
+            Some(expected_expired_spans),
+            "{label}: unexpected expired_spans: {rep:?}"
         );
-        assert_eq!(query_span_names(&db), expected_names);
+        assert_eq!(
+            query_span_names(&db),
+            expected_before,
+            "{label}: unexpected spans before reopen"
+        );
         drop(db);
 
         let reopened = TrajectDb::open(cfg).unwrap();
-        assert_eq!(query_span_names(&reopened), expected_names);
+        assert_eq!(
+            query_span_names(&reopened),
+            expected_after,
+            "{label}: unexpected spans after reopen"
+        );
         drop(reopened);
         fs::remove_dir_all(dir).unwrap();
+      }
     }
 
     // Case 3: Phase 0 zero-live cold segment sharing segment_id=1 with a live local segment
@@ -3466,4 +3882,570 @@ fn apply_retention_branch_pinned_and_phase0_duplicate_id_files_by_path_at_level_
     assert_eq!(query_span_names(&reopened), vec!["live_0", "live_1"]);
     drop(reopened);
     fs::remove_dir_all(dir).unwrap();
+}
+
+
+#[test]
+fn apply_retention_pinned_duplicate_id_mixed_and_unequal_lengths() {
+    use crate::storage::tiering::{RetentionPolicy, RetentionRule};
+
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let with_tenant = |mut sp: Span| {
+        sp.attributes
+            .insert("tenant_id".into(), JsonValue::String("t-pin-dup".into()));
+        sp
+    };
+
+    // Case 1: A = [keep, keep, old, old], B = [old, old, keep, keep], branch pins id=1,
+    // rule `never_expire` for `keep`: 4 `keep`, 0 `old`, in BOTH orders and after reopen.
+    for a_first in [true, false] {
+        let dir = std::env::temp_dir().join(format!(
+            "ret-pin-dup-mixed-order-{a_first}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = archive_crash_config(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        let file_a = vec![
+            with_tenant(unversioned_span_at(old_ns + 1_000, "keep", "keep_a_0")),
+            with_tenant(unversioned_span_at(old_ns + 2_000, "keep", "keep_a_1")),
+            with_tenant(unversioned_span_at(old_ns + 3_000, "old", "old_a_0")),
+            with_tenant(unversioned_span_at(old_ns + 4_000, "old", "old_a_1")),
+        ];
+        let file_b = vec![
+            with_tenant(unversioned_span_at(old_ns + 5_000, "old", "old_b_0")),
+            with_tenant(unversioned_span_at(old_ns + 6_000, "old", "old_b_1")),
+            with_tenant(unversioned_span_at(old_ns + 7_000, "keep", "keep_b_0")),
+            with_tenant(unversioned_span_at(old_ns + 8_000, "keep", "keep_b_1")),
+        ];
+
+        if a_first {
+            db.ingest_spans(file_a).unwrap();
+            db.flush().unwrap();
+            mount_duplicate_id_local_segment(&db, &dir, 1, "seg_00000001_b.tseg", &file_b);
+        } else {
+            db.ingest_spans(file_b).unwrap();
+            db.flush().unwrap();
+            mount_duplicate_id_local_segment(&db, &dir, 1, "seg_00000001_a.tseg", &file_a);
+        }
+        db.create_branch("pin_mixed", None, "t-pin-dup", "pin dup id")
+            .unwrap();
+        assert!(db.branches.is_segment_pinned(1));
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "keep_rule".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![RetentionRule {
+                rule_id: "keep_user".into(),
+                match_field: "user_id".into(),
+                match_value: Some("keep".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: None,
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .unwrap();
+
+        let rep = db.apply_retention(None, None, Some(now)).unwrap();
+        assert_eq!(rep.get("expired").and_then(JsonValue::as_i64), Some(2));
+        let expected = vec!["keep_a_0", "keep_a_1", "keep_b_0", "keep_b_1"];
+        assert_eq!(query_span_names(&db), expected, "a_first={a_first}");
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_eq!(
+            query_span_names(&reopened),
+            expected,
+            "a_first={a_first} after reopen"
+        );
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Case 2: no rule, all expired, A has 2 rows, B has 5 rows, pinned: OK twice, 0 rows, + reopen.
+    for short_first in [true, false] {
+        let dir = std::env::temp_dir().join(format!(
+            "ret-pin-dup-unequal-{short_first}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = archive_crash_config(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        let seg_short = vec![
+            with_tenant(unversioned_span_at(old_ns + 1_000, "old", "s_0")),
+            with_tenant(unversioned_span_at(old_ns + 2_000, "old", "s_1")),
+        ];
+        let seg_long = (0..5)
+            .map(|i| {
+                with_tenant(unversioned_span_at(
+                    old_ns + 10_000 + i * 1_000,
+                    "old",
+                    &format!("l_{i}"),
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        if short_first {
+            db.ingest_spans(seg_short).unwrap();
+            db.flush().unwrap();
+            mount_duplicate_id_local_segment(&db, &dir, 1, "seg_00000001_long.tseg", &seg_long);
+        } else {
+            db.ingest_spans(seg_long).unwrap();
+            db.flush().unwrap();
+            mount_duplicate_id_local_segment(&db, &dir, 1, "seg_00000001_short.tseg", &seg_short);
+        }
+        db.create_branch("pin_unequal", None, "t-pin-dup", "pin dup id")
+            .unwrap();
+        assert!(db.branches.is_segment_pinned(1));
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "expire_all".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: now,
+        })
+        .unwrap();
+
+        db.apply_retention(None, None, Some(now))
+            .unwrap_or_else(|e| panic!("first run failed (short_first={short_first}): {e}"));
+        db.apply_retention(None, None, Some(now))
+            .unwrap_or_else(|e| panic!("second run failed (short_first={short_first}): {e}"));
+        assert_eq!(count(&db), 0, "short_first={short_first}");
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_eq!(count(&reopened), 0, "short_first={short_first} after reopen");
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn apply_retention_concurrent_runs_serialized_keep_cold_object() {
+    use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use crate::storage::tiering::RetentionPolicy;
+    use std::sync::{Condvar, Mutex};
+    use std::sync::atomic::AtomicUsize;
+
+    struct HoldingPutState {
+        put_calls: usize,
+        first_put_entered: bool,
+        first_run_done: bool,
+    }
+    struct HoldingPutStore {
+        inner: Arc<InMemoryObjectStore>,
+        state: Mutex<HoldingPutState>,
+        cv: Condvar,
+        deletes_seen: AtomicUsize,
+    }
+    impl ObjectStore for HoldingPutStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            let call_num = {
+                let mut st = self.state.lock().unwrap();
+                st.put_calls += 1;
+                let n = st.put_calls;
+                if n == 1 {
+                    st.first_put_entered = true;
+                }
+                self.cv.notify_all();
+                n
+            };
+            if call_num == 1 {
+                self.inner.put(key, data)?;
+                // Give a concurrent unserialized second run time to enter `put` before run 1 finishes.
+                let st = self.state.lock().unwrap();
+                let _ = self
+                    .cv
+                    .wait_timeout_while(st, Duration::from_millis(200), |s| s.put_calls < 2)
+                    .unwrap();
+                return Ok(());
+            }
+            // If a second run concurrently reached `put`, hold it until run 1 finishes so it
+            // sees the segment already marked cold and exercises the stale-key delete race.
+            let st = self.state.lock().unwrap();
+            let _ = self
+                .cv
+                .wait_timeout_while(st, Duration::from_secs(5), |s| !s.first_run_done)
+                .unwrap();
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.deletes_seen.fetch_add(1, Ordering::SeqCst);
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(120 * 1_000_000_000);
+    let dir = std::env::temp_dir().join(format!(
+        "ret-concurrent-serialized-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let store = Arc::new(HoldingPutStore {
+        inner: Arc::clone(&mem),
+        state: Mutex::new(HoldingPutState {
+            put_calls: 0,
+            first_put_entered: false,
+            first_run_done: false,
+        }),
+        cv: Condvar::new(),
+        deletes_seen: AtomicUsize::new(0),
+    });
+
+    let mut cfg = archive_crash_config(&dir);
+    cfg.cold_store = Some(Arc::clone(&store) as Arc<dyn ObjectStore>);
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+
+    db.ingest_spans(vec![
+        unversioned_span_at(cold_ns + 1_000, "u", "cold_0"),
+        unversioned_span_at(cold_ns + 2_000, "u", "cold_1"),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+
+    db.set_retention_policy(RetentionPolicy {
+        policy_id: "cold_only".into(),
+        warm_after_secs: None,
+        cold_after_secs: Some(60),
+        tape_after_secs: None,
+        expire_after_secs: None,
+        keep_eval_scores_forever: true,
+        rules: Vec::new(),
+        created_ns: now,
+    })
+    .unwrap();
+
+    let db1 = db.clone();
+    let store1 = Arc::clone(&store);
+    let t1 = std::thread::spawn(move || {
+        let res = db1.apply_retention(None, None, Some(now));
+        let mut st = store1.state.lock().unwrap();
+        st.first_run_done = true;
+        store1.cv.notify_all();
+        res
+    });
+
+    // Wait until run 1 is inside `put`, then launch run 2 concurrently.
+    {
+        let st = store.state.lock().unwrap();
+        let (st, _) = store
+            .cv
+            .wait_timeout_while(st, Duration::from_secs(5), |s| !s.first_put_entered)
+            .unwrap();
+        assert!(st.first_put_entered, "run 1 must enter cold put");
+    }
+
+    let db2 = db.clone();
+    let t2 = std::thread::spawn(move || db2.apply_retention(None, None, Some(now)));
+
+    let rep1 = t1.join().unwrap().unwrap();
+    let rep2 = t2.join().unwrap().unwrap();
+    assert_eq!(rep1.get("moved_cold").and_then(JsonValue::as_i64), Some(1));
+    assert_eq!(rep2.get("moved_cold").and_then(JsonValue::as_i64), Some(0));
+    assert_eq!(
+        store.state.lock().unwrap().put_calls,
+        1,
+        "retention_run_lock must serialize runs so the cold segment is uploaded once"
+    );
+    assert_eq!(
+        store.deletes_seen.load(Ordering::SeqCst),
+        0,
+        "serialized runs must not delete the live cold object"
+    );
+    let keys = mem.list("cold/").unwrap();
+    assert_eq!(keys.len(), 1, "live cold object must remain in bucket: {keys:?}");
+    assert!(mem.exists(&keys[0]).unwrap());
+    assert_eq!(count(&db), 2);
+    assert_eq!(query_span_names(&db), vec!["cold_0", "cold_1"]);
+    drop(db);
+
+    let reopened = TrajectDb::open(cfg).unwrap();
+    assert_eq!(count(&reopened), 2);
+    assert_eq!(query_span_names(&reopened), vec!["cold_0", "cold_1"]);
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn apply_retention_phase0_cold_delete_error_does_not_abort_at_level_3() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use crate::storage::tiering::RetentionPolicy;
+
+    struct RefusingDeleteStore {
+        inner: Arc<InMemoryObjectStore>,
+        refuse_substring: String,
+    }
+    impl ObjectStore for RefusingDeleteStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            if key.contains(&self.refuse_substring) {
+                return Err(DbError::Io(std::io::Error::other(format!(
+                    "refused delete for {key}"
+                ))));
+            }
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    for apply_level in [None, Some(2u32), Some(3u32)] {
+        let label = match apply_level {
+            None => "direct".to_string(),
+            Some(lvl) => format!("level-{lvl}"),
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "ret-phase0-del-err-{label}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let store: Arc<dyn ObjectStore> = Arc::new(RefusingDeleteStore {
+            inner: Arc::clone(&mem),
+            refuse_substring: "seg_00000009_dead.tseg".into(),
+        });
+        let mut cfg = archive_crash_config(&dir);
+        cfg.cold_store = Some(Arc::clone(&store));
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        // Expired local segment that must still expire at level 3 / direct even if Phase 0 cold delete fails.
+        db.ingest_spans(vec![
+            unversioned_span_at(old_ns + 1_000, "old", "old_0"),
+            unversioned_span_at(old_ns + 2_000, "old", "old_1"),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        // Mount a zero-live cold segment whose bucket delete is refused.
+        let cold_dead = vec![unversioned_span_at(old_ns + 3_000, "dead", "dead_0")];
+        let cold_key = "cold/test/segments/seg_00000009_dead.tseg".to_string();
+        let stage = dir.join("stage_cold_dead");
+        fs::create_dir_all(&stage).unwrap();
+        let written = crate::storage::columnar_seg::ColumnarSegment::write(
+            &stage,
+            9,
+            1,
+            1,
+            &cold_dead,
+        )
+        .unwrap();
+        let raw = fs::read(&written.path).unwrap();
+        drop(written);
+        let _ = fs::remove_dir_all(&stage);
+        mem.put(&cold_key, &raw).unwrap();
+        let mut cold_seg = crate::storage::columnar_seg::ColumnarSegment::open_remote_with_keyring(
+            dir.join("segments").join("seg_00000009_dead.tseg"),
+            cold_key.clone(),
+            raw.len() as u64,
+            Arc::clone(&store),
+            None,
+        )
+        .unwrap();
+        cold_seg.mark_deleted_rows(&[0]).unwrap();
+        db.inner
+            .write()
+            .unwrap()
+            .columnar
+            .swap_segments(vec![cold_seg], &[], 0)
+            .unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "expire_1d".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: now,
+        })
+        .unwrap();
+
+        let res = {
+            let _scope = apply_level.map(ApplyLevelScope::enter);
+            db.apply_retention(None, None, Some(now))
+        };
+
+        if matches!(apply_level, None | Some(3)) {
+            let rep = res.unwrap_or_else(|e| {
+                panic!("{label}: refused Phase 0 cold delete must not abort run: {e}")
+            });
+            assert_eq!(rep.get("expired").and_then(JsonValue::as_i64), Some(1));
+            assert_eq!(count(&db), 0, "{label}: local expired segment must be removed");
+            drop(db);
+            let reopened = TrajectDb::open(cfg).unwrap();
+            assert_eq!(count(&reopened), 0, "{label}: stays empty after reopen");
+            drop(reopened);
+        } else {
+            assert!(
+                res.is_err(),
+                "{label}: below level 3 keeps returning Phase 0 cold delete error"
+            );
+            assert_eq!(
+                count(&db),
+                2,
+                "{label}: run aborted before expiring local segment below level 3"
+            );
+            drop(db);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn span_delete_replay_segments_matches_duplicate_id_by_path() {
+    use crate::engine::span_delete::{DELETE_ROWS_RETENTION, SpanDeletePlan, span_row_id};
+
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let fresh_ns = now.saturating_sub(60 * 1_000_000_000);
+
+    // Repeat with an equal-length old file (2 rows) and an old file LONGER than the new one (5 rows).
+    for old_rows in [2usize, 5usize] {
+        let dir = std::env::temp_dir().join(format!(
+            "span-delete-replay-by-path-old{old_rows}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = archive_crash_config(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        // Mount the NEW file first at segments[0] with segment_id = 1.
+        let new_spans = vec![
+            unversioned_span_at(fresh_ns + 1_000, "fresh", "new_0"),
+            unversioned_span_at(fresh_ns + 2_000, "fresh", "new_1"),
+        ];
+        db.ingest_spans(new_spans).unwrap();
+        db.flush().unwrap();
+
+        // Mount the OLD file second at segments[1] with the SAME numeric segment_id = 1.
+        let old_spans = (0..old_rows)
+            .map(|i| {
+                unversioned_span_at(
+                    old_ns + (i as u64 + 1) * 1_000,
+                    "old",
+                    &format!("old_{i}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let old_path =
+            mount_duplicate_id_local_segment(&db, &dir, 1, "seg_00000001_old.tseg", &old_spans);
+
+        // Log a durable SpanDelete WAL record targeting ONLY the rows of the OLD file, then
+        // drop the DB before any `.tdv` sidecar is written so reopen must replay from WAL.
+        {
+            let mut inner = db.inner.write().unwrap();
+            assert_eq!(inner.columnar.segments.len(), 2);
+            assert_eq!(inner.columnar.segments[0].zonemap.segment_id, 1);
+            assert_eq!(inner.columnar.segments[1].zonemap.segment_id, 1);
+            assert_eq!(inner.columnar.segments[1].path, old_path);
+            let old_seg = Arc::clone(&inner.columnar.segments[1]);
+
+            let mut deleted_ids: HashSet<[u8; 24]> = HashSet::new();
+            let mut plan = SpanDeletePlan {
+                ids: &mut deleted_ids,
+                frames: Vec::new(),
+                current: vec![DELETE_ROWS_RETENTION],
+                local_actions: Vec::new(),
+                prev_journal_snap: None,
+            };
+            old_seg
+                .visit_live_span_bytes(|_, row| {
+                    let id = *span_row_id(row)?;
+                    plan.add_row(id, row);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(plan.ids.len(), old_rows);
+            let inner_ref = &mut *inner;
+            plan.persist(&mut inner_ref.wal, &inner_ref.config).unwrap();
+        }
+        drop(db);
+
+        assert!(
+            !old_path.with_extension("tdv").exists(),
+            "test must stop before any .tdv is written"
+        );
+
+        let reopened = TrajectDb::open(cfg)
+            .unwrap_or_else(|e| panic!("old_rows={old_rows}: reopen replay must not fail: {e}"));
+        {
+            let inner = reopened.inner.read().unwrap();
+            assert_eq!(inner.columnar.segments.len(), 2);
+            assert_eq!(
+                inner.columnar.segments[0].path.file_name().unwrap(),
+                "seg_00000001.tseg",
+                "new file must stay first in segments"
+            );
+            assert_eq!(
+                inner.columnar.segments[1].path.file_name().unwrap(),
+                "seg_00000001_old.tseg",
+                "old file must stay second in segments"
+            );
+        }
+        assert_eq!(
+            query_span_names(&reopened),
+            vec!["new_0", "new_1"],
+            "old_rows={old_rows}: all new rows must survive and all old rows must be deleted on replay"
+        );
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
