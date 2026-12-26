@@ -10617,7 +10617,9 @@ pub(crate) fn materialize_builtin_insert_for_replication(
     if is_builtin_span_insert_table(table) {
         let eff_branch = branch
             .as_deref()
-            .or(qctx.branch.as_deref())
+            .map(str::trim)
+            .filter(|br| !br.is_empty())
+            .or_else(|| qctx.branch.as_deref().map(str::trim).filter(|br| !br.is_empty()))
             .filter(|br| *br != crate::storage::branching::MAIN_BRANCH)
             .map(str::to_string);
         let eff_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
@@ -32082,9 +32084,16 @@ where
     }
     match cur {
         Statement::PrepareStmt { name, sql_template } => {
+            let stored_dialect = if crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT,
+            ) {
+                super::lexer::SqlDialect::Standard
+            } else {
+                dialect
+            };
             pending_prepared.insert(
                 name.trim().to_ascii_lowercase(),
-                Some((sql_template.clone(), dialect)),
+                Some((sql_template.clone(), stored_dialect)),
             );
         }
         Statement::DeallocatePrepared { name } => {
@@ -32102,46 +32111,28 @@ where
                 None => lookup(name),
             };
             if let Some((sql_template, stored_dialect)) = resolved {
-                let bound = crate::security::bind_prepared_params(&sql_template, params)
-                    .unwrap_or(sql_template);
-                if let Ok(parsed) = super::parser::parse_query_with_dialect(
-                    &bound,
-                    super::lexer::SqlDialect::Standard,
+                let exec_dialect = if crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT,
                 ) {
-                    pre_check_branch_span_cdc_prefix_stmt(
-                        ctx,
-                        &parsed,
-                        super::lexer::SqlDialect::Standard,
-                        pending_prepared,
-                        lookup,
-                        depth + 1,
-                    )?;
-                }
-                if stored_dialect != super::lexer::SqlDialect::Standard
-                    && let Ok(parsed) =
-                        super::parser::parse_query_with_dialect(&bound, stored_dialect)
-                {
-                    pre_check_branch_span_cdc_prefix_stmt(
-                        ctx,
-                        &parsed,
-                        stored_dialect,
-                        pending_prepared,
-                        lookup,
-                        depth + 1,
-                    )?;
-                }
-                if dialect != super::lexer::SqlDialect::Standard
-                    && dialect != stored_dialect
-                    && let Ok(parsed) = super::parser::parse_query_with_dialect(&bound, dialect)
-                {
-                    pre_check_branch_span_cdc_prefix_stmt(
-                        ctx,
-                        &parsed,
-                        dialect,
-                        pending_prepared,
-                        lookup,
-                        depth + 1,
-                    )?;
+                    super::lexer::SqlDialect::Standard
+                } else {
+                    stored_dialect
+                };
+                if let Ok(bound) = crate::security::bind_prepared_params(&sql_template, params) {
+                    let parsed = {
+                        let _legacy = super::lexer::LegacyClickHouseEscapes::enter();
+                        super::parser::parse_query_with_dialect(&bound, exec_dialect)
+                    };
+                    if let Ok(parsed) = parsed {
+                        pre_check_branch_span_cdc_prefix_stmt(
+                            ctx,
+                            &parsed,
+                            exec_dialect,
+                            pending_prepared,
+                            lookup,
+                            depth + 1,
+                        )?;
+                    }
                 }
             }
         }
@@ -32168,28 +32159,35 @@ where
             if !eff_branch.is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH) {
                 return Ok(());
             }
-            let qctx = ctx.db.default_query_ctx(None);
-            let empty_ctx = if let Ok(caller) = resolve_caller_identity(ctx.db, ctx.active_role)
-                && let Ok(dict_access) =
-                    ctx.db.dict_read_scope(ctx.active_role, caller.tenant_scope.clone())
-            {
-                EvalContext {
-                    dictionaries: Some(Arc::clone(ctx.db.dictionaries())),
-                    caller_tenant: caller.tenant_scope,
-                    is_admin: caller.is_admin,
-                    is_superuser: caller.is_superuser,
-                    dict_access,
-                    extras: eval_ctx_extras_from_qctx(&qctx),
-                    ..EvalContext::default()
-                }
-            } else {
-                EvalContext::default()
-            };
-            if let Ok(spans) =
-                eval_builtin_spans_insert_rows(table, columns, values, &empty_ctx, &[], &qctx)
-            {
-                crate::engine::reject_reserved_cdc_attr_prefix(&spans)?;
+            if values.iter().flatten().any(expr_contains_volatile_function) {
+                return Err(DbError::InvalidArgument(
+                    REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                ));
             }
+            let qctx = ctx
+                .db
+                .default_query_ctx(None)
+                .with_clickhouse_dialect(matches!(
+                    dialect,
+                    super::lexer::SqlDialect::ClickHouse
+                ))
+                .with_active_database(ctx.active_db);
+            let caller = resolve_caller_identity(ctx.db, ctx.active_role)?;
+            let dict_access = ctx
+                .db
+                .dict_read_scope(ctx.active_role, caller.tenant_scope.clone())?;
+            let empty_ctx = EvalContext {
+                dictionaries: Some(Arc::clone(ctx.db.dictionaries())),
+                caller_tenant: caller.tenant_scope,
+                is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
+                extras: eval_ctx_extras_from_qctx(&qctx),
+                ..EvalContext::default()
+            };
+            let spans =
+                eval_builtin_spans_insert_rows(table, columns, values, &empty_ctx, &[], &qctx)?;
+            crate::engine::reject_reserved_cdc_attr_prefix(&spans)?;
         }
         _ => {}
     }
