@@ -66593,7 +66593,8 @@ impl TrajectDb {
                 .store(reg.has_last_change(), Ordering::Release);
             return Err(e);
         }
-        self.has_geo_last_change.store(true, Ordering::Release);
+        self.has_geo_last_change
+            .store(reg.has_last_change(), Ordering::Release);
         if let Some(mesh) = self.attached_wan_mesh() {
             let _ = mesh.stream().registry().upsert_policy(policy);
         }
@@ -66802,7 +66803,7 @@ impl TrajectDb {
             );
             if !outcome.local_kept_diff.is_empty() {
                 detail.push_str(
-                    "; reconcile differing tenants: send SET, or DROP ... IF EXISTS, through the coordinator",
+                    "; reconcile differing tenants once apply_level >= 2 on every server (GET /raft/group/<shard_id>/status): compare GET /api/v1/cluster/geo/policies (mode, regions, require_tls, compliance_tags; SHOW omits compliance_tags), then resend via POST /api/v1/cluster/geo/policies (required to keep require_tls or compliance_tags; SQL SET clears both), SET, or DROP ... IF EXISTS through the coordinator",
                 );
             }
             eprintln!("[trajectdb][geo-residency][raft_snapshot] {detail}");
@@ -67427,7 +67428,6 @@ impl TrajectDb {
         let geo_path = self.geo_residency_path();
         if geo_path.exists()
             || self.has_geo_policies.load(Ordering::Acquire)
-            || self.has_geo_last_change.load(Ordering::Acquire)
             || self.geo_default_deny.load(Ordering::Acquire)
         {
             let mut reg = self

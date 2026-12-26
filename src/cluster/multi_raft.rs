@@ -3063,10 +3063,12 @@ fn caps_advertise_snapshot_format_v3(caps: Option<&[String]>) -> bool {
 /// Why a leader must hold back its own stored snapshot, or `None` when it can be sent. A stream
 /// manifest written before the format field existed belongs to an earlier build, whose chunks
 /// carry a format below `MIN_INSTALLABLE_SNAPSHOT_FORMAT_VERSION`. Upgraded followers refuse
-/// those chunks, so sending them only repeats the refusal. A stored snapshot that lacks
+/// those chunks, so sending them only repeats the refusal. A stored single-group snapshot
+/// (format version != `SNAPSHOT_STREAM_FORMAT_VERSION_SCOPED_KEYED`) that lacks
 /// `geo_policies: true` on a server that holds geo-residency policies or change watermarks is
-/// also held back so a new snapshot carrying them is taken first. Other payloads are checked by
-/// the follower when it decodes them.
+/// also held back so a new snapshot carrying them is taken first; shared-store snapshots always
+/// write `SNAPSHOT_STREAM_FORMAT_VERSION_SCOPED_KEYED` and intentionally omit geo policies.
+/// Other payloads are checked by the follower when it decodes them.
 fn stored_snapshot_hold_reason(
     snapshot_index: u64,
     snapshot_data: &[u8],
@@ -3085,7 +3087,10 @@ fn stored_snapshot_hold_reason(
             "stored snapshot at index {snapshot_index} was written {format}, older than format {MIN_INSTALLABLE_SNAPSHOT_FORMAT_VERSION}, and upgraded followers refuse it; a new snapshot is taken after the next applied entry"
         ));
     }
-    if has_geo_policies_or_changes && !manifest.geo_policies {
+    if has_geo_policies_or_changes
+        && !manifest.geo_policies
+        && manifest.snapshot_format_version != Some(SNAPSHOT_STREAM_FORMAT_VERSION_SCOPED_KEYED)
+    {
         return Some(format!(
             "stored snapshot at index {snapshot_index} does not include geo-residency policies; a new snapshot is taken after the next applied entry"
         ));
@@ -13305,8 +13310,7 @@ impl ShardRaftGroup {
             // entry past it has applied (a new leader's no-op is enough), even with auto-compaction
             // off: otherwise a follower that needs a snapshot could never catch up.
             const SNAPSHOT_LOG_BYTES_CAP: usize = 128 * 1024 * 1024;
-            let has_geo_state = self.db.has_geo_residency_policies_or_changes()
-                && !self.db.is_shared_raft_store().unwrap_or(false);
+            let has_geo_state = self.db.has_geo_residency_policies_or_changes();
             let should_compact = !self.shutdown.load(Ordering::Relaxed)
                 && self
                     .runtime
@@ -19329,8 +19333,7 @@ impl ShardRaftGroup {
     }
 
     fn next_peer_rpc(&self, peer_id: u64) -> Option<PeerGroupRpc> {
-        let has_geo_state = self.db.has_geo_residency_policies_or_changes()
-            && !self.db.is_shared_raft_store().unwrap_or(false);
+        let has_geo_state = self.db.has_geo_residency_policies_or_changes();
         let mut rt = self.runtime.lock().ok()?;
         match rt.node.role {
             RaftRole::Leader => {
@@ -40670,6 +40673,18 @@ mod tests {
                 .is_none(),
             "manifest with geo_policies=true is sendable when server holds geo policies or changes"
         );
+        assert!(
+            stored_snapshot_hold_reason(
+                5,
+                &stream_manifest_bytes_with_geo(
+                    Some(SNAPSHOT_STREAM_FORMAT_VERSION_SCOPED_KEYED),
+                    false,
+                ),
+                true,
+            )
+            .is_none(),
+            "shared-store format-4 manifest is never held for missing geo_policies"
+        );
         assert!(stored_snapshot_hold_reason(5, b"snapshot", true).is_none(), "non-manifest payloads are checked by the follower");
     }
 
@@ -40703,6 +40718,46 @@ mod tests {
         assert!(group.status()?.snapshot_send_blocked_reason.is_none());
         drop(group);
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Holding `db.inner.write()` on a leader that has geo-residency policies must not block
+    /// `next_peer_rpc` or cause the leader to step down.
+    #[test]
+    fn leader_next_peer_rpc_returns_while_db_inner_write_held() -> Result<()> {
+        use crate::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+
+        let dir = temp_dir("snapshot_heartbeat_no_db_lock");
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let group = leader_with_snapshot_for_peer_2(
+            &dir,
+            stream_manifest_bytes_with_geo(Some(SNAPSHOT_FORMAT_VERSION), true),
+        )?;
+        group.record_peer_ops(2, Some(all_ops()));
+        let pol = GeoResidencyPolicy::strict_pinned("acme", eu.clone(), vec![eu])?;
+        group.db.seed_geo_residency_state_for_test(
+            vec![pol],
+            BTreeMap::from([("acme".into(), (Some(2), 1_000))]),
+        )?;
+
+        let write_guard = group.db.inner.write().unwrap();
+        let group_ref = Arc::clone(&group);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let rpc = group_ref.next_peer_rpc(2);
+            let _ = tx.send(rpc.is_some());
+        });
+        let got = rx.recv_timeout(Duration::from_millis(500));
+        drop(write_guard);
+        let _ = handle.join();
+        assert_eq!(
+            got.ok(),
+            Some(true),
+            "next_peer_rpc must return cleanly while db.inner.write() is held"
+        );
+        assert_eq!(group.status()?.role, RaftRole::Leader);
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -91917,7 +91972,10 @@ mod routed_replication_tests {
                 assert_eq!(ev.actor, "raft_snapshot");
                 assert!(ev.resource.contains("local_kept_diff=1 [acme]"), "{}", ev.resource);
                 assert!(
-                    ev.resource.contains("send SET, or DROP ... IF EXISTS, through the coordinator"),
+                    ev.resource.contains("GET /api/v1/cluster/geo/policies")
+                        && ev.resource.contains("POST /api/v1/cluster/geo/policies")
+                        && ev.resource.contains("apply_level >= 2")
+                        && ev.resource.contains("DROP ... IF EXISTS"),
                     "{}",
                     ev.resource
                 );
@@ -92113,13 +92171,19 @@ mod routed_replication_tests {
                 )
                 .unwrap();
 
-            // Leader has no policy for `acme`; executes DROP ... IF EXISTS at Raft index 12.
+            // Leader has no policy for `acme`; executes DROP ... IF EXISTS at apply level 2,
+            // Raft index 12.
             assert!(leader_db.list_geo_residency_policies().unwrap().is_empty());
-            let qr = with_raft_apply_entry_for_test(7, 12, || {
-                leader_db
-                    .query("DROP GEO RESIDENCY POLICY IF EXISTS 'acme'")
-                    .unwrap()
-            });
+            let qr = {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(
+                    crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+                );
+                with_raft_apply_entry_for_test(7, 12, || {
+                    leader_db
+                        .query("DROP GEO RESIDENCY POLICY IF EXISTS 'acme'")
+                        .unwrap()
+                })
+            };
             assert_eq!(qr.rows[0][1], JsonValue::Bool(false));
             assert_eq!(
                 leader_db
@@ -92192,18 +92256,22 @@ mod routed_replication_tests {
             );
         }
 
-        // 5. Local index above `a` (from another log / restored backup) counts as missing: copy wins.
+        // 5. Copy index above `a` wins even when local carries a higher index from another log,
+        //    while unnamed local tenants keep their stored log numbers untouched.
         {
             let db = open_us_db("db_local_index_above_a");
             let p_local = mk_pol("gamma", &eu, 1_000, 1);
+            let p_unnamed = mk_pol("unnamed_keep", &eu, 1_000, 1);
             let p_copy = mk_pol("gamma", &us, 2_000, 2);
             db.seed_geo_residency_state_for_test(
-                vec![p_local],
-                BTreeMap::from([("gamma".into(), (Some(500), 1_000))]),
+                vec![p_local, p_unnamed.clone()],
+                BTreeMap::from([
+                    ("gamma".into(), (Some(500), 1_000)),
+                    ("unnamed_keep".into(), (Some(777), 1_000)),
+                ]),
             )
             .unwrap();
-            // `applied_index_before = 10` < local index `500`, so `500` counts as missing;
-            // copy has index `20` (< 500!) and time `2_000 >= 1_000`, so copy wins!
+            // Copy index `20 > a (10)` wins for `gamma`; `unnamed_keep`'s index `777` stays intact.
             let kept_diff = db
                 .apply_snapshot_geo_residency_policies(
                     GeoResidencySnapshot {
@@ -92213,8 +92281,18 @@ mod routed_replication_tests {
                     10,
                 )
                 .unwrap();
-            assert!(!kept_diff);
-            assert_eq!(db.list_geo_residency_policies().unwrap(), vec![p_copy.to_json()]);
+            assert!(kept_diff, "unnamed_keep differs from copy");
+            assert_eq!(
+                db.list_geo_residency_policies().unwrap(),
+                vec![p_copy.to_json(), p_unnamed.to_json()]
+            );
+            assert_eq!(
+                db.geo_residency_last_change_for_test()
+                    .get("unnamed_keep")
+                    .map(|v| v.0),
+                Some(Some(777)),
+                "unnamed tenant's stored log index must not be cleared"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -92413,6 +92491,325 @@ mod routed_replication_tests {
             SnapshotStreamChunk::try_from_bytes(bad_lc_stream.as_bytes(), 7),
             Err(DbError::Corruption(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_geo_merge_copy_index_level1_and_rule_diff_cases() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::cluster::geo_replication::{GeoResidencyPolicy, GeoResidencySnapshot, RegionId};
+
+        let dir = temp_dir("snap_geo_copy_index_cases");
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+
+        let mk_pol = |tenant: &str, region: &RegionId, updated_ns: u64, ver: u64| {
+            let mut p =
+                GeoResidencyPolicy::strict_pinned(tenant, region.clone(), vec![region.clone()])
+                    .unwrap();
+            p.created_ns = 100;
+            p.updated_ns = updated_ns;
+            p.policy_version = ver;
+            p
+        };
+        let open_us_db = |name: &str| {
+            let mut cfg = DbConfig::new(dir.join(name));
+            cfg.region_id = Some("us-east-1".into());
+            TrajectDb::open(cfg).unwrap()
+        };
+        let make_tenantless_span = |id: u64| Span {
+            trace_id: TraceId::from_hex(&format!("{id:032x}")).unwrap(),
+            span_id: SpanId::from_hex(&format!("{id:016x}")).unwrap(),
+            name: format!("s_{id}"),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            ..Span::default()
+        };
+
+        // 1. a=49; local=(50, 9000) no policy; copy=(51, 1000) policy -> policy wins.
+        {
+            let db = open_us_db("db_copy_above_a_after_drop");
+            let p_copy = mk_pol("acme", &eu, 1_000, 1);
+            db.seed_geo_residency_state_for_test(
+                Vec::new(),
+                BTreeMap::from([("acme".into(), (Some(50), 9_000))]),
+            )
+            .unwrap();
+            let kept_diff = db
+                .apply_snapshot_geo_residency_policies(
+                    GeoResidencySnapshot {
+                        policies: vec![p_copy.clone()],
+                        last_change: BTreeMap::from([("acme".into(), (Some(51), 1_000))]),
+                    },
+                    49,
+                )
+                .unwrap();
+            assert!(!kept_diff);
+            assert_eq!(db.list_geo_residency_policies().unwrap(), vec![p_copy.to_json()]);
+        }
+
+        // 2a. a=199; local=(200, 2000) P2; copy=none, 1000, P1 -> P2 stays.
+        {
+            let db = open_us_db("db_local_200_copy_none");
+            let p2 = mk_pol("acme", &eu, 2_000, 2);
+            let p1 = mk_pol("acme", &us, 1_000, 1);
+            db.seed_geo_residency_state_for_test(
+                vec![p2.clone()],
+                BTreeMap::from([("acme".into(), (Some(200), 2_000))]),
+            )
+            .unwrap();
+            db.apply_snapshot_geo_residency_policies(
+                GeoResidencySnapshot {
+                    policies: vec![p1.clone()],
+                    last_change: BTreeMap::from([("acme".into(), (None, 1_000))]),
+                },
+                199,
+            )
+            .unwrap();
+            assert_eq!(db.list_geo_residency_policies().unwrap(), vec![p2.to_json()]);
+            // Also when copy omits last_change map entry completely.
+            db.apply_snapshot_geo_residency_policies(
+                GeoResidencySnapshot {
+                    policies: vec![p1],
+                    last_change: BTreeMap::new(),
+                },
+                199,
+            )
+            .unwrap();
+            assert_eq!(db.list_geo_residency_policies().unwrap(), vec![p2.to_json()]);
+        }
+
+        // 2b. a=40; local=(60) P2; copy=(30) P1 -> P2 stays.
+        {
+            let db = open_us_db("db_local_60_copy_30");
+            let p2 = mk_pol("acme", &eu, 1_000, 2);
+            let p1 = mk_pol("acme", &us, 9_000, 1);
+            db.seed_geo_residency_state_for_test(
+                vec![p2.clone()],
+                BTreeMap::from([("acme".into(), (Some(60), 1_000))]),
+            )
+            .unwrap();
+            db.apply_snapshot_geo_residency_policies(
+                GeoResidencySnapshot {
+                    policies: vec![p1],
+                    last_change: BTreeMap::from([("acme".into(), (Some(30), 9_000))]),
+                },
+                40,
+            )
+            .unwrap();
+            assert_eq!(db.list_geo_residency_policies().unwrap(), vec![p2.to_json()]);
+        }
+
+        // 2c. a=150; local=no map entry, time 9000; copy=(4000, 1000) -> copy wins.
+        {
+            let db = open_us_db("db_local_no_map_copy_4000");
+            let p_local = mk_pol("acme", &eu, 9_000, 1);
+            let p_copy = mk_pol("acme", &us, 1_000, 2);
+            db.seed_geo_residency_state_for_test(vec![p_local], BTreeMap::new())
+                .unwrap();
+            db.apply_snapshot_geo_residency_policies(
+                GeoResidencySnapshot {
+                    policies: vec![p_copy.clone()],
+                    last_change: BTreeMap::from([("acme".into(), (Some(4_000), 1_000))]),
+                },
+                150,
+            )
+            .unwrap();
+            assert_eq!(db.list_geo_residency_policies().unwrap(), vec![p_copy.to_json()]);
+        }
+
+        // 4a. Level 1, no file anywhere: DROP IF EXISTS, copy, span without tenant -> accepted on
+        //     both servers, no geo_residency.tgeo file on either.
+        {
+            let leader_dir = dir.join("l1_drop_no_file_leader");
+            let follower_dir = dir.join("l1_drop_no_file_follower");
+            let leader_db = open_us_db("l1_drop_no_file_leader");
+            let follower_db = open_us_db("l1_drop_no_file_follower");
+
+            {
+                let _lvl = ApplyLevelScope::enter(1);
+                let qr = with_raft_apply_entry_for_test(0, 5, || {
+                    leader_db
+                        .query("DROP GEO RESIDENCY POLICY IF EXISTS 'acme'")
+                        .unwrap()
+                });
+                assert_eq!(qr.rows[0][1], JsonValue::Bool(false));
+            }
+            assert!(!leader_dir.join("cluster").join("geo_residency.tgeo").exists());
+            assert!(leader_db.geo_residency_last_change_for_test().is_empty());
+
+            let snap = leader_db.export_geo_residency_policies_snapshot().unwrap();
+            assert!(snap.policies.is_empty() && snap.last_change.is_empty());
+            follower_db.apply_snapshot_geo_residency_policies(snap, 4).unwrap();
+            assert!(!follower_dir.join("cluster").join("geo_residency.tgeo").exists());
+
+            {
+                let _lvl = ApplyLevelScope::enter(1);
+                leader_db.ingest_spans(vec![make_tenantless_span(1)]).unwrap();
+                follower_db.ingest_spans(vec![make_tenantless_span(2)]).unwrap();
+            }
+            assert!(!leader_dir.join("cluster").join("geo_residency.tgeo").exists());
+            assert!(!follower_dir.join("cluster").join("geo_residency.tgeo").exists());
+        }
+
+        // 4b. Level 1: SET, DROP, copy to an empty server -> tenantless span refused on both.
+        {
+            let leader_db = open_us_db("l1_set_drop_leader");
+            let follower_db = open_us_db("l1_set_drop_follower");
+            {
+                let _lvl = ApplyLevelScope::enter(1);
+                with_raft_apply_entry_for_test(0, 5, || {
+                    leader_db
+                        .query("SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1' ALLOWED 'eu-west-1' MODE STRICT")
+                        .unwrap()
+                });
+                with_raft_apply_entry_for_test(0, 6, || {
+                    leader_db
+                        .query("DROP GEO RESIDENCY POLICY 'acme'")
+                        .unwrap()
+                });
+            }
+            let snap = leader_db.export_geo_residency_policies_snapshot().unwrap();
+            assert!(snap.policies.is_empty() && snap.last_change.contains_key("acme"));
+            follower_db.apply_snapshot_geo_residency_policies(snap, 4).unwrap();
+            {
+                let _lvl = ApplyLevelScope::enter(1);
+                assert!(matches!(
+                    leader_db.ingest_spans(vec![make_tenantless_span(3)]),
+                    Err(DbError::PermissionDenied(_))
+                ));
+                assert!(matches!(
+                    follower_db.ingest_spans(vec![make_tenantless_span(4)]),
+                    Err(DbError::PermissionDenied(_))
+                ));
+            }
+        }
+
+        // 7a. Same rule with different timestamps/versions/tag-order -> zero audit event,
+        //     both diff lists empty, and follower takes copy entry (kept_diff_from_copy=false).
+        {
+            let db = open_us_db("db_same_rule_diff_times");
+            let mut p_local = mk_pol("acme", &eu, 5_000, 1)
+                .with_require_tls(true)
+                .with_compliance_tags(vec!["HIPAA".into(), "GDPR".into()]);
+            p_local.created_ns = 100;
+            let mut p_copy = mk_pol("acme", &eu, 9_000, 4)
+                .with_require_tls(true)
+                .with_compliance_tags(vec!["GDPR".into(), "HIPAA".into()]);
+            p_copy.created_ns = 250;
+            db.seed_geo_residency_state_for_test(
+                vec![p_local],
+                BTreeMap::from([("acme".into(), (Some(10), 5_000))]),
+            )
+            .unwrap();
+            let kept_diff = db
+                .apply_snapshot_geo_residency_policies(
+                    GeoResidencySnapshot {
+                        policies: vec![p_copy.clone()],
+                        last_change: BTreeMap::from([("acme".into(), (Some(10), 9_000))]),
+                    },
+                    10,
+                )
+                .unwrap();
+            assert!(!kept_diff);
+            assert!(
+                db.audit_logger()
+                    .query_logs(100, Some("geo.residency.snapshot_merge"))
+                    .unwrap()
+                    .is_empty(),
+                "identical rule with different timestamps must emit no audit event"
+            );
+            assert_eq!(db.list_geo_residency_policies().unwrap(), vec![p_copy.to_json()]);
+        }
+
+        // 7b. Local (50) P1; copy (40) P1; then copy (45) P2 -> P1 stays.
+        {
+            let db = open_us_db("db_same_rule_local_50_copy_40_then_45");
+            let p1_local = mk_pol("acme", &eu, 1_000, 1);
+            let p1_copy = mk_pol("acme", &eu, 8_000, 2);
+            let p2_copy = mk_pol("acme", &us, 9_000, 3);
+            db.seed_geo_residency_state_for_test(
+                vec![p1_local.clone()],
+                BTreeMap::from([("acme".into(), (Some(50), 1_000))]),
+            )
+            .unwrap();
+            db.apply_snapshot_geo_residency_policies(
+                GeoResidencySnapshot {
+                    policies: vec![p1_copy],
+                    last_change: BTreeMap::from([("acme".into(), (Some(40), 8_000))]),
+                },
+                50,
+            )
+            .unwrap();
+            assert_eq!(
+                db.geo_residency_last_change_for_test().get("acme").map(|v| v.0),
+                Some(Some(50)),
+                "same rule with local index 50 <= a and 50 > 40 must keep local entry"
+            );
+            assert!(
+                db.audit_logger()
+                    .query_logs(100, Some("geo.residency.snapshot_merge"))
+                    .unwrap()
+                    .is_empty()
+            );
+            db.apply_snapshot_geo_residency_policies(
+                GeoResidencySnapshot {
+                    policies: vec![p2_copy],
+                    last_change: BTreeMap::from([("acme".into(), (Some(45), 9_000))]),
+                },
+                50,
+            )
+            .unwrap();
+            assert_eq!(
+                db.list_geo_residency_policies().unwrap(),
+                vec![p1_local.to_json()],
+                "subsequent copy (45) P2 must not beat preserved local (50) P1"
+            );
+        }
+
+        // 8. Policy without map entry (post-upgrade state) vs copy without one: earlier, equal, later.
+        {
+            let db = open_us_db("db_no_map_entry_both_sides");
+            let p_local = mk_pol("acme", &eu, 5_000, 1);
+            db.seed_geo_residency_state_for_test(vec![p_local.clone()], BTreeMap::new())
+                .unwrap();
+
+            // Earlier copy time (4_000 < 5_000): local stays.
+            db.apply_snapshot_geo_residency_policies(
+                GeoResidencySnapshot {
+                    policies: vec![mk_pol("acme", &us, 4_000, 2)],
+                    last_change: BTreeMap::new(),
+                },
+                10,
+            )
+            .unwrap();
+            assert_eq!(db.list_geo_residency_policies().unwrap(), vec![p_local.to_json()]);
+
+            // Equal copy time (5_000 == 5_000): copy wins.
+            let p_eq = mk_pol("acme", &us, 5_000, 3);
+            db.apply_snapshot_geo_residency_policies(
+                GeoResidencySnapshot {
+                    policies: vec![p_eq.clone()],
+                    last_change: BTreeMap::new(),
+                },
+                10,
+            )
+            .unwrap();
+            assert_eq!(db.list_geo_residency_policies().unwrap(), vec![p_eq.to_json()]);
+
+            // Later copy time (6_000 > 5_000): copy wins.
+            let p_later = mk_pol("acme", &eu, 6_000, 4);
+            db.apply_snapshot_geo_residency_policies(
+                GeoResidencySnapshot {
+                    policies: vec![p_later.clone()],
+                    last_change: BTreeMap::new(),
+                },
+                10,
+            )
+            .unwrap();
+            assert_eq!(db.list_geo_residency_policies().unwrap(), vec![p_later.to_json()]);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
