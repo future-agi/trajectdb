@@ -5941,10 +5941,7 @@ impl TrajectDb {
             });
             // Local references to a primary prefix are a cache. After a successful
             // compaction and GC, retired objects can disappear before the shard restarts.
-            if config.object_store_primary
-                && columnar.has_pending_cold()
-                && !columnar.has_deferred_gdpr_purges()
-            {
+            if config.object_store_primary && columnar.has_pending_cold() {
                 columnar.reconcile_primary_references(
                     cs.clone(),
                     &config.object_store_prefix,

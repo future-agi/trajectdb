@@ -8570,8 +8570,8 @@ impl ColumnarStore {
         self.segments.clone()
     }
 
-    /// Remove stale cache references only when a current, same-owner manifest
-    /// supersedes them. Keep independent cold tiers and pending purge work intact.
+    /// Remove stale cache references under the primary prefix when a same-owner
+    /// manifest supersedes them. Keep independent cold tiers intact.
     pub(crate) fn reconcile_primary_references(
         &mut self,
         store: Arc<dyn ObjectStore>,
@@ -8583,10 +8583,10 @@ impl ColumnarStore {
             .with_key_ring(self.key_ring.clone());
         let Some(head) = catalog.load_latest()? else { return Ok(()) };
         head.allow_watermark(prefix, Some(node_id), has_local_wal)?;
-        if head.storage_owner() != node_id || head.flushed_lsn < self.flushed_lsn {
+        if head.storage_owner() != node_id {
             return Ok(());
         }
-        let namespace = format!("{}/segments/", prefix.trim_matches('/'));
+        let namespace = format!("{}/segments/", catalog.prefix());
         let live: std::collections::HashSet<_> = head.all_segments(store.as_ref())?
             .into_iter().map(|seg| seg.object_key).collect();
         self.pending_cold.retain(|(_, key, _)| !key.starts_with(&namespace) || live.contains(key));

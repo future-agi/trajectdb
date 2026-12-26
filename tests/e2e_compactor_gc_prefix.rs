@@ -950,3 +950,74 @@ fn gc_missing_segments_kms_provider_local_end_to_end_and_missing_envelopes() {
     assert_eq!(count, 1);
     drop(reopened);
 }
+
+#[cfg(unix)]
+#[test]
+fn gc_list_missing_segments_errors_when_file_blocks_segment_directory() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let tmp = DirGuard::new("gc_list_missing_file_as_dir");
+    let store_dir = tmp.path().join("objs");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&store_dir).unwrap();
+
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let prefix = "p";
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = "file-dir-node-1".to_string();
+
+    let db = TrajectDb::open(cfg).unwrap();
+    db.ingest_spans(vec![make_span(0)]).unwrap();
+    db.flush().unwrap();
+    drop(db);
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let manifest_before = catalog.load_latest().unwrap().unwrap();
+    let segs = manifest_before.all_segments(store.as_ref()).unwrap();
+    assert_eq!(segs.len(), 1);
+    let seg_key = segs[0].object_key.clone();
+
+    // Replace the segments directory with a regular file so probing p/segments/<file>
+    // hits ENOTDIR rather than ENOENT.
+    let segments_path = store_dir.join(prefix).join("segments");
+    fs::remove_dir_all(&segments_path).unwrap();
+    fs::write(&segments_path, b"not a directory").unwrap();
+
+    let mut cmd = Command::new(bin);
+    cmd.env_remove("TRAJECTDB_OBJECT_STORE_PREFIXES");
+    cmd.env_remove("TRAJECTDB_STATELESS_PREFIX");
+    cmd.args([
+        "gc",
+        "--object-store-dir",
+        store_dir.to_str().unwrap(),
+        "--object-store-prefix",
+        prefix,
+        "--list-missing-segments",
+    ]);
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "listing missing segments with a file in place of a directory must fail:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains("missing listed segments") && !stdout.contains(&seg_key),
+        "listing must not report the segment as missing on a directory error:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // Direct drop_missing_segments must also error and leave the manifest epoch untouched.
+    let err = catalog
+        .drop_missing_segments(std::slice::from_ref(&seg_key))
+        .expect_err("drop_missing_segments must error when a file sits where a directory should be");
+    assert!(
+        matches!(err, trajectdb::error::DbError::Io(_)),
+        "expected DbError::Io on ENOTDIR probe, got {err:?}"
+    );
+    assert_eq!(
+        catalog.load_latest().unwrap().unwrap().epoch,
+        manifest_before.epoch
+    );
+}

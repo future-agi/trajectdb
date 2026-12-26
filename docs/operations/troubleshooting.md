@@ -325,7 +325,7 @@ On `v1.13.2`, running `APPLY RETENTION` on an `--object-store-primary` server co
 
 **On a cluster:** Each server has its own object-store prefix, its own encryption key (and `kms/envelopes.json` when using `--kms-provider`), and its own local `segments/MANIFEST`.
 - After a `v1.13.2` retention run that damaged multiple servers, inspect and repair each affected server against its own prefix and data directory.
-- For any other object loss on **one** server in a replicated cluster, **do not** use `trajectdb gc --drop-missing-segment`: refill that server from its peers (as described for a diverged replica in [Downgrade and rollback](upgrades.md#rollback)), otherwise that server misses those rows permanently and nothing shows the gap.
+- For any other loss of an object on **one** server, do not use `--drop-missing-segment` and do not empty its data directory: the server would miss rows for good, or acknowledged rows of the whole shard could be lost. Restore the object from a bucket version or a backup. Until then leave this server stopped and keep its directory and its prefix; the other servers hold all rows and go on as long as a majority runs, so do not restart them without need.
 
 #### Step 1: List missing segments without changing the manifest
 
@@ -343,7 +343,7 @@ trajectdb gc \
 
 Determine which case applies to each missing key before running `--drop-missing-segment`:
 
-1. **`segments/MANIFEST` still names the key:** The object was not deleted by retention. Restore the deleted object from bucket versioning or backup before restarting; do not drop it from the manifest while a copy can be recovered. When no bucket version and no backup exists, `trajectdb gc --drop-missing-segment` is the last way out here too, and gives those rows up.
+1. **`segments/MANIFEST` still names the key:** The object was not deleted by retention. Restore the deleted object from bucket versioning or backup before restarting; do not drop it from the manifest while a copy can be recovered. When no bucket version and no backup exists, `trajectdb gc --drop-missing-segment` is the last way out here too, and gives those rows up. Dropping the missing segment does not always bring the server back: if startup then reports `WAL LSN reuse detected ... without a covering segment`, rows of the dropped file are still in this server's WAL — keep the data directory as-is and restore the object or a backup.
 2. **`segments/MANIFEST` does not name the key, the segment's last start timestamp (`last_start_ns` from Step 1) is past the retention expiry, and bucket access logs or delete markers show the object was deleted during `APPLY RETENTION`:** Remove the stale entry from the remote manifest with `trajectdb gc --drop-missing-segment`:
    <!-- illustrative -->
    ```bash

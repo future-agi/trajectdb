@@ -2245,3 +2245,410 @@ fn object_store_primary_missing_segment_diagnostic_in_attach_cold_store_and_refr
     drop(reopened);
     fs::remove_dir_all(root).unwrap();
 }
+
+struct ToggleFaultObjectStore {
+    inner: Arc<dyn ObjectStore>,
+    fail_reads: Arc<AtomicBool>,
+    fail_writes: Arc<AtomicBool>,
+}
+
+impl ObjectStore for ToggleFaultObjectStore {
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        if self.fail_writes.load(Ordering::Acquire) {
+            return Err(DbError::Storage(format!("injected write failure for '{key}'")));
+        }
+        self.inner.put(key, data)
+    }
+
+    fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+        if self.fail_writes.load(Ordering::Acquire) {
+            return Err(DbError::Storage(format!(
+                "injected conditional write failure for '{key}'"
+            )));
+        }
+        self.inner.put_if_none_match(key, data)
+    }
+
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        if self.fail_reads.load(Ordering::Acquire) {
+            return Err(DbError::Storage(format!("injected read failure for '{key}'")));
+        }
+        self.inner.get(key)
+    }
+
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+        if self.fail_reads.load(Ordering::Acquire) {
+            return Err(DbError::Storage(format!(
+                "injected range read failure for '{key}'"
+            )));
+        }
+        self.inner.get_range(key, start, end_inclusive)
+    }
+
+    fn head_size(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.head_size(key)
+    }
+
+    fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.last_modified_secs(key)
+    }
+
+    fn exists(&self, key: &str) -> Result<bool> {
+        self.inner.exists(key)
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+#[test]
+fn object_store_primary_missing_segment_recovery_with_unpublished_local_flush() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    for (tag, prefix) in [("named", "p"), ("root_slash", "/")] {
+        let root = std::env::temp_dir().join(format!(
+            "missing-seg-unpublished-{tag}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let data_dir = root.join("data");
+        let reader_dir = root.join("reader");
+        let store_dir = root.join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+        let raw_store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+        let fail_writes = Arc::new(AtomicBool::new(false));
+        let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+            inner: Arc::clone(&raw_store),
+            fail_reads: Arc::new(AtomicBool::new(false)),
+            fail_writes: Arc::clone(&fail_writes),
+        });
+        let base_start = now_unix_nanos().saturating_sub(3600 * 1_000_000_000);
+
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.cold_store = Some(Arc::clone(&faulty_store));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = prefix.to_string();
+        cfg.node_id = format!("node-unpub-{tag}");
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_tenant_compaction.enabled = false;
+
+        let key_k = {
+            let db = TrajectDb::open(cfg.clone()).unwrap();
+            db.ingest_spans(vec![make_aged_span(1, "span_1", base_start)])
+                .unwrap();
+            db.flush().unwrap();
+
+            let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+            let segs = catalog
+                .load_latest()
+                .unwrap()
+                .unwrap()
+                .all_segments(raw_store.as_ref())
+                .unwrap();
+            assert_eq!(segs.len(), 1);
+            let key_k = segs[0].object_key.clone();
+
+            // Uploads now fail; flush span 2 locally so local flushed_lsn advances ahead of remote.
+            fail_writes.store(true, Ordering::Release);
+            db.ingest_spans(vec![make_aged_span(2, "span_2", base_start + 1_000)])
+                .unwrap();
+            assert!(
+                db.flush().is_err(),
+                "flush must fail when object-store upload fails"
+            );
+            key_k
+        };
+
+        fail_writes.store(false, Ordering::Release);
+        raw_store.delete(&key_k).unwrap();
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+        let dropped = catalog
+            .drop_missing_segments(std::slice::from_ref(&key_k))
+            .unwrap();
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].object_key, key_k);
+
+        // Start must succeed and serve only the unpublished local span.
+        {
+            let db = TrajectDb::open(cfg.clone()).unwrap();
+            let res = db.query("SELECT name FROM spans ORDER BY name").unwrap();
+            assert_eq!(res.rows.len(), 1, "expected 1 row after restart ({tag})");
+            assert_eq!(res.rows[0][0].as_str(), Some("span_2"));
+
+            // Flushing publishes the unpublished local span so the manifest lists 1 key.
+            db.flush().unwrap();
+            let segs_after = catalog
+                .load_latest()
+                .unwrap()
+                .unwrap()
+                .all_segments(raw_store.as_ref())
+                .unwrap();
+            assert_eq!(
+                segs_after.len(),
+                1,
+                "manifest must list 1 key after flush ({tag})"
+            );
+
+            // A read-only reader sees 1 row.
+            let mut reader_cfg = DbConfig::new(&reader_dir);
+            reader_cfg.cold_store = Some(Arc::clone(&raw_store));
+            reader_cfg.read_only = true;
+            reader_cfg.object_store_prefix = prefix.to_string();
+            reader_cfg.auto_sketch_embeddings = false;
+            reader_cfg.auto_tenant_compaction.enabled = false;
+            let reader = TrajectDb::open(reader_cfg).unwrap();
+            let reader_res = reader.query("SELECT name FROM spans ORDER BY name").unwrap();
+            assert_eq!(reader_res.rows.len(), 1, "reader must see 1 row ({tag})");
+            assert_eq!(reader_res.rows[0][0].as_str(), Some("span_2"));
+            drop(reader);
+        }
+
+        // A second start also shows 1 row.
+        {
+            let db2 = TrajectDb::open(cfg).unwrap();
+            let res2 = db2.query("SELECT name FROM spans ORDER BY name").unwrap();
+            assert_eq!(res2.rows.len(), 1, "second start must see 1 row ({tag})");
+            assert_eq!(res2.rows[0][0].as_str(), Some("span_2"));
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn object_store_primary_reopen_after_failed_third_upload_compaction_and_gc() {
+    use crate::storage::compactor::{ManifestCatalog, StatelessCompactor};
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "reopen-failed-third-compact-gc-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    let scratch_dir = root.join("scratch");
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::create_dir_all(&scratch_dir).unwrap();
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let fail_writes = Arc::new(AtomicBool::new(false));
+    let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+        inner: Arc::clone(&raw_store),
+        fail_reads: Arc::new(AtomicBool::new(false)),
+        fail_writes: Arc::clone(&fail_writes),
+    });
+    let prefix = "p";
+    let base_start = now_unix_nanos().saturating_sub(3600 * 1_000_000_000);
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.cold_store = Some(Arc::clone(&faulty_store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = "node-compact-gc-1".to_string();
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+
+    let initial_keys = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(vec![make_aged_span(1, "s1", base_start)])
+            .unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![make_aged_span(2, "s2", base_start + 1_000)])
+            .unwrap();
+        db.flush().unwrap();
+
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(raw_store.as_ref())
+            .unwrap();
+        assert_eq!(segs.len(), 2);
+
+        fail_writes.store(true, Ordering::Release);
+        db.ingest_spans(vec![make_aged_span(3, "s3", base_start + 2_000)])
+            .unwrap();
+        assert!(
+            db.flush().is_err(),
+            "third flush upload must fail when writes fail"
+        );
+        segs.into_iter().map(|s| s.object_key).collect::<Vec<_>>()
+    };
+
+    fail_writes.store(false, Ordering::Release);
+    let compactor =
+        StatelessCompactor::new("c1", Arc::clone(&raw_store), prefix, &scratch_dir, None).unwrap();
+    let report = compactor.compact_once(16, 250_000).unwrap();
+    assert!(report.committed, "compaction of first two files must commit");
+    let deleted = compactor.gc_retired_segments(0).unwrap();
+    assert!(
+        deleted.len() >= 2,
+        "gc with grace 0 must delete both retired files, deleted={deleted:?}"
+    );
+    for k in &initial_keys {
+        assert!(
+            !raw_store.exists(k).unwrap(),
+            "retired key {k} must be deleted"
+        );
+    }
+
+    let db = TrajectDb::open(cfg).unwrap();
+    let res = db.query("SELECT name FROM spans ORDER BY name").unwrap();
+    let names: Vec<String> = res
+        .rows
+        .iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, vec!["s1", "s2", "s3"]);
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn object_store_primary_reopen_with_deferred_user_purge_and_superseded_bucket_segment() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "reopen-deferred-purge-k2-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    fs::create_dir_all(&store_dir).unwrap();
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+        inner: Arc::clone(&raw_store),
+        fail_reads: Arc::clone(&fail_reads),
+        fail_writes: Arc::new(AtomicBool::new(false)),
+    });
+    let prefix = "p";
+    let base_start = now_unix_nanos().saturating_sub(3600 * 1_000_000_000);
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.cold_store = Some(Arc::clone(&faulty_store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = "node-purge-k2-1".to_string();
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+
+    let mut spans = Vec::new();
+    for i in 1u64..=5 {
+        let mut s = make_aged_span(i, &format!("u1_{i}"), base_start + i * 1_000);
+        s.user_id = "u1".to_string();
+        spans.push(s);
+    }
+    for i in 1u64..=5 {
+        let mut s = make_aged_span(100 + i, &format!("u2_{i}"), base_start + (100 + i) * 1_000);
+        s.user_id = "u2".to_string();
+        spans.push(s);
+    }
+
+    let entry_k = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(raw_store.as_ref())
+            .unwrap();
+        assert_eq!(segs.len(), 1);
+        let entry_k = segs[0].clone();
+
+        // Fail cold reads so delete_user_data("u1") logs the purge in WAL before failing.
+        fail_reads.store(true, Ordering::Release);
+        assert!(
+            db.delete_user_data("u1").is_err(),
+            "delete_user_data must fail when cold reads fail"
+        );
+        entry_k
+    };
+
+    // Reopen detached so WAL replay persists the waiting user purge in deferred_gdpr_purges.ledger
+    // while local segments/MANIFEST still references K.
+    {
+        let mut detached_cfg = DbConfig::new(&data_dir);
+        detached_cfg.auto_sketch_embeddings = false;
+        detached_cfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(detached_cfg).unwrap();
+        assert!(
+            data_dir
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "detached open must persist deferred_gdpr_purges.ledger"
+        );
+        drop(detached);
+    }
+
+    // Put K2 (with the same 5 u1 + 5 u2 rows) on the remote manifest while keeping old K in the bucket.
+    fail_reads.store(false, Ordering::Release);
+    let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+    let mut entry_k2 = entry_k.clone();
+    entry_k2.object_key = format!("{prefix}/segments/superseded_k2.tseg");
+    let raw_k = raw_store.get(&entry_k.object_key).unwrap();
+    raw_store.put(&entry_k2.object_key, &raw_k).unwrap();
+    let old_tidx = crate::storage::fst_index::tidx_key_for_segment_key(&entry_k.object_key);
+    if raw_store.exists(&old_tidx).unwrap() {
+        let tidx_bytes = raw_store.get(&old_tidx).unwrap();
+        let new_tidx = crate::storage::fst_index::tidx_key_for_segment_key(&entry_k2.object_key);
+        raw_store.put(&new_tidx, &tidx_bytes).unwrap();
+    }
+    catalog
+        .replace_segments_cas(
+            None,
+            std::slice::from_ref(&entry_k.object_key),
+            std::slice::from_ref(&entry_k2),
+            0,
+            16,
+        )
+        .unwrap();
+    assert!(
+        raw_store.exists(&entry_k.object_key).unwrap(),
+        "old K must remain in the bucket"
+    );
+    assert!(
+        raw_store.exists(&entry_k2.object_key).unwrap(),
+        "K2 must exist in the bucket"
+    );
+
+    // Reopen in object_store_primary mode: must see only the 5 rows of u2, each once.
+    let db = TrajectDb::open(cfg).unwrap();
+    let res = db
+        .query("SELECT user_id, name FROM spans ORDER BY name")
+        .unwrap();
+    let rows: Vec<(String, String)> = res
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap().to_string(),
+                r[1].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("u2".to_string(), "u2_1".to_string()),
+            ("u2".to_string(), "u2_2".to_string()),
+            ("u2".to_string(), "u2_3".to_string()),
+            ("u2".to_string(), "u2_4".to_string()),
+            ("u2".to_string(), "u2_5".to_string()),
+        ]
+    );
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}

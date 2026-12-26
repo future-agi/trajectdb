@@ -7207,10 +7207,14 @@ fn cmd_gc(args: &[String]) -> Result<()> {
                         if idx >= segs_ref.len() {
                             break;
                         }
-                        match store_ref.exists(&segs_ref[idx].object_key) {
-                            Ok(present) => {
+                        let key = &segs_ref[idx].object_key;
+                        let probe: std::result::Result<bool, DbError> = (|| {
+                            Ok(!store_ref.exists(key)? && store_ref.head_size(key)?.is_none())
+                        })();
+                        match probe {
+                            Ok(missing) => {
                                 if let Ok(mut slot) = results_ref[idx].lock() {
-                                    *slot = Some(present);
+                                    *slot = Some(!missing);
                                 }
                             }
                             Err(e) => {

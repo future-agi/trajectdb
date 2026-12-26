@@ -1237,8 +1237,9 @@ impl ManifestCatalog {
 
     /// Remove listed segments whose backing objects no longer exist in the object store.
     ///
-    /// Probes `exists` for each matching listed key and treats only `Ok(false)` as missing;
-    /// any error ends the call immediately without committing. If none of the matching listed
+    /// Probes `exists` and `head_size` for each matching listed key and treats a key as missing
+    /// only when both report absence; any error ends the call immediately without committing. If
+    /// none of the matching listed
     /// keys are missing, no manifest commit is made. Otherwise commits a single
     /// [`Self::replace_segments_cas`] preserving `storage_owner()` and log position, and
     /// returns the dropped entries.
@@ -1260,7 +1261,9 @@ impl ManifestCatalog {
             if !wanted.contains(entry.object_key.as_str()) {
                 continue;
             }
-            if !self.store.exists(&entry.object_key)? {
+            if !self.store.exists(&entry.object_key)?
+                && self.store.head_size(&entry.object_key)?.is_none()
+            {
                 gone.push(entry.object_key.clone());
                 dropped.push(entry);
             }
