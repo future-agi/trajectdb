@@ -3927,11 +3927,18 @@ impl EvalLsmStore {
 
     // Snapshot imports can assign an LSM version different from event time.
     // Preserve both in the existing purge scan, without point-reading each SST.
-    pub(crate) fn media_assets_for_purge(&self) -> Result<Vec<(MediaAsset, u64)>> {
+    pub(crate) fn media_assets_for_purge(&self) -> Result<Vec<(String, MediaAsset, u64)>> {
         self.merged_prefix(Self::composite_key(LsmNamespace::MediaAsset, ""), None)?
-            .into_values()
-            .filter(|e| !e.deleted)
-            .map(|e| Ok((MediaAsset::decode_bin(&e.payload)?, e.version_ns)))
+            .into_iter()
+            .filter(|(_, e)| !e.deleted)
+            .map(|(ck, e)| {
+                let mut asset = MediaAsset::decode_bin(&e.payload)?;
+                let prefix = format!("10:{}:{:08}:", asset.trace_id.to_hex(), asset.step_index);
+                if let Some(stored_id) = ck.strip_prefix(&prefix) {
+                    asset.asset_id = stored_id.to_owned();
+                }
+                Ok((ck, asset, e.version_ns))
+            })
             .collect()
     }
 
