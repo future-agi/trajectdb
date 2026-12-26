@@ -23476,8 +23476,11 @@ impl TrajectDb {
             self.validate_local_admin_path(&backup_dir.as_ref().to_string_lossy(), true)?;
         self.flush()?;
         self.mv_catalog.flush()?;
+        #[cfg(test)]
+        rollup_backfill_tests::run_after_backup_flush();
         // Lock order: `span_view_snapshot_guard` -> `kms_vault_lock` -> `inner` -> `custom_tables`
-        // -> `mv_catalog` -> `media_acl` (matches erasure/DELETE paths, avoiding lock inversion).
+        // -> `mv_catalog` -> `media_acl` -> `audit_logger` -> `rollup_save_lock` (matches
+        // erasure/DELETE paths, avoiding lock inversion).
         // Capture & pin the consistent snapshot under store locks, then stream & BLAKE3-hash the
         // pinned files completely off-lock so concurrent reads/writes are never stalled.
         let snapshot = {
@@ -23495,6 +23498,10 @@ impl TrajectDb {
                 self.mv_catalog.with_consistent_snapshot_lock(|| {
                     self.media_acl.with_snapshot(|| {
                         self.audit_logger.with_snapshot_lock(|| {
+                            let _rollup_save = self
+                                .rollup_save_lock
+                                .lock()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                             crate::storage::backup::capture_backup(
                                 &self.storage_root,
                                 &backup_path,
