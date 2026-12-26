@@ -1,4 +1,4 @@
-//! Exhaustive E2E Numerical Parity & Adversarial Edge-Case Test Suite for TrajectDB's
+//! Exhaustive E2E Numerical Parity & Hardening Edge-Case Test Suite for TrajectDB's
 //! Unified Vectorized Analytics Engine (`src/query/analytics.rs`).
 //!
 //! Every analytical module is verified against an independent brute-force reference oracle across

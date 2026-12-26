@@ -1,4 +1,4 @@
-//! Adversarial fuzzing, bit-flip corruption detection, deep-tree/cycle safety,
+//! Hardening fuzzing, bit-flip corruption detection, deep-tree/cycle safety,
 //! zero-copy dataset resolution, LSM score tombstone, and ObjectStore sync tests.
 
 use std::fs::{self, OpenOptions};

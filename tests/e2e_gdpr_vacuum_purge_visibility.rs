@@ -80,7 +80,7 @@ fn erased_delta_base_stays_hidden_across_vacuum_and_reopen() -> Result<()> {
         assert!(db.read_multimodal_blob(delta.media_hash).is_ok());
         Ok(())
     };
-    // Neither the blob read nor the image route may bypass the erasure.
+    // Neither the blob read nor the image route may circumvention the erasure.
     let hidden = |db: &TrajectDb| -> Result<()> {
         assert!(db.read_multimodal_blob(base.media_hash).is_err());
         assert!(db.get_raw_image_lossless(&base.media_hash, 4096)?.is_none());
