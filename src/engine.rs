@@ -39749,12 +39749,6 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
-    /// Import materialized shard rows without re-estimating historical costs, running at the
-    /// caller's current apply level. Standalone, rebalancer, and level-2
-    /// `/api/v1/internal/shard/import` callers therefore consult and update the durable LWW
-    /// tombstone store normally, while the two Multi-Raft snapshot install call sites enter a
-    /// level-1 `ApplyLevelScope` so pre-adoption level-1 tombstone rows in a snapshot never seed
-    /// the durable store (durable tombstones are reconciled explicitly from snapshot metadata).
     /// Import rebalanced shard rows whose source-cleared columns and source write-epoch stamps
     /// were already normalized at export time (`export_rebalanced_spans_page_for_key`).
     /// When apply level 2+ write-epoch semantics are active and this target shard has a non-zero
@@ -41019,8 +41013,9 @@ impl TrajectDb {
         }
         // Single-point span PII redaction BEFORE LWW dedup, WAL, stateless S3, memtable,
         // tombstones, MVs, rollups, alerts, or secondary/FST indexing (`TRA-59`).
-        // Already-stored rows from level-3+ snapshots or rebalanced shard imports skip
-        // re-redaction so followers and split targets stay bit-identical to their source.
+        // Already-stored rows from level-3+ snapshots skip re-redaction so followers stay
+        // bit-identical to their leader; rebalanced shard imports always pass
+        // `skip_pii_redaction = false` and re-run target-side redaction.
         if self.ingest_flags.enable_pii_redaction && !skip_pii_redaction {
             let mut lww_pii = 0u64;
             for sp in &mut spans {

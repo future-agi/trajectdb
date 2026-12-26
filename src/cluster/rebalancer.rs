@@ -1752,6 +1752,30 @@ pub trait ShardSplitTransport: Send + Sync {
         page_size: usize,
         max_attempts: u32,
     ) -> Result<PartitionDigest> {
+        self.compute_migrating_digest_with_options(
+            shard_id,
+            endpoints,
+            export_id,
+            target_ring,
+            target_shard_id,
+            page_size,
+            max_attempts,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_migrating_digest_with_options(
+        &self,
+        shard_id: u32,
+        endpoints: &[String],
+        export_id: &str,
+        target_ring: &ConsistentHashRing,
+        target_shard_id: u32,
+        page_size: usize,
+        max_attempts: u32,
+        redact_pii: bool,
+    ) -> Result<PartitionDigest> {
         let max_attempts = max_attempts.max(1);
         let limit = page_size.clamp(1, 2_000);
         let mut attempt = 1u32;
@@ -1774,12 +1798,13 @@ pub trait ShardSplitTransport: Send + Sync {
                 ) {
                     Ok(page) => {
                         let count = page.spans.len();
-                        for sp in &page.spans {
-                            let key = span_routing_key(sp);
+                        for mut sp in page.spans {
+                            let key = span_routing_key(&sp);
                             if target_ring.route(&key).map(|s| s.shard_id) == Some(target_shard_id) {
-                                let mut redacted = sp.clone();
-                                crate::model::pii::redact_span_pii(&mut redacted);
-                                acc.record_span(&redacted);
+                                if redact_pii {
+                                    crate::model::pii::redact_span_pii(&mut sp);
+                                }
+                                acc.record_span(&sp);
                             }
                         }
                         offset = page.next_offset;
@@ -4651,16 +4676,73 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                 page_size,
             )
         };
-        match tgt_res {
+        let target_digest = match tgt_res {
+            Err(e) => {
+                return Err((
+                    format!(
+                        "target shard {} verification digest failed: {e}",
+                        rec.new_shard_id
+                    ),
+                    Some(source_digest),
+                    None,
+                ));
+            }
+            Ok(d) => d,
+        };
+        if source_digest.matches(&target_digest)
+            || source_digest.span_count != target_digest.span_count
+            || source_digest.trace_count != target_digest.trace_count
+        {
+            return Ok((source_digest, target_digest));
+        }
+        // Plain sums differed with identical span/trace counts (for example when moving rows from
+        // an unmasked or pre-masking source onto a target with `--pii-redact`): compute the
+        // redacted sums on both sides before deciding whether verification failed.
+        let attempts = if max_attempts == 1 { 1 } else { 5 };
+        let mut masked_source_parts = Vec::with_capacity(source_endpoints.len());
+        for (src_sid, src_eps) in source_endpoints {
+            let vid = format!("rebal-e{}-{tag}m-src-s{src_sid}", rec.rebalance_epoch);
+            match self.transport.compute_migrating_digest_with_options(
+                *src_sid,
+                src_eps,
+                &vid,
+                &rec.target_ring,
+                rec.new_shard_id,
+                page_size,
+                attempts,
+                true,
+            ) {
+                Ok(d) => masked_source_parts.push(d),
+                Err(e) => {
+                    return Err((
+                        format!("source shard {src_sid} redacted verification digest failed: {e}"),
+                        Some(source_digest),
+                        Some(target_digest),
+                    ));
+                }
+            }
+        }
+        let masked_source = PartitionDigest::merge(&masked_source_parts);
+        let masked_tgt_vid = format!("rebal-e{}-{tag}m-tgt-s{}", rec.rebalance_epoch, rec.new_shard_id);
+        match self.transport.compute_migrating_digest_with_options(
+            rec.new_shard_id,
+            &rec.new_endpoints,
+            &masked_tgt_vid,
+            &rec.target_ring,
+            rec.new_shard_id,
+            page_size,
+            attempts,
+            true,
+        ) {
+            Ok(masked_target) => Ok((masked_source, masked_target)),
             Err(e) => Err((
                 format!(
-                    "target shard {} verification digest failed: {e}",
+                    "target shard {} redacted verification digest failed: {e}",
                     rec.new_shard_id
                 ),
-                Some(source_digest),
+                Some(masked_source),
                 None,
             )),
-            Ok(target_digest) => Ok((source_digest, target_digest)),
         }
     }
 
@@ -5659,17 +5741,18 @@ mod tests {
             let tid = TraceId(n.to_be_bytes());
             if target_ring.route(&tid.to_hex()).map(|s| s.shard_id) == Some(1) {
                 migrating_tids.push(tid);
-                if migrating_tids.len() == 4 {
+                if migrating_tids.len() == 5 {
                     break;
                 }
             }
         }
-        assert_eq!(migrating_tids.len(), 4);
+        assert_eq!(migrating_tids.len(), 5);
 
         let api_key = "sk-proj-1234567890abcdefghijklmnop";
         let email_raw = "reach alice@example.com today";
         let key_after_nl = format!(r#"{{"note":"line\n{api_key}"}}"#);
         let decorator_raw = r#"{"code":"def f():\n@app.route('/x')\n    return 1"}"#;
+        let joined_emails_raw = r#"{"msg":"a@firma.com\u548cb@firma.com"}"#;
 
         // Part A: Source WITHOUT masking -> Target WITH masking.
         let open_db = |sub: &str, pii: bool| {
@@ -5695,6 +5778,7 @@ mod tests {
                 make_span(migrating_tids[0], "email-row", email_raw),
                 make_span(migrating_tids[1], "key-nl-row", &key_after_nl),
                 make_span(migrating_tids[2], "decorator-row", decorator_raw),
+                make_span(migrating_tids[4], "joined-emails-row", joined_emails_raw),
             ])
             .unwrap();
         let dec_src_hash = compute_span_canonical_blake3(
@@ -5719,7 +5803,7 @@ mod tests {
             "split from unmasked source to masked target must commit: {:?}",
             rep_a.phase
         );
-        assert_eq!(rep_a.spans_migrated, 3);
+        assert_eq!(rep_a.spans_migrated, 4);
 
         let dst_email = dst_masked.get_trace_spans(&migrating_tids[0]).unwrap();
         let dst_email_inp = dst_email[0].attributes.get("input").and_then(|v| v.as_str()).unwrap();
@@ -5740,6 +5824,17 @@ mod tests {
             compute_span_canonical_blake3(&dst_dec[0]),
             dec_src_hash,
             "row with \\\\n@app.route('/x') must be unchanged on target"
+        );
+
+        let dst_joined = dst_masked.get_trace_spans(&migrating_tids[4]).unwrap();
+        let dst_joined_inp = dst_joined[0]
+            .attributes
+            .get("input")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(
+            dst_joined_inp, r#"{"msg":"[REDACTED_EMAIL][REDACTED_EMAIL]"}"#,
+            "both joined addresses must be masked on target: {dst_joined_inp}"
         );
 
         // Part B: Source stored an email BEFORE masking was switched on, then enabled masking.

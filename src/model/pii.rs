@@ -611,27 +611,6 @@ fn match_email_local_unicode_escape(bytes: &[u8], start: usize) -> Option<usize>
     is_escaped_email_local_char(ch).then_some(bs_end + 5)
 }
 
-/// Whether `bytes[idx]` ends a JSON escape sequence that separates a preceding token from an email
-/// address: control escapes (`\n`, `\r`, `\t`, `\b`, `\f`) or a `\uXXXX` escape whose code
-/// point is not an email-local letter/digit/`+-_.` character.
-#[inline]
-fn is_email_preceding_json_escape_boundary(bytes: &[u8], idx: usize) -> bool {
-    if idx > 0
-        && bytes[idx - 1] == b'\\'
-        && matches!(bytes[idx], b'n' | b'r' | b't' | b'b' | b'f')
-    {
-        return true;
-    }
-    if idx >= 5
-        && bytes[idx - 5] == b'\\'
-        && bytes[idx - 4] == b'u'
-        && let Some(ch) = decode_u_escape_char(&bytes[idx - 3..=idx])
-    {
-        return !is_escaped_email_local_char(ch);
-    }
-    false
-}
-
 fn is_email_domain(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
 }
@@ -664,12 +643,12 @@ fn match_email(
         && bytes[i] == b'\\'
         && (i == 0 || bytes[i - 1] != b'\\')
         && match_email_local_unicode_escape(bytes, i).is_some();
-    if (!bytes[i].is_ascii_alphanumeric() && !starts_with_escaped_local)
-        || (json_escape_boundaries && is_inside_json_escape(bytes, i))
-        || (i > 0
-            && bytes[i - 1].is_ascii_alphanumeric()
-            && !(json_escape_boundaries
-                && is_email_preceding_json_escape_boundary(bytes, i - 1)))
+    if !starts_with_escaped_local
+        && (!bytes[i].is_ascii_alphanumeric()
+            || (i > 0
+                && bytes[i - 1].is_ascii_alphanumeric()
+                && !(json_escape_boundaries && is_json_escape_boundary(bytes, i - 1)))
+            || (json_escape_boundaries && is_inside_json_escape(bytes, i)))
     {
         return None;
     }
@@ -1464,11 +1443,82 @@ mod tests {
         assert_eq!(rep64.emails, 1);
         assert_eq!(out64, "[REDACTED_EMAIL]");
 
-        let local_65 = r"\u0430".repeat(65);
-        let addr_65 = format!("{local_65}@firma.com");
-        let (out65, rep65) = redact_pii(&addr_65);
-        assert_eq!(rep65.emails, 0, "65-char local part must not partially match: {out65}");
-        assert_eq!(out65, addr_65);
+        // 65 escaped letters before `@firma.com`: the leading letter stays, the address is masked.
+        for bs in ["\\", "\\\\"] {
+            let esc_a = format!("{bs}u0430");
+            let addr_65 = format!("{}@firma.com", esc_a.repeat(65));
+            let (out65, rep65) = redact_pii(&addr_65);
+            assert_eq!(rep65.emails, 1, "bs={bs}: {out65}");
+            assert_eq!(out65, format!("{esc_a}[REDACTED_EMAIL]"), "bs={bs}: {out65}");
+            assert!(!out65.contains("@firma.com"), "bs={bs}: {out65}");
+
+            // 65 escaped letters followed by `alice@firma.com`: leading letters stay, address is masked.
+            let long_then_alice = format!("{}alice@firma.com", esc_a.repeat(65));
+            let (out_la, rep_la) = redact_pii(&long_then_alice);
+            assert_eq!(rep_la.emails, 1, "bs={bs}: {out_la}");
+            assert!(out_la.starts_with(&esc_a.repeat(6)), "leading letters stay: {out_la}");
+            assert!(!out_la.contains("alice") && !out_la.contains("@firma.com"), "nothing of address left: {out_la}");
+            assert!(out_la.ends_with("[REDACTED_EMAIL]"));
+
+            // Surrogate-pair emoji directly in front of ASCII address (`\ud83d\udce7alice@example.com`).
+            let emoji_ascii = format!(r#"{{"msg":"{bs}ud83d{bs}udce7alice@example.com"}}"#);
+            let (out_ea, rep_ea) = redact_pii(&emoji_ascii);
+            assert_eq!(rep_ea.emails, 1, "emoji+ascii bs={bs}: {out_ea}");
+            assert_eq!(out_ea, format!(r#"{{"msg":"{bs}ud83d{bs}udce7[REDACTED_EMAIL]"}}"#));
+            assert!(!out_ea.contains("alice") && !out_ea.contains("example.com"));
+
+            // Dotted local part (`alice.smith@example.com`) directly behind emoji.
+            let emoji_dot = format!(r#"{{"msg":"{bs}ud83d{bs}udce7alice.smith@example.com"}}"#);
+            let (out_ed, rep_ed) = redact_pii(&emoji_dot);
+            assert_eq!(rep_ed.emails, 1, "emoji+dotted bs={bs}: {out_ed}");
+            assert_eq!(out_ed, format!(r#"{{"msg":"{bs}ud83d{bs}udce7[REDACTED_EMAIL]"}}"#));
+            assert!(!out_ed.contains("alice") && !out_ed.contains("smith") && !out_ed.contains("example.com"));
+
+            // Surrogate-pair emoji directly in front of escaped Cyrillic address.
+            let emoji_cyr = format!(r#"{{"msg":"{bs}ud83d{bs}udce7{bs}u0430@firma.com"}}"#);
+            let (out_ec, rep_ec) = redact_pii(&emoji_cyr);
+            assert_eq!(rep_ec.emails, 1, "emoji+cyr bs={bs}: {out_ec}");
+            assert_eq!(out_ec, format!(r#"{{"msg":"{bs}ud83d{bs}udce7[REDACTED_EMAIL]"}}"#));
+            assert!(!out_ec.contains("u0430") && !out_ec.contains("firma.com"));
+
+            // Two addresses joined by an escaped CJK letter (`a@firma.com\u548cb@firma.com`).
+            let joined = format!(r#"{{"msg":"a@firma.com{bs}u548cb@firma.com"}}"#);
+            let (out_j, rep_j) = redact_pii(&joined);
+            assert_eq!(rep_j.emails, 2, "joined bs={bs}: {out_j}");
+            assert_eq!(out_j, r#"{"msg":"[REDACTED_EMAIL][REDACTED_EMAIL]"}"#);
+            assert!(!out_j.contains("firma.com"));
+
+            // API key directly followed by an escaped-preceded address (both escaped letter & emoji).
+            let key = "sk-proj-1234567890abcdefghijklmnop";
+            let key_esc_addr = format!(r#"{{"msg":"{key}{bs}u0430@firma.com"}}"#);
+            let (out_ka, rep_ka) = redact_pii(&key_esc_addr);
+            assert_eq!(rep_ka.api_keys, 1, "key+esc bs={bs}: {out_ka}");
+            assert_eq!(rep_ka.emails, 1, "key+esc bs={bs}: {out_ka}");
+            assert_eq!(out_ka, r#"{"msg":"[REDACTED_API_KEY][REDACTED_EMAIL]"}"#);
+
+            let key_emoji_addr = format!(r#"{{"msg":"{key}{bs}ud83d{bs}udce7alice@example.com"}}"#);
+            let (out_ke, rep_ke) = redact_pii(&key_emoji_addr);
+            assert_eq!(rep_ke.api_keys, 1, "key+emoji bs={bs}: {out_ke}");
+            assert_eq!(rep_ke.emails, 1, "key+emoji bs={bs}: {out_ke}");
+            assert_eq!(out_ke, format!(r#"{{"msg":"[REDACTED_API_KEY]{bs}ud83d{bs}udce7[REDACTED_EMAIL]"}}"#));
+
+            // Idempotency: masking a second time changes nothing across all shapes.
+            for sample in [
+                &emoji_ascii,
+                &emoji_dot,
+                &emoji_cyr,
+                &joined,
+                &addr_65,
+                &long_then_alice,
+                &key_esc_addr,
+                &key_emoji_addr,
+            ] {
+                let (pass1, _) = redact_pii(sample);
+                let (pass2, rep2) = redact_pii(&pass1);
+                assert_eq!(pass2, pass1, "second pass must be a no-op for {sample}");
+                assert_eq!(rep2.total(), 0, "second pass must record 0 redactions for {sample}");
+            }
+        }
 
         // Escaped `+ - _ .` characters count as one local character too.
         let punct = r#"user\u002btag\u002ename\u005f1\u002d2@firma.com"#;

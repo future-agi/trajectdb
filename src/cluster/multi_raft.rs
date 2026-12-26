@@ -12353,7 +12353,7 @@ impl ShardRaftGroup {
         }
 
         // Install built-in schema extensions (including `span_clear_epoch`) before importing
-        // spans so `import_stored_spans` sees the snapshot's exact clear epoch.
+        // spans so `import_stored_spans_for_snapshot` sees the snapshot's exact clear epoch.
         if let Some(ref ext_json) = snap.builtin_schema_extensions_json {
             self.db
                 .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
@@ -12386,7 +12386,7 @@ impl ShardRaftGroup {
                 .import_stored_spans_for_snapshot(to_insert, false, snap_apply_level)?;
         }
 
-        // Reconcile and checkpoint durable LWW tombstones AFTER `import_stored_spans` completes
+        // Reconcile and checkpoint durable LWW tombstones AFTER `import_stored_spans_for_snapshot` completes
         // and BEFORE Raft persists snapshot metadata so the checkpointed floor LSN covers all
         // imported span WAL frames and `manifest.tlwt` is durable before the legacy marker is
         // removed.
@@ -20083,9 +20083,9 @@ fn propose_not_processed_response_classed(
     HttpResponse::json(503, JsonValue::Object(m).to_canonical_string())
 }
 
-/// The mixed-version gate's refusal, as an error that carries its reason and retry hint. Only
-/// the gate checks, which run before a command is appended, build it, so the propose RPC can mark
-/// it unprocessed from its type rather than from its text.
+/// Unprocessed HTTP 503 reply when `expected_chat_input_level` disagrees with the shard leader's
+/// active apply level across `LEVEL_OPENAI_CHAT_INPUT`, carrying the leader's `apply_level` so
+/// the coordinator updates its cached level, reparses that shard's batch, and retries.
 fn propose_chat_input_level_mismatch_response(
     msg: &str,
     retry_after_ms: u64,
@@ -20106,6 +20106,9 @@ fn propose_chat_input_level_mismatch_response(
     HttpResponse::json(503, JsonValue::Object(m).to_canonical_string())
 }
 
+/// The mixed-version gate's refusal, as an error that carries its reason and retry hint. Only
+/// the gate checks, which run before a command is appended, build it, so the propose RPC can mark
+/// it unprocessed from its type rather than from its text.
 fn mixed_version_gate_error(msg: String) -> DbError {
     DbError::unavailable(
         MIXED_VERSION_GATE_REASON,
@@ -91713,7 +91716,7 @@ mod routed_replication_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-        #[test]
+    #[test]
     fn apply_single_entry_halts_only_when_server_is_actually_blocked() {
         use crate::crypto::aead::{derive_key_from_secret, KeyRing};
 
