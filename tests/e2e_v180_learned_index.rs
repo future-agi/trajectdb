@@ -1,4 +1,4 @@
-//! Exhaustive End-to-End Test Suite for v1.8.0 Track 4:
+//! Exhaustive End-to-End Test Suite for v1.8.0:
 //! - Pure-Rust Multi-Level VLDB `PgmIndex` exactness across sequential, skewed,
 //!   duplicate-heavy, negative, `i64::MIN`/`i64::MAX`, empty, and tiny key arrays.
 //! - `PGM1` binary serialization roundtrip + strict corruption/OOM/NaN/non-monotonic rejection.

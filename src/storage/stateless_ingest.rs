@@ -60,7 +60,7 @@ pub const DEFAULT_SNAPSHOT_EVERY: usize = 64;
 pub const DEFAULT_MANIFEST_POLL_TTL_MS: u64 = 250;
 /// Default grace period in seconds before orphan `.tseg`/`.tidx` objects may be deleted (`1 hour`).
 pub const DEFAULT_STATELESS_GC_GRACE_SECS: u64 = 3_600;
-/// Non-zero safety floor for stateless orphan GC grace period (`60 seconds`, `TRA-20`).
+/// Non-zero safety floor for stateless orphan GC grace period (`60 seconds`).
 pub const MIN_STATELESS_GC_GRACE_SECS: u64 = 60;
 /// Maximum number of remote `ColumnarSegment` / `SegmentFstIndex` metadata handles kept in RAM.
 const MAX_REMOTE_HANDLE_CACHE_ENTRIES: usize = 1_024;
@@ -127,7 +127,7 @@ pub struct StatelessS3Config {
     pub manifest_poll_ttl_ms: u64,
     /// Grace period in seconds before orphan `.tseg`/`.tidx` objects may be deleted by GC
     /// (clamped to `>= MIN_STATELESS_GC_GRACE_SECS = 60`, default `3600`),
-    /// env `TRAJECTDB_STATELESS_GC_GRACE_SECS` (`TRA-20`).
+    /// env `TRAJECTDB_STATELESS_GC_GRACE_SECS`.
     pub gc_grace_secs: u64,
 }
 
@@ -190,7 +190,7 @@ impl StatelessS3Config {
     }
 
     /// Strict upload-to-CAS commit deadline conservatively derived from the `60s` minimum GC grace
-    /// floor (`min(effective_gc_grace_secs(), MIN_STATELESS_GC_GRACE_SECS) / 2 = 30s`, `TRA-20`),
+    /// floor (`min(effective_gc_grace_secs, MIN_STATELESS_GC_GRACE_SECS) / 2 = 30s`),
     /// so even a misconfigured VACUUM pod running at the 60s floor cannot race ahead of a writer
     /// configured with a longer grace (e.g. 3600s).
     #[inline]
@@ -1599,7 +1599,7 @@ where
 
 /// Internal orphan GC implementation distinguishing `Ok(None)` (store provides no mtime metadata;
 /// safe to fall back to key timestamp) from `Err(_)` (transient HEAD/stat failure; fail closed
-/// and skip deleting the key rather than falling back to the pre-PUT key timestamp — `TRA-20`).
+/// and skip deleting the key rather than falling back to the pre-PUT key timestamp).
 fn gc_orphan_segments_checked<F>(
     store: &dyn ObjectStore,
     prefix: &str,
@@ -1709,7 +1709,7 @@ where
         // Prefer authoritative store `last_modified_secs` (S3 Last-Modified, GCS updated, FS mtime).
         // If `HEAD`/`stat` fails transiently (`Err`), fail closed and skip deleting this object on
         // this pass rather than falling back to the pre-PUT key timestamp (which could delete a
-        // freshly uploaded large segment whose upload lasted > grace/2 — `TRA-20`).
+        // freshly uploaded large segment whose upload lasted > grace/2).
         let effective_ts = match last_modified_secs(&key) {
             Ok(Some(ts)) => Some(ts),
             Ok(None) => parse_stateless_segment_timestamp_secs(&key),
@@ -2750,15 +2750,20 @@ impl StatelessIngestorCore {
         let min_lsn = seg_id;
         let max_lsn = seg_id.saturating_add(batch.len() as u64);
         let kr_owned = self.key_ring.as_deref().cloned();
-        let seg = ColumnarSegment::write_with_options(
+        let seg = ColumnarSegment::write_with_segment_options(
             &scratch_dir,
             seg_id,
-            min_lsn,
-            max_lsn,
             batch,
-            kr_owned,
-            None,
-            false,
+            crate::storage::columnar_seg::SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring: kr_owned,
+                merkle_handle: None,
+                allow_mmap: false,
+                build_fst: true,
+                profile: crate::codec::compress::CompressionProfile::Balanced,
+                replaces_segment_id: None,
+            },
         )
         .map_err(segment_encode_error)?;
 
@@ -2800,7 +2805,7 @@ impl StatelessIngestorCore {
         };
         // Start monotonic CAS commit clock after object PUTs finish; wall-clock age uses store
         // `last_modified_secs` when available and falls back to pre-PUT `created_ns` when HEAD
-        // metadata fails or is unavailable (`TRA-20`).
+        // metadata fails or is unavailable.
         let cas_started = Instant::now();
 
         let trace_bloom_b64 = build_inline_trace_bloom_b64(batch);
@@ -3155,7 +3160,7 @@ impl StatelessIngestorCore {
             let queue_retired = queued_format && retire_mode == RetireMode::Queue;
 
             // Check whether a prior ambiguous attempt already landed `seg` BEFORE running the
-            // pre-CAS deadline abort so retries past the deadline always roll back cleanly (`TRA-20`).
+            // pre-CAS deadline abort so retries past the deadline always roll back cleanly.
             if let Some(seg) = new_seg
                 && base_state
                     .manifest
@@ -3199,7 +3204,7 @@ impl StatelessIngestorCore {
                 return Ok(Some((base_state.manifest.version, conflicts)));
             }
 
-            // Pre-CAS guard (`TRA-20`): abort BEFORE writing a manifest if the uploaded object was
+            // Pre-CAS guard: abort BEFORE writing a manifest if the uploaded object was
             // already reclaimed or has reached the commit deadline (`<= 30s`).
             if let Some(seg) = new_seg
                 && let Err(reason) = self.verify_segment_live_within_deadline(seg, cas_started, None)?
@@ -3416,7 +3421,7 @@ impl StatelessIngestorCore {
                     Ok((entry, queue)) => CasOutcome::Competing(entry, queue),
                     Err(_) => {
                         // Transient read-back failure after 412 leaves the outcome ambiguous:
-                        // preserve uploads for GC and fall back to fresh manifest discovery (`TRA-20`).
+                        // preserve uploads for GC and fall back to fresh manifest discovery.
                         confirmed_losses_only = false;
                         CasOutcome::AmbiguousRetry
                     }
@@ -3445,7 +3450,7 @@ impl StatelessIngestorCore {
             };
 
             if committed {
-                // Post-CAS verification (`TRA-20`): if `put_if_absent` stalled past the commit
+                // Post-CAS verification: if `put_if_absent` stalled past the commit
                 // deadline, a concurrent GC pass reclaimed `seg.object_key`/`tidx_object_key`, or
                 // the post-commit HEAD/existence check itself errored, publish a compensating Full
                 // snapshot retiring `seg.segment_id` AND restoring any retired compaction inputs,
@@ -3930,7 +3935,7 @@ impl StatelessS3Ingestor {
                     {
                         // All spans (including this request's spans) fit inside the bounded retry
                         // buffer: retain them for background flush and return `Ok` (HTTP 200) so
-                        // OTLP exporters NEVER resend already-accepted spans (`TRA-55`).
+                        // OTLP exporters NEVER resend already-accepted spans.
                         guard.prepend_on_error(batch, self.core.config.max_retry_bytes)?;
                         self.core
                             .spans_ingested_total
@@ -4395,7 +4400,7 @@ impl StatelessS3Ingestor {
         retire_mode: RetireMode,
     ) -> Result<Option<(u64, Option<StatelessManifestSegment>)>> {
         // Compaction and DELETE/erasure rewrites count a failed segment upload or manifest CAS
-        // commit in `s3_errors_total`, as span flushes do in `flush_batch_inner` (`TRA-346`).
+        // commit in `s3_errors_total`, as span flushes do in `flush_batch_inner`.
         // A clean conflict abort (`Ok(None)`) is not an error and is not counted.
         let (new_seg_opt, uploaded_bytes, cas_started) =
             if output_spans.is_empty() {
@@ -4895,7 +4900,7 @@ impl Drop for CachedFileLease {
             && let Some(&idx) = g.index.get(key)
         {
             g.slots[idx].pinned = g.slots[idx].pinned.saturating_sub(1);
-            // A manifest refresh retired this segment while the lease pinned it (`TRA-203`).
+            // A manifest refresh retired this segment while the lease pinned it.
             if g.slots[idx].pinned == 0 && g.slots[idx].retired {
                 doomed = Some(g.remove_at(idx).local_path);
             }
@@ -4907,7 +4912,7 @@ impl Drop for CachedFileLease {
 }
 
 /// Delete the segment cache files an earlier process left at the top level of `cache_dir`
-/// (`TRA-203`). A new cache starts with an empty index, so `retain_live` could never evict such a
+/// . A new cache starts with an empty index, so `retain_live` could never evict such a
 /// file and an erasure after a restart would leave its bytes on local disk. Only this cache's own
 /// regular files are removed: `seg_<id>_<digest>.tseg`, `seg_<id>_ephemeral_*.tseg`, and their
 /// `.stage.*` / `.tmp.*` staging files. Subdirectories (such as the ingestor's
@@ -4961,7 +4966,7 @@ impl ClockDiskCache {
     }
 
     /// Evict every cached segment file whose object key is not in `live` and return the evicted
-    /// keys (`TRA-203`). A slot still pinned by an in-flight reader is marked retired and unlinked
+    /// keys. A slot still pinned by an in-flight reader is marked retired and unlinked
     /// when its last lease drops, so no reader loses a file it is about to open.
     fn retain_live(&self, live: &HashSet<String>) -> Vec<String> {
         let mut doomed: Vec<PathBuf> = Vec::new();
@@ -5306,7 +5311,7 @@ impl RamRangeCacheStore {
         }
     }
 
-    /// Drop every cached range of `key` (`TRA-203`). `remove_slot` swap-removes and rewrites the
+    /// Drop every cached range of `key`. `remove_slot` swap-removes and rewrites the
     /// moved slot's index, so re-query `by_key` after each removal.
     fn invalidate_key(&self, key: &str) -> usize {
         let Ok(mut g) = self.cache.lock() else {
@@ -5739,7 +5744,7 @@ impl StatelessS3Reader {
     }
 
     /// Drop every cached copy of a segment or text index that the installed manifest no longer
-    /// references (`TRA-203`): open remote segment / `.tidx` handles, the RAM range cache, the
+    /// references: open remote segment / `.tidx` handles, the RAM range cache, the
     /// local disk (`local_cache_dir`) cache, and any NVMe or block cache wrapping the object
     /// store. Runs after a delete commits (the writer refreshes) and on every reader refresh that
     /// installs a new manifest version. The backing objects stay until grace-period orphan GC.
@@ -6468,7 +6473,7 @@ impl StatelessS3Reader {
                     self.key_ring.as_deref().cloned(),
                 )?;
                 // A legacy segment's zonemap is trusted only after its whole-file CRC32C is
-                // verified (TRA-80): it is not pruned here, and the cached open below verifies
+                // verified: it is not pruned here, and the cached open below verifies
                 // the file before its zonemap is checked.
                 if !remote_seg.legacy_crc_pending()
                     && !filter.matches_zonemap(&remote_seg.zonemap)
@@ -6579,7 +6584,7 @@ pub struct StatelessEngineStats {
 }
 
 /// Retain only the LWW key, timing and delete watermark of an erased winning
-/// tombstone (`TRA-204`). Raw trace and parent IDs do not participate in the
+/// tombstone. Raw trace and parent IDs do not participate in the
 /// key. A server-stamped scope takes precedence over bare tenant metadata.
 fn erased_tombstone(span: &Span) -> Span {
     use crate::model::ids::{ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_TRACE_ID};
@@ -6628,7 +6633,7 @@ impl Drop for PendingSyncLeader<'_> {
 /// The error a sync group follower receives when the shared commit fails (the leader gets the
 /// original). `ResourceExhausted`, `Timeout`, `Corruption` and `Codec` keep their class, so a
 /// corruption or codec failure answers OTLP/gRPC 13 to every caller in the group, as it does to
-/// the leader (`TRA-185`). `Unavailable` keeps its reason and retry delay. Every other class
+/// the leader. `Unavailable` keeps its reason and retry delay. Every other class
 /// becomes `Storage`.
 fn sync_follower_error(error: &DbError) -> DbError {
     match error {
@@ -7096,8 +7101,8 @@ impl StatelessS3ServerEngine {
 
     /// User erasure must also visit hidden rows (superseded revisions and
     /// tombstones) so the caller can collect inline compaction heads before
-    /// the first manifest mutation (`TRA-203`). A matching winning tombstone
-    /// keeps only its payload-free watermark (`TRA-204`).
+    /// the first manifest mutation. A matching winning tombstone
+    /// keeps only its payload-free watermark.
     pub(crate) fn delete_spans_matching(
         &self,
         matches: impl FnMut(&mut Span) -> Result<bool>,
@@ -7259,7 +7264,7 @@ impl StatelessS3ServerEngine {
             let _ = self.commit_filtered_segments(&retired, &[])?;
         }
         // Refresh at once so this writer serves the new manifest and evicts the retired segments
-        // from its RAM, disk, NVMe and block caches (`TRA-203`). The delete has already
+        // from its RAM, disk, NVMe and block caches. The delete has already
         // committed; a failed refresh only defers eviction to the next refresh, so it must not
         // turn a committed erasure into an error.
         if let Err(e) = self.reader.refresh_manifest() {
@@ -7307,7 +7312,7 @@ impl StatelessS3ServerEngine {
         let mut scanned = 0;
         let mut seen = HashSet::new();
         // Every trace of every visited segment probes the same few row groups of each rival
-        // segment. Decode each probed group once per query while it fits (`TRA-218`).
+        // segment. Decode each probed group once per query while it fits.
         let mut cache = RivalGroups::new(qctx);
         for (i, seg) in segments.iter().enumerate().rev() {
             qctx.check()?;
@@ -7362,7 +7367,7 @@ impl StatelessS3ServerEngine {
                         } else {
                             let probe = self.reader.open_remote_segment(other)?;
                             qctx.check()?;
-                            // An unverified legacy zonemap does not skip the probe (TRA-80):
+                            // An unverified legacy zonemap does not skip the probe:
                             // the reads below verify the file's CRC32C first.
                             if !probe.legacy_crc_pending()
                                 && !probe.zonemap.may_match_trace(&tid)
@@ -7534,7 +7539,7 @@ impl StatelessS3ServerEngine {
     }
 
     /// Drain compaction passes, evict retired cache entries (the manifest refresh below drops
-    /// retired segments from every local cache layer, `TRA-203`) and reclaim unreferenced
+    /// retired segments from every local cache layer) and reclaim unreferenced
     /// immutable objects only after the configured grace period.
     pub fn compact_and_gc(&self) -> Result<(usize, GcStats)> {
         let result = self.ingestor.compact_until_idle();
@@ -7546,13 +7551,13 @@ impl StatelessS3ServerEngine {
     }
 
     /// Run safe grace-period orphan segment garbage collection using the configured `gc_grace_secs`
-    /// (guaranteed `>= MIN_STATELESS_GC_GRACE_SECS = 60`, `TRA-20`).
+    /// (guaranteed `>= MIN_STATELESS_GC_GRACE_SECS = 60`).
     pub fn gc_orphans_configured(&self) -> Result<GcStats> {
         self.gc_orphans(self.config.effective_gc_grace_secs())
     }
 
     /// Run safe grace-period orphan segment garbage collection over `<prefix>/stateless_segments/`
-    /// (clamped to `>= MIN_STATELESS_GC_GRACE_SECS = 60`, `TRA-20`).
+    /// (clamped to `>= MIN_STATELESS_GC_GRACE_SECS = 60`).
     pub fn gc_orphans(&self, grace_period_secs: u64) -> Result<GcStats> {
         let effective = grace_period_secs.max(MIN_STATELESS_GC_GRACE_SECS);
         let stats = self.ingestor.gc_orphan_segments(effective)?;
@@ -7655,7 +7660,7 @@ struct RivalGroup<'q> {
 }
 
 /// Per-query cache of the row groups that `visit_query_spans` probes for LWW rivals
-/// (`TRA-218`). Every trace of a visited segment probes its own row range in each candidate
+/// . Every trace of a visited segment probes its own row range in each candidate
 /// segment. Without the cache each probe decompressed and decoded a whole row group, so a
 /// query over traces split across many segments cost traces x segments^2 row-group decodes.
 /// Here each probed group is decoded once into its rows' LWW keys and ranks and kept, charged
@@ -7960,7 +7965,7 @@ mod tests {
     }
 
     /// Sync group followers get the leader's class for corruption and codec failures, so
-    /// OTLP/gRPC answers 13 to the whole group (`TRA-185`). Other classes become `Storage`.
+    /// OTLP/gRPC answers 13 to the whole group. Other classes become `Storage`.
     #[test]
     fn tra185_sync_followers_keep_corruption_and_codec_classes() {
         let cases = [
@@ -8190,7 +8195,7 @@ mod tests {
         let _ = fs::remove_dir_all(&cache_dir);
     }
 
-    /// `TRA-218`: the rival cache makes room from the groups a segment has moved past, then from
+    /// the rival cache makes room from the groups a segment has moved past, then from
     /// the least recently used group the current segment's visit has not touched. It refuses,
     /// dropping nothing more, rather than evict a group the current visit uses, so a working
     /// set above the cap falls back to direct range probes instead of evicting in a cycle. It
@@ -8318,7 +8323,7 @@ mod tests {
         }
     }
 
-    /// `TRA-185`: the follower reply path of a sync group commit. The first caller's commit
+    /// the follower reply path of a sync group commit. The first caller's commit
     /// blocks inside the store while two more callers form the next group, a leader and one
     /// follower. That group's shared commit fails with `Corruption`, and both of its callers,
     /// the follower included, must answer `ERR_CORRUPTION` (OTLP/gRPC 13), not a retryable

@@ -450,8 +450,27 @@ fn test_full_compaction_with_pending_cold_keeps_tombstones() {
         .collect();
     manifest.push_str("cold_seg=seg_9999999.tseg|cold/detached/seg_9999999.tseg|4096\n");
     fs::write(segs_dir.join("MANIFEST"), manifest).unwrap();
+    // On a standalone server (write_order = true) with dedup on and a detached cold segment,
+    // compaction waits until the cold store is attached so local merges cannot outrank unknown
+    // detached cold LSNs.
     {
         let db = TrajectDb::open(cfg(&dir)).unwrap();
+        let (segs, _ssts) = db.compact().unwrap();
+        assert_eq!(
+            segs, 0,
+            "standalone compaction must not merge live segments while a cold segment is detached"
+        );
+        assert!(
+            unreconciled_marker(&dir).exists(),
+            "a pending cold segment must keep dedup on"
+        );
+    }
+    // On a Multi-Raft shard (segment_id order, write_order = false), compaction still merges local
+    // segments while retaining winning tombstones because a pending cold segment may hold older copies.
+    {
+        let mut shard_cfg = cfg(&dir);
+        shard_cfg.multi_raft_member = true;
+        let db = TrajectDb::open(shard_cfg).unwrap();
         let (segs, _ssts) = db.compact().unwrap();
         assert_eq!(segs, 2, "both mounted segments must be merged in one batch");
         assert!(

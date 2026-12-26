@@ -231,21 +231,9 @@ mod linux_impl {
         pub(super) static TEST_SQES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    // Linux kernel `io_uring` syscall numbers (unified ABI across x86_64 and aarch64).
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    // Linux kernel `io_uring` syscall numbers (unified ABI across Linux architectures).
     pub const SYS_IO_URING_SETUP: i64 = 425;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub const SYS_IO_URING_ENTER: i64 = 426;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    #[allow(dead_code)]
-    pub const SYS_IO_URING_REGISTER: i64 = 427;
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    pub const SYS_IO_URING_SETUP: i64 = 425;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    pub const SYS_IO_URING_ENTER: i64 = 426;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    #[allow(dead_code)]
     pub const SYS_IO_URING_REGISTER: i64 = 427;
 
     const PROT_READ: i32 = 1;

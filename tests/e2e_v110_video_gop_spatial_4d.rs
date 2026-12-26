@@ -1,4 +1,4 @@
-//! Comprehensive E2E test suite for TrajectDB v1.10.0 Track 4:
+//! Comprehensive E2E test suite for TrajectDB v1.10.0:
 //! - Pure-Rust H.264 / H.265 / AV1 bitstream parsing & SPS/SeqHdr decoding
 //! - O(log G) GOP keyframe seek table (`VideoGopIndex`, `VGOP01`)
 //! - Zero-transcode ISO/IEC 14496-12 Fragmented MP4 (`fMP4`) muxing + strict box-tree validation
