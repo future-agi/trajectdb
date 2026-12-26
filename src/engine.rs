@@ -10739,7 +10739,7 @@ impl TrajectDb {
         Ok(())
     }
 
-    fn check_database_admin_rbac(&self, role: Option<&str>) -> Result<()> {
+    pub(crate) fn check_database_admin_rbac(&self, role: Option<&str>) -> Result<()> {
         let Some(role_name) = role else {
             return Ok(());
         };
@@ -11613,7 +11613,7 @@ impl TrajectDb {
                 .any(|e| e.name.eq_ignore_ascii_case(trimmed))
     }
 
-    fn check_builtin_schema_write_rbac(&self, table: &str, role: Option<&str>) -> Result<()> {
+    pub(crate) fn check_builtin_schema_write_rbac(&self, table: &str, role: Option<&str>) -> Result<()> {
         let Some(role_name) = role else {
             return Ok(());
         };
