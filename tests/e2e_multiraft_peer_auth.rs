@@ -1109,7 +1109,7 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
     });
 
     // Allowlist `2=n2.tdb.test` rejects leader_id=3 (403) and accepts leader_id=2 (200)
-    let (st_al_forge, _) = http_req_tls(
+    let (st_al_forge, body_al_forge) = http_req_tls(
         &mr_addr_b,
         &tls_host_n2,
         "POST",
@@ -1117,7 +1117,14 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
         forged_ae,
     )
     .expect("allowlist forged ae");
-    assert_eq!(st_al_forge, 403, "allowlist 2=n2.tdb.test MUST reject leader_id=3");
+    assert_eq!(
+        st_al_forge, 403,
+        "allowlist 2=n2.tdb.test MUST reject leader_id=3: {body_al_forge}"
+    );
+    assert!(
+        body_al_forge.contains("node binding {2} does not match RPC leader_id=3"),
+        "allowlist 2=n2.tdb.test mismatch must report sender binding error, got: {body_al_forge}"
+    );
     let (st_al_ok, _) = http_req_tls(
         &mr_addr_b,
         &tls_host_n2,
@@ -1200,6 +1207,17 @@ fn test_cross_group_mtls_and_allowlist_sender_rejected() {
     ncfg.heartbeat_ms = 500;
     ncfg.election_timeout_ms = 5000;
     let node = MultiRaftClusterNode::spawn(ncfg).unwrap();
+    let addr = node.addr().to_string();
+
+    // Before the first shard group is attached, an mTLS peer must receive retryable 503 rather
+    // than 403 (peer tables are still empty until a shard is attached).
+    let ae2 = br#"{"term":2,"leader_id":2,"prev_log_index":0,"prev_log_term":0,"entries":[],"leader_commit":0}"#;
+    let (st_before_attach, body_before_attach) =
+        http_req_tls(&addr, &tls_n2, "POST", "/raft/group/0/append_entries", ae2).unwrap();
+    assert_eq!(
+        st_before_attach, 503,
+        "mTLS append_entries before first add_shard must return 503, got {st_before_attach}: {body_before_attach}"
+    );
 
     let db0 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db0"))).unwrap());
     let db1 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db1"))).unwrap());
@@ -1211,8 +1229,6 @@ fn test_cross_group_mtls_and_allowlist_sender_rejected() {
     peers_g1.insert(5u64, "n5.tdb.test:7200".to_string());
     node.add_shard(0, peers_g0, db0, None).unwrap();
     node.add_shard(1, peers_g1, db1, None).unwrap();
-
-    let addr = node.addr().to_string();
 
     // 1. Node 4 (legitimate peer of group 1) MUST be accepted on group 1...
     let ae4 = br#"{"term":2,"leader_id":4,"prev_log_index":0,"prev_log_term":0,"entries":[],"leader_commit":0}"#;

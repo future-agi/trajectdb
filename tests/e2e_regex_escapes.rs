@@ -12,9 +12,13 @@
 //! Uses only public APIs that predate the fix + `CARGO_BIN_EXE_trajectdb`.
 
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
+
+use crate::ports::{
+    ManagedChild, reserve_bound_ports, retry_on_addr_in_use, wait_ready_or_addr_in_use,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -34,14 +38,6 @@ impl Drop for DirGuard {
     }
 }
 
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -49,14 +45,6 @@ fn temp_dir(prefix: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn send_http(addr: &str, method: &str, path: &str, body: &[u8]) -> (u16, String) {
@@ -83,22 +71,22 @@ fn send_http(addr: &str, method: &str, path: &str, body: &[u8]) -> (u16, String)
     (status, resp_body.to_string())
 }
 
-fn wait_for_http_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if let Ok(mut s) = TcpStream::connect(addr) {
-            let _ = s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-            let mut buf = [0u8; 64];
-            if let Ok(n) = s.read(&mut buf)
-                && n > 0
-                && String::from_utf8_lossy(&buf[..n]).contains("200")
-            {
-                return;
-            }
+fn http_health_ok(addr: &str) -> bool {
+    if let Ok(mut s) = TcpStream::connect(addr) {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = s.write_all(
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let mut buf = [0u8; 64];
+        if let Ok(n) = s.read(&mut buf)
+            && n > 0
+            && String::from_utf8_lossy(&buf[..n]).contains("200")
+        {
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("trajectdb serve at {addr} not ready");
+    false
 }
 
 fn pg_connect(addr: &str) -> TcpStream {
@@ -789,30 +777,41 @@ fn ct_text_index_hex_and_anchor_escape_parity() {
 #[test]
 fn shipped_binary_wire_matrix_ch_http_ch_tcp_and_pgwire() {
     let g = DirGuard(temp_dir("serve"));
-    let http_port = free_port();
-    let ch_tcp_port = free_port();
-    let pg_port = free_port();
-    let http_addr = format!("127.0.0.1:{http_port}");
-    let pg_addr = format!("127.0.0.1:{pg_port}");
-
-    let child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
-        .args([
-            "serve",
-            "--data",
-            g.0.to_str().unwrap(),
-            "--bind",
-            &http_addr,
-            "--clickhouse-tcp-port",
-            &ch_tcp_port.to_string(),
-            "--pg-bind",
-            &pg_addr,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn trajectdb serve");
-    let _guard = ChildGuard(child);
-    wait_for_http_ready(&http_addr);
+    let (_guard, http_addr, ch_tcp_port, pg_addr) =
+        retry_on_addr_in_use(4, "regex_escapes serve", |attempt| {
+            let bound = reserve_bound_ports(3);
+            let http_port = bound[0].0;
+            let ch_tcp_port = bound[1].0;
+            let pg_port = bound[2].0;
+            let http_addr = format!("127.0.0.1:{http_port}");
+            let pg_addr = format!("127.0.0.1:{pg_port}");
+            let ch_tcp_port_str = ch_tcp_port.to_string();
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_trajectdb"));
+            cmd.args([
+                "serve",
+                "--data",
+                g.0.to_str().unwrap(),
+                "--bind",
+                &http_addr,
+                "--clickhouse-tcp-port",
+                &ch_tcp_port_str,
+                "--pg-bind",
+                &pg_addr,
+            ]);
+            let stderr_path = g.0.join(format!("serve_try{attempt}.stderr"));
+            drop(bound);
+            let mut children = vec![
+                ManagedChild::spawn("regex_escapes_serve", &mut cmd, stderr_path)
+                    .expect("spawn trajectdb serve"),
+            ];
+            wait_ready_or_addr_in_use(
+                Duration::from_secs(15),
+                &format!("trajectdb serve on {http_addr}"),
+                &mut children,
+                || http_health_ok(&http_addr),
+            )?;
+            Ok((children.pop().unwrap(), http_addr, ch_tcp_port, pg_addr))
+        });
 
     // 1. ClickHouse HTTP (:4318) + ClickHouse Native TCP (:9000): `~` matrix + all 10 verbatim
     //    ticket repro rows (ClickHouse string literals unescape \\ -> \)

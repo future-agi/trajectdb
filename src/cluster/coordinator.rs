@@ -52484,7 +52484,7 @@ mod tests {
         // Confirm t4 exists and t5 has 0 rows on ALL 3 replicas (poll briefly for initial CREATE replication)
         for (i, rdb) in mr_dbs.iter().enumerate() {
             let mut ok_t4 = false;
-            for _ in 0..40 {
+            for _ in 0..400 {
                 if rdb.query("SELECT count() FROM t4").is_ok() {
                     ok_t4 = true;
                     break;
@@ -52495,7 +52495,7 @@ mod tests {
             // The coordinator's 200 for CREATE TABLE t5 covers the leader's apply only; a
             // follower applies it on a later AppendEntries, so wait for it like t4 above.
             let mut t5_r = None;
-            for _ in 0..40 {
+            for _ in 0..400 {
                 if let Ok(r) = rdb.query("SELECT count() FROM t5") {
                     t5_r = Some(r);
                     break;

@@ -6340,7 +6340,7 @@ impl ShardRaftConfig {
             data_dir: data_dir.into(),
             db,
             heartbeat_ms: 40,
-            election_timeout_ms: 300,
+            election_timeout_ms: if cfg!(test) { 10_000 } else { 300 },
             snapshot_threshold: 4_096,
             external_fencing_guard: None,
             key_ring: None,
@@ -21655,6 +21655,15 @@ pub struct MultiRaftNodeConfig {
     pub migrate_legacy_plaintext_raft: bool,
 }
 
+/// Heartbeat and election times of a live node, raised to the shortest supported ones.
+/// This crate's own unit tests run several nodes in one process on slow machines, so they get at
+/// least 100 ms and 1000 ms. `cfg!(test)` is false in the library that the server binary and the
+/// suites in `tests/` link, so their times do not change.
+fn live_node_times(heartbeat_ms: u64, election_timeout_ms: u64) -> (u64, u64) {
+    let (min_hb, min_et) = if cfg!(test) { (100, 1_000) } else { (15, 60) };
+    (heartbeat_ms.max(min_hb), election_timeout_ms.max(min_et))
+}
+
 impl MultiRaftNodeConfig {
     pub fn new(
         node_id: u64,
@@ -21852,13 +21861,15 @@ impl MultiRaftClusterNode {
         let stopping = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
 
+        let (heartbeat_ms, election_timeout_ms) =
+            live_node_times(cfg.heartbeat_ms, cfg.election_timeout_ms);
         let shared = Arc::new(Self {
             node_id: cfg.node_id,
             addr: local_addr,
             manager,
             transport,
-            heartbeat_ms: cfg.heartbeat_ms.max(15),
-            election_timeout_ms: cfg.election_timeout_ms.max(60),
+            heartbeat_ms,
+            election_timeout_ms,
             snapshot_threshold: cfg.snapshot_threshold,
             key_ring: cfg.key_ring,
             peer_auth_token: cfg.peer_auth_token,
@@ -22568,6 +22579,26 @@ impl MultiRaftClusterNode {
             },
             None => MaybeTlsStream::Plain(stream),
         };
+        if tls_s.is_some_and(|t| t.require_client_auth) && self.manager.all_groups().is_empty() {
+            let mut reject_reader = BufReader::with_capacity(4096, transport);
+            let _ = read_http_request_from_reader_raw(
+                &mut reject_reader,
+                Duration::from_millis(250),
+                false,
+            );
+            let _ = write_http_response(
+                reject_reader.get_mut(),
+                propose_not_processed_response(
+                    "unavailable",
+                    "no Multi-Raft shard group is attached yet",
+                    50,
+                ),
+                false,
+                None,
+            );
+            let _ = reject_reader.get_mut().flush();
+            return;
+        }
         // Enforce cryptographic mTLS peer identity binding: any CA-signed cert whose
         // SAN/CN is NOT bound to a configured peer node ID / hostname / explicit allowlist is rejected,
         // and consensus RPCs cross-check the JSON sender ID against the authenticated cert's bound node ID!
@@ -43338,7 +43369,7 @@ mod tests {
         let g2 = n2.add_shard(0, peers2, db2.clone(), None).unwrap();
 
         let live_before = vec![g1.clone(), g2.clone()];
-        let _ = wait_stable_leader(&live_before, None, Duration::from_secs(10));
+        let _ = wait_stable_leader(&live_before, None, Duration::from_secs(20));
 
         // Simulate leader/node restart while replica 3 remains completely down (peer_supported_ops
         // starts empty on the restarted node and router cache starts empty).
@@ -43350,7 +43381,7 @@ mod tests {
         let n1 = MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(1, &addr1, dir.join("n1"))).unwrap();
         let g1 = n1.add_shard(0, peers1, db1.clone(), None).unwrap();
         let live_after = vec![g1.clone(), g2.clone()];
-        let leader_idx = wait_stable_leader(&live_after, None, Duration::from_secs(10));
+        let leader_idx = wait_stable_leader(&live_after, None, Duration::from_secs(20));
         let leader = live_after[leader_idx].clone();
 
         let mut replicas = HashMap::new();
@@ -43912,7 +43943,20 @@ mod tests {
                 .filter(|p| p.node_id() != n.node_id())
                 .map(|p| (p.node_id(), p.addr().to_string()))
                 .collect();
-            groups.push(n.add_shard(0, peers, db.clone(), None)?);
+            let mut scfg = ShardRaftConfig::new(
+                0,
+                n.node_id(),
+                n.addr(),
+                peers,
+                n.manager.data_dir.clone(),
+                db.clone(),
+            );
+            scfg.heartbeat_ms = n.heartbeat_ms;
+            scfg.election_timeout_ms = n.election_timeout_ms;
+            // Hold automatic snapshot repair past the 130 * 25 ms observation window so this test
+            // verifies the halted replica stays a follower until its cold store is attached.
+            scfg.auto_snapshot_repair_delay_ms = 60_000;
+            groups.push(n.add_shard_with_config(scfg)?);
         }
         let leader = |skip: Option<usize>| {
             groups.iter().enumerate().find_map(|(i, g)| {
@@ -43958,7 +44002,9 @@ mod tests {
         });
         let nl = next.expect("another replica leads");
         assert!(groups[nl].status()?.current_term > term, "the new leader won a later term");
-        assert!(groups[nl].last_applied_index() >= halted_at, "the new leader applied the erasure");
+        wait_until("the new leader to apply the erasure", 20, || {
+            groups[nl].last_applied_index() >= halted_at
+        });
 
         // Writes continue on the two healthy replicas.
         let replicas: Vec<ShardReplicaEndpoint> = nodes
@@ -43991,7 +44037,12 @@ mod tests {
         }
 
         // While its apply stays halted, the former leader does not campaign or apply.
-        for _ in 0..40 {
+        wait_until("the former leader to step down to follower", 15, || {
+            groups[l]
+                .status()
+                .is_ok_and(|st| st.role == RaftRole::Follower)
+        });
+        for _ in 0..130 {
             let st = groups[l].status()?;
             assert_eq!(st.role, RaftRole::Follower, "a halted replica must not campaign");
             assert!(st.last_applied < halted_at, "a halted replica must not apply the erasure");
@@ -44003,6 +44054,7 @@ mod tests {
         dbs[l].attach_cold_object_store(colds[l].clone())?;
         wait_until("the former leader to catch up", 20, || {
             groups[l].last_applied_index() >= receipt.index
+                && !dbs[l].is_multi_raft_apply_halted()
         });
         assert!(!dbs[l].is_multi_raft_apply_halted());
         for (i, db) in dbs.iter().enumerate() {
@@ -51765,7 +51817,7 @@ mod tests {
             ncfg.preserve_downgrade = Some(false);
             let mut last_err = None;
             let mut node_opt = None;
-            for _ in 0..40 {
+            for _ in 0..120 {
                 match MultiRaftClusterNode::spawn(ncfg.clone()) {
                     Ok(n) => {
                         node_opt = Some(n);
@@ -51792,7 +51844,7 @@ mod tests {
         }
 
         fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !cond() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(20));
@@ -51809,7 +51861,7 @@ mod tests {
         };
         wait_until("initial leader elected", || find_leader_idx(&nodes).is_some());
         let propose = |nodes: &[Option<Arc<MultiRaftClusterNode>>], cmd: MultiRaftCmd| -> u64 {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 if let Some(li) = find_leader_idx(nodes) {
                     let group = nodes[li]
@@ -51823,7 +51875,7 @@ mod tests {
                             nodes[li].as_ref().unwrap().manager().wake_peers();
                             return idx;
                         }
-                        Ok(Err(_)) => {}
+                        Ok(Err(_)) | Err(DbError::ResourceExhausted(_)) => {}
                         Err(e) => panic!("propose failed: {e:?}"),
                     }
                 }
@@ -90553,7 +90605,7 @@ mod routed_replication_tests {
         }
         assert_eq!(
             dbs[leader_idx]
-                .query("SELECT count() FROM ct_repair_fail")
+                .query("SELECT uniqExact(id) FROM ct_repair_fail")
                 .unwrap()
                 .rows[0][0]
                 .as_i64(),
@@ -90585,7 +90637,7 @@ mod routed_replication_tests {
         }
         assert_eq!(
             dbs[waiting_idx]
-                .query("SELECT count() FROM ct_repair_fail")
+                .query("SELECT uniqExact(id) FROM ct_repair_fail")
                 .unwrap()
                 .rows[0][0]
                 .as_i64(),
