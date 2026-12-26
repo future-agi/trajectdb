@@ -5819,6 +5819,194 @@ pub(crate) fn resolve_pre_check_statement(
     (!matches!(cur, Statement::ExecutePrepared { .. })).then_some(cur)
 }
 
+fn check_rollback_encrypted_columns_keys<'a>(
+    db: &TrajectDb,
+    columns: impl IntoIterator<Item = &'a crate::query::ast::ClickHouseColSpec>,
+    no_master_key_msg: &'static str,
+    skip_named_keys: bool,
+) -> Result<()> {
+    let mut kr_opt: Option<Option<crate::crypto::aead::KeyRing>> = None;
+    for col in columns {
+        let Some(ref enc) = col.encryption else {
+            continue;
+        };
+        if !db.has_key_ring() {
+            return Err(DbError::PermissionDenied(no_master_key_msg.into()));
+        }
+        if skip_named_keys {
+            continue;
+        }
+        if let ColumnEncryption::NamedKey(k) = enc {
+            let kr = kr_opt.get_or_insert_with(|| {
+                db.custom_tables()
+                    .key_ring_clone()
+                    .or_else(|| db.active_key_ring())
+            });
+            let has = match kr.as_ref() {
+                Some(kr) => kr.has_named_key(k)?,
+                None => false,
+            };
+            if !has {
+                return Err(DbError::PermissionDenied(format!(
+                    "column '{}' requires encryption key '{k}', which is not found or cryptographically shredded",
+                    col.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Return `(skip_all_keys, skip_named_keys)` for a `CREATE TABLE [IF NOT EXISTS]` in a
+/// migration rollback.
+///
+/// - Built-in reserved names (other than physical `traces`) reject `ENCRYPTED` with a
+///   deterministic `InvalidArgument` before any key check.
+/// - `CREATE TABLE IF NOT EXISTS` answers OK without keys when an existing relational table
+///   or view/MV takes the name in `default` at or above `LEVEL_CUSTOM_TABLE_COLLISION_GUARD`,
+///   or when an earlier statement in the rollback list is a table/view `CREATE` or `RENAME`.
+/// - When an existing custom table already holds the exact name, apply still checks the master
+///   key first, then returns before named-key validation.
+fn rollback_create_table_key_skip(
+    db: &TrajectDb,
+    database: Option<&str>,
+    name: &str,
+    if_not_exists: bool,
+    saw_create_or_rename: bool,
+) -> Result<(bool, bool)> {
+    let is_physical_traces = name.eq_ignore_ascii_case("traces");
+    if crate::storage::custom_tables::is_reserved_table_name(name) && !is_physical_traces {
+        return Ok((true, true));
+    }
+    if !if_not_exists {
+        return Ok((false, false));
+    }
+    if saw_create_or_rename {
+        return Ok((true, true));
+    }
+    let db_name = database.unwrap_or("default");
+    if db_name.eq_ignore_ascii_case("default")
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+        )
+    {
+        let table_lower = name.to_ascii_lowercase();
+        let (has_rel_table, has_stored_view) = {
+            let guard = db
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            (
+                guard.eval_lsm.user_table_exists(&table_lower)?,
+                guard.eval_lsm.get_materialized_view(&table_lower)?.is_some(),
+            )
+        };
+        if has_rel_table || has_default_view_collision(db, name, has_stored_view)? {
+            return Ok((true, true));
+        }
+    }
+    if db.custom_tables().has_table_exact(name)? {
+        return Ok((false, true));
+    }
+    Ok((false, false))
+}
+
+/// Leader-side pre-check of statement privileges and column encryption keys for
+/// `POST /api/v1/admin/migrations/rollback`.
+///
+/// Walks `stmts` in order inside `ApplyLevelScope::enter(apply_level)`, tracking inline
+/// `PREPARE` / `DEALLOCATE` statements and opening `EXPLAIN ANALYZE` / `EXECUTE` via
+/// [`resolve_pre_check_statement`]. Stops without error when an `EXECUTE` cannot be opened.
+pub(crate) fn pre_check_migration_rollback_rights_and_keys(
+    db: &TrajectDb,
+    stmts: &[Statement],
+    active_role: Option<&str>,
+    apply_level: u32,
+) -> Result<()> {
+    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+    let mut pending_prepared: HashMap<String, Option<String>> = HashMap::new();
+    let mut saw_create_or_rename = false;
+    for stmt in stmts {
+        match stmt {
+            Statement::PrepareStmt { name, sql_template } => {
+                enforce_statement_privileges(db, stmt, active_role)?;
+                pending_prepared.insert(name.to_ascii_lowercase(), Some(sql_template.clone()));
+                continue;
+            }
+            Statement::DeallocatePrepared { name } => {
+                enforce_statement_privileges(db, stmt, active_role)?;
+                pending_prepared.insert(name.to_ascii_lowercase(), None);
+                continue;
+            }
+            _ => {}
+        }
+        let Some(resolved) =
+            resolve_pre_check_statement(db, stmt, active_role, Some(&pending_prepared))
+        else {
+            break;
+        };
+        enforce_statement_privileges(db, &resolved, active_role)?;
+        match &resolved {
+            Statement::PrepareStmt { name, sql_template } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), Some(sql_template.clone()));
+                continue;
+            }
+            Statement::DeallocatePrepared { name } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), None);
+                continue;
+            }
+            Statement::CreateCustomTable {
+                database,
+                name,
+                if_not_exists,
+                columns,
+                ..
+            } => {
+                if columns.iter().any(|c| c.encryption.is_some()) {
+                    let (skip_all, skip_named) = rollback_create_table_key_skip(
+                        db,
+                        database.as_deref(),
+                        name,
+                        *if_not_exists,
+                        saw_create_or_rename,
+                    )?;
+                    if !skip_all {
+                        check_rollback_encrypted_columns_keys(
+                            db,
+                            columns.iter(),
+                            "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts",
+                            skip_named,
+                        )?;
+                    }
+                }
+                saw_create_or_rename = true;
+            }
+            Statement::AlterTable { actions, .. } => {
+                check_rollback_encrypted_columns_keys(
+                    db,
+                    actions.iter().filter_map(|action| match action {
+                        AlterTableAction::AddColumn { column, .. } => Some(column),
+                        _ => None,
+                    }),
+                    "SQL ALTER TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts",
+                    false,
+                )?;
+            }
+            Statement::CreateTable { .. }
+            | Statement::CreateView { .. }
+            | Statement::CreateMaterializedView { .. }
+            | Statement::CreateClickHouseMv { .. }
+            | Statement::CreateExternalTable { .. }
+            | Statement::CreateRollupView { .. }
+            | Statement::RenameTable { .. } => {
+                saw_create_or_rename = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn stmt_touches_enum_column_for_role(
     db: &TrajectDb,
     stmt: &Statement,

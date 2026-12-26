@@ -18152,6 +18152,11 @@ impl CustomTableStore {
             .is_some_and(|st| st.schema.database_name().eq_ignore_ascii_case(database)))
     }
 
+    /// Return `true` if a custom table with the exact name `name` already exists in any database.
+    pub(crate) fn has_table_exact(&self, name: &str) -> Result<bool> {
+        Ok(self.tables.lookup(name, false)?.is_some())
+    }
+
     /// Pre-check ownership rules for `CREATE TABLE [IF NOT EXISTS]` without mutating
     /// the catalog (used by Multi-Raft leaders before proposing `ExecuteDdl`).
     pub(crate) fn check_create_owner_precheck(

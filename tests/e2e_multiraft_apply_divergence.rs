@@ -3812,3 +3812,399 @@ fn test_delete_user_unattributed_media_bytes_level2_vs_level3() {
     run_cluster_at_level(2);
     run_cluster_at_level(3);
 }
+
+fn spawn_n_node_shard_from_dirs(
+    dir: &std::path::Path,
+    server_count: usize,
+    master_key: Option<[u8; 32]>,
+    create_roles: bool,
+) -> (
+    Vec<Arc<MultiRaftClusterNode>>,
+    Vec<Arc<TrajectDb>>,
+    ShardLeaderRouter,
+) {
+    use std::collections::HashSet;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::RoleDef;
+
+    let mut nodes = Vec::with_capacity(server_count);
+    for node_id in 1..=(server_count as u64) {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::with_capacity(server_count);
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let mut db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())));
+        if let Some(mk) = master_key {
+            db_cfg.key_ring = Some(KeyRing::new(1, mk));
+        }
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
+        if create_roles {
+            let _ = db.create_role(RoleDef {
+                role_name: "admin_super".into(),
+                is_superuser: true,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".into()]),
+                api_key: Some("key_admin_super".into()),
+                created_ns: now_unix_nanos(),
+            });
+            let _ = db.create_role(RoleDef {
+                role_name: "admin_ops".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".into()]),
+                api_key: Some("key_admin_ops".into()),
+                created_ns: now_unix_nanos(),
+            });
+            let _ = db.create_role(RoleDef {
+                role_name: "r".into(),
+                is_superuser: false,
+                can_write: false,
+                can_admin: false,
+                allowed_tables: HashSet::new(),
+                api_key: None,
+                created_ns: now_unix_nanos(),
+            });
+        }
+        node.add_shard(0, peers, db.clone(), None)
+            .expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let tracker = Arc::new(ShardLeaderTracker::new());
+    let endpoints: Vec<ShardReplicaEndpoint> = nodes
+        .iter()
+        .map(|n| ShardReplicaEndpoint {
+            node_id: n.node_id(),
+            shard_id: 0,
+            http_addr: String::new(),
+            raft_addr: n.addr().to_string(),
+        })
+        .collect();
+    tracker.register_shard(0, endpoints);
+    let transport = Arc::new(MultiRaftTransport::new(None, "localhost"));
+    let router = ShardLeaderRouter::new(tracker, transport);
+    let _ = router.discover_leader(0);
+
+    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let statuses: Vec<ShardGroupStatus> = nodes
+            .iter()
+            .map(|n| n.shard_status(0).expect("status"))
+            .collect();
+        let leader_commit = statuses
+            .iter()
+            .find(|s| s.role == RaftRole::Leader)
+            .map(|s| s.commit_index);
+        if let Some(lc) = leader_commit
+            && lc > 0
+            && statuses
+                .iter()
+                .all(|s| s.apply_level == APPLY_LEVEL_MAX && s.last_applied >= lc)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "timed out waiting for {server_count}-node shard 0 to settle"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = router.discover_leader(0);
+    (nodes, dbs, router)
+}
+
+fn run_migration_rollback_refused_rights_and_keys_scenario(server_count: usize) {
+    let api_headers = |key: &str| {
+        BTreeMap::from([
+            ("authorization".into(), format!("Bearer {key}")),
+            ("content-type".into(), "application/json".into()),
+        ])
+    };
+    let max_commit_index = |nodes: &[Arc<MultiRaftClusterNode>]| {
+        nodes
+            .iter()
+            .map(|n| n.shard_status(0).unwrap().commit_index)
+            .max()
+            .unwrap()
+    };
+    let assert_all_healthy =
+        |nodes: &[Arc<MultiRaftClusterNode>], dbs: &[Arc<TrajectDb>], label: &str| {
+            let target = max_commit_index(nodes);
+            wait_all_replicas_applied(nodes, target, Duration::from_secs(6));
+            for (i, n) in nodes.iter().enumerate() {
+                let st = n.shard_status(0).unwrap();
+                assert!(
+                    st.last_apply_error.is_none(),
+                    "{label}: node {i} last_apply_error must stay None (status={st:?})"
+                );
+                assert!(
+                    !dbs[i].is_multi_raft_apply_halted()
+                        && n.shard_group(0).and_then(|g| g.apply_halted_index()).is_none(),
+                    "{label}: node {i} must not halt apply"
+                );
+                assert!(
+                    st.apply_results_mismatch_peers.is_empty(),
+                    "{label}: node {i} must not report apply mismatch (status={st:?})"
+                );
+            }
+        };
+    let propose_span_and_verify_all = |nodes: &[Arc<MultiRaftClusterNode>],
+                                       dbs: &[Arc<TrajectDb>],
+                                       router: &ShardLeaderRouter,
+                                       trace_hex: &str,
+                                       span_hex: &str,
+                                       name: &str| {
+        let receipt = router
+            .propose_span_batch_quorum(
+                0,
+                vec![trajectdb::model::span::Span {
+                    trace_id: trajectdb::model::ids::TraceId::from_hex(trace_hex).unwrap(),
+                    span_id: trajectdb::model::ids::SpanId::from_hex(span_hex).unwrap(),
+                    user_id: "default".into(),
+                    name: name.into(),
+                    ..trajectdb::model::span::Span::default()
+                }],
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("span `{name}` write failed: {e:?}"));
+        wait_all_replicas_applied(nodes, receipt.index, Duration::from_secs(6));
+        for (i, db) in dbs.iter().enumerate() {
+            let q = format!("SELECT count() FROM spans WHERE name = '{name}'");
+            assert_eq!(
+                query_count_where(db, &q),
+                1,
+                "node {i}: span `{name}` must be present"
+            );
+        }
+    };
+
+    // --- Part 1: No master key (Statements 1 & 3), span write, restart, span write ---
+    let dir_plain = make_temp_dir(&format!("mig_rb_plain_{server_count}n"));
+    let (nodes, dbs, router) = spawn_n_node_shard_from_dirs(&dir_plain, server_count, None, true);
+    let rec_receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/admin/migrations/record".into(),
+            String::new(),
+            br#"{"version":"v1","statements":["SELECT 1"]}"#,
+            api_headers("key_admin_super"),
+            Some("key_admin_super".into()),
+            Duration::from_secs(5),
+        )
+        .expect("record v1");
+    assert_eq!(rec_receipt.http_status, Some(200));
+    assert_all_healthy(&nodes, &dbs, "plain_after_record");
+
+    let commit_before_plain = max_commit_index(&nodes);
+    let stmt1_body = br#"{"version":"v1","inverse_sqls":["CREATE TABLE n (id Int64, x String ENCRYPTED) ENGINE = MergeTree ORDER BY id"]}"#;
+    let err1 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/admin/migrations/rollback".into(),
+            String::new(),
+            stmt1_body,
+            api_headers("key_admin_super"),
+            Some("key_admin_super".into()),
+            Duration::from_secs(5),
+        )
+        .expect_err("statement 1 without master key must be refused immediately");
+    assert!(
+        matches!(err1, DbError::PermissionDenied(_)),
+        "statement 1: expected PermissionDenied, got {err1:?}"
+    );
+    assert_eq!(
+        max_commit_index(&nodes),
+        commit_before_plain,
+        "statement 1: log must not grow"
+    );
+    assert_all_healthy(&nodes, &dbs, "plain_after_stmt1");
+
+    let stmt3_body = br#"{"version":"v1","inverse_sqls":["DROP ROLE r"]}"#;
+    let err3 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/admin/migrations/rollback".into(),
+            String::new(),
+            stmt3_body,
+            api_headers("key_admin_ops"),
+            Some("key_admin_ops".into()),
+            Duration::from_secs(5),
+        )
+        .expect_err("statement 3 as non-superuser admin must be refused immediately");
+    assert!(
+        matches!(err3, DbError::PermissionDenied(_)),
+        "statement 3: expected PermissionDenied, got {err3:?}"
+    );
+    assert_eq!(
+        max_commit_index(&nodes),
+        commit_before_plain,
+        "statement 3: log must not grow"
+    );
+    assert_all_healthy(&nodes, &dbs, "plain_after_stmt3");
+
+    propose_span_and_verify_all(
+        &nodes,
+        &dbs,
+        &router,
+        "10000000000000000000000000000001",
+        "1000000000000001",
+        "rb_plain_before_restart",
+    );
+
+    // Restart all servers from the same directories and verify no halt and writes still work.
+    for n in &nodes {
+        n.stop();
+    }
+    drop(router);
+    drop(nodes);
+    drop(dbs);
+
+    let (nodes2, dbs2, router2) =
+        spawn_n_node_shard_from_dirs(&dir_plain, server_count, None, false);
+    assert_all_healthy(&nodes2, &dbs2, "plain_after_restart");
+    for (i, db) in dbs2.iter().enumerate() {
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM spans WHERE name = 'rb_plain_before_restart'"),
+            1,
+            "restarted node {i}: pre-restart span must survive"
+        );
+    }
+    propose_span_and_verify_all(
+        &nodes2,
+        &dbs2,
+        &router2,
+        "10000000000000000000000000000002",
+        "1000000000000002",
+        "rb_plain_after_restart",
+    );
+    assert_all_healthy(&nodes2, &dbs2, "plain_after_restart_span");
+    for n in &nodes2 {
+        n.stop();
+    }
+    drop(router2);
+    drop(nodes2);
+    drop(dbs2);
+    let _ = std::fs::remove_dir_all(&dir_plain);
+
+    // --- Part 2: Master key set, unknown named key 'k' (Statement 2), span write, restart ---
+    let master_key = [0x5Au8; 32];
+    let dir_tde = make_temp_dir(&format!("mig_rb_tde_{server_count}n"));
+    let (nodes_k, dbs_k, router_k) =
+        spawn_n_node_shard_from_dirs(&dir_tde, server_count, Some(master_key), true);
+    router_k
+        .propose_ddl_quorum(
+            0,
+            "CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+            Some("admin_super".into()),
+            Duration::from_secs(5),
+        )
+        .expect("create MergeTree table t");
+    let rec_k = router_k
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/admin/migrations/record".into(),
+            String::new(),
+            br#"{"version":"v1","statements":["SELECT 1"]}"#,
+            api_headers("key_admin_super"),
+            Some("key_admin_super".into()),
+            Duration::from_secs(5),
+        )
+        .expect("record v1 on tde shard");
+    assert_eq!(rec_k.http_status, Some(200));
+    assert_all_healthy(&nodes_k, &dbs_k, "tde_after_setup");
+
+    let commit_before_tde = max_commit_index(&nodes_k);
+    let stmt2_body = br#"{"version":"v1","inverse_sqls":["ALTER TABLE t ADD COLUMN x String ENCRYPTED WITH KEY 'k'"]}"#;
+    let err2 = router_k
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/admin/migrations/rollback".into(),
+            String::new(),
+            stmt2_body,
+            api_headers("key_admin_super"),
+            Some("key_admin_super".into()),
+            Duration::from_secs(5),
+        )
+        .expect_err("statement 2 with unknown named key must be refused immediately");
+    assert!(
+        matches!(err2, DbError::PermissionDenied(_)),
+        "statement 2: expected PermissionDenied, got {err2:?}"
+    );
+    assert!(
+        err2.to_string().contains("requires encryption key 'k'"),
+        "statement 2: expected missing key 'k' message, got {err2}"
+    );
+    assert_eq!(
+        max_commit_index(&nodes_k),
+        commit_before_tde,
+        "statement 2: log must not grow"
+    );
+    assert_all_healthy(&nodes_k, &dbs_k, "tde_after_stmt2");
+
+    propose_span_and_verify_all(
+        &nodes_k,
+        &dbs_k,
+        &router_k,
+        "20000000000000000000000000000001",
+        "2000000000000001",
+        "rb_tde_before_restart",
+    );
+
+    for n in &nodes_k {
+        n.stop();
+    }
+    drop(router_k);
+    drop(nodes_k);
+    drop(dbs_k);
+
+    let (nodes_k2, dbs_k2, router_k2) =
+        spawn_n_node_shard_from_dirs(&dir_tde, server_count, Some(master_key), false);
+    assert_all_healthy(&nodes_k2, &dbs_k2, "tde_after_restart");
+    for (i, db) in dbs_k2.iter().enumerate() {
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM spans WHERE name = 'rb_tde_before_restart'"),
+            1,
+            "restarted tde node {i}: pre-restart span must survive"
+        );
+    }
+    propose_span_and_verify_all(
+        &nodes_k2,
+        &dbs_k2,
+        &router_k2,
+        "20000000000000000000000000000002",
+        "2000000000000002",
+        "rb_tde_after_restart",
+    );
+    assert_all_healthy(&nodes_k2, &dbs_k2, "tde_after_restart_span");
+    for n in &nodes_k2 {
+        n.stop();
+    }
+    drop(router_k2);
+    drop(nodes_k2);
+    drop(dbs_k2);
+    let _ = std::fs::remove_dir_all(&dir_tde);
+}
+
+#[test]
+fn test_multiraft_migration_rollback_refused_rights_and_keys_three_servers() {
+    run_migration_rollback_refused_rights_and_keys_scenario(3);
+}
+
+#[test]
+fn test_multiraft_migration_rollback_refused_rights_and_keys_single_server() {
+    run_migration_rollback_refused_rights_and_keys_scenario(1);
+}

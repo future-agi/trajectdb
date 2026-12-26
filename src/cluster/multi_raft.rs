@@ -18282,6 +18282,17 @@ impl ShardRaftGroup {
                     },
                     crate::query::lexer::SqlDialect::Standard,
                 )?;
+                if path == "/api/v1/admin/migrations/rollback"
+                    && !down_stmts.is_empty()
+                    && self.leader_ready_for_catalog_check()?
+                {
+                    crate::query::executor::pre_check_migration_rollback_rights_and_keys(
+                        &self.db,
+                        &down_stmts,
+                        resolved_role,
+                        apply_level,
+                    )?;
+                }
                 let has_analyze_candidate = all_stmts.iter().any(|stmt| {
                     matches!(
                         stmt,
@@ -62912,6 +62923,533 @@ mod tests {
         drop(db);
         drop(follower_db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_rollback_leader_precheck_refuses_rights_and_keys_before_log_all_levels() {
+        let rollback_body = |version: &str, sqls: &[&str]| -> String {
+            let mut body = BTreeMap::new();
+            body.insert("version".into(), JsonValue::String(version.into()));
+            body.insert(
+                "inverse_sqls".into(),
+                JsonValue::Array(
+                    sqls.iter()
+                        .map(|s| JsonValue::String((*s).to_string()))
+                        .collect(),
+                ),
+            );
+            JsonValue::Object(body).to_canonical_string()
+        };
+        let record_body = |version: &str, stmts: &[&str], down: &[&str]| -> String {
+            let mut body = BTreeMap::new();
+            body.insert("version".into(), JsonValue::String(version.into()));
+            body.insert(
+                "statements".into(),
+                JsonValue::Array(
+                    stmts
+                        .iter()
+                        .map(|s| JsonValue::String((*s).to_string()))
+                        .collect(),
+                ),
+            );
+            body.insert(
+                "down".into(),
+                JsonValue::Array(
+                    down.iter()
+                        .map(|s| JsonValue::String((*s).to_string()))
+                        .collect(),
+                ),
+            );
+            JsonValue::Object(body).to_canonical_string()
+        };
+        let log_len = |group: &ShardRaftGroup| -> u64 {
+            group.runtime.lock().unwrap().node.last_log_index()
+        };
+
+        const STMT_1: &str =
+            "CREATE TABLE n (id Int64, x String ENCRYPTED) ENGINE = MergeTree ORDER BY id";
+        const STMT_2: &str = "ALTER TABLE t ADD COLUMN x String ENCRYPTED WITH KEY 'k'";
+        const STMT_3: &str = "DROP ROLE r";
+
+        for level in [1u32, 2, 3] {
+            // --- Part A: No master key (Statements 1 & 3, multi-statement / multi-action,
+            //     positive superuser, level-3 relational IF NOT EXISTS, /migrations/record down) ---
+            let dir = temp_dir(&format!("mig_rb_precheck_plain_l{level}"));
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            let super_tok = "tok_rb_super";
+            let ops_tok = "tok_rb_ops";
+            db.create_role(crate::security::RoleDef {
+                role_name: "rb_super".into(),
+                is_superuser: true,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some(super_tok.into()),
+                created_ns: 1,
+            })
+            .unwrap();
+            db.create_role(crate::security::RoleDef {
+                role_name: "rb_ops".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some(ops_tok.into()),
+                created_ns: 1,
+            })
+            .unwrap();
+            db.create_role(crate::security::RoleDef {
+                role_name: "r".into(),
+                is_superuser: false,
+                can_write: false,
+                can_admin: false,
+                allowed_tables: HashSet::new(),
+                api_key: None,
+                created_ns: 1,
+            })
+            .unwrap();
+            db.query("CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("CREATE TABLE r (id INT PRIMARY KEY, v TEXT)")
+                .unwrap();
+
+            let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap();
+            leader.trigger_election().unwrap();
+            leader.propose_cmd_local(MultiRaftCmd::Noop, None).unwrap().unwrap();
+            leader.apply_committed().unwrap();
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.active_apply_level = level;
+                rt.last_catalog_change_index = rt.persisted_applied_index;
+            }
+
+            // 1. Refused statements (plain, EXPLAIN ANALYZE, and PREPARE + EXECUTE in one list):
+            let refused_cases: Vec<(&str, &str, Vec<&str>, &str)> = vec![
+                (
+                    "stmt1_plain",
+                    super_tok,
+                    vec![STMT_1],
+                    "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing",
+                ),
+                (
+                    "stmt1_explain_analyze",
+                    super_tok,
+                    vec!["EXPLAIN ANALYZE CREATE TABLE n (id Int64, x String ENCRYPTED) ENGINE = MergeTree ORDER BY id"],
+                    "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing",
+                ),
+                (
+                    "stmt1_prepare_execute",
+                    super_tok,
+                    vec![
+                        "PREPARE p1 AS CREATE TABLE n (id Int64, x String ENCRYPTED) ENGINE = MergeTree ORDER BY id",
+                        "EXECUTE p1",
+                    ],
+                    "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing",
+                ),
+                (
+                    "stmt3_plain",
+                    ops_tok,
+                    vec![STMT_3],
+                    "must be SUPERUSER",
+                ),
+                (
+                    "stmt3_explain_analyze",
+                    ops_tok,
+                    vec!["EXPLAIN ANALYZE DROP ROLE r"],
+                    "must be SUPERUSER",
+                ),
+                (
+                    "stmt3_prepare_execute",
+                    ops_tok,
+                    vec!["PREPARE p3 AS DROP ROLE r", "EXECUTE p3"],
+                    "must be SUPERUSER",
+                ),
+                (
+                    "stmt1_after_create_a",
+                    super_tok,
+                    vec![
+                        "CREATE TABLE a (id Int64) ENGINE = MergeTree ORDER BY id",
+                        STMT_1,
+                    ],
+                    "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing",
+                ),
+                (
+                    "alter_multi_action_no_master_key",
+                    super_tok,
+                    vec!["ALTER TABLE t ADD COLUMN p String, ADD COLUMN q String ENCRYPTED"],
+                    "SQL ALTER TABLE with ENCRYPTED columns requires a configured master KMS KeyRing",
+                ),
+            ];
+
+            for (label, tok, sqls, expected_reason) in refused_cases {
+                let before = log_len(&leader);
+                let cmd = admin_http_post(
+                    tok,
+                    "/api/v1/admin/migrations/rollback",
+                    &rollback_body("v1", &sqls),
+                );
+                let err = leader
+                    .propose_cmd_local(cmd, None)
+                    .expect_err(&format!("level {level} {label}: must refuse before log"));
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "level {level} {label}: expected PermissionDenied, got {err:?}"
+                );
+                assert!(
+                    err.to_string().contains(expected_reason),
+                    "level {level} {label}: expected reason containing {expected_reason:?}, got {err}"
+                );
+                assert_eq!(
+                    log_len(&leader),
+                    before,
+                    "level {level} {label}: log must not grow on refused rollback"
+                );
+                assert!(
+                    leader.apply_halted_index().is_none(),
+                    "level {level} {label}: leader apply must not halt"
+                );
+            }
+            assert!(
+                db.custom_tables().sql_table_name("a").is_none(),
+                "level {level}: table `a` must not have been created"
+            );
+            let t_cols: Vec<String> = db
+                .query("DESCRIBE TABLE t")
+                .unwrap()
+                .rows
+                .into_iter()
+                .filter_map(|row| row.first().and_then(|v| v.as_str()).map(str::to_string))
+                .collect();
+            assert!(
+                !t_cols.iter().any(|c| c == "p" || c == "q"),
+                "level {level}: neither `p` nor `q` may be added to `t`, got {t_cols:?}"
+            );
+
+            // 2. Unopenable EXECUTE (and DEALLOCATE + EXECUTE) stops without precheck error.
+            let unopenable_stmts: Vec<_> = [
+                "PREPARE p_gone AS DROP ROLE r",
+                "DEALLOCATE p_gone",
+                "EXECUTE p_gone",
+                STMT_3,
+            ]
+            .iter()
+            .map(|sql| crate::query::parser::parse_query(sql).unwrap())
+            .collect();
+            crate::query::executor::pre_check_migration_rollback_rights_and_keys(
+                &db,
+                &unopenable_stmts,
+                Some("rb_ops"),
+                level,
+            )
+            .unwrap_or_else(|e| {
+                panic!("level {level}: unopenable EXECUTE must stop without error, got {e:?}")
+            });
+            let unopenable_req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: rollback_body(
+                    "v_unopen",
+                    &[
+                        "PREPARE p_gone AS CREATE TABLE n (id Int64, x String ENCRYPTED) ENGINE = MergeTree ORDER BY id",
+                        "DEALLOCATE p_gone",
+                        "EXECUTE p_gone",
+                    ],
+                )
+                .into_bytes(),
+            };
+            leader
+                .pre_check_migration_dict_reads(&unopenable_req, Some("rb_super"), level)
+                .unwrap_or_else(|e| {
+                    panic!("level {level}: unopenable EXECUTE via dict precheck must stop without error, got {e:?}")
+                });
+
+            // 3. Positive: Statement 3 as superuser is accepted and applies cleanly.
+            let before_s3 = log_len(&leader);
+            let (idx_s3, _, _) = leader
+                .propose_cmd_local(
+                    admin_http_post(
+                        super_tok,
+                        "/api/v1/admin/migrations/rollback",
+                        &rollback_body("v_s3_ok", &[STMT_3]),
+                    ),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("level {level} superuser DROP ROLE r failed: {e:?}"))
+                .unwrap();
+            assert!(idx_s3 > before_s3, "level {level}: superuser rollback must append");
+            leader.apply_committed().unwrap();
+            assert!(leader.apply_halted_index().is_none());
+
+            // 4. Positive: `/migrations/record` with Statement 1 (or 3) ONLY in `down` is
+            //    accepted by `pre_check_migration_dict_reads` (never runs rollback rights/keys).
+            let rec_down_s1_req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/record".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: record_body(&format!("v_rec_l{level}"), &["SELECT 1"], &[STMT_1])
+                    .into_bytes(),
+            };
+            leader
+                .pre_check_migration_dict_reads(&rec_down_s1_req, Some("rb_super"), level)
+                .unwrap_or_else(|e| {
+                    panic!("level {level} /migrations/record down with stmt1 must be accepted: {e:?}")
+                });
+            let rec_down_s3_req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/record".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: record_body(&format!("v_rec_s3_l{level}"), &["SELECT 1"], &[STMT_3])
+                    .into_bytes(),
+            };
+            leader
+                .pre_check_migration_dict_reads(&rec_down_s3_req, Some("rb_ops"), level)
+                .unwrap_or_else(|e| {
+                    panic!("level {level} /migrations/record down with stmt3 must be accepted: {e:?}")
+                });
+
+            // 5. Positive at level 3: `CREATE TABLE IF NOT EXISTS r (... ENCRYPTED)` when `r` is
+            //    an existing relational table answers OK without a master key.
+            let ifne_rel_sql =
+                "CREATE TABLE IF NOT EXISTS r (id Int64, x String ENCRYPTED) ENGINE = MergeTree ORDER BY id";
+            if level == 3 {
+                let before_rel = log_len(&leader);
+                let (idx_rel, _, _) = leader
+                    .propose_cmd_local(
+                        admin_http_post(
+                            super_tok,
+                            "/api/v1/admin/migrations/rollback",
+                            &rollback_body("v_rel_ifne", &[ifne_rel_sql]),
+                        ),
+                        None,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("level 3 relational IF NOT EXISTS must be accepted: {e:?}")
+                    })
+                    .unwrap();
+                assert!(idx_rel > before_rel);
+                leader.apply_committed().unwrap();
+                assert!(leader.apply_halted_index().is_none());
+            }
+
+            // 6. Pending catalog change refuses retryably; non-leader skips check cleanly.
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.last_catalog_change_index = rt.persisted_applied_index + 1;
+            }
+            let stmt1_req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: rollback_body("v_pending", &[STMT_1]).into_bytes(),
+            };
+            let pending_err = leader
+                .pre_check_migration_dict_reads(&stmt1_req, Some("rb_super"), level)
+                .expect_err("pending catalog change must refuse retryably");
+            assert!(
+                matches!(pending_err, DbError::ResourceExhausted(_)),
+                "level {level}: expected ResourceExhausted, got {pending_err:?}"
+            );
+
+            let follower_db =
+                Arc::new(TrajectDb::open(DbConfig::new(dir.join("follower_db"))).unwrap());
+            let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19985".to_string())]),
+                dir.join("follower_raft"),
+                follower_db.clone(),
+            ))
+            .unwrap();
+            {
+                let mut rt = follower.runtime.lock().unwrap();
+                assert_ne!(rt.node.role, RaftRole::Leader);
+                rt.last_catalog_change_index = rt.persisted_applied_index + 1;
+            }
+            follower
+                .pre_check_migration_dict_reads(&stmt1_req, None, level)
+                .expect("non-leader must skip rollback catalog check");
+
+            drop(leader);
+            drop(follower);
+            drop(db);
+            drop(follower_db);
+            let _ = fs::remove_dir_all(&dir);
+
+            // --- Part B: Master key set (Statement 2 refused without key 'k', accepted with
+            //     keys for Statements 1 & 2, existing custom table IF NOT EXISTS accepted) ---
+            let dir_k = temp_dir(&format!("mig_rb_precheck_kms_l{level}"));
+            let kr = crate::crypto::aead::KeyRing::new(1, [0x42u8; 32]);
+            let mut db_cfg = DbConfig::new(dir_k.join("db"));
+            db_cfg.key_ring = Some(kr);
+            let db_k = Arc::new(TrajectDb::open(db_cfg).unwrap());
+            db_k.create_role(crate::security::RoleDef {
+                role_name: "rb_super".into(),
+                is_superuser: true,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some(super_tok.into()),
+                created_ns: 1,
+            })
+            .unwrap();
+            db_k.query("CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+
+            let leader_k = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir_k.join("raft"),
+                db_k.clone(),
+            ))
+            .unwrap();
+            leader_k.trigger_election().unwrap();
+            leader_k
+                .propose_cmd_local(MultiRaftCmd::Noop, None)
+                .unwrap()
+                .unwrap();
+            leader_k.apply_committed().unwrap();
+            {
+                let mut rt = leader_k.runtime.lock().unwrap();
+                rt.active_apply_level = level;
+                rt.last_catalog_change_index = rt.persisted_applied_index;
+            }
+
+            // Statement 2 refused (plain, EXPLAIN ANALYZE, PREPARE + EXECUTE) while key 'k' is absent:
+            let refused_s2: Vec<(&str, Vec<&str>)> = vec![
+                ("stmt2_plain", vec![STMT_2]),
+                (
+                    "stmt2_explain_analyze",
+                    vec!["EXPLAIN ANALYZE ALTER TABLE t ADD COLUMN x String ENCRYPTED WITH KEY 'k'"],
+                ),
+                (
+                    "stmt2_prepare_execute",
+                    vec![
+                        "PREPARE p2 AS ALTER TABLE t ADD COLUMN x String ENCRYPTED WITH KEY 'k'",
+                        "EXECUTE p2",
+                    ],
+                ),
+            ];
+            for (label, sqls) in refused_s2 {
+                let before = log_len(&leader_k);
+                let err = leader_k
+                    .propose_cmd_local(
+                        admin_http_post(
+                            super_tok,
+                            "/api/v1/admin/migrations/rollback",
+                            &rollback_body("v2_missing_k", &sqls),
+                        ),
+                        None,
+                    )
+                    .expect_err(&format!("level {level} {label}: must refuse missing key 'k'"));
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "level {level} {label}: expected PermissionDenied, got {err:?}"
+                );
+                assert!(
+                    err.to_string().contains("requires encryption key 'k'"),
+                    "level {level} {label}: expected missing key 'k' reason, got {err}"
+                );
+                assert_eq!(
+                    log_len(&leader_k),
+                    before,
+                    "level {level} {label}: log must not grow"
+                );
+                assert!(leader_k.apply_halted_index().is_none());
+            }
+
+            // Existing custom table `t` with `CREATE TABLE IF NOT EXISTS t (... ENCRYPTED WITH KEY 'k')`
+            // is accepted when master key is configured even if key 'k' is absent.
+            let before_ifne_ct = log_len(&leader_k);
+            let (idx_ifne_ct, _, _) = leader_k
+                .propose_cmd_local(
+                    admin_http_post(
+                        super_tok,
+                        "/api/v1/admin/migrations/rollback",
+                        &rollback_body(
+                            "v_ct_ifne",
+                            &["CREATE TABLE IF NOT EXISTS t (id Int64, x String ENCRYPTED WITH KEY 'k') ENGINE = MergeTree ORDER BY id"],
+                        ),
+                    ),
+                    None,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("level {level} existing custom table IF NOT EXISTS must be accepted: {e:?}")
+                })
+                .unwrap();
+            assert!(idx_ifne_ct > before_ifne_ct);
+            leader_k.apply_committed().unwrap();
+            assert!(leader_k.apply_halted_index().is_none());
+
+            // Positive: Statement 1 WITH master key is accepted and creates `n`.
+            let before_s1_ok = log_len(&leader_k);
+            let (idx_s1_ok, _, _) = leader_k
+                .propose_cmd_local(
+                    admin_http_post(
+                        super_tok,
+                        "/api/v1/admin/migrations/rollback",
+                        &rollback_body("v_s1_ok", &[STMT_1]),
+                    ),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("level {level} stmt1 with master key failed: {e:?}"))
+                .unwrap();
+            assert!(idx_s1_ok > before_s1_ok);
+            leader_k.apply_committed().unwrap();
+            assert!(leader_k.apply_halted_index().is_none());
+            assert!(
+                db_k.custom_tables().sql_table_name("n").is_some(),
+                "level {level}: table `n` must exist after accepted rollback"
+            );
+
+            // Positive: Statement 2 WITH named key 'k' registered is accepted and adds column `x`.
+            db_k.create_named_encryption_key("k", [0x77u8; 32]).unwrap();
+            let before_s2_ok = log_len(&leader_k);
+            let (idx_s2_ok, _, _) = leader_k
+                .propose_cmd_local(
+                    admin_http_post(
+                        super_tok,
+                        "/api/v1/admin/migrations/rollback",
+                        &rollback_body("v_s2_ok", &[STMT_2]),
+                    ),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("level {level} stmt2 with key 'k' failed: {e:?}"))
+                .unwrap();
+            assert!(idx_s2_ok > before_s2_ok);
+            leader_k.apply_committed().unwrap();
+            assert!(leader_k.apply_halted_index().is_none());
+            let t_cols_after: Vec<String> = db_k
+                .query("DESCRIBE TABLE t")
+                .unwrap()
+                .rows
+                .into_iter()
+                .filter_map(|row| row.first().and_then(|v| v.as_str()).map(str::to_string))
+                .collect();
+            assert!(
+                t_cols_after.iter().any(|c| c == "x"),
+                "level {level}: column `x` must exist on `t` after accepted rollback, got {t_cols_after:?}"
+            );
+
+            drop(leader_k);
+            drop(db_k);
+            let _ = fs::remove_dir_all(&dir_k);
+        }
     }
 
     #[test]
