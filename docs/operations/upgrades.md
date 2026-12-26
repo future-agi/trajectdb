@@ -100,6 +100,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`: treating only written SQL ordinals (`Expr::Ordinal`) as 1-based projection positions in `ORDER BY`/`GROUP BY` and clearing derived-table `ORDER BY` column names when substituted with expressions.
 - `LEVEL_STRICT_ENUM_VALUES`: leader and coordinator pre-check validation of literal `Enum8`/`Enum16` column values.
 - `LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG`: refusing non-UTC timezone arguments on temporal SQL functions and enabling extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`.
+- `LEVEL_TAPE_KEEPS_OLD_ENTRIES`: preserving previously offloaded segment entries when `ARCHIVE TO TAPE` reuses an existing `.ttape` path (returning `Corruption` and leaving the file untouched if the existing tape is damaged while offloaded records exist).
 - `LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT`: 1-based integer `TUPLEELEMENT(Object, Int)` `_N` lookup.
 - `LEVEL_UINT64_TRUTHINESS`: treating non-zero `UInt64` and wide-integer values as truthy.
 - `LEVEL_VECTOR_RANK_READS_ROWS`: skipping local IVF vector indexes during replicated apply for vector-ordered `spans` queries and disabling the `max_query_ms` query time limit for every SQL statement in a replicated entry.

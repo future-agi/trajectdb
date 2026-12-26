@@ -385,7 +385,7 @@ RESTORE FROM TAPE '/mnt/archive/2026_q1.ttape';
 APPLY RETENTION;
 ```
 
-Use `ARCHIVE TO TAPE` with a new destination. The optional `BEFORE` argument takes a nanosecond timestamp. `OFFLOAD` removes hot copies, so the tested example omits it. Use a separate destination database when inspecting a restored tape.
+Use `ARCHIVE TO TAPE` with a new destination when you want an independent archive. Reusing an existing `.ttape` path appends to it by carrying over previously offloaded segment entries (on standalone nodes and Multi-Raft shards at apply level 3), so a reused tape grows and keeps rows erased since the earlier offload (their erasure history still hides them on restore). If an existing tape at the destination path is damaged while offloaded segments exist, the command fails with a corruption error and leaves the file untouched; when nothing is offloaded, an existing file at that path is replaced. The optional `BEFORE` argument takes a nanosecond timestamp. `OFFLOAD` removes hot copies, so the tested example omits it. Use a separate destination database when inspecting a restored tape.
 
 <!-- test -->
 ```bash

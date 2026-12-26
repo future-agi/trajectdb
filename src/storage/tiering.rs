@@ -636,6 +636,192 @@ impl TapeArchiveReport {
     }
 }
 
+/// An offloaded `ArchiveTape` segment record whose bytes may still reside only on an existing `.ttape`.
+#[cfg(any(feature = "full", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OffloadedTapeRecord {
+    /// Expected tape entry relative path (`segments/<file_name>`).
+    pub(crate) entry_name: String,
+    /// Saved BLAKE3-256 digest of the offloaded `.tseg` raw bytes (`offload_hash`).
+    pub(crate) hash: Hash256,
+    /// Recorded destination tape path from `TIER_MANIFEST.json`, if present.
+    pub(crate) tape_path: Option<String>,
+}
+
+/// Verified packed bytes of one `.ttape` entry
+/// (`[PathLen][Path][BLAKE3][RawLen][CompLen][LZ4][EntryCRC32C]`), ready to be written verbatim
+/// into a replacement `.ttape` archive without re-compression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PackedTapeEntry {
+    pub(crate) rel_path: String,
+    pub(crate) raw_len: u64,
+    pub(crate) packed_bytes: Vec<u8>,
+}
+
+#[cfg(any(feature = "full", test))]
+fn tape_paths_match(target: &Path, target_canon: Option<&Path>, recorded: &str) -> bool {
+    let rec_path = Path::new(recorded);
+    if rec_path == target {
+        return true;
+    }
+    if let (Some(tc), Ok(rc)) = (target_canon, fs::canonicalize(rec_path))
+        && tc == rc
+    {
+        return true;
+    }
+    false
+}
+
+/// Read an existing `.ttape` file at `tape_path` and return the packed bytes of entries whose
+/// `(entry_name, hash)` appears in `offloaded`.
+///
+/// - When `offloaded` is empty, opens nothing and returns an empty vector so an existing damaged
+///   tape or unrelated file is replaced as before.
+/// - When `tape_path` does not exist, returns an empty vector.
+/// - When `tape_path` exists and does not begin with `TTAP` magic, returns `DbError::Corruption`
+///   only if at least one record in `offloaded` names `tape_path`; otherwise returns empty.
+/// - When `tape_path` begins with `TTAP`, validates header/footer magic, version, full-tape
+///   CRC32C, entry count, per-entry framing/CRC32C, and matched-entry payload integrity; any
+///   damage returns `DbError::Corruption` and leaves the existing file untouched.
+#[cfg(any(feature = "full", test))]
+pub(crate) fn read_carried_tape_entries(
+    tape_path: impl AsRef<Path>,
+    offloaded: &[OffloadedTapeRecord],
+) -> Result<Vec<PackedTapeEntry>> {
+    use std::collections::HashSet;
+
+    if offloaded.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path = tape_path.as_ref();
+    let data = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+
+    let target_canon = fs::canonicalize(path).ok();
+    let named_by_record = offloaded.iter().any(|r| {
+        r.tape_path
+            .as_deref()
+            .is_some_and(|tp| tape_paths_match(path, target_canon.as_deref(), tp))
+    });
+
+    if data.len() < 4 || &data[0..4] != TTAPE_MAGIC {
+        if named_by_record {
+            return Err(DbError::Corruption("invalid .ttape magic header".into()));
+        }
+        return Ok(Vec::new());
+    }
+
+    if data.len() < 24 || &data[data.len() - 4..] != TTAPE_MAGIC {
+        return Err(DbError::Corruption(
+            "invalid .ttape magic header/footer".into(),
+        ));
+    }
+    let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    if ver != TTAPE_VERSION {
+        return Err(DbError::Corruption(format!(
+            "unsupported .ttape version {ver}"
+        )));
+    }
+    let payload_end = data.len() - 8;
+    let stored_full_crc =
+        u32::from_le_bytes(data[payload_end..data.len() - 4].try_into().unwrap());
+    if crc32c(&data[..payload_end]) != stored_full_crc {
+        return Err(DbError::Corruption(
+            "full-tape CRC32C mismatch in .ttape".into(),
+        ));
+    }
+    let entry_count = u64::from_le_bytes(data[8..16].try_into().unwrap()) as usize;
+    if entry_count > 1_000_000 {
+        return Err(DbError::Corruption("excessive .ttape entry count".into()));
+    }
+
+    let wanted: HashSet<(&str, [u8; 32])> = offloaded
+        .iter()
+        .map(|r| (r.entry_name.as_str(), r.hash.0))
+        .collect();
+    let mut seen: HashSet<(String, [u8; 32])> = HashSet::new();
+    let mut carried: Vec<PackedTapeEntry> = Vec::new();
+    let mut pos = 16usize;
+
+    for _ in 0..entry_count {
+        let entry_start = pos;
+        let plen = varint::decode_u64(&data[..payload_end], &mut pos)
+            .map_err(|e| DbError::Corruption(format!("corrupt .ttape path length: {e}")))?
+            as usize;
+        let p_end = pos
+            .checked_add(plen)
+            .ok_or_else(|| DbError::Corruption("tape path overflow".into()))?;
+        if p_end + 32 + 8 + 4 > payload_end {
+            return Err(DbError::Corruption("truncated .ttape entry header".into()));
+        }
+        let rel_path = String::from_utf8(data[pos..p_end].to_vec())
+            .map_err(|e| DbError::Corruption(e.to_string()))?;
+        pos = p_end;
+
+        let mut expected_hash = [0u8; 32];
+        expected_hash.copy_from_slice(&data[pos..pos + 32]);
+        pos += 32;
+
+        let raw_len = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let comp_len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+
+        let comp_start = pos;
+        let c_end = pos
+            .checked_add(comp_len)
+            .ok_or_else(|| DbError::Corruption("tape comp_len overflow".into()))?;
+        if c_end + 4 > payload_end {
+            return Err(DbError::Corruption("truncated .ttape payload".into()));
+        }
+        let stored_entry_crc = u32::from_le_bytes(data[c_end..c_end + 4].try_into().unwrap());
+        if crc32c(&data[entry_start..c_end]) != stored_entry_crc {
+            return Err(DbError::Corruption(format!(
+                "per-entry CRC32C mismatch in .ttape for '{rel_path}'"
+            )));
+        }
+        let entry_end = c_end + 4;
+        pos = entry_end;
+
+        if wanted.contains(&(rel_path.as_str(), expected_hash))
+            && seen.insert((rel_path.clone(), expected_hash))
+        {
+            let raw = lz4::decompress(&data[comp_start..c_end]).map_err(|e| {
+                DbError::Corruption(format!(
+                    "corrupt LZ4 payload in .ttape for '{rel_path}': {e}"
+                ))
+            })?;
+            if raw.len() as u64 != raw_len {
+                return Err(DbError::Corruption(format!(
+                    "raw length mismatch in .ttape for '{rel_path}'"
+                )));
+            }
+            let actual_hash = blake3::hash(&raw);
+            if actual_hash != expected_hash {
+                return Err(DbError::Corruption(format!(
+                    "BLAKE3 hash mismatch in .ttape for '{rel_path}' (expected {}, got {})",
+                    Hash256(expected_hash).to_hex(),
+                    Hash256(actual_hash).to_hex()
+                )));
+            }
+            carried.push(PackedTapeEntry {
+                rel_path,
+                raw_len,
+                packed_bytes: data[entry_start..entry_end].to_vec(),
+            });
+        }
+    }
+
+    if pos != payload_end {
+        return Err(DbError::Corruption("trailing bytes in .ttape".into()));
+    }
+
+    Ok(carried)
+}
+
 /// Write a WORM sequential `.ttape` cold-archive container from `(relative_path, raw_bytes)` entries.
 /// Format:
 ///   [Magic "TTAP" 4B][Version u32][EntryCount u64]
@@ -646,13 +832,15 @@ pub fn write_tape_archive(
     tape_path: impl AsRef<Path>,
     entries: &[(String, Vec<u8>)],
 ) -> Result<TapeArchiveReport> {
-    write_tape_archive_with_hashes(tape_path, entries).map(|(report, _)| report)
+    write_tape_archive_with_hashes(tape_path, entries, &[]).map(|(report, _)| report)
 }
 
 pub(crate) fn write_tape_archive_with_hashes(
     tape_path: impl AsRef<Path>,
     entries: &[(String, Vec<u8>)],
+    carried_entries: &[PackedTapeEntry],
 ) -> Result<(TapeArchiveReport, Vec<Hash256>)> {
+    let total_entries = carried_entries.len() + entries.len();
     let mut hashes = Vec::with_capacity(entries.len());
     let path = tape_path.as_ref();
     if let Some(parent) = path.parent() {
@@ -662,10 +850,16 @@ pub(crate) fn write_tape_archive_with_hashes(
     let mut buf = Vec::new();
     buf.extend_from_slice(TTAPE_MAGIC);
     buf.extend_from_slice(&TTAPE_VERSION.to_le_bytes());
-    buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(total_entries as u64).to_le_bytes());
 
     let mut total_raw = 0u64;
-    let mut names = Vec::with_capacity(entries.len());
+    let mut names = Vec::with_capacity(total_entries);
+
+    for carried in carried_entries {
+        total_raw += carried.raw_len;
+        names.push(carried.rel_path.clone());
+        buf.extend_from_slice(&carried.packed_bytes);
+    }
 
     for (rel_path, raw) in entries {
         total_raw += raw.len() as u64;
@@ -690,13 +884,22 @@ pub(crate) fn write_tape_archive_with_hashes(
     buf.extend_from_slice(&full_crc.to_le_bytes());
     buf.extend_from_slice(TTAPE_MAGIC);
 
-    let tmp = path.with_extension("ttape.tmp");
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(&buf)?;
-        f.sync_data()?;
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    let write_res: Result<()> = (|| {
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&buf)?;
+            f.sync_data()?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)?;
     if let Some(parent) = path.parent()
         && let Ok(df) = crate::storage::kernel_io::DirSync::open(parent)
     {
@@ -705,10 +908,10 @@ pub(crate) fn write_tape_archive_with_hashes(
 
     let report = TapeArchiveReport {
         tape_path: path.to_string_lossy().into_owned(),
-        entries_count: entries.len(),
+        entries_count: total_entries,
         total_raw_bytes: total_raw,
         total_tape_bytes: buf.len() as u64,
-        blake3_verified: entries.len(),
+        blake3_verified: total_entries,
         healthy: true,
         entry_names: names,
     };
@@ -1120,6 +1323,137 @@ mod tests {
         bytes[mid] ^= 0x01;
         fs::write(&tape, bytes).unwrap();
         assert!(read_and_verify_tape_archive(&tape).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_read_carried_tape_entries_and_write_preserves_order_and_new_hashes_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_carry_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tape = dir.join("reuse.ttape");
+        let seg1 = b"segment-one-bytes".repeat(128);
+        let seg2 = b"segment-two-bytes".repeat(128);
+        let chunk = b"chunk-pack-bytes".repeat(64);
+        let (_, orig_hashes) = write_tape_archive_with_hashes(
+            &tape,
+            &[
+                ("segments/seg_00000001.tseg".into(), seg1.clone()),
+                ("segments/seg_00000002.tseg".into(), seg2.clone()),
+                ("chunks/pack_000001.pak".into(), chunk.clone()),
+            ],
+            &[],
+        )
+        .unwrap();
+
+        let offloaded = vec![OffloadedTapeRecord {
+            entry_name: "segments/seg_00000001.tseg".into(),
+            hash: orig_hashes[0],
+            tape_path: Some(tape.to_string_lossy().into_owned()),
+        }];
+        let carried = read_carried_tape_entries(&tape, &offloaded).unwrap();
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].rel_path, "segments/seg_00000001.tseg");
+        assert_eq!(carried[0].raw_len, seg1.len() as u64);
+
+        let seg3 = b"segment-three-bytes".repeat(128);
+        let (rep, new_hashes) = write_tape_archive_with_hashes(
+            &tape,
+            &[("segments/seg_00000003.tseg".into(), seg3.clone())],
+            &carried,
+        )
+        .unwrap();
+        assert_eq!(rep.entries_count, 2);
+        assert_eq!(
+            rep.entry_names,
+            vec![
+                "segments/seg_00000001.tseg".to_string(),
+                "segments/seg_00000003.tseg".to_string()
+            ]
+        );
+        assert_eq!(new_hashes.len(), 1, "hashes must cover newly archived entries only");
+        assert_eq!(new_hashes[0], Hash256(blake3::hash(&seg3)));
+
+        let (_, decoded) = read_and_verify_tape_archive(&tape).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0], ("segments/seg_00000001.tseg".into(), seg1));
+        assert_eq!(decoded[1], ("segments/seg_00000003.tseg".into(), seg3));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_read_carried_tape_entries_empty_list_and_corruption_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_carry_err_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tape = dir.join("named.ttape");
+        let seg1 = b"segment-one-bytes".repeat(64);
+        let (_, hashes) = write_tape_archive_with_hashes(
+            &tape,
+            &[("segments/seg_00000001.tseg".into(), seg1)],
+            &[],
+        )
+        .unwrap();
+        let valid_bytes = fs::read(&tape).unwrap();
+
+        // Empty offloaded list opens nothing (even for corrupt bytes or directories).
+        assert!(read_carried_tape_entries(&dir, &[]).unwrap().is_empty());
+
+        let record_named = vec![OffloadedTapeRecord {
+            entry_name: "segments/seg_00000001.tseg".into(),
+            hash: hashes[0],
+            tape_path: Some(tape.to_string_lossy().into_owned()),
+        }];
+
+        // Non-existent file -> empty.
+        assert!(read_carried_tape_entries(dir.join("missing.ttape"), &record_named)
+            .unwrap()
+            .is_empty());
+
+        // Plain text file NOT named by any listed record -> empty (not corruption).
+        let text = dir.join("other.txt");
+        fs::write(&text, b"hello plain text").unwrap();
+        assert!(read_carried_tape_entries(&text, &record_named)
+            .unwrap()
+            .is_empty());
+
+        // File without TTAP magic NAMED by a listed record -> Corruption.
+        let mut flipped_first = valid_bytes.clone();
+        flipped_first[0] ^= 0x01;
+        fs::write(&tape, &flipped_first).unwrap();
+        assert!(matches!(
+            read_carried_tape_entries(&tape, &record_named),
+            Err(DbError::Corruption(_))
+        ));
+
+        // File starting with TTAP but truncated / bad CRC -> Corruption even at another path.
+        let other_bad = dir.join("other_bad.ttape");
+        fs::write(&other_bad, b"TTAPshort").unwrap();
+        assert!(matches!(
+            read_carried_tape_entries(&other_bad, &record_named),
+            Err(DbError::Corruption(_))
+        ));
+
+        let mut bad_crc = valid_bytes.clone();
+        let mid = bad_crc.len() / 2;
+        bad_crc[mid] ^= 0x80;
+        fs::write(&other_bad, &bad_crc).unwrap();
+        assert!(matches!(
+            read_carried_tape_entries(&other_bad, &record_named),
+            Err(DbError::Corruption(_))
+        ));
+
+        // Valid TTAP at another path carries over matching (name, hash) even though record names
+        // a different tape path.
+        let other_ok = dir.join("other_ok.ttape");
+        fs::write(&other_ok, &valid_bytes).unwrap();
+        let carried = read_carried_tape_entries(&other_ok, &record_named).unwrap();
+        assert_eq!(carried.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

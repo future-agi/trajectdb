@@ -174,7 +174,8 @@ use crate::storage::relations::{
 use crate::storage::scrubber::{scrub_directory_with_keyring_cancellable, ScrubReport};
 use crate::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
 use crate::storage::tiering::{
-    restore_tape_archive_checked_with_keyring_and_merge, write_tape_archive_with_hashes, RetentionPolicy,
+    read_carried_tape_entries, restore_tape_archive_checked_with_keyring_and_merge,
+    write_tape_archive_with_hashes, RetentionPolicy,
     SegmentTierRecord, StorageTier, TapeArchiveReport, TierManager,
 };
 use crate::storage::trajectory::{TraceTree, TrajectoryPattern};
@@ -22343,7 +22344,10 @@ impl TrajectDb {
             }
         }
 
-        let (report, hashes) = write_tape_archive_with_hashes(&validated_tape, &entries)?;
+        let offloaded_records = db.offloaded_tape_records();
+        let carried = read_carried_tape_entries(&validated_tape, &offloaded_records)?;
+        let (report, hashes) =
+            write_tape_archive_with_hashes(&validated_tape, &entries, &carried)?;
         let tp_str = validated_tape.to_string_lossy().into_owned();
         let now = now_unix_nanos();
 
@@ -22367,6 +22371,8 @@ impl TrajectDb {
         db.tier_manager.save()?;
         for sid in offloaded {
             let _ = db.columnar.remove_segment_by_id(sid)?;
+            #[cfg(test)]
+            fire_after_tape_offload_remove_hook(sid)?;
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(report)
@@ -22936,7 +22942,7 @@ impl TrajectDb {
                 .map(|p| p.to_path_buf())
                 .unwrap_or(default_tape_dir);
             let tpath = tdir.join(format!("retention_{now}.ttape"));
-            let (_, hashes) = write_tape_archive_with_hashes(&tpath, &tape_entries)?;
+            let (_, hashes) = write_tape_archive_with_hashes(&tpath, &tape_entries, &[])?;
             (Some(tpath.to_string_lossy().into_owned()), hashes)
         } else {
             (None, Vec::new())
@@ -44139,6 +44145,42 @@ fn canonicalize_best_effort(p: &Path) -> PathBuf {
         base.push(part);
     }
     base
+}
+
+#[cfg(test)]
+type AfterTapeOffloadRemoveHook = Box<dyn FnMut(u64) -> Result<()>>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_TAPE_OFFLOAD_REMOVE_HOOK: std::cell::RefCell<Option<AfterTapeOffloadRemoveHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_after_tape_offload_remove_hook(sid: u64) -> Result<()> {
+    AFTER_TAPE_OFFLOAD_REMOVE_HOOK.with(|slot| {
+        if let Some(ref mut cb) = *slot.borrow_mut() {
+            cb(sid)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_after_tape_offload_remove_hook_for_test<R>(
+    hook: impl FnMut(u64) -> Result<()> + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<AfterTapeOffloadRemoveHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_TAPE_OFFLOAD_REMOVE_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = AFTER_TAPE_OFFLOAD_REMOVE_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(prev);
+    f()
 }
 
 fn validate_local_admin_path_with_bounds(

@@ -546,6 +546,39 @@ impl DbInner {
         Ok(complete)
     }
 
+    /// List every `ArchiveTape` record with a saved `offload_hash` whose segment ID is not
+    /// mounted in `columnar.segments`, including records that name another tape path. Below
+    /// `LEVEL_TAPE_KEEPS_OLD_ENTRIES`, returns an empty list to preserve v1.13.2 semantics.
+    pub(super) fn offloaded_tape_records(&self) -> Vec<crate::storage::tiering::OffloadedTapeRecord> {
+        if !crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_TAPE_KEEPS_OLD_ENTRIES,
+        ) {
+            return Vec::new();
+        }
+        let mounted: HashSet<u64> = self
+            .columnar
+            .segments
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        self.tier_manager
+            .records
+            .values()
+            .filter(|r| r.tier == StorageTier::ArchiveTape && !mounted.contains(&r.segment_id))
+            .filter_map(|r| {
+                let hash = *self.tier_manager.tape_hashes.get(&r.segment_id)?;
+                if r.file_name.is_empty() {
+                    return None;
+                }
+                Some(crate::storage::tiering::OffloadedTapeRecord {
+                    entry_name: format!("segments/{}", r.file_name),
+                    hash,
+                    tape_path: r.tape_path.clone(),
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn reference_checkpoint(&mut self, cp: &crate::model::eval::ReplayCheckpoint) {
         for hash in [cp.context_dag_head, cp.env_state_ref, cp.scratchpad_ref].into_iter().flatten() {
             self.merkle.reference_payload(&hash);

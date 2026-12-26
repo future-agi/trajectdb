@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use trajectdb::crypto::aead::{envelope_key_id, KeyRing};
 use trajectdb::engine::{DbConfig, TrajectDb};
-use trajectdb::error::Result;
+use trajectdb::error::{DbError, Result};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::Span;
 use trajectdb::storage::columnar_seg::{ColumnarSegment, ColumnarStore};
@@ -1486,6 +1486,246 @@ fn restore_after_purge_refuses_mounted_segment_with_different_bytes_or_alias_nam
     assert!(
         db.restore_from_tape(&tape).is_err(),
         "mounted segment missing on disk must not be treated as identical"
+    );
+    Ok(())
+}
+
+#[test]
+fn archive_to_tape_reuse_preserves_previously_offloaded_entries() -> Result<()> {
+    // Trigger 1: one span, two ARCHIVE TO TAPE ... OFFLOAD to the same tape -> count(*) == 1.
+    let f = Fixture::new()?;
+    let db = f.open()?;
+    let mut bob = f.spans[1].clone();
+    bob.output_text = "bob offloaded payload".into();
+    db.ingest_span(bob.clone())?;
+
+    let tape = f.root.join("a.ttape");
+    let archive_sql = format!("ARCHIVE TO TAPE '{}' OFFLOAD", tape.display());
+    let restore_sql = format!("RESTORE FROM TAPE '{}'", tape.display());
+
+    db.query(&archive_sql)?;
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+        Some(0)
+    );
+    db.query(&archive_sql)?;
+    db.query(&restore_sql)?;
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+        Some(1),
+        "reusing an existing tape name after offload must preserve the offloaded span"
+    );
+    assert_eq!(
+        db.get_trace_spans_hydrated(&bob.trace_id)?[0].output_text,
+        bob.output_text
+    );
+
+    // Trigger 1 with a second span stored in between -> tape grows and restores count(*) == 2.
+    let f2 = Fixture::new()?;
+    let db2 = f2.open()?;
+    let mut s1 = f2.spans[1].clone();
+    s1.output_text = "first span payload".into();
+    let mut s2 = f2.spans[4].clone();
+    s2.output_text = "second span payload".into();
+    let tape2 = f2.root.join("grow.ttape");
+    let archive2_sql = format!("ARCHIVE TO TAPE '{}' OFFLOAD", tape2.display());
+    let restore2_sql = format!("RESTORE FROM TAPE '{}'", tape2.display());
+
+    db2.ingest_span(s1.clone())?;
+    db2.query(&archive2_sql)?;
+    let size_after_first = fs::metadata(&tape2)?.len();
+
+    db2.ingest_span(s2.clone())?;
+    db2.query(&archive2_sql)?;
+    let size_after_second = fs::metadata(&tape2)?.len();
+    assert!(
+        size_after_second > size_after_first,
+        "reused tape must grow when carrying over an offloaded segment and adding a new one"
+    );
+    assert_eq!(
+        db2.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+        Some(0)
+    );
+    db2.query(&restore2_sql)?;
+    assert_eq!(
+        db2.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+        Some(2),
+        "restoring a reused tape with a second span stored in between must restore both spans"
+    );
+    assert_eq!(
+        db2.get_trace_spans_hydrated(&s1.trace_id)?[0].output_text,
+        s1.output_text
+    );
+    assert_eq!(
+        db2.get_trace_spans_hydrated(&s2.trace_id)?[0].output_text,
+        s2.output_text
+    );
+
+    // Reused tape keeps physical rows erased since the earlier offload, while restore applies
+    // the erasure ledger to hide the erased user and keep surviving spans.
+    let f3 = Fixture::new()?;
+    let db3 = f3.open()?;
+    let mut alice = f3.spans[0].clone();
+    alice.output_text = "alice erased payload".into();
+    let mut bob3 = f3.spans[1].clone();
+    bob3.output_text = "bob kept payload".into();
+    let mut carol3 = f3.spans[4].clone();
+    carol3.output_text = "carol later payload".into();
+    let tape3 = f3.root.join("erased_kept.ttape");
+
+    db3.ingest_spans(vec![alice.clone(), bob3.clone()])?;
+    db3.archive_to_tape(&tape3, None, true)?;
+    db3.delete_user_data("alice")?;
+    db3.vacuum()?;
+
+    db3.ingest_span(carol3.clone())?;
+    // Even without OFFLOAD on the second archive, previously offloaded entries stay on tape.
+    db3.archive_to_tape(&tape3, None, false)?;
+    let (_, raw_entries) = read_and_verify_tape_archive(&tape3)?;
+    let tseg_entries: Vec<_> = raw_entries
+        .iter()
+        .filter(|(n, _)| n.starts_with("segments/") && n.ends_with(".tseg"))
+        .collect();
+    assert_eq!(tseg_entries.len(), 2);
+
+    db3.restore_from_tape(&tape3)?;
+    check_live(&db3, &[bob3.clone(), carol3.clone()])?;
+    assert_eq!(
+        db3.get_trace_spans_hydrated(&bob3.trace_id)?[0].output_text,
+        bob3.output_text
+    );
+    assert_eq!(
+        db3.get_trace_spans_hydrated(&carol3.trace_id)?[0].output_text,
+        carol3.output_text
+    );
+    Ok(())
+}
+
+#[test]
+fn archive_to_tape_damaged_old_tape_returns_corruption_and_leaves_file_unchanged() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.open()?;
+    let mut bob = f.spans[1].clone();
+    bob.output_text = "bob payload".into();
+    db.ingest_span(bob.clone())?;
+
+    let tape = f.root.join("a.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    let valid_bytes = fs::read(&tape)?;
+    assert!(valid_bytes.len() > 24);
+
+    // Changing any single byte in the named old tape — including byte 0 (TTAP magic), a middle
+    // payload byte, and the last byte (footer magic) — must return Corruption and leave the file
+    // byte-for-byte unchanged.
+    for offset in [0usize, 1, valid_bytes.len() / 2, valid_bytes.len() - 1] {
+        let mut damaged = valid_bytes.clone();
+        damaged[offset] ^= 0x01;
+        fs::write(&tape, &damaged)?;
+
+        let err = db
+            .archive_to_tape(&tape, None, true)
+            .expect_err("damaged old tape must fail archive_to_tape");
+        assert!(
+            matches!(err, DbError::Corruption(_)),
+            "expected Corruption for damaged byte at offset {offset}, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&tape)?,
+            damaged,
+            "damaged old tape at offset {offset} must remain byte-for-byte unchanged"
+        );
+    }
+
+    // Restore valid a.ttape. A plain text file at a DIFFERENT path not named by any offloaded
+    // record is NOT damage and is replaced cleanly.
+    fs::write(&tape, &valid_bytes)?;
+    let other_text = f.root.join("other_plain.ttape");
+    fs::write(&other_text, b"plain text file, not a ttape")?;
+    let mut carol = f.spans[4].clone();
+    carol.output_text = "carol payload".into();
+    db.ingest_span(carol.clone())?;
+    db.archive_to_tape(&other_text, None, false)?;
+    let (_, other_entries) = read_and_verify_tape_archive(&other_text)?;
+    assert!(
+        other_entries
+            .iter()
+            .any(|(n, _)| n.starts_with("segments/") && n.ends_with(".tseg")),
+        "plain text file at unrelated path must be replaced with valid tape"
+    );
+
+    // A copied valid tape at another path (starting with TTAP) still carries over offloaded
+    // records matching (name, hash), even though TIER_MANIFEST names a.ttape.
+    let copied = f.root.join("copied.ttape");
+    fs::write(&copied, &valid_bytes)?;
+    db.archive_to_tape(&copied, None, false)?;
+    let (_, copied_entries) = read_and_verify_tape_archive(&copied)?;
+    let copied_tsegs: Vec<_> = copied_entries
+        .iter()
+        .filter(|(n, _)| n.starts_with("segments/") && n.ends_with(".tseg"))
+        .collect();
+    assert_eq!(
+        copied_tsegs.len(),
+        2,
+        "valid TTAP copy at another path must carry over offloaded segment + write live segment"
+    );
+
+    // A damaged TTAP file at another path still fails closed with Corruption while offloaded
+    // records exist, leaving it untouched.
+    let damaged_copy = f.root.join("damaged_copy.ttape");
+    let mut bad_copy = valid_bytes.clone();
+    let mid = bad_copy.len() / 2;
+    bad_copy[mid] ^= 0x01;
+    fs::write(&damaged_copy, &bad_copy)?;
+    let err = db
+        .archive_to_tape(&damaged_copy, None, false)
+        .expect_err("damaged TTAP file must fail while offloaded records exist");
+    assert!(
+        matches!(err, DbError::Corruption(_)),
+        "expected Corruption for damaged TTAP copy, got {err:?}"
+    );
+    assert_eq!(fs::read(&damaged_copy)?, bad_copy);
+
+    Ok(())
+}
+
+#[test]
+fn archive_to_tape_with_nothing_offloaded_replaces_damaged_tape_or_text_file() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.open()?;
+    let mut bob = f.spans[1].clone();
+    bob.output_text = "bob live span".into();
+    db.ingest_span(bob.clone())?;
+
+    // Plain text file replaced when nothing is offloaded.
+    let text_tape = f.root.join("plain.ttape");
+    fs::write(&text_tape, b"not a tape archive")?;
+    db.archive_to_tape(&text_tape, None, false)?;
+    let (_, entries) = read_and_verify_tape_archive(&text_tape)?;
+    assert!(entries
+        .iter()
+        .any(|(n, _)| n.starts_with("segments/") && n.ends_with(".tseg")));
+
+    // Damaged TTAP file (both middle byte and byte 0) replaced when nothing is offloaded.
+    let mut damaged_mid = fs::read(&text_tape)?;
+    let mid = damaged_mid.len() / 2;
+    damaged_mid[mid] ^= 0x01;
+    let damaged_tape = f.root.join("damaged.ttape");
+    fs::write(&damaged_tape, &damaged_mid)?;
+    db.archive_to_tape(&damaged_tape, None, false)?;
+    read_and_verify_tape_archive(&damaged_tape)?;
+
+    let mut damaged_first = fs::read(&damaged_tape)?;
+    damaged_first[0] ^= 0x01;
+    fs::write(&damaged_tape, &damaged_first)?;
+    db.archive_to_tape(&damaged_tape, None, true)?;
+    let (_, replaced_entries) = read_and_verify_tape_archive(&damaged_tape)?;
+    assert!(replaced_entries
+        .iter()
+        .any(|(n, _)| n.starts_with("segments/") && n.ends_with(".tseg")));
+    db.restore_from_tape(&damaged_tape)?;
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+        Some(1)
     );
     Ok(())
 }

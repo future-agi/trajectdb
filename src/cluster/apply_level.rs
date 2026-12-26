@@ -67,6 +67,7 @@
 //! - [`LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`]: treating only written SQL ordinals (`Expr::Ordinal`) as 1-based projection positions in `ORDER BY`/`GROUP BY` and clearing derived-table `ORDER BY` column names when substituted with expressions.
 //! - [`LEVEL_STRICT_ENUM_VALUES`]: leader and coordinator pre-check validation of `Enum8`/`Enum16` values.
 //! - [`LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG`]: rejecting non-UTC timezone arguments on temporal functions and accepting extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`.
+//! - [`LEVEL_TAPE_KEEPS_OLD_ENTRIES`]: preserving previously offloaded segment entries from an existing `.ttape` archive when `ARCHIVE TO TAPE` reuses its path.
 //! - [`LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT`]: 1-based integer `TUPLEELEMENT(Object, Int)` resolution via `_N` struct field names.
 //! - [`LEVEL_UINT64_TRUTHINESS`]: `UInt64` and wide-integer truthiness.
 //! - [`LEVEL_VECTOR_RANK_READS_ROWS`]: skipping local IVF vector indexes during replicated apply for vector-ordered `spans` queries and disabling the `max_query_ms` query time limit for every SQL statement in a replicated entry.
@@ -752,6 +753,13 @@ pub const LEVEL_BOOL_IDENTITY_LITERAL_FOLD: u32 = 3;
 /// (levels 1 and 2, including on scoped worker pool threads), replicated apply keeps `v1.13.2`
 /// behavior and ignores extra timezone arguments.
 pub const LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG: u32 = 3;
+
+/// First level at which `ARCHIVE TO TAPE` preserves previously offloaded segment entries already
+/// present in an existing `.ttape` file at the same destination path, and refuses with
+/// `DbError::Corruption` if that existing tape is damaged when offloaded records exist. Below
+/// level 3 (levels 1 and 2), replicated apply keeps `v1.13.2` overwrite semantics so mixed-version
+/// rolling upgrades stay deterministic across replicas.
+pub const LEVEL_TAPE_KEEPS_OLD_ENTRIES: u32 = 3;
 
 /// First level at which Multi-Raft apply treats non-zero `UInt64` and wide-integer values as
 /// truthy in `json_truthy` and `expr_val_truthy` (including on scoped worker pool threads). Below
@@ -4126,6 +4134,20 @@ mod tests {
         {
             let _level = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
             assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
+        }
+    }
+
+    #[test]
+    fn tape_keeps_old_entries_gate_uses_level_3() {
+        assert_eq!(LEVEL_TAPE_KEEPS_OLD_ENTRIES, 3);
+        assert!(apply_semantics_at_least(LEVEL_TAPE_KEEPS_OLD_ENTRIES));
+        for legacy_lvl in [1u32, LEVEL_TAPE_KEEPS_OLD_ENTRIES - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(LEVEL_TAPE_KEEPS_OLD_ENTRIES));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_TAPE_KEEPS_OLD_ENTRIES);
+            assert!(apply_semantics_at_least(LEVEL_TAPE_KEEPS_OLD_ENTRIES));
         }
     }
 }

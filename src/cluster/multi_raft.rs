@@ -65868,6 +65868,576 @@ mod tests {
         (dir, db, follower)
     }
 
+    #[test]
+    fn tape_archive_level_3_trigger_2_mid_offload_crash_and_corrupt_tape_halt() {
+        use crate::cluster::apply_level::LEVEL_TAPE_KEEPS_OLD_ENTRIES;
+
+        // Trigger 2 at level 3: two flushed span files; crash after removing the first file
+        // (before removing the second and before persisting `applied_index.state`). Reopen DB and
+        // shard group from disk, replay the committed entry, and verify RESTORE FROM TAPE brings
+        // back both spans once.
+        let (dir, db, follower) = apply_level_test_follower("tape_l3_trigger2");
+        let mut s1 = apply_level_test_span("t2_span_1");
+        s1.output_text = "trigger2 payload one".into();
+        let mut s2 = apply_level_test_span("t2_span_2");
+        s2.output_text = "trigger2 payload two".into();
+        db.ingest_span(s1.clone()).unwrap();
+        db.query("FLUSH").unwrap();
+        db.ingest_span(s2.clone()).unwrap();
+        db.query("FLUSH").unwrap();
+
+        let archive_cmd = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: "ARCHIVE TO TAPE 'trigger2.ttape' OFFLOAD".into(),
+            caller_role: None,
+        };
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: archive_cmd.to_log_bytes(LEVEL_TAPE_KEEPS_OLD_ENTRIES),
+            }],
+            leader_commit: 1,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+        assert!(resp.success && should_apply);
+
+        let mut removed = 0usize;
+        let crash_res = crate::engine::with_after_tape_offload_remove_hook_for_test(
+            move |_| {
+                removed += 1;
+                if removed == 1 {
+                    return Err(DbError::Io(std::io::Error::other(
+                        "simulated crash after removing first segment",
+                    )));
+                }
+                Ok(())
+            },
+            || follower.apply_committed(),
+        );
+        assert!(
+            crash_res.is_err(),
+            "simulated crash after removing first segment must fail apply_committed"
+        );
+        assert_eq!(
+            follower.status().unwrap().last_applied,
+            0,
+            "applied_index must not advance before crash"
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(1),
+            "first segment must already be removed while second remains mounted"
+        );
+
+        // Simulate full process restart: drop DB and Raft group, reopen both from disk.
+        drop(follower);
+        drop(db);
+        let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_string());
+        let follower2 = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:2",
+            peers,
+            dir.join("raft"),
+            db2.clone(),
+        ))
+        .unwrap();
+        // Re-commit index 1 as after leader heartbeat following restart.
+        let ae_commit = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            entries: Vec::new(),
+            leader_commit: 1,
+        };
+        let (resp2, should_apply2) = follower2.handle_append_entries_deferred(&ae_commit).unwrap();
+        assert!(resp2.success && should_apply2);
+        follower2
+            .apply_committed()
+            .expect("replay after mid-offload crash must succeed at level 3");
+        assert_eq!(follower2.status().unwrap().last_applied, 1);
+        assert_eq!(
+            db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(0)
+        );
+
+        db2.query("RESTORE FROM TAPE 'trigger2.ttape'").unwrap();
+        assert_eq!(
+            db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(2),
+            "level 3 replay after removing first file must preserve both segments on tape"
+        );
+        assert_eq!(
+            db2.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text,
+            s1.output_text
+        );
+        assert_eq!(
+            db2.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text,
+            s2.output_text
+        );
+
+        // Also verify a damaged existing tape halts Multi-Raft apply at level 3 without
+        // overwriting the tape.
+        db2.query("ARCHIVE TO TAPE 'trigger2.ttape' OFFLOAD").unwrap();
+        let tape_file = dir.join("db/backups/trigger2.ttape");
+        let mut damaged = fs::read(&tape_file).unwrap();
+        damaged[0] ^= 0x01;
+        fs::write(&tape_file, &damaged).unwrap();
+        let ae_corrupt = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            entries: vec![RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "ARCHIVE TO TAPE 'trigger2.ttape' OFFLOAD".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(LEVEL_TAPE_KEEPS_OLD_ENTRIES),
+            }],
+            leader_commit: 2,
+        };
+        let (resp3, should_apply3) = follower2
+            .handle_append_entries_deferred(&ae_corrupt)
+            .unwrap();
+        assert!(resp3.success && should_apply3);
+        let corrupt_err = follower2
+            .apply_committed()
+            .expect_err("damaged named tape must halt level 3 Multi-Raft apply");
+        assert!(
+            matches!(corrupt_err, DbError::Corruption(_)),
+            "expected Corruption halt, got {corrupt_err:?}"
+        );
+        assert_eq!(follower2.status().unwrap().last_applied, 1);
+        assert!(db2.is_multi_raft_apply_halted());
+        assert_eq!(
+            fs::read(&tape_file).unwrap(),
+            damaged,
+            "halted apply must leave damaged tape unchanged"
+        );
+
+        drop(follower2);
+        drop(db2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tape_archive_level_3_span_batch_plus_archive_replayed_twice_across_entry_forms() {
+        use crate::cluster::apply_level::LEVEL_TAPE_KEEPS_OLD_ENTRIES;
+
+        let rewind_to = |peer: &Arc<ShardRaftGroup>, watermark: u64| {
+            persist_applied_index(&peer.persist_dir.join("applied_index.state"), watermark)
+                .unwrap();
+            let mut rt = peer.runtime.lock().unwrap();
+            rt.persisted_applied_index = watermark;
+            rt.node.last_applied = watermark;
+        };
+
+        let make_two_spans = |prefix: &str| -> Vec<Span> {
+            let mut a = apply_level_test_span(&format!("{prefix}_a"));
+            a.output_text = format!("{prefix} payload a");
+            let mut b = apply_level_test_span(&format!("{prefix}_b"));
+            b.output_text = format!("{prefix} payload b");
+            vec![a, b]
+        };
+
+        let check_restored_once = |dir: &Path, db: Arc<TrajectDb>, tape_name: &str, spans: &[Span]| {
+            db.query(&format!("RESTORE FROM TAPE '{tape_name}'")).unwrap();
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(spans.len() as i64),
+                "restoring '{tape_name}' must count each span once"
+            );
+            for sp in spans {
+                assert_eq!(
+                    db.get_trace_spans_hydrated(&sp.trace_id).unwrap()[0].output_text,
+                    sp.output_text
+                );
+            }
+            drop(db);
+            let reopened = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+            assert_eq!(
+                reopened
+                    .query("SELECT count(*) FROM spans")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64(),
+                Some(spans.len() as i64),
+                "deduplicated count for '{tape_name}' must persist across reopen"
+            );
+        };
+
+        // 1. Direct ExecuteDdl: IngestSpanBatch + ARCHIVE TO TAPE in one apply pass, run twice.
+        {
+            let (dir, db, follower) = apply_level_test_follower("tape_l3_pass_direct");
+            let spans = make_two_spans("direct");
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &spans)
+                            .to_log_bytes(LEVEL_TAPE_KEEPS_OLD_ENTRIES),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "ARCHIVE TO TAPE 'direct_pass.ttape' OFFLOAD".into(),
+                            caller_role: None,
+                        }
+                        .to_log_bytes(LEVEL_TAPE_KEEPS_OLD_ENTRIES),
+                    },
+                ],
+                leader_commit: 2,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            let (_, cut) = follower.apply_committed_pass().unwrap();
+            assert!(!cut, "span batch + archive must execute in one pass");
+            assert_eq!(follower.status().unwrap().last_applied, 2);
+
+            rewind_to(&follower, 0);
+            follower.apply_committed().unwrap();
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(0)
+            );
+            drop(follower);
+            check_restored_once(&dir, db, "direct_pass.ttape", &spans);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. EXPLAIN ANALYZE ARCHIVE TO TAPE in one apply pass with span batch, run twice.
+        {
+            let (dir, db, follower) = apply_level_test_follower("tape_l3_pass_explain");
+            let spans = make_two_spans("explain");
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &spans)
+                            .to_log_bytes(LEVEL_TAPE_KEEPS_OLD_ENTRIES),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "EXPLAIN ANALYZE ARCHIVE TO TAPE 'explain_pass.ttape' OFFLOAD"
+                                .into(),
+                            caller_role: None,
+                        }
+                        .to_log_bytes(LEVEL_TAPE_KEEPS_OLD_ENTRIES),
+                    },
+                ],
+                leader_commit: 2,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            let (_, cut) = follower.apply_committed_pass().unwrap();
+            assert!(!cut, "span batch + EXPLAIN ANALYZE archive must execute in one pass");
+
+            rewind_to(&follower, 0);
+            follower.apply_committed().unwrap();
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(0)
+            );
+            drop(follower);
+            check_restored_once(&dir, db, "explain_pass.ttape", &spans);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. PREPARE / EXECUTE: span batch + EXECUTE in one apply pass, run twice.
+        {
+            let (dir, db, follower) = apply_level_test_follower("tape_l3_pass_execute");
+            let spans = make_two_spans("exec");
+            let ae_prep = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: "PREPARE p_archive_tape AS ARCHIVE TO TAPE 'exec_pass.ttape' OFFLOAD"
+                            .into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(LEVEL_TAPE_KEEPS_OLD_ENTRIES),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae_prep).unwrap();
+            assert!(resp.success && should_apply);
+            follower.apply_committed().unwrap();
+
+            let ae_run = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 1,
+                prev_log_term: 1,
+                entries: vec![
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &spans)
+                            .to_log_bytes(LEVEL_TAPE_KEEPS_OLD_ENTRIES),
+                    },
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "EXECUTE p_archive_tape".into(),
+                            caller_role: None,
+                        }
+                        .to_log_bytes(LEVEL_TAPE_KEEPS_OLD_ENTRIES),
+                    },
+                ],
+                leader_commit: 3,
+            };
+            let (resp2, should_apply2) = follower.handle_append_entries_deferred(&ae_run).unwrap();
+            assert!(resp2.success && should_apply2);
+            let (_, cut) = follower.apply_committed_pass().unwrap();
+            assert!(!cut, "span batch + EXECUTE archive must execute in one pass");
+
+            rewind_to(&follower, 1);
+            follower.apply_committed().unwrap();
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(0)
+            );
+            drop(follower);
+            check_restored_once(&dir, db, "exec_pass.ttape", &spans);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 4. Migration (`POST /api/v1/admin/migrations/record`):
+        //    (a) span batch + migration archiving to tape in one pass, crashing after the first
+        //        offload removal (before the migration version is recorded), rewound and replayed;
+        //    (b) migration reusing the same tape name twice.
+        {
+            let (dir, db, follower) = apply_level_test_follower("tape_l3_pass_migration");
+            let spans = make_two_spans("mig");
+            let admin_rp = ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: true,
+                auth_method: "api_key".into(),
+            };
+            let mig_body = r#"{"version":"v_tape_archive_l3","statements":["ARCHIVE TO TAPE 'mig_pass.ttape' OFFLOAD","ARCHIVE TO TAPE 'mig_pass.ttape' OFFLOAD"]}"#;
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &spans)
+                            .to_log_bytes(LEVEL_TAPE_KEEPS_OLD_ENTRIES),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/admin/migrations/record".into(),
+                            query: String::new(),
+                            body_b64: crate::codec::base64::base64_encode(mig_body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: Some(admin_rp),
+                        }
+                        .to_log_bytes(LEVEL_TAPE_KEEPS_OLD_ENTRIES),
+                    },
+                ],
+                leader_commit: 2,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+
+            // First pass crashes right after offloading the flushed segment (before migration
+            // finishes recording its version), then position stays at 0 and the entire pass
+            // (IngestSpanBatch + migration with two ARCHIVE TO TAPE statements) replays cleanly.
+            let mut fired = false;
+            let first_res = crate::engine::with_after_tape_offload_remove_hook_for_test(
+                move |_| {
+                    if !fired {
+                        fired = true;
+                        return Err(DbError::Io(std::io::Error::other(
+                            "simulated mid-migration crash after offload remove",
+                        )));
+                    }
+                    Ok(())
+                },
+                || follower.apply_committed_pass(),
+            );
+            assert!(first_res.is_err());
+            rewind_to(&follower, 0);
+            let (_, cut) = follower.apply_committed_pass().unwrap();
+            assert!(!cut);
+            assert_eq!(follower.status().unwrap().last_applied, 2);
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(0)
+            );
+            drop(follower);
+            check_restored_once(&dir, db, "mig_pass.ttape", &spans);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn tape_archive_levels_1_and_2_keep_v1132_overwrite_semantics() {
+        for level in [1u32, 2u32] {
+            // Case A: two ARCHIVE TO TAPE ... OFFLOAD entries with the same name leave the tape
+            // empty of segments (exact v1.13.2 overwrite behavior).
+            let (dir, db, follower) =
+                apply_level_test_follower(&format!("tape_legacy_reuse_l{level}"));
+            let s1 = apply_level_test_span(&format!("legacy_l{level}_s1"));
+            db.ingest_span(s1).unwrap();
+            db.query("FLUSH").unwrap();
+
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "ARCHIVE TO TAPE 'legacy.ttape' OFFLOAD".into(),
+                            caller_role: None,
+                        }
+                        .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "ARCHIVE TO TAPE 'legacy.ttape' OFFLOAD".into(),
+                            caller_role: None,
+                        }
+                        .to_log_bytes(level),
+                    },
+                ],
+                leader_commit: 2,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            follower.apply_committed().unwrap();
+            db.query("RESTORE FROM TAPE 'legacy.ttape'").unwrap();
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(0),
+                "level {level} must match v1.13.2 overwrite semantics when reusing a tape name"
+            );
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+
+            // Case B: two spans with two ARCHIVE TO TAPE ... OFFLOAD entries to the same name at
+            // level 1 or 2 -> tape holds only the second span, matching v1.13.2.
+            let (dir2, db2, follower2) =
+                apply_level_test_follower(&format!("tape_legacy_two_spans_l{level}"));
+            let sp1 = apply_level_test_span(&format!("legacy2_l{level}_s1"));
+            let sp2 = apply_level_test_span(&format!("legacy2_l{level}_s2"));
+            let ae2 = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, std::slice::from_ref(&sp1))
+                            .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "ARCHIVE TO TAPE 'legacy2.ttape' OFFLOAD".into(),
+                            caller_role: None,
+                        }
+                        .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, std::slice::from_ref(&sp2))
+                            .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 4,
+                        term: 1,
+                        command: MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "ARCHIVE TO TAPE 'legacy2.ttape' OFFLOAD".into(),
+                            caller_role: None,
+                        }
+                        .to_log_bytes(level),
+                    },
+                ],
+                leader_commit: 4,
+            };
+            let (resp2, should_apply2) = follower2.handle_append_entries_deferred(&ae2).unwrap();
+            assert!(resp2.success && should_apply2);
+            follower2.apply_committed().unwrap();
+            db2.query("RESTORE FROM TAPE 'legacy2.ttape'").unwrap();
+            assert_eq!(
+                db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(1),
+                "level {level} must overwrite earlier offloaded segment with only the second span"
+            );
+            assert_eq!(
+                db2.query("SELECT name FROM spans").unwrap().rows[0][0].as_str(),
+                Some(sp2.name.as_str())
+            );
+            drop(follower2);
+            drop(db2);
+            let _ = fs::remove_dir_all(&dir2);
+        }
+    }
+
     /// An entry stamped with an apply level above this build's maximum halts apply before it:
     /// neither it nor any later entry is applied, the applied index stays put, and the halt
     /// shows in the shard status and in `/readyz`.
@@ -96043,4 +96613,5 @@ mod routed_replication_tests {
         drop(follower_db);
         let _ = fs::remove_dir_all(&dir);
     }
+
 }
