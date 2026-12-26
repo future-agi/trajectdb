@@ -6962,6 +6962,8 @@ impl TrajectDb {
         let mut replayed_ivf_excluded_traces: HashSet<TraceId> = HashSet::new();
         let mut replayed_ivf_excluded_id_lsns: HashMap<[u8; 24], u64> = HashMap::new();
         let mut replayed_ivf_excluded_trace_lsns: HashMap<TraceId, u64> = HashMap::new();
+        let mut replayed_voice_turn_keys: Vec<String> = Vec::new();
+        let mut seen_replayed_voice_turn_keys: HashSet<String> = HashSet::new();
 
         // An independently flushed Eval SST can be ahead of the replay cursor.
         // Record the latest WAL LSN of each post-purge Eval LSM write so replay uses
@@ -8028,53 +8030,12 @@ impl TrajectDb {
                 }
                 WalRecordType::VoiceTurn => {
                     let vt = VoiceTurn::decode_bin(&entry.payload)?;
+                    let lsm_key = (!config.disable_inmem_secondary_indexes).then(|| vt.lsm_key());
                     eval_lsm.put_voice_turn_raw(&vt, entry.payload)?;
-                    if !config.disable_inmem_secondary_indexes {
-                        let sid = vt
-                            .span_id
-                            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
-                        let txt = vt.searchable_text();
-                        if !txt.trim().is_empty() && !fulltext.has_scoped_document("", vt.trace_id, sid) {
-                            let mut jpaths = Vec::new();
-                            for (k, v) in vt.attributes.iter().take(32) {
-                                v.flatten_paths(k, &mut jpaths);
-                            }
-                            fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
-                            indexes_dirty = true;
-                        }
-                        let insert_res = vt.embedding.as_deref().map_or(
-                            MultimodalVectorInsert::Skipped,
-                            |emb| {
-                                insert_multimodal_vector_for_dim(
-                                    vt.trace_id,
-                                    sid,
-                                    emb,
-                                    vt.span_id.is_none(),
-                                    &mut vector,
-                                    &mut vector_partitions,
-                                    &mut vector_partition_dims,
-                                    config.compression_profile,
-                                )
-                            },
-                        );
-                        if insert_res == MultimodalVectorInsert::Inserted {
-                            if vt.span_id.is_some()
-                                && voice_turn_uses_primary_vector_slot(&vt, vector.dim())
-                            {
-                                linked_vector_ids.insert((vt.trace_id, sid));
-                            }
-                            indexes_dirty = true;
-                        } else if insert_res == MultimodalVectorInsert::Skipped
-                            && config.auto_sketch_embeddings
-                            && !txt.trim().is_empty()
-                        {
-                            let emb = embed_text_sketch(&txt, vector.dim());
-                            vector.insert(vt.trace_id, sid, &emb);
-                            if vt.span_id.is_some() {
-                                linked_vector_ids.insert((vt.trace_id, sid));
-                            }
-                            indexes_dirty = true;
-                        }
+                    if let Some(key) = lsm_key
+                        && seen_replayed_voice_turn_keys.insert(key.clone())
+                    {
+                        replayed_voice_turn_keys.push(key);
                     }
                 }
                 WalRecordType::MediaTrack => {
@@ -8103,6 +8064,61 @@ impl TrajectDb {
                     }
                 }
                 WalRecordType::FlushMarker => {}
+            }
+        }
+        for key in replayed_voice_turn_keys {
+            let vt = match eval_lsm.get_voice_turn(&key) {
+                Ok(Some(vt)) => vt,
+                Ok(None) => continue,
+                Err(_) => {
+                    fulltext_complete = false;
+                    continue;
+                }
+            };
+            let sid = vt
+                .span_id
+                .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+            let txt = vt.searchable_text();
+            if !txt.trim().is_empty() && !fulltext.has_scoped_document("", vt.trace_id, sid) {
+                let mut jpaths = Vec::new();
+                for (k, v) in vt.attributes.iter().take(32) {
+                    v.flatten_paths(k, &mut jpaths);
+                }
+                fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
+                indexes_dirty = true;
+            }
+            let insert_res = vt.embedding.as_deref().map_or(
+                MultimodalVectorInsert::Skipped,
+                |emb| {
+                    insert_multimodal_vector_for_dim(
+                        vt.trace_id,
+                        sid,
+                        emb,
+                        vt.span_id.is_none(),
+                        &mut vector,
+                        &mut vector_partitions,
+                        &mut vector_partition_dims,
+                        config.compression_profile,
+                    )
+                },
+            );
+            if insert_res == MultimodalVectorInsert::Inserted {
+                if vt.span_id.is_some()
+                    && voice_turn_uses_primary_vector_slot(&vt, vector.dim())
+                {
+                    linked_vector_ids.insert((vt.trace_id, sid));
+                }
+                indexes_dirty = true;
+            } else if insert_res == MultimodalVectorInsert::Skipped
+                && config.auto_sketch_embeddings
+                && !txt.trim().is_empty()
+            {
+                let emb = embed_text_sketch(&txt, vector.dim());
+                vector.insert(vt.trace_id, sid, &emb);
+                if vt.span_id.is_some() {
+                    linked_vector_ids.insert((vt.trace_id, sid));
+                }
+                indexes_dirty = true;
             }
         }
         if tape_purges_dirty {
