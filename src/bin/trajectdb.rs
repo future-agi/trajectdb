@@ -561,9 +561,10 @@ fn open_local_sql(parsed: &ParsedArgs, data_dir: &Path) -> Result<TrajectDb> {
     cfg.wal_sync_mode = trajectdb::storage::wal::SyncMode::Always;
     let db = TrajectDb::open(cfg)?;
     // Statements run here (including migration files) on one node only. On a Multi-Raft
-    // replica's directory, custom-table compaction therefore merges and sorts segments without
-    // applying TTL, dropping delete rows, or merging rows of non-`ReplacingMergeTree` merge
-    // engines, so this node keeps the rows its peers keep.
+    // replica's directory, custom-table compaction therefore compacts layout only (no TTL, delete
+    // rows kept) and leaves `SummingMergeTree`, `CollapsingMergeTree`, and
+    // `VersionedCollapsingMergeTree` untouched, so this node keeps the same row order and files as
+    // its peers.
     if data_dir_is_multi_raft_member(data_dir) {
         db.custom_tables().set_multi_raft_member(true);
         db.dictionaries().set_multi_raft_member(true);
@@ -578,9 +579,10 @@ fn data_dir_is_multi_raft_member(data_dir: &Path) -> bool {
 }
 
 /// Compact one custom table from an offline CLI command. On a Multi-Raft replica's directory
-/// the compaction is layout-only: TTL, delete-row cleanup, and non-`ReplacingMergeTree` row
-/// merges are applied only through the Raft log, so this node does not remove or merge rows the
-/// other replicas keep.
+/// (with `set_multi_raft_member(true)` set by `cmd_compact`), compaction is layout-only for
+/// `MergeTree`, `AggregatingMergeTree`, and `ReplacingMergeTree`, and leaves `SummingMergeTree`,
+/// `CollapsingMergeTree`, and `VersionedCollapsingMergeTree` untouched (`merge_left_to_log: true`)
+/// so only replicated compactions through the Raft log rewrite those tables.
 fn compact_custom_table_offline(
     db: &TrajectDb,
     table: &str,
@@ -594,6 +596,28 @@ fn compact_custom_table_offline(
     } else {
         db.custom_tables().compact_table(table)
     }
+}
+
+fn compact_merge_left_to_log_message(table: &str) -> String {
+    format!(
+        "nothing was changed on this replica; run OPTIMIZE TABLE {table} (without FINAL) through the coordinator. It runs on every replica, needs free space for a second copy of the table and applies the table TTL. If this directory no longer belongs to a shard group, start it as a single server and run OPTIMIZE there."
+    )
+}
+
+fn format_compact_url_merge_left_to_log(
+    resp: &str,
+    requested_table: Option<&str>,
+) -> Option<String> {
+    let v = trajectdb::codec::json::parse(resp).ok()?;
+    if v.get("merge_left_to_log").and_then(|x| x.as_bool()) != Some(true) {
+        return None;
+    }
+    let table = v
+        .get("table")
+        .and_then(|x| x.as_str())
+        .or(requested_table)
+        .unwrap_or("");
+    Some(compact_merge_left_to_log_message(table))
 }
 
 fn is_loopback_bind(addr: &str) -> bool {
@@ -10099,7 +10123,11 @@ fn cmd_compact(args: &[String]) -> Result<()> {
                 "compact failed with HTTP {status}: {resp}"
             )));
         }
-        println!("Compacted cleanly: {resp}");
+        if let Some(msg) = format_compact_url_merge_left_to_log(&resp, table_opt.as_deref()) {
+            println!("{msg}");
+        } else {
+            println!("Compacted cleanly: {resp}");
+        }
         Ok(())
     } else if tenant_part {
         // Support both single-node `--data-dir` and sharded parent dirs containing `shard_0`, `shard_1`, ...
@@ -10227,11 +10255,15 @@ fn cmd_compact(args: &[String]) -> Result<()> {
             && !tbl.eq_ignore_ascii_case("spans")
         {
             let rep = compact_custom_table_offline(&db, &tbl, multi_raft_member)?;
-            println!("Compacted custom table '{tbl}': {rep:?}");
-            if rep.ttl_skipped {
-                println!(
-                    "TTL not applied: this directory belongs to a Multi-Raft replica, so TTL runs only through the Raft log (OPTIMIZE TABLE, VACUUM or SYSTEM COMPACT sent to the cluster)."
-                );
+            if rep.merge_left_to_log {
+                println!("{}", compact_merge_left_to_log_message(&rep.table));
+            } else {
+                println!("Compacted custom table '{tbl}': {rep:?}");
+                if rep.ttl_skipped {
+                    println!(
+                        "TTL not applied: this directory belongs to a Multi-Raft replica, so TTL runs only through the Raft log (OPTIMIZE TABLE, VACUUM or SYSTEM COMPACT sent to the cluster)."
+                    );
+                }
             }
             return Ok(());
         }
@@ -13153,7 +13185,7 @@ mod tests {
 
     #[test]
     fn offline_compaction_on_a_multi_raft_replica_dir_keeps_collapsing_rows_unmerged() -> Result<()> {
-        let run = |member: bool| -> Result<(usize, usize, usize)> {
+        let run = |member: bool| -> Result<(usize, bool, usize, usize)> {
             let dir = env::temp_dir().join(format!(
                 "offline_compact_cmt_{}",
                 SpanId::new_random().to_hex()
@@ -13163,36 +13195,70 @@ mod tests {
             }
             let create = "CREATE TABLE cmt (id Int64, sign Int8) ENGINE = CollapsingMergeTree(sign) ORDER BY id";
             // `trajectdb compact --data-dir <dir> --table cmt`.
-            let cli_stored = {
+            let (cli_stored, cli_left_to_log) = {
                 let db = TrajectDb::open_path(&dir)?;
                 db.query(create)?;
                 db.query("INSERT INTO cmt VALUES (1, 1)")?;
                 db.query("INSERT INTO cmt VALUES (1, 1)")?;
-                compact_custom_table_offline(&db, "cmt", data_dir_is_multi_raft_member(&dir))?;
-                db.custom_tables().scan_rows("cmt", false)?.len()
+                let is_member = data_dir_is_multi_raft_member(&dir);
+                if is_member {
+                    db.custom_tables().set_multi_raft_member(true);
+                    db.dictionaries().set_multi_raft_member(true);
+                }
+                let rep = compact_custom_table_offline(&db, "cmt", is_member)?;
+                (
+                    db.custom_tables().scan_rows("cmt", false)?.len(),
+                    rep.merge_left_to_log,
+                )
             };
             // `trajectdb query` / `trajectdb migrate --data-dir <dir>` running `OPTIMIZE TABLE`.
             let (sql_stored, final_after_neg) = {
                 let parsed = ParsedArgs::parse(&[], &[], &[])?;
                 let db = open_local_sql(&parsed, &dir)?;
-                db.query("OPTIMIZE TABLE cmt FINAL")?;
+                let res = db.query("OPTIMIZE TABLE cmt FINAL")?;
+                let extra_flag = res
+                    .extra_json
+                    .as_ref()
+                    .and_then(|v| v.get("merge_left_to_log"))
+                    .and_then(|v| v.as_bool());
+                assert_eq!(
+                    extra_flag,
+                    member.then_some(true),
+                    "SQL extra_json must include merge_left_to_log: true only when skipped on a replica"
+                );
                 let stored = db.custom_tables().scan_rows("cmt", false)?.len();
                 db.query("INSERT INTO cmt VALUES (1, -1)")?;
                 let final_rows = db.query("SELECT id FROM cmt FINAL")?.rows.len();
                 (stored, final_rows)
             };
             let _ = fs::remove_dir_all(&dir);
-            Ok((cli_stored, sql_stored, final_after_neg))
+            Ok((cli_stored, cli_left_to_log, sql_stored, final_after_neg))
         };
         assert_eq!(
             run(true)?,
-            (2, 2, 1),
-            "replica dir: local offline compaction keeps both +1 rows so +1,+1,-1 stays visible under FINAL"
+            (2, true, 2, 1),
+            "replica dir: local offline compaction leaves table untouched so +1,+1,-1 stays visible under FINAL"
         );
         assert_eq!(
             run(false)?,
-            (1, 1, 0),
+            (1, false, 1, 0),
             "plain standalone dir: compaction merges +1,+1 into one +1 row"
+        );
+        let expected_msg = "nothing was changed on this replica; run OPTIMIZE TABLE cmt (without FINAL) through the coordinator. It runs on every replica, needs free space for a second copy of the table and applies the table TTL. If this directory no longer belongs to a shard group, start it as a single server and run OPTIMIZE there.";
+        assert_eq!(compact_merge_left_to_log_message("cmt"), expected_msg);
+        assert_eq!(
+            format_compact_url_merge_left_to_log(
+                r#"{"merge_left_to_log":true,"status":"compacted","table":"cmt","ttl_skipped":false}"#,
+                Some("cmt"),
+            ),
+            Some(expected_msg.to_string())
+        );
+        assert_eq!(
+            format_compact_url_merge_left_to_log(
+                r#"{"status":"compacted","table":"cmt","ttl_skipped":false}"#,
+                Some("cmt"),
+            ),
+            None
         );
         Ok(())
     }

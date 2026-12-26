@@ -885,6 +885,193 @@ fn spawn_three_node_shard_with_router(
     (dir, nodes, dbs, router)
 }
 
+/// Three real Multi-Raft servers: run `POST /api/v1/admin/compact` on one replica only for
+/// `SummingMergeTree`, `CollapsingMergeTree`, and `VersionedCollapsingMergeTree`, then replicate
+/// subsequent writes, `ALTER TABLE ... DELETE`, `ALTER TABLE ... UPDATE`, and `OPTIMIZE TABLE`
+/// through the Raft log and verify all three servers hold identical rows.
+#[test]
+fn test_three_server_local_compact_preserves_summing_and_collapsing_convergence() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_shard_with_router("local_compact_three_servers");
+    for db in &dbs {
+        db.set_multi_raft_replica_guard(true);
+    }
+
+    let srv0 = trajectdb::server::http::spawn_server((*dbs[0]).clone(), "127.0.0.1:0", 2)
+        .expect("spawn replica 0 HTTP server");
+    let http_addr = srv0.addr.clone();
+
+    let propose = |sql: &str| {
+        let receipt = router
+            .propose_ddl_quorum(0, sql.to_string(), None, Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("propose `{sql}` failed: {e}"));
+        wait_all_replicas_applied(&nodes, receipt.index, Duration::from_secs(10));
+    };
+
+    let post_admin_compact = |table: &str| -> (u16, JsonValue) {
+        let body = format!(r#"{{"table":"{table}"}}"#);
+        let mut stream = TcpStream::connect(&http_addr).expect("connect replica 0 HTTP");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set read timeout");
+        let req = format!(
+            "POST /api/v1/admin/compact HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).expect("write compact req");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read compact resp");
+        let (head, resp_body) = raw
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("malformed HTTP response: {raw}"));
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("missing HTTP status in: {head}"));
+        let parsed = trajectdb::codec::json::parse(resp_body.trim())
+            .unwrap_or_else(|e| panic!("invalid JSON body `{resp_body}`: {e}"));
+        (status, parsed)
+    };
+
+    // 1. Create SummingMergeTree (partitioned by month), CollapsingMergeTree, and
+    //    VersionedCollapsingMergeTree through the Raft log.
+    propose(
+        "CREATE TABLE smt_part (k Int64, ts String, v Int64) ENGINE = SummingMergeTree(v) PARTITION BY toYYYYMM(ts) ORDER BY k",
+    );
+    propose(
+        "CREATE TABLE cmt (id Int64, val Int64, sign Int8) ENGINE = CollapsingMergeTree(sign) ORDER BY id",
+    );
+    propose(
+        "CREATE TABLE vcmt (id Int64, ver UInt64, val Int64, sign Int8) ENGINE = VersionedCollapsingMergeTree(sign, ver) ORDER BY id",
+    );
+
+    // 2. Seed rows through the Raft log (flush `smt_part` at the exact same points on all 3).
+    propose("INSERT INTO smt_part VALUES (1, '2026-02-10', 5)");
+    for db in &dbs {
+        db.custom_tables().flush_table("smt_part").unwrap();
+    }
+    propose("INSERT INTO smt_part VALUES (1, '2026-01-05', 5)");
+    for db in &dbs {
+        db.custom_tables().flush_table("smt_part").unwrap();
+    }
+    propose("INSERT INTO smt_part VALUES (2, '2026-02-15', 10), (2, '2026-02-16', 20)");
+
+    propose("INSERT INTO cmt VALUES (1, 10, 1)");
+    propose("INSERT INTO cmt VALUES (1, 20, 1)");
+    propose("INSERT INTO cmt VALUES (2, 30, 1)");
+
+    propose("INSERT INTO vcmt VALUES (1, 1, 10, 1)");
+    propose("INSERT INTO vcmt VALUES (1, 1, 20, 1)");
+    propose("INSERT INTO vcmt VALUES (2, 1, 30, 1)");
+
+    // 3. Compact on server 0 ONLY via POST /api/v1/admin/compact.
+    for tbl in ["smt_part", "cmt", "vcmt"] {
+        let (status, body) = post_admin_compact(tbl);
+        assert_eq!(status, 200, "admin compact for {tbl} must return 200: {body:?}");
+        assert_eq!(
+            body.get("status"),
+            Some(&JsonValue::String("compacted".into())),
+            "admin compact for {tbl} status must stay compacted"
+        );
+        assert_eq!(
+            body.get("merge_left_to_log"),
+            Some(&JsonValue::Bool(true)),
+            "admin compact on replica 0 for {tbl} must report merge_left_to_log: true"
+        );
+    }
+
+    // Verify FINAL on smt_part right after local compact on replica 0 still matches all peers
+    // (February kept from first-inserted row on all 3 servers, including replica 0).
+    let pre_mut_expected = vec![
+        vec![
+            JsonValue::Int(1),
+            JsonValue::String("2026-02-10".into()),
+            JsonValue::Int(10),
+        ],
+        vec![
+            JsonValue::Int(2),
+            JsonValue::String("2026-02-15".into()),
+            JsonValue::Int(30),
+        ],
+    ];
+    for (i, db) in dbs.iter().enumerate() {
+        let got = db
+            .query("SELECT k, ts, v FROM smt_part FINAL ORDER BY k")
+            .unwrap()
+            .rows;
+        assert_eq!(got, pre_mut_expected, "replica {i} smt_part FINAL right after local compact");
+    }
+
+    // 4. Replicate cancelling rows, ALTER DELETE, ALTER UPDATE, and OPTIMIZE TABLE through the log.
+    propose("INSERT INTO cmt VALUES (1, 10, -1)");
+    propose("INSERT INTO vcmt VALUES (1, 1, 10, -1)");
+
+    propose("ALTER TABLE smt_part DELETE WHERE k = 2 AND v = 10");
+    propose("ALTER TABLE cmt DELETE WHERE id = 2");
+    propose("ALTER TABLE vcmt DELETE WHERE id = 2");
+
+    propose("ALTER TABLE smt_part UPDATE v = 7 WHERE k = 1 AND ts = '2026-01-05'");
+    propose("ALTER TABLE cmt UPDATE val = 99 WHERE id = 1 AND val = 20");
+    propose("ALTER TABLE vcmt UPDATE val = 99 WHERE id = 1 AND val = 20");
+
+    propose("OPTIMIZE TABLE smt_part");
+    propose("OPTIMIZE TABLE cmt");
+    propose("OPTIMIZE TABLE vcmt");
+
+    // 5. All three servers must hold the exact same raw and FINAL rows.
+    let queries = [
+        ("SELECT k, ts, v FROM smt_part ORDER BY k, ts, v", true),
+        ("SELECT k, ts, v FROM smt_part FINAL ORDER BY k, ts, v", true),
+        ("SELECT id, val, sign FROM cmt ORDER BY id, val, sign", false),
+        ("SELECT id, val, sign FROM cmt FINAL ORDER BY id, val, sign", false),
+        ("SELECT id, ver, val, sign FROM vcmt ORDER BY id, ver, val, sign", false),
+        ("SELECT id, ver, val, sign FROM vcmt FINAL ORDER BY id, ver, val, sign", false),
+    ];
+
+    for (sql, is_smt) in queries {
+        let r0 = dbs[0].query(sql).unwrap().rows;
+        let r1 = dbs[1].query(sql).unwrap().rows;
+        let r2 = dbs[2].query(sql).unwrap().rows;
+        assert_eq!(r0, r1, "replica 0 vs 1 mismatch for `{sql}`");
+        assert_eq!(r0, r2, "replica 0 vs 2 mismatch for `{sql}`");
+        if is_smt {
+            assert_eq!(
+                r0,
+                vec![
+                    vec![
+                        JsonValue::Int(1),
+                        JsonValue::String("2026-01-05".into()),
+                        JsonValue::Int(12),
+                    ],
+                    vec![
+                        JsonValue::Int(2),
+                        JsonValue::String("2026-02-16".into()),
+                        JsonValue::Int(20),
+                    ],
+                ],
+                "unexpected smt_part rows for `{sql}`"
+            );
+        } else {
+            assert_eq!(r0.len(), 1, "expected 1 surviving row for `{sql}`, got {r0:?}");
+        }
+    }
+
+    drop(srv0);
+    for n in &nodes {
+        n.stop();
+    }
+    drop(router);
+    drop(nodes);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_unsupported_builtin_sql_mutation_rejected_before_log_without_halting_replicas() {
     let (dir, nodes, dbs, router) =

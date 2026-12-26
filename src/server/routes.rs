@@ -18400,10 +18400,10 @@ fn handle_admin_compact(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
     if let Some(table) = table_opt
         && !table.eq_ignore_ascii_case("spans")
     {
-        // On a Multi-Raft replica this request runs on one node only, so it must not remove or
-        // merge rows the other replicas keep: it compacts the layout, leaves TTL to compactions
-        // applied through the Raft log (`OPTIMIZE TABLE`, `VACUUM`, `SYSTEM COMPACT`), and keeps
-        // rows unmerged for non-`ReplacingMergeTree` merge engines.
+        // On a Multi-Raft replica this request runs on one node only, so it must not remove rows
+        // or rewrite `SummingMergeTree` / `CollapsingMergeTree` / `VersionedCollapsingMergeTree`
+        // files: it compacts layout only (no TTL) for other engines and leaves those three engines
+        // untouched (`merge_left_to_log: true`) for compactions applied through the Raft log.
         let opts = if db.is_multi_raft_replica_guard()
             && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
         {
@@ -18417,6 +18417,9 @@ fn handle_admin_compact(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
                 m.insert("status".into(), JsonValue::String("compacted".into()));
                 m.insert("table".into(), JsonValue::String(table));
                 m.insert("ttl_skipped".into(), JsonValue::Bool(report.ttl_skipped));
+                if report.merge_left_to_log {
+                    m.insert("merge_left_to_log".into(), JsonValue::Bool(true));
+                }
                 m.insert("details".into(), JsonValue::String(format!("{report:?}")));
                 HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
             }
@@ -36432,6 +36435,7 @@ mod admin_compact_tests {
         assert_eq!(resp.status, 200);
         let body = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
         assert_eq!(body.get("ttl_skipped"), Some(&JsonValue::Bool(true)));
+        assert_eq!(body.get("merge_left_to_log"), None);
         assert_eq!(count(&db), 2, "a node-local compaction on a replica must not apply TTL");
 
         db.set_multi_raft_replica_guard(false);
@@ -36439,6 +36443,7 @@ mod admin_compact_tests {
         assert_eq!(resp.status, 200);
         let body = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
         assert_eq!(body.get("ttl_skipped"), Some(&JsonValue::Bool(false)));
+        assert_eq!(body.get("merge_left_to_log"), None);
         assert_eq!(count(&db), 1, "a standalone node applies TTL");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -36469,8 +36474,14 @@ mod admin_compact_tests {
         db_a.set_multi_raft_replica_guard(true);
         let resp_c = handle_admin_compact(&db_a, &compact_request("cmt"));
         assert_eq!(resp_c.status, 200);
+        let body_c = json::parse(std::str::from_utf8(&resp_c.body).unwrap()).unwrap();
+        assert_eq!(body_c.get("status"), Some(&JsonValue::String("compacted".into())));
+        assert_eq!(body_c.get("merge_left_to_log"), Some(&JsonValue::Bool(true)));
         let resp_s = handle_admin_compact(&db_a, &compact_request("smt"));
         assert_eq!(resp_s.status, 200);
+        let body_s = json::parse(std::str::from_utf8(&resp_s.body).unwrap()).unwrap();
+        assert_eq!(body_s.get("status"), Some(&JsonValue::String("compacted".into())));
+        assert_eq!(body_s.get("merge_left_to_log"), Some(&JsonValue::Bool(true)));
         db_a.set_multi_raft_replica_guard(false);
 
         assert_eq!(db_a.custom_tables().scan_rows("cmt", false).unwrap().len(), 2);
@@ -36492,9 +36503,12 @@ mod admin_compact_tests {
         assert_eq!(s_a, vec![vec![JsonValue::Int(1), JsonValue::Int(20)]]);
         assert_eq!(s_a, s_b);
 
-        // Standalone node (guard off) still merges CollapsingMergeTree rows.
+        // Standalone node (guard off) still merges CollapsingMergeTree rows and omits merge_left_to_log.
         let resp_standalone = handle_admin_compact(&db_a, &compact_request("cmt"));
         assert_eq!(resp_standalone.status, 200);
+        let body_standalone =
+            json::parse(std::str::from_utf8(&resp_standalone.body).unwrap()).unwrap();
+        assert_eq!(body_standalone.get("merge_left_to_log"), None);
         assert_eq!(db_a.custom_tables().scan_rows("cmt", false).unwrap().len(), 1);
 
         drop(db_a);

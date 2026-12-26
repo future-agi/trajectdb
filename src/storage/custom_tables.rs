@@ -13751,6 +13751,11 @@ pub struct CustomTableCompactionReport {
     pub ttl_expired: usize,
     /// `true` when the table has a TTL that this compaction did not apply.
     pub ttl_skipped: bool,
+    /// `true` when a node-local compaction on a Multi-Raft replica left the table untouched
+    /// because its engine (`SummingMergeTree`, `CollapsingMergeTree`, or
+    /// `VersionedCollapsingMergeTree`) must compact through the Raft log so replicas keep the
+    /// same row order and files.
+    pub merge_left_to_log: bool,
 }
 
 impl CustomTableCompactionReport {
@@ -13765,12 +13770,12 @@ impl CustomTableCompactionReport {
             delete_rows_kept: 0,
             ttl_expired: 0,
             ttl_skipped: false,
+            merge_left_to_log: false,
         }
     }
 }
 
-/// How a custom-table compaction treats TTL, `ReplacingMergeTree` delete rows, and engine row
-/// merges.
+/// How a custom-table compaction treats TTL and `ReplacingMergeTree` delete rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionOptions {
     /// Unix-nanosecond time at which TTL rules are evaluated; `None` skips TTL.
@@ -13778,12 +13783,6 @@ pub struct CompactionOptions {
     /// Keep the winning delete row of each `ReplacingMergeTree` key, as ClickHouse does on
     /// every merge, so a lower-version row that arrives later stays hidden.
     pub keep_delete_rows: bool,
-    /// Keep rows unmerged for non-`ReplacingMergeTree` merge engines (`SummingMergeTree`,
-    /// `CollapsingMergeTree`, `VersionedCollapsingMergeTree`) and leave the table unmarked as
-    /// deduplicated so `FINAL` reads continue to resolve them. Used by node-local layout-only
-    /// compactions on Multi-Raft replicas so replicas keep identical stored rows across later
-    /// writes, `FINAL` reads, `UPDATE`, and `DELETE`.
-    pub skip_engine_row_merge: bool,
 }
 
 impl CompactionOptions {
@@ -13802,7 +13801,6 @@ impl CompactionOptions {
             return Self {
                 ttl_cutoff_ns: (cutoff > 0).then(|| i64::try_from(cutoff).unwrap_or(i64::MAX)),
                 keep_delete_rows: !cleanup,
-                skip_engine_row_merge: false,
             };
         }
         if crate::cluster::multi_raft::current_raft_apply_entry().is_some() {
@@ -13812,24 +13810,20 @@ impl CompactionOptions {
             return Self {
                 ttl_cutoff_ns: Some(cutoff),
                 keep_delete_rows: false,
-                skip_engine_row_merge: false,
             };
         }
         Self {
             ttl_cutoff_ns: Some(local_ttl_now_ns()),
             keep_delete_rows: !cleanup,
-            skip_engine_row_merge: false,
         }
     }
 
     /// Layout-only compaction for node-local callers on a Multi-Raft replica: merge and sort
-    /// segments, keep delete rows, leave TTL to compactions applied through the Raft log, and
-    /// keep rows unmerged for non-`ReplacingMergeTree` merge engines.
+    /// segments, keep delete rows, and leave TTL to compactions applied through the Raft log.
     pub fn layout_only() -> Self {
         Self {
             ttl_cutoff_ns: None,
             keep_delete_rows: true,
-            skip_engine_row_merge: true,
         }
     }
 }
@@ -36691,9 +36685,10 @@ impl CustomTableStore {
     /// Mark this store as a Multi-Raft replica's (set together with the engine's replica write
     /// guard, and by offline CLI commands opened on a directory that holds `multi_raft/`).
     /// While set, a compaction that runs outside a Raft log entry is layout-only
-    /// ([`CompactionOptions::layout_only`]): it applies no TTL, keeps delete rows, and keeps rows
-    /// unmerged for non-`ReplacingMergeTree` merge engines, since only compactions applied
-    /// through the log remove or merge the same rows on every replica.
+    /// ([`CompactionOptions::layout_only`]) for `MergeTree`, `AggregatingMergeTree`, and
+    /// `ReplacingMergeTree`, and leaves `SummingMergeTree`, `CollapsingMergeTree`, and
+    /// `VersionedCollapsingMergeTree` untouched (`merge_left_to_log: true`), since only
+    /// compactions applied through the log run the same rewrite on every replica.
     pub fn set_multi_raft_member(&self, enabled: bool) {
         self.multi_raft_member
             .store(enabled, std::sync::atomic::Ordering::Release);
@@ -36916,8 +36911,10 @@ impl CustomTableStore {
     /// entry after a restart cannot expire or collapse rows written by later entries.
     ///
     /// On a store marked with [`Self::set_multi_raft_member`], a call outside a Raft log entry
-    /// runs as [`CompactionOptions::layout_only`] whatever `opts` asks for. Calls inside an
-    /// entry are unaffected, so apply stays the same on every replica.
+    /// runs as [`CompactionOptions::layout_only`] whatever `opts` asks for, and leaves
+    /// `SummingMergeTree`, `CollapsingMergeTree`, and `VersionedCollapsingMergeTree` untouched
+    /// (`merge_left_to_log: true`). Calls inside an entry are unaffected, so apply stays the same
+    /// on every replica.
     pub fn compact_table_with(
         &self,
         table: &str,
@@ -36933,14 +36930,32 @@ impl CustomTableStore {
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<CustomTableCompactionReport> {
         let _v2_guard = self.enter_compact_v2_write_guard();
-        let opts = if self.is_multi_raft_member()
-            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
-        {
+        let node_local = self.is_multi_raft_member()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none();
+        let opts = if node_local {
             CompactionOptions::layout_only()
         } else {
             opts
         };
         let lease = self.tables.lease(table, false)?;
+        if node_local {
+            let state = lease.current()?;
+            if matches!(
+                state.schema.engine,
+                CustomTableEngine::SummingMergeTree { .. }
+                    | CustomTableEngine::CollapsingMergeTree { .. }
+                    | CustomTableEngine::VersionedCollapsingMergeTree { .. }
+            ) {
+                return Ok(CustomTableCompactionReport {
+                    ttl_skipped: state.schema.ttl.is_some(),
+                    merge_left_to_log: true,
+                    ..CustomTableCompactionReport::unchanged(
+                        state.schema.name.clone(),
+                        state.total_row_count(),
+                    )
+                });
+            }
+        }
         let _publish_guard = self
             .publish_gate
             .read()
@@ -37235,14 +37250,8 @@ impl CustomTableStore {
             }
             _ => None,
         };
-        let skip_row_merge = opts.skip_engine_row_merge
-            && state.schema.engine.has_final_merge_semantics()
-            && !matches!(
-                state.schema.engine,
-                CustomTableEngine::ReplacingMergeTree { .. }
-            );
         let (mut compacted, engine_dropped, mut delete_rows_kept) =
-            if state.schema.engine.has_final_merge_semantics() && !skip_row_merge {
+            if state.schema.engine.has_final_merge_semantics() {
                 crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                     legacy_coercion,
                     || {
@@ -37302,10 +37311,9 @@ impl CustomTableStore {
         check_shutdown()?;
         let rows_after = compacted.len();
 
-        // Kept delete rows or skipped engine row merges must still be resolved by `FINAL` reads,
-        // so the output is marked deduplicated only when rows were merged and no delete rows
-        // remain (`clean_deduped` lets readers skip resolution).
-        let mark_clean = delete_rows_kept == 0 && !skip_row_merge;
+        // Kept delete rows must still be resolved by `FINAL` reads, so the output is marked
+        // deduplicated only when it holds none (`clean_deduped` lets readers skip resolution).
+        let mark_clean = delete_rows_kept == 0;
         let mark_clean_l2 = mark_clean && !legacy_coercion;
         self.replace_all_data_locked_with_raft_step_and_l2_cancellable(
             table,
@@ -37335,6 +37343,7 @@ impl CustomTableStore {
             delete_rows_kept,
             ttl_expired,
             ttl_skipped,
+            merge_left_to_log: false,
         })
     }
 
@@ -151926,321 +151935,327 @@ mod compaction_rules_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// On a Multi-Raft replica store, a local compaction outside a Raft log entry must not merge
-    /// rows for `CollapsingMergeTree` or `VersionedCollapsingMergeTree`, and must leave
-    /// `clean_deduped = false`: inserting `+1` twice, compacting on Server A only, and inserting
-    /// `-1` on both servers must produce identical `FINAL` (sum `+1`, key visible) as well as
-    /// identical `UPDATE` and `DELETE` results on both A and B.
+    /// On a Multi-Raft replica store, a node-local compaction outside a Raft log entry leaves
+    /// `SummingMergeTree`, `CollapsingMergeTree`, and `VersionedCollapsingMergeTree` untouched
+    /// (both with rows in memory and after flushing, and even when already `clean_deduped`):
+    /// segment ids and order, `next_seg_id`, `next_seq`, `clean_deduped`, both WAL numbers, WAL
+    /// file bytes, and `manifest.json` bytes are unchanged. An unknown table still fails with
+    /// "not found", a table with a TTL reports `ttl_skipped: true`, and a standalone server still
+    /// merges all three engines.
     #[test]
-    fn local_compaction_on_replica_preserves_collapsing_rows_and_matches_peer() {
-        let dir = temp_dir("replica_collapsing_no_merge");
-        let dir_a = dir.join("server_a");
-        let dir_b = dir.join("server_b");
+    fn member_store_local_compaction_leaves_summing_and_collapsing_untouched() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct TableSnap {
+            seg_ids: Vec<u64>,
+            next_seg_id: u64,
+            next_seq: u64,
+            clean_deduped: bool,
+            clean_deduped_level2: bool,
+            wal_frames: usize,
+            wal_bytes: u64,
+            wal_file: Option<Vec<u8>>,
+            manifest_file: Option<Vec<u8>>,
+        }
 
-        let make_collapsing = |name: &str| {
-            CustomTableSchema::new(
-                name,
-                vec![
-                    CustomColDef::new("id", CustomColType::Int64),
-                    CustomColDef::new("val", CustomColType::Int64),
-                    CustomColDef::new("sign", CustomColType::Int8),
-                ],
-                CustomTableEngine::CollapsingMergeTree { sign_col: "sign".into() },
-                vec!["id".into()],
-            )
+        let snap = |store: &CustomTableStore, table: &str| -> TableSnap {
+            let guard = store.tables.read().unwrap();
+            let st = guard.get(table).unwrap();
+            TableSnap {
+                seg_ids: st.segments.iter().map(|s| s.seg_id).collect(),
+                next_seg_id: st.next_seg_id,
+                next_seq: st.next_seq,
+                clean_deduped: st.clean_deduped,
+                clean_deduped_level2: st.clean_deduped_level2,
+                wal_frames: st.wal_frames,
+                wal_bytes: st.wal_bytes,
+                wal_file: fs::read(store.wal_path(table)).ok(),
+                manifest_file: fs::read(store.table_dir(table).join("manifest.json")).ok(),
+            }
         };
-        let make_vcollapsing = |name: &str| {
-            CustomTableSchema::new(
-                name,
-                vec![
-                    CustomColDef::new("id", CustomColType::Int64),
-                    CustomColDef::new("ver", CustomColType::UInt64),
-                    CustomColDef::new("val", CustomColType::Int64),
-                    CustomColDef::new("sign", CustomColType::Int8),
-                ],
+
+        let make_schema = |name: &str, engine: CustomTableEngine, with_ttl: bool| {
+            let mut cols = vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("ts", CustomColType::Int64),
+                CustomColDef::new("v", CustomColType::Int64),
+                CustomColDef::new("sign", CustomColType::Int8),
+                CustomColDef::new("ver", CustomColType::UInt64),
+            ];
+            if !with_ttl {
+                cols.retain(|c| c.name != "ts");
+            }
+            let mut schema = CustomTableSchema::new(name, cols, engine, vec!["id".into()]);
+            if with_ttl {
+                schema.ttl = Some("ts + INTERVAL 1 DAY DELETE".into());
+            }
+            schema
+        };
+
+        let make_row = |id: i64, ts: Option<i64>, v: i64, sign: i64, ver: i64| -> CustomRow {
+            let mut row = CustomRow::from([
+                ("id".into(), JsonValue::Int(id)),
+                ("v".into(), JsonValue::Int(v)),
+                ("sign".into(), JsonValue::Int(sign)),
+                ("ver".into(), JsonValue::Int(ver)),
+            ]);
+            if let Some(ts) = ts {
+                row.insert("ts".into(), JsonValue::Int(ts));
+            }
+            row
+        };
+
+        let dir = temp_dir("member_leave_three_engines_untouched");
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_multi_raft_member(true);
+
+        let engines: [(&str, CustomTableEngine); 3] = [
+            ("smt", CustomTableEngine::SummingMergeTree { cols: vec!["v".into()] }),
+            ("cmt", CustomTableEngine::CollapsingMergeTree { sign_col: "sign".into() }),
+            (
+                "vcmt",
                 CustomTableEngine::VersionedCollapsingMergeTree {
                     sign_col: "sign".into(),
                     version_col: "ver".into(),
                 },
-                vec!["id".into()],
-            )
-        };
-        let c_row = |id: i64, val: i64, sign: i64| -> CustomRow {
-            CustomRow::from([
-                ("id".into(), JsonValue::Int(id)),
-                ("val".into(), JsonValue::Int(val)),
-                ("sign".into(), JsonValue::Int(sign)),
-            ])
-        };
-        let vc_row = |id: i64, ver: i64, val: i64, sign: i64| -> CustomRow {
-            CustomRow::from([
-                ("id".into(), JsonValue::Int(id)),
-                ("ver".into(), JsonValue::Int(ver)),
-                ("val".into(), JsonValue::Int(val)),
-                ("sign".into(), JsonValue::Int(sign)),
-            ])
-        };
-        let is_clean = |store: &CustomTableStore, tbl: &str| -> bool {
-            store.tables.read().unwrap().get(tbl).unwrap().clean_deduped
-        };
+            ),
+        ];
 
-        {
-            let store_a = CustomTableStore::open(&dir_a).unwrap();
-            let store_b = CustomTableStore::open(&dir_b).unwrap();
-            store_a.set_multi_raft_member(true);
-            store_b.set_multi_raft_member(true);
+        let old_ts = now_secs() - 5 * DAY_SECS;
+        let fresh_ts = now_secs();
 
-            for store in [&store_a, &store_b] {
-                store.create_table(make_collapsing("cmt"), false).unwrap();
-                store.insert_rows("cmt", vec![c_row(1, 10, 1)]).unwrap();
-                store.flush_table("cmt").unwrap();
-                store.insert_rows("cmt", vec![c_row(1, 20, 1)]).unwrap();
-                store.flush_table("cmt").unwrap();
-
-                store.create_table(make_vcollapsing("vcmt"), false).unwrap();
-                store.insert_rows("vcmt", vec![vc_row(1, 7, 10, 1)]).unwrap();
-                store.flush_table("vcmt").unwrap();
-                store.insert_rows("vcmt", vec![vc_row(1, 7, 20, 1)]).unwrap();
-                store.flush_table("vcmt").unwrap();
-            }
-
-            // Local compaction outside a Raft entry on Server A only (Server B uncompacted).
-            let rep_c = store_a.compact_table("cmt").unwrap();
-            assert_eq!((rep_c.rows_before, rep_c.rows_after, rep_c.versions_collapsed), (2, 2, 0));
-            assert!(!is_clean(&store_a, "cmt"), "unmerged CollapsingMergeTree must stay clean_deduped=false");
-
-            let rep_vc = store_a.compact_table("vcmt").unwrap();
-            assert_eq!((rep_vc.rows_before, rep_vc.rows_after, rep_vc.versions_collapsed), (2, 2, 0));
-            assert!(
-                !is_clean(&store_a, "vcmt"),
-                "unmerged VersionedCollapsingMergeTree must stay clean_deduped=false"
+        for (tag, engine) in &engines {
+            // 1. With rows in memory (unflushed).
+            let mem_tbl = format!("{tag}_mem");
+            store.create_table(make_schema(&mem_tbl, engine.clone(), false), false).unwrap();
+            store
+                .insert_rows(&mem_tbl, vec![make_row(1, None, 10, 1, 1), make_row(1, None, 20, 1, 1)])
+                .unwrap();
+            let before = snap(&store, &mem_tbl);
+            assert!(before.wal_frames > 0 && before.wal_bytes > 0);
+            assert!(before.wal_file.is_some());
+            let rep = store.compact_table(&mem_tbl).unwrap();
+            let after = snap(&store, &mem_tbl);
+            assert_eq!(before, after, "{mem_tbl}: in-memory state/WAL/manifest must not change");
+            assert_eq!(
+                rep,
+                CustomTableCompactionReport {
+                    table: mem_tbl.clone(),
+                    rows_before: 2,
+                    rows_after: 2,
+                    tombstones_purged: 0,
+                    versions_collapsed: 0,
+                    delete_rows_purged: 0,
+                    delete_rows_kept: 0,
+                    ttl_expired: 0,
+                    ttl_skipped: false,
+                    merge_left_to_log: true,
+                }
             );
 
-            // Insert one `-1` row on BOTH A and B: net sign is `+1 + 1 - 1 = +1` (key stays shown).
-            for store in [&store_a, &store_b] {
-                store.insert_rows("cmt", vec![c_row(1, 20, -1)]).unwrap();
-                store.insert_rows("vcmt", vec![vc_row(1, 7, 20, -1)]).unwrap();
-            }
-            for tbl in ["cmt", "vcmt"] {
-                let final_a = store_a.scan_rows(tbl, true).unwrap();
-                let final_b = store_b.scan_rows(tbl, true).unwrap();
-                assert_eq!(ids(final_a.clone()), vec![1], "{tbl}: key 1 must remain visible on A");
-                assert_eq!(final_a, final_b, "{tbl}: FINAL must match between compacted A and uncompacted B");
-            }
+            // 2. After flushing two segments (manifest.json + segments on disk).
+            let flush_tbl = format!("{tag}_flushed");
+            store
+                .create_table(make_schema(&flush_tbl, engine.clone(), false), false)
+                .unwrap();
+            store.insert_rows(&flush_tbl, vec![make_row(1, None, 10, 1, 1)]).unwrap();
+            store.flush_table(&flush_tbl).unwrap();
+            store.insert_rows(&flush_tbl, vec![make_row(1, None, 20, 1, 1)]).unwrap();
+            store.flush_table(&flush_tbl).unwrap();
+            let before = snap(&store, &flush_tbl);
+            assert_eq!(before.seg_ids.len(), 2);
+            assert!(before.manifest_file.is_some());
+            let rep = store.compact_table(&flush_tbl).unwrap();
+            let after = snap(&store, &flush_tbl);
+            assert_eq!(before, after, "{flush_tbl}: flushed state/WAL/manifest must not change");
+            assert!(rep.merge_left_to_log && !rep.ttl_skipped);
+            assert_eq!((rep.rows_before, rep.rows_after, rep.versions_collapsed), (2, 2, 0));
 
-            // UPDATE and DELETE test stored rows and must also match identically on A and B.
-            for tbl in ["cmt", "vcmt"] {
-                let upd_a = store_a
-                    .update_where(
-                        tbl,
-                        |r| r.get("val").and_then(|v| v.as_i64()) == Some(10),
-                        |r| {
-                            r.insert("val".into(), JsonValue::Int(99));
-                            Ok(())
-                        },
-                        None,
-                        true,
-                        None,
-                    )
-                    .unwrap();
-                let upd_b = store_b
-                    .update_where(
-                        tbl,
-                        |r| r.get("val").and_then(|v| v.as_i64()) == Some(10),
-                        |r| {
-                            r.insert("val".into(), JsonValue::Int(99));
-                            Ok(())
-                        },
-                        None,
-                        true,
-                        None,
-                    )
-                    .unwrap();
-                assert_eq!((upd_a, upd_b), (1, 1), "{tbl}: UPDATE match count must agree");
-                assert_eq!(
-                    store_a.scan_rows(tbl, true).unwrap(),
-                    store_b.scan_rows(tbl, true).unwrap(),
-                    "{tbl}: FINAL after UPDATE must agree"
-                );
+            // 3. After a replicated compaction set `clean_deduped = true`, a local compaction
+            //    must leave `clean_deduped` and every on-disk/in-memory field untouched too.
+            let cutoff = secs_to_ns(fresh_ts);
+            let repl = with_raft_apply_compaction_entry_for_test(0, 50, cutoff, true, || {
+                store.compact_table(&flush_tbl).unwrap()
+            });
+            assert!(!repl.merge_left_to_log);
+            let before_clean = snap(&store, &flush_tbl);
+            assert!(before_clean.clean_deduped);
+            let local_after_clean = store.compact_table(&flush_tbl).unwrap();
+            let after_clean = snap(&store, &flush_tbl);
+            assert_eq!(
+                before_clean, after_clean,
+                "{flush_tbl}: clean_deduped table must remain untouched on local compact"
+            );
+            assert!(local_after_clean.merge_left_to_log);
 
-                let del_a = store_a
-                    .delete_where(tbl, |r| r.get("val").and_then(|v| v.as_i64()) == Some(99))
-                    .unwrap();
-                let del_b = store_b
-                    .delete_where(tbl, |r| r.get("val").and_then(|v| v.as_i64()) == Some(99))
-                    .unwrap();
-                assert_eq!((del_a, del_b), (1, 1), "{tbl}: DELETE match count must agree");
-                // Deleting one `+1` row leaves `+1` and `-1`, so net sign is `0` (key hidden) on both.
-                assert!(
-                    store_a.scan_rows(tbl, true).unwrap().is_empty(),
-                    "{tbl}: FINAL after deleting one +1 row must collapse to empty on A"
-                );
-                assert_eq!(
-                    store_a.scan_rows(tbl, true).unwrap(),
-                    store_b.scan_rows(tbl, true).unwrap(),
-                    "{tbl}: FINAL after DELETE must agree"
-                );
-            }
+            // 4. Table with a TTL: report must set both `ttl_skipped: true` and
+            //    `merge_left_to_log: true`, and still leave everything untouched.
+            let ttl_tbl = format!("{tag}_ttl");
+            store.create_table(make_schema(&ttl_tbl, engine.clone(), true), false).unwrap();
+            store
+                .insert_rows(
+                    &ttl_tbl,
+                    vec![
+                        make_row(1, Some(old_ts), 10, 1, 1),
+                        make_row(2, Some(fresh_ts), 20, 1, 1),
+                    ],
+                )
+                .unwrap();
+            store.flush_table(&ttl_tbl).unwrap();
+            let before_ttl = snap(&store, &ttl_tbl);
+            let rep_ttl = store.compact_table(&ttl_tbl).unwrap();
+            let after_ttl = snap(&store, &ttl_tbl);
+            assert_eq!(before_ttl, after_ttl, "{ttl_tbl}: TTL table must remain untouched");
+            assert!(rep_ttl.ttl_skipped);
+            assert!(rep_ttl.merge_left_to_log);
+            assert_eq!((rep_ttl.rows_before, rep_ttl.rows_after, rep_ttl.ttl_expired), (2, 2, 0));
         }
 
-        // Reopen Server A and confirm clean_deduped=false persists across restarts.
-        let store_a_reopened = CustomTableStore::open(&dir_a).unwrap();
-        store_a_reopened.set_multi_raft_member(true);
-        store_a_reopened.insert_rows("cmt", vec![c_row(2, 1, 1), c_row(2, 2, 1)]).unwrap();
-        store_a_reopened.compact_table("cmt").unwrap();
-        drop(store_a_reopened);
-        let store_a_reopened = CustomTableStore::open(&dir_a).unwrap();
+        // Unknown table must still fail with "not found".
+        let err = store.compact_table("no_such_table").unwrap_err();
         assert!(
-            !is_clean(&store_a_reopened, "cmt"),
-            "clean_deduped=false after layout-only compaction must survive restart"
+            matches!(err, DbError::NotFound(_)) && err.to_string().contains("not found"),
+            "unknown table must fail with not found, got {err:?}"
         );
-        assert_eq!(ids(store_a_reopened.scan_rows("cmt", true).unwrap()), vec![2]);
-        drop(store_a_reopened);
+
+        // Single server (not a Multi-Raft member) still merges all three engines and applies TTL.
+        store.set_multi_raft_member(false);
+        for (tag, _) in &engines {
+            let mem_tbl = format!("{tag}_mem");
+            let rep = store.compact_table(&mem_tbl).unwrap();
+            assert!(!rep.merge_left_to_log);
+            assert!(!rep.ttl_skipped);
+            assert_eq!((rep.rows_before, rep.rows_after, rep.versions_collapsed), (2, 1, 1));
+            if *tag == "smt" {
+                let rows = store.scan_rows(&mem_tbl, false).unwrap();
+                assert_eq!(rows[0]["v"], JsonValue::Int(30));
+            }
+
+            let ttl_tbl = format!("{tag}_ttl");
+            let rep_ttl = store.compact_table(&ttl_tbl).unwrap();
+            assert!(!rep_ttl.merge_left_to_log);
+            assert!(!rep_ttl.ttl_skipped);
+            assert_eq!(rep_ttl.rows_after, 1);
+        }
+
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// On a Multi-Raft replica store, local compaction outside a Raft log entry keeps
-    /// `SummingMergeTree` and `AggregatingMergeTree` rows unmerged (`clean_deduped = false` for
-    /// `SummingMergeTree`), so `FINAL`, `UPDATE`, and `DELETE` match an uncompacted peer.
+    /// Two Multi-Raft member stores with `SummingMergeTree(v) PARTITION BY toYYYYMM(ts) ORDER BY k`,
+    /// flushed after each insert at the exact same points, where only replica A runs a node-local
+    /// compaction: `FINAL`, stored rows after a replicated `OPTIMIZE` inside a Raft entry at apply
+    /// levels 1 and 2, and rows after `DELETE` must stay identical on both A and B.
     #[test]
-    fn local_compaction_on_replica_preserves_summing_and_aggregating_rows() {
-        let dir = temp_dir("replica_sum_agg_no_merge");
+    fn partitioned_summing_local_compact_on_replica_a_matches_peer_b() {
+        let dir = temp_dir("partitioned_summing_a_vs_b");
         let dir_a = dir.join("server_a");
         let dir_b = dir.join("server_b");
 
-        let sum_schema = || {
-            CustomTableSchema::new(
-                "smt",
+        let make_schema = |name: &str| {
+            let mut schema = CustomTableSchema::new(
+                name,
                 vec![
-                    CustomColDef::new("id", CustomColType::Int64),
-                    CustomColDef::new("amount", CustomColType::Int64),
+                    CustomColDef::new("k", CustomColType::Int64),
+                    CustomColDef::new("ts", CustomColType::String),
+                    CustomColDef::new("v", CustomColType::Int64),
                 ],
-                CustomTableEngine::SummingMergeTree { cols: vec!["amount".into()] },
-                vec!["id".into()],
-            )
+                CustomTableEngine::SummingMergeTree { cols: vec!["v".into()] },
+                vec!["k".into()],
+            );
+            schema.partition_by = Some("toYYYYMM(ts)".into());
+            schema
         };
-        let agg_schema = || {
-            CustomTableSchema::new(
-                "amt",
-                vec![
-                    CustomColDef::new("id", CustomColType::Int64),
-                    CustomColDef::new("part", CustomColType::Int64),
-                ],
-                CustomTableEngine::AggregatingMergeTree,
-                vec!["id".into()],
-            )
+        let row = |k: i64, ts: &str, v: i64| -> CustomRow {
+            CustomRow::from([
+                ("k".into(), JsonValue::Int(k)),
+                ("ts".into(), JsonValue::String(ts.into())),
+                ("v".into(), JsonValue::Int(v)),
+            ])
         };
-        let kv_row = |id: i64, col: &str, v: i64| -> CustomRow {
-            CustomRow::from([("id".into(), JsonValue::Int(id)), (col.into(), JsonValue::Int(v))])
-        };
-        let sum_pairs = |rows: Vec<CustomRow>| -> Vec<(i64, i64)> {
-            let mut out: Vec<(i64, i64)> = rows
-                .iter()
-                .map(|r| (r["id"].as_i64().unwrap(), r["amount"].as_i64().unwrap()))
-                .collect();
-            out.sort_unstable();
-            out
-        };
+
+        // Confirm `toYYYYMM(ts)` actually maps January before February so a rewrite would reorder.
+        let check_schema = make_schema("check");
+        let part_spec = parse_time_partition_spec(&check_schema)
+            .expect("PARTITION BY toYYYYMM(ts) must parse as a time partition spec");
+        assert!(
+            part_spec.bucket_for_json(&JsonValue::String("2026-01-05".into()))
+                < part_spec.bucket_for_json(&JsonValue::String("2026-02-10".into())),
+            "January bucket must sort before February bucket"
+        );
 
         let store_a = CustomTableStore::open(&dir_a).unwrap();
         let store_b = CustomTableStore::open(&dir_b).unwrap();
         store_a.set_multi_raft_member(true);
         store_b.set_multi_raft_member(true);
 
+        let tables = ["t_final", "t_opt_l1", "t_opt_l2", "t_del"];
+        for tbl in tables {
+            for store in [&store_a, &store_b] {
+                store.create_table(make_schema(tbl), false).unwrap();
+                store.insert_rows(tbl, vec![row(1, "2026-02-10", 5)]).unwrap();
+                store.flush_table(tbl).unwrap();
+                store.insert_rows(tbl, vec![row(1, "2026-01-05", 5)]).unwrap();
+                store.flush_table(tbl).unwrap();
+            }
+            // Compact on server A only.
+            let rep_a = store_a.compact_table(tbl).unwrap();
+            assert!(rep_a.merge_left_to_log);
+            assert_eq!((rep_a.rows_before, rep_a.rows_after), (2, 2));
+        }
+
+        // 1. FINAL read agrees on both A and B (keeps February from the first-inserted row).
+        let final_a = store_a.scan_rows("t_final", true).unwrap();
+        let final_b = store_b.scan_rows("t_final", true).unwrap();
+        assert_eq!(final_a, vec![row(1, "2026-02-10", 10)]);
+        assert_eq!(final_a, final_b);
+
+        // 2. Stored rows after replicated OPTIMIZE inside an entry at apply level 1 agree.
+        let cutoff = secs_to_ns(now_secs());
+        {
+            let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            let rep_a = with_raft_apply_compaction_entry_for_test(0, 11, cutoff, true, || {
+                store_a.compact_table("t_opt_l1").unwrap()
+            });
+            let rep_b = with_raft_apply_compaction_entry_for_test(0, 11, cutoff, true, || {
+                store_b.compact_table("t_opt_l1").unwrap()
+            });
+            assert!(!rep_a.merge_left_to_log && !rep_b.merge_left_to_log);
+        }
+        let stored_l1_a = store_a.scan_rows("t_opt_l1", false).unwrap();
+        let stored_l1_b = store_b.scan_rows("t_opt_l1", false).unwrap();
+        assert_eq!(stored_l1_a, vec![row(1, "2026-02-10", 10)]);
+        assert_eq!(stored_l1_a, stored_l1_b);
+
+        // 3. Stored rows after replicated OPTIMIZE inside an entry at apply level 2 agree.
+        {
+            let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let rep_a = with_raft_apply_compaction_entry_for_test(0, 12, cutoff, true, || {
+                store_a.compact_table("t_opt_l2").unwrap()
+            });
+            let rep_b = with_raft_apply_compaction_entry_for_test(0, 12, cutoff, true, || {
+                store_b.compact_table("t_opt_l2").unwrap()
+            });
+            assert!(!rep_a.merge_left_to_log && !rep_b.merge_left_to_log);
+        }
+        let stored_l2_a = store_a.scan_rows("t_opt_l2", false).unwrap();
+        let stored_l2_b = store_b.scan_rows("t_opt_l2", false).unwrap();
+        assert_eq!(stored_l2_a, vec![row(1, "2026-02-10", 10)]);
+        assert_eq!(stored_l2_a, stored_l2_b);
+
+        // 4. Rows after a DELETE agree on both A and B (raw and FINAL).
         for store in [&store_a, &store_b] {
-            store.create_table(sum_schema(), false).unwrap();
-            store
-                .insert_rows("smt", vec![kv_row(1, "amount", 10), kv_row(2, "amount", 5)])
+            let deleted = store
+                .delete_where("t_del", |r| r.get("ts") == Some(&JsonValue::String("2026-02-10".into())))
                 .unwrap();
-            store.flush_table("smt").unwrap();
-            store
-                .insert_rows("smt", vec![kv_row(1, "amount", 20), kv_row(2, "amount", -5)])
-                .unwrap();
-            store.flush_table("smt").unwrap();
-
-            store.create_table(agg_schema(), false).unwrap();
-            store
-                .insert_rows("amt", vec![kv_row(1, "part", 10), kv_row(2, "part", 5)])
-                .unwrap();
-            store.flush_table("amt").unwrap();
-            store.insert_rows("amt", vec![kv_row(1, "part", 20)]).unwrap();
-            store.flush_table("amt").unwrap();
+            assert_eq!(deleted, 1);
         }
-
-        // Local compaction outside a Raft entry on Server A only.
-        let rep_s = store_a.compact_table("smt").unwrap();
-        assert_eq!((rep_s.rows_before, rep_s.rows_after, rep_s.versions_collapsed), (4, 4, 0));
-        assert!(
-            !store_a.tables.read().unwrap().get("smt").unwrap().clean_deduped,
-            "SummingMergeTree must stay clean_deduped=false when row merge is skipped"
-        );
-        let rep_a = store_a.compact_table("amt").unwrap();
-        assert_eq!((rep_a.rows_before, rep_a.rows_after, rep_a.versions_collapsed), (3, 3, 0));
-
-        // FINAL must still combine SummingMergeTree rows (id=1 -> 30, id=2 dropped as 0).
-        let final_s_a = sum_pairs(store_a.scan_rows("smt", true).unwrap());
-        let final_s_b = sum_pairs(store_b.scan_rows("smt", true).unwrap());
-        assert_eq!(final_s_a, vec![(1, 30)]);
-        assert_eq!(final_s_a, final_s_b);
-
-        // UPDATE and DELETE on stored rows must match between compacted A and uncompacted B.
-        for (store, tag) in [(&store_a, "A"), (&store_b, "B")] {
-            let upd = store
-                .update_where(
-                    "smt",
-                    |r| r.get("amount").and_then(|v| v.as_i64()) == Some(-5),
-                    |r| {
-                        r.insert("amount".into(), JsonValue::Int(7));
-                        Ok(())
-                    },
-                    None,
-                    true,
-                    None,
-                )
-                .unwrap();
-            assert_eq!(upd, 1, "smt UPDATE on {tag}");
-            let del = store
-                .delete_where("smt", |r| r.get("amount").and_then(|v| v.as_i64()) == Some(10))
-                .unwrap();
-            assert_eq!(del, 1, "smt DELETE on {tag}");
-
-            let upd_agg = store
-                .update_where(
-                    "amt",
-                    |r| r.get("part").and_then(|v| v.as_i64()) == Some(10),
-                    |r| {
-                        r.insert("part".into(), JsonValue::Int(11));
-                        Ok(())
-                    },
-                    None,
-                    true,
-                    None,
-                )
-                .unwrap();
-            assert_eq!(upd_agg, 1, "amt UPDATE on {tag}");
-            let del_agg = store
-                .delete_where("amt", |r| r.get("part").and_then(|v| v.as_i64()) == Some(20))
-                .unwrap();
-            assert_eq!(del_agg, 1, "amt DELETE on {tag}");
-        }
-        assert_eq!(sum_pairs(store_a.scan_rows("smt", true).unwrap()), vec![(1, 20), (2, 12)]);
+        let del_raw_a = store_a.scan_rows("t_del", false).unwrap();
+        let del_raw_b = store_b.scan_rows("t_del", false).unwrap();
+        assert_eq!(del_raw_a, vec![row(1, "2026-01-05", 5)]);
+        assert_eq!(del_raw_a, del_raw_b);
         assert_eq!(
-            sum_pairs(store_a.scan_rows("smt", true).unwrap()),
-            sum_pairs(store_b.scan_rows("smt", true).unwrap())
-        );
-
-        let agg_pairs = |rows: Vec<CustomRow>| -> Vec<(i64, i64)> {
-            let mut out: Vec<(i64, i64)> = rows
-                .iter()
-                .map(|r| (r["id"].as_i64().unwrap(), r["part"].as_i64().unwrap()))
-                .collect();
-            out.sort_unstable();
-            out
-        };
-        assert_eq!(agg_pairs(store_a.scan_rows("amt", true).unwrap()), vec![(1, 11), (2, 5)]);
-        assert_eq!(
-            agg_pairs(store_a.scan_rows("amt", true).unwrap()),
-            agg_pairs(store_b.scan_rows("amt", true).unwrap())
+            store_a.scan_rows("t_del", true).unwrap(),
+            store_b.scan_rows("t_del", true).unwrap()
         );
 
         drop(store_a);
@@ -152349,6 +152364,7 @@ mod compaction_rules_tests {
             .insert_rows("rmt_live", vec![rmt_row(1, 1, false), rmt_row(1, 2, false)])
             .unwrap();
         let rep_rmt = store.compact_table("rmt_live").unwrap();
+        assert!(!rep_rmt.merge_left_to_log);
         assert_eq!((rep_rmt.rows_before, rep_rmt.rows_after, rep_rmt.versions_collapsed), (2, 1, 1));
         assert!(
             store.tables.read().unwrap().get("rmt_live").unwrap().clean_deduped,
@@ -152357,22 +152373,24 @@ mod compaction_rules_tests {
 
         // 2. Inside a stamped Raft entry WITHOUT leader timestamp (`floor_ns = 0`):
         //    `for_current_context(false)` has `ttl_cutoff_ns: None, keep_delete_rows: true`,
-        //    yet `skip_engine_row_merge` MUST be `false` so all merge engines still merge rows.
+        //    and all three merge engines still merge rows cleanly.
         with_raft_apply_compaction_entry_for_test(0, 10, 0, true, || {
             let opts = CompactionOptions::for_current_context(false);
             assert_eq!(opts.ttl_cutoff_ns, None);
             assert!(opts.keep_delete_rows);
-            assert!(!opts.skip_engine_row_merge);
 
             let rc = store.compact_table("cmt").unwrap();
+            assert!(!rc.merge_left_to_log);
             assert_eq!((rc.rows_before, rc.rows_after, rc.versions_collapsed), (2, 1, 1));
             assert!(store.tables.read().unwrap().get("cmt").unwrap().clean_deduped);
 
             let rvc = store.compact_table("vcmt").unwrap();
+            assert!(!rvc.merge_left_to_log);
             assert_eq!((rvc.rows_before, rvc.rows_after, rvc.versions_collapsed), (2, 1, 1));
             assert!(store.tables.read().unwrap().get("vcmt").unwrap().clean_deduped);
 
             let rs = store.compact_table("smt").unwrap();
+            assert!(!rs.merge_left_to_log);
             assert_eq!((rs.rows_before, rs.rows_after, rs.versions_collapsed), (2, 1, 1));
             assert!(store.tables.read().unwrap().get("smt").unwrap().clean_deduped);
             let stored = store.scan_rows("smt", false).unwrap();

@@ -4818,6 +4818,9 @@ fn custom_table_compaction_report_json(
     m.insert("delete_rows_kept".into(), JsonValue::Int(rep.delete_rows_kept as i64));
     m.insert("ttl_expired".into(), JsonValue::Int(rep.ttl_expired as i64));
     m.insert("ttl_skipped".into(), JsonValue::Bool(rep.ttl_skipped));
+    if rep.merge_left_to_log {
+        m.insert("merge_left_to_log".into(), JsonValue::Bool(true));
+    }
     JsonValue::Object(m)
 }
 
