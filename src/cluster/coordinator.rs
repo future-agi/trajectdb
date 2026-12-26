@@ -2641,6 +2641,45 @@ impl CoordinatorState {
         Ok(())
     }
 
+    /// When the caller's coordinator API key policy is non-admin and carries `tenant_scopes`,
+    /// reject an explicit branch tenant that is outside the policy's allowed tenant values.
+    /// Requests without an explicit branch tenant keep existing behavior.
+    fn enforce_branch_tenant_write_policy(
+        &self,
+        req: &HttpRequest,
+        branch_tenant: Option<&str>,
+    ) -> std::result::Result<(), (u16, String)> {
+        let Some(tenant) = branch_tenant else {
+            return Ok(());
+        };
+        let Some(policy) = self.resolve_caller_policy(req)? else {
+            return Ok(());
+        };
+        if !policy.can_write {
+            return Err((
+                403,
+                format!("forbidden: role '{}' lacks write privileges", policy.role),
+            ));
+        }
+        if policy.is_admin || policy.tenant_scopes.is_empty() {
+            return Ok(());
+        }
+        let allowed = policy
+            .tenant_scopes
+            .values()
+            .any(|vals| vals.iter().any(|v| v == tenant));
+        if !allowed {
+            return Err((
+                403,
+                format!(
+                    "forbidden: cross-tenant branch write rejected (tenant='{tenant}' not permitted for role '{}')",
+                    policy.role
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Enforce `can_write` + tenant write-scope isolation on a batch of eval score rows BEFORE
     /// routing to Multi-Raft quorum or shards!
     ///
@@ -6686,6 +6725,7 @@ fn resend_stale_refused_span_batches(
     jobs: &[(u32, Vec<String>, bool, Vec<JsonValue>)],
     outcomes: Vec<SpanBatchOutcome>,
     fwd_hdrs: &[(String, String)],
+    branch_tenant: Option<&str>,
 ) -> Vec<SpanBatchOutcome> {
     if state.multi_raft_router.is_some() {
         return outcomes;
@@ -6825,16 +6865,12 @@ fn resend_stale_refused_span_batches(
         let cnt = batch.len();
         let payload = JsonValue::Array(batch).to_canonical_string().into_bytes();
         let sh_hdrs = derive_shard_headers(&hdrs, sid);
-        let path = if is_dual || had_dual_jobs {
-            "/api/v1/spans/batch?dedup_span_id=1"
-        } else {
-            "/api/v1/spans/batch"
-        };
+        let path = span_batch_shard_path(is_dual || had_dual_jobs, branch_tenant);
         let res = send_with_safe_failover(
             state,
             &eps,
             "POST",
-            path,
+            &path,
             &payload,
             &sh_hdrs,
             false,
@@ -11257,6 +11293,58 @@ fn extract_span_branch_target(req: &HttpRequest, body_val: Option<&JsonValue>) -
         .filter(|s| !s.is_empty() && s != crate::storage::branching::MAIN_BRANCH)
 }
 
+/// Extract and validate the branch tenant for a branch-targeted span or OTLP write: from a wrapper
+/// object `{"spans":[...],"tenant":...}` (or `"tenant_id"`), else from the query string (`tenant`
+/// or `tenant_id`). Never reads `tenant` or `tenant_id` from a lone span object (where `tenant_id`
+/// is an ordinary span attribute); OTLP calls pass `body_val = None` so only the query string is
+/// used. Returns HTTP 400 when a query-string `tenant`/`tenant_id` is empty or exceeds 256 bytes,
+/// matching single-server validation.
+fn extract_span_branch_tenant(
+    req: &HttpRequest,
+    body_val: Option<&JsonValue>,
+) -> std::result::Result<Option<String>, (u16, String)> {
+    let from_wrapper = body_val.and_then(|v| {
+        v.get("spans").and_then(JsonValue::as_array)?;
+        let raw = v.get("tenant").or_else(|| v.get("tenant_id"))?;
+        let trimmed = raw.as_str()?.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            return None;
+        }
+        Some(trimmed.to_string())
+    });
+    if let Some(tenant) = from_wrapper {
+        return Ok(Some(tenant));
+    }
+    let Some(raw_q) = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"))
+    else {
+        return Ok(None);
+    };
+    let trimmed = raw_q.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err((
+            400,
+            "tenant_id must be a non-empty string <= 256 bytes".into(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Build the shard `/api/v1/spans/batch` target path for forwarded span/OTLP writes and retries,
+/// preserving `dedup_span_id=1` and percent-encoding any branch tenant into `tenant=`.
+fn span_batch_shard_path(dedup_span_id: bool, branch_tenant: Option<&str>) -> String {
+    let encoded_tenant = branch_tenant
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(percent_encode_path_segment);
+    match (dedup_span_id, encoded_tenant) {
+        (true, Some(t)) => format!("/api/v1/spans/batch?dedup_span_id=1&tenant={t}"),
+        (true, None) => "/api/v1/spans/batch?dedup_span_id=1".to_string(),
+        (false, Some(t)) => format!("/api/v1/spans/batch?tenant={t}"),
+        (false, None) => "/api/v1/spans/batch".to_string(),
+    }
+}
+
 fn with_optional_branch_header(
     fwd_hdrs: &[(String, String)],
     branch: Option<&str>,
@@ -11305,6 +11393,9 @@ fn route_span_write(
     };
 
     let branch_target = extract_span_branch_target(req, Some(&val));
+    let branch_tenant_res = branch_target
+        .as_ref()
+        .map(|_| extract_span_branch_tenant(req, Some(&val)));
     let span_fwd_hdrs = with_optional_branch_header(fwd_hdrs, branch_target.as_deref());
     let mut spans: Vec<JsonValue> = if let Some(arr) = val.as_array() {
         arr.to_vec()
@@ -11359,6 +11450,16 @@ fn route_span_write(
             return HttpResponse::error_json(400, &e.to_string());
         }
         spans = parsed_spans.iter().map(|sp| sp.to_internal_json()).collect();
+    }
+    let branch_tenant = match branch_tenant_res {
+        Some(Ok(t)) => t,
+        Some(Err((code, msg))) => return HttpResponse::error_json(code, &msg),
+        None => None,
+    };
+    if let Err((code, msg)) =
+        state.enforce_branch_tenant_write_policy(req, branch_tenant.as_deref())
+    {
+        return HttpResponse::error_json(code, &msg);
     }
     let allow_direct_multiraft = branch_target.is_none()
         && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
@@ -11450,6 +11551,7 @@ fn route_span_write(
         .collect();
 
     let span_fwd_hdrs_ref = span_fwd_hdrs.as_slice();
+    let branch_tenant_ref = branch_tenant.as_deref();
     let spans_already_validated = enforce_policy || lww_scope.is_some();
     type ShardWriteOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
     let outcomes: Vec<ShardWriteOutcome> = thread::scope(|scope| {
@@ -11551,16 +11653,12 @@ fn route_span_write(
                         .to_canonical_string()
                         .into_bytes();
                         let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
-                        let path = if is_dual {
-                            "/api/v1/spans/batch?dedup_span_id=1"
-                        } else {
-                            "/api/v1/spans/batch"
-                        };
+                        let path = span_batch_shard_path(is_dual, branch_tenant_ref);
                         let mut res = propose_http_write_via_multiraft_with_omitted_starts(
                             router,
                             sid,
                             "POST",
-                            path,
+                            &path,
                             &payload,
                             &sh_hdrs,
                             &omitted_start_hints,
@@ -11569,11 +11667,12 @@ fn route_span_write(
                             && !client_requested_dedup
                             && is_level1_equal_version_refusal(&res)
                         {
+                            let fallback_path = span_batch_shard_path(false, branch_tenant_ref);
                             res = propose_http_write_via_multiraft_with_omitted_starts(
                                 router,
                                 sid,
                                 "POST",
-                                "/api/v1/spans/batch",
+                                &fallback_path,
                                 &payload,
                                 &sh_hdrs,
                                 &omitted_start_hints,
@@ -11588,16 +11687,12 @@ fn route_span_write(
                     .to_canonical_string()
                     .into_bytes();
                     let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
-                    let path = if is_dual {
-                        "/api/v1/spans/batch?dedup_span_id=1"
-                    } else {
-                        "/api/v1/spans/batch"
-                    };
+                    let path = span_batch_shard_path(is_dual, branch_tenant_ref);
                     let mut res = send_with_safe_failover(
                         state,
                         eps,
                         "POST",
-                        path,
+                        &path,
                         &payload,
                         &sh_hdrs,
                         false,
@@ -11607,11 +11702,12 @@ fn route_span_write(
                         && !client_requested_dedup
                         && is_level1_equal_version_refusal(&res)
                     {
+                        let fallback_path = span_batch_shard_path(false, branch_tenant_ref);
                         res = send_with_safe_failover(
                             state,
                             eps,
                             "POST",
-                            "/api/v1/spans/batch",
+                            &fallback_path,
                             &payload,
                             &sh_hdrs,
                             false,
@@ -11651,7 +11747,13 @@ fn route_span_write(
                 )
             })
             .collect();
-        resend_stale_refused_span_batches(state, &retry_jobs, outcomes, span_fwd_hdrs_ref)
+        resend_stale_refused_span_batches(
+            state,
+            &retry_jobs,
+            outcomes,
+            span_fwd_hdrs_ref,
+            branch_tenant_ref,
+        )
     } else {
         outcomes
     };
@@ -28395,6 +28497,20 @@ fn route_otlp_write(
         return HttpResponse::error_json(code, &msg);
     }
     let otlp_branch_target = extract_span_branch_target(req, None);
+    let otlp_branch_tenant = if otlp_branch_target.is_some() {
+        match extract_span_branch_tenant(req, None) {
+            Ok(t) => t,
+            Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+        }
+    } else {
+        None
+    };
+    if let Err((code, msg)) =
+        state.enforce_branch_tenant_write_policy(req, otlp_branch_tenant.as_deref())
+    {
+        return HttpResponse::error_json(code, &msg);
+    }
+    let otlp_branch_tenant_ref = otlp_branch_tenant.as_deref();
     let otlp_fwd_hdrs = with_optional_branch_header(fwd_hdrs, otlp_branch_target.as_deref());
     let otlp_fwd_hdrs_ref = otlp_fwd_hdrs.as_slice();
     let lww_scope = match state.requested_span_lww_scope(req) {
@@ -28527,26 +28643,24 @@ fn route_otlp_write(
                         .to_canonical_string()
                         .into_bytes();
                         let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
-                        let path = if is_dual {
-                            "/api/v1/spans/batch?dedup_span_id=1"
-                        } else {
-                            "/api/v1/spans/batch"
-                        };
+                        let path = span_batch_shard_path(is_dual, otlp_branch_tenant_ref);
                         let mut res = propose_http_write_via_multiraft_with_omitted_starts(
                             router,
                             sid,
                             "POST",
-                            path,
+                            &path,
                             &payload,
                             &sh_hdrs,
                             &omitted_hints,
                         );
                         if is_dual && is_level1_equal_version_refusal(&res) {
+                            let fallback_path =
+                                span_batch_shard_path(false, otlp_branch_tenant_ref);
                             res = propose_http_write_via_multiraft_with_omitted_starts(
                                 router,
                                 sid,
                                 "POST",
-                                "/api/v1/spans/batch",
+                                &fallback_path,
                                 &payload,
                                 &sh_hdrs,
                                 &omitted_hints,
@@ -28560,27 +28674,24 @@ fn route_otlp_write(
                     .to_canonical_string()
                     .into_bytes();
                     let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
-                    let path = if is_dual {
-                        "/api/v1/spans/batch?dedup_span_id=1"
-                    } else {
-                        "/api/v1/spans/batch"
-                    };
+                    let path = span_batch_shard_path(is_dual, otlp_branch_tenant_ref);
                     let mut res = send_with_safe_failover(
                         state,
                         &eps,
                         "POST",
-                        path,
+                        &path,
                         &payload,
                         &sh_hdrs,
                         false,
                         state.max_fanin_bytes,
                     );
                     if is_dual && is_level1_equal_version_refusal(&res) {
+                        let fallback_path = span_batch_shard_path(false, otlp_branch_tenant_ref);
                         res = send_with_safe_failover(
                             state,
                             &eps,
                             "POST",
-                            "/api/v1/spans/batch",
+                            &fallback_path,
                             &payload,
                             &sh_hdrs,
                             false,
@@ -53600,7 +53711,7 @@ mod tests {
             .to_vec();
         let outcomes: Vec<SpanBatchOutcome> = vec![(0, false, 1, Ok((409, refusal)))];
 
-        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[]);
+        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[], None);
         assert!(
             out.iter()
                 .any(|(sid, is_dual, cnt, res)| *sid == 0 && !*is_dual && *cnt == 1 && matches!(res, Ok((200, _)))),
@@ -59501,7 +59612,7 @@ mod route_fence_cutover_tests {
             (0, false, 2, Ok((409, STALE_REFUSAL.as_bytes().to_vec()))),
             (1, false, 1, Ok((201, br#"{"ingested":1}"#.to_vec()))),
         ];
-        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[]);
+        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[], None);
 
         assert_eq!(out.len(), 2);
         assert!(
@@ -59527,6 +59638,152 @@ mod route_fence_cutover_tests {
         assert!(seen[0].starts_with("POST /api/v1/spans/batch"));
         assert!(seen[0].contains(r#""trace_id":"aa""#) && seen[0].contains(r#""trace_id":"bb""#));
         assert!(!seen[0].contains(r#""trace_id":"cc""#));
+        drop(coord);
+    }
+
+    #[test]
+    fn extract_span_branch_tenant_matches_server_rules_and_ignores_lone_span_attr() {
+        let mk_req = |query: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/branches/exp/spans".into(),
+            query: query.into(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let wrapper_acme = json::parse(r#"{"spans":[{"trace_id":"aa"}],"tenant":"acme"}"#).unwrap();
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req(""), Some(&wrapper_acme))
+                .unwrap()
+                .as_deref(),
+            Some("acme")
+        );
+        let wrapper_tid =
+            json::parse(r#"{"spans":[{"trace_id":"aa"}],"tenant_id":"acme_tid"}"#).unwrap();
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req(""), Some(&wrapper_tid))
+                .unwrap()
+                .as_deref(),
+            Some("acme_tid")
+        );
+        // Wrapper takes precedence over query (even an empty query tenant).
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant=from_query"), Some(&wrapper_acme))
+                .unwrap()
+                .as_deref(),
+            Some("acme")
+        );
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant="), Some(&wrapper_acme))
+                .unwrap()
+                .as_deref(),
+            Some("acme")
+        );
+        // Empty wrapper tenant falls back to query.
+        let wrapper_blank = json::parse(r#"{"spans":[{"trace_id":"aa"}],"tenant":"   "}"#).unwrap();
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant=a%26b%25"), Some(&wrapper_blank))
+                .unwrap()
+                .as_deref(),
+            Some("a&b%")
+        );
+        // Empty, whitespace-only, or oversized query tenant returns 400 matching single server.
+        for bad_q in ["tenant=", "tenant=%20", "tenant_id=", "tenant_id=%20%09"] {
+            let err = extract_span_branch_tenant(&mk_req(bad_q), Some(&wrapper_blank))
+                .expect_err(&format!("expected 400 for query '{bad_q}'"));
+            assert_eq!(err.0, 400, "query '{bad_q}' must return 400");
+            assert!(
+                err.1.contains("tenant_id must be a non-empty string"),
+                "query '{bad_q}' unexpected msg: {}",
+                err.1
+            );
+            let otlp_err = extract_span_branch_tenant(&mk_req(bad_q), None)
+                .expect_err(&format!("expected OTLP 400 for query '{bad_q}'"));
+            assert_eq!(otlp_err.0, 400);
+            assert!(otlp_err.1.contains("tenant_id must be a non-empty string"));
+        }
+        let oversized = format!("tenant={}", "a".repeat(257));
+        let err_oversized = extract_span_branch_tenant(&mk_req(&oversized), None)
+            .expect_err("oversized query tenant must return 400");
+        assert_eq!(err_oversized.0, 400);
+        assert!(err_oversized.1.contains("tenant_id must be a non-empty string"));
+        // Lone span `tenant_id` is an ordinary span attribute, never a branch tenant.
+        let lone_span = json::parse(r#"{"trace_id":"aa","span_id":"bb","tenant_id":"acme"}"#).unwrap();
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req(""), Some(&lone_span)).unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant=a%26b%25"), Some(&lone_span))
+                .unwrap()
+                .as_deref(),
+            Some("a&b%")
+        );
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant_id=acme_q"), Some(&lone_span))
+                .unwrap()
+                .as_deref(),
+            Some("acme_q")
+        );
+        // OTLP inspects only the query string.
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant=a%26b%25"), None)
+                .unwrap()
+                .as_deref(),
+            Some("a&b%")
+        );
+        assert_eq!(
+            span_batch_shard_path(false, Some("a&b%")),
+            "/api/v1/spans/batch?tenant=a%26b%25"
+        );
+        assert_eq!(
+            span_batch_shard_path(true, Some("a&b%")),
+            "/api/v1/spans/batch?dedup_span_id=1&tenant=a%26b%25"
+        );
+        assert_eq!(span_batch_shard_path(false, None), "/api/v1/spans/batch");
+        assert_eq!(
+            span_batch_shard_path(true, None),
+            "/api/v1/spans/batch?dedup_span_id=1"
+        );
+    }
+
+    #[test]
+    fn stale_route_refused_branch_span_batches_preserve_encoded_tenant() {
+        let (fresh, fresh_seen) = spawn_route_stub(|_| (201, r#"{"ingested":1}"#.to_string()));
+        let (coord, _stale) = stale_ring_coordinator(&fresh);
+        let st: &CoordinatorState = coord.state();
+
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/branches/exp/spans".into(),
+            query: "tenant=a%26b%25".into(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"000000000000000000000000000000aa","span_id":"00000000000000bb","name":"retry_branch"}"#.to_vec(),
+        };
+        let resp = route_span_write(st, &req, &[]);
+        assert_eq!(
+            resp.status,
+            201,
+            "stale-route retry of branch span write must succeed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let seen: Vec<String> = fresh_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("POST "))
+            .cloned()
+            .collect();
+        assert_eq!(seen.len(), 1, "expected one resent write: {seen:?}");
+        assert!(
+            seen[0].starts_with("POST /api/v1/spans/batch?tenant=a%26b%25 "),
+            "resent path must keep percent-encoded tenant=: {}",
+            seen[0]
+        );
+        assert!(
+            seen[0].to_ascii_lowercase().contains("x-trajectdb-branch: exp"),
+            "resent headers must keep x-trajectdb-branch: {}",
+            seen[0]
+        );
         drop(coord);
     }
 
