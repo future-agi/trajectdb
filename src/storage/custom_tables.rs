@@ -13029,6 +13029,10 @@ pub struct CustomTableSchema {
     /// Per-`col_id` `write_seq` cutoffs recorded by `CLEAR COLUMN`: rows with
     /// `write_seq < cleared_seq` read as default/null.
     pub col_cleared_before_seq: BTreeMap<u32, u64>,
+    /// `col_id`s of columns modified from `JSON` (including `Nullable(JSON)`) to a
+    /// non-`JSON` type at or above [`crate::cluster::apply_level::LEVEL_JSON_TYPE_CHANGE`],
+    /// so readers and filters still reconstruct shredded sub-columns from older segments.
+    pub json_fields_col_ids: BTreeSet<u32>,
     /// When `true` (default), undeclared top-level keys on `insert_rows` are
     /// preserved in the row & stored in `EXTRA_COL_ID` in `.ctseg`, and can be
     /// promoted into typed columns via `ADD COLUMN`.
@@ -13073,6 +13077,7 @@ impl CustomTableSchema {
             next_col_id: 1,
             dropped_col_ids: Vec::new(),
             col_cleared_before_seq: BTreeMap::new(),
+            json_fields_col_ids: BTreeSet::new(),
             allow_extra_columns: true,
             database: "default".to_string(),
             partition_by: None,
@@ -13171,6 +13176,11 @@ impl CustomTableSchema {
             }
         }
         for &id in self.col_cleared_before_seq.keys() {
+            if id > max_id && id < WRITE_SEQ_COL_ID {
+                max_id = id;
+            }
+        }
+        for &id in &self.json_fields_col_ids {
             if id > max_id && id < WRITE_SEQ_COL_ID {
                 max_id = id;
             }
@@ -13577,6 +13587,17 @@ impl CustomTableSchema {
             }
             m.insert("col_cleared_before_seq".into(), JsonValue::Object(cleared));
         }
+        if !self.json_fields_col_ids.is_empty() {
+            m.insert(
+                "json_fields_col_ids".into(),
+                JsonValue::Array(
+                    self.json_fields_col_ids
+                        .iter()
+                        .map(|&id| JsonValue::Int(id as i64))
+                        .collect(),
+                ),
+            );
+        }
         m.insert(
             "allow_extra_columns".into(),
             JsonValue::Bool(self.allow_extra_columns),
@@ -13694,6 +13715,15 @@ impl CustomTableSchema {
                 }
             }
         }
+        let json_fields_col_ids: BTreeSet<u32> = v
+            .get("json_fields_col_ids")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let allow_extra_columns = v
             .get("allow_extra_columns")
             .and_then(|x| x.as_bool())
@@ -13773,6 +13803,7 @@ impl CustomTableSchema {
             next_col_id,
             dropped_col_ids,
             col_cleared_before_seq,
+            json_fields_col_ids,
             allow_extra_columns,
             database,
             partition_by,
@@ -35534,10 +35565,19 @@ impl CustomTableStore {
         let col = &mut state.schema.columns[idx];
         let col_id = col.col_id;
         let type_changed = col.col_type != new_type;
+        let mark_json_fields =
+            matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json)
+                && !matches!(unwrap_custom_col_type_ct(&new_type), CustomColType::Json)
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_JSON_TYPE_CHANGE,
+                );
         col.col_type = new_type;
         if new_default.is_some() || new_default_expr.is_some() {
             col.default_value = new_default;
             col.default_expr = new_default_expr;
+        }
+        if mark_json_fields {
+            state.schema.json_fields_col_ids.insert(col_id);
         }
         if type_changed {
             let new_col_type = &state.schema.columns[idx].col_type;
@@ -71441,6 +71481,36 @@ fn filter_segment_surviving_rows(
                         if active_indices.is_empty() {
                             return Ok(Vec::new());
                         }
+                        if schema.json_fields_col_ids.contains(&col_def.col_id)
+                            && seg.json_subcols.keys().any(|(pid, _)| *pid == col_def.col_id)
+                        {
+                            let mut req_names = HashSet::with_capacity(1);
+                            req_names.insert(col_def.name.clone());
+                            let mut local_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
+                            let rows = read_segment_rows_selected(
+                                file,
+                                seg,
+                                schema,
+                                &active_indices,
+                                Some(&req_names),
+                                false,
+                                &mut local_cache,
+                                key_ring,
+                                block_cache,
+                            )?;
+                            let mut next = Vec::with_capacity(active_indices.len());
+                            for ((_, row), row_idx) in rows.into_iter().zip(active_indices) {
+                                let effective = row.get(&col_def.name).unwrap_or(&JsonValue::Null);
+                                if group.ops.iter().all(|op| op.matches_json(effective)) {
+                                    next.push(row_idx);
+                                    if group_limit == Some(next.len()) {
+                                        break;
+                                    }
+                                }
+                            }
+                            surviving = Some(next);
+                            continue;
+                        }
                         if !raw_cache.contains_key(&col_def.col_id)
                             && let Some(loaded) = read_ctseg_single_raw_block(
                                 file,
@@ -75815,14 +75885,12 @@ fn read_segment_rows_selected_ctx(
         }
         if seg.cols_by_id.contains_key(&col.col_id) {
             req_col_ids.push(col.col_id);
-            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
-                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
-                if !subcols.is_empty() {
-                    for &(_, scid) in &subcols {
-                        req_col_ids.push(scid);
-                    }
-                    jshred_parents.push((col.col_id, subcols));
+            let subcols = seg_jshred_subcols_for_col(seg, schema, col);
+            if !subcols.is_empty() {
+                for &(_, scid) in &subcols {
+                    req_col_ids.push(scid);
                 }
+                jshred_parents.push((col.col_id, subcols));
             }
         } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
             need_extra = true;
@@ -126742,14 +126810,12 @@ fn read_segment_rows_evolved_opts(
         }
         if seg.cols_by_id.contains_key(&col.col_id) {
             req_col_ids.push(col.col_id);
-            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
-                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
-                if !subcols.is_empty() {
-                    for &(_, scid) in &subcols {
-                        req_col_ids.push(scid);
-                    }
-                    jshred_parents.push((col.col_id, subcols));
+            let subcols = seg_jshred_subcols_for_col(seg, schema, col);
+            if !subcols.is_empty() {
+                for &(_, scid) in &subcols {
+                    req_col_ids.push(scid);
                 }
+                jshred_parents.push((col.col_id, subcols));
             }
         } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
             // Newly added column might promote a matching key from `__extra`!
@@ -126970,14 +127036,12 @@ where
         }
         if seg.cols_by_id.contains_key(&col.col_id) {
             req_col_ids.push(col.col_id);
-            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
-                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
-                if !subcols.is_empty() {
-                    for &(_, scid) in &subcols {
-                        req_col_ids.push(scid);
-                    }
-                    jshred_parents.push((col.col_id, subcols));
+            let subcols = seg_jshred_subcols_for_col(seg, schema, col);
+            if !subcols.is_empty() {
+                for &(_, scid) in &subcols {
+                    req_col_ids.push(scid);
                 }
+                jshred_parents.push((col.col_id, subcols));
             }
         } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
             need_extra = true;
@@ -158947,6 +159011,191 @@ mod fdbp_storage_compact_tests {
             )
             .is_err()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_modify_column_below_level3_and_single_statement_recovery() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JSON_TYPE_CHANGE};
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        for level in [1u32, 2u32] {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_json_mod_lvl{level}_recover_{}",
+                crate::SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                db.query("CREATE TABLE t (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+                    .unwrap();
+                db.query(
+                    r#"INSERT INTO t VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+                )
+                .unwrap();
+
+                // ALTER below level 3 must not mark json_fields_col_ids and must omit the key.
+                with_raft_apply_entry_for_test(1, 10, || {
+                    let _scope = ApplyLevelScope::enter(level);
+                    db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+                });
+                let schema = db.custom_tables().describe_table("t").unwrap();
+                assert!(
+                    schema.json_fields_col_ids.is_empty(),
+                    "level {level} ALTER must leave json_fields_col_ids empty"
+                );
+                assert!(
+                    schema.to_json().get("json_fields_col_ids").is_none(),
+                    "empty json_fields_col_ids must be omitted from schema JSON"
+                );
+
+                // Reading at level 3 keeps v1.13.2 unmarked behavior (residual only).
+                with_raft_apply_entry_for_test(1, 11, || {
+                    let _scope = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                    let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+                    assert_eq!(rows.len(), 2);
+                    assert_eq!(rows[0][1], JsonValue::String(r#"{"list":[1,2]}"#.into()));
+                    assert_eq!(rows[1][1], JsonValue::String("{}".into()));
+                    let cnt = db
+                        .query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                        .unwrap()
+                        .rows;
+                    assert_eq!(cnt, vec![vec![JsonValue::Int(0)]]);
+                });
+
+                // Insert a newer row with non-canonical spacing while column is String.
+                db.query(r#"INSERT INTO t VALUES (3, '{"b": 2}')"#).unwrap();
+
+                // Single-statement recovery at level 3 marks the column without re-parsing newer text.
+                with_raft_apply_entry_for_test(1, 12, || {
+                    let _scope = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                    db.query("ALTER TABLE t MODIFY COLUMN j JSON, MODIFY COLUMN j String")
+                        .unwrap();
+                });
+                let recovered_schema = db.custom_tables().describe_table("t").unwrap();
+                let j_col_id = recovered_schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name == "j")
+                    .unwrap()
+                    .col_id;
+                assert!(recovered_schema.json_fields_col_ids.contains(&j_col_id));
+
+                let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+                assert_eq!(rows.len(), 3);
+                assert_eq!(
+                    rows[0][1],
+                    JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into())
+                );
+                assert_eq!(rows[1][1], JsonValue::String(r#"{"n":2}"#.into()));
+                assert_eq!(
+                    rows[2][1],
+                    JsonValue::String(r#"{"b": 2}"#.into()),
+                    "newer String row must keep its exact text"
+                );
+                assert_eq!(
+                    db.query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                        .unwrap()
+                        .rows,
+                    vec![vec![JsonValue::Int(2)]]
+                );
+            }
+
+            // Reopen from disk and confirm recovered fields and newer text persist.
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+                assert_eq!(rows.len(), 3);
+                assert_eq!(
+                    rows[0][1],
+                    JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into())
+                );
+                assert_eq!(rows[1][1], JsonValue::String(r#"{"n":2}"#.into()));
+                assert_eq!(rows[2][1], JsonValue::String(r#"{"b": 2}"#.into()));
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn json_modify_column_level3_replay_and_batched_scan_reader() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JSON_TYPE_CHANGE};
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_json_mod_lvl3_replay_batched_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE t (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(
+                r#"INSERT INTO t VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+            )
+            .unwrap();
+
+            // Run the same level-3 ALTER twice (simulating crash replay where the second run
+            // already sees String): json_fields_col_ids must retain the column mark.
+            with_raft_apply_entry_for_test(1, 20, || {
+                let _scope = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+                db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+            });
+            let schema = db.custom_tables().describe_table("t").unwrap();
+            let j_col_id = schema.columns.iter().find(|c| c.name == "j").unwrap().col_id;
+            assert!(schema.json_fields_col_ids.contains(&j_col_id));
+        }
+
+        // Restart and verify both normal queries and the third reader (`scan_rows_after_write_seq_batched`).
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                rows[0][1],
+                JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into())
+            );
+            assert_eq!(rows[1][1], JsonValue::String(r#"{"n":2}"#.into()));
+            assert_eq!(
+                db.query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(2)]]
+            );
+
+            let mut collected: Vec<(i64, JsonValue)> = Vec::new();
+            let mut batch_count = 0usize;
+            db.custom_tables()
+                .scan_rows_after_write_seq_batched("t", 0, None, 1, |batch| {
+                    batch_count += 1;
+                    assert_eq!(batch.len(), 1);
+                    let row = &batch[0].1;
+                    let id = row.get("id").and_then(|v| v.as_i64()).unwrap();
+                    let j = row.get("j").cloned().unwrap_or(JsonValue::Null);
+                    collected.push((id, j));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(batch_count, 2);
+            collected.sort_by_key(|(id, _)| *id);
+            assert_eq!(
+                collected,
+                vec![
+                    (
+                        1,
+                        JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into()),
+                    ),
+                    (2, JsonValue::String(r#"{"n":2}"#.into())),
+                ]
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

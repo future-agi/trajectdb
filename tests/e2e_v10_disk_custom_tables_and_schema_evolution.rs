@@ -1292,3 +1292,228 @@ fn test_legacy_v09_snap_backward_compat_and_export_import_state_bytes() {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&dir2);
 }
+
+
+#[test]
+fn test_json_modify_column_preserves_shredded_fields_across_restart_optimize_and_update() {
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let expected_row1 = r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#;
+    let expected_row2 = r#"{"n":2}"#;
+
+    let assert_string_rows = |db: &TrajectDb, tbl: &str, stage: &str| {
+        let rows = db
+            .query(&format!("SELECT id, j FROM {tbl} ORDER BY id"))
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 2, "{stage}: row count");
+        assert_eq!(rows[0][0], JsonValue::Int(1), "{stage}: row 1 id");
+        assert_eq!(
+            rows[0][1],
+            JsonValue::String(expected_row1.into()),
+            "{stage}: row 1 j"
+        );
+        assert_eq!(rows[1][0], JsonValue::Int(2), "{stage}: row 2 id");
+        assert_eq!(
+            rows[1][1],
+            JsonValue::String(expected_row2.into()),
+            "{stage}: row 2 j"
+        );
+        let cnt = db
+            .query(&format!("SELECT count() FROM {tbl} WHERE j LIKE '%\"n\"%'"))
+            .unwrap()
+            .rows;
+        assert_eq!(cnt, vec![vec![JsonValue::Int(2)]], "{stage}: LIKE count");
+        let b_ids = db
+            .query(&format!(
+                "SELECT id FROM {tbl} WHERE j LIKE '%\"b\"%' ORDER BY id"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            b_ids,
+            vec![vec![JsonValue::Int(1)]],
+            "{stage}: LIKE nested key"
+        );
+    };
+
+    let assert_dynamic_rows = |db: &TrajectDb, tbl: &str, stage: &str| {
+        let rows = db
+            .query(&format!("SELECT id, j FROM {tbl} ORDER BY id"))
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 2, "{stage}: row count");
+        assert_eq!(
+            rows[0][1].to_canonical_string(),
+            expected_row1,
+            "{stage}: Dynamic row 1"
+        );
+        assert_eq!(
+            rows[1][1].to_canonical_string(),
+            expected_row2,
+            "{stage}: Dynamic row 2"
+        );
+    };
+
+    // 1. Single-segment, two-segment, Nullable(String), Nullable(JSON)->Nullable(String),
+    //    and Dynamic cases across ALTER, restart, and OPTIMIZE TABLE ... FINAL.
+    let dir = temp_test_dir("json_modify_column_preserve");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        // Single-segment String example
+        db.query("CREATE TABLE t (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            r#"INSERT INTO t VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+        )
+        .unwrap();
+        db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+        assert_string_rows(&db, "t", "single-seg after ALTER");
+
+        // Two-segment String case
+        db.query("CREATE TABLE t_two (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(r#"INSERT INTO t_two VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}')"#)
+            .unwrap();
+        db.custom_tables().flush_table("t_two").unwrap();
+        db.query(r#"INSERT INTO t_two VALUES (2, '{"n":2}')"#)
+            .unwrap();
+        db.custom_tables().flush_table("t_two").unwrap();
+        assert_eq!(
+            db.custom_tables()
+                .table_disk_stats("t_two")
+                .unwrap()
+                .segment_count,
+            2,
+            "t_two must have two flushed segment files"
+        );
+        db.query("ALTER TABLE t_two MODIFY COLUMN j String").unwrap();
+        assert_string_rows(&db, "t_two", "two-seg after ALTER");
+
+        // JSON -> Nullable(String)
+        db.query("CREATE TABLE t_nstr (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            r#"INSERT INTO t_nstr VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+        )
+        .unwrap();
+        db.query("ALTER TABLE t_nstr MODIFY COLUMN j Nullable(String)")
+            .unwrap();
+        assert_string_rows(&db, "t_nstr", "Nullable(String) after ALTER");
+
+        // Nullable(JSON) -> Nullable(String) with NULL row
+        db.query(
+            "CREATE TABLE t_njson (id Int64, j Nullable(JSON)) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            r#"INSERT INTO t_njson VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}'), (3, NULL)"#,
+        )
+        .unwrap();
+        db.query("ALTER TABLE t_njson MODIFY COLUMN j Nullable(String)")
+            .unwrap();
+        let nj_rows = db
+            .query("SELECT id, j FROM t_njson ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(nj_rows.len(), 3);
+        assert_eq!(nj_rows[0][1], JsonValue::String(expected_row1.into()));
+        assert_eq!(nj_rows[1][1], JsonValue::String(expected_row2.into()));
+        assert_eq!(nj_rows[2][1], JsonValue::Null);
+        assert_eq!(
+            db.query(r#"SELECT count() FROM t_njson WHERE j LIKE '%"n"%'"#)
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(2)]]
+        );
+
+        // JSON -> Dynamic
+        db.query("CREATE TABLE t_dyn (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            r#"INSERT INTO t_dyn VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+        )
+        .unwrap();
+        db.query("ALTER TABLE t_dyn MODIFY COLUMN j Dynamic").unwrap();
+        assert_dynamic_rows(&db, "t_dyn", "Dynamic after ALTER");
+
+        // Separate table for UPDATE before OPTIMIZE
+        db.query("CREATE TABLE t_upd (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            r#"INSERT INTO t_upd VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+        )
+        .unwrap();
+        db.query("ALTER TABLE t_upd MODIFY COLUMN j String").unwrap();
+    }
+
+    // Restart check before OPTIMIZE
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_string_rows(&db, "t", "single-seg after restart");
+        assert_string_rows(&db, "t_two", "two-seg after restart");
+        assert_string_rows(&db, "t_nstr", "Nullable(String) after restart");
+        assert_dynamic_rows(&db, "t_dyn", "Dynamic after restart");
+
+        let nj_rows = db
+            .query("SELECT id, j FROM t_njson ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(nj_rows.len(), 3);
+        assert_eq!(nj_rows[0][1], JsonValue::String(expected_row1.into()));
+        assert_eq!(nj_rows[1][1], JsonValue::String(expected_row2.into()));
+        assert_eq!(nj_rows[2][1], JsonValue::Null);
+
+        // UPDATE on t_upd while its segment still carries shredded sub-columns
+        db.query("UPDATE t_upd SET j = '' WHERE id = 2").unwrap();
+        let upd_rows = db
+            .query("SELECT id, j FROM t_upd ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(upd_rows.len(), 2);
+        assert_eq!(upd_rows[0][1], JsonValue::String(expected_row1.into()));
+        assert_eq!(upd_rows[1][1], JsonValue::String(String::new()));
+        assert_eq!(
+            db.query(r#"SELECT count() FROM t_upd WHERE j LIKE '%"n"%'"#)
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]]
+        );
+
+        // OPTIMIZE TABLE ... FINAL on all tables
+        for tbl in ["t", "t_two", "t_nstr", "t_njson", "t_dyn"] {
+            db.query(&format!("OPTIMIZE TABLE {tbl} FINAL")).unwrap();
+        }
+        assert_string_rows(&db, "t", "single-seg after OPTIMIZE");
+        assert_string_rows(&db, "t_two", "two-seg after OPTIMIZE");
+        assert_string_rows(&db, "t_nstr", "Nullable(String) after OPTIMIZE");
+        assert_dynamic_rows(&db, "t_dyn", "Dynamic after OPTIMIZE");
+        let nj_rows = db
+            .query("SELECT id, j FROM t_njson ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(nj_rows.len(), 3);
+        assert_eq!(nj_rows[0][1], JsonValue::String(expected_row1.into()));
+        assert_eq!(nj_rows[1][1], JsonValue::String(expected_row2.into()));
+        assert_eq!(nj_rows[2][1], JsonValue::Null);
+    }
+
+    // Restart after OPTIMIZE and UPDATE
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_string_rows(&db, "t", "single-seg after OPTIMIZE+restart");
+        assert_string_rows(&db, "t_two", "two-seg after OPTIMIZE+restart");
+        assert_string_rows(&db, "t_nstr", "Nullable(String) after OPTIMIZE+restart");
+        assert_dynamic_rows(&db, "t_dyn", "Dynamic after OPTIMIZE+restart");
+        let upd_rows = db
+            .query("SELECT id, j FROM t_upd ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(upd_rows.len(), 2);
+        assert_eq!(upd_rows[0][1], JsonValue::String(expected_row1.into()));
+        assert_eq!(upd_rows[1][1], JsonValue::String(String::new()));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

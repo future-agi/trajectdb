@@ -82,6 +82,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_ICEBERG_GZIP_METADATA`: unified Iceberg metadata selection and gzip metadata decoding (below level 3, metadata selection and errors are exactly those of `v1.13.2`).
 - `LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS`: clamping Iceberg `last-updated-ms` and server-generated `snapshot-log` timestamps monotonically from the replicated Raft entry timestamp (`purge_floor_ns`) rather than replica local clocks.
 - `LEVEL_ICEBERG_STAGED_COMMIT`: Iceberg REST staged-commit and `remove-snapshots` `snapshot-log` trimming (activated inside Multi-Raft log entries only when the entry is at level 3+ and carries `X-TrajectDB-Iceberg-Commit-Rules: 3` or higher). Until the last coordinator is upgraded and every shard is at level 3, a staged commit can still move `main` as in `v1.13.2`, so run snapshot expiry only after that. With several shards without Multi-Raft, send no catalog commits from the first upgraded shard until the last one.
+- `LEVEL_JSON_TYPE_CHANGE`: preserving shredded fields when `ALTER TABLE ... MODIFY COLUMN` changes a `JSON` (or `Nullable(JSON)`) column to a non-`JSON` type.
 - `LEVEL_LAKE_READER_V3`: updated external Parquet/Iceberg lake readers and `%2F`/`%5C` external table locations.
 - `LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT`: recursive `LowCardinality(Nullable(...))` nullability detection in the custom-table `LEFT JOIN` `COUNT(right.col)` fast path.
 - `LEVEL_MERGE_COMBINATOR_CHECK`: `*Merge` combinator state-kind validation on stored materialized view and inline `__ch_state__` partial states during replicated SQL DML.
@@ -109,6 +110,12 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_WIDE_INT_TOPK`: wide-integer numeric Top-K and `OPTIMIZE` ordering.
 
 Builds earlier than `1.13` (`1.12.0` and earlier) do not read `apply_level.state`, ignore the `apply_level` key and apply any entry they decode under their own rules. Do not run them against a shard directory that has adopted apply level 2 or 3, and do not roll a replica back in place to `1.12.0` (after level 2/3 adoption) or to `1.13.2` (after level 3 adoption). Restoring every replica of the shard together from the pre-upgrade backup is the only supported rollback once a higher apply level is adopted; see [rollback](#rollback).
+
+**`JSON` columns changed to another type before apply level 3.** A `JSON` (or `Nullable(JSON)`) column changed to a non-`JSON` type (such as `String`, `Nullable(String)`, or `Dynamic`) before this release or below apply level 3 (`LEVEL_JSON_TYPE_CHANGE`) has no `json_fields_col_ids` mark and continues to read historical segments as in `v1.13.2`. To restore shredded fields on such a column:
+
+1. Pause `UPDATE`, `DELETE`, `INSERT ... SELECT`, the encryption upgrade, and every compaction (`OPTIMIZE TABLE`, `POST /api/v1/admin/compact`, `trajectdb compact`), including the weekly `VACUUM` ([maintenance schedule](maintenance-and-compaction.md)).
+2. Once every shard has adopted apply level 3 (earlier levels have no effect), run `ALTER TABLE t MODIFY COLUMN j JSON, MODIFY COLUMN j String` as a single statement, ending with the column's present type.
+3. On a replicated cluster, count rows with a known field on each replica. Rebuild any replica with fewer matching rows from a leader that has all of them, once that leader's `snapshot_index` is past the `ALTER TABLE` statement (older snapshots lack those fields, and no command forces a new snapshot).
 
 **Replicated relational transaction limits.** Direct relational transactions enforce client limits of 64 nested savepoints and 64 MiB of staged mutation bytes (`src/storage/relations.rs`). Inside replicated apply (Multi-Raft log apply, replicated migrations, and WAL replay), those two client caps are skipped while exact staged-byte accounting and savepoint rollback restoration remain intact, so already-committed or upgrading replicated transactions never halt shard replicas.
 

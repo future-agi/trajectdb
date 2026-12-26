@@ -96043,4 +96043,148 @@ mod routed_replication_tests {
         drop(follower_db);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn level3_json_modify_column_delete_parity_across_unflushed_flushed_and_snapshot_replicas()
+    -> Result<()> {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_STATE_FILE, ApplyLevelScope, LEVEL_JSON_TYPE_CHANGE,
+            encode_apply_level_state,
+        };
+
+        let dir = temp_dir("lvl3_json_mod_delete_parity");
+        let unflushed_dir = dir.join("unflushed");
+        let flushed_dir = dir.join("flushed");
+        let follower_dir = dir.join("follower");
+
+        // Persist level 3 on the flushed leader's shard directory so the snapshot carries level 3.
+        let leader_persist = flushed_dir.join("multi_raft").join("shard_7");
+        fs::create_dir_all(&leader_persist)?;
+        fs::write(
+            leader_persist.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_JSON_TYPE_CHANGE),
+        )?;
+
+        let unflushed_db = Arc::new(TrajectDb::open(DbConfig::new(unflushed_dir.join("db")))?);
+        let flushed_db = Arc::new(TrajectDb::open(DbConfig::new(flushed_dir.join("db")))?);
+
+        for db in [&unflushed_db, &flushed_db] {
+            with_raft_apply_entry_for_test(7, 1, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                db.query("CREATE TABLE t (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+                    .unwrap();
+                db.query(
+                    r#"INSERT INTO t VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+                )
+                .unwrap();
+            });
+        }
+
+        // Flush `flushed_db` before the ALTER so it has a shredded .ctseg file, while
+        // `unflushed_db` still holds the rows in its memtable.
+        flushed_db.custom_tables().flush_table("t")?;
+        assert_eq!(flushed_db.custom_tables().table_disk_stats("t")?.segment_count, 1);
+        assert_eq!(unflushed_db.custom_tables().table_disk_stats("t")?.segment_count, 0);
+
+        for db in [&unflushed_db, &flushed_db] {
+            with_raft_apply_entry_for_test(7, 2, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+            });
+        }
+
+        // Take a level-3 snapshot AFTER the ALTER and install it onto a fresh follower.
+        let lcfg = ShardRaftConfig::new(
+            7,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &flushed_dir,
+            Arc::clone(&flushed_db),
+        );
+        let leader = ShardRaftGroup::open(lcfg)?;
+        assert_eq!(leader.apply_level(), LEVEL_JSON_TYPE_CHANGE);
+        assert!(leader.trigger_election()?.is_none());
+        let snap_idx = leader.force_compact_snapshot()?;
+        assert!(snap_idx >= 1);
+
+        let manifest = {
+            let rt = leader.runtime.lock().unwrap();
+            SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                .expect("compaction writes a stream manifest")
+        };
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        let follower_db = Arc::new(TrajectDb::open(DbConfig::new(follower_dir.join("db")))?);
+        let fcfg = ShardRaftConfig::new(
+            7,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &follower_dir,
+            Arc::clone(&follower_db),
+        );
+        let follower = ShardRaftGroup::open(fcfg)?;
+        let fterm = follower.runtime.lock().unwrap().node.current_term + 1;
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin")))?;
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(7, manifest.applied_index, seq, &disk, None)?;
+            let req = InstallSnapshotReq {
+                term: fterm,
+                leader_id: 1,
+                last_included_index: manifest.applied_index,
+                last_included_term: fterm,
+                data: bytes,
+            };
+            let resp = follower.handle_install_snapshot_chunk(
+                &req,
+                seq,
+                manifest.chunk_count,
+                seq + 1 == manifest.chunk_count,
+            )?;
+            assert!(resp.success);
+        }
+        assert_eq!(follower.apply_level(), LEVEL_JSON_TYPE_CHANGE);
+
+        // Apply the same DELETE across all three replicas and verify identical remaining row.
+        for (name, db) in [
+            ("unflushed", &unflushed_db),
+            ("flushed", &flushed_db),
+            ("snapshot_follower", &follower_db),
+        ] {
+            with_raft_apply_entry_for_test(7, 3, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                let before_cnt = db
+                    .query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                    .unwrap()
+                    .rows;
+                assert_eq!(
+                    before_cnt,
+                    vec![vec![JsonValue::Int(2)]],
+                    "{name}: pre-delete LIKE count"
+                );
+                db.query(r#"DELETE FROM t WHERE j LIKE '%"b"%'"#).unwrap();
+            });
+            let rows = db.query("SELECT id, j FROM t ORDER BY id")?.rows;
+            assert_eq!(
+                rows,
+                vec![vec![JsonValue::Int(2), JsonValue::String(r#"{"n":2}"#.into())]],
+                "{name}: DELETE WHERE j LIKE '%\"b\"%' must leave only row 2"
+            );
+            let after_cnt = db.query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)?.rows;
+            assert_eq!(
+                after_cnt,
+                vec![vec![JsonValue::Int(1)]],
+                "{name}: post-delete LIKE count"
+            );
+        }
+
+        drop(follower);
+        drop(leader);
+        drop(follower_db);
+        drop(flushed_db);
+        drop(unflushed_db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

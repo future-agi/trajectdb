@@ -49,6 +49,7 @@
 //! - [`LEVEL_ICEBERG_GZIP_METADATA`]: unified Iceberg metadata selection and gzip metadata decoding (below level 3, metadata selection and errors are exactly those of `v1.13.2`).
 //! - [`LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS`]: clamping Iceberg `last-updated-ms` and server-generated `snapshot-log` timestamps monotonically from the replicated Raft entry timestamp (`purge_floor_ns`) rather than replica local clocks.
 //! - [`LEVEL_ICEBERG_STAGED_COMMIT`]: Iceberg REST `commit_table_updates` staged-commit skipping, explicit `parent-snapshot-id` mismatch skipping, and `remove-snapshots` `snapshot-log` trimming when a Multi-Raft log entry carries `X-TrajectDB-Iceberg-Commit-Rules: 3` (or higher).
+//! - [`LEVEL_JSON_TYPE_CHANGE`]: preserving shredded fields when `ALTER TABLE ... MODIFY COLUMN` changes a `JSON` (or `Nullable(JSON)`) column to a non-`JSON` type.
 //! - [`LEVEL_LAKE_READER_V3`]: updated external Parquet and Iceberg lake reader rules (Hive partition percent-decoding, Arrow `Map` decoding, literal `%2F`/`%5C` external locations and artifact URIs, unified `NNNNN-<uuid>.metadata.json` discovery, current schema selection and exact-first column lookup, `UInt64` join/predicate keys, delete-file pruning and per-row equality-delete key budgeting, and strict `AS OF TIMESTAMP` expired/off-branch `NotFound` resolution).
 //! - [`LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT`]: recursive `LowCardinality(Nullable(...))` nullability detection in the custom-table `LEFT JOIN` `COUNT(right.col)` fast path.
 //! - [`LEVEL_MERGE_COMBINATOR_CHECK`]: `*Merge` combinator state-kind validation on stored materialized view and inline `__ch_state__` partial states during replicated SQL DML.
@@ -730,6 +731,14 @@ pub const LEVEL_LAKE_READER_V3: u32 = 3;
 /// (levels 1 and 2) or without that header inside a log entry, replicated apply keeps exact
 /// `v1.13.2` commit behavior.
 pub const LEVEL_ICEBERG_STAGED_COMMIT: u32 = 3;
+
+/// First level at which `ALTER TABLE ... MODIFY COLUMN` changing a `JSON` column (including
+/// `Nullable(JSON)`) to a non-`JSON` type records its `col_id` in `json_fields_col_ids` so
+/// readers and filters keep reconstructing shredded sub-columns from historical segments. Below
+/// this level (levels 1 and 2), replicated apply leaves `json_fields_col_ids` unchanged so
+/// mixed-version replicas match `v1.13.2` during rolling upgrades and log replay.
+pub const LEVEL_JSON_TYPE_CHANGE: u32 = 3;
+
 /// First level at which the custom-table `LEFT JOIN` `COUNT(right.col)` fast path uses recursive
 /// `CustomColType::is_nullable()` so `LowCardinality(Nullable(...))` columns skip `NULL` values
 /// identically to plain `Nullable(...)`. Below it (including level 2 clusters running `v1.13.2`),
@@ -4127,5 +4136,25 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
             assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
         }
+    }
+
+    #[test]
+    fn json_type_change_gate_uses_level_3() {
+        assert_eq!(LEVEL_JSON_TYPE_CHANGE, 3);
+        assert!(apply_semantics_at_least(LEVEL_JSON_TYPE_CHANGE));
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(apply_semantics_at_least(LEVEL_JSON_TYPE_CHANGE));
+        }
+        for legacy_lvl in [1u32, LEVEL_JSON_TYPE_CHANGE - 1] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+                let _level = ApplyLevelScope::enter(legacy_lvl);
+                assert!(!apply_semantics_at_least(LEVEL_JSON_TYPE_CHANGE));
+            });
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+            let _level = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+            assert!(apply_semantics_at_least(LEVEL_JSON_TYPE_CHANGE));
+        });
     }
 }
