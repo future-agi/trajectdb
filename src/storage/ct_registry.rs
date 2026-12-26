@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-/// Shared count of table state changes (`TRA-392`). Every change to a published table state,
+/// Shared count of table state changes. Every change to a published table state,
 /// and every table added, renamed, dropped or replaced, bumps it once the change is visible.
 /// Readers of the count may therefore assume that every change it counts is already in the
 /// states they read afterwards.
@@ -810,7 +810,7 @@ mod tests {
         TableState::new(schema, Vec::new(), Vec::new(), 1, 1, 0, true, 0, 0)
     }
 
-    /// TRA-392: the change counter moves on every table state change an object-store publish
+    /// the change counter moves on every table state change an object-store publish
     /// has to carry, and stays put on reads and on a failed rewrite.
     #[test]
     fn write_count_tracks_state_changes_not_reads() {

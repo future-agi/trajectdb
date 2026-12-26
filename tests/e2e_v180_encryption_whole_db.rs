@@ -1,4 +1,4 @@
-//! End-to-End Verification Suite for Whole-DB Zero-Plaintext Encryption-at-Rest (Track 5B):
+//! End-to-End Verification Suite for Whole-DB Zero-Plaintext Encryption-at-Rest (B):
 //!
 //! 1. **Forensic Zero-Plaintext Disk Walk**:
 //!    Ingests high-entropy secret canaries across Spans (`.tseg`, Merkle `.tpak`, `fulltext.tidx`,
@@ -1565,7 +1565,9 @@ fn encrypted_open_rebuilds_vector_index_over_load_limit() {
         }
     }
 
-    // 5. Read-only and object_store_primary nodes must refuse over-limit files and name the file.
+    // 5. Read-only and object_store_primary nodes use the large reader (up to u32::MAX), so they
+    //    still refuse this empty/truncated payload on decode failure and name both the file and
+    //    the decoded size mismatch.
     for target_file in ["vectors.thnsw", "vectors_d3.thnsw"] {
         let dir = tmp.path().join(format!("ro_osp_{target_file}"));
         copy_dir_recursive(&base_dir, &dir);
@@ -1578,12 +1580,16 @@ fn encrypted_open_rebuilds_vector_index_over_load_limit() {
             cfg.read_only = true;
             cfg.async_secondary_indexing = false;
             let err = TrajectDb::open(cfg).err().unwrap_or_else(|| {
-                panic!("read_only must refuse over-limit {target_file}")
+                panic!("read_only must refuse truncated over-limit {target_file}")
             });
             let msg = err.to_string();
             assert!(
                 msg.contains(target_file),
                 "read_only error must name {target_file}, got: {msg}"
+            );
+            assert!(
+                msg.contains("LZ4 decoded size 0 != expected 268435457"),
+                "read_only error must report decoded size mismatch, got: {msg}"
             );
         }
 
@@ -1596,12 +1602,16 @@ fn encrypted_open_rebuilds_vector_index_over_load_limit() {
             cfg.cold_store = Some(store);
             cfg.async_secondary_indexing = false;
             let err = TrajectDb::open(cfg).err().unwrap_or_else(|| {
-                panic!("object_store_primary must refuse over-limit {target_file}")
+                panic!("object_store_primary must refuse truncated over-limit {target_file}")
             });
             let msg = err.to_string();
             assert!(
                 msg.contains(target_file),
                 "object_store_primary error must name {target_file}, got: {msg}"
+            );
+            assert!(
+                msg.contains("LZ4 decoded size 0 != expected 268435457"),
+                "object_store_primary error must report decoded size mismatch, got: {msg}"
             );
         }
     }

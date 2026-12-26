@@ -1343,3 +1343,315 @@ fn exact_numeric_and_mergetree_decimal_copy_roundtrip() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pgwire_constraint_violations_return_sqlstate_23505_and_23502() {
+    use trajectdb::error::DbError;
+    use trajectdb::server::pgwire::pg_sqlstate;
+
+    let dir = temp_dir("constraint_sqlstates");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let server = spawn_pgwire_server_with_config(
+        db.clone(),
+        PgWireConfig::new("127.0.0.1:0"),
+    )
+    .unwrap();
+    let addr = server.addr.clone();
+
+    let mut s1 = pg_connect(&addr);
+    let mut s2 = pg_connect(&addr);
+
+    // Positive control: table creation and unique non-null insert succeed.
+    let r = pg_simple(
+        &mut s1,
+        "CREATE TABLE claims (id INT PRIMARY KEY, owner TEXT NOT NULL)",
+    );
+    assert!(r.error_code.is_none(), "create table failed: {:?}", r.error_msg);
+    let r = pg_simple(&mut s1, "INSERT INTO claims VALUES (1, 'a')");
+    assert!(r.error_code.is_none(), "initial insert failed: {:?}", r.error_msg);
+
+    // Direct duplicate primary key -> 23505 (unique_violation).
+    let dup = pg_simple(&mut s1, "INSERT INTO claims VALUES (1, 'b')");
+    assert_eq!(
+        dup.error_code.as_deref(),
+        Some("23505"),
+        "duplicate PK INSERT must report SQLSTATE 23505, got {:?} ({:?})",
+        dup.error_code,
+        dup.error_msg
+    );
+
+    // Concurrent transaction race refused at COMMIT -> 23505.
+    assert!(pg_simple(&mut s1, "BEGIN").error_code.is_none());
+    assert!(pg_simple(&mut s2, "BEGIN").error_code.is_none());
+    assert!(pg_simple(&mut s1, "INSERT INTO claims VALUES (2, 'worker1')").error_code.is_none());
+    assert!(pg_simple(&mut s2, "INSERT INTO claims VALUES (2, 'worker2')").error_code.is_none());
+    let c1 = pg_simple(&mut s1, "COMMIT");
+    assert!(c1.error_code.is_none(), "winner COMMIT failed: {:?}", c1.error_msg);
+    let c2 = pg_simple(&mut s2, "COMMIT");
+    assert_eq!(
+        c2.error_code.as_deref(),
+        Some("23505"),
+        "losing COMMIT on duplicate PK must report SQLSTATE 23505, got {:?} ({:?})",
+        c2.error_code,
+        c2.error_msg
+    );
+    let _ = pg_simple(&mut s2, "ROLLBACK");
+
+    // Concurrent transaction race refused at COMMIT AND CHAIN -> 23505.
+    assert!(pg_simple(&mut s1, "BEGIN").error_code.is_none());
+    assert!(pg_simple(&mut s2, "BEGIN").error_code.is_none());
+    assert!(pg_simple(&mut s1, "INSERT INTO claims VALUES (20, 'w1')").error_code.is_none());
+    assert!(pg_simple(&mut s2, "INSERT INTO claims VALUES (20, 'w2')").error_code.is_none());
+    assert!(pg_simple(&mut s1, "COMMIT").error_code.is_none());
+    let c2_chain = pg_simple(&mut s2, "COMMIT AND CHAIN");
+    assert_eq!(
+        c2_chain.error_code.as_deref(),
+        Some("23505"),
+        "losing COMMIT AND CHAIN on duplicate PK must report SQLSTATE 23505, got {:?} ({:?})",
+        c2_chain.error_code,
+        c2_chain.error_msg
+    );
+    let _ = pg_simple(&mut s2, "ROLLBACK");
+
+    // Real concurrent write conflict (target row deleted before COMMIT) -> 40001 (serialization_failure),
+    // NOT 42000, on both COMMIT and COMMIT AND CHAIN so drivers keep retrying.
+    assert!(pg_simple(&mut s1, "INSERT INTO claims VALUES (30, 'initial')").error_code.is_none());
+    assert!(pg_simple(&mut s1, "BEGIN").error_code.is_none());
+    assert!(pg_simple(&mut s2, "BEGIN").error_code.is_none());
+    assert!(pg_simple(&mut s2, "UPDATE claims SET owner = 'tx2' WHERE id = 30").error_code.is_none());
+    assert!(pg_simple(&mut s1, "DELETE FROM claims WHERE id = 30").error_code.is_none());
+    assert!(pg_simple(&mut s1, "COMMIT").error_code.is_none());
+    let conflict_commit = pg_simple(&mut s2, "COMMIT");
+    assert_eq!(
+        conflict_commit.error_code.as_deref(),
+        Some("40001"),
+        "real write conflict at COMMIT must report SQLSTATE 40001, got {:?} ({:?})",
+        conflict_commit.error_code,
+        conflict_commit.error_msg
+    );
+    let _ = pg_simple(&mut s2, "ROLLBACK");
+
+    assert!(pg_simple(&mut s1, "INSERT INTO claims VALUES (31, 'initial')").error_code.is_none());
+    assert!(pg_simple(&mut s1, "BEGIN").error_code.is_none());
+    assert!(pg_simple(&mut s2, "BEGIN").error_code.is_none());
+    assert!(pg_simple(&mut s2, "UPDATE claims SET owner = 'tx2' WHERE id = 31").error_code.is_none());
+    assert!(pg_simple(&mut s1, "DELETE FROM claims WHERE id = 31").error_code.is_none());
+    assert!(pg_simple(&mut s1, "COMMIT").error_code.is_none());
+    let conflict_chain = pg_simple(&mut s2, "COMMIT AND CHAIN");
+    assert_eq!(
+        conflict_chain.error_code.as_deref(),
+        Some("40001"),
+        "real write conflict at COMMIT AND CHAIN must report SQLSTATE 40001, got {:?} ({:?})",
+        conflict_chain.error_code,
+        conflict_chain.error_msg
+    );
+    let _ = pg_simple(&mut s2, "ROLLBACK");
+
+    // NOT NULL violations on relational columns and PK -> 23502 (not_null_violation).
+    let nn1 = pg_simple(&mut s1, "INSERT INTO claims VALUES (3, NULL)");
+    assert_eq!(
+        nn1.error_code.as_deref(),
+        Some("23502"),
+        "NOT NULL column violation must report SQLSTATE 23502, got {:?} ({:?})",
+        nn1.error_code,
+        nn1.error_msg
+    );
+    let nn2 = pg_simple(&mut s1, "INSERT INTO claims VALUES (NULL, 'c')");
+    assert_eq!(
+        nn2.error_code.as_deref(),
+        Some("23502"),
+        "NULL primary key violation must report SQLSTATE 23502, got {:?} ({:?})",
+        nn2.error_code,
+        nn2.error_msg
+    );
+
+    // Non-Nullable MergeTree float column NULL refusal -> 23502.
+    let r = pg_simple(
+        &mut s1,
+        "CREATE TABLE mt_nn_sqlstate (id Int64, x Float64) ENGINE = MergeTree ORDER BY id",
+    );
+    assert!(r.error_code.is_none(), "create MergeTree failed: {:?}", r.error_msg);
+    let nn_mt = pg_simple(&mut s1, "INSERT INTO mt_nn_sqlstate VALUES (1, NULL)");
+    assert_eq!(
+        nn_mt.error_code.as_deref(),
+        Some("23502"),
+        "non-Nullable MergeTree NULL insert must report SQLSTATE 23502, got {:?} ({:?})",
+        nn_mt.error_code,
+        nn_mt.error_msg
+    );
+
+    // Relayed coordinator / shard / Multi-Raft constraint errors preserve 23505 and 23502,
+    // while unrelated identifier text stays 42000.
+    for (err, expected) in [
+        (
+            DbError::InvalidArgument(
+                r#"shard query HTTP 400: {"error":"Invalid argument: UNIQUE / PRIMARY KEY constraint violated on 'claims.id' = 1"}"#.into(),
+            ),
+            "23505",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"{"error":"Invalid argument: UNIQUE / PRIMARY KEY constraint violated on 'claims.id' = 1"}"#.into(),
+            ),
+            "23505",
+        ),
+        (
+            DbError::InvalidArgument(
+                "Multi-Raft quorum write failed for shard 0: Invalid argument: UNIQUE / PRIMARY KEY constraint violated on 'claims.id' = 1".into(),
+            ),
+            "23505",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"shard query HTTP 400: {"error":"Invalid argument: NOT NULL / PRIMARY KEY constraint violated on 'claims.owner'"}"#.into(),
+            ),
+            "23502",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"{"error":"Invalid argument: cannot insert NULL into non-Nullable column 'x' of type Float64"}"#.into(),
+            ),
+            "23502",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"{"code":62,"committed_shards":[],"error":"shard_insert_failure","failed_shards":[{"error":"HTTP 400: Code: 62. DB::Exception: Invalid argument: UNIQUE / PRIMARY KEY constraint violated on 'claims.id' = 1\n","shard_id":0}],"message":"m","partial_commit":false}"#.into(),
+            ),
+            "23505",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"{"code":62,"committed_shards":[],"error":"shard_insert_failure","failed_shards":[{"error":"HTTP 400: UNIQUE / PRIMARY KEY constraint violated on 'claims.id' = 1","shard_id":0}],"message":"m","partial_commit":false}"#.into(),
+            ),
+            "23505",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"{"code":62,"committed_shards":[],"error":"shard_insert_failure","failed_shards":[{"error":"HTTP 400: Code: 62. DB::Exception: Invalid argument: NOT NULL / PRIMARY KEY constraint violated on 'claims.owner'\n","shard_id":0}],"message":"m","partial_commit":false}"#.into(),
+            ),
+            "23502",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"{"code":62,"committed_shards":[],"error":"shard_insert_failure","failed_shards":[{"error":"HTTP 400: Code: 62. DB::Exception: Invalid argument: cannot insert NULL into non-Nullable column 'x' of type Float64\n","shard_id":0}],"message":"m","partial_commit":false}"#.into(),
+            ),
+            "23502",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"{"code":62,"committed_shards":[],"error":"shard_insert_failure","failed_shards":[{"error":"HTTP 400: cannot insert NULL into non-Nullable column 'x' of type Float64","shard_id":0}],"message":"m","partial_commit":false}"#.into(),
+            ),
+            "23502",
+        ),
+        (
+            DbError::InvalidArgument(
+                "serialization conflict on 'claims': target row was concurrently deleted before COMMIT".into(),
+            ),
+            "40001",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"shard query HTTP 409: {"error":"Conflict: concurrent write conflict"}"#.into(),
+            ),
+            "40001",
+        ),
+        (
+            DbError::QueryExec(
+                "unknown column 'UNIQUE / PRIMARY KEY constraint violated on claims.id'".into(),
+            ),
+            "42000",
+        ),
+    ] {
+        assert_eq!(pg_sqlstate(&err, false), expected, "{err}");
+    }
+
+    // Live coordinator + shard relay: constraint violations through CoordinatorClickHouseHandler
+    // (the same path used by coordinator PGwire) must preserve 23505 and 23502, never 42000.
+    {
+        use trajectdb::cluster::coordinator::{
+            parse_shard_spec, spawn_coordinator_with_config, CoordinatorClickHouseHandler,
+            CoordinatorConfig,
+        };
+        use trajectdb::server::clickhouse_tcp::ClickHouseTcpHandler;
+        use trajectdb::server::http::spawn_server;
+
+        let cdir = temp_dir("constraint_sqlstates_coord");
+        let shard_db = TrajectDb::open(DbConfig::new(cdir.join("shard0"))).unwrap();
+        let shard_srv = spawn_server(shard_db.clone(), "127.0.0.1:0", 2).unwrap();
+        let ring = parse_shard_spec(&format!("0=http://{}", shard_srv.addr)).unwrap();
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+        let handler = CoordinatorClickHouseHandler::new(coord.state().clone());
+        let principal = handler.authenticate(None).unwrap();
+
+        // 1. Custom MergeTree table via JSONEachRow routed write (`failed_shards` + ClickHouse
+        //    `Code: 62. DB::Exception:` body) -> must preserve 23502 instead of 42000.
+        handler
+            .execute_query(
+                "CREATE TABLE coord_mt_nn (id Int64, x Float64) ENGINE = MergeTree ORDER BY id",
+                &principal,
+            )
+            .unwrap();
+        let mt_nn_err = handler
+            .execute_query("INSERT INTO coord_mt_nn VALUES (1, NULL)", &principal)
+            .expect_err("non-Nullable MergeTree NULL through coordinator must fail");
+        assert_eq!(
+            pg_sqlstate(&mt_nn_err, false),
+            "23502",
+            "coordinator-relayed non-Nullable MergeTree NULL must map to 23502, got {mt_nn_err}"
+        );
+
+        // 2. Relational table via routed SQL (`POST /api/v1/query`) & scatter-gather UPDATE:
+        //    duplicate PK -> 23505 and NOT NULL -> 23502.
+        handler
+            .execute_query(
+                "CREATE TABLE coord_claims (id INT PRIMARY KEY, owner TEXT NOT NULL)",
+                &principal,
+            )
+            .unwrap();
+        handler
+            .execute_query("INSERT INTO coord_claims VALUES (1, concat('a', ''))", &principal)
+            .unwrap();
+        handler
+            .execute_query("INSERT INTO coord_claims VALUES (2, concat('b', ''))", &principal)
+            .unwrap();
+
+        let dup_ins_err = handler
+            .execute_query("INSERT INTO coord_claims VALUES (1, concat('c', ''))", &principal)
+            .expect_err("duplicate PK INSERT through coordinator must fail");
+        assert_eq!(
+            pg_sqlstate(&dup_ins_err, false),
+            "23505",
+            "coordinator-relayed duplicate PK INSERT must map to 23505, got {dup_ins_err}"
+        );
+
+        let dup_upd_err = handler
+            .execute_query("UPDATE coord_claims SET id = 1 WHERE id = 2", &principal)
+            .expect_err("duplicate PK UPDATE through coordinator must fail");
+        assert_eq!(
+            pg_sqlstate(&dup_upd_err, false),
+            "23505",
+            "coordinator-relayed duplicate PK UPDATE must map to 23505, got {dup_upd_err}"
+        );
+
+        let nn_upd_err = handler
+            .execute_query("UPDATE coord_claims SET owner = NULL WHERE id = 1", &principal)
+            .expect_err("NOT NULL UPDATE through coordinator must fail");
+        assert_eq!(
+            pg_sqlstate(&nn_upd_err, false),
+            "23502",
+            "coordinator-relayed NOT NULL UPDATE must map to 23502, got {nn_upd_err}"
+        );
+
+        coord.stop();
+        shard_srv.stop();
+        drop(shard_db);
+        let _ = std::fs::remove_dir_all(&cdir);
+    }
+
+    drop(s1);
+    drop(s2);
+    drop(server);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

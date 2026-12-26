@@ -35,6 +35,9 @@ use crate::crypto::x25519::{X25519_KEY_LEN, X25519PublicKey, X25519SecretKey};
 use crate::crypto::xchacha20::zeroize_bytes;
 use crate::error::{DbError, Result};
 
+/// Verified peer certificate `(san_entries, subject_common_names)` extracted from an X.509 leaf.
+pub type PeerCertIdentities = (Vec<(u8, String)>, Vec<String>);
+
 /// Wire length of an IETF `X25519MLKEM768` (`0x11ec`) client key share:
 /// `ML-KEM-768 ek (1184 B) || X25519 pk (32 B) = 1216 B`.
 pub const X25519MLKEM768_CLIENT_SHARE_LEN: usize = MLKEM768_EK_LEN + X25519_KEY_LEN;
@@ -1519,9 +1522,8 @@ impl MaybeTlsStream {
     /// Return verified client-certificate `(san_entries, subject_common_names)` on a TLS server
     /// connection (`(tag, value)` where `0x82` is `dNSName` and `0x86` is `URI`, plus X.509
     /// Subject `CN` OID `2.5.4.3` values). Returns `None` if plaintext or no client certificate
-    /// was presented (`TRA-14`).
-    #[allow(clippy::type_complexity)]
-    pub fn peer_cert_identities(&self) -> Option<(Vec<(u8, String)>, Vec<String>)> {
+    /// was presented.
+    pub fn peer_cert_identities(&self) -> Option<PeerCertIdentities> {
         let Self::TlsServer(g) = self else {
             return None;
         };

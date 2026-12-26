@@ -928,5 +928,262 @@ class RetryAndBatchSafetyTests(unittest.TestCase):
                 )
 
 
+    def test_guarded_delete_no_retry_on_connection_close_after_send(self):
+        cases = [
+            ("rollup_no_tenant", lambda c: c.drop_rollup_view("r")),
+            ("rollup_blank_tenant", lambda c: c.drop_rollup_view("r", tenant_id="   ")),
+            ("external_no_tenant", lambda c: c.drop_external_table("e")),
+            ("external_with_tenant", lambda c: c.drop_external_table("e", tenant_id="acme")),
+        ]
+        for label, invoke in cases:
+            with self.subTest(case=label):
+                calls = 0
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    protocol_version = "HTTP/1.1"
+
+                    def log_message(self, *args):
+                        pass
+
+                    def do_GET(self):
+                        body = b'{"status":"ok"}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def do_DELETE(self):
+                        nonlocal calls
+                        calls += 1
+                        self.close_connection = True
+
+                srv, thr, url = _start_mock_server(Handler)
+                client = TrajectClient(url, timeout=1.0, max_retries=3, backoff_base_secs=0.01)
+                try:
+                    # Also verify a pooled keep-alive connection fails closed without retry.
+                    if label == "rollup_no_tenant":
+                        self.assertEqual(client.health()["status"], "ok")
+                    with self.assertRaises(Exception):
+                        invoke(client)
+                finally:
+                    client.close()
+                    _stop_mock_server(srv, thr)
+
+                self.assertEqual(
+                    calls,
+                    1,
+                    f"{label}: connection closed after DELETE must send exactly 1 request",
+                )
+
+    def test_guarded_delete_no_retry_on_post_send_timeout(self):
+        cases = [
+            ("rollup_no_tenant", lambda c: c.drop_rollup_view("r")),
+            ("external_table", lambda c: c.drop_external_table("e")),
+        ]
+        for label, invoke in cases:
+            with self.subTest(case=label):
+                calls = 0
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def do_DELETE(self):
+                        nonlocal calls
+                        calls += 1
+                        time.sleep(0.25)
+
+                srv, thr, url = _start_mock_server(Handler)
+                client = TrajectClient(url, timeout=0.05, max_retries=3, backoff_base_secs=0.01)
+                try:
+                    with self.assertRaises((TimeoutError, socket.timeout, OSError)):
+                        invoke(client)
+                finally:
+                    client.close()
+                    _stop_mock_server(srv, thr)
+
+                self.assertEqual(calls, 1, f"{label}: post-send timeout must not retry")
+
+    def test_guarded_delete_retries_only_on_429_or_503_with_retry_after(self):
+        retry_cases = [
+            ("rollup_503_retry_after", 503, lambda c: c.drop_rollup_view("r")),
+            ("rollup_429_retry_after", 429, lambda c: c.drop_rollup_view("r")),
+            ("external_503_retry_after", 503, lambda c: c.drop_external_table("e")),
+            (
+                "external_with_tenant_503_retry_after",
+                503,
+                lambda c: c.drop_external_table("e", tenant_id="acme"),
+            ),
+            ("external_429_retry_after", 429, lambda c: c.drop_external_table("e")),
+        ]
+        for label, first_status, invoke in retry_cases:
+            with self.subTest(case=label):
+                calls = 0
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def do_DELETE(self):
+                        nonlocal calls
+                        calls += 1
+                        if calls == 1:
+                            body = b'{"error":"busy"}'
+                            self.send_response(first_status)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Retry-After", "0")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        body = b'{"status":"ok","dropped":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                srv, thr, url = _start_mock_server(Handler)
+                client = TrajectClient(url, timeout=1.0, max_retries=3, backoff_base_secs=0.01)
+                try:
+                    res = invoke(client)
+                finally:
+                    client.close()
+                    _stop_mock_server(srv, thr)
+
+                self.assertTrue(res.get("dropped"), f"{label}: expected drop success, got {res}")
+                self.assertEqual(calls, 2, f"{label}: expected 2 requests")
+
+        # 503 with Retry-After followed by connection close stops at 2 requests.
+        calls_then_close = 0
+
+        class RetryThenCloseHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_DELETE(self):
+                nonlocal calls_then_close
+                calls_then_close += 1
+                if calls_then_close == 1:
+                    body = b'{"error":"busy"}'
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Retry-After", "0")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.close_connection = True
+
+        srv, thr, url = _start_mock_server(RetryThenCloseHandler)
+        client = TrajectClient(url, timeout=1.0, max_retries=3, backoff_base_secs=0.01)
+        try:
+            with self.assertRaises(Exception):
+                client.drop_rollup_view("r")
+        finally:
+            client.close()
+            _stop_mock_server(srv, thr)
+        self.assertEqual(calls_then_close, 2)
+
+        no_retry_cases = [
+            ("rollup_503_no_header", 503, None, lambda c: c.drop_rollup_view("r")),
+            ("rollup_503_blank_header", 503, "   ", lambda c: c.drop_rollup_view("r")),
+            ("rollup_429_no_header", 429, None, lambda c: c.drop_rollup_view("r")),
+            ("rollup_500_with_header", 500, "0", lambda c: c.drop_rollup_view("r")),
+            ("rollup_502_with_header", 502, "0", lambda c: c.drop_rollup_view("r")),
+            ("rollup_504_with_header", 504, "0", lambda c: c.drop_rollup_view("r")),
+            ("external_503_no_header", 503, None, lambda c: c.drop_external_table("e")),
+            ("external_429_no_header", 429, None, lambda c: c.drop_external_table("e")),
+            ("external_502_with_header", 502, "0", lambda c: c.drop_external_table("e")),
+            ("external_504_with_header", 504, "0", lambda c: c.drop_external_table("e")),
+        ]
+        for label, status_code, retry_after, invoke in no_retry_cases:
+            with self.subTest(case=label):
+                calls = 0
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def do_DELETE(self):
+                        nonlocal calls
+                        calls += 1
+                        body = b'{"error":"temporary"}'
+                        self.send_response(status_code)
+                        self.send_header("Content-Type", "application/json")
+                        if retry_after is not None:
+                            self.send_header("Retry-After", retry_after)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                srv, thr, url = _start_mock_server(Handler)
+                client = TrajectClient(url, timeout=1.0, max_retries=3, backoff_base_secs=0.01)
+                try:
+                    with self.assertRaises(TrajectHttpError) as ctx:
+                        invoke(client)
+                finally:
+                    client.close()
+                    _stop_mock_server(srv, thr)
+
+                self.assertEqual(ctx.exception.status, status_code)
+                self.assertEqual(calls, 1, f"{label}: must not retry without explicit 429/503 Retry-After")
+
+    def test_explicit_tenant_rollup_drop_and_ordinary_requests_keep_retry_behavior(self):
+        cases = [
+            ("rollup_with_tenant_close", "close", lambda c: c.drop_rollup_view("r", tenant_id="acme")),
+            ("rollup_with_tenant_503", "503_no_hdr", lambda c: c.drop_rollup_view("r", tenant_id="acme")),
+            ("other_delete_503", "503_no_hdr", lambda c: c.drop_stream_source("src-1")),
+            ("other_delete_close", "close", lambda c: c.drop_stream_source("src-1")),
+            ("ordinary_get_503", "503_no_hdr", lambda c: c.health()),
+        ]
+        for label, mode, invoke in cases:
+            with self.subTest(case=label):
+                calls = 0
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def _handle(self):
+                        nonlocal calls
+                        calls += 1
+                        if calls == 1:
+                            if mode == "close":
+                                self.close_connection = True
+                                return
+                            body = b'{"error":"temporary"}'
+                            self.send_response(503)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        body = b'{"status":"ok","dropped":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def do_DELETE(self):
+                        self._handle()
+
+                    def do_GET(self):
+                        self._handle()
+
+                srv, thr, url = _start_mock_server(Handler)
+                client = TrajectClient(url, timeout=1.0, max_retries=3, backoff_base_secs=0.01)
+                try:
+                    res = invoke(client)
+                finally:
+                    client.close()
+                    _stop_mock_server(srv, thr)
+
+                self.assertEqual(res.get("status"), "ok")
+                self.assertEqual(calls, 2, f"{label}: expected existing retry behavior (2 requests)")
+
+
 if __name__ == "__main__":
     unittest.main()

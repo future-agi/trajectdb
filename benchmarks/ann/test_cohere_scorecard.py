@@ -6,7 +6,7 @@ README or docs line that cites the Cohere scorecard or artifact, and every figur
 docs page, must be a TrajectDB value from the artifact. No README or docs line may say 'Sub-ms
 Hybrid', or pair the embedded 9,738 QPS figure with a SQL, RLS, LWW or GDPR claim.
 
-CI runs this file from tests/e2e_tra82_cohere_scorecard.rs. Run it by hand with
+CI runs this file from tests/e2e_cohere_scorecard.rs. Run it by hand with
 `python3 benchmarks/ann/test_cohere_scorecard.py`.
 """
 import json
