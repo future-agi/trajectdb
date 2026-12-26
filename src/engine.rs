@@ -53234,9 +53234,9 @@ fn index_rl_signal_into_state(
 }
 
 #[derive(Debug, Clone)]
-struct ShreddedKeyRecord {
-    pending: bool,
-    key_name: String,
+pub(crate) struct ShreddedKeyRecord {
+    pub(crate) pending: bool,
+    pub(crate) key_name: String,
     key_version: u32,
     cipher_suite: String,
     destroyed_key_fingerprint_blake3: [u8; 32],
@@ -53250,7 +53250,7 @@ struct ShreddedKeyRecord {
 }
 
 impl ShreddedKeyRecord {
-    fn to_json(&self) -> JsonValue {
+    pub(crate) fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         // Completed records use the original v1 shape.
         if self.pending {
@@ -53315,7 +53315,7 @@ impl ShreddedKeyRecord {
         JsonValue::Object(m)
     }
 
-    fn from_json(v: &JsonValue) -> Result<Self> {
+    pub(crate) fn from_json(v: &JsonValue) -> Result<Self> {
         let key_name = v
             .get("key_name")
             .and_then(|x| x.as_str())
@@ -54088,12 +54088,30 @@ fn load_shredded_keys_file(
     Ok(map)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static SHREDDED_KEYS_LEDGER_WRITE_COUNT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_shredded_keys_ledger_write_count() {
+    SHREDDED_KEYS_LEDGER_WRITE_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn shredded_keys_ledger_write_count() -> usize {
+    SHREDDED_KEYS_LEDGER_WRITE_COUNT.with(std::cell::Cell::get)
+}
+
 fn persist_shredded_keys_file(
     storage_root: &Path,
     key_ring: Option<&KeyRing>,
     tde_required: bool,
     records: &BTreeMap<String, ShreddedKeyRecord>,
 ) -> Result<()> {
+    #[cfg(test)]
+    SHREDDED_KEYS_LEDGER_WRITE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
     let kms_dir = storage_root.join("kms");
     let enc_path = kms_dir.join("shredded_keys.tae2");
     let plain_path = kms_dir.join("shredded_keys.json");

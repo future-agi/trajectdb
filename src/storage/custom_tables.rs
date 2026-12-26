@@ -17679,7 +17679,6 @@ impl CustomTableStore {
             .unwrap_or_default()
     }
 
-    #[cfg(test)]
     pub(crate) fn is_retired_named_key(&self, key_name: &str) -> bool {
         self.retired_named_keys
             .read()
@@ -40294,6 +40293,22 @@ impl CustomTableStore {
         bytes: &[u8],
         use_internal_floats: bool,
     ) -> Result<Option<HashMap<String, String>>> {
+        self.import_snapshot_chunk_bytes_with_id_remap_and_retired_keys(
+            bytes,
+            use_internal_floats,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::import_snapshot_chunk_bytes_with_id_remap_and_internal_floats`] that
+    /// merges `extra_retired_keys` (all names in the local retirement ledger, including pending
+    /// records) into the retired-key set checked while writing imported `.ctseg` files.
+    pub(crate) fn import_snapshot_chunk_bytes_with_id_remap_and_retired_keys(
+        &self,
+        bytes: &[u8],
+        use_internal_floats: bool,
+        extra_retired_keys: Option<&HashSet<String>>,
+    ) -> Result<Option<HashMap<String, String>>> {
         let _v2_guard = self.enter_compact_v2_write_guard();
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = if use_internal_floats {
@@ -40554,13 +40569,19 @@ impl CustomTableStore {
             let next_seg_id = seg_id.saturating_add(1);
             let next_seq = state.next_seq.max(max_seq.saturating_add(1));
             let seg_path = ctseg_path_in(&table_dir, seg_id);
-            let meta = write_ctseg_file(
+            let mut retired_keys = self.retired_named_keys_snapshot();
+            if let Some(extra) = extra_retired_keys {
+                retired_keys.extend(extra.iter().cloned());
+            }
+            let meta = write_ctseg_file_with_profile_and_retired_keys(
                 &seg_path,
                 seg_id,
                 &state.schema,
                 &rows,
                 next_seq,
                 kr.as_ref(),
+                CompressionProfile::Balanced,
+                &retired_keys,
             )?;
             let clean_snap =
                 !state.schema.engine.has_final_merge_semantics() && state.schema.order_by.is_empty();
