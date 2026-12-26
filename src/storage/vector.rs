@@ -721,7 +721,7 @@ impl HnswIndex {
             .collect()
     }
 
-    /// Ultra-fast 1-bit RaBitQ hardware `XOR + POPCNT` beam search + exact SIMD SQ8 rerank.
+    /// Fast 1-bit RaBitQ hardware `XOR + POPCNT` beam search + exact SIMD SQ8 rerank.
     /// Excluded (deleted or zero-norm cosine) nodes are traversed for connectivity but never
     /// consume `ef` result slots, preventing clusters of tombstones from starving live hits.
     fn search_layer_rabitq(
@@ -930,6 +930,7 @@ impl HnswIndex {
         }
         let comp = lz4::compress(&raw);
         crate::crypto::aead::zeroize_bytes(&mut raw);
+        drop(raw);
         let comp_len = u32::try_from(comp.len())
             .map_err(|_| DbError::Codec("HNSW graph payload exceeds u32::MAX".into()))?;
 
@@ -966,8 +967,61 @@ impl HnswIndex {
         Ok(out)
     }
 
+    /// Return `true` when `bytes` is a CRC32C-valid `THNS` or `THN3` vector graph whose
+    /// LZ4 frame declares an uncompressed length or carries a compressed payload above the
+    /// 256 MiB single-block `lz4::decompress` load limit.
+    pub fn graph_over_load_limit(bytes: &[u8]) -> bool {
+        const GRAPH_LOAD_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+        if bytes.len() < 8 {
+            return false;
+        }
+        let magic = &bytes[0..4];
+        let is_v3 = if magic == THNSW_V3_MAGIC {
+            true
+        } else if magic == THNSW_MAGIC {
+            false
+        } else {
+            return false;
+        };
+        let stored_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        if crc32c(&bytes[..bytes.len() - 4]) != stored_crc {
+            return false;
+        }
+        let body = &bytes[4..bytes.len() - 4];
+        let comp = if is_v3 {
+            if body.len() < 5 {
+                return false;
+            }
+            let comp_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+            let Some(comp_end) = 4usize.checked_add(comp_len) else {
+                return false;
+            };
+            if comp_end >= body.len() {
+                return false;
+            }
+            &body[4..comp_end]
+        } else {
+            body
+        };
+        if comp.len() < 5 || !matches!(comp[0], 0 | 1) {
+            return false;
+        }
+        let declared_len = u32::from_le_bytes(comp[1..5].try_into().unwrap()) as usize;
+        declared_len > GRAPH_LOAD_LIMIT_BYTES || comp.len() > GRAPH_LOAD_LIMIT_BYTES
+    }
+
     /// Deserialize HNSW graph from `.thnsw` bytes in RAM (supports v3 `THN3` and legacy `THNS`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes_inner(bytes, false)
+    }
+
+    /// Deserialize HNSW graph from `.thnsw` bytes in RAM, allowing single-block LZ4 graphs
+    /// above 256 MiB (up to `u32::MAX`) on startup paths that do not run a rebuild.
+    pub fn from_bytes_large(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes_inner(bytes, true)
+    }
+
+    fn from_bytes_inner(bytes: &[u8], allow_large_legacy: bool) -> Result<Self> {
         if bytes.len() < 8 {
             return Err(DbError::Corruption("truncated .thnsw file".into()));
         }
@@ -996,10 +1050,19 @@ impl HnswIndex {
             if comp_end >= body.len() {
                 return Err(DbError::Corruption("truncated THN3 graph payload".into()));
             }
-            let raw = lz4::decompress(&body[4..comp_end])?;
+            let raw = if allow_large_legacy {
+                lz4::decompress_vector_graph_legacy(&body[4..comp_end])?
+            } else {
+                lz4::decompress(&body[4..comp_end])?
+            };
             (raw, Some(&body[comp_end..]))
         } else {
-            (lz4::decompress(body)?, None)
+            let raw = if allow_large_legacy {
+                lz4::decompress_vector_graph_legacy(body)?
+            } else {
+                lz4::decompress(body)?
+            };
+            (raw, None)
         };
 
         let res = (|| -> Result<Self> {
@@ -1410,5 +1473,130 @@ mod tests {
         assert!(legacy_idx.get_exact_vector(0).is_none());
         assert_eq!(legacy_idx.lossless_vector_stats(), (0, 0));
         let _ = fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn test_graph_over_load_limit() {
+        let make_thn3 = |payload: &[u8]| {
+            let mut out = Vec::with_capacity(4 + 4 + payload.len() + 1 + 4);
+            out.extend_from_slice(THNSW_V3_MAGIC);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            out.push(0u8);
+            let crc = crc32c(&out);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out
+        };
+        let make_thns = |payload: &[u8]| {
+            let mut out = Vec::with_capacity(4 + payload.len() + 4);
+            out.extend_from_slice(THNSW_MAGIC);
+            out.extend_from_slice(payload);
+            let crc = crc32c(&out);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out
+        };
+
+        // 256 MiB + 1 declared uncompressed length -> true for both THN3 and THNS.
+        let over_payload = [1u8, 0x01, 0x00, 0x00, 0x10, 0x00];
+        let over_thn3 = make_thn3(&over_payload);
+        assert!(HnswIndex::graph_over_load_limit(&over_thn3));
+        assert!(HnswIndex::from_bytes(&over_thn3).is_err());
+
+        let over_thns = make_thns(&over_payload);
+        assert!(HnswIndex::graph_over_load_limit(&over_thns));
+        assert!(HnswIndex::from_bytes(&over_thns).is_err());
+
+        // Flipped bit breaks outer CRC -> false.
+        let mut bad_crc = over_thn3.clone();
+        bad_crc[9] ^= 0x01;
+        assert!(!HnswIndex::graph_over_load_limit(&bad_crc));
+
+        // Exact 256 MiB declared length is not over the load limit -> false.
+        let at_limit = make_thn3(&[1u8, 0x00, 0x00, 0x00, 0x10, 0x00]);
+        assert!(!HnswIndex::graph_over_load_limit(&at_limit));
+
+        // Unknown LZ4 mode byte -> false.
+        let bad_mode = make_thn3(&[0x7Fu8, 0x01, 0x00, 0x00, 0x10, 0x00]);
+        assert!(!HnswIndex::graph_over_load_limit(&bad_mode));
+
+        // Wrong magic -> false.
+        let mut wrong_magic = over_thn3;
+        wrong_magic[..4].copy_from_slice(b"NOPE");
+        let n = wrong_magic.len();
+        let crc = crc32c(&wrong_magic[..n - 4]);
+        wrong_magic[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert!(!HnswIndex::graph_over_load_limit(&wrong_magic));
+    }
+
+    #[test]
+    fn test_from_bytes_large_loads_oversized_thn3_and_thns() {
+        let dim = 65_536usize;
+        let n = 4_100usize;
+        let t0 = TraceId::new_random();
+        let s0 = SpanId::new_random();
+
+        let mut raw = Vec::with_capacity(n * (dim + 36));
+        varint::encode_u64(dim as u64, &mut raw);
+        raw.push(0u8); // DistanceMetric::Cosine
+        varint::encode_u64(0, &mut raw); // max_level = 0
+        raw.push(1u8); // has_entry_point = true
+        varint::encode_u64(0, &mut raw); // entry_point = 0
+        varint::encode_u64(n as u64, &mut raw);
+
+        let mut codes0 = vec![0u8; dim];
+        codes0[..dim / 2].fill(255u8);
+        let codes_other = vec![128u8; dim];
+        for i in 0..n {
+            if i == 0 {
+                raw.extend_from_slice(&t0.0);
+                raw.extend_from_slice(&s0.0);
+                raw.extend_from_slice(&0.0f32.to_le_bytes());
+                raw.extend_from_slice(&(1.0f32 / 255.0).to_le_bytes());
+                raw.extend_from_slice(&codes0);
+            } else {
+                let mut tid = [0u8; 16];
+                tid[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let mut sid = [0u8; 8];
+                sid.copy_from_slice(&(i as u64).to_le_bytes());
+                raw.extend_from_slice(&tid);
+                raw.extend_from_slice(&sid);
+                raw.extend_from_slice(&0.0f32.to_le_bytes());
+                raw.extend_from_slice(&(1.0f32 / 255.0).to_le_bytes());
+                raw.extend_from_slice(&codes_other);
+            }
+            varint::encode_u64(1, &mut raw);
+            varint::encode_u64(0, &mut raw);
+        }
+        assert!(raw.len() > 256 * 1024 * 1024);
+        let comp = lz4::compress(&raw);
+        drop(raw);
+
+        // THN3 wrapper
+        let mut thn3 = Vec::with_capacity(4 + 4 + comp.len() + 1 + 4);
+        thn3.extend_from_slice(THNSW_V3_MAGIC);
+        thn3.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        thn3.extend_from_slice(&comp);
+        thn3.push(0u8);
+        let crc3 = crc32c(&thn3);
+        thn3.extend_from_slice(&crc3.to_le_bytes());
+
+        // Legacy THNS wrapper
+        let mut thns = Vec::with_capacity(4 + comp.len() + 4);
+        thns.extend_from_slice(THNSW_MAGIC);
+        thns.extend_from_slice(&comp);
+        let crc1 = crc32c(&thns);
+        thns.extend_from_slice(&crc1.to_le_bytes());
+
+        let mut q0 = vec![0.0f32; dim];
+        q0[..dim / 2].fill(1.0f32);
+
+        for bytes in [&thn3, &thns] {
+            assert!(HnswIndex::from_bytes(bytes).is_err());
+            let idx = HnswIndex::from_bytes_large(bytes).unwrap();
+            assert_eq!(idx.dim(), dim);
+            assert_eq!(idx.len(), n);
+            let hits = idx.search(&q0, 3);
+            assert!(hits.iter().any(|h| h.trace_id == t0 && h.span_id == s0));
+        }
     }
 }

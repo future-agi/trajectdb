@@ -169,7 +169,7 @@ fn require_bounded_str<'a>(
 /// Any `u64` above this threshold (notably 64-bit nanosecond Unix timestamps such as
 /// `executed_at_ns` and `generated_at_ns`, ~1.8e18) is serialized as a decimal string so
 /// JavaScript/TypeScript/browser clients preserve all 64 bits across `JSON.parse`/`JSON.stringify`
-/// without breaking offline Hybrid PQ compliance signatures (`[RT5-P1-1]`).
+/// without breaking offline Hybrid PQ compliance signatures.
 const MAX_SAFE_JSON_INT: u64 = (1u64 << 53) - 1;
 
 fn u64_to_json(v: u64) -> JsonValue {

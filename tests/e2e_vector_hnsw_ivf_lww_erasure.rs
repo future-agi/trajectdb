@@ -6118,3 +6118,714 @@ fn turn_tenant_cannot_see_foreign_span() {
         "KeptExisting turn must not stamp its tenant tag onto an untagged span's kept vector, got {hits_untagged_a:?}"
     );
 }
+
+#[test]
+fn full_flush_persists_vector_partitions_before_main_index() {
+    let live_tmp = TempDirGuard::new("vec_part_order_live");
+    let copy_tmp = TempDirGuard::new("vec_part_order_copy");
+    let open_at = |p: &Path, flush_rows: usize| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = flush_rows;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let t_x = TraceId::new_random();
+    let s_x = SpanId::new_random();
+    let t_k = TraceId::new_random();
+    let s_k = SpanId::new_random();
+
+    {
+        let db = open_at(live_tmp.path(), 1);
+        db.ingest_spans(vec![
+            mk_span(
+                t_x,
+                s_x,
+                "alice",
+                "erased_dim3",
+                Some(vec![1.0, 0.0, 0.0]),
+                1_000,
+                None,
+                None,
+            ),
+            mk_span(
+                t_k,
+                s_k,
+                "bob",
+                "kept_dim2",
+                Some(vec![0.0, 1.0]),
+                2_000,
+                None,
+                None,
+            ),
+        ])
+        .unwrap();
+        wait_for_auto_flush(&db);
+        db.flush().unwrap();
+
+        db.purge_trace(&t_x).unwrap();
+        // Trigger non-index auto-flush after erasure so stale index files are cleared.
+        db.ingest_spans(vec![mk_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "carol",
+            "no_embed_trigger",
+            None,
+            3_000,
+            None,
+            None,
+        )])
+        .unwrap();
+        wait_for_auto_flush(&db);
+
+        let d2_blocker = live_tmp.path().join("indexes").join("vectors_d2.thnsw");
+        if d2_blocker.is_file() {
+            fs::remove_file(&d2_blocker).unwrap();
+        }
+        fs::create_dir_all(&d2_blocker).unwrap();
+        assert!(
+            db.flush().is_err(),
+            "full flush must fail when vectors_d2.thnsw is blocked by a directory"
+        );
+        copy_dir_recursive(live_tmp.path(), copy_tmp.path());
+    }
+
+    fs::remove_dir_all(copy_tmp.path().join("indexes").join("vectors_d2.thnsw")).unwrap();
+    let db2 = open_at(copy_tmp.path(), 10_000);
+
+    let (st_k, txt_k, j_k) = post_json(&db2, "/api/v1/vectors/search", r#"{"vector":[0.0,1.0],"k":10}"#);
+    assert_eq!(st_k, 200, "{txt_k}");
+    let hits_k = hit_span_ids(&j_k);
+    assert!(
+        hits_k.contains(&s_k.to_hex()),
+        "kept dim-2 span K must be found after interrupted full flush: {txt_k}"
+    );
+    assert!(
+        !hits_k.contains(&s_x.to_hex()),
+        "erased dim-3 span X must not appear in dim-2 search: {txt_k}"
+    );
+
+    let (st_x, txt_x, j_x) =
+        post_json(&db2, "/api/v1/vectors/search", r#"{"vector":[1.0,0.0,0.0],"k":10}"#);
+    assert_eq!(st_x, 200, "{txt_x}");
+    let hits_x = hit_span_ids(&j_x);
+    assert!(
+        !hits_x.contains(&s_x.to_hex()),
+        "erased dim-3 span X must never be returned after interrupted full flush: {txt_x}"
+    );
+}
+
+#[test]
+fn replayed_erasure_invalidates_stale_vector_index_on_auto_flush() {
+    let open_at = |p: &Path, flush_rows: usize| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = flush_rows;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let list_wal_files = |dir: &Path| -> Vec<String> {
+        let wal_dir = dir.join("wal");
+        if !wal_dir.exists() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = fs::read_dir(&wal_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    };
+
+    enum ErasureStmt {
+        DeleteUser,
+        PurgeTrace,
+        DeleteFromSpans,
+    }
+
+    let cases: &[(&str, ErasureStmt, usize)] = &[
+        ("delete_user_inline", ErasureStmt::DeleteUser, 1),
+        ("purge_trace_inline", ErasureStmt::PurgeTrace, 1),
+        ("delete_from_spans_inline", ErasureStmt::DeleteFromSpans, 1),
+        ("delete_user_bg", ErasureStmt::DeleteUser, 1_024),
+        ("purge_trace_bg", ErasureStmt::PurgeTrace, 1_024),
+        ("delete_from_spans_bg", ErasureStmt::DeleteFromSpans, 1_024),
+    ];
+
+    for (label, stmt, trigger_rows) in cases {
+        let live_tmp = TempDirGuard::new(&format!("vec_replay_erase_live_{label}"));
+        let copy1_tmp = TempDirGuard::new(&format!("vec_replay_erase_copy1_{label}"));
+        let copy2_tmp = TempDirGuard::new(&format!("vec_replay_erase_copy2_{label}"));
+
+        let t_x = TraceId::new_random();
+        let s_x = SpanId::new_random();
+        let t_k = TraceId::new_random();
+        let s_k = SpanId::new_random();
+
+        // Phase 1: persist X and K, erase X, then simulate hard stop before any further flush.
+        {
+            let db = open_at(live_tmp.path(), 10_000);
+            db.ingest_spans(vec![
+                mk_span(
+                    t_x,
+                    s_x,
+                    "alice",
+                    "erased_x",
+                    Some(vec![1.0, 0.0, 0.0, 0.0]),
+                    1_000,
+                    None,
+                    None,
+                ),
+                mk_span(
+                    t_k,
+                    s_k,
+                    "bob",
+                    "kept_k",
+                    Some(vec![0.0, 1.0, 0.0, 0.0]),
+                    2_000,
+                    None,
+                    None,
+                ),
+            ])
+            .unwrap();
+            db.flush().unwrap();
+
+            match stmt {
+                ErasureStmt::DeleteUser => {
+                    db.query("DELETE USER 'alice'").unwrap();
+                }
+                ErasureStmt::PurgeTrace => {
+                    db.query(&format!("PURGE TRACE '{}'", t_x.to_hex())).unwrap();
+                }
+                ErasureStmt::DeleteFromSpans => {
+                    db.query("DELETE FROM spans WHERE user_id = 'alice'").unwrap();
+                }
+            }
+            copy_dir_recursive(live_tmp.path(), copy1_tmp.path());
+        }
+
+        let old_wal_files = list_wal_files(copy1_tmp.path());
+        assert!(
+            !old_wal_files.is_empty(),
+            "{label}: expected WAL file(s) containing the erasure before reopen"
+        );
+
+        // Phase 2: reopen (replaying erasure from WAL), trigger auto-flush until old WAL files
+        // are pruned, then simulate a second hard stop.
+        {
+            let db1 = open_at(copy1_tmp.path(), *trigger_rows);
+            let batch: Vec<Span> = (0..*trigger_rows)
+                .map(|i| {
+                    mk_span(
+                        TraceId::new_random(),
+                        SpanId::new_random(),
+                        "carol",
+                        "auto_flush_trigger",
+                        None,
+                        3_000 + i as u64,
+                        None,
+                        None,
+                    )
+                })
+                .collect();
+            db1.ingest_spans(batch).unwrap();
+            wait_for_auto_flush(&db1);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let cur = list_wal_files(copy1_tmp.path());
+                if old_wal_files.iter().all(|old| !cur.contains(old)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let remaining_wal = list_wal_files(copy1_tmp.path());
+            for old in &old_wal_files {
+                assert!(
+                    !remaining_wal.contains(old),
+                    "{label}: old WAL file {old} must be pruned after auto-flush (remaining: {remaining_wal:?})"
+                );
+            }
+            copy_dir_recursive(copy1_tmp.path(), copy2_tmp.path());
+        }
+
+        // Phase 3: reopen after second hard stop; K must be searchable and X must never return.
+        let db2 = open_at(copy2_tmp.path(), 10_000);
+
+        let (st_x, txt_x, j_x) = post_json(
+            &db2,
+            "/api/v1/vectors/search",
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":10}"#,
+        );
+        assert_eq!(st_x, 200, "{label}: {txt_x}");
+        let hits_x = hit_span_ids(&j_x);
+        assert!(
+            !hits_x.contains(&s_x.to_hex()),
+            "{label}: erased span X must not return in vector search after two hard stops: {txt_x}"
+        );
+        assert!(
+            hits_x.contains(&s_k.to_hex()),
+            "{label}: kept span K must remain searchable when querying X vector: {txt_x}"
+        );
+
+        let (st_k, txt_k, j_k) = post_json(
+            &db2,
+            "/api/v1/vectors/search",
+            r#"{"vector":[0.0,1.0,0.0,0.0],"k":10}"#,
+        );
+        assert_eq!(st_k, 200, "{label}: {txt_k}");
+        let hits_k = hit_span_ids(&j_k);
+        assert!(
+            hits_k.contains(&s_k.to_hex()),
+            "{label}: kept span K must be found after two hard stops: {txt_k}"
+        );
+        assert!(
+            !hits_k.contains(&s_x.to_hex()),
+            "{label}: erased span X must not appear in K search after two hard stops: {txt_k}"
+        );
+    }
+}
+
+struct AlwaysFailPutStore {
+    inner: InMemoryObjectStore,
+}
+
+impl AlwaysFailPutStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryObjectStore::new(),
+        }
+    }
+}
+
+impl trajectdb::storage::object_store::ObjectStore for AlwaysFailPutStore {
+    fn put(&self, key: &str, _data: &[u8]) -> trajectdb::Result<()> {
+        Err(trajectdb::DbError::Storage(format!(
+            "injected put failure for '{key}'"
+        )))
+    }
+
+    fn put_if_none_match(&self, key: &str, _data: &[u8]) -> trajectdb::Result<bool> {
+        Err(trajectdb::DbError::Storage(format!(
+            "injected put_if_none_match failure for '{key}'"
+        )))
+    }
+
+    fn get(&self, key: &str) -> trajectdb::Result<Vec<u8>> {
+        self.inner.get(key)
+    }
+
+    fn head_size(&self, key: &str) -> trajectdb::Result<Option<u64>> {
+        self.inner.head_size(key)
+    }
+
+    fn last_modified_secs(&self, key: &str) -> trajectdb::Result<Option<u64>> {
+        self.inner.last_modified_secs(key)
+    }
+
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> trajectdb::Result<Vec<u8>> {
+        self.inner.get_range(key, start, end_inclusive)
+    }
+
+    fn exists(&self, key: &str) -> trajectdb::Result<bool> {
+        self.inner.exists(key)
+    }
+
+    fn delete(&self, key: &str) -> trajectdb::Result<()> {
+        self.inner.delete(key)
+    }
+
+    fn list(&self, prefix: &str) -> trajectdb::Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+fn unit_vec_128(dim_idx: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; 128];
+    v[dim_idx] = 1.0;
+    v
+}
+
+fn vector_search_body_k10(v: &[f32]) -> String {
+    let nums: Vec<String> = v.iter().map(|x| format!("{x:.1}")).collect();
+    format!(r#"{{"vector":[{}],"k":10}}"#, nums.join(","))
+}
+
+struct VoiceTurnProbe<'a> {
+    vec: &'a [f32],
+    trace_id: TraceId,
+    span_id_hex: &'a str,
+    token: &'a str,
+}
+
+fn assert_alice_absent_and_bob_first(
+    db: &TrajectDb,
+    alice: &VoiceTurnProbe<'_>,
+    bob: &VoiceTurnProbe<'_>,
+    phase: &str,
+) {
+    let raw_a = db.search_vector_raw(alice.vec, 10).unwrap();
+    assert!(
+        !raw_a
+            .iter()
+            .any(|h| h.trace_id == alice.trace_id || h.span_id.to_hex() == alice.span_id_hex),
+        "{phase}: raw search for vector A must not return Alice's erased turn: {raw_a:?}"
+    );
+    let raw_b = db.search_vector_raw(bob.vec, 10).unwrap();
+    let first_raw_b = raw_b
+        .first()
+        .unwrap_or_else(|| panic!("{phase}: raw search for vector B returned no hits"));
+    assert_eq!(
+        first_raw_b.trace_id, bob.trace_id,
+        "{phase}: raw search for vector B must return Bob's trace first: {raw_b:?}"
+    );
+    assert_eq!(
+        first_raw_b.span_id.to_hex(),
+        bob.span_id_hex,
+        "{phase}: raw search for vector B must return Bob's turn first: {raw_b:?}"
+    );
+
+    let (st_a, txt_a, j_a) = post_json(
+        db,
+        "/api/v1/vectors/search",
+        &vector_search_body_k10(alice.vec),
+    );
+    assert_eq!(st_a, 200, "{phase}: HTTP search A failed: {txt_a}");
+    let http_sids_a = hit_span_ids(&j_a);
+    let http_tids_a: Vec<String> = j_a
+        .get("hits")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|h| h.get("trace_id").and_then(|s| s.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !http_sids_a.iter().any(|s| s == alice.span_id_hex)
+            && !http_tids_a.iter().any(|t| t == &alice.trace_id.to_hex()),
+        "{phase}: HTTP search for vector A must not return Alice's erased turn: {txt_a}"
+    );
+
+    let (st_b, txt_b, j_b) = post_json(
+        db,
+        "/api/v1/vectors/search",
+        &vector_search_body_k10(bob.vec),
+    );
+    assert_eq!(st_b, 200, "{phase}: HTTP search B failed: {txt_b}");
+    let http_sids_b = hit_span_ids(&j_b);
+    assert_eq!(
+        http_sids_b.first().map(String::as_str),
+        Some(bob.span_id_hex),
+        "{phase}: HTTP search for vector B must return Bob's turn first: {txt_b}"
+    );
+
+    let ft_a = db.search_fulltext(alice.token, 10).unwrap();
+    assert!(
+        ft_a.is_empty(),
+        "{phase}: fulltext search must not return Alice's erased turn: {ft_a:?}"
+    );
+    let ft_b = db.search_fulltext(bob.token, 10).unwrap();
+    assert!(
+        ft_b.iter().any(|h| h.doc_ref.trace_id == bob.trace_id),
+        "{phase}: fulltext search must retain Bob's turn: {ft_b:?}"
+    );
+}
+
+#[test]
+fn object_store_primary_open_skips_erased_voice_turn_after_delete_user() {
+    use trajectdb::multimodal::VoiceTurn;
+
+    let live_tmp = TempDirGuard::new("osp_voice_deluser_live");
+    let crash_tmp = TempDirGuard::new("osp_voice_deluser_crash");
+    let open_osp = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.object_store_primary = true;
+        cfg.vector_dim = 128;
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let trace_a = TraceId::new_random();
+    let trace_b = TraceId::new_random();
+    let vec_a = unit_vec_128(0);
+    let vec_b = unit_vec_128(1);
+    let alice_tok = "alicevoiceerasedopen128";
+    let bob_tok = "bobvoicekeptopen128";
+
+    let alice_turn = VoiceTurn {
+        turn_id: "vt_alice_open".into(),
+        trace_id: trace_a,
+        span_id: None,
+        user_id: "alice".into(),
+        turn_index: 0,
+        speech_start_ns: 1_000,
+        speech_end_ns: 2_000,
+        spoken_text: alice_tok.into(),
+        embedding: Some(vec_a.clone()),
+        ..VoiceTurn::default()
+    };
+    let bob_turn = VoiceTurn {
+        turn_id: "vt_bob_open".into(),
+        trace_id: trace_b,
+        span_id: None,
+        user_id: "bob".into(),
+        turn_index: 0,
+        speech_start_ns: 1_100,
+        speech_end_ns: 2_100,
+        spoken_text: bob_tok.into(),
+        embedding: Some(vec_b.clone()),
+        ..VoiceTurn::default()
+    };
+
+    let (alice_sid, bob_sid) = {
+        let db = open_osp(live_tmp.path());
+        db.put_voice_turn(alice_turn).unwrap();
+        db.put_voice_turn(bob_turn).unwrap();
+
+        let a_hit = db
+            .search_vector_raw(&vec_a, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("Alice turn must be indexed before DELETE USER");
+        assert_eq!(a_hit.trace_id, trace_a);
+        let b_hit = db
+            .search_vector_raw(&vec_b, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("Bob turn must be indexed before DELETE USER");
+        assert_eq!(b_hit.trace_id, trace_b);
+
+        db.query("DELETE USER 'alice'").unwrap();
+        copy_dir_recursive(live_tmp.path(), crash_tmp.path());
+        (a_hit.span_id.to_hex(), b_hit.span_id.to_hex())
+    };
+
+    let alice_probe = VoiceTurnProbe {
+        vec: &vec_a,
+        trace_id: trace_a,
+        span_id_hex: &alice_sid,
+        token: alice_tok,
+    };
+    let bob_probe = VoiceTurnProbe {
+        vec: &vec_b,
+        trace_id: trace_b,
+        span_id_hex: &bob_sid,
+        token: bob_tok,
+    };
+
+    {
+        let db2 = open_osp(crash_tmp.path());
+        assert_alice_absent_and_bob_first(
+            &db2,
+            &alice_probe,
+            &bob_probe,
+            "first reopen after DELETE USER without flush",
+        );
+        db2.flush().unwrap();
+    }
+
+    {
+        let db3 = open_osp(crash_tmp.path());
+        assert_alice_absent_and_bob_first(
+            &db3,
+            &alice_probe,
+            &bob_probe,
+            "second reopen after flush",
+        );
+    }
+}
+
+#[test]
+fn object_store_primary_open_skips_erased_voice_turn_after_purge_trace_and_failed_upload() {
+    use trajectdb::multimodal::VoiceTurn;
+
+    let live_tmp = TempDirGuard::new("osp_voice_purgetrace_live");
+    let crash_tmp = TempDirGuard::new("osp_voice_purgetrace_crash");
+    let store = Arc::new(AlwaysFailPutStore::new());
+    let open_osp = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.object_store_primary = true;
+        cfg.cold_store = Some(store.clone());
+        cfg.vector_dim = 128;
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let trace_a = TraceId::new_random();
+    let trace_b = TraceId::new_random();
+    let trace_other = TraceId::new_random();
+    let vec_a = unit_vec_128(2);
+    let vec_b = unit_vec_128(3);
+    let alice_tok = "alicevoicepurgetrace128";
+    let bob_tok = "bobvoicepurgetrace128";
+
+    let alice_turn = VoiceTurn {
+        turn_id: "vt_alice_purge".into(),
+        trace_id: trace_a,
+        span_id: None,
+        user_id: "alice".into(),
+        turn_index: 0,
+        speech_start_ns: 1_000,
+        speech_end_ns: 2_000,
+        spoken_text: alice_tok.into(),
+        embedding: Some(vec_a.clone()),
+        ..VoiceTurn::default()
+    };
+    let bob_turn = VoiceTurn {
+        turn_id: "vt_bob_purge".into(),
+        trace_id: trace_b,
+        span_id: None,
+        user_id: "bob".into(),
+        turn_index: 0,
+        speech_start_ns: 1_100,
+        speech_end_ns: 2_100,
+        spoken_text: bob_tok.into(),
+        embedding: Some(vec_b.clone()),
+        ..VoiceTurn::default()
+    };
+
+    let (alice_sid, bob_sid) = {
+        let db = open_osp(live_tmp.path());
+        db.put_voice_turn(alice_turn).unwrap();
+        db.put_voice_turn(bob_turn).unwrap();
+
+        let a_hit = db
+            .search_vector_raw(&vec_a, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("Alice turn must be indexed before PURGE TRACE");
+        assert_eq!(a_hit.trace_id, trace_a);
+        let b_hit = db
+            .search_vector_raw(&vec_b, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("Bob turn must be indexed before PURGE TRACE");
+        assert_eq!(b_hit.trace_id, trace_b);
+
+        db.query(&format!("PURGE TRACE '{}'", trace_a.to_hex()))
+            .unwrap();
+        db.ingest_spans(vec![mk_span(
+            trace_other,
+            SpanId::new_random(),
+            "carol",
+            "other_trace_span",
+            None,
+            3_000,
+            None,
+            None,
+        )])
+        .unwrap();
+        let flush_res = db.flush();
+        assert!(
+            flush_res.is_err(),
+            "flush must return an error when object store put always fails"
+        );
+
+        copy_dir_recursive(live_tmp.path(), crash_tmp.path());
+        (a_hit.span_id.to_hex(), b_hit.span_id.to_hex())
+    };
+
+    let alice_probe = VoiceTurnProbe {
+        vec: &vec_a,
+        trace_id: trace_a,
+        span_id_hex: &alice_sid,
+        token: alice_tok,
+    };
+    let bob_probe = VoiceTurnProbe {
+        vec: &vec_b,
+        trace_id: trace_b,
+        span_id_hex: &bob_sid,
+        token: bob_tok,
+    };
+    let db2 = open_osp(crash_tmp.path());
+    assert_alice_absent_and_bob_first(
+        &db2,
+        &alice_probe,
+        &bob_probe,
+        "reopen after PURGE TRACE and failed upload flush",
+    );
+}
+
+#[test]
+fn open_replays_unflushed_live_voice_turn_into_vector_and_fulltext_indexes() {
+    use trajectdb::multimodal::VoiceTurn;
+
+    for osp in [false, true] {
+        let live_tmp = TempDirGuard::new("voice_crash_live");
+        let crash_tmp = TempDirGuard::new("voice_crash_copy");
+        let open_db = |p: &Path| {
+            let mut cfg = DbConfig::new(p);
+            cfg.object_store_primary = osp;
+            cfg.vector_dim = 128;
+            cfg.auto_sketch_embeddings = true;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let trace_b = TraceId::new_random();
+        let vec_b = unit_vec_128(4);
+        let bob_tok = "bobunflushedcrashvoice128";
+        let bob_turn = VoiceTurn {
+            turn_id: "vt_bob_unflushed".into(),
+            trace_id: trace_b,
+            span_id: None,
+            user_id: "bob".into(),
+            turn_index: 0,
+            speech_start_ns: 1_500,
+            speech_end_ns: 2_500,
+            spoken_text: bob_tok.into(),
+            embedding: Some(vec_b.clone()),
+            ..VoiceTurn::default()
+        };
+
+        let bob_sid = {
+            let db = open_db(live_tmp.path());
+            db.put_voice_turn(bob_turn).unwrap();
+            let b_hit = db
+                .search_vector_raw(&vec_b, 1)
+                .unwrap()
+                .into_iter()
+                .next()
+                .expect("Bob turn must be indexed before crash");
+            assert_eq!(b_hit.trace_id, trace_b);
+            copy_dir_recursive(live_tmp.path(), crash_tmp.path());
+            b_hit.span_id.to_hex()
+        };
+
+        let db2 = open_db(crash_tmp.path());
+        let raw_b = db2.search_vector_raw(&vec_b, 10).unwrap();
+        let first_b = raw_b.first().unwrap_or_else(|| {
+            panic!("osp={osp}: unflushed voice turn must be found after reopen")
+        });
+        assert_eq!(first_b.trace_id, trace_b);
+        assert_eq!(first_b.span_id.to_hex(), bob_sid);
+
+        let (st_b, txt_b, j_b) =
+            post_json(&db2, "/api/v1/vectors/search", &vector_search_body_k10(&vec_b));
+        assert_eq!(st_b, 200, "osp={osp}: {txt_b}");
+        assert_eq!(
+            hit_span_ids(&j_b).first().map(String::as_str),
+            Some(bob_sid.as_str()),
+            "osp={osp}: HTTP vector search must return unflushed voice turn first: {txt_b}"
+        );
+
+        let ft_b = db2.search_fulltext(bob_tok, 10).unwrap();
+        assert!(
+            ft_b.iter().any(|h| h.doc_ref.trace_id == trace_b),
+            "osp={osp}: fulltext search must retain unflushed voice turn after reopen: {ft_b:?}"
+        );
+    }
+}

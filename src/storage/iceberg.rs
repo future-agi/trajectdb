@@ -2319,7 +2319,6 @@ fn resolve_store_artifact_key(uri: &str, table_prefix: &str, location: &str) -> 
     Ok(key)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_incremental_metadata(
     existing_meta: &JsonValue,
     prev_meta_location: &str,
@@ -2338,10 +2337,22 @@ fn build_incremental_metadata(
         .get("current-snapshot-id")
         .and_then(|v| v.as_i64())
         .filter(|&id| id > 0);
+    let monotonic_ts = crate::cluster::apply_level::iceberg_monotonic_timestamps_active();
+    if monotonic_ts {
+        crate::storage::iceberg_catalog::repair_unsorted_iceberg_logs(&mut meta);
+    }
     let prev_updated_ms = meta
         .get("last-updated-ms")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
+    let main_ts_ms = if monotonic_ts {
+        let base_ts_ms = crate::engine::replicated_apply_floor_ns()
+            .map(|ns| (ns / 1_000_000) as i64)
+            .unwrap_or(ts_ms);
+        crate::storage::iceberg_catalog::main_snapshot_timestamp_ms(&meta, base_ts_ms)
+    } else {
+        ts_ms
+    };
     let cur_schema_id = meta
         .get("current-schema-id")
         .and_then(|v| v.as_i64())
@@ -2353,7 +2364,7 @@ fn build_incremental_metadata(
     if let Some(pid) = prev_snap_id {
         snap.insert("parent-snapshot-id".into(), JsonValue::Int(pid));
     }
-    snap.insert("timestamp-ms".into(), JsonValue::Int(ts_ms));
+    snap.insert("timestamp-ms".into(), JsonValue::Int(main_ts_ms));
     snap.insert("summary".into(), JsonValue::Object(summary));
     snap.insert("manifest-list".into(), JsonValue::String(manifest_list_uri));
     snap.insert("schema-id".into(), JsonValue::Int(cur_schema_id));
@@ -2372,7 +2383,7 @@ fn build_incremental_metadata(
         .map(<[JsonValue]>::to_vec)
         .unwrap_or_default();
     let mut log_entry = BTreeMap::new();
-    log_entry.insert("timestamp-ms".into(), JsonValue::Int(ts_ms));
+    log_entry.insert("timestamp-ms".into(), JsonValue::Int(main_ts_ms));
     log_entry.insert("snapshot-id".into(), JsonValue::Int(new_snapshot_id));
     snap_log.push(JsonValue::Object(log_entry));
     meta.insert("snapshot-log".into(), JsonValue::Array(snap_log));
@@ -2402,9 +2413,21 @@ fn build_incremental_metadata(
     refs.insert("main".into(), JsonValue::Object(main_ref));
     meta.insert("refs".into(), JsonValue::Object(refs));
 
+    if monotonic_ts {
+        crate::storage::iceberg_catalog::repair_unsorted_iceberg_logs(&mut meta);
+    }
+    let final_updated_ms = if monotonic_ts {
+        crate::storage::iceberg_catalog::monotonic_last_updated_ms(
+            &meta,
+            main_ts_ms,
+            prev_updated_ms,
+        )
+    } else {
+        main_ts_ms
+    };
     meta.insert("format-version".into(), JsonValue::Int(2));
     meta.insert("last-sequence-number".into(), JsonValue::Int(new_seq));
-    meta.insert("last-updated-ms".into(), JsonValue::Int(ts_ms));
+    meta.insert("last-updated-ms".into(), JsonValue::Int(final_updated_ms));
     meta.insert("current-snapshot-id".into(), JsonValue::Int(new_snapshot_id));
 
     Ok(JsonValue::Object(meta).to_canonical_string())
@@ -4921,6 +4944,86 @@ impl IcebergRefreshScheduler {
         }
         Ok(())
     }
+}
+
+/// Leader-side pre-check for replicated `POST /api/v1/iceberg/export` against a local directory:
+/// enters `ApplyLevelScope` at the proposed entry's apply level, runs the writer's own metadata
+/// picker (`resolve_local_latest_metadata_path`), and validates the existing metadata, schema, and
+/// manifest list before appending to the Raft log.
+pub(crate) fn pre_check_iceberg_v2_export_target_local(
+    table_dir: impl AsRef<Path>,
+    apply_level: u32,
+) -> Result<()> {
+    let dir = &std::path::absolute(table_dir)?;
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let root_md = fs::symlink_metadata(dir).map_err(DbError::Io)?;
+    if root_md.file_type().is_symlink() {
+        return Err(DbError::InvalidArgument(format!(
+            "refusing symlinked Iceberg table directory '{}'",
+            dir.display()
+        )));
+    }
+    let meta_dir = dir.join("metadata");
+    if !meta_dir.try_exists()? {
+        return Ok(());
+    }
+    let meta_md = fs::symlink_metadata(&meta_dir).map_err(DbError::Io)?;
+    if meta_md.file_type().is_symlink() {
+        return Err(DbError::InvalidArgument(format!(
+            "refusing symlinked Iceberg metadata directory '{}'",
+            meta_dir.display()
+        )));
+    }
+    let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+    let Some(prev_meta_path) = resolve_local_latest_metadata_path(&meta_dir)? else {
+        return Ok(());
+    };
+    let prev_meta_str = prev_meta_path.to_string_lossy();
+    let prev_meta_bytes = read_local_iceberg_artifact_bounded(
+        &prev_meta_str,
+        dir,
+        MAX_ICEBERG_ARTIFACT_READ_BYTES,
+    )?;
+    let existing_meta = parse_existing_metadata(&prev_meta_str, &prev_meta_bytes)?;
+    let _ = current_schema(&existing_meta)?;
+    let (_, _, ml_uri) = current_manifest_list(&existing_meta)?;
+    let ml_bytes =
+        read_local_iceberg_artifact_bounded(ml_uri, dir, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
+    let _ = decode_manifest_list_entries_from_avro(&ml_bytes)?;
+    Ok(())
+}
+
+/// Leader-side pre-check for replicated `POST /api/v1/iceberg/export` against an object store:
+/// enters `ApplyLevelScope` at the proposed entry's apply level, runs the writer's own metadata
+/// picker (`resolve_object_store_latest_metadata_key`), and validates the existing metadata,
+/// schema, and manifest list before appending to the Raft log.
+pub(crate) fn pre_check_iceberg_v2_export_target_object_store(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    table_name: &str,
+    apply_level: u32,
+) -> Result<()> {
+    let clean_prefix = prefix.trim_matches('/');
+    let table_prefix = if clean_prefix.is_empty() {
+        format!("iceberg/{table_name}")
+    } else {
+        format!("{clean_prefix}/iceberg/{table_name}")
+    };
+    let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+    let Some(prev_meta_key) = resolve_object_store_latest_metadata_key(store, &table_prefix)? else {
+        return Ok(());
+    };
+    let prev_meta_bytes = store.get_bounded(&prev_meta_key, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
+    let existing_meta = parse_existing_metadata(&prev_meta_key, &prev_meta_bytes)?;
+    let location = existing_store_location(store, &table_prefix, &existing_meta)?;
+    let _ = current_schema(&existing_meta)?;
+    let (_, _, ml_uri) = current_manifest_list(&existing_meta)?;
+    let ml_key = resolve_store_artifact_key(ml_uri, &table_prefix, &location)?;
+    let ml_bytes = store.get_bounded(&ml_key, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
+    let _ = decode_manifest_list_entries_from_avro(&ml_bytes)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! E2E Tests for TrajectDB v0.10:
-//! 1. Deterministic Adversarial Binary Fuzzing Suite for ClickHouse Native TCP (`:9000`):
-//!    - 5,000+ adversarial & mutated binary frames across BOTH direct internal decoders AND
+//! 1. Deterministic Hardening Binary Fuzzing Suite for ClickHouse Native TCP (`:9000`):
+//!    - 5,000+ hardening & mutated binary frames across BOTH direct internal decoders AND
 //!      a live `ClickHouseTcpServer` (zero new crates; deterministic SplitMix64 + XorShift64* PRNG).
 //!    - Covers truncated streams, 10-byte overflowing LEB128 varints, huge length prefixes
 //!      (`u64::MAX`), invalid UTF-8 in Hello/Query/Column names, deep nested types
@@ -141,7 +141,7 @@ impl DetRng {
                     out[idx] ^= bit;
                 }
                 1 => {
-                    // Byte overwrite with adversarial boundary value
+                    // Byte overwrite with hardening boundary value
                     const INTERESTING: [u8; 10] =
                         [0x00, 0x01, 0x7f, 0x80, 0x81, 0x82, 0xfe, 0xff, b'(', b')'];
                     let idx = self.gen_range(out.len());
@@ -547,7 +547,7 @@ fn send_raw_bytes_and_close(addr: SocketAddr, payload: &[u8]) {
 }
 
 // ============================================================================
-// Test 1: Direct Internal Decoder Fuzzing (4,000+ Adversarial Binary Frames)
+// Test 1: Direct Internal Decoder Fuzzing (4,000+ Hardening Binary Frames)
 // ============================================================================
 
 #[test]
@@ -696,7 +696,7 @@ fn fuzz_clickhouse_tcp_direct_decoders_4000_frames() {
         );
         total_cases += 1;
     }
-    // Valid CityHash128 over bogus headers & zip-bomb / corrupted LZ4 streams
+    // Valid CityHash128 over bogus headers & oversized compressed payload / corrupted LZ4 streams
     let crafted_bodies: Vec<Vec<u8>> = vec![
         // comp_size < 9
         vec![0x82, 5, 0, 0, 0, 10, 0, 0, 0],
@@ -933,7 +933,7 @@ fn fuzz_clickhouse_tcp_direct_decoders_4000_frames() {
 }
 
 // ============================================================================
-// Test 2: Live ClickHouseTcpServer Adversarial Binary Fuzzing (1,500+ Frames)
+// Test 2: Live ClickHouseTcpServer Hardening Binary Fuzzing (1,500+ Frames)
 // ============================================================================
 
 #[test]
@@ -1375,7 +1375,7 @@ fn fuzz_clickhouse_tcp_live_server_1500_frames_zero_panics_zero_leaks() {
         let delta_bytes = after.saturating_sub(before);
         // Residual (leak) check only: it runs after every connection has closed, and RSS
         // misses untouched zeroed pages. The bound on heap requested while the connections
-        // are held open is tests/e2e_tra96_ch_tcp_memory_bound.rs (TRA-96).
+        // are held open is tests/e2e_ch_tcp_memory_bound.rs.
         assert!(
             delta_bytes < 128 * 1024 * 1024,
             "production 64 MiB cap wave exceeded RSS growth bound: before={} MiB, after={} MiB, delta={} MiB",

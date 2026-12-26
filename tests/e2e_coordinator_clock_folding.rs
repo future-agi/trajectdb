@@ -40,6 +40,21 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn post_raw(addr: &str, path: &str, body: &[u8], content_type: &str) -> (u16, Vec<u8>) {
+    for attempt in 0..5 {
+        let (st, out) = post_raw_once(addr, path, body, content_type);
+        if st == 503
+            && attempt + 1 < 5
+            && String::from_utf8_lossy(&out).contains("query concurrency limit reached")
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        return (st, out);
+    }
+    unreachable!()
+}
+
+fn post_raw_once(addr: &str, path: &str, body: &[u8], content_type: &str) -> (u16, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -1048,6 +1063,405 @@ fn coord_group_keys_column_name_reuse_trace_id_and_deep_alias_chain_match_single
     );
     let r_round_ungrouped = assert_matches_gt(&q_round_ungrouped);
     assert_eq!(r_round_ungrouped.len(), 1);
+
+    coord.stop();
+    for srv in shard_srvs {
+        srv.stop();
+    }
+    drop(shard_dbs);
+    drop(gt_db);
+    let _ = std::fs::remove_dir_all(&base);
+}
+#[test]
+fn coord_trace_colocation_stored_col_window_totypename_and_flight_parity() {
+    let base = temp_dir("3shard_r2_parity");
+    let gt_db = TrajectDb::open(DbConfig::new(base.join("single"))).unwrap();
+
+    let mut shard_dbs = Vec::new();
+    let mut shard_srvs = Vec::new();
+    let mut spec_parts = Vec::new();
+    for sid in 0..3u32 {
+        let db = TrajectDb::open(DbConfig::new(base.join(format!("s{sid}")))).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        spec_parts.push(format!("{sid}=http://{}", srv.addr));
+        shard_dbs.push(db);
+        shard_srvs.push(srv);
+    }
+    let spec = spec_parts.join(",");
+    let ring = parse_shard_spec(&spec).unwrap();
+    let coord = spawn_coordinator_with_config(ring.clone(), CoordinatorConfig::new("127.0.0.1:0"))
+        .unwrap();
+    let coord_addr = coord.addr.clone();
+
+    let exec_all = |sql: &str| {
+        gt_db
+            .query(sql)
+            .unwrap_or_else(|e| panic!("gt_db failed for `{sql}`: {e}"));
+        for (sid, db) in shard_dbs.iter().enumerate() {
+            db.query(sql)
+                .unwrap_or_else(|e| panic!("shard {sid} failed for `{sql}`: {e}"));
+        }
+    };
+
+    // 1. Seed spans and matching scores on every shard (2 traces per shard, 2 spans + 2 scores each).
+    let base_ts: u64 = 1_717_200_000_000_000_000; // 2024-06-01 00:00:00 UTC
+    let hour_ns: u64 = 3_600_000_000_000;
+    let mut seed_counter = 1u128;
+    let mut span_num = 1u8;
+    let mut trace_hexes: Vec<(u32, String)> = Vec::new();
+
+    for target_shard in 0..3u32 {
+        for t_idx in 0..2u64 {
+            let trace_hex = loop {
+                let cand = format!(
+                    "{:032x}",
+                    0x8a00_0000_0000_0000_0000_0000_0000_0000u128 + seed_counter
+                );
+                seed_counter += 1;
+                if ring.route(&canonical_shard_key(&cand)).unwrap().shard_id == target_shard {
+                    break cand;
+                }
+            };
+            trace_hexes.push((target_shard, trace_hex.clone()));
+
+            for s_idx in 0..2u64 {
+                let start_ns = base_ts
+                    + (u64::from(target_shard) * 2 + t_idx) * hour_ns
+                    + s_idx * 15_000_000_000;
+                let sp = seed_span(
+                    &trace_hex,
+                    span_num,
+                    if t_idx == 0 { "m1" } else { "m2" },
+                    start_ns,
+                    100 + u64::from(target_shard) * 50 + s_idx * 25,
+                );
+                shard_dbs[target_shard as usize]
+                    .ingest_spans(vec![sp.clone()])
+                    .unwrap();
+                gt_db.ingest_spans(vec![sp]).unwrap();
+                span_num += 1;
+            }
+
+            let score_insert = format!(
+                "INSERT INTO scores (trace_id, name, value_num, created_ns) VALUES \
+                 ('{trace_hex}', 'quality', {}, {}), \
+                 ('{trace_hex}', 'safety', {}, {})",
+                0.5 + f64::from(target_shard) * 0.1 + (t_idx as f64) * 0.05,
+                base_ts + (u64::from(target_shard) * 2 + t_idx) * hour_ns,
+                0.8 + f64::from(target_shard) * 0.05,
+                base_ts + (u64::from(target_shard) * 2 + t_idx) * hour_ns + 5_000_000_000,
+            );
+            shard_dbs[target_shard as usize]
+                .query(&score_insert)
+                .unwrap();
+            gt_db.query(&score_insert).unwrap();
+        }
+    }
+
+    // 2. Real customer table `tracer_eval_logger` with untraceable (NULL and '') rows on every
+    //    shard AND one trace split across two shards (shard 0 and shard 1).
+    exec_all(
+        "CREATE TABLE tracer_eval_logger (id String, trace_id Nullable(String), output_float Float64) \
+         ENGINE = MergeTree ORDER BY id",
+    );
+    let split_tid = "0000000000000000000000000000aaaa";
+    let eval_rows: &[(usize, &str)] = &[
+        // Untraceable NULL and '' rows on every shard
+        (0, "('e_null_0', NULL, 1.0), ('e_empty_0', '', 10.0)"),
+        (1, "('e_null_1', NULL, 3.0), ('e_empty_1', '', 20.0)"),
+        (2, "('e_null_2', NULL, 5.0), ('e_empty_2', '', 30.0)"),
+        // One trace split across shard 0 and shard 1 (simulating shard addition)
+        (0, "('e_split_0a', '0000000000000000000000000000aaaa', 2.0), ('e_split_0b', '0000000000000000000000000000aaaa', 4.0)"),
+        (1, "('e_split_1a', '0000000000000000000000000000aaaa', 6.0)"),
+        // Normal per-shard traces
+        (0, "('e_t0', '00000000000000000000000000000001', 7.5)"),
+        (2, "('e_t2', '00000000000000000000000000000002', 9.5)"),
+    ];
+    for &(sid, vals) in eval_rows {
+        let ins = format!("INSERT INTO tracer_eval_logger (id, trace_id, output_float) VALUES {vals}");
+        shard_dbs[sid].query(&ins).unwrap();
+        gt_db.query(&ins).unwrap();
+    }
+
+    // 3. Non-default database `analytics.traces` with a trace split across shard 0 and shard 2.
+    exec_all("CREATE DATABASE analytics");
+    exec_all(
+        "CREATE TABLE analytics.traces (id String, trace_id String, latency_ms Float64) \
+         ENGINE = MergeTree ORDER BY id",
+    );
+    let analytics_rows: &[(usize, &str)] = &[
+        (0, "('a0', 'split_analytics_trace', 100.0)"),
+        (2, "('a2', 'split_analytics_trace', 300.0)"),
+        (1, "('a1', 'single_analytics_trace', 50.0)"),
+    ];
+    for &(sid, vals) in analytics_rows {
+        let ins = format!("INSERT INTO analytics.traces (id, trace_id, latency_ms) VALUES {vals}");
+        shard_dbs[sid].query(&ins).unwrap();
+        gt_db.query(&ins).unwrap();
+    }
+
+    // 4. Customer table with `trace_id` (each trace colocated on its routed shard) for Correction 2
+    //    and a 3-column table for ARRAY JOIN / column-alias list shadowing tests.
+    exec_all(
+        "CREATE TABLE custom_trace_events (id String, trace_id String, end_ns Int64, latency_ms Float64) \
+         ENGINE = MergeTree ORDER BY id",
+    );
+    for (idx, (sid, tid)) in trace_hexes.iter().enumerate() {
+        let e1 = base_ts + (idx as u64 + 1) * hour_ns;
+        let e2 = e1 + 30_000_000_000;
+        let ins = format!(
+            "INSERT INTO custom_trace_events (id, trace_id, end_ns, latency_ms) VALUES \
+             ('c{idx}a', '{tid}', {e1}, {}), ('c{idx}b', '{tid}', {e2}, {})",
+            10.0 + (idx as f64) * 5.0,
+            20.0 + (idx as f64) * 5.0
+        );
+        shard_dbs[*sid as usize].query(&ins).unwrap();
+        gt_db.query(&ins).unwrap();
+    }
+
+    exec_all(
+        "CREATE TABLE shadow_events (id String, orig_tid String, grp_key String, tags Array(String)) \
+         ENGINE = MergeTree ORDER BY id",
+    );
+    for (sid, db) in shard_dbs.iter().enumerate() {
+        let ins = format!(
+            "INSERT INTO shadow_events (id, orig_tid, grp_key, tags) VALUES \
+             ('sh{sid}', 'tid_{sid}', 'shared_grp', ['shared_tag', 'only_{sid}'])"
+        );
+        db.query(&ins).unwrap();
+        gt_db.query(&ins).unwrap();
+    }
+
+    let assert_matches_gt = |sql: &str| -> (Vec<String>, Vec<Vec<JsonValue>>) {
+        let gt = gt_db
+            .query(sql)
+            .unwrap_or_else(|e| panic!("single-node failed for `{sql}`: {e}"));
+        let (st, body) = post_sql_json(&coord_addr, sql);
+        assert_eq!(st, 200, "coordinator HTTP {st} for `{sql}`: {body}");
+        let (cols, rows) = parse_cols_and_rows(&body);
+        assert_eq!(
+            rows, gt.rows,
+            "coordinator mismatch vs single-node for `{sql}`"
+        );
+        (cols, rows)
+    };
+
+    // --- Correction 1 tests (3 shards vs 1 server, with and without LIMIT) ---
+
+    // 1a. `toString(trace_id) AS trace_id ... GROUP BY trace_id` (with and without LIMIT).
+    for lim in ["", " LIMIT 20"] {
+        let sql = format!(
+            "SELECT toString(trace_id) AS trace_id, min(start_ns) AS t0, max(end_ns) AS t1, \
+             dateDiff('second', t0, t1) AS secs FROM spans GROUP BY trace_id ORDER BY t0 DESC{lim}"
+        );
+        let (_, rows) = assert_matches_gt(&sql);
+        assert_eq!(rows.len(), 6, "expected 6 traces for `{sql}`");
+    }
+
+    // 1b. Real customer table `tracer_eval_logger` with NULL, '', and split trace across shards.
+    let (_, eval_res) = assert_matches_gt(
+        "SELECT trace_id, count(*) AS cnt, avg(output_float) AS avg_out \
+         FROM tracer_eval_logger GROUP BY trace_id ORDER BY trace_id",
+    );
+    assert_eq!(
+        eval_res.len(),
+        5,
+        "tracer_eval_logger must merge NULL, '', split trace, and 2 normal traces into 5 rows: {eval_res:?}"
+    );
+    let split_rows: Vec<&Vec<JsonValue>> = eval_res
+        .iter()
+        .filter(|r| r[0].as_str() == Some(split_tid))
+        .collect();
+    assert_eq!(
+        split_rows.len(),
+        1,
+        "split trace must appear once (merged across shard 0 and shard 1): {eval_res:?}"
+    );
+    assert_eq!(split_rows[0][1], JsonValue::Int(3));
+    assert!((split_rows[0][2].as_f64().unwrap() - 4.0).abs() < 1e-6);
+
+    // 1c. Non-default DB `analytics.traces` without LIMIT must merge split trace across shards.
+    let (_, analytics_res) = assert_matches_gt(
+        "SELECT trace_id, count(*) AS cnt, avg(latency_ms) AS a \
+         FROM analytics.traces GROUP BY trace_id ORDER BY trace_id",
+    );
+    assert_eq!(analytics_res.len(), 2, "analytics.traces must merge split trace: {analytics_res:?}");
+
+    // 1d. ARRAY JOIN and column-list alias shadowing `trace_id` (with and without LIMIT).
+    for lim in ["", " LIMIT 10"] {
+        let q_aj_spans = format!(
+            "SELECT trace_id, count(*) AS cnt FROM spans ARRAY JOIN ['shared_tag'] AS trace_id \
+             GROUP BY trace_id ORDER BY trace_id{lim}"
+        );
+        let (_, r_aj_spans) = assert_matches_gt(&q_aj_spans);
+        assert_eq!(r_aj_spans.len(), 1);
+        assert_eq!(r_aj_spans[0][1], JsonValue::Int(12));
+
+        let q_aj_tbl = format!(
+            "SELECT trace_id, count(*) AS cnt FROM shadow_events ARRAY JOIN tags AS trace_id \
+             GROUP BY trace_id ORDER BY trace_id{lim}"
+        );
+        let (_, r_aj_tbl) = assert_matches_gt(&q_aj_tbl);
+        let shared = r_aj_tbl
+            .iter()
+            .find(|r| r[0].as_str() == Some("shared_tag"))
+            .expect("shared_tag row");
+        assert_eq!(shared[1], JsonValue::Int(3));
+
+        let q_col_list = format!(
+            "SELECT trace_id, count(*) AS cnt FROM shadow_events AS s(id, orig_tid, trace_id, tags) \
+             GROUP BY trace_id ORDER BY trace_id{lim}"
+        );
+        let (_, r_col_list) = assert_matches_gt(&q_col_list);
+        assert_eq!(r_col_list.len(), 1);
+        assert_eq!(r_col_list[0][0], JsonValue::String("shared_grp".into()));
+        assert_eq!(r_col_list[0][1], JsonValue::Int(3));
+    }
+
+    // 1e. Window functions in IN, NOT IN, and lambdas -> HTTP 400 (with and without LIMIT).
+    for sql_win in [
+        "SELECT trace_id, row_number() OVER (ORDER BY trace_id) IN (1, 2, 3) AS top3 FROM spans GROUP BY trace_id",
+        "SELECT trace_id, row_number() OVER (ORDER BY trace_id) IN (1, 2, 3) AS top3 FROM spans GROUP BY trace_id LIMIT 20",
+        "SELECT trace_id, row_number() OVER (ORDER BY trace_id) NOT IN (1, 2, 3) AS rest FROM spans GROUP BY trace_id",
+        "SELECT trace_id, row_number() OVER (ORDER BY trace_id) NOT IN (1, 2, 3) AS rest FROM spans GROUP BY trace_id LIMIT 20",
+        "SELECT trace_id, arrayMap(x -> row_number() OVER (ORDER BY trace_id) + x, [1, 2]) AS arr FROM spans GROUP BY trace_id LIMIT 20",
+        "SELECT trace_id FROM spans WHERE row_number() OVER (ORDER BY trace_id) IN (1, 2, 3)",
+    ] {
+        let (st, body) = post_sql_json(&coord_addr, sql_win);
+        assert_eq!(
+            st, 400,
+            "window query must return HTTP 400 for `{sql_win}`: {body}"
+        );
+    }
+
+    // --- Correction 2 tests (`toDateTime(e)` with LIMIT BY, custom table, and spans JOIN scores) ---
+    for lim in ["", " LIMIT 20"] {
+        // spans with LIMIT BY (both simple-agg and Dremel with avg)
+        assert_matches_gt(&format!(
+            "SELECT trace_id, max(end_ns) AS e, toDateTime(e) AS t \
+             FROM spans GROUP BY trace_id ORDER BY trace_id LIMIT 1 BY trace_id{lim}"
+        ));
+        assert_matches_gt(&format!(
+            "SELECT trace_id, max(end_ns) AS e, toDateTime(e) AS t, avg(latency_ms) AS a \
+             FROM spans GROUP BY trace_id ORDER BY trace_id LIMIT 1 BY trace_id{lim}"
+        ));
+
+        // customer table with trace_id (plain, toString, CAST, with & without LIMIT BY / avg)
+        assert_matches_gt(&format!(
+            "SELECT trace_id, max(end_ns) AS e, toDateTime(e) AS t \
+             FROM custom_trace_events GROUP BY trace_id ORDER BY trace_id{lim}"
+        ));
+        assert_matches_gt(&format!(
+            "SELECT trace_id, max(end_ns) AS e, toDateTime(e) AS t \
+             FROM custom_trace_events GROUP BY trace_id ORDER BY trace_id LIMIT 1 BY trace_id{lim}"
+        ));
+        assert_matches_gt(&format!(
+            "SELECT toString(trace_id) AS trace_id, max(end_ns) AS e, toDateTime(e) AS t, avg(latency_ms) AS a \
+             FROM custom_trace_events GROUP BY trace_id ORDER BY trace_id LIMIT 1 BY trace_id{lim}"
+        ));
+        assert_matches_gt(&format!(
+            "SELECT CAST(trace_id AS String) AS tid, max(end_ns) AS e, toDateTime(e) AS t \
+             FROM custom_trace_events GROUP BY tid ORDER BY tid{lim}"
+        ));
+
+        // spans JOIN scores on trace_id (with & without LIMIT BY and avg)
+        assert_matches_gt(&format!(
+            "SELECT s.trace_id, max(s.end_ns) AS e, toDateTime(e) AS t \
+             FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id \
+             GROUP BY s.trace_id ORDER BY s.trace_id{lim}"
+        ));
+        assert_matches_gt(&format!(
+            "SELECT s.trace_id, max(s.end_ns) AS e, toDateTime(e) AS t \
+             FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id \
+             GROUP BY s.trace_id ORDER BY s.trace_id LIMIT 1 BY s.trace_id{lim}"
+        ));
+        assert_matches_gt(&format!(
+            "SELECT s.trace_id, max(s.end_ns) AS e, toDateTime(e) AS t, avg(sc.value_num) AS a \
+             FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id \
+             GROUP BY s.trace_id ORDER BY s.trace_id LIMIT 1 BY s.trace_id{lim}"
+        ));
+
+        // Negative control: group can span multiple shards -> HTTP 400
+        let sql_bad = format!(
+            "SELECT model, max(end_ns) AS e, toDateTime(e) AS t FROM spans GROUP BY model{lim}"
+        );
+        let (st_bad, body_bad) = post_sql_json(&coord_addr, &sql_bad);
+        assert_eq!(
+            st_bad, 400,
+            "non-trace group with unsupported alias scalar must return 400 for `{sql_bad}`: {body_bad}"
+        );
+    }
+
+    // --- Correction 3 tests (`min(start_ns) AS start_ns, toHour(start_ns) AS h`) ---
+    for lim in ["", " LIMIT 20"] {
+        let (_, r_c3) = assert_matches_gt(&format!(
+            "SELECT toStartOfHour(start_ns) AS hour, min(start_ns) AS start_ns, toHour(start_ns) AS h \
+             FROM spans GROUP BY hour ORDER BY hour{lim}"
+        ));
+        assert_eq!(r_c3.len(), 6);
+
+        let (_, r_c3_dremel) = assert_matches_gt(&format!(
+            "SELECT toStartOfHour(start_ns) AS hour, min(start_ns) AS start_ns, toHour(start_ns) AS h, \
+             avg(latency_ms) AS a FROM spans GROUP BY hour ORDER BY hour{lim}"
+        ));
+        assert_eq!(r_c3_dremel.len(), 6);
+    }
+
+    // --- Join Rule 5: `toTypeName(now())`, `toTypeName(today())`, `toTypeName(yesterday())` ---
+    for lim in ["", " LIMIT 1"] {
+        assert_matches_gt(&format!(
+            "SELECT toTypeName(now()) AS t_now, toTypeName(today()) AS t_today, \
+             toTypeName(yesterday()) AS t_yest FROM spans{lim}"
+        ));
+    }
+    let gt_mixed_tt = gt_db
+        .query("SELECT now() AS ts, toTypeName(now()) AS t_now, toTypeName(today()) AS t_today, toTypeName(yesterday()) AS t_yest FROM spans LIMIT 1")
+        .unwrap();
+    let (st_mtt, body_mtt) = post_sql_json(
+        &coord_addr,
+        "SELECT now() AS ts, toTypeName(now()) AS t_now, toTypeName(today()) AS t_today, toTypeName(yesterday()) AS t_yest FROM spans LIMIT 1",
+    );
+    assert_eq!(st_mtt, 200, "mixed toTypeName HTTP {st_mtt}: {body_mtt}");
+    let (_, rows_mtt) = parse_cols_and_rows(&body_mtt);
+    assert_eq!(rows_mtt.len(), 1);
+    assert!(rows_mtt[0][0].as_i64().is_some_and(|v| v > base_ts as i64));
+    assert_eq!(rows_mtt[0][1..], gt_mixed_tt.rows[0][1..]);
+
+    // --- Small Item 3: Arrow/Flight path restores folded `now('UTC')` column name ---
+    for sql_flight in [
+        "SELECT span_id, now('UTC') FROM spans",
+        "SELECT span_id, now64(3, 'UTC') FROM spans",
+    ] {
+        let gt_flight = gt_db.query(sql_flight).unwrap();
+        let req_body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql_flight.to_string()).to_canonical_string()
+        );
+        let (fst, fbytes) = post_raw(
+            &coord_addr,
+            "/api/v1/flight/query",
+            req_body.as_bytes(),
+            "application/json",
+        );
+        assert_eq!(
+            fst,
+            200,
+            "Arrow flight failed ({fst}) for `{sql_flight}`: {}",
+            String::from_utf8_lossy(&fbytes)
+        );
+        let (fcols, frows) = decode_arrow_ipc_to_rows(&fbytes).expect("decode Arrow IPC");
+        assert_eq!(frows.len(), 12, "Arrow flight must return all 12 spans");
+        assert_eq!(
+            fcols, gt_flight.columns,
+            "Arrow flight must restore folded clock column name for `{sql_flight}`"
+        );
+        let uniq_ts: HashSet<i64> = frows.iter().filter_map(|r| r[1].as_i64()).collect();
+        assert_eq!(
+            uniq_ts.len(),
+            1,
+            "Arrow flight must freeze clock across all 3 shards for `{sql_flight}`, got {uniq_ts:?}"
+        );
+    }
 
     coord.stop();
     for srv in shard_srvs {

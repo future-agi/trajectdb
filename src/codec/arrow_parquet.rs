@@ -1935,7 +1935,7 @@ fn cast_arrow_array(arr: &ArrayRef, target_dt: &DataType) -> Result<ArrayRef> {
 
 /// Decode all shard Arrow IPC streams, build one order-independent unified schema (treating
 /// all-NULL columns as untyped and widening `Int64 + Float64 -> Float64`), and cast every batch
-/// synchronously BEFORE any HTTP 200 streaming begins (`TRA-352`).
+/// synchronously BEFORE any HTTP 200 streaming begins.
 fn reconcile_and_align_arrow_batches(
     streams: &[Vec<u8>],
 ) -> Result<Option<(Arc<Schema>, Vec<RecordBatch>)>> {
@@ -2018,7 +2018,7 @@ fn reconcile_and_align_arrow_batches(
 
 /// Concatenate multiple per-shard Arrow IPC streams into a single unified Arrow IPC stream
 /// (used by the Cluster Coordinator to scatter-gather `/api/v1/flight/query` and `/api/v1/flight/rl`!).
-/// Empty shards and all-NULL columns never poison the unified schema (`TRA-352`).
+/// Empty shards and all-NULL columns never poison the unified schema.
 pub fn merge_arrow_ipc_streams(streams: &[Vec<u8>]) -> Result<Vec<u8>> {
     let Some((schema, aligned_batches)) = reconcile_and_align_arrow_batches(streams)? else {
         return Ok(Vec::new());
@@ -2039,11 +2039,46 @@ pub fn merge_arrow_ipc_streams(streams: &[Vec<u8>]) -> Result<Vec<u8>> {
 
 /// Stream merged per-shard Arrow IPC streams over HTTP chunked encoding!
 /// Reconciles schemas and casts all batches BEFORE returning `Ok` so HTTP 200 is never sent
-/// for unmergeable shard schemas (`TRA-352`).
+/// for unmergeable shard schemas.
 pub fn stream_merged_arrow_ipc(streams: Vec<Vec<u8>>) -> Result<ChunkStreamIter> {
-    let Some((schema, aligned_batches)) = reconcile_and_align_arrow_batches(&streams)? else {
+    stream_merged_arrow_ipc_with_col_names(streams, None)
+}
+
+/// Stream merged per-shard Arrow IPC streams over HTTP chunked encoding, optionally overriding
+/// positional output column names (e.g. restoring original clock-function headers after folding).
+pub fn stream_merged_arrow_ipc_with_col_names(
+    streams: Vec<Vec<u8>>,
+    col_overrides: Option<Vec<Option<String>>>,
+) -> Result<ChunkStreamIter> {
+    let Some((mut schema, mut aligned_batches)) = reconcile_and_align_arrow_batches(&streams)? else {
         return Ok(Box::new(std::iter::empty()));
     };
+    if let Some(overrides) = col_overrides
+        && overrides.len() == schema.fields().len()
+        && overrides.iter().any(Option::is_some)
+    {
+        let renamed_fields: Vec<Field> = schema
+            .fields()
+            .iter()
+            .zip(overrides)
+            .map(|(f, new_name)| match new_name {
+                Some(name) => (**f).clone().with_name(name),
+                None => (**f).clone(),
+            })
+            .collect();
+        let renamed_schema = Arc::new(Schema::new_with_metadata(
+            renamed_fields,
+            schema.metadata().clone(),
+        ));
+        let mut renamed_batches = Vec::with_capacity(aligned_batches.len());
+        for b in aligned_batches {
+            let rb = RecordBatch::try_new(renamed_schema.clone(), b.columns().to_vec())
+                .map_err(|e| DbError::Codec(format!("Arrow schema rename error: {e}")))?;
+            renamed_batches.push(rb);
+        }
+        schema = renamed_schema;
+        aligned_batches = renamed_batches;
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>>>(4);
     std::thread::Builder::new()
         .name("trajectdb-coord-arrow-merge".into())

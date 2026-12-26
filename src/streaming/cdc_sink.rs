@@ -2415,14 +2415,18 @@ impl CdcSinkManager {
                         };
                         let prod_timeout_ms =
                             rem.as_millis().clamp(1, i32::MAX as u128) as i32;
-                        c.produce_with_deadline_cancel(
-                            topic,
-                            *partition,
-                            *acks,
-                            prod_timeout_ms,
+                        c.produce_with_opts(
+                            crate::streaming::kafka_nats::KafkaProduceTarget {
+                                topic,
+                                partition: *partition,
+                                acks: *acks,
+                                timeout_ms: prod_timeout_ms,
+                            },
                             &produce_recs,
-                            Some(attempt_deadline),
-                            cancel,
+                            crate::streaming::kafka_nats::KafkaIoControl {
+                                deadline: Some(attempt_deadline),
+                                cancel,
+                            },
                         )
                     });
                     match res {

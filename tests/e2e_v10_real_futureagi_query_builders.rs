@@ -1557,7 +1557,7 @@ fn test_unknown_functions_still_hard_error_and_alter_table_edge_cases() {
         );
     }
 
-    // 2. `parse_alter_table_stmt` edge-case & fuzz hardening (Claude Review #4):
+    // 2. `parse_alter_table_stmt` edge-case & fuzz hardening (audit Review #4):
     //    All malformed ALTER TABLE statements must return clean `QueryParse` errors with ZERO panics!
     let deep_type = format!("{}String{}", "Nullable(".repeat(40), ")".repeat(40));
     let many_actions = (0..260)

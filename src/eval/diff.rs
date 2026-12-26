@@ -1199,7 +1199,7 @@ mod tests {
         }
     }
 
-    /// TRA-311: the scores of the requested metric plus the trace ids linked through the
+    /// the scores of the requested metric plus the trace ids linked through the
     /// experiment's scores of other metrics give the same traces as every score.
     #[test]
     fn metric_scores_with_links_match_collecting_over_all_scores() {

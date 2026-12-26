@@ -873,3 +873,63 @@ fn test_corrupt_chunk_error_sanitized_across_rest_ch_http_ch_native_and_pgwire()
         assert_sanitized_protocol_error(&pg_msg, &chunk_hex, "PGwire");
     }
 }
+
+#[test]
+fn cluster_refuses_search_predicates_sql_and_rest() {
+    let tmp = TempDir::new("cluster_search_refusal");
+    let db = TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap();
+    let base_ns = 1_700_000_000_000_000_000u64;
+
+    for (idx, out) in [
+        (0u64, "billing invoice failed"),
+        (1, "billing payment retry"),
+        (2, "shipping label created"),
+    ] {
+        let sp = make_payload_span(
+            "u1",
+            &format!("cluster_sp_{idx}"),
+            out,
+            SpanStatus::Error,
+            base_ns + idx * 1_000,
+        );
+        db.ingest_span(sp).unwrap();
+    }
+
+    for sql in [
+        "CLUSTER SPANS K 2 WHERE NOT MATCHES 'billing'",
+        "CLUSTER FAILURES K 2 WHERE MATCHES 'billing'",
+        "CLUSTER SPANS K 2 WHERE NOT SIMILAR_TO 'billing' TOP 1",
+        "CLUSTER SPANS K 2 WHERE NOT TRAJECTORY 'TOOL(x)'",
+    ] {
+        let err = db
+            .query(sql)
+            .expect_err(&format!("SQL `{sql}` must be refused"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("is not supported in CLUSTER WHERE predicates"),
+            "unexpected CLUSTER SQL error for `{sql}`: {msg}"
+        );
+        assert!(
+            !msg.to_ascii_lowercase().contains("apply level"),
+            "CLUSTER error must not mention apply level: {msg}"
+        );
+    }
+
+    // REST POST /api/v1/cluster with NOT MATCHES must return 400 with the same refusal message.
+    let resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/cluster".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            body: br#"{"entity":"spans","k":2,"where":"NOT MATCHES 'billing'"}"#.to_vec(),
+        },
+    );
+    assert_eq!(resp.status, 400);
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(
+        body.contains("MATCHES is not supported in CLUSTER WHERE predicates"),
+        "unexpected REST /api/v1/cluster response: {body}"
+    );
+}

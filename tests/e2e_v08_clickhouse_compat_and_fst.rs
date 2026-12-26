@@ -4,7 +4,7 @@
 //!    `if`/`multiIf`/`ifNull`/`isNull`/`isNotNull`/`mapContains`/`mapKeys`/`indexHint`, type/string/time/JSON
 //!    helpers, `cosineDistance`, tie-safe `argMax`/`argMin`/`argMaxIf`/`argMinIf`, exact `uniqExact`/`uniqExactIf`
 //!    with memory-budget guard, `countIf`/`sumIf`/`avgIf`, and P0 unknown-SQL-function rejection!).
-//! 2. ClickHouse HTTP `?param_<name>=<val>` (`{param:Type}` & `%(param)s`, SQL-injection safe!),
+//! 2. ClickHouse HTTP `?param_<name>=<val>` (`{param:Type}` & `%(param)s`, SQL-input validation safe!),
 //!    `FORMAT JSONCompact`, real ClickHouse types in `meta`, proper `TabSeparated` escaping,
 //!    HTTP Basic Auth & `X-ClickHouse-Key`/`X-ClickHouse-User`, and tenant write-scope RLS enforcement
 //!    across `/api/v1/spans`, `/api/v1/spans/batch`, OTLP `/v1/traces`, and ClickHouse `INSERT`!
@@ -451,7 +451,7 @@ fn test_v08_clickhouse_sql_dialect_parity() {
         )
         .expect("ClickHouse aggregates");
     assert_eq!(r_agg.rows.len(), 2);
-    // claude-4-sonnet: b_first (OK, t+15, 0.05), b_latest (ERROR, t+40, 0.08)
+    // audit-4-sonnet: b_first (OK, t+15, 0.05), b_latest (ERROR, t+40, 0.08)
     assert_eq!(r_agg.rows[0][0].as_str(), Some("claude-4-sonnet"));
     assert_eq!(r_agg.rows[0][1].as_str(), Some("b_latest"));
     assert_eq!(r_agg.rows[0][2].as_str(), Some("b_first"));
@@ -630,7 +630,7 @@ fn test_v08_clickhouse_http_params_jsoncompact_auth_and_tenant_write_rls() {
     assert!((compact_row[2].as_f64().unwrap() - 0.125).abs() < 1e-9);
     assert_eq!(compact_row[3], JsonValue::Bool(true));
 
-    // 2. Test Basic Auth `key:` form + `%(env)s` substitution + SQL-injection escaping!
+    // 2. Test Basic Auth `key:` form + `%(env)s` substitution + SQL-input validation escaping!
     let basic_key_only = format!("Basic {}", base64_encode(b"admin_secret_key:"));
     let (st_sqli, body_sqli) = http_call(
         &addr,
@@ -904,10 +904,10 @@ fn test_v08_live_e2e_fst_pushdown_search_text_and_tdv() {
     let _ = fs::remove_dir_all(&base);
 }
 
-// ── Test 4: Wave 4 Read-Time LWW (`_version`/`_peerdb_version`, `is_deleted`/`_peerdb_is_deleted`) ──
+// ── Test 4: Read-Time LWW (`_version`/`_peerdb_version`, `is_deleted`/`_peerdb_is_deleted`) ──
 
 #[test]
-fn test_4_wave4_read_time_lww_dedup_and_tombstone_filtering() {
+fn test_4_read_time_lww_dedup_and_tombstone_filtering() {
     let base = temp_dir("trajectdb_v08_wave4_read_lww");
     let db = TrajectDb::open(DbConfig::new(base.join("data"))).expect("open db");
 
@@ -1129,10 +1129,10 @@ fn test_4_wave4_read_time_lww_dedup_and_tombstone_filtering() {
     let _ = fs::remove_dir_all(&base);
 }
 
-// ── Test 5: Wave 4 Single-Node Inline ClickHouse INSERT, Code: 60, Score Write-Scope RLS & Tombstones ──
+// ── Test 5: Single-Node Inline ClickHouse INSERT, Code: 60, Score Write-Scope RLS & Tombstones ──
 
 #[test]
-fn test_5_wave4_inline_clickhouse_insert_code60_and_score_rls_lww() {
+fn test_5_inline_clickhouse_insert_code60_and_score_rls_lww() {
     let base = temp_dir("trajectdb_v08_wave4_http_scores");
     let mut cfg = DbConfig::new(base.join("data"));
     cfg.api_keys = vec!["admin_secret".into()];

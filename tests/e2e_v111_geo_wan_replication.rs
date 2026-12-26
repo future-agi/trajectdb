@@ -1,4 +1,4 @@
-//! End-to-End Test Suite for TrajectDB v1.11.0 Track 5:
+//! End-to-End Test Suite for TrajectDB v1.11.0:
 //! Cross-Region Active-Active Async WAN Replication & Tenant Geo-Residency.
 //!
 //! Verifies:
@@ -71,7 +71,7 @@ fn make_tenant_span(
     attrs.insert(
         "prompt_template".into(),
         JsonValue::String(
-            "You are a frontier autonomous AI engineering agent verifying cross-region telemetry \
+            "You are a production autonomous AI engineering agent verifying cross-region telemetry \
              consistency, zero-leak sovereign data residency, and deterministic LWW conflict convergence."
                 .into(),
         ),
@@ -947,7 +947,7 @@ fn test_pq_mtls_wan_tcp_replication_and_lz4_codec() {
 
 #[test]
 fn test_security_tamper_frame_bomb_downgrade_and_tde_fail_closed() {
-    let base = fresh_temp_dir("security_redteam");
+    let base = fresh_temp_dir("security_hardening");
     let eu = RegionId::new("eu-west-1").unwrap();
     let us = RegionId::new("us-east-1").unwrap();
     let hmac_key = [0x33u8; 32];
@@ -1037,7 +1037,7 @@ fn test_security_tamper_frame_bomb_downgrade_and_tde_fail_closed() {
         assert!(ack.error.unwrap_or_default().contains("Payload too large"));
     }
 
-    // 4. Inbound defense-in-depth residency attack: rogue peer ships "eu-bank" directly into US!
+    // 4. Inbound defense-in-depth residency malformed input: rogue peer ships "eu-bank" directly into US!
     let rogue_span = make_tenant_span(
         "eu-bank",
         TraceId::new_random(),
@@ -1164,7 +1164,7 @@ fn test_security_tamper_frame_bomb_downgrade_and_tde_fail_closed() {
         Err(DbError::Corruption(_))
     ));
 
-    // Plaintext downgrade attack: plaintext TGEO01 opened by TDE-configured node -> FAILS CLOSED!
+    // Plaintext downgrade malformed input: plaintext TGEO01 opened by TDE-configured node -> FAILS CLOSED!
     let plain_path = base.join("plain.tgeo");
     let plain_reg = GeoResidencyRegistry::open(&plain_path, None).unwrap();
     plain_reg

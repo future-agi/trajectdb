@@ -1,4 +1,4 @@
-//! TrajectDB v1.10.0 — Track 6 Native Edge SDKs Live Compiled End-to-End Verification Suite.
+//! TrajectDB v1.10.0 — Native Edge SDKs Live Compiled End-to-End Verification Suite.
 //!
 //! Verifies 100% real execution (zero mocks/stubs for native SDKs!):
 //! 1. Header & SDK Manifest Parity:
@@ -11,7 +11,7 @@
 //!      C-compatible `JNINativeInterface_` dispatch table (works on both macOS and Linux CI!)
 //!    - Verifies XChaCha20-Poly1305 encryption (`TEDE`/`TEWE`/`TDFR`), persistent WAL + flush,
 //!      Prolly sync, 4-bit RaBitQ, compaction forensics, flight recorder, anti-rollback,
-//!      adversarial null/UTF-8/forged-handle safety, and 100% balanced JNI release guarantees.
+//!      hardening null/UTF-8/forged-handle safety, and 100% balanced JNI release guarantees.
 //! 3. Live C++20 & ROS 2 `rclcpp` Recorder Compilation & Execution:
 //!    - Compiles `sdk/cpp/test_cpp_edge.cpp` (`-std=c++20 -Wall -Wextra -Werror`) against real `libtrajectdb` & runs it
 //!    - Compiles `sdk/ros2/src/trajectdb_recorder_node.cpp` (`-std=c++20 -Wall -Wextra -Werror -DTRAJECTDB_ROS2_STANDALONE_TEST`)
@@ -832,7 +832,7 @@ fn test_android_jni_all_exports_e2e_with_real_jni_vtable() {
     unsafe { Java_ai_futureagi_trajectdb_TrajectEdge_nativeClose(env, cls, hp2) };
     let _ = fs::remove_dir_all(&tmp);
 
-    // 6. Adversarial null / unpaired UTF-16 surrogate / forged handle safety
+    // 6. Hardening null / unpaired UTF-16 surrogate / forged handle safety
     let bad_utf16 = make_raw_utf16(&[0xD800u16, 0x0041u16]);
     assert!(unsafe {
         Java_ai_futureagi_trajectdb_TrajectEdge_nativeExecJson(env, cls, h, bad_utf16)

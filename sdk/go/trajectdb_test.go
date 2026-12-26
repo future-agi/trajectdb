@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-// TRA-212: /api/v1/query sends positional array rows when a column label repeats.
+// /api/v1/query sends positional array rows when a column label repeats.
 func TestQueryResponseDecodesObjectAndPositionalRows(t *testing.T) {
 	var distinct QueryResponse
 	if err := json.Unmarshal([]byte(`{"columns":["x","y"],"rows":[{"x":100,"y":200},{"x":300,"y":400}],"row_count":2,"elapsed_ms":1.5}`), &distinct); err != nil {
@@ -147,7 +147,7 @@ func TestGoSDKEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected query result: %+v", qr)
 	}
 
-	// TRA-212: repeated labels round-trip through the server as positional rows.
+	// Repeated labels round-trip through the server as positional rows.
 	for _, stmt := range []string{
 		"CREATE TABLE p01 (id Int64, x Int64, y Int64) ENGINE = MergeTree ORDER BY id",
 		"INSERT INTO p01 VALUES (1,100,200),(2,300,400)",
@@ -237,7 +237,7 @@ func TestGoSDKEndToEnd(t *testing.T) {
 	}
 }
 
-// TRA-302: after a lost reply the SDK retries with the same Idempotency-Key, and the
+// After a lost reply the SDK retries with the same Idempotency-Key, and the
 // server replays the first result instead of inserting again.
 func TestQueryRetryAfterLostReplyIsReplayed(t *testing.T) {
 	binPath, err := filepath.Abs(filepath.Join("..", "..", "target", "release", "trajectdb"))

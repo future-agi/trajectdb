@@ -2195,7 +2195,7 @@ fn test_custom_table_final_and_groupby_memory_budget_and_cancel() {
             r_final_topk.status, r_final_topk.body
         );
 
-        // 1M-row full custom-table scan materialization (`WHERE v + 0 >= 0` bypasses metadata shortcut)
+        // 1M-row full custom-table scan materialization (`WHERE v + 0 >= 0` circumvention metadata shortcut)
         let r_full_1m = rest_query(
             &srv.addr,
             "SELECT count(*) FROM m_1m WHERE v + 0 >= 0",

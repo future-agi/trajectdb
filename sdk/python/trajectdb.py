@@ -77,6 +77,7 @@ _current_step: contextvars.ContextVar[int] = contextvars.ContextVar(
 )
 
 _RETRYABLE_STATUSES = {429, 502, 503, 504}
+_EXPLICIT_RETRY_AFTER_STATUSES = {429, 503}
 
 _READ_ONLY_POST_PATHS = frozenset(
     {
@@ -770,6 +771,7 @@ class TrajectClient:
         timeout_override: Optional[float] = None,
         deadline: Optional[float] = None,
         active_conn_cb: Optional[Callable[[Optional[http.client.HTTPConnection]], None]] = None,
+        retry_only_explicit_retry_after: bool = False,
     ) -> Tuple[int, Dict[str, str], bytes]:
         full_path = f"{self._base_path}{path}"
         data: Optional[bytes] = None
@@ -790,6 +792,8 @@ class TrajectClient:
         else:
             mutating = method_upper in ("PUT", "PATCH", "DELETE")
             can_retry_after_send = True
+        if retry_only_explicit_retry_after:
+            can_retry_after_send = False
 
         headers = self._build_headers(
             content_type if data is not None else None,
@@ -825,11 +829,13 @@ class TrajectClient:
                 status = resp.status
                 wants_close = "close" in resp_headers.get("connection", "").lower()
                 retry_after_hdr = resp_headers.get("retry-after")
+                has_retry_after = bool(retry_after_hdr and retry_after_hdr.strip())
 
                 is_inflight_409 = (
-                    status == 409
+                    not retry_only_explicit_retry_after
+                    and status == 409
                     and idempotency_key is not None
-                    and bool(retry_after_hdr and retry_after_hdr.strip())
+                    and has_retry_after
                 )
                 if is_inflight_409:
                     outcome_ambiguous = True
@@ -852,7 +858,12 @@ class TrajectClient:
                         body=body_text,
                     )
 
-                if status in _RETRYABLE_STATUSES and can_retry_after_send and attempt < self.max_retries:
+                retryable_status_after_send = (
+                    (status in _EXPLICIT_RETRY_AFTER_STATUSES and has_retry_after)
+                    if retry_only_explicit_retry_after
+                    else (status in _RETRYABLE_STATUSES and can_retry_after_send)
+                )
+                if retryable_status_after_send and attempt < self.max_retries:
                     resp.read()
                     reusable = not wants_close
                     self._pool.release(conn, reusable)
@@ -1009,8 +1020,16 @@ class TrajectClient:
         path: str,
         payload: Any = None,
         content_type: str = "application/json",
+        *,
+        retry_only_explicit_retry_after: bool = False,
     ) -> Any:
-        _, _, raw = self._request_raw(method, path, payload, content_type=content_type)
+        _, _, raw = self._request_raw(
+            method,
+            path,
+            payload,
+            content_type=content_type,
+            retry_only_explicit_retry_after=retry_only_explicit_retry_after,
+        )
         if not raw:
             return {}
         return json.loads(raw.decode("utf-8"))
@@ -2405,7 +2424,12 @@ class TrajectClient:
         if if_exists:
             params.append("if_exists=true")
         qs = f"?{'&'.join(params)}" if params else ""
-        return self._req("DELETE", f"/api/v1/streaming/rollups/{name_enc}{qs}")
+        has_tenant = bool(tenant_id and tenant_id.strip())
+        return self._req(
+            "DELETE",
+            f"/api/v1/streaming/rollups/{name_enc}{qs}",
+            retry_only_explicit_retry_after=not has_tenant,
+        )
 
     def list_stream_sources(self, *, tenant_id: Optional[str] = None) -> Dict[str, Any]:
         """List registered Kafka/NATS JetStream ingestion sources (strictly secret-redacted; ADMIN)."""
@@ -2635,7 +2659,11 @@ class TrajectClient:
         if if_exists:
             params.append("if_exists=true")
         qs = f"?{'&'.join(params)}" if params else ""
-        return self._req("DELETE", f"/api/v1/lake/external-tables/{name_enc}{qs}")
+        return self._req(
+            "DELETE",
+            f"/api/v1/lake/external-tables/{name_enc}{qs}",
+            retry_only_explicit_retry_after=True,
+        )
 
     # ── Safe Context-Manager & Decorator Instrumentation ────────────────────────────────
 
