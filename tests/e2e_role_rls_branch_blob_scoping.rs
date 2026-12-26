@@ -3549,6 +3549,144 @@ fn fast_agg_propagates_distinct_active_actor_and_active_database() {
 }
 
 #[test]
+fn second_name_policy_filters_wire_protocols() {
+    let dir = DirGuard::new("second_name_wire_protocols");
+    let keys_path = dir.0.join("keys.txt");
+    let admin_key = "sn-wire-admin-key-0123456789";
+    let obs_key = "sn-wire-obs-key-0123456789";
+    let ann_key = "sn-wire-ann-key-0123456789";
+    fs::write(&keys_path, format!("admin:{admin_key}\n")).unwrap();
+
+    // Seed spans and scores directly before launching serve.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let tid_a = TraceId::new_random();
+        let tid_b = TraceId::new_random();
+        db.ingest_spans(vec![
+            make_span(tid_a, "a", "sp_a", None),
+            make_span(tid_b, "b", "sp_b", None),
+        ])
+        .unwrap();
+        let now = now_ns();
+        for (sid, tid, proj) in [("sc_a", tid_a, "a"), ("sc_b", tid_b, "b")] {
+            db.put_score(trajectdb::model::eval::EvalScore {
+                score_id: sid.into(),
+                trace_id: tid,
+                span_id: None,
+                name: "quality".into(),
+                value_num: Some(0.8),
+                value_bool: None,
+                value_cat: None,
+                source: trajectdb::model::eval::ScoreSource::Api,
+                evaluator_version: "1".into(),
+                rationale: format!(r#"{{"project_id":"{proj}"}}"#),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: now,
+                version_ns: now,
+            })
+            .unwrap();
+        }
+        for sql in [
+            format!("CREATE ROLE r_obs_wire API_KEY '{obs_key}'"),
+            "GRANT SELECT ON spans TO r_obs_wire".to_string(),
+            "CREATE POLICY p_obs_wire ON observations FOR r_obs_wire USING (project_id = 'a')"
+                .to_string(),
+            format!("CREATE ROLE r_ann_wire API_KEY '{ann_key}'"),
+            "GRANT SELECT ON scores TO r_ann_wire".to_string(),
+            "CREATE POLICY p_ann_wire ON annotations FOR r_ann_wire USING (project_id = 'a')"
+                .to_string(),
+        ] {
+            db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+
+    let (_srv, http_port, pg_port, ch_port, _grpc_port) = spawn_serve(&dir.0, Some(&keys_path));
+    let addr = format!("127.0.0.1:{http_port}");
+
+    // 1. HTTP /api/v1/query
+    for sql in [
+        "SELECT project_id, count(*) FROM observations GROUP BY project_id",
+        "SELECT project_id, count(*) FROM spans GROUP BY project_id",
+    ] {
+        let (st, body) = http_sql(&addr, Some(obs_key), sql);
+        assert_eq!(st, 200, "HTTP `{sql}` failed: {body}");
+        let parsed = trajectdb::codec::json::parse(&body).unwrap();
+        let rows = parsed.get("rows").unwrap().as_array().unwrap();
+        assert_eq!(rows.len(), 1, "HTTP `{sql}` must return 1 row: {body}");
+        assert_eq!(
+            rows[0].get("project_id").and_then(|v| v.as_str()),
+            Some("a"),
+            "HTTP `{sql}` must return only project a: {body}"
+        );
+        assert_eq!(
+            rows[0].get("COUNT(*)").and_then(|v| v.as_i64()),
+            Some(1),
+            "HTTP `{sql}` count must be 1: {body}"
+        );
+    }
+    let (st, body) = http_sql(
+        &addr,
+        Some(ann_key),
+        "SELECT score_id FROM scores ORDER BY score_id",
+    );
+    assert_eq!(st, 200, "HTTP scores failed: {body}");
+    let parsed = trajectdb::codec::json::parse(&body).unwrap();
+    let score_ids: Vec<&str> = parsed
+        .get("rows")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.get("score_id").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(
+        score_ids,
+        vec!["sc_a"],
+        "HTTP annotations policy must filter scores: {body}"
+    );
+
+    // 2. PostgreSQL wire (SCRAM)
+    let mut pg_obs = pg_scram_connect(pg_port, "r_obs_wire", obs_key).expect("pg connect r_obs");
+    for sql in [
+        "SELECT project_id, count(*) FROM observations GROUP BY project_id",
+        "SELECT project_id, count(*) FROM spans GROUP BY project_id",
+    ] {
+        let rows = pg_query(&mut pg_obs, sql).unwrap_or_else(|e| panic!("PG `{sql}`: {e:?}"));
+        assert_eq!(
+            rows,
+            vec![vec![Some("a".to_string()), Some("1".to_string())]],
+            "PGwire `{sql}` must return only project a"
+        );
+    }
+    let mut pg_ann = pg_scram_connect(pg_port, "r_ann_wire", ann_key).expect("pg connect r_ann");
+    let pg_scores = pg_query(&mut pg_ann, "SELECT score_id FROM scores ORDER BY score_id")
+        .expect("PG scores");
+    assert_eq!(pg_scores, vec![vec![Some("sc_a".to_string())]]);
+
+    // 3. ClickHouse Native TCP
+    for sql in [
+        "SELECT project_id, count(*) FROM observations GROUP BY project_id",
+        "SELECT project_id, count(*) FROM spans GROUP BY project_id",
+    ] {
+        let rows = ch_tcp_query(ch_port, obs_key, sql)
+            .unwrap_or_else(|e| panic!("CH TCP `{sql}`: {e:?}"));
+        assert_eq!(
+            rows,
+            vec![vec!["a".to_string(), "1".to_string()]],
+            "CH TCP `{sql}` must return only project a"
+        );
+    }
+    let ch_scores = ch_tcp_query(
+        ch_port,
+        ann_key,
+        "SELECT score_id FROM scores ORDER BY score_id",
+    )
+    .expect("CH TCP scores");
+    assert_eq!(ch_scores, vec![vec!["sc_a".to_string()]]);
+}
+
+#[test]
 fn scoped_trace_purge_isolates_cross_tenant_branch_overlays_across_http_sql_and_raft() {
     use trajectdb::model::eval::{EvalScore, ScoreSource};
 
