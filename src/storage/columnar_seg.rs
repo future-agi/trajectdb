@@ -1811,6 +1811,10 @@ impl ColumnarSegment {
         self.drop_guard.unlink_on_drop.store(true, Ordering::Release);
     }
 
+    pub(crate) fn remote_handle(&self) -> Option<(String, Arc<dyn ObjectStore>)> {
+        self.remote_key.clone().zip(self.remote_store.clone())
+    }
+
     pub(crate) fn set_remote_fallback(&self, key: String, store: Arc<dyn ObjectStore>) {
         if let Ok(mut guard) = self.remote_fallback.write() {
             *guard = Some((key, store));
@@ -7520,11 +7524,14 @@ pub struct HotCompactionReport {
     pub fully_reconciled: bool,
 }
 
+/// `(remote_key, remote_store)` handle for a segment backed by an object store.
+pub type RemoteSegmentHandle = (String, Arc<dyn ObjectStore>);
+
 /// Output of [`ColumnarStore::replace_segment`]: the newly committed segment and any
 /// `(remote_key, remote_store)` handle read from the replaced segment prior to the swap.
 pub struct ReplacedSegment {
     pub segment: Arc<ColumnarSegment>,
-    pub old_remote: Option<(String, Arc<dyn ObjectStore>)>,
+    pub old_remote: Option<RemoteSegmentHandle>,
 }
 
 /// Manages active local & cold ObjectStore `.tseg` files via an atomic `MANIFEST`,
@@ -9056,6 +9063,16 @@ impl ColumnarStore {
         Ok(mounted)
     }
 
+    /// Return `true` iff exactly one currently mounted segment carries `segment_id`.
+    pub fn segment_id_mounted_once(&self, segment_id: u64) -> bool {
+        self.segments
+            .iter()
+            .filter(|s| s.zonemap.segment_id == segment_id)
+            .take(2)
+            .count()
+            == 1
+    }
+
     /// Transition a local hot segment to a queryable remote cold segment:
     /// installs remote fallback for any in-flight lock-free readers, commits manifest FIRST
     /// (`cold_seg=...`), and ONLY THEN unlinks local hot copy (via deferred drop guard if busy)!
@@ -9651,6 +9668,22 @@ impl ColumnarStore {
         max_lsn: u64,
     ) -> Result<()> {
         let remove_set: std::collections::HashSet<u64> = remove_ids.iter().copied().collect();
+        self.swap_segments_matching(
+            new_segs,
+            |seg| remove_set.contains(&seg.zonemap.segment_id),
+            max_lsn,
+        )
+    }
+
+    fn swap_segments_matching<F>(
+        &mut self,
+        new_segs: Vec<ColumnarSegment>,
+        should_remove: F,
+        max_lsn: u64,
+    ) -> Result<()>
+    where
+        F: Fn(&Arc<ColumnarSegment>) -> bool,
+    {
         let mut next_id = self.next_segment_id;
         for seg in &new_segs {
             next_id = next_id.max(seg.zonemap.segment_id + 1);
@@ -9662,7 +9695,7 @@ impl ColumnarStore {
         let mut staged_refs: Vec<&ColumnarSegment> =
             Vec::with_capacity(self.segments.len() + new_arcs.len());
         for seg in &self.segments {
-            if !remove_set.contains(&seg.zonemap.segment_id) {
+            if !should_remove(seg) {
                 staged_refs.push(seg.as_ref());
             }
         }
@@ -9705,14 +9738,23 @@ impl ColumnarStore {
         drop(staged_refs);
         let old_segs = std::mem::take(&mut self.segments);
         let mut final_segs = Vec::with_capacity(final_cap);
+        let mut removed_ids = Vec::new();
         for seg in old_segs {
-            if remove_set.contains(&seg.zonemap.segment_id) {
-                self.record_catalog_remove(seg.zonemap.segment_id);
+            if should_remove(&seg) {
+                removed_ids.push(seg.zonemap.segment_id);
                 if !seg.is_cold_remote() {
                     seg.mark_unlink_on_drop();
                 }
             } else {
                 final_segs.push(seg);
+            }
+        }
+        for removed_id in removed_ids {
+            if !final_segs
+                .iter()
+                .any(|kept| kept.zonemap.segment_id == removed_id)
+            {
+                self.record_catalog_remove(removed_id);
             }
         }
         for seg in &new_arcs {
@@ -9730,14 +9772,15 @@ impl ColumnarStore {
         Ok(())
     }
 
-    /// Atomically replace `old_segment_id` with a newly written segment containing `spans`
-    /// in a single `MANIFEST` commit.
+    /// Atomically replace the first mounted segment with `old_segment_id` with a newly written
+    /// segment containing `spans` in a single `MANIFEST` commit, preserving any other mounted
+    /// segment that shares the same numeric `segment_id`.
     ///
-    /// Writes the replacement `.tseg` unlisted, swaps `old_segment_id` -> new segment through
-    /// [`Self::swap_segments`], removes the unlisted replacement files if the `MANIFEST` swap
-    /// fails, and on success marks the replaced segment (including cold-remote segments) for
-    /// local unlink on drop while returning the new segment together with any
-    /// `(remote_key, remote_store)` handle read from the replaced segment before the swap.
+    /// Writes the replacement `.tseg` unlisted, swaps only the matched segment -> new segment via
+    /// [`Self::swap_segments_matching`], removes the unlisted replacement files via its drop guard
+    /// if the `MANIFEST` swap fails, and on success marks the replaced segment (including
+    /// cold-remote segments) for local unlink on drop while returning the new segment together
+    /// with any `(remote_key, remote_store)` handle read from the replaced segment before the swap.
     pub fn replace_segment(
         &mut self,
         old_segment_id: u64,
@@ -9755,10 +9798,44 @@ impl ColumnarStore {
                     "segment {old_segment_id} not found for replacement"
                 ))
             })?;
-        let old_remote = self.segments[old_pos]
-            .remote_key
-            .clone()
-            .zip(self.segments[old_pos].remote_store.clone());
+        self.replace_segment_at_pos(old_pos, spans, min_lsn, max_lsn, merkle)
+    }
+
+    /// Atomically replace the exact mounted segment matching `(old_segment_id, old_path)` in a
+    /// single `MANIFEST` commit, preserving any sibling segment sharing `old_segment_id`.
+    ///
+    /// Returns `Ok(None)` without error if the target `(old_segment_id, old_path)` is no longer
+    /// mounted (for example, already replaced or removed earlier in the same cycle).
+    pub fn replace_segment_by_path(
+        &mut self,
+        old_segment_id: u64,
+        old_path: &Path,
+        spans: &[Span],
+        min_lsn: u64,
+        max_lsn: u64,
+        merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
+    ) -> Result<Option<ReplacedSegment>> {
+        let Some(old_pos) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == old_segment_id && s.path == old_path)
+        else {
+            return Ok(None);
+        };
+        self.replace_segment_at_pos(old_pos, spans, min_lsn, max_lsn, merkle)
+            .map(Some)
+    }
+
+    fn replace_segment_at_pos(
+        &mut self,
+        old_pos: usize,
+        spans: &[Span],
+        min_lsn: u64,
+        max_lsn: u64,
+        merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
+    ) -> Result<ReplacedSegment> {
+        let old_seg = Arc::clone(&self.segments[old_pos]);
+        let old_remote = old_seg.remote_handle();
 
         let seg_id = self.next_segment_id;
         let allow_mmap = self.prepare_mmap_slot();
@@ -9774,26 +9851,28 @@ impl ColumnarStore {
             allow_mmap,
             self.compression_profile,
         )?;
-        let old_seg = Arc::clone(&self.segments[old_pos]);
         let new_path = seg.path.clone();
-        if let Err(e) = self.swap_segments(vec![seg], &[old_segment_id], max_lsn) {
-            let _ = fs::remove_file(&new_path);
-            let _ = fs::remove_file(tidx_path_for_segment(&new_path));
-            let _ = fs::remove_file(tdv_path_for_segment(&new_path));
-            let _ = fs::remove_file(staged_tdv_path_for_segment(&new_path));
+        let new_drop_guard = Arc::clone(&seg.drop_guard);
+        if let Err(e) =
+            self.swap_segments_matching(vec![seg], |s| Arc::ptr_eq(s, &old_seg), max_lsn)
+        {
+            new_drop_guard.unlink_on_drop.store(true, Ordering::Release);
+            drop(new_drop_guard);
             return Err(e);
         }
-        // `swap_segments` skips `mark_unlink_on_drop()` for cold-remote segments; retire any
-        // local sidecars (such as `.tdv`) on the replaced segment unconditionally once committed.
+        drop(new_drop_guard);
+        // `swap_segments_matching` skips `mark_unlink_on_drop()` for cold-remote segments; retire
+        // any local sidecars (such as `.tdv`) on the replaced segment unconditionally once
+        // committed.
         old_seg.mark_unlink_on_drop();
         drop(old_seg);
         let segment = self
             .segments
             .iter()
             .rev()
-            .find(|s| s.zonemap.segment_id == seg_id)
+            .find(|s| s.zonemap.segment_id == seg_id && s.path == new_path)
             .cloned()
-            .expect("swap_segments inserted the replacement segment");
+            .expect("swap_segments_matching inserted the replacement segment");
         Ok(ReplacedSegment {
             segment,
             old_remote,
@@ -10648,6 +10727,24 @@ impl ColumnarStore {
         Arc::make_mut(&mut self.segments[pos]).mark_deleted_rows(rows)
     }
 
+    /// Find the exact mounted segment matching `(segment_id, path)` and apply the specified row
+    /// indices to its `.tdv` sidecar.
+    pub fn soft_delete_rows_in_segment_by_path(
+        &mut self,
+        segment_id: u64,
+        path: &Path,
+        rows: &[u32],
+    ) -> Result<u64> {
+        let Some(pos) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == segment_id && s.path == path)
+        else {
+            return Ok(0);
+        };
+        Arc::make_mut(&mut self.segments[pos]).mark_deleted_rows(rows)
+    }
+
     /// Apply LWW-superseded row masks to a local segment's `.tdv` sidecar without bumping
     /// its non-LWW delete revision, so concurrent off-lock compactions can carry forward
     /// those delta masks onto newly built output segments instead of aborting.
@@ -11408,6 +11505,85 @@ impl ColumnarStore {
         } else {
             Ok(false)
         }
+    }
+
+    /// Remove the first mounted segment matching `segment_id` from the active manifest and
+    /// schedule local unlink on drop, returning its path and any remote `(key, store)` handle so
+    /// callers can delete remote objects after releasing the DB write lock.
+    pub fn remove_segment_by_id_returning_remote(
+        &mut self,
+        segment_id: u64,
+    ) -> Result<(Option<PathBuf>, Option<RemoteSegmentHandle>)> {
+        let Some(idx) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == segment_id)
+        else {
+            return Ok((None, None));
+        };
+        let (removed_path, remote_del) = self.remove_segment_at_pos_returning_remote(idx)?;
+        Ok((Some(removed_path), remote_del))
+    }
+
+    /// Remove the exact mounted segment matching `(segment_id, path)` from the active manifest and
+    /// schedule local unlink on drop, returning any remote `(key, store)` handle so callers can
+    /// delete remote objects after releasing the DB write lock.
+    pub fn remove_segment_by_id_and_path_returning_remote(
+        &mut self,
+        segment_id: u64,
+        path: &Path,
+    ) -> Result<(bool, Option<RemoteSegmentHandle>)> {
+        let Some(idx) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == segment_id && s.path == path)
+        else {
+            return Ok((false, None));
+        };
+        let (_, remote_del) = self.remove_segment_at_pos_returning_remote(idx)?;
+        Ok((true, remote_del))
+    }
+
+    fn remove_segment_at_pos_returning_remote(
+        &mut self,
+        idx: usize,
+    ) -> Result<(PathBuf, Option<RemoteSegmentHandle>)> {
+        let segment_id = self.segments[idx].zonemap.segment_id;
+        let staged_refs: Vec<&ColumnarSegment> = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != idx)
+            .map(|(_, s)| s.as_ref())
+            .collect();
+        self.commit_manifest_refs(&staged_refs, self.next_segment_id)?;
+        let seg = self.segments.remove(idx);
+        let removed_path = seg.path.clone();
+        if !self
+            .segments
+            .iter()
+            .any(|kept| kept.zonemap.segment_id == seg.zonemap.segment_id)
+        {
+            self.record_catalog_remove(seg.zonemap.segment_id);
+        }
+        let remote_del = seg.remote_handle();
+        seg.mark_unlink_on_drop();
+        drop(seg);
+        if let Some(ref cat) = self.lazy_catalog {
+            match cat.compact_if_dead() {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = cat.sync();
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[WARN] catalog.zidx compaction failed after removing segment {segment_id}: {e}"
+                    );
+                    let _ = cat.sync();
+                }
+            }
+        }
+        Ok((removed_path, remote_del))
     }
 
     /// Ensure future local segment flushes allocate IDs strictly greater than `sid`
@@ -14116,6 +14292,10 @@ mod tests {
             !tidx_path_for_segment(&failed_new_tseg).exists(),
             "failed replace_segment must delete unlisted replacement .tidx"
         );
+        assert!(
+            !is_active_segment_guard(&dir, "seg_00000002.tseg"),
+            "failed replace_segment must release the replacement drop guard after unlinking"
+        );
         assert!(old_path.exists(), "existing segment file must remain intact");
         assert_eq!(store.segments.len(), 1);
         assert_eq!(store.segments[0].zonemap.segment_id, old_id);
@@ -14245,5 +14425,140 @@ mod tests {
         assert!(!dir.join("seg_00000002.tseg").exists());
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn replace_segment_preserves_sibling_with_duplicate_segment_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_replace_seg_dup_id_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = ColumnarStore::open(&dir).unwrap();
+
+        let spans_a = vec![
+            mk_span(TraceId::new_random(), 1, Some(JsonValue::String("a1".into()))),
+            mk_span(TraceId::new_random(), 2, Some(JsonValue::String("a2".into()))),
+            mk_span(TraceId::new_random(), 3, Some(JsonValue::String("a3".into()))),
+        ];
+        let seg_a = store.flush_spans(&spans_a, 1, 3).unwrap();
+        assert_eq!(seg_a.zonemap.segment_id, 1);
+
+        // Mount a second segment with the SAME numeric segment_id (1) under a distinct filename.
+        let stage = dir.join("dup_stage");
+        fs::create_dir_all(&stage).unwrap();
+        let spans_b = vec![
+            mk_span(TraceId::new_random(), 4, Some(JsonValue::String("b1".into()))),
+            mk_span(TraceId::new_random(), 5, Some(JsonValue::String("b2".into()))),
+        ];
+        let written_b = ColumnarSegment::write(&stage, 1, 4, 5, &spans_b).unwrap();
+        let src_b = written_b.path.clone();
+        drop(written_b);
+        let peer_path = dir.join("seg_00000001_peer.tseg");
+        fs::copy(&src_b, &peer_path).unwrap();
+        let src_b_tidx = tidx_path_for_segment(&src_b);
+        if src_b_tidx.exists() {
+            fs::copy(&src_b_tidx, tidx_path_for_segment(&peer_path)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&stage);
+
+        let seg_b = ColumnarSegment::open(&peer_path).unwrap();
+        assert_eq!(seg_b.zonemap.segment_id, 1);
+        store.swap_segments(vec![seg_b], &[], 5).unwrap();
+        assert_eq!(store.segments.len(), 2);
+        assert_eq!(store.segments[0].zonemap.segment_id, 1);
+        assert_eq!(store.segments[1].zonemap.segment_id, 1);
+
+        // Replace the first segment (id=1): the sibling segment with id=1 must remain intact!
+        let kept_a = spans_a[1..].to_vec();
+        let replaced = store.replace_segment(1, &kept_a, 1, 3, None).unwrap();
+        assert_eq!(replaced.segment.zonemap.segment_id, 2);
+        assert_eq!(
+            store.segments.len(),
+            2,
+            "replacing one duplicate-ID segment must keep the sibling mounted"
+        );
+        assert!(
+            peer_path.exists(),
+            "sibling duplicate-ID segment file must not be unlinked"
+        );
+        let manifest_txt = fs::read_to_string(dir.join("MANIFEST")).unwrap();
+        assert!(
+            manifest_txt.contains("seg_00000001_peer.tseg"),
+            "MANIFEST must still list sibling segment; got: {manifest_txt}"
+        );
+        assert!(manifest_txt.contains("seg_00000002.tseg"));
+        assert!(!manifest_txt.contains("seg=seg_00000001.tseg\n"));
+
+        // Replacing the already-replaced path again must skip with Ok(None) and leave the sibling
+        // sharing the same numeric segment_id untouched!
+        let skipped = store
+            .replace_segment_by_path(1, &dir.join("seg_00000001.tseg"), &kept_a, 1, 3, None)
+            .expect("already-replaced path must skip without error");
+        assert!(
+            skipped.is_none(),
+            "already-replaced path must return Ok(None)"
+        );
+        assert_eq!(store.segments.len(), 2);
+        assert!(peer_path.exists());
+
+        let total_rows: usize = store
+            .segments
+            .iter()
+            .map(|s| s.read_all_spans().unwrap().len())
+            .sum();
+        assert_eq!(total_rows, 4, "2 kept from A + 2 untouched from B");
+        drop(replaced);
+        drop(store);
+
+        let reopened = ColumnarStore::open(&dir).unwrap();
+        assert_eq!(reopened.segments.len(), 2);
+        let reopened_rows: usize = reopened
+            .segments
+            .iter()
+            .map(|s| s.read_all_spans().unwrap().len())
+            .sum();
+        assert_eq!(reopened_rows, 4);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn segment_id_mounted_once_counts_exact_mounts() {
+        let dir = std::env::temp_dir().join(format!(
+            "cs-mounted-once-{}",
+            crate::model::ids::TraceId::new_random().to_hex()
+        ));
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        assert!(!store.segment_id_mounted_once(1));
+
+        let s1 = Span {
+            trace_id: crate::model::ids::TraceId::new_random(),
+            span_id: crate::model::ids::SpanId::new_random(),
+            name: "s1".into(),
+            start_ns: 100,
+            end_ns: 200,
+            ..Default::default()
+        };
+        store.flush_spans(std::slice::from_ref(&s1), 1, 1).unwrap();
+        assert!(store.segment_id_mounted_once(1));
+        assert!(!store.segment_id_mounted_once(2));
+
+        let stage = dir.join("stage_dup");
+        std::fs::create_dir_all(&stage).unwrap();
+        let written = ColumnarSegment::write(&stage, 1, 2, 2, &[s1]).unwrap();
+        let dup_path = dir.join("seg_00000001_dup.tseg");
+        std::fs::copy(&written.path, &dup_path).unwrap();
+        drop(written);
+        let _ = std::fs::remove_dir_all(&stage);
+
+        let dup_seg = ColumnarSegment::open(&dup_path).unwrap();
+        store.swap_segments(vec![dup_seg], &[], 0).unwrap();
+        assert!(!store.segment_id_mounted_once(1));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

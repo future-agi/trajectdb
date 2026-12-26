@@ -1286,3 +1286,133 @@ fn concurrent_cold_lww_purge_not_overwritten_by_flush_reconcile() {
         assert_eq!(res.rows.len(), 1, "missing trace_id '{tid}'");
     }
 }
+
+
+#[test]
+fn apply_retention_compacted_duplicate_segment_id_expiry_by_file_across_apply_levels() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let fresh_ns = now.saturating_sub(60 * 1_000_000_000);
+
+    for apply_level in [None, Some(1u32), Some(2u32), Some(3u32)] {
+        let label = match apply_level {
+            None => "direct".to_string(),
+            Some(lvl) => format!("level-{lvl}"),
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("primary-retention-dup-id/{label}");
+        let writer_dir = TempDir::new(&format!("ret-dup-writer-{label}"));
+        let comp_dir = TempDir::new(&format!("ret-dup-comp-{label}"));
+
+        let mut cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+        cfg.cold_store = Some(Arc::clone(&store));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = prefix.clone();
+        let writer = TrajectDb::open(cfg).expect("open object_store_primary writer");
+
+        // Flush two old segments (segment_id = 1 and 2).
+        writer
+            .ingest_spans(make_spans(1, 1, old_ns))
+            .expect("ingest old batch 1");
+        writer.flush().expect("flush old batch 1");
+        writer
+            .ingest_spans(make_spans(2, 1, old_ns))
+            .expect("ingest old batch 2");
+        writer.flush().expect("flush old batch 2");
+
+        // External compaction merges them into a new compacted segment with segment_id = 3.
+        let compactor = StatelessCompactor::new(
+            format!("compactor-dup-ret-{label}"),
+            Arc::clone(&store),
+            &prefix,
+            comp_dir.path(),
+            None,
+        )
+        .expect("create compactor");
+        let comp_rep = compactor
+            .compact_once(2, 100_000)
+            .expect("compact two old segments");
+        assert!(comp_rep.committed, "{label}: compaction must commit");
+
+        // Flush a fresh span before the writer refreshes its manifest so the new segment also
+        // receives numeric segment_id = 3 while carrying a distinct remote key / local path.
+        writer
+            .ingest_spans(make_spans(3, 1, fresh_ns))
+            .expect("ingest fresh batch 3");
+        writer.flush().expect("flush fresh batch 3");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), &prefix);
+        let manifest = catalog
+            .load_latest()
+            .expect("load latest manifest")
+            .expect("manifest exists");
+        let segs = manifest
+            .all_segments(store.as_ref())
+            .expect("list manifest segments");
+        assert_eq!(segs.len(), 2, "{label}: expected 2 mounted manifest segments");
+        assert_eq!(
+            segs[0].segment_id, segs[1].segment_id,
+            "{label}: compacted old segment and newly flushed segment must share segment_id"
+        );
+        assert_ne!(
+            segs[0].object_key, segs[1].object_key,
+            "{label}: duplicate-ID segments must have distinct object keys"
+        );
+
+        writer
+            .set_retention_policy(RetentionPolicy {
+                policy_id: "expire_1d".into(),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(86_400),
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: now,
+            })
+            .expect("set retention policy");
+
+        let rep = {
+            let _scope = apply_level.map(ApplyLevelScope::enter);
+            writer
+                .apply_retention(None, None, Some(now))
+                .unwrap_or_else(|e| panic!("{label}: apply_retention failed: {e}"))
+        };
+
+        if matches!(apply_level, None | Some(3)) {
+            assert_eq!(
+                rep.get("expired").and_then(JsonValue::as_i64),
+                Some(1),
+                "{label}: expected expired=1: {rep:?}"
+            );
+            assert_eq!(
+                rep.get("expired_spans").and_then(JsonValue::as_i64),
+                Some(2),
+                "{label}: level 3 must expire only the 2 old spans: {rep:?}"
+            );
+            assert_eq!(
+                count_rows(&writer, "SELECT COUNT(*) FROM spans"),
+                1,
+                "{label}: only the fresh span must remain"
+            );
+            let fresh_tid = trace_hex(3, 0);
+            assert_eq!(
+                count_rows(
+                    &writer,
+                    &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{fresh_tid}'")
+                ),
+                1,
+                "{label}: fresh span trace must survive retention"
+            );
+        } else {
+            assert_eq!(
+                rep.get("expired_spans").and_then(JsonValue::as_i64),
+                Some(3),
+                "{label}: below level 3 numeric segment_id logs all 3 spans across both files: {rep:?}"
+            );
+        }
+    }
+}
