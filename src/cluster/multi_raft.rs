@@ -89273,6 +89273,313 @@ mod routed_replication_tests {
     }
 
     #[test]
+    fn restarted_replica_keeps_delete_mark() {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+
+        let root = std::env::temp_dir().join(format!(
+            "trajectdb_restarted_replica_del_mark_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        let apply_level = 2u32;
+
+        // Case A: ApplyLocalHttpWrite (POST part 1, flush, POST delete with user_id) + DeleteByFilter(user_id).
+        {
+            let db_dir = root.join("case_a_db");
+            let raft_dir = root.join("case_a_raft");
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(apply_level),
+            )
+            .unwrap();
+
+            let tid = "e134567890abcdef1234567890abcdef";
+            let sid = "e111222233334444";
+            let q = format!(
+                "SELECT name, input_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            );
+
+            let make_db_cfg = || {
+                let mut cfg = DbConfig::new(&db_dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg.enable_query_cache = false;
+                cfg.span_memtable_flush_rows = 10_000_000;
+                cfg.span_memtable_flush_bytes = usize::MAX;
+                cfg
+            };
+            let open_group = |db: Arc<TrajectDb>| {
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                    &raft_dir,
+                    db,
+                );
+                cfg.apply_level_max_override = Some(apply_level);
+                let group = ShardRaftGroup::open(cfg).unwrap();
+                assert_eq!(group.apply_level(), apply_level);
+                group
+            };
+
+            let part1_body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"a","input":"my prompt"}}"#
+            );
+            let del_body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"user_id":"alice"}}"#
+            );
+
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let group = open_group(db.clone());
+
+                let ae1 = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/spans".into(),
+                            query: String::new(),
+                            body_b64: base64_encode(part1_body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: Some(admin_rp.clone()),
+                        }
+                        .to_log_bytes(apply_level),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp1, should_apply1) = group.handle_append_entries_deferred(&ae1).unwrap();
+                assert!(resp1.success && should_apply1);
+                group.apply_committed().unwrap();
+                assert_eq!(group.last_applied_index(), 1);
+                db.flush().unwrap();
+
+                let ae2 = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: vec![
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                                fencing_term: 1,
+                                method: "POST".into(),
+                                path: "/api/v1/spans".into(),
+                                query: String::new(),
+                                body_b64: base64_encode(del_body.as_bytes()),
+                                headers: BTreeMap::new(),
+                                auth_token: None,
+                                principal: Some(admin_rp.clone()),
+                            }
+                            .to_log_bytes(apply_level),
+                        },
+                        RaftLogEntry {
+                            index: 3,
+                            term: 1,
+                            command: MultiRaftCmd::DeleteByFilter {
+                                fencing_term: 1,
+                                trace_id: None,
+                                user_id: Some("alice".into()),
+                            }
+                            .to_log_bytes(apply_level),
+                        },
+                    ],
+                    leader_commit: 3,
+                };
+                let (resp2, should_apply2) = group.handle_append_entries_deferred(&ae2).unwrap();
+                assert!(resp2.success && should_apply2);
+                group.apply_committed().unwrap();
+                assert_eq!(group.last_applied_index(), 3);
+                assert!(
+                    db.query(&q).unwrap().rows.is_empty(),
+                    "case A: live replica must hide deleted span after user DeleteByFilter"
+                );
+                // Drop WITHOUT flushing to simulate restart with delete and purge only in WAL.
+            }
+
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let group = open_group(db.clone());
+                assert_eq!(group.last_applied_index(), 3);
+                assert!(
+                    db.query(&q).unwrap().rows.is_empty(),
+                    "case A: restarted replica must keep deleted span hidden after user DeleteByFilter"
+                );
+                db.flush().unwrap();
+            }
+
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let _group = open_group(db.clone());
+                assert!(
+                    db.query(&q).unwrap().rows.is_empty(),
+                    "case A: post-flush restarted replica must keep deleted span hidden"
+                );
+            }
+        }
+
+        // Case B: MultiRaftCmd::from_spans (v1, delete v5) + DeleteByFilter(trace_id), restart, v3 -> 0 rows.
+        {
+            let db_dir = root.join("case_b_db");
+            let raft_dir = root.join("case_b_raft");
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(apply_level),
+            )
+            .unwrap();
+
+            let tid = "e234567890abcdef1234567890abcdef";
+            let sid = "e211222233334444";
+            let q = format!(
+                "SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            );
+
+            let make_db_cfg = || {
+                let mut cfg = DbConfig::new(&db_dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg.enable_query_cache = false;
+                cfg.span_memtable_flush_rows = 10_000_000;
+                cfg.span_memtable_flush_bytes = usize::MAX;
+                cfg
+            };
+            let open_group = |db: Arc<TrajectDb>| {
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                    &raft_dir,
+                    db,
+                );
+                cfg.apply_level_max_override = Some(apply_level);
+                let group = ShardRaftGroup::open(cfg).unwrap();
+                assert_eq!(group.apply_level(), apply_level);
+                group
+            };
+
+            let parse = |raw: &str| {
+                let v = crate::codec::json::parse(raw).unwrap();
+                Span::from_json(&v).unwrap()
+            };
+            let v1 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v1","_version":1}}"#
+            ));
+            let del5 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+            ));
+            let v3 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_late","_version":3}}"#
+            ));
+
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let group = open_group(db.clone());
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![
+                        RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::from_spans(1, &[v1]).to_log_bytes(apply_level),
+                        },
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: MultiRaftCmd::from_spans(1, &[del5]).to_log_bytes(apply_level),
+                        },
+                        RaftLogEntry {
+                            index: 3,
+                            term: 1,
+                            command: MultiRaftCmd::DeleteByFilter {
+                                fencing_term: 1,
+                                trace_id: Some(tid.into()),
+                                user_id: None,
+                            }
+                            .to_log_bytes(apply_level),
+                        },
+                    ],
+                    leader_commit: 3,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply);
+                group.apply_committed().unwrap();
+                assert_eq!(group.last_applied_index(), 3);
+                // Drop WITHOUT flushing to simulate restart with delete and trace purge only in WAL.
+            }
+
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let group = open_group(db.clone());
+                assert_eq!(group.last_applied_index(), 3);
+                let ae4 = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 3,
+                    prev_log_term: 1,
+                    entries: vec![RaftLogEntry {
+                        index: 4,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[v3]).to_log_bytes(apply_level),
+                    }],
+                    leader_commit: 4,
+                };
+                let (resp4, should_apply4) = group.handle_append_entries_deferred(&ae4).unwrap();
+                assert!(resp4.success && should_apply4);
+                group.apply_committed().unwrap();
+                assert_eq!(group.last_applied_index(), 4);
+                assert!(
+                    db.query(&q).unwrap().rows.is_empty(),
+                    "case B: restarted replica must keep delete 5 mark after trace DeleteByFilter"
+                );
+                db.flush().unwrap();
+            }
+
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let _group = open_group(db.clone());
+                assert!(
+                    db.query(&q).unwrap().rows.is_empty(),
+                    "case B: post-flush restarted replica must keep late version 3 hidden"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn follower_apply_allows_large_migration_savepoints_and_staged_bytes_at_levels_1_and_2() {
         let dir = temp_dir("mig_tx_limits_replicated_apply");
         let admin_rp = ReplicatedPrincipal {

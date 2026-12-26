@@ -1526,3 +1526,433 @@ fn cross_segment_intermediate_version_beats_late_lower_wal_row() {
         assert_eq!(rows[0][5].as_str(), Some("OK"));
     }
 }
+
+#[test]
+fn delete_mark_survives_user_purge() {
+    let dir = TempDirGuard::new("del_mark_user_purge");
+    let tid = "b134567890abcdef1234567890abcdef";
+    let sid = "b111222233334444";
+    let q = format!(
+        "SELECT name, input_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+    );
+    let q_ft = format!(
+        "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND MATCHES 'prompt_user_purge'"
+    );
+
+    {
+        let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        let (st1, body1) = post_spans_http(
+            &db,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"a","input":"my prompt_user_purge"}}"#
+            ),
+        );
+        assert_eq!(st1, 201, "POST initial span failed: {body1}");
+        db.flush().unwrap();
+
+        let (st2, body2) = post_spans_http(
+            &db,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"user_id":"alice"}}"#
+            ),
+        );
+        assert_eq!(st2, 201, "POST delete span failed: {body2}");
+        db.query("DELETE USER 'alice'").unwrap();
+        assert!(
+            db.query(&q).unwrap().rows.is_empty(),
+            "live store must hide deleted span after DELETE USER"
+        );
+        // Drop WITHOUT calling flush() so delete and user purge replay from WAL.
+    }
+
+    {
+        let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        assert!(
+            reopened.query(&q).unwrap().rows.is_empty(),
+            "reopened store must keep deleted span hidden after DELETE USER"
+        );
+        assert!(
+            reopened.query(&q_ft).unwrap().rows.is_empty(),
+            "fulltext index must keep deleted span hidden after DELETE USER"
+        );
+        reopened.flush().unwrap();
+    }
+
+    {
+        let post_flush = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        assert!(
+            post_flush.query(&q).unwrap().rows.is_empty(),
+            "post-flush reopened store must keep deleted span hidden after DELETE USER"
+        );
+        assert!(
+            post_flush.query(&q_ft).unwrap().rows.is_empty(),
+            "post-flush fulltext index must keep deleted span hidden after DELETE USER"
+        );
+    }
+}
+
+#[test]
+fn delete_mark_survives_trace_purge() {
+    for use_lww in [false, true] {
+        let mode = if use_lww { "lww" } else { "plain" };
+        let dir = TempDirGuard::new(&format!("del_mark_trace_purge_{mode}"));
+        let tid = "b234567890abcdef1234567890abcdef";
+        let sid = "b211222233334444";
+        let q = format!(
+            "SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v1 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v1","input":"prompt_v1","_version":1}}"#
+            ));
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+            ));
+            if use_lww {
+                db.ingest_spans_lww(vec![v1]).unwrap();
+                db.ingest_spans_lww(vec![del5]).unwrap();
+            } else {
+                db.ingest_spans(vec![v1]).unwrap();
+                db.ingest_spans(vec![del5]).unwrap();
+            }
+            db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            // Drop WITHOUT calling flush().
+        }
+
+        {
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_late","input":"prompt_v3","_version":3}}"#
+            ));
+            if use_lww {
+                reopened.ingest_spans_lww(vec![v3]).unwrap();
+            } else {
+                reopened.ingest_spans(vec![v3]).unwrap();
+            }
+            assert!(
+                reopened.query(&q).unwrap().rows.is_empty(),
+                "{mode}: version 3 must remain hidden behind erased delete 5 after reopen"
+            );
+            reopened.flush().unwrap();
+        }
+
+        {
+            let post_flush = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            assert!(
+                post_flush.query(&q).unwrap().rows.is_empty(),
+                "{mode}: version 3 must remain hidden after flush and reopen"
+            );
+        }
+    }
+
+    // Delete 5, purge, plain delete 3, purge, reopen, version 4: must remain hidden (0 rows).
+    {
+        let dir = TempDirGuard::new("del_mark_trace_purge_lower_plain_del");
+        let tid = "b334567890abcdef1234567890abcdef";
+        let sid = "b311222233334444";
+        let q = format!(
+            "SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+            ));
+            let del3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":3}}"#
+            ));
+            db.ingest_spans(vec![del5]).unwrap();
+            db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            db.ingest_spans(vec![del3]).unwrap();
+            db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            // Drop WITHOUT calling flush().
+        }
+
+        {
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v4 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v4_late","_version":4}}"#
+            ));
+            reopened.ingest_spans(vec![v4]).unwrap();
+            assert!(
+                reopened.query(&q).unwrap().rows.is_empty(),
+                "lower-version plain delete 3 must not weaken erased delete 5 mark"
+            );
+        }
+    }
+
+    // Rebalance span-only trace prune must also preserve the delete mark across reopen.
+    {
+        let dir = TempDirGuard::new("del_mark_rebalance_prune");
+        let tid = "b434567890abcdef1234567890abcdef";
+        let sid = "b411222233334444";
+        let q = format!(
+            "SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v1 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v1","_version":1}}"#
+            ));
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+            ));
+            db.ingest_spans(vec![v1]).unwrap();
+            db.ingest_spans(vec![del5]).unwrap();
+            let trace_id = TraceId::parse_flexible(tid).unwrap();
+            db.purge_trace_spans_only(&trace_id).unwrap();
+            // Drop WITHOUT calling flush().
+        }
+
+        {
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_late","_version":3}}"#
+            ));
+            reopened.ingest_spans(vec![v3]).unwrap();
+            assert!(
+                reopened.query(&q).unwrap().rows.is_empty(),
+                "rebalance prune must preserve erased delete 5 mark across reopen"
+            );
+        }
+    }
+}
+
+#[test]
+fn erased_full_row_clears_mark() {
+    for (label, use_lww, add_same_ver_partial) in [
+        ("plain", false, false),
+        ("lww", true, false),
+        ("plain_older_part", false, true),
+    ] {
+        let dir = TempDirGuard::new(&format!("erased_full_row_{label}"));
+        let tid = "b534567890abcdef1234567890abcdef";
+        let sid = "b511222233334444";
+        let q = format!(
+            "SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v1 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v1","_version":1}}"#
+            ));
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+            ));
+            if use_lww {
+                db.ingest_spans_lww(vec![v1]).unwrap();
+                db.ingest_spans_lww(vec![del5]).unwrap();
+            } else {
+                db.ingest_spans(vec![v1]).unwrap();
+                db.ingest_spans(vec![del5]).unwrap();
+            }
+            db.flush().unwrap();
+
+            // Build row 6 directly as a full Span struct (no partial mask).
+            let mut full_v6 = Span {
+                trace_id: TraceId::parse_flexible(tid).unwrap(),
+                span_id: SpanId::parse_flexible(sid).unwrap(),
+                name: "full_v6".into(),
+                start_ns: 1_700_000_006_000_000_000,
+                end_ns: 1_700_000_007_000_000_000,
+                ..Span::default()
+            };
+            full_v6
+                .attributes
+                .insert("_version".into(), JsonValue::Int(6));
+            assert!(
+                !full_v6.has_incomplete_partial_mask(),
+                "full Span struct must not carry an incomplete partial mask"
+            );
+
+            if use_lww {
+                db.ingest_spans_lww(vec![full_v6]).unwrap();
+            } else {
+                db.ingest_spans(vec![full_v6]).unwrap();
+            }
+
+            if add_same_ver_partial {
+                let partial_v6 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"part_v6","_version":6}}"#
+                ));
+                assert!(partial_v6.has_incomplete_partial_mask());
+                db.ingest_spans(vec![partial_v6]).unwrap();
+            }
+
+            db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            // Drop WITHOUT calling flush().
+        }
+
+        {
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_visible","_version":3}}"#
+            ));
+            if use_lww {
+                reopened.ingest_spans_lww(vec![v3]).unwrap();
+            } else {
+                reopened.ingest_spans(vec![v3]).unwrap();
+            }
+            let rows = reopened.query(&q).unwrap().rows;
+            assert_eq!(
+                rows.len(),
+                1,
+                "{label}: erased full version 6 row must clear persisted delete 5 mark on reopen"
+            );
+            assert_eq!(rows[0][0].as_str(), Some("v3_visible"));
+        }
+    }
+}
+
+#[test]
+fn erased_partial_row_changes_nothing() {
+    // 1. ingest_spans_lww: delete 5, purge, JSON row 6, purge, reopen, version 3 -> 1 row.
+    {
+        let dir = TempDirGuard::new("erased_partial_lww");
+        let tid = "b634567890abcdef1234567890abcdef";
+        let sid = "b611222233334444";
+        let q = format!(
+            "SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+            ));
+            let json_v6 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"partial_v6","_version":6}}"#
+            ));
+            assert!(json_v6.has_incomplete_partial_mask());
+
+            db.ingest_spans_lww(vec![del5]).unwrap();
+            db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            db.ingest_spans_lww(vec![json_v6]).unwrap();
+            db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            // Drop WITHOUT calling flush().
+        }
+
+        {
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_lww","_version":3}}"#
+            ));
+            reopened.ingest_spans_lww(vec![v3]).unwrap();
+            let rows = reopened.query(&q).unwrap().rows;
+            assert_eq!(
+                rows.len(),
+                1,
+                "ingest_spans_lww: erased partial row 6 drops earlier unflushed delete 5 mark"
+            );
+            assert_eq!(rows[0][0].as_str(), Some("v3_lww"));
+        }
+    }
+
+    // 2. ingest_spans: delete 5, flush, JSON row 6, purge, reopen, version 3 -> 0 rows.
+    {
+        let dir = TempDirGuard::new("erased_partial_plain");
+        let tid = "b734567890abcdef1234567890abcdef";
+        let sid = "b711222233334444";
+        let q = format!(
+            "SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+            ));
+            db.ingest_spans(vec![del5]).unwrap();
+            db.flush().unwrap();
+
+            let json_v6 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"partial_v6","_version":6}}"#
+            ));
+            assert!(json_v6.has_incomplete_partial_mask());
+            db.ingest_spans(vec![json_v6]).unwrap();
+            db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            // Drop WITHOUT calling flush().
+        }
+
+        {
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_plain","_version":3}}"#
+            ));
+            reopened.ingest_spans(vec![v3]).unwrap();
+            assert!(
+                reopened.query(&q).unwrap().rows.is_empty(),
+                "ingest_spans: erased partial row 6 must not clear persisted delete 5 mark"
+            );
+        }
+    }
+}
+
+#[test]
+fn follower_keeps_mark_after_row_delete() {
+    let leader_dir = TempDirGuard::new("follower_del_mark_leader");
+    let follower_dir = TempDirGuard::new("follower_del_mark_follower");
+    let tid = "b834567890abcdef1234567890abcdef";
+    let sid = "b811222233334444";
+    let q = format!(
+        "SELECT name, input_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+    );
+
+    {
+        let leader = TrajectDb::open(test_db_cfg(leader_dir.path())).unwrap();
+        let follower = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+
+        let part1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"part1","input":"my follower prompt","start_ns":1700000001000000000}}"#
+        ));
+        leader.ingest_spans(vec![part1]).unwrap();
+        let lsn_after_part1 = leader.wal_last_lsn();
+
+        follower
+            .apply_replicated_wal_entries(leader.wal_entries_since(0, 10_000).unwrap())
+            .unwrap();
+        follower.flush().unwrap();
+
+        let del = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"user_id":"alice"}}"#
+        ));
+        leader.ingest_spans(vec![del]).unwrap();
+        leader
+            .query("DELETE FROM spans WHERE user_id = 'alice'")
+            .unwrap();
+        assert!(leader.query(&q).unwrap().rows.is_empty());
+
+        follower
+            .apply_replicated_wal_entries(
+                leader.wal_entries_since(lsn_after_part1, 10_000).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            follower.query(&q).unwrap().rows.is_empty(),
+            "live follower must hide deleted span after SQL row delete"
+        );
+        // Drop follower WITHOUT calling flush().
+    }
+
+    {
+        let reopened_follower = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+        assert!(
+            reopened_follower.query(&q).unwrap().rows.is_empty(),
+            "reopened follower must keep deleted span hidden after SQL row delete"
+        );
+        reopened_follower.flush().unwrap();
+    }
+
+    {
+        let post_flush_follower = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+        assert!(
+            post_flush_follower.query(&q).unwrap().rows.is_empty(),
+            "post-flush reopened follower must keep deleted span hidden after SQL row delete"
+        );
+    }
+}
