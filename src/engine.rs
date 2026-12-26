@@ -5989,7 +5989,7 @@ impl TrajectDb {
                         .iter()
                         .any(|s| !segs_before_open_attach.contains(&(s.zonemap.segment_id, s.path.clone())));
                     if mounted_any && !read_only && store_may_hold_lww_rows(&columnar) {
-                        persist_lww_unreconciled_marker(
+                        let _ = persist_lww_unreconciled_marker(
                             &lww_unreconciled_path,
                             &lww_reconciled_path,
                         );
@@ -6979,7 +6979,7 @@ impl TrajectDb {
             if needs_dedup {
                 lww_read_dedup_init = true;
                 if !read_only {
-                    persist_lww_unreconciled_marker(&lww_unreconciled_path, &lww_reconciled_path);
+                    let _ = persist_lww_unreconciled_marker(&lww_unreconciled_path, &lww_reconciled_path);
                     if !unversioned_dup_checked_path.exists() {
                         let _ = write_lww_marker_durable(&unversioned_dup_checked_path);
                     }
@@ -7283,7 +7283,7 @@ impl TrajectDb {
                                 // see dedup on even though the WAL entries are gone. This also
                                 // drops a stale `lww_reconciled`, as `set_lww_dedup_needed_durable`
                                 // does.
-                                persist_lww_unreconciled_marker(
+                                let _ = persist_lww_unreconciled_marker(
                                     &lww_unreconciled_path,
                                     &lww_reconciled_path,
                                 );
@@ -22646,9 +22646,11 @@ impl TrajectDb {
         db.merkle.sync_local_only()?;
 
         // Apply pre-mount span-overlap detection and post-purge identical mounted-segment
-        // acceptance only outside a replicated cluster log entry (at every apply level, cluster
-        // entries preserve the existing apply rules).
-        let new_rules = crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+        // acceptance only on standalone non-cluster stores outside a replicated cluster log entry
+        // (at every apply level and on stopped cluster replicas opened offline, cluster stores
+        // preserve the existing apply rules).
+        let new_rules = db.columnar.write_order()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
             && !crate::cluster::apply_level::in_scoped_apply_level();
         let segments_only = db.merkle.requires_segment_only_restore()?;
         let allow_chunk_merge = !segments_only && db.merkle.lww_repacked()?;
@@ -22882,17 +22884,17 @@ impl TrajectDb {
             && !dedup_already_durable
             && tape_restore_has_span_overlap(&db, &restored_tseg_paths, kr.as_ref())?
         {
-            let was_on = db.lww_read_dedup_needed.load(Ordering::Acquire);
-            set_lww_dedup_needed_durable(&db);
-            if !db.lww_unreconciled_path.is_file() {
-                if !was_on {
-                    db.lww_read_dedup_needed.store(false, Ordering::Release);
-                }
-                return Err(DbError::Storage(format!(
-                    "failed to persist LWW deduplication marker '{}'",
+            persist_lww_unreconciled_marker(
+                &db.lww_unreconciled_path,
+                &lww_reconciled_marker_path(&db),
+            )
+            .map_err(|e| {
+                DbError::Storage(format!(
+                    "failed to persist LWW deduplication marker '{}': {e}",
                     db.lww_unreconciled_path.display()
-                )));
-            }
+                ))
+            })?;
+            db.lww_read_dedup_needed.store(true, Ordering::Release);
         }
         let pre_register_flushed_lsn = db.columnar.flushed_lsn;
         db.merkle.invalidate_visibility();
@@ -47206,7 +47208,7 @@ fn tape_restore_has_span_overlap(
     let mut tape_mounted_indices: HashSet<usize> = HashSet::new();
     let mut seen_tape_paths: HashSet<&Path> = HashSet::with_capacity(restored_tseg_paths.len());
 
-    let mut collect_live_ids = |seg: &ColumnarSegment| -> bool {
+    let mut collect_live_ids = |seg: &ColumnarSegment, hidden: &[u32]| -> bool {
         if seg.live_row_count() == 0 {
             return false;
         }
@@ -47225,7 +47227,7 @@ fn tape_restore_has_span_overlap(
             return true;
         }
         for (i, (&t, &s)) in tids.iter().zip(sids.iter()).enumerate() {
-            if seg.is_row_deleted(i) {
+            if seg.is_row_deleted(i) || hidden.binary_search(&(i as u32)).is_ok() {
                 continue;
             }
             if !tape_ids.insert((t, s)) {
@@ -47247,7 +47249,7 @@ fn tape_restore_has_span_overlap(
             .find(|(_, s)| s.remote_key.is_none() && s.path == *full)
         {
             tape_mounted_indices.insert(idx);
-            if collect_live_ids(seg) {
+            if collect_live_ids(seg, &[]) {
                 return Ok(true);
             }
             continue;
@@ -47264,7 +47266,8 @@ fn tape_restore_has_span_overlap(
             // `register_restored_segment` replaces this cold remote mount in-place with `full`.
             tape_mounted_indices.insert(pos);
         }
-        if collect_live_ids(&seg) {
+        let hidden = db.columnar.tape_purge_hidden_rows(&seg)?;
+        if collect_live_ids(&seg, &hidden) {
             return Ok(true);
         }
     }
@@ -47315,7 +47318,7 @@ fn set_lww_dedup_needed_durable(db: &DbInner) {
     let was_on = db.lww_read_dedup_needed.swap(true, Ordering::Release);
     let reconciled_path = lww_reconciled_marker_path(db);
     if !was_on || !db.lww_unreconciled_path.exists() || reconciled_path.exists() {
-        persist_lww_unreconciled_marker(&db.lww_unreconciled_path, &reconciled_path);
+        let _ = persist_lww_unreconciled_marker(&db.lww_unreconciled_path, &reconciled_path);
     }
 }
 
@@ -47323,17 +47326,21 @@ fn set_lww_dedup_needed_durable(db: &DbInner) {
 /// `DbInner` exists): durably write `lww_unreconciled`, then remove a stale `lww_reconciled` and
 /// fsync the directory.
 ///
-/// Errors are not returned. The removal runs even when the write failed: if the WAL is then pruned
-/// before a retry, the next open finds neither marker and derives the flag from the segments
-/// instead of trusting a stale `lww_reconciled`.
-fn persist_lww_unreconciled_marker(unreconciled_path: &Path, reconciled_path: &Path) {
-    let _ = write_lww_marker_durable(unreconciled_path);
+/// The removal runs even when the write failed: if the WAL is then pruned before a retry, the next
+/// open finds neither marker and derives the flag from the segments instead of trusting a stale
+/// `lww_reconciled`. Returns the result of writing `lww_unreconciled`.
+fn persist_lww_unreconciled_marker(
+    unreconciled_path: &Path,
+    reconciled_path: &Path,
+) -> std::io::Result<()> {
+    let write_res = write_lww_marker_durable(unreconciled_path);
     if reconciled_path.exists()
         && fs::remove_file(reconciled_path).is_ok()
         && let Some(parent) = reconciled_path.parent()
     {
         let _ = crate::storage::kernel_io::sync_dir(parent);
     }
+    write_res
 }
 
 /// Switch read-time LWW dedup off after a compaction pass, but only when the pass report says it

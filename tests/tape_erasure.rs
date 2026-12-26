@@ -1759,10 +1759,23 @@ fn restore_without_shared_span_keeps_dedup_off_with_bucket_and_legacy_segment() 
 
         // If the cold store is detached (`has_pending_cold() == true`), restoring a non-empty
         // tape cannot inspect the pending cold segment and must switch dedup ON.
+        // Give `extra` a free segment number (not 1 or 2, already mounted/pending in `detached`)
+        // so `restore_from_tape` genuinely mounts it and its span becomes visible.
         let detached = open_with_cold(false)?;
         let extra = mk(TraceId::new_random(), SpanId::new_random(), "extra_tape", 4);
         let f_src = Fixture::new()?;
         let src_db = f_src.open()?;
+        for n in 1..=2u64 {
+            src_db.ingest_span(mk(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                &format!("pad_{n}"),
+                10 + n,
+            ))?;
+            src_db.query("FLUSH")?;
+        }
+        let pad_tape = f_src.root.join("pad_offload.ttape");
+        src_db.archive_to_tape(&pad_tape, None, true)?;
         src_db.ingest_span(extra)?;
         let extra_tape = f_src.root.join("extra_detached.ttape");
         src_db.archive_to_tape(&extra_tape, None, true)?;
@@ -1771,14 +1784,25 @@ fn restore_without_shared_span_keeps_dedup_off_with_bucket_and_legacy_segment() 
         let seg_only: Vec<_> = entries
             .into_iter()
             .filter(|(n, _)| n.starts_with("segments/") && n.ends_with(".tseg"))
-            .map(|(_, b)| ("segments/seg_00000099.tseg".to_string(), b))
             .collect();
+        assert_eq!(seg_only.len(), 1);
+        assert_eq!(seg_only[0].0, "segments/seg_00000003.tseg");
         let seg_only_tape = f.root.join("extra_seg_only.ttape");
         write_tape_archive(&seg_only_tape, &seg_only)?;
         detached.restore_from_tape(&seg_only_tape)?;
         assert!(
             f.root.join("data/lww_unreconciled").is_file(),
             "restore with pending detached cold segment must switch dedup ON"
+        );
+        drop(detached);
+        let with_cold = open_with_cold(true)?;
+        assert_eq!(
+            with_cold
+                .query("SELECT count(*) FROM spans WHERE name = 'extra_tape'")?
+                .rows[0][0]
+                .as_i64(),
+            Some(1),
+            "extra restored segment must be mounted and its span visible after restore"
         );
     }
 
@@ -2067,5 +2091,77 @@ fn restore_single_server_migration_dedups_and_accepts_identical_post_purge() -> 
         db.apply_migrations_dir(&mig_dir, None)?;
         check_live(&db, std::slice::from_ref(&bob))?;
     }
+    Ok(())
+}
+
+#[test]
+fn restore_offline_cluster_replica_keeps_legacy_rules() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::create_dir_all(f.root.join("data/multi_raft/shard_0"))?;
+
+    let db = f.open()?;
+    let span = f.spans[1].clone();
+    db.ingest_span(span.clone())?;
+    let tape = f.root.join("cluster_offline_overlap.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    db.ingest_span(span)?;
+    db.query("FLUSH")?;
+
+    db.restore_from_tape(&tape)?;
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+        Some(2),
+        "offline restore on a cluster replica directory must keep legacy non-dedup rules"
+    );
+    assert!(
+        !f.root.join("data/lww_unreconciled").exists(),
+        "offline restore on a cluster replica directory must not write lww_unreconciled"
+    );
+    Ok(())
+}
+
+#[test]
+fn restore_purged_span_reingested_keeps_dedup_off() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.open()?;
+    let span = f.spans[1].clone();
+    let tid = span.trace_id.to_hex();
+
+    // 1. Archive span S with OFFLOAD.
+    db.ingest_span(span.clone())?;
+    let tape = f.root.join("purged_then_reingested.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+        Some(0)
+    );
+
+    // 2. PURGE TRACE hides the archived copy of S in the tape purge ledger.
+    db.query(&format!("PURGE TRACE '{tid}'"))?;
+
+    // 3. Re-ingest S after the purge.
+    db.ingest_span(span)?;
+    db.query("FLUSH")?;
+    assert!(!f.root.join("data/lww_unreconciled").exists());
+
+    // 4. Restore the tape: the purged copy stays hidden, only one S lives, and dedup stays OFF.
+    db.restore_from_tape(&tape)?;
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+        Some(1),
+        "only the re-ingested copy of S must be live after restore"
+    );
+    assert!(
+        !f.root.join("data/lww_unreconciled").exists(),
+        "rows hidden by the tape purge ledger must not trigger lww_unreconciled"
+    );
+    drop(db);
+
+    let reopened = f.open()?;
+    assert_eq!(
+        reopened.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+        Some(1)
+    );
+    assert!(!f.root.join("data/lww_unreconciled").exists());
     Ok(())
 }
