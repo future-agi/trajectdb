@@ -2279,6 +2279,14 @@ impl RoleIndex {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct LiveRecordCheck {
+    pub found_ids: HashSet<SpanId>,
+    pub has_spanless_record: bool,
+    pub first_read_err: Option<DbError>,
+    pub timed_out: bool,
+}
+
 pub struct EvalLsmStore {
     dir: PathBuf,
     /// Set on stores that back a Multi-Raft group. A lagging peer can still hold a deleted key
@@ -2322,6 +2330,13 @@ pub struct EvalLsmStore {
     /// Lazily-populated O(1) secondary index mapping `session_id -> { "{trace_hex}:{session_id}" }`
     /// so voice session authorization avoids full-namespace scans and record decoding.
     voice_session_index: RwLock<Option<HashMap<String, BTreeSet<String>>>>,
+    /// Lazily-populated map of live `MediaTrack` records (`track_id -> (version_ns, trace_id)`)
+    /// so vector/hybrid liveness checks resolve a trace's tracks without scanning all tracks on
+    /// every query. Invalidated on track delete, corrupt decode, and `mount_remote_ssts` (not on
+    /// `invalidate_inventory_cache`, which compaction calls).
+    media_track_trace_index: RwLock<Option<HashMap<String, (u64, TraceId)>>>,
+    #[cfg(test)]
+    pub(crate) media_track_index_scans: std::sync::atomic::AtomicUsize,
     /// Generation-guarded exact entity inventory counts across all namespaces (`TRA-377`).
     inventory_cache: Arc<RwLock<Option<(u64, EvalInventoryCounts)>>>,
     inventory_gen: Arc<AtomicU64>,
@@ -2456,6 +2471,9 @@ impl EvalLsmStore {
             role_index: RwLock::new(None),
             policy_index: RwLock::new(None),
             voice_session_index: RwLock::new(None),
+            media_track_trace_index: RwLock::new(None),
+            #[cfg(test)]
+            media_track_index_scans: std::sync::atomic::AtomicUsize::new(0),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
             inventory_gen: Arc::new(AtomicU64::new(0)),
             shard_ownership: ShardKeyOwnership {
@@ -3062,6 +3080,9 @@ impl EvalLsmStore {
         self.next_sst_id = max_next_sst_id;
         self.invalidate_score_cache();
         self.invalidate_inventory_cache();
+        if let Ok(slot) = self.media_track_trace_index.get_mut() {
+            *slot = None;
+        }
         Ok(newly_mounted)
     }
 
@@ -3182,6 +3203,23 @@ impl EvalLsmStore {
                 self.invalidate_score_cache();
             } else if ns == LsmNamespace::VoiceSession {
                 self.update_voice_session_index_on_put(key);
+            } else if ns == LsmNamespace::MediaTrack
+                && let Ok(slot) = self.media_track_trace_index.get_mut()
+                && let Some(idx) = slot.as_mut()
+            {
+                match MediaTrack::decode_bin(&payload) {
+                    Ok(t) => {
+                        let keep_existing = idx
+                            .get(key)
+                            .is_some_and(|&(prev_ver, _)| version_ns < prev_ver);
+                        if !keep_existing {
+                            idx.insert(key.to_string(), (version_ns, t.trace_id));
+                        }
+                    }
+                    Err(_) => {
+                        *slot = None;
+                    }
+                }
             }
             if ns == LsmNamespace::Role
                 && let Ok(slot) = self.role_index.get_mut()
@@ -3276,6 +3314,11 @@ impl EvalLsmStore {
                 }
                 if ns == LsmNamespace::VoiceSession
                     && let Ok(slot) = self.voice_session_index.get_mut()
+                {
+                    *slot = None;
+                }
+                if ns == LsmNamespace::MediaTrack
+                    && let Ok(slot) = self.media_track_trace_index.get_mut()
                 {
                     *slot = None;
                 }
@@ -4321,6 +4364,423 @@ impl EvalLsmStore {
             }
         }
         Ok(out)
+    }
+
+    /// Check which of `wanted_ids` belong to live multimodal records of `trace_id` without
+    /// scanning the entire store. Stops as soon as all wanted IDs are found (or, while
+    /// `synth_ids_current` is false, as soon as any record without `span_id` is seen).
+    /// Only time spent inside this call is charged against `budget`.
+    pub(crate) fn live_record_ids(
+        &self,
+        trace_id: TraceId,
+        wanted_ids: &HashSet<SpanId>,
+        synth_ids_current: bool,
+        budget: &mut std::time::Duration,
+    ) -> LiveRecordCheck {
+        let mut out = LiveRecordCheck::default();
+        if wanted_ids.is_empty() {
+            return out;
+        }
+        if budget.is_zero() {
+            out.timed_out = true;
+            return out;
+        }
+        let start = std::time::Instant::now();
+        let deadline = start + *budget;
+
+        let done = |o: &LiveRecordCheck| {
+            o.found_ids.len() == wanted_ids.len()
+                || (!synth_ids_current && o.has_spanless_record)
+        };
+
+        let prefix = format!("{}:", trace_id.to_hex());
+
+        // 1. Voice turns, media assets, and computer actions via trace-prefix reads.
+        if std::time::Instant::now() >= deadline {
+            out.timed_out = true;
+            *budget = budget.saturating_sub(start.elapsed());
+            return out;
+        }
+        match self.scan_prefix(LsmNamespace::VoiceTurn, &prefix) {
+            Ok(rows) => {
+                for (_, b) in rows {
+                    match VoiceTurn::decode_bin(&b) {
+                        Ok(v) if v.trace_id == trace_id => {
+                            if let Some(sid) = v.span_id {
+                                if wanted_ids.contains(&sid) {
+                                    out.found_ids.insert(sid);
+                                }
+                            } else {
+                                out.has_spanless_record = true;
+                            }
+                            let synth =
+                                crate::engine::synthetic_multimodal_span_id("voice", &v.turn_id);
+                            if wanted_ids.contains(&synth) {
+                                out.found_ids.insert(synth);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            if out.first_read_err.is_none() {
+                                out.first_read_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if out.first_read_err.is_none() {
+                    out.first_read_err = Some(e);
+                }
+            }
+        }
+        if done(&out) {
+            *budget = budget.saturating_sub(start.elapsed());
+            return out;
+        }
+
+        if std::time::Instant::now() >= deadline {
+            out.timed_out = true;
+            *budget = budget.saturating_sub(start.elapsed());
+            return out;
+        }
+        match self.scan_prefix(LsmNamespace::MediaAsset, &prefix) {
+            Ok(rows) => {
+                for (_, b) in rows {
+                    match MediaAsset::decode_bin(&b) {
+                        Ok(a) if a.trace_id == trace_id => {
+                            if let Some(sid) = a.span_id {
+                                if wanted_ids.contains(&sid) {
+                                    out.found_ids.insert(sid);
+                                }
+                            } else {
+                                out.has_spanless_record = true;
+                            }
+                            let synth =
+                                crate::engine::synthetic_multimodal_span_id("media", &a.asset_id);
+                            if wanted_ids.contains(&synth) {
+                                out.found_ids.insert(synth);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            if out.first_read_err.is_none() {
+                                out.first_read_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if out.first_read_err.is_none() {
+                    out.first_read_err = Some(e);
+                }
+            }
+        }
+        if done(&out) {
+            *budget = budget.saturating_sub(start.elapsed());
+            return out;
+        }
+
+        if std::time::Instant::now() >= deadline {
+            out.timed_out = true;
+            *budget = budget.saturating_sub(start.elapsed());
+            return out;
+        }
+        match self.scan_prefix(LsmNamespace::ComputerAction, &prefix) {
+            Ok(rows) => {
+                for (_, b) in rows {
+                    match ComputerAction::decode_bin(&b) {
+                        Ok(a) if a.trace_id == trace_id => {
+                            if let Some(sid) = a.span_id {
+                                if wanted_ids.contains(&sid) {
+                                    out.found_ids.insert(sid);
+                                }
+                            } else {
+                                out.has_spanless_record = true;
+                            }
+                            let synth =
+                                crate::engine::synthetic_multimodal_span_id("action", &a.action_id);
+                            if wanted_ids.contains(&synth) {
+                                out.found_ids.insert(synth);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            if out.first_read_err.is_none() {
+                                out.first_read_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if out.first_read_err.is_none() {
+                    out.first_read_err = Some(e);
+                }
+            }
+        }
+        if done(&out) {
+            *budget = budget.saturating_sub(start.elapsed());
+            return out;
+        }
+
+        // 2. Chunks via lazy in-memory track index (`track_id -> (version_ns, trace_id)`).
+        if std::time::Instant::now() >= deadline {
+            out.timed_out = true;
+            *budget = budget.saturating_sub(start.elapsed());
+            return out;
+        }
+        // Release the read guard before computing or taking write().
+        let cached_tracks: Option<Vec<String>> = self
+            .media_track_trace_index
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|map| {
+                    let mut tracks: Vec<String> = map
+                        .iter()
+                        .filter(|&(_, &(_, tid))| tid == trace_id)
+                        .map(|(track_id, _)| track_id.clone())
+                        .collect();
+                    tracks.sort();
+                    tracks
+                })
+            });
+
+        let tracks = match cached_tracks {
+            Some(tracks) => tracks,
+            None => {
+                #[cfg(test)]
+                self.media_track_index_scans
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let full_prefix = Self::composite_key(LsmNamespace::MediaTrack, "");
+                let mut merged: HashMap<String, (u64, Option<TraceId>)> = HashMap::new();
+                let mut build_failed = false;
+
+                for sst in &self.ssts {
+                    if std::time::Instant::now() >= deadline {
+                        out.timed_out = true;
+                        build_failed = true;
+                        break;
+                    }
+                    if !sst.max_key.is_empty() && sst.max_key.as_str() < full_prefix.as_str() {
+                        continue;
+                    }
+                    if !sst.min_key.is_empty()
+                        && !sst.min_key.starts_with(&full_prefix)
+                        && sst.min_key.as_str() > full_prefix.as_str()
+                    {
+                        continue;
+                    }
+                    match read_sst_prefix(sst, &full_prefix, self.key_ring.as_ref()) {
+                        Ok(entries) => {
+                            for (k, entry) in entries {
+                                let Some(track_id) = k.strip_prefix(&full_prefix) else {
+                                    continue;
+                                };
+                                if merged
+                                    .get(track_id)
+                                    .is_some_and(|&(prev_v, _)| prev_v > entry.version_ns)
+                                {
+                                    continue;
+                                }
+                                if entry.deleted {
+                                    merged.insert(track_id.to_string(), (entry.version_ns, None));
+                                } else {
+                                    match MediaTrack::decode_bin(&entry.payload) {
+                                        Ok(t) => {
+                                            merged.insert(
+                                                track_id.to_string(),
+                                                (entry.version_ns, Some(t.trace_id)),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            if out.first_read_err.is_none() {
+                                                out.first_read_err = Some(e);
+                                            }
+                                            build_failed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if build_failed {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if out.first_read_err.is_none() {
+                                out.first_read_err = Some(e);
+                            }
+                            build_failed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if !build_failed {
+                    if std::time::Instant::now() >= deadline {
+                        out.timed_out = true;
+                        build_failed = true;
+                    } else {
+                        for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+                            if !k.starts_with(&full_prefix) {
+                                break;
+                            }
+                            let track_id = &k[full_prefix.len()..];
+                            if merged
+                                .get(track_id)
+                                .is_some_and(|&(prev_v, _)| prev_v > entry.version_ns)
+                            {
+                                continue;
+                            }
+                            if entry.deleted {
+                                merged.insert(track_id.to_string(), (entry.version_ns, None));
+                            } else {
+                                match MediaTrack::decode_bin(&entry.payload) {
+                                    Ok(t) => {
+                                        merged.insert(
+                                            track_id.to_string(),
+                                            (entry.version_ns, Some(t.trace_id)),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        if out.first_read_err.is_none() {
+                                            out.first_read_err = Some(e);
+                                        }
+                                        build_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if build_failed {
+                    *budget = budget.saturating_sub(start.elapsed());
+                    return out;
+                }
+
+                let live_map: HashMap<String, (u64, TraceId)> = merged
+                    .into_iter()
+                    .filter_map(|(track_id, (ver, tid_opt))| {
+                        tid_opt.map(|tid| (track_id, (ver, tid)))
+                    })
+                    .collect();
+                let mut matched: Vec<String> = live_map
+                    .iter()
+                    .filter(|&(_, &(_, tid))| tid == trace_id)
+                    .map(|(track_id, _)| track_id.clone())
+                    .collect();
+                matched.sort();
+                if let Ok(mut wg) = self.media_track_trace_index.write() {
+                    *wg = Some(live_map);
+                }
+                matched
+            }
+        };
+
+        if tracks.is_empty() {
+            *budget = budget.saturating_sub(start.elapsed());
+            return out;
+        }
+
+        if !synth_ids_current && !out.has_spanless_record {
+            for track_id in &tracks {
+                if std::time::Instant::now() >= deadline {
+                    out.timed_out = true;
+                    *budget = budget.saturating_sub(start.elapsed());
+                    return out;
+                }
+                match self.get_exact_entry(
+                    LsmNamespace::MediaChunk,
+                    &format!("{track_id}:{:010}", 0u32),
+                ) {
+                    Ok(Some(_)) => {
+                        out.has_spanless_record = true;
+                        *budget = budget.saturating_sub(start.elapsed());
+                        return out;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if out.first_read_err.is_none() {
+                            out.first_read_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step through tracks in turn in blocks of 1,000 chunk numbers, probing existence at the
+        // next boundary (`end_n`) after each block and point-checking any matched chunk ID.
+        let mut active: Vec<(String, u32)> = tracks.into_iter().map(|t| (t, 0u32)).collect();
+        while !active.is_empty() && out.found_ids.len() < wanted_ids.len() {
+            let mut next_active = Vec::with_capacity(active.len());
+            for (track_id, start_n) in active {
+                if std::time::Instant::now() >= deadline {
+                    out.timed_out = true;
+                    break;
+                }
+                let end_n = start_n.saturating_add(1_000);
+                for n in start_n..end_n {
+                    let sid = crate::engine::synthetic_multimodal_span_id(
+                        "chunk",
+                        &format!("{track_id}:{n}"),
+                    );
+                    if wanted_ids.contains(&sid) && !out.found_ids.contains(&sid) {
+                        match self.get_exact_entry(
+                            LsmNamespace::MediaChunk,
+                            &format!("{track_id}:{n:010}"),
+                        ) {
+                            Ok(Some(_)) => {
+                                out.found_ids.insert(sid);
+                                if out.found_ids.len() == wanted_ids.len() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                if out.first_read_err.is_none() {
+                                    out.first_read_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                if out.found_ids.len() == wanted_ids.len() {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    out.timed_out = true;
+                    break;
+                }
+                if end_n > start_n {
+                    match self.get_exact_entry(
+                        LsmNamespace::MediaChunk,
+                        &format!("{track_id}:{end_n:010}"),
+                    ) {
+                        Ok(Some(_)) => {
+                            next_active.push((track_id, end_n));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            if out.first_read_err.is_none() {
+                                out.first_read_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+            if out.timed_out || out.found_ids.len() == wanted_ids.len() {
+                break;
+            }
+            active = next_active;
+        }
+
+        *budget = budget.saturating_sub(start.elapsed());
+        out
     }
 
     /// Return surviving `MediaAsset`, `ComputerAction`, `VoiceTurn`, and

@@ -1974,6 +1974,12 @@ fn test_o1_lww_secondary_index_tombstone_and_bounded_fastcdc_indexing() {
             vec_hits.iter().all(|h| h.span_id != sid_del),
             "tombstoned span must not appear in HNSW search"
         );
+        let raw_q = trajectdb::storage::vector::embed_text_sketch("doomedgamma7733", 128);
+        let raw_hits = db.search_vector_raw(&raw_q, 10).unwrap();
+        assert!(
+            raw_hits.iter().all(|h| h.span_id != sid_del),
+            "tombstoned span must be removed from raw HNSW index"
+        );
 
         // Full 256 KiB FastCDC attribute must still hydrate losslessly on SQL read!
         let r = db
@@ -2008,6 +2014,9 @@ fn test_o1_lww_secondary_index_tombstone_and_bounded_fastcdc_indexing() {
         );
         let vec_hits = db.search_vector_text("doomedgamma7733", 10).unwrap();
         assert!(vec_hits.iter().all(|h| h.span_id != sid_del));
+        let raw_q = trajectdb::storage::vector::embed_text_sketch("doomedgamma7733", 128);
+        let raw_hits = db.search_vector_raw(&raw_q, 10).unwrap();
+        assert!(raw_hits.iter().all(|h| h.span_id != sid_del));
     }
 
     let _ = fs::remove_dir_all(&dir);

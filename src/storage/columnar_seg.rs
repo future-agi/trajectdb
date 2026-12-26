@@ -12036,6 +12036,59 @@ fn max_seg_id_on_disk(dir: &Path) -> u64 {
 
 const SECTION_CRCS_MAGIC: &[u8; 4] = b"SCRC";
 
+#[cfg(test)]
+pub(crate) fn rewrite_segment_as_rows_only_for_test(path: &Path) -> Result<()> {
+    let base_seg = ColumnarSegment::open(path)?;
+    let spans = base_seg.read_all_spans()?;
+    let mut rows_raw = Vec::new();
+    varint::encode_u64(spans.len() as u64, &mut rows_raw);
+    for sp in &spans {
+        let sp_enc = sp.encode_bin();
+        varint::encode_u64(sp_enc.len() as u64, &mut rows_raw);
+        rows_raw.extend_from_slice(&sp_enc);
+    }
+    let sections: Vec<(String, Vec<u8>)> = vec![
+        ("zonemap".into(), lz4::compress(&base_seg.zonemap.encode())),
+        ("rows".into(), lz4::compress(&rows_raw)),
+    ];
+    let mut file_buf = Vec::new();
+    file_buf.extend_from_slice(SEG_MAGIC);
+    file_buf.extend_from_slice(&SEG_VERSION.to_le_bytes());
+    let mut section_offsets = BTreeMap::new();
+    let mut section_crcs = BTreeMap::new();
+    for (name, bytes) in sections {
+        let sec_crc = crc32c(&bytes);
+        let offset = file_buf.len() as u64;
+        let len = bytes.len() as u32;
+        file_buf.extend_from_slice(&bytes);
+        section_offsets.insert(name.clone(), (offset, len));
+        section_crcs.insert(name, sec_crc);
+    }
+    let raw_scrc = encode_section_crcs(&section_crcs);
+    let sc_off = file_buf.len() as u64;
+    let sc_len = raw_scrc.len() as u32;
+    file_buf.extend_from_slice(&raw_scrc);
+    section_offsets.insert("section_crcs".into(), (sc_off, sc_len));
+
+    let footer_offset = file_buf.len() as u64;
+    varint::encode_u64(section_offsets.len() as u64, &mut file_buf);
+    for (name, (off, len)) in &section_offsets {
+        varint::encode_u64(name.len() as u64, &mut file_buf);
+        file_buf.extend_from_slice(name.as_bytes());
+        file_buf.extend_from_slice(&off.to_le_bytes());
+        file_buf.extend_from_slice(&len.to_le_bytes());
+    }
+    let footer_len = (file_buf.len() as u64 - footer_offset) as u32;
+    file_buf.extend_from_slice(&footer_offset.to_le_bytes());
+    file_buf.extend_from_slice(&footer_len.to_le_bytes());
+    let crc = crc32c(&file_buf);
+    file_buf.extend_from_slice(&crc.to_le_bytes());
+    file_buf.extend_from_slice(SEG_MAGIC);
+    drop(base_seg);
+    fs::write(path, &file_buf)?;
+    Ok(())
+}
+
 fn encode_section_crcs(crcs: &BTreeMap<String, u32>) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + crcs.len() * 24);
     out.extend_from_slice(SECTION_CRCS_MAGIC);

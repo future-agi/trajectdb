@@ -1781,6 +1781,13 @@ fn remote_ivf_detached_by_delete_user_masks_the_deletes_when_attached_again() {
             hits.iter().all(|h| !gone_sids.contains(&h.span_id)),
             "deleted span vectors returned after the detach: {hits:?}"
         );
+        assert!(
+            db.search_vector_raw(&gone_vec, 10)
+                .unwrap()
+                .iter()
+                .all(|h| !gone_sids.contains(&h.span_id)),
+            "deleted span vectors must be absent from raw HNSW after the detach"
+        );
         let remote_journal = fs::read(data_dir.join("ivf_exclusions_remote.bin")).unwrap();
         for sid in &gone_sids {
             let id = packed_ivf_id(t_gone, *sid);
@@ -2561,6 +2568,13 @@ fn remote_ivf_detach_is_reported_and_require_ivf_refuses_the_hnsw_answer() {
         "the deleted span must not be returned: {:?}",
         out.hits
     );
+    assert!(
+        db.search_vector_raw(&victim_vec, 5)
+            .unwrap()
+            .iter()
+            .all(|h| h.span_id != victim_sid),
+        "the deleted span must be absent from raw HNSW"
+    );
 
     // Building a local index clears the reason.
     db.build_ivf_vector_index(&items[1..], &ivf_cfg(dim, IvfQuantBits::Bits1, None))
@@ -2696,6 +2710,13 @@ fn vacuum_detaches_remote_ivf_with_pending_exclusions_and_reports_the_reason() {
         out.hits.iter().all(|h| h.span_id != x_sid),
         "the deleted span must not be returned: {:?}",
         out.hits
+    );
+    assert!(
+        db.search_vector_raw(&x_vec, 5)
+            .unwrap()
+            .iter()
+            .all(|h| h.span_id != x_sid),
+        "the deleted span must be absent from raw HNSW"
     );
 }
 
