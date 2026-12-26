@@ -1235,6 +1235,43 @@ impl ManifestCatalog {
         )))
     }
 
+    /// Remove listed segments whose backing objects no longer exist in the object store.
+    ///
+    /// Probes `exists` for each matching listed key and treats only `Ok(false)` as missing;
+    /// any error ends the call immediately without committing. If none of the matching listed
+    /// keys are missing, no manifest commit is made. Otherwise commits a single
+    /// [`Self::replace_segments_cas`] preserving `storage_owner()` and log position, and
+    /// returns the dropped entries.
+    ///
+    /// Callers operating on an encrypted prefix must attach [`Self::with_key_ring`] so the
+    /// `CatalogV3` update can open and re-seal the encrypted catalog root.
+    pub fn drop_missing_segments(&self, keys: &[String]) -> Result<Vec<ManifestSegmentEntry>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: HashSet<&str> = keys.iter().map(|s| s.as_str()).collect();
+        let Some(manifest) = self.load_latest()? else {
+            return Ok(Vec::new());
+        };
+        let all_segments = manifest.all_segments(self.store.as_ref())?;
+        let mut dropped: Vec<ManifestSegmentEntry> = Vec::new();
+        let mut gone: Vec<String> = Vec::new();
+        for entry in all_segments {
+            if !wanted.contains(entry.object_key.as_str()) {
+                continue;
+            }
+            if !self.store.exists(&entry.object_key)? {
+                gone.push(entry.object_key.clone());
+                dropped.push(entry);
+            }
+        }
+        if gone.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.replace_segments_cas(None, &gone, &[], 0, 16)?;
+        Ok(dropped)
+    }
+
     /// Atomically replace/retire `remove_keys` in the latest `ObjectStoreManifest` (handling both
     /// inline `segments` and Iceberg `segment_list_refs` partitions) and add `add_segments` via
     /// conditional CAS, recording retired keys in `retired_segments`.

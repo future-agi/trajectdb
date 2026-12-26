@@ -313,6 +313,30 @@ In `--object-store-primary` mode, when the WAL still holds records between its l
 
 ---
 
+### Missing manifest segment {#missing-manifest-segment}
+
+**Symptoms:** Startup or manifest refresh in `--object-store-primary` mode (or on a read-only `trajectdb reader`) fails with `NotFound` naming a missing remote segment key and prefix (`missing remote segment '<key>' listed in manifest for prefix '<prefix>'`).
+
+On `v1.13.2`, running `APPLY RETENTION` on an `--object-store-primary` server could remove an expired segment from the local `segments/MANIFEST` and delete its object from the bucket while leaving the object listed in the remote object-store manifest.
+
+**First, keep the local data directory intact.** Do not wipe or replace the node's volume: spans kept by retention rules (such as `never_expire` or longer rule TTLs) can exist only in the local data directory until they are published.
+
+Determine which case applies to each missing key before changing the remote manifest:
+
+1. **`segments/MANIFEST` still names the key:** The object was not deleted by retention. Restore the deleted object from bucket versioning or backup before restarting; do not drop it from the manifest.
+2. **`segments/MANIFEST` does not name the key, the segment's last start timestamp (`last_start_ns`) is past the retention expiry, and bucket access logs or delete markers show the object was deleted during `APPLY RETENTION`:** Remove the stale entry from the remote manifest with `trajectdb gc --drop-missing-segment` (pass `--kms-key-file` or `--kms-key-env` when the prefix is encrypted):
+   <!-- illustrative -->
+   ```bash
+   trajectdb gc \
+     --object-store s3://<bucket>/<prefix> \
+     --object-store-prefix <prefix> \
+     --drop-missing-segment <object_key>
+   ```
+   Pass a comma-separated list (`KEY1,KEY2`) or repeat `--drop-missing-segment` to drop multiple confirmed-missing keys in one manifest commit. The command accepts exactly one prefix, prints every missing listed segment with its row count and first/last start timestamps (`first_start_ns`, `last_start_ns`), drops only the named missing keys, and performs no other garbage collection or manifest pruning.
+3. **Otherwise:** Restore the object from bucket versioning or backup if you can. Running `trajectdb gc --drop-missing-segment` removes the entry from the remote manifest and gives up the rows stored in that segment.
+
+---
+
 ### 4.8 Slow Query Debugging & Runaway Queries
 
 **Symptoms:** High query P99 latency, `CH_ERR_TIMEOUT_EXCEEDED` (`159`), HTTP `504` `ERR_TIMEOUT`, or `TrajectDbColumnCacheHitRatioLow`.

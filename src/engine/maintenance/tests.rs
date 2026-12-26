@@ -1628,3 +1628,458 @@ fn hot_merge_orphan_staged_tdv_from_prior_incarnation_is_ignored_and_cleaned() {
     drop(rw_db2);
     fs::remove_dir_all(dir).unwrap();
 }
+
+
+fn make_aged_span(seed: u64, name: &str, start_ns: u64) -> Span {
+    Span {
+        trace_id: TraceId((seed as u128).to_be_bytes()),
+        span_id: SpanId(seed.to_be_bytes()),
+        name: name.to_string(),
+        kind: SpanKind::Llm,
+        provider: "openai".to_string(),
+        model: "gpt-4o".to_string(),
+        start_ns,
+        end_ns: start_ns + 500_000,
+        status: SpanStatus::Ok,
+        input_tokens: 10,
+        output_tokens: 5,
+        ..Span::default()
+    }
+}
+
+fn log_retention_delete_for_spans(
+    db: &mut DbInner,
+    seg_id: u64,
+    drop_ids: Option<&HashSet<[u8; 24]>>,
+) {
+    let mut expired_ids = HashSet::new();
+    let mut plan = SpanDeletePlan {
+        ids: &mut expired_ids,
+        frames: Vec::new(),
+        current: vec![DELETE_ROWS_RETENTION],
+        local_actions: Vec::new(),
+        prev_journal_snap: None,
+    };
+    let seg = db
+        .columnar
+        .segments
+        .iter()
+        .find(|s| s.zonemap.segment_id == seg_id)
+        .expect("target segment must exist");
+    seg.visit_live_span_bytes(|_, row| {
+        let row_key = *span_row_id(row)?;
+        if drop_ids.is_none_or(|set| set.contains(&row_key)) {
+            plan.add_row(row_key, row);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(!plan.ids.is_empty(), "expected at least one expired row");
+    plan.persist(&mut db.wal, &db.config).unwrap();
+}
+
+#[test]
+fn object_store_primary_missing_manifest_segment_mixed_retention_recovery() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "missing-seg-mixed-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    fs::create_dir_all(&store_dir).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let prefix = "p";
+    let old_start = now_unix_nanos().saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = "node-mixed-1".to_string();
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+
+    let mut keep_spans = Vec::new();
+    let mut expire_ids = HashSet::new();
+    let mut all_spans = Vec::new();
+    for i in 1u64..=5 {
+        let s = make_aged_span(i, &format!("keep_{i}"), old_start + i * 1_000);
+        keep_spans.push(s.clone());
+        all_spans.push(s);
+    }
+    for i in 6u64..=10 {
+        let s = make_aged_span(i, &format!("expired_{i}"), old_start + i * 1_000);
+        let mut row_key = [0u8; 24];
+        row_key[..16].copy_from_slice(&s.trace_id.0);
+        row_key[16..].copy_from_slice(&s.span_id.0);
+        expire_ids.insert(row_key);
+        all_spans.push(s);
+    }
+
+    let missing_key = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(all_spans).unwrap();
+        db.flush().unwrap();
+
+        let mut inner = db.inner.write().unwrap();
+        assert_eq!(inner.columnar.segments.len(), 1);
+        let old_seg = Arc::clone(&inner.columnar.segments[0]);
+        let old_sid = old_seg.zonemap.segment_id;
+        let old_key = old_seg
+            .remote_key
+            .clone()
+            .expect("flushed object_store_primary segment must have remote_key");
+        let min_lsn = old_seg.zonemap.min_lsn;
+        let max_lsn = old_seg.zonemap.max_lsn;
+
+        // Hand-construct the mixed-segment retention state: DELETE_ROWS_RETENTION log record,
+        // local kept-spans segment only in data_dir, no tier record for the old segment,
+        // tier_manager.save(), and remove_segment_by_id_ex(old_sid, true) which deletes the
+        // remote object while leaving the remote manifest listing it.
+        log_retention_delete_for_spans(&mut inner, old_sid, Some(&expire_ids));
+        let db_ref = &mut *inner;
+        let new_seg = db_ref
+            .columnar
+            .flush_spans_with_merkle(&keep_spans, min_lsn, max_lsn, Some(&db_ref.merkle))
+            .unwrap();
+        let new_sid = new_seg.zonemap.segment_id;
+        let new_fname = new_seg
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("seg.tseg")
+            .to_string();
+        let (min_s, max_s, fsz, rcnt) = (
+            new_seg.zonemap.min_start_ns,
+            new_seg.zonemap.max_start_ns,
+            new_seg.file_size_bytes,
+            new_seg.zonemap.row_count,
+        );
+        db_ref
+            .tier_manager
+            .register_hot_segment(new_sid, new_fname, min_s, max_s, fsz, rcnt);
+        db_ref.tier_manager.records.remove(&old_sid);
+        db_ref.tier_manager.save().unwrap();
+        assert!(db_ref.columnar.remove_segment_by_id_ex(old_sid, true).unwrap());
+        old_key
+    };
+
+    assert!(!store.exists(&missing_key).unwrap());
+
+    // Startup must fail with NotFound naming the missing object key, prefix, and docs section.
+    let err = match TrajectDb::open(cfg.clone()) {
+        Ok(_) => panic!("reopen must fail while remote manifest lists missing segment"),
+        Err(e) => e,
+    };
+    match &err {
+        DbError::NotFound(msg) => {
+            assert!(msg.contains(&missing_key), "missing key absent: {msg}");
+            assert!(msg.contains(prefix), "prefix absent: {msg}");
+            assert!(
+                msg.contains("docs/operations/troubleshooting.md#missing-manifest-segment"),
+                "docs section absent: {msg}"
+            );
+        }
+        other => panic!("expected DbError::NotFound, got {other:?}"),
+    }
+
+    // Step 1 recovery: drop_missing_segments commits once preserving owner & flushed_lsn.
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let before = catalog.load_latest().unwrap().unwrap();
+    let dropped = catalog
+        .drop_missing_segments(std::slice::from_ref(&missing_key))
+        .unwrap();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].object_key, missing_key);
+    let after = catalog.load_latest().unwrap().unwrap();
+    assert_eq!(after.epoch, before.epoch + 1);
+    assert_eq!(after.storage_owner(), before.storage_owner());
+    assert_eq!(after.flushed_lsn, before.flushed_lsn);
+
+    // Reopen must recover all 5 kept spans (from data_dir) and 0 expired spans.
+    let db = TrajectDb::open(cfg).unwrap();
+    let kept_cnt = db
+        .query("SELECT COUNT(*) FROM spans WHERE name LIKE 'keep_%'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let expired_cnt = db
+        .query("SELECT COUNT(*) FROM spans WHERE name LIKE 'expired_%'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(kept_cnt, 5);
+    assert_eq!(expired_cnt, 0);
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn object_store_primary_missing_manifest_segment_after_compaction_recovery() {
+    use crate::storage::compactor::{ManifestCatalog, StatelessCompactor};
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "missing-seg-compacted-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    let scratch_dir = root.join("scratch");
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::create_dir_all(&scratch_dir).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let prefix = "p";
+    let old_start = now_unix_nanos().saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = "node-compact-1".to_string();
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+
+    let missing_key = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(vec![make_aged_span(1, "old_1", old_start)])
+            .unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![make_aged_span(2, "old_2", old_start + 1_000)])
+            .unwrap();
+        db.flush().unwrap();
+
+        let compactor =
+            StatelessCompactor::new("c1", Arc::clone(&store), prefix, &scratch_dir, None).unwrap();
+        let report = compactor.compact_once(16, 250_000).unwrap();
+        assert!(report.committed, "expected compaction to commit");
+        let compacted_key = report
+            .output_key
+            .expect("compaction must produce an output segment key");
+
+        db.refresh_object_store_manifest().unwrap();
+
+        let mut inner = db.inner.write().unwrap();
+        let seg = inner
+            .columnar
+            .segments
+            .iter()
+            .find(|s| s.remote_key.as_deref() == Some(compacted_key.as_str()))
+            .cloned()
+            .expect("refreshed db must mount the compacted segment");
+        let sid = seg.zonemap.segment_id;
+        assert!(
+            !inner.tier_manager.records.contains_key(&sid),
+            "compactor-created segment must have no tier record"
+        );
+        log_retention_delete_for_spans(&mut inner, sid, None);
+        inner.tier_manager.save().unwrap();
+        assert!(inner.columnar.remove_segment_by_id_ex(sid, true).unwrap());
+        compacted_key
+    };
+
+    assert!(!store.exists(&missing_key).unwrap());
+
+    let err = match TrajectDb::open(cfg.clone()) {
+        Ok(_) => panic!("reopen must fail while compacted segment is missing"),
+        Err(e) => e,
+    };
+    match &err {
+        DbError::NotFound(msg) => {
+            assert!(msg.contains(&missing_key), "missing key absent: {msg}");
+            assert!(msg.contains(prefix), "prefix absent: {msg}");
+            assert!(
+                msg.contains("docs/operations/troubleshooting.md#missing-manifest-segment"),
+                "docs section absent: {msg}"
+            );
+        }
+        other => panic!("expected DbError::NotFound, got {other:?}"),
+    }
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let dropped = catalog
+        .drop_missing_segments(std::slice::from_ref(&missing_key))
+        .unwrap();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].object_key, missing_key);
+
+    let db = TrajectDb::open(cfg).unwrap();
+    let total = db
+        .query("SELECT COUNT(*) FROM spans")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(total, 0);
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn object_store_primary_drop_missing_segments_guards() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::object_store::LocalFsObjectStore;
+    use crate::storage::tiering::StorageTier;
+
+    struct FailSegmentExistsStore {
+        inner: Arc<dyn ObjectStore>,
+    }
+
+    impl ObjectStore for FailSegmentExistsStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            if key.contains("/segments/") {
+                return Err(DbError::Storage(format!(
+                    "injected exists failure for '{key}'"
+                )));
+            }
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "missing-seg-guards-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    fs::create_dir_all(&store_dir).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let prefix = "p";
+    let kr = KeyRing::new(1, [0x42; 32]);
+    let old_start = now_unix_nanos().saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = "node-guard-1".to_string();
+    cfg.key_ring = Some(kr.clone());
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+
+    let seg_key = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(vec![make_aged_span(1, "old_1", old_start)])
+            .unwrap();
+        db.flush().unwrap();
+
+        let mut inner = db.inner.write().unwrap();
+        let seg = Arc::clone(&inner.columnar.segments[0]);
+        let sid = seg.zonemap.segment_id;
+        let key = seg.remote_key.clone().unwrap();
+        log_retention_delete_for_spans(&mut inner, sid, None);
+        if let Some(rec) = inner.tier_manager.records.get_mut(&sid) {
+            rec.tier = StorageTier::Expired;
+        }
+        inner.tier_manager.save().unwrap();
+        // Object is STILL present in bucket here.
+        key
+    };
+
+    // Guard 1: with object present, drop_missing_segments does not commit and server starts cleanly.
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix).with_key_ring(Some(kr.clone()));
+    let epoch_guard1 = catalog.load_latest().unwrap().unwrap().epoch;
+    let dropped_present = catalog
+        .drop_missing_segments(std::slice::from_ref(&seg_key))
+        .unwrap();
+    assert!(dropped_present.is_empty());
+    assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, epoch_guard1);
+
+    // Reopen starts cleanly when the object is still present; then flush a second segment and
+    // create missing-object damage while keeping it listed in the remote manifest for Guards 2 & 3.
+    let seg_key = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(vec![make_aged_span(2, "old_2", old_start + 1_000)])
+            .unwrap();
+        db.flush().unwrap();
+
+        let mut inner = db.inner.write().unwrap();
+        let seg = inner
+            .columnar
+            .segments
+            .iter()
+            .find(|s| s.remote_key.is_some())
+            .cloned()
+            .expect("flushed encrypted segment must have remote_key");
+        let sid = seg.zonemap.segment_id;
+        let key = seg.remote_key.clone().unwrap();
+        log_retention_delete_for_spans(&mut inner, sid, None);
+        if let Some(rec) = inner.tier_manager.records.get_mut(&sid) {
+            rec.tier = StorageTier::Expired;
+        }
+        inner.tier_manager.save().unwrap();
+        assert!(inner.columnar.remove_segment_by_id_ex(sid, true).unwrap());
+        key
+    };
+    let epoch_before = catalog.load_latest().unwrap().unwrap().epoch;
+    assert!(!store.exists(&seg_key).unwrap());
+
+    // Guard 2: failing `exists` must abort with error and leave manifest epoch unchanged.
+    let failing_store: Arc<dyn ObjectStore> = Arc::new(FailSegmentExistsStore {
+        inner: Arc::clone(&store),
+    });
+    let failing_catalog =
+        ManifestCatalog::new(failing_store, prefix).with_key_ring(Some(kr.clone()));
+    let fail_err = failing_catalog
+        .drop_missing_segments(std::slice::from_ref(&seg_key))
+        .unwrap_err();
+    assert!(
+        matches!(fail_err, DbError::Storage(_)),
+        "expected Storage error on failing exists, got {fail_err:?}"
+    );
+    assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, epoch_before);
+
+    // Guard 3: encrypted prefix without KeyRing on ManifestCatalog must refuse the commit.
+    let keyless_catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let keyless_err = keyless_catalog
+        .drop_missing_segments(std::slice::from_ref(&seg_key))
+        .unwrap_err();
+    assert!(
+        matches!(keyless_err, DbError::PermissionDenied(_)),
+        "expected PermissionDenied without KeyRing on encrypted prefix, got {keyless_err:?}"
+    );
+    assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, epoch_before);
+
+    // With KeyRing attached, drop_missing_segments commits cleanly and encrypted server reopens.
+    let dropped = catalog
+        .drop_missing_segments(std::slice::from_ref(&seg_key))
+        .unwrap();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(
+        catalog.load_latest().unwrap().unwrap().epoch,
+        epoch_before + 1
+    );
+    let db = TrajectDb::open(cfg).unwrap();
+    let total = db
+        .query("SELECT COUNT(*) FROM spans")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(total, 0);
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}

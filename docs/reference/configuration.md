@@ -548,6 +548,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 
 | Flag | Kind | Environment | Default or omission |
 | --- | --- | --- | --- |
+| `--drop-missing-segment` | repeatable | — | Unset |
 | `--finalize-stateless-manifest` | switch | — | Off |
 | `--gc-grace-secs` | value | `TRAJECTDB_GC_GRACE_SECS` | 3,600 s |
 | `--gcs-access-token` | value | — | Unset |

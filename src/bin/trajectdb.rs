@@ -283,7 +283,7 @@ fn usage_text() -> String {
                                  --slot NAME --publication NAME [--tables CSV]\n\
                                  [--target-url URL | --data DIR] [--compat-columns peerdb|native]\n\
                                  [--checkpoint PATH] [--metrics-bind ADDR] [--verify-parity]\n\
-           trajectdb gc          --object-store URI [--object-store-prefix P] [--kms-key-file PATH] [--gc-grace-secs N] [--keep-manifests N] [--finalize-stateless-manifest]\n\
+           trajectdb gc          --object-store URI [--object-store-prefix P] [--kms-key-file PATH] [--gc-grace-secs N] [--keep-manifests N] [--finalize-stateless-manifest] [--drop-missing-segment KEY[,KEY]]\n\
            trajectdb healthcheck --url URL [--ca-cert PEM] [--client-cert PEM --client-key PEM] [--timeout-secs N]\n\
            trajectdb flush       --url URL [--ca-cert PEM] [--client-cert PEM --client-key PEM] [--api-key-file PATH] [--timeout-secs N]\n\
            trajectdb migrate     <plan|up|status|validate> --dir DIR [--url URL | --data-dir DIR] [--api-key KEY]\n\
@@ -7029,6 +7029,7 @@ fn cmd_gc(args: &[String]) -> Result<()> {
             "--kms-key-env",
             "--gc-grace-secs",
             "--keep-manifests",
+            "--drop-missing-segment",
         ],
         &["--gcs-use-gcloud-auth", "--finalize-stateless-manifest"],
     )?;
@@ -7059,6 +7060,155 @@ fn cmd_gc(args: &[String]) -> Result<()> {
     // One-way switch of each stateless manifest to the format with the retired-segment queue.
     // Releases that predate the format cannot read the prefix afterwards.
     let finalize_stateless = parsed.bools.contains("--finalize-stateless-manifest");
+    let drop_missing_raw = parsed.vals("--drop-missing-segment");
+    if !drop_missing_raw.is_empty() {
+        if finalize_stateless {
+            return Err(DbError::InvalidArgument(
+                "--drop-missing-segment cannot be combined with --finalize-stateless-manifest"
+                    .into(),
+            ));
+        }
+        let mut drop_keys: Vec<String> = Vec::new();
+        for raw in &drop_missing_raw {
+            for part in raw.split(',') {
+                let key = part.trim();
+                if key.is_empty() {
+                    return Err(DbError::InvalidArgument(
+                        "--drop-missing-segment requires non-empty segment object keys".into(),
+                    ));
+                }
+                if !drop_keys.iter().any(|k| k == key) {
+                    drop_keys.push(key.to_string());
+                }
+            }
+        }
+        if prefixes.len() != 1 {
+            return Err(DbError::InvalidArgument(format!(
+                "--drop-missing-segment requires exactly one object-store prefix, got {} ({prefixes:?})",
+                prefixes.len()
+            )));
+        }
+        let prefix = &prefixes[0];
+        let catalog = ManifestCatalog::new(store.clone(), prefix.clone()).with_key_ring(keyring);
+        let Some(manifest) = catalog.load_latest()? else {
+            return Err(DbError::NotFound(format!(
+                "no object-store manifest found under prefix '{prefix}'"
+            )));
+        };
+        let all_segments = manifest.all_segments(store.as_ref())?;
+        let listed_keys: HashSet<&str> = all_segments
+            .iter()
+            .map(|entry| entry.object_key.as_str())
+            .collect();
+        let mut missing_entries = Vec::new();
+        let mut missing_keys: HashSet<&str> = HashSet::new();
+        if !all_segments.is_empty() {
+            let workers = all_segments.len().min(16);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let cancel = AtomicBool::new(false);
+            let exists_results: Vec<std::sync::Mutex<Option<bool>>> = (0..all_segments.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let first_exists_err: std::sync::Mutex<Option<DbError>> = std::sync::Mutex::new(None);
+            let store_ref = &store;
+            let segs_ref = &all_segments;
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let next_ref = &next_idx;
+                    let cancel_ref = &cancel;
+                    let results_ref = &exists_results;
+                    let err_ref = &first_exists_err;
+                    handles.push(s.spawn(move || loop {
+                        if cancel_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= segs_ref.len() {
+                            break;
+                        }
+                        match store_ref.exists(&segs_ref[idx].object_key) {
+                            Ok(present) => {
+                                if let Ok(mut slot) = results_ref[idx].lock() {
+                                    *slot = Some(present);
+                                }
+                            }
+                            Err(e) => {
+                                cancel_ref.store(true, Ordering::Release);
+                                if let Ok(mut eg) = err_ref.lock()
+                                    && eg.is_none()
+                                {
+                                    *eg = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }));
+                }
+                for h in handles {
+                    if h.join().is_err() {
+                        cancel.store(true, Ordering::Release);
+                        if let Ok(mut eg) = first_exists_err.lock()
+                            && eg.is_none()
+                        {
+                            *eg = Some(DbError::Io(io::Error::other(
+                                "missing-segment probe worker panicked",
+                            )));
+                        }
+                    }
+                }
+            });
+            if let Some(e) = first_exists_err.into_inner().ok().flatten() {
+                return Err(e);
+            }
+            for (idx, slot) in exists_results.into_iter().enumerate() {
+                if matches!(slot.into_inner().ok().flatten(), Some(false)) {
+                    let entry = &all_segments[idx];
+                    missing_keys.insert(entry.object_key.as_str());
+                    missing_entries.push(entry);
+                }
+            }
+        }
+        if missing_entries.is_empty() {
+            println!("TrajectDB GC prefix='{prefix}': no missing listed segments found");
+        } else {
+            println!(
+                "TrajectDB GC prefix='{prefix}': missing listed segments ({}):",
+                missing_entries.len()
+            );
+            for entry in &missing_entries {
+                println!(
+                    "  key={} rows={} first_start_ns={} last_start_ns={}",
+                    entry.object_key, entry.row_count, entry.min_start_ns, entry.max_start_ns
+                );
+            }
+        }
+        for key in &drop_keys {
+            if !listed_keys.contains(key.as_str()) {
+                return Err(DbError::InvalidArgument(format!(
+                    "segment key '{key}' is not listed in the manifest for prefix '{prefix}'"
+                )));
+            }
+            if !missing_keys.contains(key.as_str()) {
+                return Err(DbError::InvalidArgument(format!(
+                    "segment object '{key}' is present in object store for prefix '{prefix}'; refusing to drop"
+                )));
+            }
+        }
+        let dropped = catalog.drop_missing_segments(&drop_keys)?;
+        if dropped.len() != drop_keys.len() {
+            return Err(DbError::Storage(format!(
+                "expected to drop {} missing segment(s) under prefix '{prefix}', dropped {}",
+                drop_keys.len(),
+                dropped.len()
+            )));
+        }
+        println!(
+            "TrajectDB GC prefix='{prefix}': dropped {} missing segment(s) from manifest",
+            dropped.len()
+        );
+        return Ok(());
+    }
 
     let gc_grace_ns = gc_grace_secs.saturating_mul(1_000_000_000);
     let mut total_deleted = 0usize;

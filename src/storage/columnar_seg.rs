@@ -9208,6 +9208,7 @@ impl ColumnarStore {
             let dir_ref = &self.dir;
             let store_ref = &store;
             let kr_ref = &self.key_ring;
+            let prefix_ref = catalog.prefix();
             let to_fetch_ref = &to_fetch;
             let next_idx = AtomicUsize::new(0);
             let cancel = AtomicBool::new(false);
@@ -9250,6 +9251,13 @@ impl ColumnarStore {
                                     }
                                 }
                                 Err(e) => {
+                                    let e = match e {
+                                        DbError::NotFound(msg) => DbError::NotFound(format!(
+                                            "missing remote segment '{}' listed in manifest for prefix '{}' ({msg}); see docs/operations/troubleshooting.md#missing-manifest-segment",
+                                            entry.object_key, prefix_ref
+                                        )),
+                                        other => other,
+                                    };
                                     cancel_ref.store(true, Ordering::Release);
                                     if let Ok(mut eg) = err_ref.lock()
                                         && eg.is_none()
