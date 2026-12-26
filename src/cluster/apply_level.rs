@@ -911,6 +911,12 @@ pub const LEVEL_SELECT_ALIAS_PRED_PUSHDOWN: u32 = 3;
 /// single-pass batch fold (snapshot installs always apply the delete first).
 pub const LEVEL_SPAN_DELETE_BEFORE_PART: u32 = 3;
 
+/// First level at which Multi-Raft apply hydrates stored internal CDC blob pointers copied from
+/// earlier span parts during a partial span merge before re-ingesting the merged row. Below this
+/// level (levels 1 and 2), replicated apply preserves the v1.13.2 behaviour so rolling upgrades
+/// apply identically across replicas.
+pub const LEVEL_SPAN_MERGE_LONG_VALUES: u32 = 3;
+
 /// First level at which Multi-Raft apply preserves `LIKE`, `ILIKE`, `NOT LIKE`, `NOT ILIKE`,
 /// `~`, `~*`, `!~`, and `!~*` operators in `expr_to_sql` (used for stored view and column default
 /// definitions). Below this level (levels 1 and 2), replicated apply renders those operators as
