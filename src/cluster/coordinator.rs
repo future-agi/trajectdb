@@ -5935,6 +5935,7 @@ fn propose_http_write_via_multiraft_with_fields_and_timeout(
 /// [`propose_http_write_via_multiraft`] carrying non-persisted omitted-start-time hints for HTTP
 /// span batches whose start timestamps were stamped deterministically on the coordinator before
 /// replication.
+#[cfg(test)]
 fn propose_http_write_via_multiraft_with_omitted_starts(
     router: &ShardLeaderRouter,
     sid: u32,
@@ -6102,8 +6103,19 @@ fn propose_http_write_via_multiraft_full(
             format!(r#"{{"error":{}}}"#, JsonValue::String(msg).to_canonical_string())
                 .into_bytes(),
         )),
+        Err(e) if is_chat_input_level_mismatch(&e) => Err(e),
         Err(e) => Ok((503, multiraft_write_failure_body(sid, &e))),
     }
+}
+
+fn is_chat_input_level_mismatch(e: &DbError) -> bool {
+    matches!(
+        e,
+        DbError::Unavailable {
+            reason: crate::cluster::multi_raft::CHAT_INPUT_LEVEL_MISMATCH_REASON,
+            ..
+        }
+    )
 }
 
 /// JSON body of the HTTP 503 for a Multi-Raft write that did not commit. When the error carries
@@ -10884,15 +10896,21 @@ fn route_span_write(
     };
     let enforce_policy = !state.api_key_policies.is_empty()
         || (state.multi_raft_router.is_some() && !state.api_key_hashes.is_empty());
-    let mut raw_spans_for_legacy: Option<Vec<JsonValue>> = None;
+    let mut raw_spans_for_flagged: Option<Vec<Option<JsonValue>>> = None;
     if enforce_policy || lww_scope.is_some() {
-        if state.multi_raft_router.is_some() {
-            raw_spans_for_legacy = Some(spans.clone());
-        }
+        let mut flagged_raws = state
+            .multi_raft_router
+            .is_some()
+            .then(|| Vec::with_capacity(spans.len()));
         let mut parsed_spans = Vec::with_capacity(spans.len());
         for item in &spans {
             match Span::from_json(item) {
-                Ok(sp) => parsed_spans.push(sp),
+                Ok(sp) => {
+                    if let Some(ref mut raws) = flagged_raws {
+                        raws.push(sp.chat_input_level_sensitive.then(|| item.clone()));
+                    }
+                    parsed_spans.push(sp);
+                }
                 Err(e) => return HttpResponse::error_json(400, &format!("invalid span JSON: {e}")),
             }
         }
@@ -10907,6 +10925,7 @@ fn route_span_write(
             return HttpResponse::error_json(400, &e.to_string());
         }
         spans = parsed_spans.iter().map(|sp| sp.to_internal_json()).collect();
+        raw_spans_for_flagged = flagged_raws;
     }
     let allow_direct_multiraft = branch_target.is_none()
         && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
@@ -10933,9 +10952,9 @@ fn route_span_write(
         Vec<(JsonValue, Option<JsonValue>, Option<bool>)>,
     );
     let mut by_shard: BTreeMap<u32, SpanShardBatch> = BTreeMap::new();
-    let mut raw_spans_iter = raw_spans_for_legacy.map(Vec::into_iter);
+    let mut raw_spans_iter = raw_spans_for_flagged.map(Vec::into_iter);
     for (mut sp, omitted) in spans.into_iter().zip(start_omitted_flags) {
-        let raw_sp = raw_spans_iter.as_mut().and_then(Iterator::next);
+        let raw_sp = raw_spans_iter.as_mut().and_then(Iterator::next).flatten();
         let key = extract_span_json_partition_key(&sp);
 
         // When live shard rebalancing dual-write is active, ensure both primary and target shards
@@ -11057,22 +11076,28 @@ fn route_span_write(
                             );
                         }
                         let omitted_start_hints = collect_omitted_hints();
-                        let legacy_chat = router.shard_uses_legacy_chat_input(sid);
+                        let deadline = Instant::now() + Duration::from_secs(30);
                         let reparse_validated_legacy =
                             || -> std::result::Result<Vec<Span>, (u16, String)> {
                                 let mut reparsed = Vec::with_capacity(batch.len());
                                 crate::cluster::apply_level::with_legacy_chat_input(true, || {
                                     for (item, raw_opt, _) in batch {
-                                        let raw = raw_opt.as_ref().unwrap_or(item);
-                                        let mut sp = Span::from_json(raw).map_err(|e| {
-                                            (400u16, format!("invalid span JSON: {e}"))
-                                        })?;
-                                        if let Ok(pinned) = Span::from_internal_json(item) {
-                                            sp.trace_id = pinned.trace_id;
-                                            sp.span_id = pinned.span_id;
-                                            sp.start_ns = pinned.start_ns;
-                                            sp.end_ns = pinned.end_ns;
-                                        }
+                                        let sp = if let Some(raw) = raw_opt {
+                                            let mut sp = Span::from_json(raw).map_err(|e| {
+                                                (400u16, format!("invalid span JSON: {e}"))
+                                            })?;
+                                            if let Ok(pinned) = Span::from_internal_json(item) {
+                                                sp.trace_id = pinned.trace_id;
+                                                sp.span_id = pinned.span_id;
+                                                sp.start_ns = pinned.start_ns;
+                                                sp.end_ns = pinned.end_ns;
+                                            }
+                                            sp
+                                        } else {
+                                            Span::from_internal_json(item).map_err(|e| {
+                                                (400u16, format!("invalid span JSON: {e}"))
+                                            })?
+                                        };
                                         reparsed.push(sp);
                                     }
                                     Ok(())
@@ -11087,31 +11112,76 @@ fn route_span_write(
                                 Ok(reparsed)
                             };
                         if allow_direct_multiraft {
-                            let parsed = if spans_already_validated && legacy_chat {
-                                match reparse_validated_legacy() {
-                                    Ok(p) => p,
-                                    Err((code, msg)) => {
-                                        return (sid, is_dual, cnt, Ok((code, msg.into_bytes())));
-                                    }
-                                }
-                            } else {
-                                let mut parsed = Vec::with_capacity(batch.len());
-                                let parse_res: Result<()> =
-                                    crate::cluster::apply_level::with_legacy_chat_input(
-                                        legacy_chat,
-                                        || {
-                                            for (item, _, _) in batch {
-                                                let sp = if spans_already_validated {
-                                                    Span::from_internal_json(item)?
-                                                } else {
-                                                    Span::from_json(item)?
-                                                };
-                                                parsed.push(sp);
+                            let mut attempts = 0usize;
+                            loop {
+                                let expected_lvl = router.chat_input_expected_level(sid);
+                                let legacy_chat = expected_lvl
+                                    < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                                let (parsed, any_flagged) = if spans_already_validated {
+                                    let flagged =
+                                        batch.iter().any(|(_, raw_opt, _)| raw_opt.is_some());
+                                    if flagged && legacy_chat {
+                                        match reparse_validated_legacy() {
+                                            Ok(p) => (p, true),
+                                            Err((code, msg)) => {
+                                                return (
+                                                    sid,
+                                                    is_dual,
+                                                    cnt,
+                                                    Ok((code, msg.into_bytes())),
+                                                );
                                             }
-                                            Ok(())
-                                        },
-                                    );
-                                if let Err(e) = parse_res {
+                                        }
+                                    } else {
+                                        let mut parsed = Vec::with_capacity(batch.len());
+                                        for (item, _, _) in batch {
+                                            match Span::from_internal_json(item) {
+                                                Ok(sp) => parsed.push(sp),
+                                                Err(e) => {
+                                                    return (
+                                                        sid,
+                                                        is_dual,
+                                                        cnt,
+                                                        Ok((
+                                                            400,
+                                                            format!("invalid span JSON: {e}")
+                                                                .into_bytes(),
+                                                        )),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        (parsed, flagged)
+                                    }
+                                } else {
+                                    let mut parsed = Vec::with_capacity(batch.len());
+                                    let parse_res: Result<()> =
+                                        crate::cluster::apply_level::with_legacy_chat_input(
+                                            legacy_chat,
+                                            || {
+                                                for (item, _, _) in batch {
+                                                    parsed.push(Span::from_json(item)?);
+                                                }
+                                                Ok(())
+                                            },
+                                        );
+                                    if let Err(e) = parse_res {
+                                        return (
+                                            sid,
+                                            is_dual,
+                                            cnt,
+                                            Ok((
+                                                400,
+                                                format!("invalid span JSON: {e}").into_bytes(),
+                                            )),
+                                        );
+                                    }
+                                    let flagged =
+                                        parsed.iter().any(|sp| sp.chat_input_level_sensitive);
+                                    (parsed, flagged)
+                                };
+                                if let Err(e) = crate::engine::validate_spans_i64_timestamps(&parsed)
+                                {
                                     return (
                                         sid,
                                         is_dual,
@@ -11119,84 +11189,142 @@ fn route_span_write(
                                         Ok((400, format!("invalid span JSON: {e}").into_bytes())),
                                     );
                                 }
-                                parsed
-                            };
-                            if let Err(e) = crate::engine::validate_spans_i64_timestamps(&parsed) {
-                                return (
+                                let extra_fields: Vec<(&str, JsonValue)> = if any_flagged {
+                                    vec![(
+                                        crate::cluster::multi_raft::EXPECTED_CHAT_INPUT_LEVEL_KEY,
+                                        JsonValue::Int(i64::from(expected_lvl)),
+                                    )]
+                                } else {
+                                    Vec::new()
+                                };
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                match router.propose_span_batch_quorum_with_omitted_starts_and_fields(
                                     sid,
-                                    is_dual,
-                                    cnt,
-                                    Ok((400, format!("invalid span JSON: {e}").into_bytes())),
-                                );
-                            }
-                            let res = match router.propose_span_batch_quorum_with_omitted_starts(
-                                sid,
-                                parsed,
-                                omitted_start_hints,
-                                Duration::from_secs(30),
-                            ) {
-                                Ok(receipt) => {
-                                    let ack = format!(
-                                        r#"{{"ingested":{},"raft_index":{},"raft_term":{},"leader_id":{}}}"#,
-                                        receipt.applied_spans,
-                                        receipt.index,
-                                        receipt.term,
-                                        receipt.leader_id
-                                    );
-                                    Ok((201u16, ack.into_bytes()))
+                                    parsed,
+                                    omitted_start_hints.clone(),
+                                    &extra_fields,
+                                    remaining,
+                                ) {
+                                    Ok(receipt) => {
+                                        let ack = format!(
+                                            r#"{{"ingested":{},"raft_index":{},"raft_term":{},"leader_id":{}}}"#,
+                                            receipt.applied_spans,
+                                            receipt.index,
+                                            receipt.term,
+                                            receipt.leader_id
+                                        );
+                                        return (sid, is_dual, cnt, Ok((201u16, ack.into_bytes())));
+                                    }
+                                    Err(e)
+                                        if any_flagged
+                                            && is_chat_input_level_mismatch(&e)
+                                            && attempts + 1 < 4
+                                            && Instant::now() < deadline =>
+                                    {
+                                        attempts += 1;
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        return (
+                                            sid,
+                                            is_dual,
+                                            cnt,
+                                            Ok(map_multiraft_propose_err_to_http(sid, e)),
+                                        );
+                                    }
                                 }
-                                Err(e) => Ok(map_multiraft_propose_err_to_http(sid, e)),
-                            };
-                            return (sid, is_dual, cnt, res);
+                            }
                         }
-                        let payload = if spans_already_validated && legacy_chat {
-                            match reparse_validated_legacy() {
-                                Ok(reparsed) => JsonValue::Array(
-                                    reparsed.iter().map(|sp| sp.to_internal_json()).collect(),
-                                )
-                                .to_canonical_string()
-                                .into_bytes(),
-                                Err((code, msg)) => {
-                                    return (sid, is_dual, cnt, Ok((code, msg.into_bytes())));
-                                }
-                            }
-                        } else {
-                            JsonValue::Array(
-                                batch.iter().map(|(sp, _, _)| sp.clone()).collect(),
-                            )
-                            .to_canonical_string()
-                            .into_bytes()
-                        };
                         let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
                             "/api/v1/spans/batch"
                         };
-                        let mut res = propose_http_write_via_multiraft_with_omitted_starts(
-                            router,
-                            sid,
-                            "POST",
-                            path,
-                            &payload,
-                            &sh_hdrs,
-                            &omitted_start_hints,
-                        );
-                        if is_dual
-                            && !client_requested_dedup
-                            && is_level1_equal_version_refusal(&res)
-                        {
-                            res = propose_http_write_via_multiraft_with_omitted_starts(
+                        let any_flagged = spans_already_validated
+                            && batch.iter().any(|(_, raw_opt, _)| raw_opt.is_some());
+                        let mut attempts = 0usize;
+                        loop {
+                            let expected_lvl = router.chat_input_expected_level(sid);
+                            let legacy_chat = any_flagged
+                                && expected_lvl
+                                    < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                            let payload = if legacy_chat {
+                                match reparse_validated_legacy() {
+                                    Ok(reparsed) => JsonValue::Array(
+                                        reparsed.iter().map(|sp| sp.to_internal_json()).collect(),
+                                    )
+                                    .to_canonical_string()
+                                    .into_bytes(),
+                                    Err((code, msg)) => {
+                                        return (sid, is_dual, cnt, Ok((code, msg.into_bytes())));
+                                    }
+                                }
+                            } else {
+                                JsonValue::Array(
+                                    batch.iter().map(|(sp, _, _)| sp.clone()).collect(),
+                                )
+                                .to_canonical_string()
+                                .into_bytes()
+                            };
+                            let extra_fields: Vec<(&str, JsonValue)> = if any_flagged {
+                                vec![(
+                                    crate::cluster::multi_raft::EXPECTED_CHAT_INPUT_LEVEL_KEY,
+                                    JsonValue::Int(i64::from(expected_lvl)),
+                                )]
+                            } else {
+                                Vec::new()
+                            };
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            let mut res = propose_http_write_via_multiraft_full(
                                 router,
                                 sid,
                                 "POST",
-                                "/api/v1/spans/batch",
+                                path,
                                 &payload,
                                 &sh_hdrs,
+                                &extra_fields,
+                                remaining,
                                 &omitted_start_hints,
                             );
+                            if is_dual
+                                && !client_requested_dedup
+                                && is_level1_equal_version_refusal(&res)
+                            {
+                                let remaining2 = deadline.saturating_duration_since(Instant::now());
+                                res = propose_http_write_via_multiraft_full(
+                                    router,
+                                    sid,
+                                    "POST",
+                                    "/api/v1/spans/batch",
+                                    &payload,
+                                    &sh_hdrs,
+                                    &extra_fields,
+                                    remaining2,
+                                    &omitted_start_hints,
+                                );
+                            }
+                            match res {
+                                Err(e)
+                                    if any_flagged
+                                        && is_chat_input_level_mismatch(&e)
+                                        && attempts + 1 < 4
+                                        && Instant::now() < deadline =>
+                                {
+                                    attempts += 1;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    return (
+                                        sid,
+                                        is_dual,
+                                        cnt,
+                                        Ok((503, multiraft_write_failure_body(sid, &e))),
+                                    );
+                                }
+                                Ok(ok) => return (sid, is_dual, cnt, Ok(ok)),
+                            }
                         }
-                        return (sid, is_dual, cnt, res);
                     }
 
                     let payload = JsonValue::Array(
@@ -22137,13 +22265,15 @@ fn route_clickhouse_jsoneachrow_insert_inner(
         // Materialize concrete trace_id, span_id, start_ns, and end_ns ONCE before consistent-hash
         // routing and Multi-Raft proposal so every voter stores byte-identical rows.
         parsed_spans = crate::cluster::multi_raft::normalize_spans_for_replication(parsed_spans);
-        type ChShardBatch = (Vec<String>, bool, Vec<(Span, JsonValue, Option<bool>)>);
+        type ChShardBatch = (Vec<String>, bool, Vec<(Span, Option<JsonValue>, Option<bool>)>);
         let mut by_shard: BTreeMap<u32, ChShardBatch> = BTreeMap::new();
         for ((sp, raw_v), omitted) in parsed_spans
             .into_iter()
             .zip(rows_json)
             .zip(omitted_starts)
         {
+            let raw_opt = (state.multi_raft_router.is_some() && sp.chat_input_level_sensitive)
+                .then_some(raw_v);
             let key = extract_span_partition_key(&sp);
             let primary_sg = match ring.route(&key) {
                 Some(sg) => sg,
@@ -22163,17 +22293,17 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                     .entry(new_sid)
                     .or_insert_with(|| (new_eps.clone(), true, Vec::new()))
                     .2
-                    .push((sp.clone(), raw_v.clone(), omitted));
+                    .push((sp.clone(), raw_opt.clone(), omitted));
             }
             by_shard
                 .entry(primary_sg.shard_id)
                 .or_insert_with(|| (primary_sg.endpoints.clone(), false, Vec::new()))
                 .2
-                .push((sp, raw_v, omitted));
+                .push((sp, raw_opt, omitted));
         }
 
         type ChShardInsertOutcome = (u32, bool, Result<(u16, Vec<u8>)>);
-        type ChShardInsertJob = (u32, Vec<String>, bool, Vec<(Span, JsonValue, Option<bool>)>);
+        type ChShardInsertJob = (u32, Vec<String>, bool, Vec<(Span, Option<JsonValue>, Option<bool>)>);
         let jobs: Vec<ChShardInsertJob> = by_shard
             .into_iter()
             .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
@@ -22194,7 +22324,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
         let outcomes: Vec<ChShardInsertOutcome> = thread::scope(|scope| {
             let handles: Vec<_> = jobs
                 .into_iter()
-                .map(|(sid, eps, is_dual, mut batch)| {
+                .map(|(sid, eps, is_dual, batch)| {
                     scope.spawn(move || {
                         if let Some(ref router) = state.multi_raft_router {
                             if router.tracker().candidate_replicas(sid).is_empty() {
@@ -22210,59 +22340,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                                     )),
                                 );
                             }
-                            if router.shard_uses_legacy_chat_input(sid) {
-                                let mut reparsed = Vec::with_capacity(batch.len());
-                                let parse_res: Result<()> =
-                                    crate::cluster::apply_level::with_legacy_chat_input(
-                                        true,
-                                        || {
-                                            for (pinned, raw_v, _) in &batch {
-                                                let mut sp = Span::from_json(raw_v)?;
-                                                sp.trace_id = pinned.trace_id;
-                                                sp.span_id = pinned.span_id;
-                                                sp.start_ns = pinned.start_ns;
-                                                sp.end_ns = pinned.end_ns;
-                                                reparsed.push(sp);
-                                            }
-                                            Ok(())
-                                        },
-                                    );
-                                if let Err(e) = parse_res {
-                                    return (
-                                        sid,
-                                        is_dual,
-                                        Ok((400, format!("invalid span JSON: {e}").into_bytes())),
-                                    );
-                                }
-                                if let Err((code, msg)) =
-                                    state.enforce_span_write_policy(req, &mut reparsed)
-                                {
-                                    return (sid, is_dual, Ok((code, msg.into_bytes())));
-                                }
-                                for ((slot, _, _), sp) in batch.iter_mut().zip(reparsed) {
-                                    *slot = sp;
-                                }
-                            }
-                            if allow_direct_multiraft {
-                                let mut spans_only = Vec::with_capacity(batch.len());
-                                let mut omitted_hints = Vec::new();
-                                for (idx, (sp, _, omitted)) in batch.into_iter().enumerate() {
-                                    if let Some(has_explicit_end) = omitted {
-                                        omitted_hints.push((idx, has_explicit_end));
-                                    }
-                                    spans_only.push(sp);
-                                }
-                                let res = match router.propose_span_batch_quorum_with_omitted_starts(
-                                    sid,
-                                    spans_only,
-                                    omitted_hints,
-                                    Duration::from_secs(30),
-                                ) {
-                                    Ok(_) => Ok((201u16, Vec::new())),
-                                    Err(e) => Ok(map_multiraft_propose_err_to_http(sid, e)),
-                                };
-                                return (sid, is_dual, res);
-                            }
+                            let any_flagged = batch.iter().any(|(_, raw_opt, _)| raw_opt.is_some());
                             let omitted_hints: Vec<(usize, bool)> = batch
                                 .iter()
                                 .enumerate()
@@ -22270,38 +22348,142 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                                     omitted.map(|explicit_end| (idx, explicit_end))
                                 })
                                 .collect();
-                            let payload = JsonValue::Array(
-                                batch.iter().map(|(s, _, _)| s.to_json()).collect(),
-                            )
-                            .to_canonical_string()
-                            .into_bytes();
+                            let deadline = Instant::now() + Duration::from_secs(30);
+                            let build_attempt_spans =
+                                |legacy_chat: bool| -> std::result::Result<Vec<Span>, (u16, String)> {
+                                    if !legacy_chat || !any_flagged {
+                                        return Ok(batch
+                                            .iter()
+                                            .map(|(sp, _, _)| sp.clone())
+                                            .collect());
+                                    }
+                                    let mut reparsed = Vec::with_capacity(batch.len());
+                                    crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                                        for (pinned, raw_opt, _) in &batch {
+                                            if let Some(raw_v) = raw_opt {
+                                                let mut sp = Span::from_json(raw_v).map_err(|e| {
+                                                    (400u16, format!("invalid span JSON: {e}"))
+                                                })?;
+                                                sp.trace_id = pinned.trace_id;
+                                                sp.span_id = pinned.span_id;
+                                                sp.start_ns = pinned.start_ns;
+                                                sp.end_ns = pinned.end_ns;
+                                                reparsed.push(sp);
+                                            } else {
+                                                reparsed.push(pinned.clone());
+                                            }
+                                        }
+                                        Ok(())
+                                    })?;
+                                    state.enforce_span_write_policy(req, &mut reparsed)?;
+                                    Ok(reparsed)
+                                };
                             let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
                             let path = if is_dual {
                                 "/api/v1/spans/batch?dedup_span_id=1"
                             } else {
                                 "/api/v1/spans/batch"
                             };
-                            let mut res = propose_http_write_via_multiraft_with_omitted_starts(
-                                router,
-                                sid,
-                                "POST",
-                                path,
-                                &payload,
-                                &sh_hdrs,
-                                &omitted_hints,
-                            );
-                            if is_dual && is_level1_equal_version_refusal(&res) {
-                                res = propose_http_write_via_multiraft_with_omitted_starts(
+                            let mut attempts = 0usize;
+                            loop {
+                                let expected_lvl = router.chat_input_expected_level(sid);
+                                let legacy_chat = any_flagged
+                                    && expected_lvl
+                                        < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                                let attempt_spans = match build_attempt_spans(legacy_chat) {
+                                    Ok(s) => s,
+                                    Err((code, msg)) => {
+                                        return (sid, is_dual, Ok((code, msg.into_bytes())));
+                                    }
+                                };
+                                let extra_fields: Vec<(&str, JsonValue)> = if any_flagged {
+                                    vec![(
+                                        crate::cluster::multi_raft::EXPECTED_CHAT_INPUT_LEVEL_KEY,
+                                        JsonValue::Int(i64::from(expected_lvl)),
+                                    )]
+                                } else {
+                                    Vec::new()
+                                };
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if allow_direct_multiraft {
+                                    match router
+                                        .propose_span_batch_quorum_with_omitted_starts_and_fields(
+                                            sid,
+                                            attempt_spans,
+                                            omitted_hints.clone(),
+                                            &extra_fields,
+                                            remaining,
+                                        ) {
+                                        Ok(_) => return (sid, is_dual, Ok((201u16, Vec::new()))),
+                                        Err(e)
+                                            if any_flagged
+                                                && is_chat_input_level_mismatch(&e)
+                                                && attempts + 1 < 4
+                                                && Instant::now() < deadline =>
+                                        {
+                                            attempts += 1;
+                                            continue;
+                                        }
+                                        Err(e) => {
+                                            return (
+                                                sid,
+                                                is_dual,
+                                                Ok(map_multiraft_propose_err_to_http(sid, e)),
+                                            );
+                                        }
+                                    }
+                                }
+                                let payload = JsonValue::Array(
+                                    attempt_spans.iter().map(|s| s.to_json()).collect(),
+                                )
+                                .to_canonical_string()
+                                .into_bytes();
+                                let mut res = propose_http_write_via_multiraft_full(
                                     router,
                                     sid,
                                     "POST",
-                                    "/api/v1/spans/batch",
+                                    path,
                                     &payload,
                                     &sh_hdrs,
+                                    &extra_fields,
+                                    remaining,
                                     &omitted_hints,
                                 );
+                                if is_dual && is_level1_equal_version_refusal(&res) {
+                                    let remaining2 =
+                                        deadline.saturating_duration_since(Instant::now());
+                                    res = propose_http_write_via_multiraft_full(
+                                        router,
+                                        sid,
+                                        "POST",
+                                        "/api/v1/spans/batch",
+                                        &payload,
+                                        &sh_hdrs,
+                                        &extra_fields,
+                                        remaining2,
+                                        &omitted_hints,
+                                    );
+                                }
+                                match res {
+                                    Err(e)
+                                        if any_flagged
+                                            && is_chat_input_level_mismatch(&e)
+                                            && attempts + 1 < 4
+                                            && Instant::now() < deadline =>
+                                    {
+                                        attempts += 1;
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        return (
+                                            sid,
+                                            is_dual,
+                                            Ok((503, multiraft_write_failure_body(sid, &e))),
+                                        );
+                                    }
+                                    Ok(ok) => return (sid, is_dual, Ok(ok)),
+                                }
                             }
-                            return (sid, is_dual, res);
                         }
                         let payload = JsonValue::Array(
                             batch.iter().map(|(s, _, _)| s.to_json()).collect(),
@@ -27254,8 +27436,9 @@ fn route_otlp_write(
         Ok(None) => None,
         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
     };
-    if (!state.api_key_policies.is_empty()
-        || (state.multi_raft_router.is_some() && !state.api_key_hashes.is_empty()))
+    let enforce_otlp_policy = !state.api_key_policies.is_empty()
+        || (state.multi_raft_router.is_some() && !state.api_key_hashes.is_empty());
+    if enforce_otlp_policy
         && let Err((code, msg)) = state.enforce_span_write_policy(req, &mut spans)
     {
         return HttpResponse::error_json(code, &msg);
@@ -27290,10 +27473,10 @@ fn route_otlp_write(
         Err(e) => return HttpResponse::error_json(500, &e),
     };
 
-    type OtlpShardBatch = (Vec<String>, bool, Vec<(Span, Option<bool>)>);
+    type OtlpShardBatch = (Vec<String>, bool, Vec<(usize, Span, Option<bool>)>);
     let mut by_shard: BTreeMap<u32, OtlpShardBatch> = BTreeMap::new();
     {
-        for mut sp in spans {
+        for (pos, mut sp) in spans.into_iter().enumerate() {
             let key = extract_span_partition_key(&sp);
             let omitted = (sp.start_ns == 0).then_some(sp.end_ns > 0);
             let needs_dual = dual_write_target.as_ref().is_some_and(|(new_sid, _, t_ring)| {
@@ -27311,22 +27494,23 @@ fn route_otlp_write(
                     .entry(new_sid)
                     .or_insert_with(|| (new_eps.clone(), true, Vec::new()))
                     .2
-                    .push((sp.clone(), omitted));
+                    .push((pos, sp.clone(), omitted));
             }
             if let Some(shard) = ring.route(&key) {
                 let entry = by_shard
                     .entry(shard.shard_id)
                     .or_insert_with(|| (shard.endpoints.clone(), false, Vec::new()));
-                entry.2.push((sp, omitted));
+                entry.2.push((pos, sp, omitted));
             }
         }
     }
 
-    type ShardWriteJob = (u32, Vec<String>, bool, Vec<(Span, Option<bool>)>);
+    type ShardWriteJob = (u32, Vec<String>, bool, Vec<(usize, Span, Option<bool>)>);
     let shard_jobs: Vec<ShardWriteJob> = by_shard
         .into_iter()
         .map(|(sid, (eps, is_dual, items))| (sid, eps, is_dual, items))
         .collect();
+    let lww_scope_ref = lww_scope.as_deref();
 
     type ShardWriteOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
     let outcomes: Vec<ShardWriteOutcome> = thread::scope(|scope| {
@@ -27350,78 +27534,191 @@ fn route_otlp_write(
                                 )),
                             );
                         }
-                        if allow_direct_multiraft {
-                            let mut spans_only = Vec::with_capacity(batch.len());
-                            let mut omitted_hints = Vec::new();
-                            for (idx, (sp, omitted)) in batch.into_iter().enumerate() {
-                                if let Some(explicit_end) = omitted {
-                                    omitted_hints.push((idx, explicit_end));
-                                }
-                                spans_only.push(sp);
-                            }
-                            let res = match router.propose_span_batch_quorum_with_omitted_starts(
-                                sid,
-                                spans_only,
-                                omitted_hints,
-                                Duration::from_secs(30),
-                            ) {
-                                Ok(receipt) => Ok((
-                                    201u16,
-                                    format!(
-                                        r#"{{"ingested":{},"raft_index":{},"raft_term":{},"leader_id":{}}}"#,
-                                        receipt.applied_spans,
-                                        receipt.index,
-                                        receipt.term,
-                                        receipt.leader_id
-                                    )
-                                    .into_bytes(),
-                                )),
-                                Err(e) => Ok(map_multiraft_propose_err_to_http(sid, e)),
-                            };
-                            return (sid, is_dual, cnt, res);
-                        }
+                        let any_flagged =
+                            batch.iter().any(|(_, sp, _)| sp.chat_input_level_sensitive);
                         let omitted_hints: Vec<(usize, bool)> = batch
                             .iter()
                             .enumerate()
-                            .filter_map(|(idx, (_, omitted))| {
+                            .filter_map(|(idx, (_, _, omitted))| {
                                 omitted.map(|explicit_end| (idx, explicit_end))
                             })
                             .collect();
-                        let payload = JsonValue::Array(
-                            batch.iter().map(|(s, _)| s.to_json()).collect(),
-                        )
-                        .to_canonical_string()
-                        .into_bytes();
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        let build_attempt_spans =
+                            |legacy_chat: bool| -> std::result::Result<Vec<Span>, (u16, String)> {
+                                if !legacy_chat || !any_flagged {
+                                    return Ok(batch
+                                        .iter()
+                                        .map(|(_, sp, _)| sp.clone())
+                                        .collect());
+                                }
+                                let legacy_all =
+                                    crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                                        if is_protobuf {
+                                            crate::ingest::otlp::parse_otlp_protobuf(&req.body)
+                                        } else {
+                                            std::str::from_utf8(&req.body)
+                                                .map_err(|_| {
+                                                    DbError::Http("invalid utf8 OTLP body".into())
+                                                })
+                                                .and_then(crate::ingest::otlp::parse_otlp_json)
+                                        }
+                                    })
+                                    .map_err(|e| (400u16, e.to_string()))?;
+                                let mut reparsed = Vec::with_capacity(batch.len());
+                                for (pos, pinned, _) in &batch {
+                                    let mut sp = legacy_all
+                                        .get(*pos)
+                                        .cloned()
+                                        .ok_or_else(|| {
+                                            (
+                                                400u16,
+                                                "OTLP reparse span count mismatch".to_string(),
+                                            )
+                                        })?;
+                                    sp.trace_id = pinned.trace_id;
+                                    sp.span_id = pinned.span_id;
+                                    sp.start_ns = pinned.start_ns;
+                                    sp.end_ns = pinned.end_ns;
+                                    reparsed.push(sp);
+                                }
+                                if enforce_otlp_policy {
+                                    state.enforce_span_write_policy(req, &mut reparsed)?;
+                                }
+                                if let Some(policies) = lww_scope_ref {
+                                    crate::engine::stamp_span_lww_scope(&mut reparsed, policies)
+                                        .map_err(|e| (400u16, e.to_string()))?;
+                                }
+                                Ok(reparsed)
+                            };
                         let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
                             "/api/v1/spans/batch"
                         };
-                        let mut res = propose_http_write_via_multiraft_with_omitted_starts(
-                            router,
-                            sid,
-                            "POST",
-                            path,
-                            &payload,
-                            &sh_hdrs,
-                            &omitted_hints,
-                        );
-                        if is_dual && is_level1_equal_version_refusal(&res) {
-                            res = propose_http_write_via_multiraft_with_omitted_starts(
+                        let mut attempts = 0usize;
+                        loop {
+                            let expected_lvl = router.chat_input_expected_level(sid);
+                            let legacy_chat = any_flagged
+                                && expected_lvl
+                                    < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                            let attempt_spans = match build_attempt_spans(legacy_chat) {
+                                Ok(s) => s,
+                                Err((code, msg)) => {
+                                    return (sid, is_dual, cnt, Ok((code, msg.into_bytes())));
+                                }
+                            };
+                            let extra_fields: Vec<(&str, JsonValue)> = if any_flagged {
+                                vec![(
+                                    crate::cluster::multi_raft::EXPECTED_CHAT_INPUT_LEVEL_KEY,
+                                    JsonValue::Int(i64::from(expected_lvl)),
+                                )]
+                            } else {
+                                Vec::new()
+                            };
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if allow_direct_multiraft {
+                                match router
+                                    .propose_span_batch_quorum_with_omitted_starts_and_fields(
+                                        sid,
+                                        attempt_spans,
+                                        omitted_hints.clone(),
+                                        &extra_fields,
+                                        remaining,
+                                    ) {
+                                    Ok(receipt) => {
+                                        return (
+                                            sid,
+                                            is_dual,
+                                            cnt,
+                                            Ok((
+                                                201u16,
+                                                format!(
+                                                    r#"{{"ingested":{},"raft_index":{},"raft_term":{},"leader_id":{}}}"#,
+                                                    receipt.applied_spans,
+                                                    receipt.index,
+                                                    receipt.term,
+                                                    receipt.leader_id
+                                                )
+                                                .into_bytes(),
+                                            )),
+                                        );
+                                    }
+                                    Err(e)
+                                        if any_flagged
+                                            && is_chat_input_level_mismatch(&e)
+                                            && attempts + 1 < 4
+                                            && Instant::now() < deadline =>
+                                    {
+                                        attempts += 1;
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        return (
+                                            sid,
+                                            is_dual,
+                                            cnt,
+                                            Ok(map_multiraft_propose_err_to_http(sid, e)),
+                                        );
+                                    }
+                                }
+                            }
+                            let payload = JsonValue::Array(
+                                attempt_spans.iter().map(|s| s.to_json()).collect(),
+                            )
+                            .to_canonical_string()
+                            .into_bytes();
+                            let mut res = propose_http_write_via_multiraft_full(
                                 router,
                                 sid,
                                 "POST",
-                                "/api/v1/spans/batch",
+                                path,
                                 &payload,
                                 &sh_hdrs,
+                                &extra_fields,
+                                remaining,
                                 &omitted_hints,
                             );
+                            if is_dual && is_level1_equal_version_refusal(&res) {
+                                let remaining2 =
+                                    deadline.saturating_duration_since(Instant::now());
+                                res = propose_http_write_via_multiraft_full(
+                                    router,
+                                    sid,
+                                    "POST",
+                                    "/api/v1/spans/batch",
+                                    &payload,
+                                    &sh_hdrs,
+                                    &extra_fields,
+                                    remaining2,
+                                    &omitted_hints,
+                                );
+                            }
+                            match res {
+                                Err(e)
+                                    if any_flagged
+                                        && is_chat_input_level_mismatch(&e)
+                                        && attempts + 1 < 4
+                                        && Instant::now() < deadline =>
+                                {
+                                    attempts += 1;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    return (
+                                        sid,
+                                        is_dual,
+                                        cnt,
+                                        Ok((503, multiraft_write_failure_body(sid, &e))),
+                                    );
+                                }
+                                Ok(ok) => return (sid, is_dual, cnt, Ok(ok)),
+                            }
                         }
-                        return (sid, is_dual, cnt, res);
                     }
                     let payload = JsonValue::Array(
-                        batch.iter().map(|(s, _)| s.to_json()).collect(),
+                        batch.iter().map(|(_, s, _)| s.to_json()).collect(),
                     )
                     .to_canonical_string()
                     .into_bytes();
@@ -57917,12 +58214,35 @@ mod route_fence_cutover_tests {
             String::from_utf8_lossy(&ch_resp.body)
         );
 
-        // Wait until all 3 replicas have applied all 3 spans, then assert ZERO cleartext API key
-        // exists on any replica and every span masked the key in `input_messages`.
-        wait_until("all 3 replicas apply all 3 spans", || {
+        // 4. OTLP `/v1/traces` with `gen_ai.input.messages` as `arrayValue` and `arguments` as an
+        //    object (`kvlistValue`) containing a plain API key directly after a line break:
+        //    at level 2, legacy parsing leaves nested `function` calls out of canonicalized string
+        //    `tool_calls[].arguments` while redacting the kvlist string in `attributes`, so ZERO
+        //    cleartext API key is stored.
+        let otlp_array_body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"22220000000000000000000000000004","spanId":"2222000000000004","name":"otlp-l2-array","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"role","value":{{"stringValue":"assistant"}}}},{{"key":"tool_calls","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"id","value":{{"stringValue":"call_otlp"}}}},{{"key":"type","value":{{"stringValue":"function"}}}},{{"key":"function","value":{{"kvlistValue":{{"values":[{{"key":"name","value":{{"stringValue":"lookup"}}}},{{"key":"arguments","value":{{"kvlistValue":{{"values":[{{"key":"secret","value":{{"stringValue":"line1\n{api_key}"}}}}]}}}}}}]}}}}}}]}}}}]}}}}}}]}}}}]}}}}}}]}}]}}]}}]}}"#
+        );
+        let otlp_req = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+            body: otlp_array_body.into_bytes(),
+        };
+        let otlp_resp = route_otlp_write(coord_direct.state(), &otlp_req, &[]);
+        assert_eq!(
+            otlp_resp.status,
+            200,
+            "OTLP arrayValue write failed: {}",
+            String::from_utf8_lossy(&otlp_resp.body)
+        );
+
+        // Wait until all 3 replicas have applied all 4 spans, then assert ZERO cleartext API key
+        // exists on any replica and every span masked the key.
+        wait_until("all 3 replicas apply all 4 spans", || {
             dbs.iter().all(|db| {
                 db.export_rebalanced_spans_page_for_key("chk", 0, 100)
-                    .map(|s| s.len() == 3)
+                    .map(|s| s.len() == 4)
                     .unwrap_or(false)
             })
         });
@@ -57930,7 +58250,7 @@ mod route_fence_cutover_tests {
             let stored = db
                 .export_rebalanced_spans_page_for_key("verify", 0, 100)
                 .unwrap();
-            assert_eq!(stored.len(), 3, "replica {idx} span count");
+            assert_eq!(stored.len(), 4, "replica {idx} span count");
             for sp in &stored {
                 let raw = sp.to_internal_json().to_canonical_string();
                 assert!(
@@ -57951,6 +58271,41 @@ mod route_fence_cutover_tests {
             }
         }
 
+        // Also verify OTLP `stringValue` raw attribute keeps v1.13.2 behavior at level 2.
+        let otlp_str_body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"22220000000000000000000000000005","spanId":"2222000000000005","name":"otlp-l2-string","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"stringValue":"[{{\"role\":\"user\",\"content\":\"line1\\n{api_key}\"}}]"}}}}]}}]}}]}}]}}"#
+        );
+        let otlp_str_req = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+            body: otlp_str_body.into_bytes(),
+        };
+        let otlp_str_resp = route_otlp_write(coord_direct.state(), &otlp_str_req, &[]);
+        assert_eq!(otlp_str_resp.status, 200);
+        wait_until("all 3 replicas apply 5th OTLP stringValue span", || {
+            dbs.iter().all(|db| {
+                db.export_rebalanced_spans_page_for_key("chk5", 0, 100)
+                    .map(|s| s.len() == 5)
+                    .unwrap_or(false)
+            })
+        });
+        let tid5 = TraceId::parse_flexible("22220000000000000000000000000005").unwrap();
+        let sp5 = &dbs[0].get_trace_spans_hydrated(&tid5).unwrap()[0];
+        assert!(
+            sp5.attributes
+                .get("gen_ai.input.messages")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains(api_key)),
+            "OTLP stringValue raw attribute keeps v1.13.2 behavior at level 2"
+        );
+        assert!(
+            sp5.input_messages[0].content.contains("[REDACTED_API_KEY]")
+                && !sp5.input_messages[0].content.contains(api_key),
+            "decoded message content is still masked"
+        );
+
         coord_direct.stop();
         coord_policy.stop();
         for s in srvs {
@@ -57960,6 +58315,508 @@ mod route_fence_cutover_tests {
             n.stop();
         }
         drop((nodes, dbs));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verify coordinator `expected_chat_input_level` negotiation across:
+    /// 1. Shard moving from apply level 2 to apply level 3 between the coordinator's cached level
+    ///    and the write (REST).
+    /// 2. Cached level moving DOWN from 3 to 2 (e.g. backup restore) on a level-2 PII shard.
+    /// 3. A brand-new coordinator in front of a level-3 shard that initially has NO leader:
+    ///    after the 201 (and OTLP 200) completes within the 30s budget, the nested tool call is
+    ///    present on every replica.
+    #[test]
+    fn coordinator_expected_chat_input_level_upgrade_downgrade_and_no_leader() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_chat_lvl_neg_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let nested_rest = |tid: &str, sid: &str| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"nested-fn","input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}}]}}"#
+            )
+        };
+
+        // -------- Part 1: Shard moves from level 2 to level 3 between choice and write --------
+        let mut dbs = Vec::new();
+        let mut srvs = Vec::new();
+        let mut nodes = Vec::new();
+        let mut raft_addrs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("p1_n{i}")));
+            db_cfg.enable_pii_redaction = true;
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("p1_raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 160;
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            raft_addrs.push(node.addr().to_string());
+            nodes.push(node);
+            dbs.push(db);
+        }
+        // Nodes 1 & 2 support level 3; node 3 is capped at level 2 -> shard stays at level 2.
+        for idx in 0..3 {
+            let nid = (idx + 1) as u64;
+            let peers: HashMap<u64, String> = (0..3)
+                .filter(|&j| j != idx)
+                .map(|j| ((j + 1) as u64, raft_addrs[j].clone()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                nid,
+                raft_addrs[idx].clone(),
+                peers,
+                dir.join(format!("p1_raft_n{nid}")).join("shard_0"),
+                dbs[idx].clone(),
+            );
+            if nid == 3 {
+                scfg.apply_level_max_override = Some(2);
+            }
+            nodes[idx].add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("p1 shard 0 leader at level 2", || {
+            nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 2
+                })
+            })
+        });
+
+        let replicas: Vec<ShardReplicaEndpoint> = (0..3)
+            .map(|idx| {
+                ShardReplicaEndpoint::new(
+                    (idx + 1) as u64,
+                    0,
+                    format!("http://{}", srvs[idx].addr),
+                    raft_addrs[idx].clone(),
+                )
+            })
+            .collect();
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas)]),
+            None,
+            "localhost",
+        ));
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router.clone()),
+        )
+        .unwrap();
+
+        let warm_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: nested_rest("33330000000000000000000000000001", "3333000000000001").into_bytes(),
+        };
+        let warm_resp = route_span_write(coord.state(), &warm_req, &[]);
+        assert!(matches!(warm_resp.status, 200 | 201));
+        assert_eq!(router.chat_input_expected_level(0), 2);
+
+        // Upgrade node 3 on the same address -> shard 0 adopts level 3 while coordinator still
+        // caches level 2.
+        let addr3 = raft_addrs[2].clone();
+        nodes[2].stop();
+        let mut rcfg3 = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+            3,
+            &addr3,
+            dir.join("p1_raft_n3"),
+        );
+        rcfg3.heartbeat_ms = 35;
+        rcfg3.election_timeout_ms = 160;
+        let node3_upgraded = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg3).unwrap();
+        let peers3: HashMap<u64, String> = HashMap::from([
+            (1, raft_addrs[0].clone()),
+            (2, raft_addrs[1].clone()),
+        ]);
+        let scfg3 = crate::cluster::multi_raft::ShardRaftConfig::new(
+            0,
+            3,
+            addr3,
+            peers3,
+            dir.join("p1_raft_n3").join("shard_0"),
+            dbs[2].clone(),
+        );
+        node3_upgraded.add_shard_with_config(scfg3).unwrap();
+        nodes[2] = node3_upgraded;
+        wait_until("p1 shard 0 adopts level 3 after rolling upgrade", || {
+            nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 3
+                })
+            })
+        });
+        assert_eq!(router.chat_input_expected_level(0), 2);
+
+        let tid_up = "33330000000000000000000000000002";
+        let req_up = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: nested_rest(tid_up, "3333000000000002").into_bytes(),
+        };
+        let resp_up = route_span_write(coord.state(), &req_up, &[]);
+        assert_eq!(
+            resp_up.status,
+            201,
+            "2->3 transition write must succeed: {}",
+            String::from_utf8_lossy(&resp_up.body)
+        );
+        assert_eq!(router.chat_input_expected_level(0), 3);
+        let tid_up_parsed = TraceId::parse_flexible(tid_up).unwrap();
+        wait_until("all 3 replicas apply upgraded nested tool call", || {
+            dbs.iter().all(|db| {
+                db.get_trace_spans_hydrated(&tid_up_parsed).is_ok_and(|v| {
+                    v.len() == 1
+                        && v[0].input_messages.len() == 1
+                        && v[0].input_messages[0].tool_calls.len() == 1
+                })
+            })
+        });
+        for db in &dbs {
+            let sp = &db.get_trace_spans_hydrated(&tid_up_parsed).unwrap()[0];
+            assert_eq!(sp.input_messages[0].tool_calls[0].name, "get_weather");
+        }
+
+        coord.stop();
+        for s in srvs {
+            s.stop();
+        }
+        for n in &nodes {
+            n.stop();
+        }
+        drop((nodes, dbs));
+
+        // -------- Part 2: Cached level moves DOWN from 3 to 2 on a level-2 PII shard --------
+        let mut p2_dbs = Vec::new();
+        let mut p2_srvs = Vec::new();
+        let mut p2_nodes = Vec::new();
+        let mut p2_addrs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("p2_n{i}")));
+            db_cfg.enable_pii_redaction = true;
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            p2_srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("p2_raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 160;
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            p2_addrs.push(node.addr().to_string());
+            p2_nodes.push(node);
+            p2_dbs.push(db);
+        }
+        for idx in 0..3 {
+            let nid = (idx + 1) as u64;
+            let peers: HashMap<u64, String> = (0..3)
+                .filter(|&j| j != idx)
+                .map(|j| ((j + 1) as u64, p2_addrs[j].clone()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                nid,
+                p2_addrs[idx].clone(),
+                peers,
+                dir.join(format!("p2_raft_n{nid}")).join("shard_0"),
+                p2_dbs[idx].clone(),
+            );
+            scfg.apply_level_max_override = Some(2);
+            p2_nodes[idx].add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("p2 shard 0 leader at level 2", || {
+            p2_nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 2
+                })
+            })
+        });
+        let p2_replicas: Vec<ShardReplicaEndpoint> = (0..3)
+            .map(|idx| {
+                ShardReplicaEndpoint::new(
+                    (idx + 1) as u64,
+                    0,
+                    format!("http://{}", p2_srvs[idx].addr),
+                    p2_addrs[idx].clone(),
+                )
+            })
+            .collect();
+        let mut p2_ring = ConsistentHashRing::new(64);
+        p2_ring.add_shard(0, p2_srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        let p2_router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, p2_replicas)]),
+            None,
+            "localhost",
+        ));
+        p2_router.tracker().set_chat_input_apply_level(0, 3);
+        assert_eq!(p2_router.chat_input_expected_level(0), 3);
+        let p2_coord = spawn_coordinator_with_config(
+            p2_ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(p2_router.clone()),
+        )
+        .unwrap();
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let pad = "p".repeat(2200);
+        let tid_dn = "44440000000000000000000000000001";
+        let p2_body = format!(
+            r#"{{"trace_id":"{tid_dn}","span_id":"4444000000000001","name":"down-3-to-2","input":[{{"role":"user","content":"{pad}\n{api_key}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}}]}}"#
+        );
+        let p2_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: p2_body.into_bytes(),
+        };
+        let p2_resp = route_span_write(p2_coord.state(), &p2_req, &[]);
+        assert_eq!(
+            p2_resp.status,
+            201,
+            "3->2 downgrade retry must succeed: {}",
+            String::from_utf8_lossy(&p2_resp.body)
+        );
+        assert_eq!(p2_router.chat_input_expected_level(0), 2);
+        let tid_dn_parsed = TraceId::parse_flexible(tid_dn).unwrap();
+        wait_until("p2 all replicas apply span", || {
+            p2_dbs
+                .iter()
+                .all(|db| db.get_trace_spans_hydrated(&tid_dn_parsed).is_ok_and(|v| v.len() == 1))
+        });
+        for db in &p2_dbs {
+            let raw = db.get_trace_spans_hydrated(&tid_dn_parsed).unwrap()[0]
+                .to_internal_json()
+                .to_canonical_string();
+            assert!(!raw.contains(api_key), "API key must not be in clear: {raw}");
+            assert!(raw.contains("[REDACTED_API_KEY]"));
+        }
+        p2_coord.stop();
+        for s in p2_srvs {
+            s.stop();
+        }
+        for n in &p2_nodes {
+            n.stop();
+        }
+        drop((p2_nodes, p2_dbs));
+
+        // -------- Part 3: Brand-new coordinator in front of a level-3 shard WITHOUT a leader --------
+        let mut p3_dbs = Vec::new();
+        let mut p3_srvs = Vec::new();
+        let mut p3_nodes = Vec::new();
+        let mut p3_addrs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("p3_n{i}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            p3_srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("p3_raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 160;
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            p3_addrs.push(node.addr().to_string());
+            p3_nodes.push(node);
+            p3_dbs.push(db);
+        }
+        for idx in 0..3 {
+            let nid = (idx + 1) as u64;
+            let peers: HashMap<u64, String> = (0..3)
+                .filter(|&j| j != idx)
+                .map(|j| ((j + 1) as u64, p3_addrs[j].clone()))
+                .collect();
+            let scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                nid,
+                p3_addrs[idx].clone(),
+                peers,
+                dir.join(format!("p3_raft_n{nid}")).join("shard_0"),
+                p3_dbs[idx].clone(),
+            );
+            p3_nodes[idx].add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("p3 shard 0 reaches level 3 on all 3 replicas", || {
+            p3_nodes
+                .iter()
+                .all(|n| n.shard_status(0).is_ok_and(|s| s.apply_level == 3))
+        });
+        for n in &p3_nodes {
+            n.stop();
+        }
+        p3_nodes.clear();
+        for idx in 0..3 {
+            let nid = (idx + 1) as u64;
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                nid,
+                &p3_addrs[idx],
+                dir.join(format!("p3_raft_n{nid}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 160;
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            node.set_partitioned(true);
+            let peers: HashMap<u64, String> = (0..3)
+                .filter(|&j| j != idx)
+                .map(|j| ((j + 1) as u64, p3_addrs[j].clone()))
+                .collect();
+            let scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                nid,
+                p3_addrs[idx].clone(),
+                peers,
+                dir.join(format!("p3_raft_n{nid}")).join("shard_0"),
+                p3_dbs[idx].clone(),
+            );
+            node.add_shard_with_config(scfg).unwrap();
+            p3_nodes.push(node);
+        }
+        assert!(
+            p3_nodes.iter().all(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role != crate::cluster::raft::RaftRole::Leader && s.apply_level == 3
+                })
+            }),
+            "all 3 nodes must start at level 3 with NO leader"
+        );
+
+        let p3_replicas: Vec<ShardReplicaEndpoint> = (0..3)
+            .map(|idx| {
+                ShardReplicaEndpoint::new(
+                    (idx + 1) as u64,
+                    0,
+                    format!("http://{}", p3_srvs[idx].addr),
+                    p3_addrs[idx].clone(),
+                )
+            })
+            .collect();
+        let mut p3_ring = ConsistentHashRing::new(64);
+        p3_ring.add_shard(0, p3_srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        let p3_router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, p3_replicas)]),
+            None,
+            "localhost",
+        ));
+        let p3_coord = spawn_coordinator_with_config(
+            p3_ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(p3_router),
+        )
+        .unwrap();
+
+        let tid_nl_rest = "55550000000000000000000000000001";
+        let tid_nl_otlp = "55550000000000000000000000000002";
+        let rest_req_nl = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: nested_rest(tid_nl_rest, "5555000000000001").into_bytes(),
+        };
+        let otlp_req_nl = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+            body: format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid_nl_otlp}","spanId":"5555000000000002","name":"otlp-no-leader","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"role","value":{{"stringValue":"assistant"}}}},{{"key":"tool_calls","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"id","value":{{"stringValue":"call_otlp_l3"}}}},{{"key":"type","value":{{"stringValue":"function"}}}},{{"key":"function","value":{{"kvlistValue":{{"values":[{{"key":"name","value":{{"stringValue":"search_docs"}}}},{{"key":"arguments","value":{{"kvlistValue":{{"values":[{{"key":"q","value":{{"stringValue":"raft"}}}}]}}}}}}]}}}}}}]}}}}]}}}}}}]}}}}]}}}}}}]}}]}}]}}]}}"#
+            )
+            .into_bytes(),
+        };
+
+        let (resp_rest_nl, resp_otlp_nl) = thread::scope(|scope| {
+            let state_ref = p3_coord.state();
+            let h1 = scope.spawn(move || route_span_write(state_ref, &rest_req_nl, &[]));
+            let h2 = scope.spawn(move || route_otlp_write(state_ref, &otlp_req_nl, &[]));
+            thread::sleep(Duration::from_millis(350));
+            for n in &p3_nodes {
+                n.set_partitioned(false);
+            }
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_eq!(
+            resp_rest_nl.status,
+            201,
+            "REST write to leaderless level-3 shard must succeed with 201: {}",
+            String::from_utf8_lossy(&resp_rest_nl.body)
+        );
+        assert_eq!(
+            resp_otlp_nl.status,
+            200,
+            "OTLP write to leaderless level-3 shard must succeed with 200: {}",
+            String::from_utf8_lossy(&resp_otlp_nl.body)
+        );
+
+        let tid_nl_rest_p = TraceId::parse_flexible(tid_nl_rest).unwrap();
+        let tid_nl_otlp_p = TraceId::parse_flexible(tid_nl_otlp).unwrap();
+        wait_until("all 3 replicas apply REST and OTLP nested tool calls", || {
+            p3_dbs.iter().all(|db| {
+                db.get_trace_spans_hydrated(&tid_nl_rest_p).is_ok_and(|v| v.len() == 1)
+                    && db.get_trace_spans_hydrated(&tid_nl_otlp_p).is_ok_and(|v| v.len() == 1)
+            })
+        });
+        for (idx, db) in p3_dbs.iter().enumerate() {
+            let sp_r = &db.get_trace_spans_hydrated(&tid_nl_rest_p).unwrap()[0];
+            assert_eq!(
+                sp_r.input_messages.len(),
+                1,
+                "replica {idx} REST span missing input_messages"
+            );
+            assert_eq!(
+                sp_r.input_messages[0].tool_calls.len(),
+                1,
+                "replica {idx} REST span dropped nested tool call after 201!"
+            );
+            assert_eq!(sp_r.input_messages[0].tool_calls[0].name, "get_weather");
+
+            let sp_o = &db.get_trace_spans_hydrated(&tid_nl_otlp_p).unwrap()[0];
+            assert_eq!(
+                sp_o.input_messages.len(),
+                1,
+                "replica {idx} OTLP span missing input_messages"
+            );
+            assert_eq!(
+                sp_o.input_messages[0].tool_calls.len(),
+                1,
+                "replica {idx} OTLP span dropped nested tool call after 200!"
+            );
+            assert_eq!(sp_o.input_messages[0].tool_calls[0].name, "search_docs");
+        }
+
+        p3_coord.stop();
+        for s in p3_srvs {
+            s.stop();
+        }
+        for n in &p3_nodes {
+            n.stop();
+        }
+        drop((p3_nodes, p3_dbs));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

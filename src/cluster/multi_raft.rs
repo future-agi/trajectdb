@@ -147,6 +147,9 @@ pub const PROPOSE_OUTCOME_UNKNOWN_MSG: &str = "propose outcome unknown";
 const MIXED_VERSION_GATE_MSG: &str = "mixed-version gate";
 /// `reason` of a mixed-version gate refusal, in [`DbError::Unavailable`] and on the wire.
 const MIXED_VERSION_GATE_REASON: &str = "mixed_version_gate";
+/// `reason` of a leader refusal when a flagged span batch's `expected_chat_input_level`
+/// disagrees with the shard's active apply level across the `LEVEL_OPENAI_CHAT_INPUT` boundary.
+pub const CHAT_INPUT_LEVEL_MISMATCH_REASON: &str = "chat_input_level_mismatch";
 /// Retry hint, in milliseconds, sent with a mixed-version gate refusal.
 const MIXED_VERSION_GATE_RETRY_AFTER_MS: u64 = 5_000;
 /// `reason` of a propose the router refuses because the leader stayed overloaded.
@@ -1415,6 +1418,9 @@ struct ClassifiedProposal {
     /// The error, if any, was raised before the command was handed to the Raft log, so nothing
     /// was appended. Only such a refusal may carry a [`ProposeRefusalClass`].
     refused_before_log: bool,
+    /// Active apply level observed under the leader's runtime lock when refusing a proposal with
+    /// [`CHAT_INPUT_LEVEL_MISMATCH_REASON`].
+    chat_input_mismatch_apply_level: Option<u32>,
 }
 
 /// Text of the refusal a leader returns while it has not applied a schema change it appended
@@ -3326,6 +3332,9 @@ pub fn check_uniform_binary_versions(
 /// Checked atomically under the leader's runtime lock against `rt.effective_apply_level()` before
 /// appending to Raft so an `adopt_apply_level` between probe and propose fails closed with HTTP 503.
 pub const EXPECTED_SPANS_CLEAR_APPLY_LEVEL_KEY: &str = "expected_spans_clear_apply_level";
+/// Non-persisted propose request field carrying the chat-input apply level (2 or 3) the
+/// coordinator used to parse a flagged span batch. Ignored by `v1.13.2` leaders.
+pub const EXPECTED_CHAT_INPUT_LEVEL_KEY: &str = "expected_chat_input_level";
 
 /// Check that every shard participating in `ALTER TABLE spans CLEAR COLUMN` uses the same
 /// clear-column apply semantics (all below `LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`, or all at or
@@ -15764,15 +15773,18 @@ impl ShardRaftGroup {
         reached_log: &mut bool,
         enable_http_idemp: bool,
     ) -> Result<LocalProposeResult> {
+        let mut ignored_mismatch = None;
         self.propose_cmd_local_within_with_hints(
             cmd,
             expected_fencing_term,
             expected_spans_clear_apply_level,
+            None,
             issuer,
             &[],
             catalog_wait,
             reached_log,
             enable_http_idemp,
+            &mut ignored_mismatch,
         )
     }
 
@@ -15782,11 +15794,13 @@ impl ShardRaftGroup {
         cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
         expected_spans_clear_apply_level: Option<u32>,
+        expected_chat_input_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         rpc_omitted_start_hints: &[(usize, bool)],
         catalog_wait: Duration,
         reached_log: &mut bool,
         enable_http_idemp: bool,
+        chat_input_mismatch_apply_level: &mut Option<u32>,
     ) -> Result<LocalProposeResult> {
         let catalog_deadline = Instant::now() + catalog_wait;
         // Only clone `cmd` while the shard is still below `APPLY_LEVEL_MAX`, so steady-state
@@ -15799,12 +15813,14 @@ impl ShardRaftGroup {
             cmd,
             expected_fencing_term,
             expected_spans_clear_apply_level,
+            expected_chat_input_level,
             issuer,
             rpc_omitted_start_hints,
             catalog_wait,
             reached_log,
             enable_http_idemp,
             &mut level_changed,
+            chat_input_mismatch_apply_level,
         );
         if level_changed
             && !*reached_log
@@ -15815,12 +15831,14 @@ impl ShardRaftGroup {
                 orig_cmd,
                 expected_fencing_term,
                 expected_spans_clear_apply_level,
+                expected_chat_input_level,
                 issuer,
                 rpc_omitted_start_hints,
                 catalog_deadline.saturating_duration_since(Instant::now()),
                 reached_log,
                 enable_http_idemp,
                 &mut ignored,
+                chat_input_mismatch_apply_level,
             );
         }
         first
@@ -15832,12 +15850,14 @@ impl ShardRaftGroup {
         mut cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
         expected_spans_clear_apply_level: Option<u32>,
+        expected_chat_input_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         rpc_omitted_start_hints: &[(usize, bool)],
         catalog_wait: Duration,
         reached_log: &mut bool,
         enable_http_idemp: bool,
         apply_level_changed: &mut bool,
+        chat_input_mismatch_apply_level: &mut Option<u32>,
     ) -> Result<LocalProposeResult> {
         // The wait for `catalog_order` below counts against `catalog_wait` as well.
         let catalog_deadline = Instant::now() + catalog_wait;
@@ -17732,6 +17752,24 @@ impl ShardRaftGroup {
                     "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
                 ));
             }
+            if let Some(expected_lvl) = expected_chat_input_level {
+                let expected_is_l3 =
+                    expected_lvl >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                let actual_is_l3 =
+                    stamp_level >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                if expected_is_l3 != actual_is_l3 {
+                    *chat_input_mismatch_apply_level = Some(stamp_level);
+                    return Err(DbError::unavailable(
+                        CHAT_INPUT_LEVEL_MISMATCH_REASON,
+                        0,
+                        false,
+                        format!(
+                            "shard {} chat input apply level mismatch (expected level {expected_lvl}, active level {stamp_level})",
+                            self.shard_id
+                        ),
+                    ));
+                }
+            }
             if let Some(checked_level) = geo_pre_checked_level
                 && checked_level < stamp_level
             {
@@ -19410,6 +19448,7 @@ impl MultiRaftManager {
             cmd,
             expected_fencing_term,
             expected_spans_clear_apply_level,
+            None,
             issuer,
             &[],
             timeout,
@@ -19423,21 +19462,25 @@ impl MultiRaftManager {
         cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
         expected_spans_clear_apply_level: Option<u32>,
+        expected_chat_input_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         omitted_start_hints: &[(usize, bool)],
         timeout: Duration,
     ) -> ClassifiedProposal {
         let deadline = Instant::now() + timeout;
         let mut reached_log = false;
+        let mut chat_input_mismatch_apply_level = None;
         match group.propose_cmd_local_within_with_hints(
             cmd,
             expected_fencing_term,
             expected_spans_clear_apply_level,
+            expected_chat_input_level,
             issuer,
             omitted_start_hints,
             catalog_change_wait_within(timeout),
             &mut reached_log,
             true,
+            &mut chat_input_mismatch_apply_level,
         ) {
             Err(e) => {
                 // Sampled only for a refusal before the log, and only after the pre-checks read
@@ -19455,17 +19498,20 @@ impl MultiRaftManager {
                     result: Err(e),
                     not_found_class,
                     refused_before_log: !reached_log,
+                    chat_input_mismatch_apply_level,
                 }
             }
             Ok(LocalProposeResult::NotLeader(not_leader)) => ClassifiedProposal {
                 result: Ok(ProposeOutcome::NotLeader(not_leader)),
                 not_found_class: None,
                 refused_before_log: false,
+                chat_input_mismatch_apply_level: None,
             },
             Ok(LocalProposeResult::Replayed(receipt)) => ClassifiedProposal {
                 result: Ok(ProposeOutcome::Committed(receipt)),
                 not_found_class: None,
                 refused_before_log: false,
+                chat_input_mismatch_apply_level: None,
             },
             Ok(LocalProposeResult::Appended {
                 index: target_idx,
@@ -19499,6 +19545,7 @@ impl MultiRaftManager {
                             result: Ok(ProposeOutcome::Committed(receipt)),
                             not_found_class: None,
                             refused_before_log: false,
+                            chat_input_mismatch_apply_level: None,
                         }
                     }
                     Err(e) => {
@@ -19516,6 +19563,7 @@ impl MultiRaftManager {
                             result: Err(e),
                             not_found_class,
                             refused_before_log: false,
+                            chat_input_mismatch_apply_level: None,
                         }
                     }
                 }
@@ -19655,6 +19703,9 @@ enum ProposeRejection {
     Unavailable,
     /// The mixed-version gate refused the op: another replica would refuse it as well.
     MixedVersionGate,
+    /// The leader refused before append because `expected_chat_input_level` disagreed with its
+    /// active apply level across the `LEVEL_OPENAI_CHAT_INPUT` boundary.
+    ChatInputLevelMismatch { active_level: u32 },
 }
 
 /// The router's reading of one propose RPC.
@@ -19717,6 +19768,15 @@ fn classify_propose_503(v: &JsonValue, err_msg: &str) -> Propose503 {
                 ),
             },
             "mixed_version_gate" => ProposeRejection::MixedVersionGate,
+            CHAT_INPUT_LEVEL_MISMATCH_REASON => match v
+                .get("apply_level")
+                .and_then(|x| x.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n >= 1)
+            {
+                Some(active_level) => ProposeRejection::ChatInputLevelMismatch { active_level },
+                None => ProposeRejection::Unavailable,
+            },
             // `unavailable`, `draining` and reasons added later: this replica did not process
             // the command, so another replica may take it.
             _ => ProposeRejection::Unavailable,
@@ -19802,6 +19862,26 @@ fn propose_not_processed_response_classed(
 /// The mixed-version gate's refusal, as an error that carries its reason and retry hint. Only
 /// the gate checks, which run before a command is appended, build it, so the propose RPC can mark
 /// it unprocessed from its type rather than from its text.
+fn propose_chat_input_level_mismatch_response(
+    msg: &str,
+    retry_after_ms: u64,
+    active_apply_level: u32,
+) -> HttpResponse {
+    let mut m = BTreeMap::new();
+    m.insert("error".into(), JsonValue::String(msg.to_string()));
+    m.insert(
+        "reason".into(),
+        JsonValue::String(CHAT_INPUT_LEVEL_MISMATCH_REASON.to_string()),
+    );
+    m.insert("processed".into(), JsonValue::Bool(false));
+    m.insert(
+        "retry_after_ms".into(),
+        JsonValue::Int(retry_after_ms.min(MAX_RAFT_WIRE_U64) as i64),
+    );
+    m.insert("apply_level".into(), JsonValue::Int(i64::from(active_apply_level)));
+    HttpResponse::json(503, JsonValue::Object(m).to_canonical_string())
+}
+
 fn mixed_version_gate_error(msg: String) -> DbError {
     DbError::unavailable(
         MIXED_VERSION_GATE_REASON,
@@ -21006,6 +21086,18 @@ impl MultiRaftTransport {
                         }
                     },
                 };
+                let expected_chat_input_level = match v.get(EXPECTED_CHAT_INPUT_LEVEL_KEY) {
+                    None | Some(JsonValue::Null) => None,
+                    Some(val) => match val.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n >= 1) {
+                        Some(lvl) => Some(lvl),
+                        None => {
+                            return HttpResponse::error_json(
+                                400,
+                                "expected_chat_input_level must be a positive integer",
+                            );
+                        }
+                    },
+                };
                 // An advancing fence (`"fence_advance":1`) gets its `new_term` here, on the
                 // leader: exactly one past the base term (the Raft term or a higher term either
                 // fencing guard has observed), so the caller never chooses an absolute term.
@@ -21113,11 +21205,13 @@ impl MultiRaftTransport {
                     result,
                     not_found_class,
                     refused_before_log,
+                    chat_input_mismatch_apply_level,
                 } = manager.propose_cmd_quorum_classified_with_hints(
                     &group,
                     cmd,
                     expected_fencing_term,
                     expected_spans_clear_apply_level,
+                    expected_chat_input_level,
                     issuer.as_ref(),
                     &omitted_start_hints,
                     Duration::from_millis(timeout_ms),
@@ -21203,6 +21297,16 @@ impl MultiRaftTransport {
                         &msg,
                         retry_after_ms,
                         ProposeRefusalClass::of_refusal(&msg),
+                    ),
+                    Err(DbError::Unavailable {
+                        reason: CHAT_INPUT_LEVEL_MISMATCH_REASON,
+                        retry_after_ms,
+                        ambiguous: false,
+                        msg,
+                    }) => propose_chat_input_level_mismatch_response(
+                        &msg,
+                        retry_after_ms,
+                        chat_input_mismatch_apply_level.unwrap_or_else(|| group.apply_level()),
                     ),
                     // A `ResourceExhausted` may come from apply after the append and its text can
                     // quote the request, so it is never tagged unprocessed. A refusal class, which
@@ -23159,8 +23263,9 @@ struct ShardLeaderEntry {
     /// Monotonic once observed: `true` if any replica of this shard has reported
     /// [`NON_FINITE_FLOAT_FEATURE`] active or `apply_level >= LEVEL_NON_NULLABLE_FLOAT_CHECKS`.
     non_finite_float_activated: bool,
-    /// Monotonic highest `apply_level` observed from this shard's leader status.
-    observed_apply_level: u32,
+    /// Cached chat-input apply level for this shard (0 = unknown, meaning legacy level 2).
+    /// Updated both up and down whenever a shard leader answers `chat_input_level_mismatch`.
+    chat_input_apply_level: u32,
 }
 
 #[derive(Default)]
@@ -23198,7 +23303,7 @@ impl ShardLeaderTracker {
                 cached_term: 0,
                 replica_supported_ops: HashMap::new(),
                 non_finite_float_activated: false,
-                observed_apply_level: 0,
+                chat_input_apply_level: 0,
             });
             entry.replicas = replicas;
             entry.replica_supported_ops.clear();
@@ -23268,23 +23373,30 @@ impl ShardLeaderTracker {
         }
     }
 
-    /// Record the highest `apply_level` observed for `shard_id` (monotonic).
-    pub fn record_observed_apply_level(&self, shard_id: u32, level: u32) {
+    /// Update the cached chat-input apply level for `shard_id` (moves both up and down).
+    pub fn set_chat_input_apply_level(&self, shard_id: u32, level: u32) {
         if let Ok(mut g) = self.shards.write()
             && let Some(entry) = g.get_mut(&shard_id)
-            && level > entry.observed_apply_level
         {
-            entry.observed_apply_level = level;
+            entry.chat_input_apply_level = level;
         }
     }
 
-    /// Highest `apply_level` observed so far for `shard_id` (0 if not yet queried).
-    pub fn observed_apply_level(&self, shard_id: u32) -> u32 {
-        self.shards
+    /// Expected chat-input apply level (2 or 3) to parse flagged span batches for `shard_id`.
+    /// Unknown (0) defaults to legacy level 2 so a `v1.13.2` leader or level-1/2 shard never
+    /// receives level-3-only output before the leader confirms level 3.
+    pub fn chat_input_expected_level(&self, shard_id: u32) -> u32 {
+        let lvl = self
+            .shards
             .read()
             .ok()
-            .and_then(|g| g.get(&shard_id).map(|e| e.observed_apply_level))
-            .unwrap_or(0)
+            .and_then(|g| g.get(&shard_id).map(|e| e.chat_input_apply_level))
+            .unwrap_or(0);
+        if lvl >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT {
+            crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT
+        } else {
+            crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT - 1
+        }
     }
 
     /// Whether `shard_id` has been observed with [`NON_FINITE_FLOAT_FEATURE`] active or apply
@@ -23744,38 +23856,9 @@ impl ShardLeaderRouter {
         self.transport.send_status(raft_addr, shard_id)
     }
 
-    /// Return `true` when `shard_id` is currently below [`LEVEL_OPENAI_CHAT_INPUT`], so a
-    /// coordinator parses incoming spans using legacy chat-input rules before proposing to it.
-    /// Once the shard has been observed at `LEVEL_OPENAI_CHAT_INPUT` or above, returns `false`
-    /// directly from the monotonic cache without an extra RPC.
-    pub fn shard_uses_legacy_chat_input(&self, shard_id: u32) -> bool {
-        if self.tracker.observed_apply_level(shard_id)
-            >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT
-        {
-            return false;
-        }
-        let level = self
-            .tracker
-            .cached_leader(shard_id)
-            .and_then(|(ep, term)| {
-                self.shard_status(shard_id, &ep.raft_addr)
-                    .ok()
-                    .filter(|st| {
-                        st.role == crate::cluster::raft::RaftRole::Leader
-                            && st.current_term >= term
-                    })
-                    .map(|st| st.apply_level)
-            })
-            .or_else(|| self.discover_leader(shard_id).map(|(_, st)| st.apply_level));
-        match level {
-            Some(lvl) => {
-                self.tracker.record_observed_apply_level(shard_id, lvl);
-                lvl < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT
-            }
-            // If no leader responded, fail safe to legacy chat-input parsing so a shard below
-            // level 3 never receives level-3 raw `attributes["input"]`.
-            None => true,
-        }
+    /// Expected chat-input apply level (2 or 3) cached for `shard_id` (unknown -> 2).
+    pub fn chat_input_expected_level(&self, shard_id: u32) -> u32 {
+        self.tracker.chat_input_expected_level(shard_id)
     }
 
     /// Route a batch of `Span`s to `shard_id`'s Raft leader, automatically following `NotLeader`
@@ -23795,7 +23878,26 @@ impl ShardLeaderRouter {
         &self,
         shard_id: u32,
         spans: Vec<Span>,
+        omitted_start_hints: Vec<(usize, bool)>,
+        timeout: Duration,
+    ) -> Result<ProposeReceipt> {
+        self.propose_span_batch_quorum_with_omitted_starts_and_fields(
+            shard_id,
+            spans,
+            omitted_start_hints,
+            &[],
+            timeout,
+        )
+    }
+
+    /// [`Self::propose_span_batch_quorum_with_omitted_starts`] with extra non-persisted top-level
+    /// propose JSON fields (such as `expected_chat_input_level`).
+    pub fn propose_span_batch_quorum_with_omitted_starts_and_fields(
+        &self,
+        shard_id: u32,
+        spans: Vec<Span>,
         mut omitted_start_hints: Vec<(usize, bool)>,
+        extra_fields: &[(&str, JsonValue)],
         timeout: Duration,
     ) -> Result<ProposeReceipt> {
         for (i, sp) in spans.iter().enumerate() {
@@ -23805,7 +23907,7 @@ impl ShardLeaderRouter {
         }
         let normalized = normalize_spans_for_replication(spans);
         let cmd = MultiRaftCmd::from_spans_with_omitted_starts(0, &normalized, omitted_start_hints);
-        self.propose_cmd_with_failover(shard_id, &cmd, None, timeout)
+        self.propose_cmd_with_failover_fields(shard_id, &cmd, None, extra_fields, timeout)
     }
 
     /// Route a batch of `EvalScore`s to `shard_id`'s Raft leader with automatic failover & quorum HA!
@@ -24502,6 +24604,24 @@ impl ShardLeaderRouter {
                             return Err(DbError::unavailable(
                                 MIXED_VERSION_GATE_REASON,
                                 MIXED_VERSION_GATE_RETRY_AFTER_MS,
+                                had_ambiguous_attempt,
+                                msg,
+                            ));
+                        }
+                        Ok(ProposeAttempt::Rejected(
+                            ProposeRejection::ChatInputLevelMismatch { active_level },
+                            msg,
+                        )) => {
+                            // Leader refused before appending because `expected_chat_input_level`
+                            // disagreed with its active apply level across level 3. Update the
+                            // cached shard level (up or down) and return immediately so the
+                            // coordinator reparses and retries within the same request deadline.
+                            self.tracker.record_success(&target_addr);
+                            self.tracker
+                                .set_chat_input_apply_level(shard_id, active_level);
+                            return Err(DbError::unavailable(
+                                CHAT_INPUT_LEVEL_MISMATCH_REASON,
+                                0,
                                 had_ambiguous_attempt,
                                 msg,
                             ));
@@ -90247,6 +90367,98 @@ mod routed_replication_tests {
             db_late,
             db_single,
         ));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_input_level_mismatch_refusal_returns_503_with_level_and_never_appends() -> Result<()> {
+        let dir = temp_dir("chat_input_level_mismatch_503");
+
+        // 1. Unit-check classify_propose_503 and ShardLeaderTracker up-and-down cache.
+        let body = r#"{"error":"mismatch","reason":"chat_input_level_mismatch","processed":false,"retry_after_ms":0,"apply_level":3}"#;
+        let parsed = json::parse(body)?;
+        assert_eq!(
+            classify_propose_503(&parsed, "mismatch"),
+            Propose503::Rejected(ProposeRejection::ChatInputLevelMismatch { active_level: 3 })
+        );
+        let tracker = ShardLeaderTracker::new();
+        tracker.register_shard(0, vec![ShardReplicaEndpoint::new(1, 0, "http://127.0.0.1:1", "127.0.0.1:2")]);
+        assert_eq!(tracker.chat_input_expected_level(0), 2, "unknown defaults to legacy 2");
+        tracker.set_chat_input_apply_level(0, 3);
+        assert_eq!(tracker.chat_input_expected_level(0), 3, "moves up to 3");
+        tracker.set_chat_input_apply_level(0, 2);
+        assert_eq!(tracker.chat_input_expected_level(0), 2, "moves down to 2");
+
+        // 2. Live single-replica leader at level 3 refuses expected_chat_input_level=2 with HTTP 503
+        //    (NEVER 500!), processed=false, apply_level=3, and does NOT append to the Raft log.
+        let mut db_cfg = crate::engine::DbConfig::new(dir.join("db_l3"));
+        db_cfg.auto_sketch_embeddings = false;
+        db_cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(db_cfg)?);
+        let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", dir.join("raft_n1"));
+        ncfg.heartbeat_ms = 30;
+        ncfg.election_timeout_ms = 120;
+        let node = MultiRaftClusterNode::spawn(ncfg)?;
+        node.add_shard(0, HashMap::new(), db.clone(), None)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !node
+            .shard_status(0)
+            .is_ok_and(|s| s.role == RaftRole::Leader && s.apply_level == 3)
+        {
+            assert!(Instant::now() < deadline, "timed out waiting for level-3 leader");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let log_len_before = node.shard_status(0)?.log_len;
+        let span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "mismatch-span".into(),
+            ..Span::default()
+        };
+        let cmd = MultiRaftCmd::from_spans(0, &[span]);
+        let transport = MultiRaftTransport::new(None, "localhost");
+        let attempt = transport.send_propose_attempt(
+            node.addr(),
+            0,
+            &cmd,
+            None,
+            &[(EXPECTED_CHAT_INPUT_LEVEL_KEY, JsonValue::Int(2))],
+            Duration::from_secs(5),
+        )?;
+        assert!(
+            matches!(
+                attempt,
+                ProposeAttempt::Rejected(
+                    ProposeRejection::ChatInputLevelMismatch { active_level: 3 },
+                    _
+                )
+            ),
+            "expected ChatInputLevelMismatch(3), got {attempt:?}"
+        );
+        assert_eq!(
+            node.shard_status(0)?.log_len,
+            log_len_before,
+            "mismatched proposal must be refused before appending to Raft log"
+        );
+
+        // Matching expected_chat_input_level=3 commits cleanly.
+        let ok_attempt = transport.send_propose_attempt(
+            node.addr(),
+            0,
+            &cmd,
+            None,
+            &[(EXPECTED_CHAT_INPUT_LEVEL_KEY, JsonValue::Int(3))],
+            Duration::from_secs(5),
+        )?;
+        assert!(
+            matches!(ok_attempt, ProposeAttempt::Outcome(ProposeOutcome::Committed(_))),
+            "matching expected_chat_input_level=3 must commit, got {ok_attempt:?}"
+        );
+
+        node.stop();
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

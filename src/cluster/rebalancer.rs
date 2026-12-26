@@ -1777,7 +1777,9 @@ pub trait ShardSplitTransport: Send + Sync {
                         for sp in &page.spans {
                             let key = span_routing_key(sp);
                             if target_ring.route(&key).map(|s| s.shard_id) == Some(target_shard_id) {
-                                acc.record_span(sp);
+                                let mut redacted = sp.clone();
+                                crate::model::pii::redact_span_pii(&mut redacted);
+                                acc.record_span(&redacted);
                             }
                         }
                         offset = page.next_offset;
@@ -5604,18 +5606,183 @@ mod tests {
         );
         assert_eq!(report.spans_migrated, 2);
 
-        let dst_spans = db_dst
+        let dst_spans: BTreeMap<TraceId, Span> = db_dst
             .export_rebalanced_spans_page_for_key("post_split", 0, 100)
-            .unwrap();
-        let dst_hashes: BTreeMap<TraceId, [u8; 32]> = dst_spans
-            .iter()
-            .map(|sp| (sp.trace_id, compute_span_canonical_blake3(sp)))
+            .unwrap()
+            .into_iter()
+            .map(|sp| (sp.trace_id, sp))
             .collect();
+        assert_eq!(dst_spans.len(), 2);
+        // Row 1 (old row with key after `\\n`) is masked on target when moved.
+        let dst_r1_inp = dst_spans[&migrating_tids[0]]
+            .attributes
+            .get("input")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(
+            !dst_r1_inp.contains(api_key) && dst_r1_inp.contains("[REDACTED_API_KEY]"),
+            "old row with key after \\\\n must be masked on target: {dst_r1_inp}"
+        );
+        // Row 2 (`\\n@app.route('/x')`) is unchanged on target.
         assert_eq!(
-            dst_hashes, src_hashes,
-            "target shard rows must have identical canonical hashes to source"
+            compute_span_canonical_blake3(&dst_spans[&migrating_tids[1]]),
+            src_hashes[&migrating_tids[1]],
+            "target row with \\\\n@app.route('/x') must be unchanged"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_split_unmasked_and_pre_masking_source_masks_on_target_and_commits() {
+        use crate::DbConfig;
+        use crate::codec::json::JsonValue;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_split_unmasked_to_pii_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mk_ring = |shards: &[u32]| {
+            let mut r = ConsistentHashRing::new(16);
+            for &sid in shards {
+                r.add_shard(sid, vec![format!("http://127.0.0.1:{}", 4360 + sid)]);
+            }
+            r
+        };
+        let target_ring = mk_ring(&[0, 1]);
+
+        let mut migrating_tids = Vec::new();
+        for n in 1u128..10_000 {
+            let tid = TraceId(n.to_be_bytes());
+            if target_ring.route(&tid.to_hex()).map(|s| s.shard_id) == Some(1) {
+                migrating_tids.push(tid);
+                if migrating_tids.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(migrating_tids.len(), 4);
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let email_raw = "reach alice@example.com today";
+        let key_after_nl = format!(r#"{{"note":"line\n{api_key}"}}"#);
+        let decorator_raw = r#"{"code":"def f():\n@app.route('/x')\n    return 1"}"#;
+
+        // Part A: Source WITHOUT masking -> Target WITH masking.
+        let open_db = |sub: &str, pii: bool| {
+            let mut cfg = DbConfig::new(dir.join(sub));
+            cfg.enable_pii_redaction = pii;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let src_unmasked = open_db("src_unmasked", false);
+        let dst_masked = open_db("dst_masked", true);
+
+        let make_span = |tid: TraceId, name: &str, inp: &str| {
+            let mut sp = Span { trace_id: tid, span_id: SpanId::new_random(), name: name.to_string(), ..Span::default() };
+            sp.start_ns = 1_700_000_000_000_000_000;
+            sp.end_ns = 1_700_000_000_100_000_000;
+            sp.attributes
+                .insert("input".into(), JsonValue::String(inp.to_string()));
+            sp
+        };
+        src_unmasked
+            .ingest_spans_dedup(vec![
+                make_span(migrating_tids[0], "email-row", email_raw),
+                make_span(migrating_tids[1], "key-nl-row", &key_after_nl),
+                make_span(migrating_tids[2], "decorator-row", decorator_raw),
+            ])
+            .unwrap();
+        let dec_src_hash = compute_span_canonical_blake3(
+            &src_unmasked.get_trace_spans(&migrating_tids[2]).unwrap()[0],
+        );
+
+        let tx_a = Arc::new(InProcessTrajectDbTransport::new());
+        tx_a.register_shard(0, src_unmasked.clone()).unwrap();
+        tx_a.register_shard(1, dst_masked.clone()).unwrap();
+        let ctrl_a = ShardSplitController::new(
+            mk_ring(&[0]),
+            tx_a,
+            ShardSplitConfig::default(),
+            None,
+        )
+        .unwrap();
+        let rep_a = ctrl_a
+            .execute_split(1, vec!["http://127.0.0.1:4361".into()], None)
+            .unwrap();
+        assert!(
+            matches!(rep_a.phase, RebalancePhase::Committed),
+            "split from unmasked source to masked target must commit: {:?}",
+            rep_a.phase
+        );
+        assert_eq!(rep_a.spans_migrated, 3);
+
+        let dst_email = dst_masked.get_trace_spans(&migrating_tids[0]).unwrap();
+        let dst_email_inp = dst_email[0].attributes.get("input").and_then(|v| v.as_str()).unwrap();
+        assert!(
+            !dst_email_inp.contains("alice@example.com") && dst_email_inp.contains("[REDACTED_EMAIL]"),
+            "email must be masked on target: {dst_email_inp}"
+        );
+
+        let dst_key = dst_masked.get_trace_spans(&migrating_tids[1]).unwrap();
+        let dst_key_inp = dst_key[0].attributes.get("input").and_then(|v| v.as_str()).unwrap();
+        assert!(
+            !dst_key_inp.contains(api_key) && dst_key_inp.contains("[REDACTED_API_KEY]"),
+            "key after \\\\n must be masked on target: {dst_key_inp}"
+        );
+
+        let dst_dec = dst_masked.get_trace_spans(&migrating_tids[2]).unwrap();
+        assert_eq!(
+            compute_span_canonical_blake3(&dst_dec[0]),
+            dec_src_hash,
+            "row with \\\\n@app.route('/x') must be unchanged on target"
+        );
+
+        // Part B: Source stored an email BEFORE masking was switched on, then enabled masking.
+        // Moving that row to a masked target must mask the email and commit cleanly.
+        {
+            let pre_db = open_db("src_pre_mask", false);
+            pre_db
+                .ingest_spans_dedup(vec![make_span(
+                    migrating_tids[3],
+                    "pre-mask-email",
+                    "legacy bob@example.com",
+                )])
+                .unwrap();
+            pre_db.flush().unwrap();
+        }
+        let src_reopened_masked = open_db("src_pre_mask", true);
+        let dst_b = open_db("dst_b", true);
+        let tx_b = Arc::new(InProcessTrajectDbTransport::new());
+        tx_b.register_shard(0, src_reopened_masked.clone()).unwrap();
+        tx_b.register_shard(1, dst_b.clone()).unwrap();
+        let ctrl_b = ShardSplitController::new(
+            mk_ring(&[0]),
+            tx_b,
+            ShardSplitConfig::default(),
+            None,
+        )
+        .unwrap();
+        let rep_b = ctrl_b
+            .execute_split(1, vec!["http://127.0.0.1:4361".into()], None)
+            .unwrap();
+        assert!(
+            matches!(rep_b.phase, RebalancePhase::Committed),
+            "split of pre-masking email row must commit: {:?}",
+            rep_b.phase
+        );
+        let dst_bob = dst_b.get_trace_spans(&migrating_tids[3]).unwrap();
+        let dst_bob_inp = dst_bob[0].attributes.get("input").and_then(|v| v.as_str()).unwrap();
+        assert!(
+            !dst_bob_inp.contains("bob@example.com") && dst_bob_inp.contains("[REDACTED_EMAIL]"),
+            "pre-masking email must be masked after move: {dst_bob_inp}"
+        );
+
+        drop((src_unmasked, dst_masked, src_reopened_masked, dst_b));
         let _ = fs::remove_dir_all(&dir);
     }
 }

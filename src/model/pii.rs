@@ -86,7 +86,7 @@ fn redact(
                 .map_or(len, |offset| i + 1 + offset);
         }
         if next_at < len
-            && next_at - i <= 64
+            && (json_escape_boundaries || next_at - i <= 64)
             && let Some(end) =
                 match_email(bytes, i, next_at, sql_preview, json_escape_boundaries)
         {
@@ -571,6 +571,67 @@ fn is_email_local(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
 }
 
+#[inline]
+fn decode_u_escape_char(hex: &[u8]) -> Option<char> {
+    if hex.len() != 4 || !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut code = 0u32;
+    for &b in hex {
+        let d = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'f' => u32::from(b - b'a' + 10),
+            b'A'..=b'F' => u32::from(b - b'A' + 10),
+            _ => return None,
+        };
+        code = (code << 4) | d;
+    }
+    char::from_u32(code)
+}
+
+#[inline]
+fn is_escaped_email_local_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '+' | '-' | '_' | '.')
+}
+
+/// Match one or more backslashes followed by `uXXXX` where `XXXX` encodes a letter, a digit, or
+/// one of `+`, `-`, `_`, `.`. Counts as a single character of an email local part.
+fn match_email_local_unicode_escape(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'\\') {
+        return None;
+    }
+    let mut bs_end = start;
+    while bs_end < bytes.len() && bytes[bs_end] == b'\\' {
+        bs_end += 1;
+    }
+    if bytes.get(bs_end) != Some(&b'u') || bs_end + 5 > bytes.len() {
+        return None;
+    }
+    let ch = decode_u_escape_char(&bytes[bs_end + 1..bs_end + 5])?;
+    is_escaped_email_local_char(ch).then_some(bs_end + 5)
+}
+
+/// Whether `bytes[idx]` ends a JSON escape sequence that separates a preceding token from an email
+/// address: control escapes (`\n`, `\r`, `\t`, `\b`, `\f`) or a `\uXXXX` escape whose code
+/// point is not an email-local letter/digit/`+-_.` character.
+#[inline]
+fn is_email_preceding_json_escape_boundary(bytes: &[u8], idx: usize) -> bool {
+    if idx > 0
+        && bytes[idx - 1] == b'\\'
+        && matches!(bytes[idx], b'n' | b'r' | b't' | b'b' | b'f')
+    {
+        return true;
+    }
+    if idx >= 5
+        && bytes[idx - 5] == b'\\'
+        && bytes[idx - 4] == b'u'
+        && let Some(ch) = decode_u_escape_char(&bytes[idx - 3..=idx])
+    {
+        return !is_escaped_email_local_char(ch);
+    }
+    false
+}
+
 fn is_email_domain(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
 }
@@ -599,22 +660,41 @@ fn match_email(
     sql_preview: bool,
     json_escape_boundaries: bool,
 ) -> Option<usize> {
-    if !bytes[i].is_ascii_alphanumeric()
+    let starts_with_escaped_local = json_escape_boundaries
+        && bytes[i] == b'\\'
+        && (i == 0 || bytes[i - 1] != b'\\')
+        && match_email_local_unicode_escape(bytes, i).is_some();
+    if (!bytes[i].is_ascii_alphanumeric() && !starts_with_escaped_local)
         || (json_escape_boundaries && is_inside_json_escape(bytes, i))
         || (i > 0
             && bytes[i - 1].is_ascii_alphanumeric()
-            && !(json_escape_boundaries && is_json_escape_boundary(bytes, i - 1)))
+            && !(json_escape_boundaries
+                && is_email_preceding_json_escape_boundary(bytes, i - 1)))
     {
         return None;
     }
     // Scan from the earliest viable start. Punctuation inside a complete
     // address still participates, while Markdown or LIKE delimiters stay out.
+    // Count the 64-character local-part window in characters so escaped Unicode
+    // letters (`\uXXXX`, `\\uXXXX`) count as one character each.
     let mut j = i;
+    let mut local_chars = 0usize;
     while j < at {
+        if local_chars >= 64 {
+            return None;
+        }
         if is_email_local(bytes[j]) {
             j += 1;
+            local_chars += 1;
+        } else if json_escape_boundaries
+            && let Some(end) = match_email_local_unicode_escape(bytes, j)
+            && end <= at
+        {
+            j = end;
+            local_chars += 1;
         } else if sql_preview && let Some(end) = escaped_separator(bytes, j, b"._%+-") {
             j = end;
+            local_chars += 1;
         } else {
             return None;
         }
@@ -1302,13 +1382,20 @@ mod tests {
             );
         }
 
-        // Email matching must never start on any character of `uXXXX` (including `\u201c@example.com`
-        // or `\uabcd@example.com` where all 4 hex digits are letters).
-        let hex_letters = r#"{"text":"\uabcd@example.com \u201c@example.com \uff1a@example.com \u001b@example.com"}"#;
-        let (clean_hl, rep_hl) = redact_pii(hex_letters);
-        assert_eq!(rep_hl.total(), 0, "must not eat uXXXX into email: {clean_hl}");
-        assert_eq!(clean_hl, hex_letters);
-        assert!(json::parse(&clean_hl).is_ok());
+        // Email matching must never start mid-escape on `uXXXX` for non-local Unicode escapes
+        // (including hex-letter codes like `\u25cf` or `\u201c`), while an escaped letter such as
+        // `\uabcd` is matched as a whole local-part escape without leaving a stray backslash.
+        let non_local_escapes = r#"{"text":"\u25cf@example.com \u201c@example.com \uff1a@example.com \u001b@example.com"}"#;
+        let (clean_nl, rep_nl) = redact_pii(non_local_escapes);
+        assert_eq!(rep_nl.total(), 0, "must not eat non-local uXXXX into email: {clean_nl}");
+        assert_eq!(clean_nl, non_local_escapes);
+        assert!(json::parse(&clean_nl).is_ok());
+
+        let letter_escape = r#"{"text":"\uabcd@example.com"}"#;
+        let (clean_le, rep_le) = redact_pii(letter_escape);
+        assert_eq!(rep_le.emails, 1, "escaped letter email must redact cleanly: {clean_le}");
+        assert_eq!(clean_le, r#"{"text":"[REDACTED_EMAIL]"}"#);
+        assert!(json::parse(&clean_le).is_ok());
 
         // Legacy levels 1 and 2 (and explicit override) keep exact v1.13.2 output.
         let sample = format!(r#"{{"text":"\u201c{api_key} \uff1a{card} \u001b{ssn} \u201c{email}"}}"#);
@@ -1335,6 +1422,65 @@ mod tests {
             assert_eq!(rep.ssns, 1);
             assert_eq!(rep.emails, 1);
             assert!(json::parse(&out).is_ok(), "level 3 output must be valid JSON: {out}");
+        });
+    }
+
+    #[test]
+    fn redact_pii_escaped_unicode_email_local_part_and_char_window() {
+        use crate::cluster::apply_level::with_legacy_chat_input;
+
+        // Single-backslash escaped accented letter inside email local part.
+        let single = r#"{"msg":"contact andr\u00e9@firma.com now"}"#;
+        let (out1, rep1) = redact_pii(single);
+        assert_eq!(rep1.emails, 1, "single backslash unicode email: {out1}");
+        assert_eq!(out1, r#"{"msg":"contact [REDACTED_EMAIL] now"}"#);
+        assert!(crate::codec::json::parse(&out1).is_ok());
+
+        // Double-backslash escaped accented letter (JSON-in-JSON).
+        let double = r#"{"msg":"contact andr\\u00e9@firma.com now"}"#;
+        let (out2, rep2) = redact_pii(double);
+        assert_eq!(rep2.emails, 1, "double backslash unicode email: {out2}");
+        assert_eq!(out2, r#"{"msg":"contact [REDACTED_EMAIL] now"}"#);
+
+        // Cyrillic address starting with `\uXXXX` and exceeding 64 bytes (13 chars = 78 bytes <= 64 chars).
+        let cyrillic = r#"{"msg":"\u0430\u043b\u0435\u043a\u0441\u0430\u043d\u0434\u0440\u043e\u0432\u0438\u0447@firma.com"}"#;
+        let (out3, rep3) = redact_pii(cyrillic);
+        assert_eq!(rep3.emails, 1, "cyrillic escaped email: {out3}");
+        assert_eq!(out3, r#"{"msg":"[REDACTED_EMAIL]"}"#);
+        assert!(crate::codec::json::parse(&out3).is_ok());
+
+        // Double-backslash Cyrillic address starting with `\\uXXXX` preceded by non-local `\u201c`.
+        let cyrillic_double = r#"{"msg":"\u201c\\u0438\\u0432\\u0430\\u043d@firma.com"}"#;
+        let (out4, rep4) = redact_pii(cyrillic_double);
+        assert_eq!(rep4.emails, 1, "double-backslash cyrillic after quote escape: {out4}");
+        assert_eq!(out4, r#"{"msg":"\u201c[REDACTED_EMAIL]"}"#);
+        assert!(crate::codec::json::parse(&out4).is_ok());
+
+        // Exact 64-character window in escaped Unicode letters: 64 matches, 65 does not.
+        let local_64 = r"\u0430".repeat(64);
+        let addr_64 = format!("{local_64}@firma.com");
+        assert!(addr_64.len() > 64 * 6);
+        let (out64, rep64) = redact_pii(&addr_64);
+        assert_eq!(rep64.emails, 1);
+        assert_eq!(out64, "[REDACTED_EMAIL]");
+
+        let local_65 = r"\u0430".repeat(65);
+        let addr_65 = format!("{local_65}@firma.com");
+        let (out65, rep65) = redact_pii(&addr_65);
+        assert_eq!(rep65.emails, 0, "65-char local part must not partially match: {out65}");
+        assert_eq!(out65, addr_65);
+
+        // Escaped `+ - _ .` characters count as one local character too.
+        let punct = r#"user\u002btag\u002ename\u005f1\u002d2@firma.com"#;
+        let (out_p, rep_p) = redact_pii(punct);
+        assert_eq!(rep_p.emails, 1, "escaped +-_. email: {out_p}");
+        assert_eq!(out_p, "[REDACTED_EMAIL]");
+
+        // Below level 3 (legacy mode): keeps v1.13.2 behavior unchanged.
+        with_legacy_chat_input(true, || {
+            let (out_leg, rep_leg) = redact_pii(single);
+            assert_eq!(rep_leg.emails, 1);
+            assert!(out_leg.contains(r"andr\[REDACTED_EMAIL]"), "legacy: {out_leg}");
         });
     }
 }
