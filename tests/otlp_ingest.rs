@@ -2676,3 +2676,780 @@ fn stateless_proof_binds_inline_prompt_with_identical_versions_and_span_ids() {
     drop(db);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn openai_tool_calls_survive_ingest() {
+    let dir = std::env::temp_dir().join(format!(
+        "openai_tool_calls_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open_path(&dir).expect("open db");
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn server");
+
+    let build_assistant_msg = |city: &str| {
+        format!(
+            r#"[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"{city}\"}}"}}}}]}}]"#
+        )
+    };
+    let check_trace = |tid_hex: &str, city: &str, label: &str| -> String {
+        let trace = get_trace_json(&srv.addr, tid_hex);
+        let spans = trace
+            .get("spans")
+            .and_then(JsonValue::as_array)
+            .unwrap_or_else(|| panic!("{label}: missing spans in {trace:?}"));
+        assert_eq!(spans.len(), 1, "{label}: expected 1 span");
+        let sp = &spans[0];
+        let msgs = sp
+            .get("input_messages")
+            .and_then(JsonValue::as_array)
+            .unwrap_or_else(|| panic!("{label}: missing input_messages in {sp:?}"));
+        assert_eq!(msgs.len(), 1, "{label}: expected 1 input_message");
+        let tcs = msgs[0]
+            .get("tool_calls")
+            .and_then(JsonValue::as_array)
+            .unwrap_or_else(|| panic!("{label}: missing tool_calls in {:?}", msgs[0]));
+        assert_eq!(tcs.len(), 1, "{label}: expected 1 tool call");
+        assert_eq!(tcs[0].get("id").and_then(JsonValue::as_str), Some("call_1"), "{label}");
+        assert_eq!(
+            tcs[0].get("name").and_then(JsonValue::as_str),
+            Some("get_weather"),
+            "{label}"
+        );
+        assert_eq!(
+            tcs[0].get("arguments").and_then(JsonValue::as_str),
+            Some(format!(r#"{{"city":"{city}"}}"#).as_str()),
+            "{label}"
+        );
+        sp.get("context_dag_head")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_else(|| panic!("{label}: missing context_dag_head in {sp:?}"))
+            .to_string()
+    };
+
+    // 1. REST POST /api/v1/spans with input_messages (Paris vs Rome)
+    let mut rest_heads = Vec::new();
+    for city in ["Paris", "Rome"] {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","kind":"LLM","input_messages":{}}}"#,
+            build_assistant_msg(city)
+        );
+        let resp = http_post(&srv.addr, "/api/v1/spans", "application/json", body.as_bytes());
+        assert!(
+            resp.starts_with("HTTP/1.1 200 ") || resp.starts_with("HTTP/1.1 201 "),
+            "REST ingest failed: {resp}"
+        );
+        rest_heads.push(check_trace(&tid, city, &format!("REST-{city}")));
+    }
+    assert_ne!(
+        rest_heads[0], rest_heads[1],
+        "REST prompts differing only in nested tool_calls arguments must get distinct context_dag_head"
+    );
+
+    // 2. REST POST /api/v1/spans with >= 2 KiB `input` array carrying nested OpenAI tool_calls
+    let large_pad = "p".repeat(2100);
+    let large_tid = TraceId::new_random().to_hex();
+    let large_sid = SpanId::new_random().to_hex();
+    let large_body = format!(
+        r#"{{"trace_id":"{large_tid}","span_id":"{large_sid}","name":"chat_large","kind":"LLM","input":[{{"role":"user","content":"{large_pad}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}}]}}"#
+    );
+    let resp = http_post(
+        &srv.addr,
+        "/api/v1/spans",
+        "application/json",
+        large_body.as_bytes(),
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 200 ") || resp.starts_with("HTTP/1.1 201 "),
+        "REST large input failed: {resp}"
+    );
+    let large_trace = get_trace_json(&srv.addr, &large_tid);
+    let large_sp = &large_trace.get("spans").unwrap().as_array().unwrap()[0];
+    let large_msgs = large_sp.get("input_messages").unwrap().as_array().unwrap();
+    assert_eq!(large_msgs.len(), 2);
+    let large_tcs = large_msgs[1]
+        .get("tool_calls")
+        .and_then(JsonValue::as_array)
+        .expect("large input must preserve nested OpenAI tool_calls");
+    assert_eq!(large_tcs[0].get("name").and_then(JsonValue::as_str), Some("get_weather"));
+    assert!(
+        large_sp
+            .get("attributes")
+            .and_then(|a| a.get("input"))
+            .is_none(),
+        "complete >= 2 KiB OpenAI function tool_calls array should not duplicate attributes.input"
+    );
+
+    // 3. REST POST /api/v1/spans with nested `custom` tool call shape
+    let custom_tid = TraceId::new_random().to_hex();
+    let custom_sid = SpanId::new_random().to_hex();
+    let custom_body = format!(
+        r#"{{"trace_id":"{custom_tid}","span_id":"{custom_sid}","name":"chat_custom","kind":"LLM","input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_c1","type":"custom","custom":{{"name":"sql_exec","input":"SELECT 1"}}}}]}}]}}"#
+    );
+    let resp = http_post(
+        &srv.addr,
+        "/api/v1/spans",
+        "application/json",
+        custom_body.as_bytes(),
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 200 ") || resp.starts_with("HTTP/1.1 201 "),
+        "REST custom call failed: {resp}"
+    );
+    let custom_trace = get_trace_json(&srv.addr, &custom_tid);
+    let custom_tcs = custom_trace
+        .get("spans")
+        .and_then(JsonValue::as_array)
+        .unwrap()[0]
+        .get("input_messages")
+        .and_then(JsonValue::as_array)
+        .unwrap()[0]
+        .get("tool_calls")
+        .and_then(JsonValue::as_array)
+        .expect("custom tool_calls");
+    assert_eq!(custom_tcs[0].get("id").and_then(JsonValue::as_str), Some("call_c1"));
+    assert_eq!(custom_tcs[0].get("name").and_then(JsonValue::as_str), Some("sql_exec"));
+    assert_eq!(custom_tcs[0].get("arguments").and_then(JsonValue::as_str), Some("SELECT 1"));
+
+    // 4. OTLP JSON POST /v1/traces (Paris vs Rome)
+    let mut otlp_json_heads = Vec::new();
+    for city in ["Paris", "Rome"] {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let msgs_lit = JsonValue::String(build_assistant_msg(city)).to_canonical_string();
+        let body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid}","spanId":"{sid}","name":"otlp_chat","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"stringValue":{msgs_lit}}}}}]}}]}}]}}]}}"#
+        );
+        let resp = http_post(&srv.addr, "/v1/traces", "application/json", body.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 200 "), "OTLP JSON ingest failed: {resp}");
+        otlp_json_heads.push(check_trace(&tid, city, &format!("OTLP-JSON-{city}")));
+    }
+    assert_ne!(
+        otlp_json_heads[0], otlp_json_heads[1],
+        "OTLP JSON prompts differing only in nested tool_calls must get distinct context_dag_head"
+    );
+
+    // 5. OTLP Protobuf POST /v1/traces (Paris vs Rome)
+    let mut otlp_pb_heads = Vec::new();
+    for city in ["Paris", "Rome"] {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let mut sp_w = ProtoWriter::new();
+        sp_w.write_bytes(1, &tid.0);
+        sp_w.write_bytes(2, &sid.0);
+        sp_w.write_string(5, "otlp_pb_chat");
+        sp_w.write_fixed64(7, 1_760_000_000_000_000_000);
+        sp_w.write_fixed64(8, 1_760_000_000_001_000_000);
+        sp_w.write_message(9, &encode_kv_str("gen_ai.input.messages", &build_assistant_msg(city)));
+        let mut ss_w = ProtoWriter::new();
+        ss_w.write_message(2, &sp_w.buf);
+        let mut rs_w = ProtoWriter::new();
+        rs_w.write_message(2, &ss_w.buf);
+        let mut req_w = ProtoWriter::new();
+        req_w.write_message(1, &rs_w.buf);
+
+        let resp = http_post(
+            &srv.addr,
+            "/v1/traces",
+            "application/x-protobuf",
+            &req_w.buf,
+        );
+        assert_otlp_protobuf_success(&resp);
+        otlp_pb_heads.push(check_trace(&tid.to_hex(), city, &format!("OTLP-PB-{city}")));
+    }
+    assert_ne!(
+        otlp_pb_heads[0], otlp_pb_heads[1],
+        "OTLP protobuf prompts differing only in nested tool_calls must get distinct context_dag_head"
+    );
+
+    srv.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_mixed_input_keeps_raw_text() {
+    let dir = std::env::temp_dir().join(format!(
+        "large_mixed_input_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open_path(&dir).expect("open db");
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn server");
+
+    let pad_2100 = "a".repeat(2100);
+    let mixed_arr = format!(
+        r#"[{{"role":"user","content":"{pad_2100}"}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+    );
+    assert!(mixed_arr.len() >= 2048);
+
+    let post_span = |body: &str, label: &str| {
+        let resp = http_post(&srv.addr, "/api/v1/spans", "application/json", body.as_bytes());
+        assert!(
+            resp.starts_with("HTTP/1.1 200 ") || resp.starts_with("HTTP/1.1 201 "),
+            "{label}: {resp}"
+        );
+    };
+    let fetch_span = |tid: &str| -> JsonValue {
+        let trace = get_trace_json(&srv.addr, tid);
+        trace.get("spans").and_then(JsonValue::as_array).unwrap()[0].clone()
+    };
+
+    // 1. Large mixed array sent as native JSON array
+    let tid_arr = TraceId::new_random().to_hex();
+    let sid_arr = SpanId::new_random().to_hex();
+    post_span(
+        &format!(r#"{{"trace_id":"{tid_arr}","span_id":"{sid_arr}","name":"mixed_arr","input":{mixed_arr}}}"#),
+        "mixed_arr",
+    );
+    let sp_arr = fetch_span(&tid_arr);
+    let raw_arr = sp_arr
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("mixed >= 2 KiB array must retain attributes.input");
+    assert!(raw_arr.contains("get_weather") && raw_arr.contains("18C"), "{raw_arr}");
+    let qr_arr = db
+        .query(&format!("SELECT input_text FROM spans WHERE trace_id = '{tid_arr}'"))
+        .expect("query input_text");
+    let sql_arr = qr_arr.rows[0][0].as_str().unwrap();
+    assert!(sql_arr.contains("get_weather") && sql_arr.contains("18C"));
+
+    // 2. Same large mixed array sent as a JSON string
+    let tid_str = TraceId::new_random().to_hex();
+    let sid_str = SpanId::new_random().to_hex();
+    let mixed_str_lit = JsonValue::String(mixed_arr.clone()).to_canonical_string();
+    post_span(
+        &format!(r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"mixed_str","input":{mixed_str_lit}}}"#),
+        "mixed_str",
+    );
+    let sp_str = fetch_span(&tid_str);
+    let raw_str = sp_str
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("mixed >= 2 KiB JSON string must retain attributes.input");
+    assert!(raw_str.contains("get_weather") && raw_str.contains("18C"), "{raw_str}");
+
+    // 3. Large array with a plain-string item
+    let tid_plain = TraceId::new_random().to_hex();
+    let sid_plain = SpanId::new_random().to_hex();
+    let plain_arr = format!(r#"[{{"role":"user","content":"{pad_2100}"}},"extra_plain_note_99"]"#);
+    post_span(
+        &format!(r#"{{"trace_id":"{tid_plain}","span_id":"{sid_plain}","name":"plain_item","input":{plain_arr}}}"#),
+        "plain_item",
+    );
+    let sp_plain = fetch_span(&tid_plain);
+    let raw_plain = sp_plain
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("large array with plain-string item must retain attributes.input");
+    assert!(raw_plain.contains("extra_plain_note_99"), "{raw_plain}");
+
+    // 4. Complete `input_messages` sent beside large incomplete `input` array
+    let tid_beside = TraceId::new_random().to_hex();
+    let sid_beside = SpanId::new_random().to_hex();
+    post_span(
+        &format!(
+            r#"{{"trace_id":"{tid_beside}","span_id":"{sid_beside}","name":"beside_msgs","input_messages":[{{"role":"user","content":"{pad_2100}"}}],"input":{mixed_arr}}}"#
+        ),
+        "beside_msgs",
+    );
+    let sp_beside = fetch_span(&tid_beside);
+    let raw_beside = sp_beside
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("complete input_messages beside incomplete large input must retain attributes.input");
+    assert!(raw_beside.contains("get_weather") && raw_beside.contains("18C"), "{raw_beside}");
+
+    // 5. Large message with extra non-empty key (`cache_control`) keeps raw text
+    let tid_extra = TraceId::new_random().to_hex();
+    let sid_extra = SpanId::new_random().to_hex();
+    let extra_arr = format!(
+        r#"[{{"role":"user","content":"{pad_2100}","cache_control":{{"type":"ephemeral"}}}}]"#
+    );
+    post_span(
+        &format!(r#"{{"trace_id":"{tid_extra}","span_id":"{sid_extra}","name":"extra_key","input":{extra_arr}}}"#),
+        "extra_key",
+    );
+    let sp_extra = fetch_span(&tid_extra);
+    let raw_extra = sp_extra
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("large message with extra non-empty key must retain attributes.input");
+    assert!(raw_extra.contains("cache_control"), "{raw_extra}");
+
+    // 6. Control A: 100-character mixed array keeps raw text
+    let tid_small = TraceId::new_random().to_hex();
+    let sid_small = SpanId::new_random().to_hex();
+    let pad_100 = "b".repeat(100);
+    let small_arr = format!(
+        r#"[{{"role":"user","content":"{pad_100}"}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}}]"#
+    );
+    assert!(small_arr.len() < 2048);
+    post_span(
+        &format!(r#"{{"trace_id":"{tid_small}","span_id":"{sid_small}","name":"small_ctrl","input":{small_arr}}}"#),
+        "small_ctrl",
+    );
+    let sp_small = fetch_span(&tid_small);
+    let raw_small = sp_small
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("small < 2 KiB mixed array must retain attributes.input");
+    assert!(raw_small.contains("get_weather"), "{raw_small}");
+
+    // 7. Control B: complete 3,072-character array (including `type:"message"` & null/empty keys)
+    //    does NOT duplicate attributes.input
+    let tid_complete = TraceId::new_random().to_hex();
+    let sid_complete = SpanId::new_random().to_hex();
+    let pad_3072 = "x".repeat(3072);
+    let complete_arr = format!(
+        r#"[{{"type":"message","role":"user","content":"{pad_3072}","extra_null":null,"extra_empty":""}}]"#
+    );
+    post_span(
+        &format!(r#"{{"trace_id":"{tid_complete}","span_id":"{sid_complete}","name":"complete_ctrl","input":{complete_arr}}}"#),
+        "complete_ctrl",
+    );
+    let sp_complete = fetch_span(&tid_complete);
+    assert!(
+        sp_complete
+            .get("attributes")
+            .and_then(|a| a.get("input"))
+            .is_none(),
+        "complete 3072-char message array must NOT duplicate attributes.input"
+    );
+
+    // 8. Control C: raw text already sent as the only message's `content` is NOT copied
+    let tid_dup = TraceId::new_random().to_hex();
+    let sid_dup = SpanId::new_random().to_hex();
+    post_span(
+        &format!(
+            r#"{{"trace_id":"{tid_dup}","span_id":"{sid_dup}","name":"dup_ctrl","input_messages":[{{"role":"user","content":{mixed_str_lit}}}],"input_text":{mixed_str_lit}}}"#
+        ),
+        "dup_ctrl",
+    );
+    let sp_dup = fetch_span(&tid_dup);
+    assert!(
+        sp_dup
+            .get("attributes")
+            .and_then(|a| a.get("input"))
+            .is_none(),
+        "raw text already stored verbatim as a sent message content must NOT duplicate attributes.input"
+    );
+
+    // 9. Only `function_call_output` items (>= 2 KiB) sent beside `input_messages` retains raw `input`
+    let tid_fco_only = TraceId::new_random().to_hex();
+    let sid_fco_only = SpanId::new_random().to_hex();
+    let fco_only_arr = format!(
+        r#"[{{"type":"function_call_output","call_id":"c1","output":"fco_only_{pad_2100}"}}]"#
+    );
+    assert!(fco_only_arr.len() >= 2048);
+    post_span(
+        &format!(
+            r#"{{"trace_id":"{tid_fco_only}","span_id":"{sid_fco_only}","name":"fco_only_beside","input_messages":[{{"role":"user","content":"summary only"}}],"input":{fco_only_arr}}}"#
+        ),
+        "fco_only_beside",
+    );
+    let sp_fco_only = fetch_span(&tid_fco_only);
+    let raw_fco_only = sp_fco_only
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("only function_call_output items beside input_messages must retain attributes.input");
+    assert!(raw_fco_only.contains("function_call_output") && raw_fco_only.contains("fco_only_"));
+
+    // 10. A different complete `input` (>= 2 KiB) sent beside `input_messages` retains raw `input`
+    let tid_diff_complete = TraceId::new_random().to_hex();
+    let sid_diff_complete = SpanId::new_random().to_hex();
+    let diff_complete_arr = format!(
+        r#"[{{"role":"user","content":"different_payload_{pad_2100}"}}]"#
+    );
+    assert!(diff_complete_arr.len() >= 2048);
+    post_span(
+        &format!(
+            r#"{{"trace_id":"{tid_diff_complete}","span_id":"{sid_diff_complete}","name":"diff_complete","input_messages":[{{"role":"user","content":"original_message"}}],"input":{diff_complete_arr}}}"#
+        ),
+        "diff_complete",
+    );
+    let sp_diff_complete = fetch_span(&tid_diff_complete);
+    let raw_diff_complete = sp_diff_complete
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("different complete input beside input_messages must retain attributes.input");
+    assert!(raw_diff_complete.contains("different_payload_"));
+
+    // 11. Control D: an equal complete `input` (>= 2 KiB) beside matching `input_messages` omits raw `input`
+    let tid_eq_complete = TraceId::new_random().to_hex();
+    let sid_eq_complete = SpanId::new_random().to_hex();
+    post_span(
+        &format!(
+            r#"{{"trace_id":"{tid_eq_complete}","span_id":"{sid_eq_complete}","name":"eq_complete","input_messages":{diff_complete_arr},"input":{diff_complete_arr}}}"#
+        ),
+        "eq_complete",
+    );
+    let sp_eq_complete = fetch_span(&tid_eq_complete);
+    assert!(
+        sp_eq_complete
+            .get("attributes")
+            .and_then(|a| a.get("input"))
+            .is_none(),
+        "equal complete input beside identical input_messages must NOT duplicate attributes.input"
+    );
+
+    // 12. Duplicate `(id, name)` in `tool_calls` and `parts` stores once; distinct part calls still append
+    let tid_parts_dedup = TraceId::new_random().to_hex();
+    let sid_parts_dedup = SpanId::new_random().to_hex();
+    let parts_dedup_body = format!(
+        r#"{{"trace_id":"{tid_parts_dedup}","span_id":"{sid_parts_dedup}","name":"parts_dedup","input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}],"parts":[{{"type":"tool_call","id":"call_1","name":"get_weather","arguments":{{"city":"Paris"}}}},{{"type":"tool_call","id":"call_2","name":"get_time","arguments":{{"tz":"UTC"}}}}]}}]}}"#
+    );
+    post_span(&parts_dedup_body, "parts_dedup");
+    let sp_parts_dedup = fetch_span(&tid_parts_dedup);
+    let dedup_tcs = sp_parts_dedup
+        .get("input_messages")
+        .and_then(JsonValue::as_array)
+        .unwrap()[0]
+        .get("tool_calls")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(
+        dedup_tcs.len(),
+        2,
+        "duplicate (call_1, get_weather) in parts must be skipped while distinct call_2 is kept: {dedup_tcs:?}"
+    );
+    assert_eq!(dedup_tcs[0].get("id").and_then(JsonValue::as_str), Some("call_1"));
+    assert_eq!(dedup_tcs[0].get("name").and_then(JsonValue::as_str), Some("get_weather"));
+    assert_eq!(dedup_tcs[1].get("id").and_then(JsonValue::as_str), Some("call_2"));
+    assert_eq!(dedup_tcs[1].get("name").and_then(JsonValue::as_str), Some("get_time"));
+
+    // 13. `"attributes": {"input": null}` is treated like missing (does not suppress raw `input` copy)
+    let tid_null_attr = TraceId::new_random().to_hex();
+    let sid_null_attr = SpanId::new_random().to_hex();
+    post_span(
+        &format!(
+            r#"{{"trace_id":"{tid_null_attr}","span_id":"{sid_null_attr}","name":"null_input_attr","attributes":{{"input":null,"keep":"yes"}},"input":{mixed_arr}}}"#
+        ),
+        "null_input_attr",
+    );
+    let sp_null_attr = fetch_span(&tid_null_attr);
+    let raw_null_attr = sp_null_attr
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("attributes.input: null must not switch off storing raw input");
+    assert!(raw_null_attr.contains("get_weather") && raw_null_attr.contains("18C"));
+    assert_eq!(
+        sp_null_attr
+            .get("attributes")
+            .and_then(|a| a.get("keep"))
+            .and_then(JsonValue::as_str),
+        Some("yes")
+    );
+
+    // Explicit non-null `attributes.input` is still preserved.
+    let tid_explicit_attr = TraceId::new_random().to_hex();
+    let sid_explicit_attr = SpanId::new_random().to_hex();
+    post_span(
+        &format!(
+            r#"{{"trace_id":"{tid_explicit_attr}","span_id":"{sid_explicit_attr}","name":"explicit_input_attr","attributes":{{"input":"explicit_override"}},"input":{mixed_arr}}}"#
+        ),
+        "explicit_input_attr",
+    );
+    let sp_explicit_attr = fetch_span(&tid_explicit_attr);
+    assert_eq!(
+        sp_explicit_attr
+            .get("attributes")
+            .and_then(|a| a.get("input"))
+            .and_then(JsonValue::as_str),
+        Some("explicit_override")
+    );
+
+    srv.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pii_redact_json_escaped_secrets_in_large_and_small_mixed_inputs() {
+    let dir = std::env::temp_dir().join(format!(
+        "pii_json_escaped_mixed_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut cfg = trajectdb::DbConfig::new(&dir);
+    cfg.enable_pii_redaction = true;
+    let db = TrajectDb::open(cfg).expect("open db with pii redaction");
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn server");
+
+    let api_key_nl = "sk-proj-11112222333344445555666677";
+    let api_key_tab = "sk-ant-aaaabbbbccccddddeeeeffffgg";
+    let card_nl = "4111-1111-1111-1111";
+    let card_tab = "5500-0000-0000-0004";
+    let ssn_nl = "123-45-6789";
+    let ssn_tab = "987-65-4321";
+    let email_nl = "alice.nl@example.com";
+    let email_tab = "bob.tab@example.com";
+    let nested_key = "sk-proj-99998888777766665555444433";
+    let nested_email = "nested.arg@example.com";
+
+    let all_secrets = [
+        api_key_nl,
+        api_key_tab,
+        card_nl,
+        card_tab,
+        ssn_nl,
+        ssn_tab,
+        email_nl,
+        email_tab,
+        nested_key,
+        nested_email,
+    ];
+
+    let build_mixed_array = |pad: &str| -> String {
+        let user_content = JsonValue::String(format!(
+            "hdr\n{api_key_nl}\t{api_key_tab}\n{card_nl}\t{card_tab}\n{ssn_nl}\t{ssn_tab}\n{email_nl}\t{email_tab} {pad}"
+        ))
+        .to_canonical_string();
+        let nested_args = format!(r#"{{"note":"x\n{nested_key}\t{nested_email}"}}"#);
+        let nested_args_lit = JsonValue::String(nested_args).to_canonical_string();
+        format!(
+            r#"[{{"role":"user","content":{user_content}}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"run_tool","arguments":{nested_args_lit}}}}}]}},{{"type":"function_call_output","call_id":"call_1","output":"ok"}}]"#
+        )
+    };
+
+    let large_arr = build_mixed_array(&"p".repeat(2100));
+    assert!(large_arr.len() >= 2048);
+    let small_arr = build_mixed_array("small");
+    assert!(small_arr.len() < 2048);
+
+    let cases = [
+        ("large_array", large_arr.clone(), false),
+        ("large_string", large_arr.clone(), true),
+        ("small_array", small_arr.clone(), false),
+        ("small_string", small_arr.clone(), true),
+    ];
+
+    for (label, raw_arr, as_string) in cases {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let input_field = if as_string {
+            JsonValue::String(raw_arr).to_canonical_string()
+        } else {
+            raw_arr
+        };
+        let body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"pii_{label}","kind":"LLM","input":{input_field}}}"#
+        );
+        let resp = http_post(&srv.addr, "/api/v1/spans", "application/json", body.as_bytes());
+        assert!(
+            resp.starts_with("HTTP/1.1 200 ") || resp.starts_with("HTTP/1.1 201 "),
+            "{label}: ingest failed: {resp}"
+        );
+
+        let trace = get_trace_json(&srv.addr, &tid);
+        let sp = &trace.get("spans").unwrap().as_array().unwrap()[0];
+        let attr_input = sp
+            .get("attributes")
+            .and_then(|a| a.get("input"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or_else(|| panic!("{label}: expected attributes.input in {sp:?}"));
+
+        let sql_res = db
+            .query(&format!(
+                "SELECT input_text, attributes->'input' FROM spans WHERE trace_id = '{tid}'"
+            ))
+            .expect("query span input_text");
+        assert_eq!(sql_res.rows.len(), 1, "{label}");
+        let input_text = sql_res.rows[0][0]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label}: expected string input_text"));
+        let sql_attr_input = sql_res.rows[0][1]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label}: expected string attributes->input"));
+        assert_eq!(sql_attr_input, attr_input, "{label}");
+        assert_eq!(input_text, attr_input, "{label}: input_text must match attributes.input");
+
+        for (field_name, value) in [("attributes.input", attr_input), ("input_text", input_text)] {
+            for secret in all_secrets {
+                assert!(
+                    !value.contains(secret),
+                    "{label} {field_name} still contained {secret}: {value}"
+                );
+            }
+            for marker in [
+                "[REDACTED_API_KEY]",
+                "[REDACTED_CARD]",
+                "[REDACTED_SSN]",
+                "[REDACTED_EMAIL]",
+            ] {
+                assert!(
+                    value.contains(marker),
+                    "{label} {field_name} missing {marker}: {value}"
+                );
+            }
+            let parsed = json::parse(value).unwrap_or_else(|e| {
+                panic!("{label} {field_name} is no longer valid JSON ({e}): {value}")
+            });
+            let arr = parsed.as_array().expect("parsed JSON array");
+            let content = arr[0]
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .expect("message content");
+            assert!(
+                content.contains("\n[REDACTED_API_KEY]\t[REDACTED_API_KEY]\n[REDACTED_CARD]\t[REDACTED_CARD]\n[REDACTED_SSN]\t[REDACTED_SSN]\n[REDACTED_EMAIL]\t[REDACTED_EMAIL]"),
+                "{label} {field_name} unescaped content mismatch: {content:?}"
+            );
+            let args_str = arr[1]
+                .get("tool_calls")
+                .and_then(JsonValue::as_array)
+                .unwrap()[0]
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .and_then(JsonValue::as_str)
+                .expect("nested tool arguments");
+            let parsed_args = json::parse(args_str).unwrap_or_else(|e| {
+                panic!("{label} {field_name} nested arguments invalid JSON ({e}): {args_str}")
+            });
+            assert_eq!(
+                parsed_args.get("note").and_then(JsonValue::as_str),
+                Some("x\n[REDACTED_API_KEY]\t[REDACTED_EMAIL]"),
+                "{label} {field_name}"
+            );
+        }
+
+        // Also check hydrated input_messages contain zero cleartext secrets.
+        let hydrated_json = sp.to_canonical_string();
+        for secret in all_secrets {
+            assert!(
+                !hydrated_json.contains(secret),
+                "{label}: hydrated span still contained {secret}"
+            );
+        }
+    }
+
+    srv.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pii_redact_unicode_escapes_in_large_mixed_input() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pii_unicode_esc_{}_{}",
+        std::process::id(),
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut cfg = trajectdb::DbConfig::new(&dir);
+    cfg.enable_pii_redaction = true;
+    let db = TrajectDb::open(cfg).expect("open db");
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn server");
+
+    let api_key = "sk-proj-9876543210abcdefghijklmnop";
+    let card = "4111-1111-1111-1111";
+    let ssn = "123-45-6789";
+    let email = "carol.davis@example.com";
+    let padding = "m".repeat(2300);
+
+    let tid = "44444444444444444444444444444444";
+    let sid = "4444444444444444";
+    // Mixed array > 2 KiB where secrets sit directly behind `\u201c` (curly quote), `\uff1a`
+    // (full-width colon), and `\u001b` (ESC), plus `\uXXXX@example.com` non-emails.
+    let raw_input_str = format!(
+        r#"[{{"role":"user","content":"{padding} \u201c{api_key} \u201c{card} \u201c{ssn} \u201c{email} \uff1a{api_key} \uff1a{card} \uff1a{ssn} \uff1a{email} \u001b{api_key} \u001b{card} \u001b{ssn} \u001b{email} \u201c@example.com \uff1a@example.com \u001b@example.com"}},{{"type":"function_call_output","call_id":"call_u","output":"done"}}]"#
+    );
+    assert!(raw_input_str.len() > 2048);
+
+    let mut span_obj = std::collections::BTreeMap::new();
+    span_obj.insert("trace_id".into(), JsonValue::String(tid.into()));
+    span_obj.insert("span_id".into(), JsonValue::String(sid.into()));
+    span_obj.insert("name".into(), JsonValue::String("pii-unicode-esc".into()));
+    span_obj.insert("input".into(), JsonValue::String(raw_input_str));
+    let req_body = JsonValue::Object(span_obj).to_canonical_string();
+
+    let resp = http_post(&srv.addr, "/api/v1/spans", "application/json", req_body.as_bytes());
+    assert!(
+        resp.starts_with("HTTP/1.1 200 ") || resp.starts_with("HTTP/1.1 201 "),
+        "POST failed: {resp}"
+    );
+
+    let trace_json = get_trace_json(&srv.addr, tid);
+    let sp = &trace_json
+        .get("spans")
+        .and_then(JsonValue::as_array)
+        .expect("spans array")[0];
+
+    let stored_attr_input = sp
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("raw attributes.input must be retained for large mixed array");
+
+    for secret in [api_key, card, ssn, email] {
+        assert!(
+            !stored_attr_input.contains(secret),
+            "attributes.input still contained {secret}: {stored_attr_input}"
+        );
+    }
+    assert_eq!(
+        stored_attr_input.matches("[REDACTED_API_KEY]").count(),
+        3,
+        "all 3 unicode-escape-preceded API keys must be masked: {stored_attr_input}"
+    );
+    assert_eq!(
+        stored_attr_input.matches("[REDACTED_CARD]").count(),
+        3,
+        "all 3 unicode-escape-preceded cards must be masked: {stored_attr_input}"
+    );
+    assert_eq!(
+        stored_attr_input.matches("[REDACTED_SSN]").count(),
+        3,
+        "all 3 unicode-escape-preceded SSNs must be masked: {stored_attr_input}"
+    );
+    assert_eq!(
+        stored_attr_input.matches("[REDACTED_EMAIL]").count(),
+        3,
+        "all 3 unicode-escape-preceded emails must be masked: {stored_attr_input}"
+    );
+    let parsed_raw = json::parse(stored_attr_input)
+        .unwrap_or_else(|e| panic!("attributes.input must remain valid JSON ({e}): {stored_attr_input}"));
+    let arr = parsed_raw.as_array().expect("parsed array");
+    let content = arr[0]
+        .get("content")
+        .and_then(JsonValue::as_str)
+        .expect("message content");
+    assert!(
+        content.contains("\u{201c}[REDACTED_API_KEY] \u{201c}[REDACTED_CARD] \u{201c}[REDACTED_SSN] \u{201c}[REDACTED_EMAIL]"),
+        "curly-quote escapes corrupted: {content:?}"
+    );
+    assert!(
+        content.contains("\u{ff1a}[REDACTED_API_KEY] \u{ff1a}[REDACTED_CARD] \u{ff1a}[REDACTED_SSN] \u{ff1a}[REDACTED_EMAIL]"),
+        "full-width-colon escapes corrupted: {content:?}"
+    );
+    assert!(
+        content.contains("\u{001b}[REDACTED_API_KEY] \u{001b}[REDACTED_CARD] \u{001b}[REDACTED_SSN] \u{001b}[REDACTED_EMAIL]"),
+        "ESC escapes corrupted: {content:?}"
+    );
+    assert!(
+        content.contains("\u{201c}@example.com \u{ff1a}@example.com \u{001b}@example.com"),
+        "non-email @ after unicode escapes must stay intact: {content:?}"
+    );
+
+    let full_span = sp.to_canonical_string();
+    for secret in [api_key, card, ssn, email] {
+        assert!(
+            !full_span.contains(secret),
+            "hydrated span still contained {secret}"
+        );
+    }
+
+    srv.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1801,22 +1801,31 @@ fn map_otlp_to_agent_span(
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
 
-    let mut input_messages = Vec::new();
-    if let Some(raw_msgs) = attrs.get("gen_ai.input.messages") {
-        if let Some(arr) = raw_msgs.as_array() {
-            input_messages = arr.iter().filter_map(ChatMessage::from_json).collect();
-        } else if let Some(s) = raw_msgs.as_str()
-            && let Ok(JsonValue::Array(arr)) = json::parse(s)
-        {
-            input_messages = arr.into_iter().filter_map(ChatMessage::from_json_owned).collect();
-        }
-    } else {
-        let mut indexed = indexed_messages(&attrs, "llm.input_messages.", ".message.");
-        if indexed.is_empty() {
-            indexed = indexed_messages(&attrs, "gen_ai.prompt.", ".");
-        }
-        input_messages = indexed.into_values().map(|(r, c)| ChatMessage::new(r, c)).collect();
-    }
+    let (input_messages, chat_input_level_sensitive) =
+        crate::model::span::track_chat_input_level_sensitivity(|| {
+            if let Some(raw_msgs) = attrs.get("gen_ai.input.messages") {
+                if let Some(arr) = raw_msgs.as_array() {
+                    arr.iter().filter_map(ChatMessage::from_json).collect()
+                } else if let Some(s) = raw_msgs.as_str()
+                    && let Ok(JsonValue::Array(arr)) = json::parse(s)
+                {
+                    arr.into_iter()
+                        .filter_map(ChatMessage::from_json_owned)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                let mut indexed = indexed_messages(&attrs, "llm.input_messages.", ".message.");
+                if indexed.is_empty() {
+                    indexed = indexed_messages(&attrs, "gen_ai.prompt.", ".");
+                }
+                indexed
+                    .into_values()
+                    .map(|(r, c)| ChatMessage::new(r, c))
+                    .collect()
+            }
+        });
 
     let legacy_otlp_output_projection = {
         #[cfg(feature = "full")]
@@ -1992,6 +2001,7 @@ fn map_otlp_to_agent_span(
         tool_name,
         mcp_method,
         mcp_resource_uri,
+        chat_input_level_sensitive,
         input_messages,
         output_text,
         tool_args,

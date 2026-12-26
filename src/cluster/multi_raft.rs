@@ -147,6 +147,9 @@ pub const PROPOSE_OUTCOME_UNKNOWN_MSG: &str = "propose outcome unknown";
 const MIXED_VERSION_GATE_MSG: &str = "mixed-version gate";
 /// `reason` of a mixed-version gate refusal, in [`DbError::Unavailable`] and on the wire.
 const MIXED_VERSION_GATE_REASON: &str = "mixed_version_gate";
+/// `reason` of a leader refusal when a flagged span batch's `expected_chat_input_level`
+/// disagrees with the shard's active apply level across the `LEVEL_OPENAI_CHAT_INPUT` boundary.
+pub const CHAT_INPUT_LEVEL_MISMATCH_REASON: &str = "chat_input_level_mismatch";
 /// Retry hint, in milliseconds, sent with a mixed-version gate refusal.
 const MIXED_VERSION_GATE_RETRY_AFTER_MS: u64 = 5_000;
 /// `reason` of a propose the router refuses because the leader stayed overloaded.
@@ -1475,6 +1478,9 @@ struct ClassifiedProposal {
     /// The error, if any, was raised before the command was handed to the Raft log, so nothing
     /// was appended. Only such a refusal may carry a [`ProposeRefusalClass`].
     refused_before_log: bool,
+    /// Active apply level observed under the leader's runtime lock when refusing a proposal with
+    /// [`CHAT_INPUT_LEVEL_MISMATCH_REASON`].
+    chat_input_mismatch_apply_level: Option<u32>,
 }
 
 /// Text of the refusal a leader returns while it has not applied a schema change it appended
@@ -3386,6 +3392,9 @@ pub fn check_uniform_binary_versions(
 /// Checked atomically under the leader's runtime lock against `rt.effective_apply_level()` before
 /// appending to Raft so an `adopt_apply_level` between probe and propose fails closed with HTTP 503.
 pub const EXPECTED_SPANS_CLEAR_APPLY_LEVEL_KEY: &str = "expected_spans_clear_apply_level";
+/// Non-persisted propose request field carrying the chat-input apply level (2 or 3) the
+/// coordinator used to parse a flagged span batch. Ignored by `v1.13.2` leaders.
+pub const EXPECTED_CHAT_INPUT_LEVEL_KEY: &str = "expected_chat_input_level";
 
 /// Check that every shard participating in `ALTER TABLE spans CLEAR COLUMN` uses the same
 /// clear-column apply semantics (all below `LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`, or all at or
@@ -11662,8 +11671,11 @@ impl ShardRaftGroup {
                             let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
                             );
-                            self.db
-                                .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
+                            self.db.import_stored_spans_for_snapshot(
+                                part.spans,
+                                bulk_span_replay,
+                                session.apply_level,
+                            )?;
                         }
                         if !part.scores.is_empty() {
                             self.db.put_scores(part.scores)?;
@@ -11766,8 +11778,11 @@ impl ShardRaftGroup {
                             let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
                             );
-                            self.db
-                                .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
+                            self.db.import_stored_spans_for_snapshot(
+                                part.spans,
+                                bulk_span_replay,
+                                session.apply_level,
+                            )?;
                         }
                         if !part.scores.is_empty() {
                             self.db.put_scores(part.scores)?;
@@ -12338,7 +12353,7 @@ impl ShardRaftGroup {
         }
 
         // Install built-in schema extensions (including `span_clear_epoch`) before importing
-        // spans so `import_stored_spans` sees the snapshot's exact clear epoch.
+        // spans so `import_stored_spans_for_snapshot` sees the snapshot's exact clear epoch.
         if let Some(ref ext_json) = snap.builtin_schema_extensions_json {
             self.db
                 .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
@@ -12367,10 +12382,11 @@ impl ShardRaftGroup {
             let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
             );
-            self.db.import_stored_spans(to_insert)?;
+            self.db
+                .import_stored_spans_for_snapshot(to_insert, false, snap_apply_level)?;
         }
 
-        // Reconcile and checkpoint durable LWW tombstones AFTER `import_stored_spans` completes
+        // Reconcile and checkpoint durable LWW tombstones AFTER `import_stored_spans_for_snapshot` completes
         // and BEFORE Raft persists snapshot metadata so the checkpointed floor LSN covers all
         // imported span WAL frames and `manifest.tlwt` is durable before the legacy marker is
         // removed.
@@ -15966,15 +15982,18 @@ impl ShardRaftGroup {
         reached_log: &mut bool,
         enable_http_idemp: bool,
     ) -> Result<LocalProposeResult> {
+        let mut ignored_mismatch = None;
         self.propose_cmd_local_within_with_hints(
             cmd,
             expected_fencing_term,
             expected_spans_clear_apply_level,
+            None,
             issuer,
             &[],
             catalog_wait,
             reached_log,
             enable_http_idemp,
+            &mut ignored_mismatch,
         )
     }
 
@@ -15984,11 +16003,13 @@ impl ShardRaftGroup {
         cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
         expected_spans_clear_apply_level: Option<u32>,
+        expected_chat_input_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         rpc_omitted_start_hints: &[(usize, bool)],
         catalog_wait: Duration,
         reached_log: &mut bool,
         enable_http_idemp: bool,
+        chat_input_mismatch_apply_level: &mut Option<u32>,
     ) -> Result<LocalProposeResult> {
         let catalog_deadline = Instant::now() + catalog_wait;
         // Only clone `cmd` while the shard is still below `APPLY_LEVEL_MAX`, so steady-state
@@ -16001,12 +16022,14 @@ impl ShardRaftGroup {
             cmd,
             expected_fencing_term,
             expected_spans_clear_apply_level,
+            expected_chat_input_level,
             issuer,
             rpc_omitted_start_hints,
             catalog_wait,
             reached_log,
             enable_http_idemp,
             &mut level_changed,
+            chat_input_mismatch_apply_level,
         );
         if level_changed
             && !*reached_log
@@ -16017,12 +16040,14 @@ impl ShardRaftGroup {
                 orig_cmd,
                 expected_fencing_term,
                 expected_spans_clear_apply_level,
+                expected_chat_input_level,
                 issuer,
                 rpc_omitted_start_hints,
                 catalog_deadline.saturating_duration_since(Instant::now()),
                 reached_log,
                 enable_http_idemp,
                 &mut ignored,
+                chat_input_mismatch_apply_level,
             );
         }
         first
@@ -16034,12 +16059,14 @@ impl ShardRaftGroup {
         mut cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
         expected_spans_clear_apply_level: Option<u32>,
+        expected_chat_input_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         rpc_omitted_start_hints: &[(usize, bool)],
         catalog_wait: Duration,
         reached_log: &mut bool,
         enable_http_idemp: bool,
         apply_level_changed: &mut bool,
+        chat_input_mismatch_apply_level: &mut Option<u32>,
     ) -> Result<LocalProposeResult> {
         // The wait for `catalog_order` below counts against `catalog_wait` as well.
         let catalog_deadline = Instant::now() + catalog_wait;
@@ -16414,14 +16441,15 @@ impl ShardRaftGroup {
                         }
                     }
                 }
-                let mut spans = MultiRaftCmd::parse_spans_json(spans_json)?;
+                let propose_level = self.effective_apply_level_snapshot();
+                let legacy_chat =
+                    propose_level < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                let mut spans =
+                    crate::cluster::apply_level::with_legacy_chat_input(legacy_chat, || {
+                        MultiRaftCmd::parse_spans_json(spans_json)
+                    })?;
                 writes_spans = !spans.is_empty();
                 if self.db.is_pii_redaction_enabled() {
-                    let propose_level = self
-                        .runtime
-                        .lock()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                        .effective_apply_level();
                     geo_pre_checked_level = Some(propose_level);
                     {
                         let _level =
@@ -16429,12 +16457,15 @@ impl ShardRaftGroup {
                         self.db.enforce_geo_residency_for_spans(&spans)?;
                     }
                     let mut redacted_any = false;
-                    for sp in &mut spans {
-                        if crate::model::pii::redact_span_pii(sp) > 0 {
-                            redacted_any = true;
+                    crate::cluster::apply_level::with_legacy_chat_input(legacy_chat, || {
+                        for sp in &mut spans {
+                            if crate::model::pii::redact_span_pii(sp) > 0 {
+                                redacted_any = true;
+                            }
                         }
-                    }
+                    });
                     if redacted_any {
+                        pre_check_apply_level = Some(propose_level);
                         let arr = JsonValue::Array(
                             spans.iter().map(|s| s.to_internal_json()).collect(),
                         );
@@ -16461,14 +16492,20 @@ impl ShardRaftGroup {
                     }
                 }
                 if check_eqver_below_level && !spans.is_empty() {
-                    if let Some(ref legacy_json) = span_parts_legacy {
-                        legacy_lww_spans = Some(parse_spans_for_lww_gate(
-                            legacy_json,
-                            &effective_omitted_hints,
-                        )?);
-                    }
-                    let gate_spans =
-                        parse_spans_for_lww_gate(spans_json, &effective_omitted_hints)?;
+                    let (legacy_spans, gate_spans) =
+                        crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                            let legacy = match span_parts_legacy.as_deref() {
+                                Some(legacy_json) => Some(parse_spans_for_lww_gate(
+                                    legacy_json,
+                                    &effective_omitted_hints,
+                                )?),
+                                None => None,
+                            };
+                            let gate =
+                                parse_spans_for_lww_gate(spans_json, &effective_omitted_hints)?;
+                            Ok::<_, DbError>((legacy, gate))
+                        })?;
+                    legacy_lww_spans = legacy_spans;
                     pending_lww_spans = Some(crate::server::routes::ExtractedHttpLwwSpans {
                         spans: gate_spans,
                         write_policies: Vec::new(),
@@ -17023,13 +17060,20 @@ impl ShardRaftGroup {
                                 {
                                     qctx.branch = Some(br);
                                 }
+                                let legacy_chat = effective_level
+                                    < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
                                 if let Some(mat) =
-                                    crate::query::executor::materialize_builtin_insert_for_replication(
-                                        &self.db,
-                                        &stmt,
-                                        &active_db,
-                                        verified.resolved_role.as_deref(),
-                                        &qctx,
+                                    crate::cluster::apply_level::with_legacy_chat_input(
+                                        legacy_chat,
+                                        || {
+                                            crate::query::executor::materialize_builtin_insert_for_replication(
+                                                &self.db,
+                                                &stmt,
+                                                &active_db,
+                                                verified.resolved_role.as_deref(),
+                                                &qctx,
+                                            )
+                                        },
                                     )?
                                 {
                                     let mut env = BTreeMap::new();
@@ -17045,23 +17089,27 @@ impl ShardRaftGroup {
                                         } => {
                                             // Enforce deterministic geo-residency AND leader-once PII
                                             // redaction on materialized spans (matching `IngestSpanBatch`).
-                                            let propose_level = self
-                                                .runtime
-                                                .lock()
-                                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                                                .effective_apply_level();
-                                            geo_pre_checked_level = Some(propose_level);
+                                            pre_check_apply_level = Some(effective_level);
+                                            geo_pre_checked_level = Some(effective_level);
                                             {
                                                 let _level =
                                                     crate::cluster::apply_level::ApplyLevelScope::enter(
-                                                        propose_level,
+                                                        effective_level,
                                                     );
                                                 self.db.enforce_geo_residency_for_spans(&spans)?;
                                             }
                                             if self.db.is_pii_redaction_enabled() {
-                                                for sp in &mut spans {
-                                                    let _ = crate::model::pii::redact_span_pii(sp);
-                                                }
+                                                crate::cluster::apply_level::with_legacy_chat_input(
+                                                    legacy_chat,
+                                                    || {
+                                                        for sp in &mut spans {
+                                                            let _ =
+                                                                crate::model::pii::redact_span_pii(
+                                                                    sp,
+                                                                );
+                                                        }
+                                                    },
+                                                );
                                             }
                                             writes_spans = writes_spans || !spans.is_empty();
                                             env.insert(
@@ -17327,11 +17375,13 @@ impl ShardRaftGroup {
                 }
                 if check_eqver_below_level
                     && let Some(mut extracted) =
-                        crate::server::routes::extract_http_lww_spans_for_raft_propose(
-                            &self.db,
-                            &auth_req,
-                            &verified,
-                        )?
+                        crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                            crate::server::routes::extract_http_lww_spans_for_raft_propose(
+                                &self.db,
+                                &auth_req,
+                                &verified,
+                            )
+                        })?
                 {
                     if !rpc_omitted_start_hints.is_empty() {
                         apply_omitted_start_hints_for_lww_gate(
@@ -17486,10 +17536,13 @@ impl ShardRaftGroup {
                         } else {
                             &pending.spans
                         };
-                        let stored_conflicts = self.db.find_equal_version_live_span_replacements(
-                            probe_spans,
-                            &pending.write_policies,
-                        )?;
+                        let stored_conflicts =
+                            crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                                self.db.find_equal_version_live_span_replacements(
+                                    probe_spans,
+                                    &pending.write_policies,
+                                )
+                            })?;
                         let rt = self
                             .runtime
                             .lock()
@@ -17922,6 +17975,24 @@ impl ShardRaftGroup {
                 return Err(DbError::InvalidArgument(
                     "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
                 ));
+            }
+            if let Some(expected_lvl) = expected_chat_input_level {
+                let expected_is_l3 =
+                    expected_lvl >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                let actual_is_l3 =
+                    stamp_level >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                if expected_is_l3 != actual_is_l3 {
+                    *chat_input_mismatch_apply_level = Some(stamp_level);
+                    return Err(DbError::unavailable(
+                        CHAT_INPUT_LEVEL_MISMATCH_REASON,
+                        0,
+                        false,
+                        format!(
+                            "shard {} chat input apply level mismatch (expected level {expected_lvl}, active level {stamp_level})",
+                            self.shard_id
+                        ),
+                    ));
+                }
             }
             if let Some(checked_level) = geo_pre_checked_level
                 && checked_level < stamp_level
@@ -18367,7 +18438,9 @@ impl ShardRaftGroup {
             };
             let prior_spans = match cmd {
                 MultiRaftCmd::IngestSpanBatch { spans_json, .. } => {
-                    let Ok(spans) = parse_spans_for_lww_gate(&spans_json, &[]) else {
+                    let Ok(spans) = crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                        parse_spans_for_lww_gate(&spans_json, &[])
+                    }) else {
                         continue;
                     };
                     spans
@@ -18411,9 +18484,11 @@ impl ShardRaftGroup {
                             auth_method: "raft",
                             forwarding_credential: None,
                         });
-                    match crate::server::routes::extract_http_lww_spans_for_raft_propose(
-                        &self.db, &req, &auth_p,
-                    ) {
+                    match crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                        crate::server::routes::extract_http_lww_spans_for_raft_propose(
+                            &self.db, &req, &auth_p,
+                        )
+                    }) {
                         Ok(Some(extracted)) => extracted.spans,
                         Ok(None) => continue,
                         // Fail closed if an unapplied HTTP span entry cannot be re-parsed.
@@ -19597,6 +19672,7 @@ impl MultiRaftManager {
             cmd,
             expected_fencing_term,
             expected_spans_clear_apply_level,
+            None,
             issuer,
             &[],
             timeout,
@@ -19610,21 +19686,25 @@ impl MultiRaftManager {
         cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
         expected_spans_clear_apply_level: Option<u32>,
+        expected_chat_input_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         omitted_start_hints: &[(usize, bool)],
         timeout: Duration,
     ) -> ClassifiedProposal {
         let deadline = Instant::now() + timeout;
         let mut reached_log = false;
+        let mut chat_input_mismatch_apply_level = None;
         match group.propose_cmd_local_within_with_hints(
             cmd,
             expected_fencing_term,
             expected_spans_clear_apply_level,
+            expected_chat_input_level,
             issuer,
             omitted_start_hints,
             catalog_change_wait_within(timeout),
             &mut reached_log,
             true,
+            &mut chat_input_mismatch_apply_level,
         ) {
             Err(e) => {
                 // Sampled only for a refusal before the log, and only after the pre-checks read
@@ -19642,17 +19722,20 @@ impl MultiRaftManager {
                     result: Err(e),
                     not_found_class,
                     refused_before_log: !reached_log,
+                    chat_input_mismatch_apply_level,
                 }
             }
             Ok(LocalProposeResult::NotLeader(not_leader)) => ClassifiedProposal {
                 result: Ok(ProposeOutcome::NotLeader(not_leader)),
                 not_found_class: None,
                 refused_before_log: false,
+                chat_input_mismatch_apply_level: None,
             },
             Ok(LocalProposeResult::Replayed(receipt)) => ClassifiedProposal {
                 result: Ok(ProposeOutcome::Committed(receipt)),
                 not_found_class: None,
                 refused_before_log: false,
+                chat_input_mismatch_apply_level: None,
             },
             Ok(LocalProposeResult::Appended {
                 index: target_idx,
@@ -19686,6 +19769,7 @@ impl MultiRaftManager {
                             result: Ok(ProposeOutcome::Committed(receipt)),
                             not_found_class: None,
                             refused_before_log: false,
+                            chat_input_mismatch_apply_level: None,
                         }
                     }
                     Err(e) => {
@@ -19703,6 +19787,7 @@ impl MultiRaftManager {
                             result: Err(e),
                             not_found_class,
                             refused_before_log: false,
+                            chat_input_mismatch_apply_level: None,
                         }
                     }
                 }
@@ -19842,6 +19927,9 @@ enum ProposeRejection {
     Unavailable,
     /// The mixed-version gate refused the op: another replica would refuse it as well.
     MixedVersionGate,
+    /// The leader refused before append because `expected_chat_input_level` disagreed with its
+    /// active apply level across the `LEVEL_OPENAI_CHAT_INPUT` boundary.
+    ChatInputLevelMismatch { active_level: u32 },
 }
 
 /// The router's reading of one propose RPC.
@@ -19904,6 +19992,15 @@ fn classify_propose_503(v: &JsonValue, err_msg: &str) -> Propose503 {
                 ),
             },
             "mixed_version_gate" => ProposeRejection::MixedVersionGate,
+            CHAT_INPUT_LEVEL_MISMATCH_REASON => match v
+                .get("apply_level")
+                .and_then(|x| x.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n >= 1)
+            {
+                Some(active_level) => ProposeRejection::ChatInputLevelMismatch { active_level },
+                None => ProposeRejection::Unavailable,
+            },
             // `unavailable`, `draining` and reasons added later: this replica did not process
             // the command, so another replica may take it.
             _ => ProposeRejection::Unavailable,
@@ -19983,6 +20080,29 @@ fn propose_not_processed_response_classed(
             JsonValue::String(class.as_str().into()),
         );
     }
+    HttpResponse::json(503, JsonValue::Object(m).to_canonical_string())
+}
+
+/// Unprocessed HTTP 503 reply when `expected_chat_input_level` disagrees with the shard leader's
+/// active apply level across `LEVEL_OPENAI_CHAT_INPUT`, carrying the leader's `apply_level` so
+/// the coordinator updates its cached level, reparses that shard's batch, and retries.
+fn propose_chat_input_level_mismatch_response(
+    msg: &str,
+    retry_after_ms: u64,
+    active_apply_level: u32,
+) -> HttpResponse {
+    let mut m = BTreeMap::new();
+    m.insert("error".into(), JsonValue::String(msg.to_string()));
+    m.insert(
+        "reason".into(),
+        JsonValue::String(CHAT_INPUT_LEVEL_MISMATCH_REASON.to_string()),
+    );
+    m.insert("processed".into(), JsonValue::Bool(false));
+    m.insert(
+        "retry_after_ms".into(),
+        JsonValue::Int(retry_after_ms.min(MAX_RAFT_WIRE_U64) as i64),
+    );
+    m.insert("apply_level".into(), JsonValue::Int(i64::from(active_apply_level)));
     HttpResponse::json(503, JsonValue::Object(m).to_canonical_string())
 }
 
@@ -21193,6 +21313,18 @@ impl MultiRaftTransport {
                         }
                     },
                 };
+                let expected_chat_input_level = match v.get(EXPECTED_CHAT_INPUT_LEVEL_KEY) {
+                    None | Some(JsonValue::Null) => None,
+                    Some(val) => match val.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n >= 1) {
+                        Some(lvl) => Some(lvl),
+                        None => {
+                            return HttpResponse::error_json(
+                                400,
+                                "expected_chat_input_level must be a positive integer",
+                            );
+                        }
+                    },
+                };
                 // An advancing fence (`"fence_advance":1`) gets its `new_term` here, on the
                 // leader: exactly one past the base term (the Raft term or a higher term either
                 // fencing guard has observed), so the caller never chooses an absolute term.
@@ -21300,11 +21432,13 @@ impl MultiRaftTransport {
                     result,
                     not_found_class,
                     refused_before_log,
+                    chat_input_mismatch_apply_level,
                 } = manager.propose_cmd_quorum_classified_with_hints(
                     &group,
                     cmd,
                     expected_fencing_term,
                     expected_spans_clear_apply_level,
+                    expected_chat_input_level,
                     issuer.as_ref(),
                     &omitted_start_hints,
                     Duration::from_millis(timeout_ms),
@@ -21390,6 +21524,16 @@ impl MultiRaftTransport {
                         &msg,
                         retry_after_ms,
                         ProposeRefusalClass::of_refusal(&msg),
+                    ),
+                    Err(DbError::Unavailable {
+                        reason: CHAT_INPUT_LEVEL_MISMATCH_REASON,
+                        retry_after_ms,
+                        ambiguous: false,
+                        msg,
+                    }) => propose_chat_input_level_mismatch_response(
+                        &msg,
+                        retry_after_ms,
+                        chat_input_mismatch_apply_level.unwrap_or_else(|| group.apply_level()),
                     ),
                     // A `ResourceExhausted` may come from apply after the append and its text can
                     // quote the request, so it is never tagged unprocessed. A refusal class, which
@@ -23346,6 +23490,9 @@ struct ShardLeaderEntry {
     /// Monotonic once observed: `true` if any replica of this shard has reported
     /// [`NON_FINITE_FLOAT_FEATURE`] active or `apply_level >= LEVEL_NON_NULLABLE_FLOAT_CHECKS`.
     non_finite_float_activated: bool,
+    /// Cached chat-input apply level for this shard (0 = unknown, meaning legacy level 2).
+    /// Updated both up and down whenever a shard leader answers `chat_input_level_mismatch`.
+    chat_input_apply_level: u32,
     /// Monotonic once observed: `true` if any replica of this shard has reported
     /// `apply_level >= LEVEL_ICEBERG_STAGED_COMMIT` (level 3).
     apply_level_3_activated: bool,
@@ -23386,6 +23533,7 @@ impl ShardLeaderTracker {
                 cached_term: 0,
                 replica_supported_ops: HashMap::new(),
                 non_finite_float_activated: false,
+                chat_input_apply_level: 0,
                 apply_level_3_activated: false,
             });
             entry.replicas = replicas;
@@ -23453,6 +23601,32 @@ impl ShardLeaderTracker {
             && let Some(entry) = g.get_mut(&shard_id)
         {
             entry.non_finite_float_activated = true;
+        }
+    }
+
+    /// Update the cached chat-input apply level for `shard_id` (moves both up and down).
+    pub fn set_chat_input_apply_level(&self, shard_id: u32, level: u32) {
+        if let Ok(mut g) = self.shards.write()
+            && let Some(entry) = g.get_mut(&shard_id)
+        {
+            entry.chat_input_apply_level = level;
+        }
+    }
+
+    /// Expected chat-input apply level (2 or 3) to parse flagged span batches for `shard_id`.
+    /// Unknown (0) defaults to legacy level 2 so a `v1.13.2` leader or level-1/2 shard never
+    /// receives level-3-only output before the leader confirms level 3.
+    pub fn chat_input_expected_level(&self, shard_id: u32) -> u32 {
+        let lvl = self
+            .shards
+            .read()
+            .ok()
+            .and_then(|g| g.get(&shard_id).map(|e| e.chat_input_apply_level))
+            .unwrap_or(0);
+        if lvl >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT {
+            crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT
+        } else {
+            crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT - 1
         }
     }
 
@@ -24033,6 +24207,11 @@ impl ShardLeaderRouter {
         self.transport.send_status(raft_addr, shard_id)
     }
 
+    /// Expected chat-input apply level (2 or 3) cached for `shard_id` (unknown -> 2).
+    pub fn chat_input_expected_level(&self, shard_id: u32) -> u32 {
+        self.tracker.chat_input_expected_level(shard_id)
+    }
+
     /// Route a batch of `Span`s to `shard_id`'s Raft leader, automatically following `NotLeader`
     /// hints and failing over on leader death/timeout with idempotent retry until quorum commit!
     pub fn propose_span_batch_quorum(
@@ -24050,7 +24229,26 @@ impl ShardLeaderRouter {
         &self,
         shard_id: u32,
         spans: Vec<Span>,
+        omitted_start_hints: Vec<(usize, bool)>,
+        timeout: Duration,
+    ) -> Result<ProposeReceipt> {
+        self.propose_span_batch_quorum_with_omitted_starts_and_fields(
+            shard_id,
+            spans,
+            omitted_start_hints,
+            &[],
+            timeout,
+        )
+    }
+
+    /// [`Self::propose_span_batch_quorum_with_omitted_starts`] with extra non-persisted top-level
+    /// propose JSON fields (such as `expected_chat_input_level`).
+    pub fn propose_span_batch_quorum_with_omitted_starts_and_fields(
+        &self,
+        shard_id: u32,
+        spans: Vec<Span>,
         mut omitted_start_hints: Vec<(usize, bool)>,
+        extra_fields: &[(&str, JsonValue)],
         timeout: Duration,
     ) -> Result<ProposeReceipt> {
         for (i, sp) in spans.iter().enumerate() {
@@ -24060,7 +24258,7 @@ impl ShardLeaderRouter {
         }
         let normalized = normalize_spans_for_replication(spans);
         let cmd = MultiRaftCmd::from_spans_with_omitted_starts(0, &normalized, omitted_start_hints);
-        self.propose_cmd_with_failover(shard_id, &cmd, None, timeout)
+        self.propose_cmd_with_failover_fields(shard_id, &cmd, None, extra_fields, timeout)
     }
 
     /// Route a batch of `EvalScore`s to `shard_id`'s Raft leader with automatic failover & quorum HA!
@@ -24757,6 +24955,24 @@ impl ShardLeaderRouter {
                             return Err(DbError::unavailable(
                                 MIXED_VERSION_GATE_REASON,
                                 MIXED_VERSION_GATE_RETRY_AFTER_MS,
+                                had_ambiguous_attempt,
+                                msg,
+                            ));
+                        }
+                        Ok(ProposeAttempt::Rejected(
+                            ProposeRejection::ChatInputLevelMismatch { active_level },
+                            msg,
+                        )) => {
+                            // Leader refused before appending because `expected_chat_input_level`
+                            // disagreed with its active apply level across level 3. Update the
+                            // cached shard level (up or down) and return immediately so the
+                            // coordinator reparses and retries within the same request deadline.
+                            self.tracker.record_success(&target_addr);
+                            self.tracker
+                                .set_chat_input_apply_level(shard_id, active_level);
+                            return Err(DbError::unavailable(
+                                CHAT_INPUT_LEVEL_MISMATCH_REASON,
+                                0,
                                 had_ambiguous_attempt,
                                 msg,
                             ));
@@ -50529,6 +50745,46 @@ mod tests {
             .propose_span_batch_quorum(0, vec![make_quorum_span("quorum_changed")], Duration::from_secs(5))
             .expect_err("changed propose_span_batch_quorum with start_ns=0 must still be refused");
         assert_refused(q_err, quorum_sid, "propose_span_batch_quorum omitted-start changed");
+
+        // 6. Identical retries carrying OpenAI nested `tool_calls` at `_version` 3 must succeed
+        //    at level 1 (REST `?dedup_span_id=1` and raw `IngestSpanBatch`), while changed writes
+        //    are still refused.
+        let tc_rest_sid = SpanId::new_random();
+        let tc_rest_body = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"nested_tc_rest","_version":3,"start_ns":1760000000000000000,"end_ns":1760000000001000000,"input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}}]}}]"#,
+            tid.to_hex(),
+            tc_rest_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans/batch", "dedup_span_id=1", tc_rest_body.as_bytes()),
+                None,
+            )?
+            .expect("initial nested tool_calls REST write commits at level 1");
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans/batch", "dedup_span_id=1", tc_rest_body.as_bytes()),
+                None,
+            )?
+            .expect("identical nested tool_calls REST retry at _version=3 must succeed at level 1");
+
+        let tc_batch_sid = SpanId::new_random();
+        let tc_batch_json = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"nested_tc_batch","_version":3,"start_ns":1760000000000000000,"end_ns":1760000000001000000,"input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}}]}}]"#,
+            tid.to_hex(),
+            tc_batch_sid.to_hex(),
+        );
+        let mk_batch_cmd = || MultiRaftCmd::IngestSpanBatch {
+            fencing_term: 0,
+            spans_json: tc_batch_json.clone(),
+            omitted_start_hints: Vec::new(),
+        };
+        group
+            .propose_cmd_local(mk_batch_cmd(), None)?
+            .expect("initial nested tool_calls IngestSpanBatch commits at level 1");
+        group
+            .propose_cmd_local(mk_batch_cmd(), None)?
+            .expect("identical nested tool_calls IngestSpanBatch retry at _version=3 must succeed at level 1");
 
         drop(group);
         drop(mgr);
@@ -92638,5 +92894,726 @@ mod routed_replication_tests {
         drop(leader_db);
         drop(follower_db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_input_follows_apply_level() -> Result<()> {
+        let dir = temp_dir("chat_input_apply_level");
+        let pad_2100 = "q".repeat(2100);
+        let mixed_input = format!(
+            r#"[{{"role":"user","content":"{pad_2100}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+        );
+        assert!(mixed_input.len() >= 2048);
+        let nested_msgs = r#"[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]}]"#;
+
+        for target_level in [1u32, 2u32, 3u32] {
+            let sub = dir.join(format!("level_{target_level}"));
+            let mut db_cfg = DbConfig::new(sub.join("db"));
+            db_cfg.enable_pii_redaction = true;
+            let db = Arc::new(TrajectDb::open(db_cfg)?);
+            // Rename a spans extension column so ClickHouse HTTP JSONEachRow runs through
+            // `Span::from_json` (`can_move_native == false`) on the parallel >128 KiB worker path,
+            // exercising BOTH nested tool calls and incomplete large-input raw retention.
+            db.query("ALTER TABLE spans ADD COLUMN ch_lvl_orig String")?;
+            db.query("ALTER TABLE spans RENAME COLUMN ch_lvl_orig TO ch_lvl_renamed")?;
+
+            let mgr = MultiRaftManager::new(1, sub.join("raft"), "127.0.0.1:0");
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                sub.join("raft").join("shard_0"),
+                Arc::clone(&db),
+            );
+            if target_level == 1 {
+                cfg.preserve_downgrade = true;
+            }
+            cfg.apply_level_max_override = Some(target_level);
+            let group = mgr.open_and_add_shard(cfg)?;
+            let _ = group.trigger_election()?;
+            group.apply_committed()?;
+            if target_level > 1 {
+                let adopted = group.maybe_propose_apply_level_adoption()?;
+                assert!(adopted, "single-node shard must adopt level {target_level}");
+                group.apply_committed()?;
+            }
+            assert_eq!(group.apply_level(), target_level);
+
+            let expect_new = target_level >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+            let http_cmd = |path: &str, query: &str, body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: crate::codec::base64::base64_encode(body),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            };
+
+            // 1. Raw POST /api/v1/spans
+            let tid_rest = TraceId::new_random();
+            let sid_rest = SpanId::new_random();
+            let rest_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"rest_lvl","input":{mixed_input}}}"#,
+                tid_rest.to_hex(),
+                sid_rest.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/api/v1/spans", "", rest_body.as_bytes()), None)?
+                .expect("rest propose commits");
+
+            // 2. POST /v1/traces (OTLP JSON)
+            let tid_otlp = TraceId::new_random();
+            let sid_otlp = SpanId::new_random();
+            let msgs_lit = JsonValue::String(nested_msgs.to_string()).to_canonical_string();
+            let otlp_body = format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"otlp_lvl","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"stringValue":{msgs_lit}}}}}]}}]}}]}}]}}"#,
+                tid_otlp.to_hex(),
+                sid_otlp.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/v1/traces", "", otlp_body.as_bytes()), None)?
+                .expect("otlp propose commits");
+
+            // 3. SQL INSERT INTO spans (leader-materialized in ApplyLocalHttpWrite)
+            let tid_sql = TraceId::new_random();
+            let sid_sql = SpanId::new_random();
+            let sql_escaped = mixed_input.replace('\'', "''");
+            let sql_stmt = format!(
+                "INSERT INTO spans (trace_id, span_id, name, input_text) VALUES ('{}', '{}', 'sql_lvl', '{sql_escaped}')",
+                tid_sql.to_hex(),
+                sid_sql.to_hex(),
+            );
+            let mut sql_obj = BTreeMap::new();
+            sql_obj.insert("query".into(), JsonValue::String(sql_stmt));
+            let sql_body = JsonValue::Object(sql_obj).to_canonical_string();
+            group
+                .propose_cmd_local(http_cmd("/api/v1/query", "", sql_body.as_bytes()), None)?
+                .expect("sql insert propose commits");
+
+            // 4. PII-redacted leader-rewritten IngestSpanBatch (email triggers `*spans_json` rewrite)
+            let tid_pii = TraceId::new_random();
+            let sid_pii = SpanId::new_random();
+            let pii_input = format!(
+                r#"[{{"role":"user","content":"contact alice@example.com {pad_2100}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+            );
+            let pii_batch_json = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","name":"pii_lvl","start_ns":1760000000000000000,"end_ns":1760000000001000000,"input":{pii_input}}}]"#,
+                tid_pii.to_hex(),
+                sid_pii.to_hex(),
+            );
+            group
+                .propose_cmd_local(
+                    MultiRaftCmd::IngestSpanBatch {
+                        fencing_term: 0,
+                        spans_json: pii_batch_json,
+                        omitted_start_hints: Vec::new(),
+                    },
+                    None,
+                )?
+                .expect("pii IngestSpanBatch commits");
+
+            // 5. >= 2 JSONEachRow lines totaling > 128 KiB (parallel NDJSON worker path)
+            let tid_ch1 = TraceId::new_random();
+            let sid_ch1 = SpanId::new_random();
+            let tid_ch2 = TraceId::new_random();
+            let sid_ch2 = SpanId::new_random();
+            let big_pad = "w".repeat(70_000);
+            let ch_big_input = format!(
+                r#"[{{"role":"user","content":"{big_pad}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+            );
+            let ch_ndjson = format!(
+                "{{\"trace_id\":\"{}\",\"span_id\":\"{}\",\"name\":\"ch_par_1\",\"input\":{ch_big_input}}}\n{{\"trace_id\":\"{}\",\"span_id\":\"{}\",\"name\":\"ch_par_2\",\"input\":{ch_big_input}}}\n",
+                tid_ch1.to_hex(),
+                sid_ch1.to_hex(),
+                tid_ch2.to_hex(),
+                sid_ch2.to_hex(),
+            );
+            assert!(ch_ndjson.len() > 128 * 1024);
+            group
+                .propose_cmd_local(
+                    http_cmd(
+                        "/",
+                        "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                        ch_ndjson.as_bytes(),
+                    ),
+                    None,
+                )?
+                .expect("parallel CH JSONEachRow commits");
+
+            // 6. Small (< 2 KiB) input with JSON-escaped \n and \t secrets (REST + IngestSpanBatch)
+            let pii_key = "sk-proj-55556666777788889999000011";
+            let pii_card = "4111-1111-1111-1111";
+            let pii_ssn = "123-45-6789";
+            let pii_email = "esc.lvl@example.com";
+            let small_esc_input = format!(
+                r#"[{{"role":"user","content":"hdr\n{pii_key}\t{pii_card}\n{pii_ssn}\t{pii_email}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}}]"#
+            );
+            assert!(small_esc_input.len() < 2048);
+            let tid_esc_rest = TraceId::new_random();
+            let sid_esc_rest = SpanId::new_random();
+            let esc_rest_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"esc_rest","input":{small_esc_input}}}"#,
+                tid_esc_rest.to_hex(),
+                sid_esc_rest.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/api/v1/spans", "", esc_rest_body.as_bytes()), None)?
+                .expect("esc_rest commits");
+
+            let tid_esc_batch = TraceId::new_random();
+            let sid_esc_batch = SpanId::new_random();
+            let esc_batch_json = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","name":"esc_batch","start_ns":1760000000000000000,"end_ns":1760000000001000000,"input":{small_esc_input}}}]"#,
+                tid_esc_batch.to_hex(),
+                sid_esc_batch.to_hex(),
+            );
+            group
+                .propose_cmd_local(
+                    MultiRaftCmd::IngestSpanBatch {
+                        fencing_term: 0,
+                        spans_json: esc_batch_json,
+                        omitted_start_hints: Vec::new(),
+                    },
+                    None,
+                )?
+                .expect("esc_batch commits");
+
+            // 7. Large (>= 2 KiB) mixed array with JSON-escaped secrets via REST
+            let large_esc_input = format!(
+                r#"[{{"role":"user","content":"hdr\n{pii_key}\t{pii_card}\n{pii_ssn}\t{pii_email} {pad_2100}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}}]"#
+            );
+            assert!(large_esc_input.len() >= 2048);
+            let tid_esc_large = TraceId::new_random();
+            let sid_esc_large = SpanId::new_random();
+            let esc_large_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"esc_large","input":{large_esc_input}}}"#,
+                tid_esc_large.to_hex(),
+                sid_esc_large.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/api/v1/spans", "", esc_large_body.as_bytes()), None)?
+                .expect("esc_large commits");
+
+            // 8. Duplicate flat `tool_calls` + `parts` and `"attributes": {"input": null}` gate
+            let tid_small_gates = TraceId::new_random();
+            let sid_small_gates = SpanId::new_random();
+            let small_gates_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"small_gates","attributes":{{"input":null}},"input":"raw_small_text","input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"c_dup","name":"lookup","arguments":"{{}}"}}],"parts":[{{"type":"tool_call","id":"c_dup","name":"lookup","arguments":"{{}}"}}]}}]}}"#,
+                tid_small_gates.to_hex(),
+                sid_small_gates.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/api/v1/spans", "", small_gates_body.as_bytes()), None)?
+                .expect("small_gates commits");
+
+            group.apply_committed()?;
+
+            // Assert exact level-1/2 (v1.13.2) vs level-3 parity across all 5 paths.
+            for (label, tid, msg_idx, check_raw_attr) in [
+                ("rest", &tid_rest, 1usize, true),
+                ("otlp", &tid_otlp, 0usize, false),
+                ("sql_insert", &tid_sql, 1usize, true),
+                ("pii_batch", &tid_pii, 1usize, true),
+                ("ch_parallel_1", &tid_ch1, 1usize, true),
+                ("ch_parallel_2", &tid_ch2, 1usize, true),
+            ] {
+                let spans = db.get_trace_spans_hydrated(tid)?;
+                assert_eq!(spans.len(), 1, "level {target_level} {label}: expected 1 span");
+                let sp = &spans[0];
+                if label == "pii_batch" {
+                    assert!(
+                        sp.input_messages[0].content.contains("[REDACTED_EMAIL]"),
+                        "level {target_level} pii_batch must have triggered PII rewrite"
+                    );
+                }
+                if expect_new {
+                    assert_eq!(
+                        sp.input_messages[msg_idx].tool_calls.len(),
+                        1,
+                        "level {target_level} {label}: nested tool_calls must survive at level 3"
+                    );
+                    assert_eq!(sp.input_messages[msg_idx].tool_calls[0].id, "call_1");
+                    assert_eq!(sp.input_messages[msg_idx].tool_calls[0].name, "get_weather");
+                    assert_eq!(
+                        sp.input_messages[msg_idx].tool_calls[0].arguments,
+                        r#"{"city":"Paris"}"#
+                    );
+                    if check_raw_attr {
+                        let raw = sp
+                            .attributes
+                            .get("input")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or_else(|| {
+                                panic!("level {target_level} {label}: attributes.input must survive at level 3")
+                            });
+                        assert!(raw.contains("get_weather") && raw.contains("18C"));
+                    }
+                } else {
+                    assert!(
+                        sp.input_messages[msg_idx].tool_calls.is_empty(),
+                        "level {target_level} {label}: nested tool_calls must match v1.13.2 (dropped) below level 3"
+                    );
+                    if check_raw_attr {
+                        assert!(
+                            !sp.attributes.contains_key("input"),
+                            "level {target_level} {label}: large mixed attributes.input must match v1.13.2 (omitted) below level 3"
+                        );
+                    }
+                }
+            }
+
+            // Assert JSON-escaped PII redaction parity at levels 1 & 2 vs level 3.
+            for (label, tid) in [("esc_rest", &tid_esc_rest), ("esc_batch", &tid_esc_batch)] {
+                let spans = db.get_trace_spans_hydrated(tid)?;
+                assert_eq!(spans.len(), 1, "level {target_level} {label}");
+                let raw = spans[0]
+                    .attributes
+                    .get("input")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_else(|| panic!("level {target_level} {label}: missing attributes.input"));
+                if expect_new {
+                    for secret in [pii_key, pii_card, pii_ssn, pii_email] {
+                        assert!(!raw.contains(secret), "level {target_level} {label} retained {secret}: {raw}");
+                    }
+                    assert!(
+                        json::parse(raw).is_ok(),
+                        "level {target_level} {label}: redacted attributes.input must be valid JSON: {raw}"
+                    );
+                    let q = db.query(&format!(
+                        "SELECT input_text FROM spans WHERE trace_id = '{}'",
+                        tid.to_hex()
+                    ))?;
+                    let sql_it = q.rows[0][0].as_str().expect("sql input_text");
+                    assert_eq!(sql_it, raw, "level {target_level} {label}");
+                } else {
+                    assert!(raw.contains(pii_key), "level {target_level} {label} must stay v1.13.2: {raw}");
+                    assert!(raw.contains(pii_card), "level {target_level} {label} must stay v1.13.2: {raw}");
+                    assert!(raw.contains(pii_ssn), "level {target_level} {label} must stay v1.13.2: {raw}");
+                    assert!(raw.contains(r"\[REDACTED_EMAIL]"), "level {target_level} {label} must stay v1.13.2: {raw}");
+                }
+            }
+
+            let spans_esc_large = db.get_trace_spans_hydrated(&tid_esc_large)?;
+            assert_eq!(spans_esc_large.len(), 1);
+            if expect_new {
+                let raw = spans_esc_large[0]
+                    .attributes
+                    .get("input")
+                    .and_then(JsonValue::as_str)
+                    .expect("level 3 esc_large must retain attributes.input");
+                for secret in [pii_key, pii_card, pii_ssn, pii_email] {
+                    assert!(!raw.contains(secret), "level 3 esc_large retained {secret}: {raw}");
+                }
+                assert!(
+                    json::parse(raw).is_ok(),
+                    "level 3 esc_large attributes.input must be valid JSON: {raw}"
+                );
+            } else {
+                assert!(
+                    !spans_esc_large[0].attributes.contains_key("input"),
+                    "level {target_level} esc_large must match v1.13.2 (omitted)"
+                );
+            }
+
+            let spans_gates = db.get_trace_spans_hydrated(&tid_small_gates)?;
+            assert_eq!(spans_gates.len(), 1);
+            if expect_new {
+                assert_eq!(
+                    spans_gates[0].input_messages[0].tool_calls.len(),
+                    1,
+                    "level 3 must deduplicate matching parts tool_call against tool_calls"
+                );
+                assert_eq!(
+                    spans_gates[0].attributes.get("input"),
+                    Some(&JsonValue::String("raw_small_text".into())),
+                    "level 3 must treat attributes.input: null like missing"
+                );
+            } else {
+                assert_eq!(
+                    spans_gates[0].input_messages[0].tool_calls.len(),
+                    2,
+                    "level {target_level} must preserve v1.13.2 parts projection"
+                );
+                assert!(
+                    !spans_gates[0].attributes.contains_key("input"),
+                    "level {target_level} must preserve v1.13.2 (null attributes.input suppresses copy)"
+                );
+            }
+
+            drop(group);
+            drop(mgr);
+            drop(db);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn level3_pii_snapshot_preserves_exact_row_hashes_on_empty_and_late_followers() -> Result<()> {
+        use crate::cluster::apply_level::{LEVEL_OPENAI_CHAT_INPUT, LEVEL_PER_MODEL_PRICING};
+        use crate::cluster::rebalancer::compute_span_canonical_blake3;
+        use crate::codec::json;
+
+        let dir = temp_dir("level3_pii_snap_exact_hashes");
+        let make_pii_db = |name: &str| {
+            let mut cfg = DbConfig::new(dir.join(name).join("db"));
+            cfg.enable_pii_redaction = true;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let open_group = |name: &str,
+                          node_id: u64,
+                          peer_id: u64,
+                          db: Arc<TrajectDb>,
+                          max_override: Option<u32>| {
+            let mut peers = HashMap::new();
+            peers.insert(peer_id, format!("127.0.0.1:{}", 21880 + peer_id));
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                peers,
+                dir.join(name).join("raft"),
+                db,
+            );
+            cfg.snapshot_threshold = 0;
+            cfg.apply_level_max_override = max_override;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let elect_leader = |group: &ShardRaftGroup| -> u64 {
+            let t = {
+                let mut rt = group.runtime.lock().unwrap();
+                rt.node.start_election().unwrap();
+                let t = rt.node.current_term;
+                assert!(rt
+                    .node
+                    .handle_vote_response(
+                        2,
+                        &RequestVoteResp {
+                            term: t,
+                            vote_granted: true,
+                        },
+                    )
+                    .unwrap());
+                rt.on_became_leader().unwrap();
+                rt.node.commit_index = rt.node.last_log_index();
+                t
+            };
+            group.apply_committed().unwrap();
+            t
+        };
+        let elect_and_commit = |group: &ShardRaftGroup, term: u64, cmd: MultiRaftCmd| -> u64 {
+            let idx = {
+                let mut rt = group.runtime.lock().unwrap();
+                let lvl = rt.active_apply_level;
+                let data = cmd.to_log_bytes(lvl);
+                let idx = rt.node.propose(data).unwrap();
+                rt.node.commit_index = rt.node.commit_index.max(idx);
+                idx
+            };
+            group.apply_committed().unwrap();
+            let st = group.status().unwrap();
+            assert_eq!(st.last_applied, idx);
+            assert!(
+                st.last_apply_error.is_none(),
+                "apply error at term {term}: {:?}",
+                st.last_apply_error
+            );
+            idx
+        };
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let l2_raw_input = format!(r#"{{"note":"line\n{api_key}"}}"#);
+        let l3_raw_input = r#"{"code":"def f():\n@app.route('/x')\n    return 1"}"#.to_string();
+
+        // 1. Start leader at apply_level_max = 2, adopt level 2, and store Row 1 with a key
+        //    after `\n` (which v1.13.2/level-2 PII redaction leaves untouched on the leader).
+        let db_leader = make_pii_db("leader");
+        let leader_l2 = open_group("leader", 1, 2, db_leader.clone(), Some(LEVEL_PER_MODEL_PRICING));
+        let term1 = elect_leader(&leader_l2);
+        elect_and_commit(&leader_l2, term1, MultiRaftCmd::AdoptApplyLevel { level: 2 });
+        assert_eq!(leader_l2.status().unwrap().apply_level, 2);
+
+        let tid_l2 = TraceId::new_random();
+        let mut sp_l2 = Span {
+            trace_id: tid_l2,
+            span_id: SpanId::new_random(),
+            name: "row-stored-at-level-2".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_100_000_000,
+            ..Span::default()
+        };
+        sp_l2
+            .attributes
+            .insert("input".into(), JsonValue::String(l2_raw_input.clone()));
+        elect_and_commit(&leader_l2, term1, MultiRaftCmd::from_spans(term1, &[sp_l2]));
+
+        // Upgrade leader to level 3, adopt level 3, and store Row 2 with `\n@app.route('/x')`.
+        drop(leader_l2);
+        let leader = open_group("leader", 1, 2, db_leader.clone(), None);
+        let term2 = elect_leader(&leader);
+        elect_and_commit(
+            &leader,
+            term2,
+            MultiRaftCmd::AdoptApplyLevel {
+                level: LEVEL_OPENAI_CHAT_INPUT,
+            },
+        );
+        assert_eq!(leader.status().unwrap().apply_level, LEVEL_OPENAI_CHAT_INPUT);
+
+        let tid_l3 = TraceId::new_random();
+        let mut sp_l3 = Span {
+            trace_id: tid_l3,
+            span_id: SpanId::new_random(),
+            name: "row-stored-at-level-3".into(),
+            start_ns: 1_700_000_001_000_000_000,
+            end_ns: 1_700_000_001_100_000_000,
+            ..Span::default()
+        };
+        sp_l3
+            .attributes
+            .insert("input".into(), JsonValue::String(l3_raw_input.clone()));
+        elect_and_commit(&leader, term2, MultiRaftCmd::from_spans(term2, &[sp_l3]));
+
+        // Sanity-check leader stored both rows as expected.
+        let leader_spans = export_all_hydrated_spans(&db_leader)?;
+        assert_eq!(leader_spans.len(), 2);
+        let leader_hashes: BTreeMap<(TraceId, SpanId), [u8; 32]> = leader_spans
+            .iter()
+            .map(|sp| ((sp.trace_id, sp.span_id), compute_span_canonical_blake3(sp)))
+            .collect();
+        let leader_l2_row = leader_spans.iter().find(|s| s.trace_id == tid_l2).unwrap();
+        let leader_l3_row = leader_spans.iter().find(|s| s.trace_id == tid_l3).unwrap();
+        assert_eq!(
+            leader_l2_row.attributes.get("input").and_then(JsonValue::as_str),
+            Some(l2_raw_input.as_str()),
+            "level-2 row stays unmasked on leader"
+        );
+        assert_eq!(
+            leader_l3_row.attributes.get("input").and_then(JsonValue::as_str),
+            Some(l3_raw_input.as_str()),
+            "level-3 row keeps valid JSON with \\n@app.route('/x') on leader"
+        );
+        assert!(json::parse(leader_l3_row.attributes["input"].as_str().unwrap()).is_ok());
+
+        // Compact a level-3 streaming snapshot on the leader.
+        let snap_idx = leader.force_compact_snapshot()?;
+        let (manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("streaming snapshot manifest"),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        let mut raw_chunks = Vec::with_capacity(manifest.chunk_count);
+        for seq in 0..manifest.chunk_count {
+            raw_chunks.push(fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin")))?);
+        }
+
+        // Helper to install streaming chunks onto a follower and assert identical row hashes.
+        let install_stream_and_verify = |label: &str, follower: &ShardRaftGroup, db_f: &Arc<TrajectDb>| -> Result<()> {
+            for (seq, bytes) in raw_chunks.iter().enumerate() {
+                let req = InstallSnapshotReq {
+                    term: term2,
+                    leader_id: 1,
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    data: bytes.clone(),
+                };
+                let is_done = seq + 1 == raw_chunks.len();
+                let resp = follower.handle_install_snapshot_chunk(&req, seq, raw_chunks.len(), is_done)?;
+                assert!(resp.success, "{label}: chunk {seq} failed");
+            }
+            assert_eq!(follower.status().unwrap().apply_level, LEVEL_OPENAI_CHAT_INPUT);
+            let f_spans = export_all_hydrated_spans(db_f)?;
+            assert_eq!(f_spans.len(), leader_spans.len(), "{label}: span count mismatch");
+            let f_hashes: BTreeMap<(TraceId, SpanId), [u8; 32]> = f_spans
+                .iter()
+                .map(|sp| ((sp.trace_id, sp.span_id), compute_span_canonical_blake3(sp)))
+                .collect();
+            assert_eq!(f_hashes, leader_hashes, "{label}: follower row hashes differ from leader");
+            let f_l3 = f_spans.iter().find(|s| s.trace_id == tid_l3).unwrap();
+            assert_eq!(
+                f_l3.attributes.get("input").and_then(JsonValue::as_str),
+                Some(l3_raw_input.as_str()),
+                "{label}: \\n@app.route('/x') must not be re-masked into invalid JSON"
+            );
+            assert!(json::parse(f_l3.attributes["input"].as_str().unwrap()).is_ok());
+            Ok(())
+        };
+
+        // 2a. Empty follower (`needs_reconcile = false`, multi_raft.rs:11358).
+        let db_empty = make_pii_db("follower_empty");
+        let follower_empty = open_group("follower_empty", 2, 1, db_empty.clone(), None);
+        install_stream_and_verify("empty_follower", &follower_empty, &db_empty)?;
+
+        // 2b. Late follower (`needs_reconcile = true`, multi_raft.rs:11258): seed a stale local
+        //     trace so snapshot install runs the full reconcile path before importing data chunks.
+        let db_late = make_pii_db("follower_late");
+        let follower_late = open_group("follower_late", 2, 1, db_late.clone(), None);
+        let stale_tid = TraceId::new_random();
+        let stale_sp = Span {
+            trace_id: stale_tid,
+            span_id: SpanId::new_random(),
+            name: "stale-follower-span".into(),
+            start_ns: 1_699_000_000_000_000_000,
+            end_ns: 1_699_000_000_100_000_000,
+            ..Span::default()
+        };
+        db_late.ingest_spans_dedup(vec![stale_sp])?;
+        {
+            let mut rt = follower_late.runtime.lock().unwrap();
+            rt.owned_traces.insert(stale_tid);
+        }
+        install_stream_and_verify("late_follower", &follower_late, &db_late)?;
+
+        // 2c. Single-payload snapshot install (`handle_install_snapshot`, multi_raft.rs:11956).
+        let db_single = make_pii_db("follower_single");
+        let follower_single = open_group("follower_single", 2, 1, db_single.clone(), None);
+        let single_payload = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            applied_index: snap_idx,
+            fencing_term: term2,
+            fencing_leader_id: 1,
+            spans: leader_spans.clone(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            lww_tombstones: Vec::new(),
+        };
+        let single_req = InstallSnapshotReq {
+            term: term2,
+            leader_id: 1,
+            last_included_index: snap_idx,
+            last_included_term: snap_term,
+            data: single_payload.to_bytes_at_level(Some(LEVEL_OPENAI_CHAT_INPUT)),
+        };
+        assert!(follower_single.handle_install_snapshot(&single_req)?.success);
+        let single_spans = export_all_hydrated_spans(&db_single)?;
+        let single_hashes: BTreeMap<(TraceId, SpanId), [u8; 32]> = single_spans
+            .iter()
+            .map(|sp| ((sp.trace_id, sp.span_id), compute_span_canonical_blake3(sp)))
+            .collect();
+        assert_eq!(
+            single_hashes, leader_hashes,
+            "single_follower: follower row hashes differ from leader"
+        );
+
+        drop((
+            leader,
+            follower_empty,
+            follower_late,
+            follower_single,
+            db_leader,
+            db_empty,
+            db_late,
+            db_single,
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_input_level_mismatch_refusal_returns_503_with_level_and_never_appends() -> Result<()> {
+        let dir = temp_dir("chat_input_level_mismatch_503");
+
+        // 1. Unit-check classify_propose_503 and ShardLeaderTracker up-and-down cache.
+        let body = r#"{"error":"mismatch","reason":"chat_input_level_mismatch","processed":false,"retry_after_ms":0,"apply_level":3}"#;
+        let parsed = json::parse(body)?;
+        assert_eq!(
+            classify_propose_503(&parsed, "mismatch"),
+            Propose503::Rejected(ProposeRejection::ChatInputLevelMismatch { active_level: 3 })
+        );
+        let tracker = ShardLeaderTracker::new();
+        tracker.register_shard(0, vec![ShardReplicaEndpoint::new(1, 0, "http://127.0.0.1:1", "127.0.0.1:2")]);
+        assert_eq!(tracker.chat_input_expected_level(0), 2, "unknown defaults to legacy 2");
+        tracker.set_chat_input_apply_level(0, 3);
+        assert_eq!(tracker.chat_input_expected_level(0), 3, "moves up to 3");
+        tracker.set_chat_input_apply_level(0, 2);
+        assert_eq!(tracker.chat_input_expected_level(0), 2, "moves down to 2");
+
+        // 2. Live single-replica leader at level 3 refuses expected_chat_input_level=2 with HTTP 503
+        //    (NEVER 500!), processed=false, apply_level=3, and does NOT append to the Raft log.
+        let mut db_cfg = crate::engine::DbConfig::new(dir.join("db_l3"));
+        db_cfg.auto_sketch_embeddings = false;
+        db_cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(db_cfg)?);
+        let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", dir.join("raft_n1"));
+        ncfg.heartbeat_ms = 30;
+        ncfg.election_timeout_ms = 120;
+        let node = MultiRaftClusterNode::spawn(ncfg)?;
+        node.add_shard(0, HashMap::new(), db.clone(), None)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !node
+            .shard_status(0)
+            .is_ok_and(|s| s.role == RaftRole::Leader && s.apply_level == 3)
+        {
+            assert!(Instant::now() < deadline, "timed out waiting for level-3 leader");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let log_len_before = node.shard_status(0)?.log_len;
+        let span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "mismatch-span".into(),
+            ..Span::default()
+        };
+        let cmd = MultiRaftCmd::from_spans(0, &[span]);
+        let transport = MultiRaftTransport::new(None, "localhost");
+        let attempt = transport.send_propose_attempt(
+            node.addr(),
+            0,
+            &cmd,
+            None,
+            &[(EXPECTED_CHAT_INPUT_LEVEL_KEY, JsonValue::Int(2))],
+            Duration::from_secs(5),
+        )?;
+        assert!(
+            matches!(
+                attempt,
+                ProposeAttempt::Rejected(
+                    ProposeRejection::ChatInputLevelMismatch { active_level: 3 },
+                    _
+                )
+            ),
+            "expected ChatInputLevelMismatch(3), got {attempt:?}"
+        );
+        assert_eq!(
+            node.shard_status(0)?.log_len,
+            log_len_before,
+            "mismatched proposal must be refused before appending to Raft log"
+        );
+
+        // Matching expected_chat_input_level=3 commits cleanly.
+        let ok_attempt = transport.send_propose_attempt(
+            node.addr(),
+            0,
+            &cmd,
+            None,
+            &[(EXPECTED_CHAT_INPUT_LEVEL_KEY, JsonValue::Int(3))],
+            Duration::from_secs(5),
+        )?;
+        assert!(
+            matches!(ok_attempt, ProposeAttempt::Outcome(ProposeOutcome::Committed(_))),
+            "matching expected_chat_input_level=3 must commit, got {ok_attempt:?}"
+        );
+
+        node.stop();
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

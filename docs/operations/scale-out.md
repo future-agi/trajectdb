@@ -36,6 +36,8 @@ The fence does not cover everything. A write without the header is never checked
 
 Do not run span, trace, or user erasures (`DELETE USER`, `PURGE TRACE`, `DELETE FROM spans`, or `DELETE /api/v1/traces/<id>`) during a shard rebalance, including inside schema migrations or directly on a shard. If an erasure ran during a rebalance, repeat it after the rebalance reaches `COMMITTED`; for any leftover scores, run `DELETE /api/v1/traces/<id>`.
 
+Before starting a rebalance or automatic shard split in a Multi-Raft cluster, wait until the new shard reports the same `apply_level` as the existing shards, and do not run an automatic split between upgrading storage shards and upgrading coordinators. Target shards always re-run PII redaction during rebalance import under their active apply level (so pre-upgrade rows carrying an API key after a line break are masked when they move).
+
 Roll coordinators to a consistent view and compare the same trace lookups and aggregates through each endpoint. Check write-read behavior for keys on both sides of the moved boundary.
 
 ## Rollback {#rollback}

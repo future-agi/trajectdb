@@ -21711,7 +21711,17 @@ pub(crate) fn edge_merkle_node_key(node_hash: Hash256) -> Hash256 {
 fn edge_server_dag_key(node_hash: Hash256, pii_enabled: bool) -> Hash256 {
     let mut input = [0u8; 33];
     input[..32].copy_from_slice(&node_hash.0);
-    input[32] = u8::from(pii_enabled);
+    // Encode the active masking rules in the final byte: 0 = no masking, 1 = legacy (v1.13.2)
+    // masking at Multi-Raft levels 1-2, 2 = level-3+ / single-node masking. Keeps v1.13.2 keys
+    // identical below level 3 while preventing a level-3 replica from reusing a level-2 link
+    // whose stored node was masked under the older rules.
+    input[32] = if !pii_enabled {
+        0
+    } else if crate::cluster::apply_level::legacy_chat_input_active() {
+        1
+    } else {
+        2
+    };
     Hash256(crate::crypto::blake3::hmac_sha256(
         EDGE_SERVER_DAG_KEY_PREFIX,
         &input,
@@ -37273,6 +37283,135 @@ mod route_fence_http_tests {
 
         drop(stateless_db);
         drop(local_db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_edge_sync_sdag_link_separates_legacy_and_level3_pii_rules() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_OPENAI_CHAT_INPUT};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_edge_sync_sdag_pii_lvl_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let open_pii_db = |name: &str| {
+            let mut cfg = DbConfig::new(dir.join(name));
+            cfg.enable_pii_redaction = true;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+        let db_upgraded = open_pii_db("with_l2_link");
+        let db_fresh = open_pii_db("without_l2_link");
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let turn1_text = format!(r#"{{"note":"line\n{api_key}"}}"#);
+        let turn1_bytes = turn1_text.as_bytes();
+        let turn1_blob = Hash256(crate::crypto::blake3::hash(turn1_bytes));
+        let turn1_node = Hash256(crate::edge::compute_merkle_node_hash(
+            None,
+            "user",
+            turn1_bytes,
+        ));
+        let turn1_b64 = base64::base64_encode(turn1_bytes);
+
+        let turn2_text = "follow-up question";
+        let turn2_bytes = turn2_text.as_bytes();
+        let turn2_blob = Hash256(crate::crypto::blake3::hash(turn2_bytes));
+        let turn2_node = Hash256(crate::edge::compute_merkle_node_hash(
+            Some(turn1_node.0),
+            "assistant",
+            turn2_bytes,
+        ));
+        let turn2_b64 = base64::base64_encode(turn2_bytes);
+
+        let push_body_t1 = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{}","data_b64":"{turn1_b64}"}}],"merkle_nodes":[{{"hash":"{}","role":"user","content_blob":"{}"}}],"spans":[{{"trace_id":"aaaa0000000000000000000000000001","span_id":"aaaa000000000001","name":"edge-l2","start_ns":1700000000000000000,"end_ns":1700000000100000000,"prompt_head_hash":"{}"}}]}}"#,
+            turn1_blob.to_hex(),
+            turn1_node.to_hex(),
+            turn1_blob.to_hex(),
+            turn1_node.to_hex(),
+        );
+        let push_body_chain = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{}","data_b64":"{turn1_b64}"}},{{"hash":"{}","data_b64":"{turn2_b64}"}}],"merkle_nodes":[{{"hash":"{}","role":"user","content_blob":"{}"}},{{"hash":"{}","parent":"{}","role":"assistant","content_blob":"{}"}}],"spans":[{{"trace_id":"aaaa0000000000000000000000000002","span_id":"aaaa000000000002","name":"edge-l3","start_ns":1700000001000000000,"end_ns":1700000001100000000,"prompt_head_hash":"{}"}}]}}"#,
+            turn1_blob.to_hex(),
+            turn2_blob.to_hex(),
+            turn1_node.to_hex(),
+            turn1_blob.to_hex(),
+            turn2_node.to_hex(),
+            turn1_node.to_hex(),
+            turn2_blob.to_hex(),
+            turn2_node.to_hex(),
+        );
+
+        // 1. At apply level 2, push turn 1 onto `db_upgraded` -> persists a level-2 `TEDG-SDAG\0`
+        //    link (key byte 1) pointing to the legacy-masked node (where `\n<api_key>` was untouched).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 10, || {
+            let _l2 = ApplyLevelScope::enter(2);
+            let resp = handle_request(
+                &db_upgraded,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/edge/sync".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: push_body_t1.as_bytes().to_vec(),
+                },
+            );
+            assert_eq!(
+                resp.status,
+                200,
+                "level-2 edge push failed: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        });
+
+        // 2. Advance to apply level 3 and push the full 2-turn chain to BOTH `db_upgraded` (which
+        //    holds the old level-2 link) and `db_fresh` (no link, like a snapshot-installed replica).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_OPENAI_CHAT_INPUT);
+            for (label, db) in [("upgraded", &db_upgraded), ("fresh", &db_fresh)] {
+                let resp = handle_request(
+                    db,
+                    &HttpRequest {
+                        method: "POST".into(),
+                        path: "/api/v1/edge/sync".into(),
+                        query: String::new(),
+                        headers: HashMap::new(),
+                        body: push_body_chain.as_bytes().to_vec(),
+                    },
+                );
+                assert_eq!(
+                    resp.status,
+                    200,
+                    "level-3 edge push on {label} failed: {}",
+                    String::from_utf8_lossy(&resp.body)
+                );
+            }
+        });
+
+        let tid2 = TraceId::parse_flexible("aaaa0000000000000000000000000002").unwrap();
+        let sp_up = &db_upgraded.get_trace_spans_hydrated(&tid2).unwrap()[0];
+        let sp_fr = &db_fresh.get_trace_spans_hydrated(&tid2).unwrap()[0];
+
+        assert_eq!(
+            sp_up.context_dag_head, sp_fr.context_dag_head,
+            "upgraded replica with level-2 link and fresh replica without link must compute identical context_dag_head at level 3"
+        );
+        for (label, sp) in [("upgraded", sp_up), ("fresh", sp_fr)] {
+            assert_eq!(sp.input_messages.len(), 2, "{label} message count");
+            let c0 = &sp.input_messages[0].content;
+            assert!(
+                !c0.contains(api_key) && c0.contains("[REDACTED_API_KEY]"),
+                "{label} must mask key behind literal \\\\n at level 3: {c0}"
+            );
+        }
+
+        drop((db_upgraded, db_fresh));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
