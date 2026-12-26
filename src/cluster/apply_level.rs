@@ -905,6 +905,12 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// 2), replicated apply keeps the v1.13.2 predicate pushdown behaviour.
 pub const LEVEL_SELECT_ALIAS_PRED_PUSHDOWN: u32 = 3;
 
+/// First level at which Multi-Raft apply commits an in-batch span delete before applying a later
+/// partial span for the same key in the same LWW batch so previously stored fields are not merged
+/// back across the delete. Below this level (levels 1 and 2), replicated apply keeps the v1.13.2
+/// single-pass batch fold (snapshot installs always apply the delete first).
+pub const LEVEL_SPAN_DELETE_BEFORE_PART: u32 = 3;
+
 /// First level at which Multi-Raft apply preserves `LIKE`, `ILIKE`, `NOT LIKE`, `NOT ILIKE`,
 /// `~`, `~*`, `!~`, and `!~*` operators in `expr_to_sql` (used for stored view and column default
 /// definitions). Below this level (levels 1 and 2), replicated apply renders those operators as

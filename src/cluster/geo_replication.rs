@@ -8902,6 +8902,7 @@ impl WanReplicationStream {
         let mut spans_to_ingest: Vec<Span> = Vec::new();
         let mut span_wan_tenants: Vec<String> = Vec::new();
         let mut proven_winners: HashSet<SpanLwwKey> = HashSet::new();
+        let mut seen_span_keys: HashSet<SpanLwwKey> = HashSet::new();
         let mut span_conflict_keys: Vec<(SpanLwwKey, ConflictKey)> = Vec::new();
         let mut applied_records = 0u64;
         let mut conflicts_resolved = 0u64;
@@ -8937,7 +8938,11 @@ impl WanReplicationStream {
                     )?;
                     if let Some(sp) = sp_opt {
                         let lww_key = sp.lww_key();
-                        if was_proven_winner {
+                        // Only treat a span as a proven winner when its first kept record in the
+                        // frame beat an existing conflict-table entry; a later record in the same
+                        // frame beating an earlier record from the same frame must not override a
+                        // newer local row after restart.
+                        if seen_span_keys.insert(lww_key.clone()) && was_proven_winner {
                             proven_winners.insert(lww_key.clone());
                         }
                         span_conflict_keys.push((lww_key, rec.conflict_key()));
@@ -14111,5 +14116,104 @@ mod tests {
         drop(db_b);
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn fresh_stream_delete_and_part_frame_does_not_override_newer_local_row() {
+        let dir = tra85_dir("fresh_stream_del_part_newer_local");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let now_ns = now_unix_nanos();
+        let future_ver = now_ns.saturating_add(60_000_000_000);
+
+        let local_row = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","output":"local_keep","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{future_ver}}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        db.ingest_spans_lww(vec![local_row]).unwrap();
+
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let stream = WanReplicationStream::new(
+            Arc::clone(&db),
+            tra85_registry(&us, &eu),
+            WanStreamConfig::new(us.clone()),
+        )
+        .unwrap();
+
+        let d = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2,"is_deleted":true}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let p = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","attributes":{{"tenant_id":"tra85-tenant"}},"_version":3,"is_deleted":false}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let rec_d = peer_upsert(&eu, 1, now_ns, d);
+        let rec_p = peer_upsert(&eu, 2, now_ns.saturating_add(1_000), p.clone());
+        let wire = peer_frame(&eu, &us, 1, &[rec_d, rec_p]);
+        stream.apply_incoming_frame(&wire, true).unwrap();
+
+        let res = db
+            .query(&format!(
+                "SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid}'"
+            ))
+            .unwrap();
+        assert_eq!(res.rows.len(), 1, "newer local row must remain present");
+        assert_eq!(res.rows[0][0].as_str(), Some("chat"));
+        assert_eq!(res.rows[0][1].as_str(), Some("alice"));
+        assert_eq!(res.rows[0][2].as_str(), Some("local_keep"));
+
+        // Also verify a fresh stream receiving SpanDelete + partial SpanUpsert in one frame.
+        let stream2 = WanReplicationStream::new(
+            Arc::clone(&db),
+            tra85_registry(&us, &eu),
+            WanStreamConfig::new(us.clone()),
+        )
+        .unwrap();
+        let rec_span_del = WanWalRecord {
+            lsn: 1,
+            tenant_id: "tra85-tenant".into(),
+            stamp: LwwStamp {
+                hlc_ts_ns: now_ns,
+                hlc_logical: 0,
+                region_id: eu.clone(),
+                lsn: 1,
+                is_deleted: true,
+            },
+            vector_clock: RegionVectorClock::new(),
+            op: WanRecordOp::SpanDelete {
+                trace_id: TraceId::parse_flexible(tid).unwrap(),
+                span_id: SpanId::parse_flexible(sid).unwrap(),
+            },
+        };
+        let rec_p2 = peer_upsert(&eu, 2, now_ns.saturating_add(1_000), p);
+        let wire2 = peer_frame(&eu, &us, 1, &[rec_span_del, rec_p2]);
+        stream2.apply_incoming_frame(&wire2, true).unwrap();
+
+        let res2 = db
+            .query(&format!(
+                "SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid}'"
+            ))
+            .unwrap();
+        assert_eq!(res2.rows.len(), 1, "newer local row must remain present after SpanDelete frame");
+        assert_eq!(res2.rows[0][0].as_str(), Some("chat"));
+        assert_eq!(res2.rows[0][1].as_str(), Some("alice"));
+        assert_eq!(res2.rows[0][2].as_str(), Some("local_keep"));
+        drop(stream2);
+
+        drop(stream);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

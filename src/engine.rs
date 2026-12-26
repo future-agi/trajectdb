@@ -41727,10 +41727,14 @@ impl TrajectDb {
         // Highest `_version`/`_peerdb_version` wins; at equal version a delete tombstone dominates live,
         // and later live beats earlier live, with omitted fields on partial updates inherited in
         // strictly descending version order.
+        let split_delete_before_part = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_SPAN_DELETE_BEFORE_PART,
+        ) || in_snapshot_install();
         let mut always_insert: Vec<Span> = Vec::new();
         let mut batch_mergers: HashMap<SpanLwwKey, (usize, crate::model::span::SpanLwwMerger)> =
             HashMap::with_capacity(spans.len());
         let mut batch_key_order: Vec<SpanLwwKey> = Vec::with_capacity(spans.len());
+        let mut batch_highest_deletes: HashMap<SpanLwwKey, (u64, usize, Span)> = HashMap::new();
 
         for (batch_idx, mut sp) in spans.into_iter().enumerate() {
             sp.replaced_eqver_ambiguous_cost = false;
@@ -41743,6 +41747,14 @@ impl TrajectDb {
                 continue;
             }
             let key = sp.lww_key();
+            if del && split_delete_before_part {
+                let replace = batch_highest_deletes
+                    .get(&key)
+                    .is_none_or(|(prev_ver, prev_idx, _)| (ver, batch_idx) > (*prev_ver, *prev_idx));
+                if replace {
+                    batch_highest_deletes.insert(key.clone(), (ver, batch_idx, sp.clone()));
+                }
+            }
             let rank = (2u128 << 96) | (batch_idx as u128);
             match batch_mergers.get_mut(&key) {
                 Some((_, merger)) => {
@@ -41763,16 +41775,39 @@ impl TrajectDb {
         let mut batch_winners: HashMap<SpanLwwKey, (u64, bool, usize)> =
             HashMap::with_capacity(batch_key_order.len());
         let mut batch_partial_keys: HashSet<SpanLwwKey> = HashSet::new();
+        let mut pre_delete_spans: Vec<Span> = Vec::new();
+        let mut pre_delete_wan_tenants: Vec<String> = Vec::new();
         for key in batch_key_order {
             if let Some((slot, merger)) = batch_mergers.remove(&key) {
                 let (ver, del, _, sp) = merger.finalize();
                 if !del && sp.has_incomplete_partial_mask() {
                     batch_partial_keys.insert(key.clone());
+                    if let Some((_, del_idx, del_sp)) = batch_highest_deletes.remove(&key) {
+                        pre_delete_spans.push(del_sp);
+                        if let Some(wt) = wan_tenants {
+                            pre_delete_wan_tenants
+                                .push(wt.get(del_idx).cloned().unwrap_or_default());
+                        }
+                    }
                 }
                 batch_order[slot] = Some(sp);
                 batch_winners.insert(key, (ver, del, slot));
             }
         }
+
+        let pre_delete_outcome = if !pre_delete_spans.is_empty() {
+            Some(self.ingest_spans_lww_with_guard(
+                _guard,
+                pre_delete_spans,
+                write_rls_policies,
+                source,
+                wan_proven_winners,
+                wan_tenants.map(|_| pre_delete_wan_tenants.as_slice()),
+                allow_equal_version_replace,
+            )?)
+        } else {
+            None
+        };
 
         if batch_winners.is_empty() {
             if always_insert.is_empty() {
@@ -42077,7 +42112,8 @@ impl TrajectDb {
                 applied_versions,
                 rollup_checkpoint,
                 late_publish,
-            });
+            }
+            .prepend_earlier(pre_delete_outcome));
         }
 
         struct ExistingSpanState {
@@ -43368,7 +43404,8 @@ impl TrajectDb {
             applied_versions,
             rollup_checkpoint: None,
             late_publish: false,
-        })
+        }
+        .prepend_earlier(pre_delete_outcome))
     }
 
     /// Feed winning LWW tombstones that storage now honours to incremental span MVs and
@@ -67106,6 +67143,22 @@ impl LwwIngestOutcome {
             rollup_checkpoint: None,
             late_publish: false,
         }
+    }
+
+    fn prepend_earlier(self, earlier: Option<Self>) -> Self {
+        let Some(mut prev) = earlier else {
+            return self;
+        };
+        prev.live_ids.extend(self.live_ids);
+        prev.applied_tombstones = prev.applied_tombstones.saturating_add(self.applied_tombstones);
+        prev.applied_versions.extend(self.applied_versions);
+        prev.rollup_checkpoint = match (prev.rollup_checkpoint, self.rollup_checkpoint) {
+            (Some(a), Some(b)) => Some(a && b),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        prev.late_publish |= self.late_publish;
+        prev
     }
 
     pub(crate) fn finish_stateless_rollup_publish(&self, db: &TrajectDb) {

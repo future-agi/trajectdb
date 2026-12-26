@@ -2118,3 +2118,67 @@ fn test_wan_erasure_replicates_and_scrubs_offline_queue() {
     drop(restarted);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_wan_delete_user_and_part_in_one_sync_keeps_deleted_fields_empty() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::{DbConfig, Span, TrajectDb};
+
+    let dir = make_temp_dir("wan_del_user_and_part");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        _eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid = "00f067aa0ba902b7";
+    let q = format!("SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid}'");
+
+    let v = Span::from_json(
+        &trajectdb::codec::json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","attributes":{{"tenant_id":"global-saas"}},"_version":1}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    us_db.ingest_spans_lww(vec![v]).unwrap();
+    us_mesh.sync_peer(&eu).expect("sync V to region B");
+
+    let before_b = eu_db.query(&q).unwrap();
+    assert_eq!(before_b.rows.len(), 1, "V must be visible in region B");
+    assert_eq!(before_b.rows[0][0].as_str(), Some("chat"));
+    assert_eq!(before_b.rows[0][1].as_str(), Some("alice"));
+
+    us_db.query("DELETE USER 'alice'").unwrap();
+    let p = Span::from_json(
+        &trajectdb::codec::json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","attributes":{{"tenant_id":"global-saas"}},"_version":3,"is_deleted":false}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    us_db.ingest_spans_lww(vec![p]).unwrap();
+
+    us_mesh
+        .sync_peer(&eu)
+        .expect("sync DELETE USER and part in one pass");
+
+    for (region, db) in [("us-east-1", &us_db), ("eu-west-1", &eu_db)] {
+        let res = db.query(&q).unwrap();
+        assert_eq!(res.rows.len(), 1, "{region}: expected 1 row, got {:?}", res.rows);
+        assert_eq!(res.rows[0][0].as_str(), Some(""), "{region}: name");
+        assert_eq!(res.rows[0][1].as_str(), Some(""), "{region}: user_id");
+        assert_eq!(res.rows[0][2].as_str(), Some("4"), "{region}: output_text");
+    }
+
+    drop(_eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}

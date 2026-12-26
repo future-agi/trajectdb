@@ -101201,4 +101201,222 @@ mod routed_replication_tests {
         drop(follower_db);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn apply_entry_delete_and_part_in_one_batch_respects_apply_level_and_replay() -> Result<()> {
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let parse_sp = |raw: &str| {
+            Span::from_json(&json::parse(raw).expect("valid span json")).expect("Span::from_json")
+        };
+        let v = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","_version":1}}"#
+        ));
+        let d = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"","_version":2,"is_deleted":true}}"#
+        ));
+        let p = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","_version":3,"is_deleted":false}}"#
+        ));
+        let q = format!("SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid}'");
+
+        for level in [1u32, 2u32, 3u32] {
+            for delete_first in [true, false] {
+                let dir = temp_dir(&format!("del_part_apply_l{level}_{delete_first}"));
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+                let cfg = ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dir.join("raft"),
+                    Arc::clone(&db),
+                );
+                let group = ShardRaftGroup::open(cfg)?;
+
+                let v_entry = RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::IngestSpanBatch {
+                        fencing_term: 1,
+                        spans_json: JsonValue::Array(vec![v.to_internal_json()])
+                            .to_canonical_string(),
+                        omitted_start_hints: Vec::new(),
+                    }
+                    .to_log_bytes_issued(level, None, LogEnvelopeFlags::default()),
+                };
+                group.apply_single_entry(&v_entry, true)?;
+
+                let batch_arr = if delete_first {
+                    vec![d.to_internal_json(), p.to_internal_json()]
+                } else {
+                    vec![p.to_internal_json(), d.to_internal_json()]
+                };
+                let dp_entry = RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::IngestSpanBatch {
+                        fencing_term: 1,
+                        spans_json: JsonValue::Array(batch_arr).to_canonical_string(),
+                        omitted_start_hints: Vec::new(),
+                    }
+                    .to_log_bytes_issued(level, None, LogEnvelopeFlags::default()),
+                };
+
+                let expected = if level >= 3 {
+                    ("", "", "4")
+                } else {
+                    ("chat", "alice", "4")
+                };
+                for pass in [1u32, 2u32] {
+                    group.apply_single_entry(&dp_entry, true)?;
+                    let res = db.query(&q)?;
+                    assert_eq!(
+                        res.rows.len(),
+                        1,
+                        "level={level} df={delete_first} pass={pass}: expected 1 row"
+                    );
+                    assert_eq!(
+                        res.rows[0][0].as_str(),
+                        Some(expected.0),
+                        "level={level} df={delete_first} pass={pass}: name"
+                    );
+                    assert_eq!(
+                        res.rows[0][1].as_str(),
+                        Some(expected.1),
+                        "level={level} df={delete_first} pass={pass}: user_id"
+                    );
+                    assert_eq!(
+                        res.rows[0][2].as_str(),
+                        Some(expected.2),
+                        "level={level} df={delete_first} pass={pass}: output_text"
+                    );
+                }
+
+                drop(group);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_install_delete_and_part_after_earlier_piece_keeps_deleted_fields_empty()
+    -> Result<()> {
+        use crate::cluster::apply_level::APPLY_LEVEL_MIN;
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let parse_sp = |raw: &str| {
+            Span::from_json(&json::parse(raw).expect("valid span json")).expect("Span::from_json")
+        };
+        let v = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","_version":1}}"#
+        ));
+        let d = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"","_version":2,"is_deleted":true}}"#
+        ));
+        let p = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","_version":3,"is_deleted":false}}"#
+        ));
+        let q = format!("SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid}'");
+
+        for snap_level in [2u32, 3u32] {
+            for pre_seed_reconcile in [false, true] {
+                for delete_first in [true, false] {
+                let dir = temp_dir(&format!(
+                    "snap_del_part_l{snap_level}_rec{pre_seed_reconcile}_df{delete_first}"
+                ));
+                let db_dir = dir.join("db");
+                let raft_dir = dir.join("raft");
+                let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+                if pre_seed_reconcile {
+                    let unrelated = parse_sp(
+                        r#"{"trace_id":"11111111111111111111111111111111","span_id":"2222222222222222","name":"stale","user_id":"bob","_version":1}"#,
+                    );
+                    db.ingest_spans_lww(vec![unrelated])?;
+                }
+                persist_apply_level(&raft_dir, APPLY_LEVEL_MIN)?;
+                let cfg = ShardRaftConfig::new(
+                    9,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    raft_dir.clone(),
+                    Arc::clone(&db),
+                );
+                let follower = ShardRaftGroup::open(cfg)?;
+
+                let chunk0_data = format!(
+                    r#"{{"format":"{SNAPSHOT_STREAM_CHUNK_TAG}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"apply_level":{snap_level},"shard_id":9,"chunk_seq":0,"total_chunks":2,"applied_index":5,"fencing_term":2,"fencing_leader_id":1,"spans":[{}]}}"#,
+                    v.to_internal_json().to_canonical_string()
+                )
+                .into_bytes();
+                let (c1_a, c1_b) = if delete_first {
+                    (
+                        d.to_internal_json().to_canonical_string(),
+                        p.to_internal_json().to_canonical_string(),
+                    )
+                } else {
+                    (
+                        p.to_internal_json().to_canonical_string(),
+                        d.to_internal_json().to_canonical_string(),
+                    )
+                };
+                let chunk1_data = format!(
+                    r#"{{"format":"{SNAPSHOT_STREAM_CHUNK_TAG}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"apply_level":{snap_level},"shard_id":9,"chunk_seq":1,"total_chunks":2,"applied_index":5,"fencing_term":2,"fencing_leader_id":1,"spans":[{c1_a},{c1_b}]}}"#
+                )
+                .into_bytes();
+
+                let req0 = InstallSnapshotReq {
+                    term: 2,
+                    leader_id: 1,
+                    last_included_index: 5,
+                    last_included_term: 2,
+                    data: chunk0_data,
+                };
+                let resp0 = follower.handle_install_snapshot_chunk(&req0, 0, 2, false)?;
+                assert!(resp0.success, "snap_level={snap_level}: chunk 0 must succeed");
+
+                let req1 = InstallSnapshotReq {
+                    term: 2,
+                    leader_id: 1,
+                    last_included_index: 5,
+                    last_included_term: 2,
+                    data: chunk1_data,
+                };
+                let resp1 = follower.handle_install_snapshot_chunk(&req1, 1, 2, true)?;
+                assert!(resp1.success, "snap_level={snap_level}: chunk 1 must succeed");
+
+                let res = db.query(&q)?;
+                assert_eq!(
+                    res.rows.len(),
+                    1,
+                    "snap_level={snap_level} reconcile={pre_seed_reconcile}: expected 1 row"
+                );
+                assert_eq!(
+                    res.rows[0][0].as_str(),
+                    Some(""),
+                    "snap_level={snap_level} reconcile={pre_seed_reconcile}: name"
+                );
+                assert_eq!(
+                    res.rows[0][1].as_str(),
+                    Some(""),
+                    "snap_level={snap_level} reconcile={pre_seed_reconcile}: user_id"
+                );
+                assert_eq!(
+                    res.rows[0][2].as_str(),
+                    Some("4"),
+                    "snap_level={snap_level} reconcile={pre_seed_reconcile}: output_text"
+                );
+
+                drop(follower);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        Ok(())
+    }
 }
