@@ -2569,6 +2569,45 @@ impl CoordinatorState {
         Ok(())
     }
 
+    /// When the caller's coordinator API key policy is non-admin and carries `tenant_scopes`,
+    /// reject an explicit branch tenant that is outside the policy's allowed tenant values.
+    /// Requests without an explicit branch tenant keep existing behavior.
+    fn enforce_branch_tenant_write_policy(
+        &self,
+        req: &HttpRequest,
+        branch_tenant: Option<&str>,
+    ) -> std::result::Result<(), (u16, String)> {
+        let Some(tenant) = branch_tenant else {
+            return Ok(());
+        };
+        let Some(policy) = self.resolve_caller_policy(req)? else {
+            return Ok(());
+        };
+        if !policy.can_write {
+            return Err((
+                403,
+                format!("forbidden: role '{}' lacks write privileges", policy.role),
+            ));
+        }
+        if policy.is_admin || policy.tenant_scopes.is_empty() {
+            return Ok(());
+        }
+        let allowed = policy
+            .tenant_scopes
+            .values()
+            .any(|vals| vals.iter().any(|v| v == tenant));
+        if !allowed {
+            return Err((
+                403,
+                format!(
+                    "forbidden: cross-tenant branch write rejected (tenant='{tenant}' not permitted for role '{}')",
+                    policy.role
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Enforce `can_write` + tenant write-scope isolation on a batch of eval score rows BEFORE
     /// routing to Multi-Raft quorum or shards!
     ///
@@ -11052,11 +11091,16 @@ fn extract_span_branch_target(req: &HttpRequest, body_val: Option<&JsonValue>) -
         .filter(|s| !s.is_empty() && s != crate::storage::branching::MAIN_BRANCH)
 }
 
-/// Extract the branch tenant for a branch-targeted span or OTLP write matching shard server rules:
-/// from a wrapper object `{"spans":[...],"tenant":...}` (or `"tenant_id"`), else from the query
-/// string (`tenant` or `tenant_id`). Never reads `tenant_id` from a lone span object (where it is
-/// an ordinary span attribute); OTLP calls pass `body_val = None` so only the query string is used.
-fn extract_span_branch_tenant(req: &HttpRequest, body_val: Option<&JsonValue>) -> Option<String> {
+/// Extract and validate the branch tenant for a branch-targeted span or OTLP write: from a wrapper
+/// object `{"spans":[...],"tenant":...}` (or `"tenant_id"`), else from the query string (`tenant`
+/// or `tenant_id`). Never reads `tenant` or `tenant_id` from a lone span object (where `tenant_id`
+/// is an ordinary span attribute); OTLP calls pass `body_val = None` so only the query string is
+/// used. Returns HTTP 400 when a query-string `tenant`/`tenant_id` is empty or exceeds 256 bytes,
+/// matching single-server validation.
+fn extract_span_branch_tenant(
+    req: &HttpRequest,
+    body_val: Option<&JsonValue>,
+) -> std::result::Result<Option<String>, (u16, String)> {
     let from_wrapper = body_val.and_then(|v| {
         v.get("spans").and_then(JsonValue::as_array)?;
         let raw = v.get("tenant").or_else(|| v.get("tenant_id"))?;
@@ -11066,13 +11110,22 @@ fn extract_span_branch_tenant(req: &HttpRequest, body_val: Option<&JsonValue>) -
         }
         Some(trimmed.to_string())
     });
-    from_wrapper
-        .or_else(|| {
-            parse_query_param(&req.query, "tenant")
-                .or_else(|| parse_query_param(&req.query, "tenant_id"))
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    if let Some(tenant) = from_wrapper {
+        return Ok(Some(tenant));
+    }
+    let Some(raw_q) = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"))
+    else {
+        return Ok(None);
+    };
+    let trimmed = raw_q.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err((
+            400,
+            "tenant_id must be a non-empty string <= 256 bytes".into(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 /// Build the shard `/api/v1/spans/batch` target path for forwarded span/OTLP writes and retries,
@@ -11138,9 +11191,9 @@ fn route_span_write(
     };
 
     let branch_target = extract_span_branch_target(req, Some(&val));
-    let branch_tenant = branch_target
+    let branch_tenant_res = branch_target
         .as_ref()
-        .and_then(|_| extract_span_branch_tenant(req, Some(&val)));
+        .map(|_| extract_span_branch_tenant(req, Some(&val)));
     let span_fwd_hdrs = with_optional_branch_header(fwd_hdrs, branch_target.as_deref());
     let mut spans: Vec<JsonValue> = if let Some(arr) = val.as_array() {
         arr.to_vec()
@@ -11195,6 +11248,16 @@ fn route_span_write(
             return HttpResponse::error_json(400, &e.to_string());
         }
         spans = parsed_spans.iter().map(|sp| sp.to_internal_json()).collect();
+    }
+    let branch_tenant = match branch_tenant_res {
+        Some(Ok(t)) => t,
+        Some(Err((code, msg))) => return HttpResponse::error_json(code, &msg),
+        None => None,
+    };
+    if let Err((code, msg)) =
+        state.enforce_branch_tenant_write_policy(req, branch_tenant.as_deref())
+    {
+        return HttpResponse::error_json(code, &msg);
     }
     let allow_direct_multiraft = branch_target.is_none()
         && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
@@ -28092,9 +28155,19 @@ fn route_otlp_write(
         return HttpResponse::error_json(code, &msg);
     }
     let otlp_branch_target = extract_span_branch_target(req, None);
-    let otlp_branch_tenant = otlp_branch_target
-        .as_ref()
-        .and_then(|_| extract_span_branch_tenant(req, None));
+    let otlp_branch_tenant = if otlp_branch_target.is_some() {
+        match extract_span_branch_tenant(req, None) {
+            Ok(t) => t,
+            Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+        }
+    } else {
+        None
+    };
+    if let Err((code, msg)) =
+        state.enforce_branch_tenant_write_policy(req, otlp_branch_tenant.as_deref())
+    {
+        return HttpResponse::error_json(code, &msg);
+    }
     let otlp_branch_tenant_ref = otlp_branch_tenant.as_deref();
     let otlp_fwd_hdrs = with_optional_branch_header(fwd_hdrs, otlp_branch_target.as_deref());
     let otlp_fwd_hdrs_ref = otlp_fwd_hdrs.as_slice();
@@ -58781,40 +58854,83 @@ mod route_fence_cutover_tests {
         };
         let wrapper_acme = json::parse(r#"{"spans":[{"trace_id":"aa"}],"tenant":"acme"}"#).unwrap();
         assert_eq!(
-            extract_span_branch_tenant(&mk_req(""), Some(&wrapper_acme)).as_deref(),
+            extract_span_branch_tenant(&mk_req(""), Some(&wrapper_acme))
+                .unwrap()
+                .as_deref(),
             Some("acme")
         );
         let wrapper_tid =
             json::parse(r#"{"spans":[{"trace_id":"aa"}],"tenant_id":"acme_tid"}"#).unwrap();
         assert_eq!(
-            extract_span_branch_tenant(&mk_req(""), Some(&wrapper_tid)).as_deref(),
+            extract_span_branch_tenant(&mk_req(""), Some(&wrapper_tid))
+                .unwrap()
+                .as_deref(),
             Some("acme_tid")
         );
-        // Wrapper takes precedence over query.
+        // Wrapper takes precedence over query (even an empty query tenant).
         assert_eq!(
-            extract_span_branch_tenant(&mk_req("tenant=from_query"), Some(&wrapper_acme)).as_deref(),
+            extract_span_branch_tenant(&mk_req("tenant=from_query"), Some(&wrapper_acme))
+                .unwrap()
+                .as_deref(),
+            Some("acme")
+        );
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant="), Some(&wrapper_acme))
+                .unwrap()
+                .as_deref(),
             Some("acme")
         );
         // Empty wrapper tenant falls back to query.
         let wrapper_blank = json::parse(r#"{"spans":[{"trace_id":"aa"}],"tenant":"   "}"#).unwrap();
         assert_eq!(
-            extract_span_branch_tenant(&mk_req("tenant=a%26b%25"), Some(&wrapper_blank)).as_deref(),
+            extract_span_branch_tenant(&mk_req("tenant=a%26b%25"), Some(&wrapper_blank))
+                .unwrap()
+                .as_deref(),
             Some("a&b%")
         );
+        // Empty, whitespace-only, or oversized query tenant returns 400 matching single server.
+        for bad_q in ["tenant=", "tenant=%20", "tenant_id=", "tenant_id=%20%09"] {
+            let err = extract_span_branch_tenant(&mk_req(bad_q), Some(&wrapper_blank))
+                .expect_err(&format!("expected 400 for query '{bad_q}'"));
+            assert_eq!(err.0, 400, "query '{bad_q}' must return 400");
+            assert!(
+                err.1.contains("tenant_id must be a non-empty string"),
+                "query '{bad_q}' unexpected msg: {}",
+                err.1
+            );
+            let otlp_err = extract_span_branch_tenant(&mk_req(bad_q), None)
+                .expect_err(&format!("expected OTLP 400 for query '{bad_q}'"));
+            assert_eq!(otlp_err.0, 400);
+            assert!(otlp_err.1.contains("tenant_id must be a non-empty string"));
+        }
+        let oversized = format!("tenant={}", "a".repeat(257));
+        let err_oversized = extract_span_branch_tenant(&mk_req(&oversized), None)
+            .expect_err("oversized query tenant must return 400");
+        assert_eq!(err_oversized.0, 400);
+        assert!(err_oversized.1.contains("tenant_id must be a non-empty string"));
         // Lone span `tenant_id` is an ordinary span attribute, never a branch tenant.
         let lone_span = json::parse(r#"{"trace_id":"aa","span_id":"bb","tenant_id":"acme"}"#).unwrap();
-        assert_eq!(extract_span_branch_tenant(&mk_req(""), Some(&lone_span)), None);
         assert_eq!(
-            extract_span_branch_tenant(&mk_req("tenant=a%26b%25"), Some(&lone_span)).as_deref(),
+            extract_span_branch_tenant(&mk_req(""), Some(&lone_span)).unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant=a%26b%25"), Some(&lone_span))
+                .unwrap()
+                .as_deref(),
             Some("a&b%")
         );
         assert_eq!(
-            extract_span_branch_tenant(&mk_req("tenant_id=acme_q"), Some(&lone_span)).as_deref(),
+            extract_span_branch_tenant(&mk_req("tenant_id=acme_q"), Some(&lone_span))
+                .unwrap()
+                .as_deref(),
             Some("acme_q")
         );
         // OTLP inspects only the query string.
         assert_eq!(
-            extract_span_branch_tenant(&mk_req("tenant=a%26b%25"), None).as_deref(),
+            extract_span_branch_tenant(&mk_req("tenant=a%26b%25"), None)
+                .unwrap()
+                .as_deref(),
             Some("a&b%")
         );
         assert_eq!(

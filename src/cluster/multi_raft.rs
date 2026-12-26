@@ -17365,7 +17365,8 @@ impl ShardRaftGroup {
                                                     geo_trace_ids.insert(sc.trace_id);
                                                 }
                                                 let mut m = BTreeMap::new();
-                                                m.insert("score".into(), sc.to_json());
+                                                // Lossless rationale so replicas keep the score's tenant scope/key.
+                                                m.insert("score".into(), sc.to_replication_json());
                                                 m.insert(
                                                     "is_deleted".into(),
                                                     JsonValue::Bool(is_del),

@@ -5696,6 +5696,190 @@ fn test_coordinator_branch_span_and_otlp_tenant_routing_all_levels() {
             );
         }
 
+        // 3b. Leader pre-check refusals through coordinator (REST query, wrapper, and OTLP):
+        // missing branch for tenant (`?tenant=ghost` on untenanted `plain_only`) returns 404,
+        // and a role with a row policy for `beta` sending `?tenant=acme` returns 403. Neither
+        // appends to the Raft log and no replica halts.
+        for ddl in [
+            "CREATE ROLE r_beta WRITE API_KEY 'k_beta'",
+            "GRANT ALL ON spans TO r_beta",
+            "CREATE POLICY p_beta ON spans FOR r_beta USING (project_id = 'beta')",
+        ] {
+            let r = router
+                .propose_ddl_quorum(0, ddl.into(), None, Duration::from_secs(5))
+                .expect("setup r_beta DDL");
+            wait_all_replicas_applied(&nodes, r.index, Duration::from_secs(5));
+        }
+        sync_all("setup r_beta role");
+
+        let leader_log_len = || {
+            let (_, st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+            st.log_len
+        };
+
+        // Missing tenant branch (`?tenant=ghost` on untenanted `plain_only`): 404, log_len unchanged.
+        for (label, path, req_body) in [
+            (
+                "ghost_query",
+                "/api/v1/branches/plain_only/spans?tenant=ghost",
+                format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"ghost_q"}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex(),
+                ),
+            ),
+            (
+                "ghost_wrapper",
+                "/api/v1/branches/plain_only/spans",
+                format!(
+                    r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"ghost_w"}}],"tenant":"ghost"}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex(),
+                ),
+            ),
+            (
+                "ghost_otlp",
+                "/v1/traces?branch=plain_only&tenant=ghost",
+                format!(
+                    r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"ghost_otlp","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000"}}]}}]}}]}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex(),
+                ),
+            ),
+        ] {
+            let log_before = leader_log_len();
+            let (st, body) = coord_http_request(&coord_addr, "POST", path, &hdrs, req_body.as_bytes());
+            assert_eq!(
+                st, 404,
+                "level {target_level} ({label}): missing tenant branch must return 404, got {st}: {body}"
+            );
+            assert_eq!(
+                leader_log_len(),
+                log_before,
+                "level {target_level} ({label}): 404 refusal must not append to Raft log"
+            );
+            sync_all(label);
+        }
+
+        // Role `r_beta` (row policy for `beta`) sending `?tenant=acme`: 403, log_len unchanged.
+        let beta_auth = "Bearer k_beta";
+        let beta_hdrs = [("Authorization", beta_auth)];
+        for (label, path, req_body) in [
+            (
+                "beta_foreign_query",
+                "/api/v1/branches/exp/spans?tenant=acme",
+                format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"beta_q","project_id":"beta"}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex(),
+                ),
+            ),
+            (
+                "beta_foreign_wrapper",
+                "/api/v1/branches/exp/spans",
+                format!(
+                    r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"beta_w","project_id":"beta"}}],"tenant":"acme"}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex(),
+                ),
+            ),
+            (
+                "beta_foreign_otlp",
+                "/v1/traces?branch=exp&tenant=acme",
+                format!(
+                    r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"project_id","value":{{"stringValue":"beta"}}}}]}},"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"beta_otlp","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000"}}]}}]}}]}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex(),
+                ),
+            ),
+        ] {
+            let log_before = leader_log_len();
+            let (st, body) =
+                coord_http_request(&coord_addr, "POST", path, &beta_hdrs, req_body.as_bytes());
+            assert_eq!(
+                st, 403,
+                "level {target_level} ({label}): foreign tenant for r_beta must return 403, got {st}: {body}"
+            );
+            assert_eq!(
+                leader_log_len(),
+                log_before,
+                "level {target_level} ({label}): 403 refusal must not append to Raft log"
+            );
+            sync_all(label);
+        }
+
+        // 3c. Empty `?tenant=` / `?tenant=%20` through coordinator must return 400 matching
+        // single-server validation without appending to Raft or writing to the untenanted branch.
+        for (label, path, req_body) in [
+            (
+                "empty_tenant_query",
+                "/api/v1/branches/plain_only/spans?tenant=",
+                format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"empty_q"}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex(),
+                ),
+            ),
+            (
+                "blank_tenant_query",
+                "/api/v1/branches/plain_only/spans?tenant=%20",
+                format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"blank_q"}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex(),
+                ),
+            ),
+            (
+                "empty_tenant_otlp",
+                "/v1/traces?branch=plain_only&tenant=",
+                format!(
+                    r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"empty_otlp","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000"}}]}}]}}]}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex(),
+                ),
+            ),
+        ] {
+            let log_before = leader_log_len();
+            let (st, body) = coord_http_request(&coord_addr, "POST", path, &hdrs, req_body.as_bytes());
+            assert_eq!(
+                st, 400,
+                "level {target_level} ({label}): empty tenant must return 400, got {st}: {body}"
+            );
+            assert!(
+                body.contains("tenant_id must be a non-empty string"),
+                "level {target_level} ({label}): expected single-server error text, got: {body}"
+            );
+            assert_eq!(
+                leader_log_len(),
+                log_before,
+                "level {target_level} ({label}): 400 refusal must not append to Raft log"
+            );
+            sync_all(label);
+        }
+
+        // Verify refused requests wrote nothing to `plain_only` or `acme`'s `exp`.
+        for (i, db) in dbs.iter().enumerate() {
+            let plain_names: Vec<String> = db
+                .list_branch_spans("plain_only", DEFAULT_TENANT_ID, None)
+                .expect("list plain_only after refusals")
+                .into_iter()
+                .map(|sp| sp.name)
+                .collect();
+            assert_eq!(
+                plain_names,
+                vec!["lone_span_attr_guard".to_string()],
+                "level {target_level} replica {i}: refused writes must not modify plain_only"
+            );
+            let acme_count = db
+                .list_branch_spans("exp", "acme", None)
+                .expect("list acme exp after refusals")
+                .len();
+            assert_eq!(
+                acme_count, 4,
+                "level {target_level} replica {i}: refused writes must not modify acme exp"
+            );
+        }
+
         // 4. Normal span write after all branch cases reaches all 3 servers cleanly.
         let t_ok = TraceId::new_random().to_hex();
         let s_ok = SpanId::new_random().to_hex();
@@ -6001,6 +6185,115 @@ fn test_sql_insert_into_scores_with_current_database_geo_residency_levels_2_and_
             );
         }
 
+        // 4b. SQL score insert carrying BOTH an explicit `project_id` and `comment = currentDatabase()`:
+        // the replicated payload must preserve the `__meta__` suffix (`to_replication_json`) so all
+        // replicas see `project_id = 'acme'` without halting, while a forbidden `project_id` returns
+        // 403 before appending to the Raft log.
+        let allow_proj_sql = format!(
+            "INSERT INTO scores (trace_id, name, value, project_id, comment) VALUES ('{allowed_tid}', 'allow_proj_comment_json', 0.9, 'acme', currentDatabase())"
+        );
+        let allow_proj_body = format!(r#"{{"query":"{allow_proj_sql}"}}"#);
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/query",
+            &hdrs,
+            allow_proj_body.as_bytes(),
+        );
+        assert_eq!(
+            st, 200,
+            "level {target_level}: SQL score insert with project_id+comment (/api/v1/query) must succeed, got {st}: {body}"
+        );
+        sync_all("after allowed project_id+comment /api/v1/query score");
+
+        let allow_proj_ch_sql = format!(
+            "INSERT INTO scores (trace_id, name, value, project_id, comment) VALUES ('{allowed_tid}', 'allow_proj_comment_ch', 0.95, 'acme', currentDatabase())"
+        );
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/",
+            &ch_hdrs,
+            allow_proj_ch_sql.as_bytes(),
+        );
+        assert_eq!(
+            st, 200,
+            "level {target_level}: SQL score insert with project_id+comment (CH HTTP) must succeed, got {st}: {body}"
+        );
+        sync_all("after allowed project_id+comment CH HTTP score");
+
+        let (_, before_fp_st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        let forbid_proj_sql = format!(
+            "INSERT INTO scores (trace_id, name, value, project_id, comment) VALUES ('{allowed_tid}', 'forbid_proj_comment_json', 0.2, 'eu_only', currentDatabase())"
+        );
+        let forbid_proj_body = format!(r#"{{"query":"{forbid_proj_sql}"}}"#);
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/query",
+            &hdrs,
+            forbid_proj_body.as_bytes(),
+        );
+        assert_eq!(
+            st, 403,
+            "level {target_level}: forbidden project_id+comment SQL score (/api/v1/query) must return 403, got {st}: {body}"
+        );
+        let (_, after_fp_st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        assert_eq!(
+            after_fp_st.log_len, before_fp_st.log_len,
+            "level {target_level}: forbidden project_id+comment SQL score (/api/v1/query) must not append to Raft log"
+        );
+        sync_all("after forbidden project_id+comment /api/v1/query score");
+
+        let (_, before_fp_ch_st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        let forbid_proj_ch_sql = format!(
+            "INSERT INTO scores (trace_id, name, value, project_id, comment) VALUES ('{allowed_tid}', 'forbid_proj_comment_ch', 0.2, 'eu_only', currentDatabase())"
+        );
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/",
+            &ch_hdrs,
+            forbid_proj_ch_sql.as_bytes(),
+        );
+        assert_eq!(
+            st, 403,
+            "level {target_level}: forbidden project_id+comment SQL score (CH HTTP) must return 403, got {st}: {body}"
+        );
+        let (_, after_fp_ch_st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        assert_eq!(
+            after_fp_ch_st.log_len, before_fp_ch_st.log_len,
+            "level {target_level}: forbidden project_id+comment SQL score (CH HTTP) must not append to Raft log"
+        );
+        sync_all("after forbidden project_id+comment CH HTTP score");
+
+        for (i, db) in dbs.iter().enumerate() {
+            assert_eq!(
+                query_count_where(
+                    db,
+                    "SELECT count() FROM scores WHERE name = 'allow_proj_comment_json' AND project_id = 'acme'"
+                ),
+                1,
+                "level {target_level} replica {i}: missing allow_proj_comment_json with project_id='acme'"
+            );
+            assert_eq!(
+                query_count_where(
+                    db,
+                    "SELECT count() FROM scores WHERE name = 'allow_proj_comment_ch' AND project_id = 'acme'"
+                ),
+                1,
+                "level {target_level} replica {i}: missing allow_proj_comment_ch with project_id='acme'"
+            );
+            assert_eq!(
+                query_count_where(
+                    db,
+                    "SELECT count() FROM scores WHERE name IN ('forbid_proj_comment_json', 'forbid_proj_comment_ch')"
+                ),
+                0,
+                "level {target_level} replica {i}: forbidden project_id+comment score must not be stored"
+            );
+        }
+
         // 5. Normal allowed span write reaches all 3 servers cleanly after every case.
         let t_ok = TraceId::new_random().to_hex();
         let s_ok = SpanId::new_random().to_hex();
@@ -6040,4 +6333,196 @@ fn test_sql_insert_into_scores_with_current_database_geo_residency_levels_2_and_
     for level in [2u32, 3] {
         run_at_level(level);
     }
+}
+
+
+#[test]
+fn test_coordinator_scoped_key_rejects_foreign_branch_tenant() {
+    use std::collections::BTreeMap;
+    use trajectdb::cluster::coordinator::{
+        spawn_coordinator_with_config, CoordinatorApiKeyPolicy, CoordinatorConfig,
+    };
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::server::http::spawn_server;
+    use trajectdb::storage::branching::DEFAULT_TENANT_ID;
+
+    let dir = make_temp_dir("coord_scoped_key_branch_tenant");
+    let db0 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("shard_0"))).expect("open shard 0"));
+    let db1 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("shard_1"))).expect("open shard 1"));
+    let srv0 = spawn_server((*db0).clone(), "127.0.0.1:0", 2).expect("spawn shard 0");
+    let srv1 = spawn_server((*db1).clone(), "127.0.0.1:0", 2).expect("spawn shard 1");
+
+    // Create branch `exp` for `ta` and `tb` and an untenant'd `plain` branch on both keyless shards.
+    for srv in [&srv0, &srv1] {
+        let addr = srv.addr.to_string();
+        for body in [
+            r#"{"name":"exp","tenant":"ta"}"#,
+            r#"{"name":"exp","tenant":"tb"}"#,
+            r#"{"name":"plain"}"#,
+        ] {
+            let (st, resp) =
+                coord_http_request(&addr, "POST", "/api/v1/branches", &[], body.as_bytes());
+            assert_eq!(st, 201, "create branch on shard {addr}: {resp}");
+        }
+    }
+
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, vec![format!("http://{}", srv0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", srv1.addr)]);
+
+    let mut tb_scopes = BTreeMap::new();
+    tb_scopes.insert("project_id".to_string(), vec!["tb".to_string()]);
+    let policies = vec![
+        CoordinatorApiKeyPolicy::new("admin", "k_admin_scoped", true, true, BTreeMap::new()),
+        CoordinatorApiKeyPolicy::new("tb_writer", "k_tb_writer", false, true, tb_scopes),
+    ];
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_api_key_policies(policies);
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coordinator");
+    let coord_addr = coord.addr.to_string();
+    let tb_auth = "Bearer k_tb_writer";
+    let tb_hdrs = [("Authorization", tb_auth)];
+
+    // Foreign branch tenant `ta`: query, wrapper body, and OTLP must all return 403.
+    let (st, body) = coord_http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/branches/exp/spans?tenant=ta",
+        &tb_hdrs,
+        format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"forbid_q","project_id":"tb"}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st, 403, "scoped key query to foreign branch tenant must return 403: {body}");
+
+    let (st, body) = coord_http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/branches/exp/spans",
+        &tb_hdrs,
+        format!(
+            r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"forbid_w","project_id":"tb"}}],"tenant":"ta"}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st, 403, "scoped key wrapper to foreign branch tenant must return 403: {body}");
+
+    let (st, body) = coord_http_request(
+        &coord_addr,
+        "POST",
+        "/v1/traces?branch=exp&tenant=ta",
+        &tb_hdrs,
+        format!(
+            r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"project_id","value":{{"stringValue":"tb"}}}}]}},"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"forbid_otlp","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000"}}]}}]}}]}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st, 403, "scoped key OTLP to foreign branch tenant must return 403: {body}");
+
+    for (sid, db) in [(0, &db0), (1, &db1)] {
+        let ta_spans = db.list_branch_spans("exp", "ta", None).expect("list ta exp");
+        assert!(
+            ta_spans.is_empty(),
+            "shard {sid}: ta exp must remain empty after 403 refusals, got {ta_spans:?}"
+        );
+    }
+
+    // Own branch tenant `tb`: query, wrapper body, and OTLP must succeed and land in `tb`'s `exp`.
+    let (st, body) = coord_http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/branches/exp/spans?tenant=tb",
+        &tb_hdrs,
+        format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"own_q","project_id":"tb"}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st, 201, "scoped key query to own branch tenant must succeed: {body}");
+
+    let (st, body) = coord_http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/branches/exp/spans",
+        &tb_hdrs,
+        format!(
+            r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"own_w","project_id":"tb"}}],"tenant":"tb"}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st, 201, "scoped key wrapper to own branch tenant must succeed: {body}");
+
+    let (st, body) = coord_http_request(
+        &coord_addr,
+        "POST",
+        "/v1/traces?branch=exp&tenant=tb",
+        &tb_hdrs,
+        format!(
+            r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"project_id","value":{{"stringValue":"tb"}}}}]}},"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"own_otlp","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000"}}]}}]}}]}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st, 200, "scoped key OTLP to own branch tenant must succeed: {body}");
+
+    let mut tb_names: Vec<String> = Vec::new();
+    for (sid, db) in [(0, &db0), (1, &db1)] {
+        assert!(
+            db.list_branch_spans("exp", "ta", None)
+                .expect("list ta exp")
+                .is_empty(),
+            "shard {sid}: ta exp must still be empty"
+        );
+        tb_names.extend(
+            db.list_branch_spans("exp", "tb", None)
+                .expect("list tb exp")
+                .into_iter()
+                .map(|sp| sp.name),
+        );
+    }
+    tb_names.sort();
+    assert_eq!(tb_names, vec!["own_otlp", "own_q", "own_w"]);
+
+    // No explicit branch tenant sent: keeps existing behavior (writes to untenant'd `plain`).
+    let (st, body) = coord_http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/branches/plain/spans",
+        &tb_hdrs,
+        format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"own_plain","project_id":"tb"}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st, 201, "scoped key without explicit branch tenant keeps existing behavior: {body}");
+    let plain_total: usize = [&db0, &db1]
+        .iter()
+        .map(|db| {
+            db.list_branch_spans("plain", DEFAULT_TENANT_ID, None)
+                .expect("list plain")
+                .len()
+        })
+        .sum();
+    assert_eq!(plain_total, 1, "plain branch must contain the single written span");
+
+    drop(coord);
+    drop(srv0);
+    drop(srv1);
+    drop(db0);
+    drop(db1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
