@@ -8775,6 +8775,14 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                         mig.version,
                         short_checksum(&mig.checksum, 12)
                     );
+                    if let Ok(resp_json) = trajectdb::codec::json::parse(&resp_body)
+                        && let Some(warnings) =
+                            resp_json.get("warnings").and_then(|v| v.as_array())
+                    {
+                        for warning in warnings.iter().filter_map(|v| v.as_str()) {
+                            println!("  [WARNING] {}: {warning}", mig.version);
+                        }
+                    }
                 }
                 println!("Applied {applied_count} migration(s) cleanly against {url}.");
                 Ok(())

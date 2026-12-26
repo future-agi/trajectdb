@@ -2187,3 +2187,1471 @@ fn coord_span_prefilter_applies_row_policy_before_where_across_shards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+fn post_sql(addr: &str, sql: &str) -> (u16, String) {
+    let body = trajectdb::codec::json::JsonValue::Object(std::collections::BTreeMap::from([(
+        "query".to_string(),
+        trajectdb::codec::json::JsonValue::String(sql.to_string()),
+    )]))
+    .to_canonical_string();
+    http_request(addr, "POST", "/api/v1/query", &body)
+}
+
+fn spawn_coord_with_spec(spec: &str, extra: &[&str]) -> (ChildGuard, String) {
+    let addr = format!("127.0.0.1:{}", free_port());
+    let mut args: Vec<String> = vec![
+        "coordinator".into(),
+        "--bind".into(),
+        addr.clone(),
+        "--shards".into(),
+        spec.to_string(),
+    ];
+    args.extend(extra.iter().map(|s| s.to_string()));
+    let child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+        .args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn coordinator");
+    wait_ready(&addr, Duration::from_secs(30));
+    (ChildGuard(child), addr)
+}
+
+fn ingest_u1_spans_across_two_shards(coord: &str, s0: &str, s1: &str, count: usize) {
+    let mut rows = Vec::with_capacity(count);
+    for i in 1..=count {
+        let tid = format!("{i:032x}");
+        let sid = format!("{i:016x}");
+        rows.push(format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"step","kind":"llm","user_id":"u1"}}"#
+        ));
+    }
+    let body = format!(r#"{{"spans":[{}]}}"#, rows.join(","));
+    let (st, resp) = http_request(coord, "POST", "/api/v1/spans/batch", &body);
+    assert!((200..300).contains(&st), "ingest spans batch: {st} {resp}");
+    let c0 = count_rows(s0, "SELECT count() FROM spans");
+    let c1 = count_rows(s1, "SELECT count() FROM spans");
+    assert!(
+        c0 > 0 && c1 > 0 && c0 + c1 == count as u64,
+        "expected spans across both shards (total {count}), got s0={c0} s1={c1}"
+    );
+}
+
+fn pg_simple_query_no_auth(port: u16, sql: &str) -> Result<Vec<Vec<Option<String>>>, (String, String)> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    fn read_msg(s: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 5];
+        s.read_exact(&mut hdr).expect("read pg hdr");
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len.saturating_sub(4)];
+        if !body.is_empty() {
+            s.read_exact(&mut body).expect("read pg body");
+        }
+        (hdr[0], body)
+    }
+    fn write_msg(s: &mut TcpStream, tag: u8, payload: &[u8]) {
+        let len = (payload.len() + 4) as u32;
+        s.write_all(&[tag]).unwrap();
+        s.write_all(&len.to_be_bytes()).unwrap();
+        if !payload.is_empty() {
+            s.write_all(payload).unwrap();
+        }
+        s.flush().unwrap();
+    }
+    fn parse_err(body: &[u8]) -> (String, String) {
+        let (mut code, mut msg) = (String::new(), String::new());
+        let mut i = 0;
+        while i < body.len() && body[i] != 0 {
+            let field = body[i];
+            i += 1;
+            let end = body[i..].iter().position(|&b| b == 0).unwrap_or(body.len() - i);
+            let val = String::from_utf8_lossy(&body[i..i + end]).to_string();
+            if field == b'C' {
+                code = val;
+            } else if field == b'M' {
+                msg = val;
+            }
+            i += end + 1;
+        }
+        (code, msg)
+    }
+
+    let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect pgwire");
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut startup = Vec::new();
+    startup.extend_from_slice(&196608u32.to_be_bytes());
+    startup.extend_from_slice(b"user\0default\0database\0default\0\0");
+    s.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+        .unwrap();
+    s.write_all(&startup).unwrap();
+    s.flush().unwrap();
+
+    loop {
+        let (tag, body) = read_msg(&mut s);
+        match tag {
+            b'Z' => break,
+            b'E' => return Err(parse_err(&body)),
+            _ => {}
+        }
+    }
+
+    let mut q = sql.as_bytes().to_vec();
+    q.push(0);
+    write_msg(&mut s, b'Q', &q);
+    let mut rows = Vec::new();
+    let mut err: Option<(String, String)> = None;
+    loop {
+        let (tag, body) = read_msg(&mut s);
+        match tag {
+            b'D' => {
+                let ncols = u16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+                let mut pos = 2;
+                let mut row = Vec::with_capacity(ncols);
+                for _ in 0..ncols {
+                    let vlen = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+                    pos += 4;
+                    if vlen < 0 {
+                        row.push(None);
+                    } else {
+                        let ulen = vlen as usize;
+                        row.push(Some(
+                            String::from_utf8_lossy(&body[pos..pos + ulen]).to_string(),
+                        ));
+                        pos += ulen;
+                    }
+                }
+                rows.push(row);
+            }
+            b'E' => err = Some(parse_err(&body)),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(rows),
+    }
+}
+
+fn ch_native_tcp_exec(port: u16, sql: &str) -> Result<(), (i32, String)> {
+    use std::io::{BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    fn write_varint(w: &mut impl Write, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            w.write_all(&[b]).unwrap();
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn read_varint(r: &mut impl Read) -> u64 {
+        let mut out = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b).unwrap();
+            out |= ((b[0] & 0x7f) as u64) << shift;
+            if (b[0] & 0x80) == 0 {
+                return out;
+            }
+            shift += 7;
+        }
+    }
+    fn write_str(w: &mut impl Write, s: &str) {
+        write_varint(w, s.len() as u64);
+        w.write_all(s.as_bytes()).unwrap();
+    }
+    fn read_str(r: &mut impl Read) -> String {
+        let len = read_varint(r) as usize;
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            r.read_exact(&mut buf).unwrap();
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+    fn read_exc(r: &mut impl Read) -> (i32, String) {
+        let mut code_b = [0u8; 4];
+        r.read_exact(&mut code_b).unwrap();
+        let code = i32::from_le_bytes(code_b);
+        let _name = read_str(r);
+        let msg = read_str(r);
+        let _stack = read_str(r);
+        let mut has_nested = [0u8; 1];
+        let _ = r.read_exact(&mut has_nested);
+        (code, msg)
+    }
+
+    let s = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect ch tcp");
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut writer = s.try_clone().unwrap();
+    let mut reader = BufReader::new(s);
+    let rev = 54428u64;
+
+    // Client::Hello (0)
+    write_varint(&mut writer, 0);
+    write_str(&mut writer, "tdb-test-client");
+    write_varint(&mut writer, 24);
+    write_varint(&mut writer, 8);
+    write_varint(&mut writer, rev);
+    write_str(&mut writer, "default");
+    write_str(&mut writer, "default");
+    write_str(&mut writer, "");
+    writer.flush().unwrap();
+
+    let pkt = read_varint(&mut reader);
+    if pkt == 2 {
+        return Err(read_exc(&mut reader));
+    }
+    assert_eq!(pkt, 0, "expected Server::Hello");
+    let _sname = read_str(&mut reader);
+    let _maj = read_varint(&mut reader);
+    let _min = read_varint(&mut reader);
+    let srev = read_varint(&mut reader);
+    let used_rev = rev.min(srev);
+    if used_rev >= 54058 {
+        let _ = read_str(&mut reader);
+    }
+    if used_rev >= 54372 {
+        let _ = read_str(&mut reader);
+    }
+    if used_rev >= 54401 {
+        let _ = read_varint(&mut reader);
+    }
+
+    // Client::Query (1)
+    write_varint(&mut writer, 1);
+    write_str(&mut writer, "dict-ddl-q");
+    // ClientInfo: query_kind = 0 (no client info fields)
+    writer.write_all(&[0u8]).unwrap();
+    // Empty settings terminator
+    write_str(&mut writer, "");
+    // stage = Complete (2), compression = 0, query SQL
+    write_varint(&mut writer, 2);
+    write_varint(&mut writer, 0);
+    write_str(&mut writer, sql);
+    // Empty Client::Data (2)
+    write_varint(&mut writer, 2);
+    write_str(&mut writer, "");
+    write_varint(&mut writer, 0);
+    write_varint(&mut writer, 0);
+    write_varint(&mut writer, 0);
+    writer.flush().unwrap();
+
+    loop {
+        let spkt = read_varint(&mut reader);
+        match spkt {
+            2 => return Err(read_exc(&mut reader)),
+            5 => return Ok(()),
+            1 => {
+                let _tname = read_str(&mut reader);
+                loop {
+                    let field = read_varint(&mut reader);
+                    if field == 0 {
+                        break;
+                    }
+                    match field {
+                        1 => {
+                            let mut b = [0u8; 1];
+                            reader.read_exact(&mut b).unwrap();
+                        }
+                        2 => {
+                            let mut b = [0u8; 4];
+                            reader.read_exact(&mut b).unwrap();
+                        }
+                        _ => break,
+                    }
+                }
+                let ncols = read_varint(&mut reader) as usize;
+                let nrows = read_varint(&mut reader) as usize;
+                for _ in 0..ncols {
+                    let _cname = read_str(&mut reader);
+                    let _ctype = read_str(&mut reader);
+                    for _ in 0..nrows {
+                        let _ = read_str(&mut reader);
+                    }
+                }
+            }
+            3 => {
+                let _ = read_varint(&mut reader);
+                let _ = read_varint(&mut reader);
+                let _ = read_varint(&mut reader);
+                if used_rev >= 54420 {
+                    let _ = read_varint(&mut reader);
+                    let _ = read_varint(&mut reader);
+                }
+            }
+            6 => {
+                let _ = read_varint(&mut reader);
+                let _ = read_varint(&mut reader);
+                let _ = read_varint(&mut reader);
+                let mut b = [0u8; 1];
+                reader.read_exact(&mut b).unwrap();
+                let _ = read_varint(&mut reader);
+                reader.read_exact(&mut b).unwrap();
+            }
+            other => panic!("unexpected CH TCP server packet {other}"),
+        }
+    }
+}
+
+#[test]
+fn split_source_refused() {
+    let dir = make_temp_dir("dict_split_refused");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+    );
+    assert_eq!(st, 200, "create accounts: {body}");
+    let (st, body) = post_sql(&coord, "INSERT INTO accounts VALUES ('u1','pro')");
+    assert_eq!(st, 200, "insert accounts: {body}");
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+         SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(st, 400, "split accounts dictionary must return 400: {body}");
+    assert!(
+        body.contains("accounts"),
+        "400 error must name source table 'accounts': {body}"
+    );
+    for shard in [&a0, &a1] {
+        let (st, show) = post_sql(shard, "SHOW DICTIONARIES");
+        assert_eq!(st, 200, "SHOW DICTIONARIES on {shard}: {show}");
+        assert!(
+            query_rows(&show).is_empty(),
+            "SHOW DICTIONARIES on {shard} must be empty after refusal: {show}"
+        );
+    }
+
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE TABLE model_registry (model String, tier String, input_per_1m Float64, output_per_1m Float64) \
+         ENGINE = MergeTree() ORDER BY model",
+    );
+    assert_eq!(st, 200, "create model_registry: {body}");
+    let (st, body) = post_sql(
+        &coord,
+        "INSERT INTO model_registry VALUES ('sample', 'standard', 1.0, 2.0)",
+    );
+    assert_eq!(st, 200, "insert model_registry: {body}");
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE OR REPLACE DICTIONARY model_pricing (model String, tier String DEFAULT 'standard', \
+         input_per_1m Float64 DEFAULT 0.0, output_per_1m Float64 DEFAULT 0.0) \
+         PRIMARY KEY model SOURCE(CLICKHOUSE(TABLE 'model_registry')) \
+         LIFETIME(MIN 60 MAX 300) LAYOUT(HASHED())",
+    );
+    assert_eq!(
+        st, 400,
+        "split model_registry dictionary must return 400: {body}"
+    );
+    assert!(
+        body.contains("model_registry"),
+        "400 error must name source table 'model_registry': {body}"
+    );
+    for shard in [&a0, &a1] {
+        let (st, show) = post_sql(shard, "SHOW DICTIONARIES");
+        assert_eq!(st, 200, "SHOW DICTIONARIES on {shard}: {show}");
+        assert!(
+            query_rows(&show).is_empty(),
+            "SHOW DICTIONARIES on {shard} must stay empty: {show}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn listed_source_complete() {
+    let dir = make_temp_dir("dict_listed_complete");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(
+        &[a0.clone(), a1.clone()],
+        &["--broadcast-dimension-tables", "accounts"],
+    );
+
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+    );
+    assert_eq!(st, 200, "create accounts: {body}");
+    let (st, body) = post_sql(&coord, "INSERT INTO accounts VALUES ('u1','pro')");
+    assert_eq!(st, 200, "insert accounts: {body}");
+
+    // Probe count+hash query directly on both shards so we confirm identical source rows.
+    let (st0, h0) = post_sql(
+        &a0,
+        "SELECT count(), sum(cityHash64(`user_id`) % 1000003) FROM `accounts` FINAL",
+    );
+    let (st1, h1) = post_sql(
+        &a1,
+        "SELECT count(), sum(cityHash64(`user_id`) % 1000003) FROM `accounts` FINAL",
+    );
+    assert_eq!(st0, 200, "shard0 hash query: {h0}");
+    assert_eq!(st1, 200, "shard1 hash query: {h1}");
+    assert_eq!(query_rows(&h0), query_rows(&h1), "shard hash parity: {h0} vs {h1}");
+
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+         SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(st, 200, "listed source dictionary must succeed: {body}");
+    assert!(
+        json::parse(&body).unwrap().get("warnings").is_none(),
+        "equal rows on listed source must omit warnings: {body}"
+    );
+
+    ingest_u1_spans_across_two_shards(&coord, &a0, &a1, 32);
+
+    let (st, body) = post_sql(
+        &coord,
+        "SELECT dictGetString('acc','plan',user_id) AS plan, count() AS c FROM spans GROUP BY plan",
+    );
+    assert_eq!(st, 200, "dictGetString group by: {body}");
+    assert_eq!(
+        query_rows(&body),
+        vec![vec!["pro".to_string(), "32".to_string()]],
+        "all 32 u1 spans across both shards must resolve to 'pro': {body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flag_added_after_load() {
+    let dir = make_temp_dir("dict_flag_after_load");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+
+    // 1. Load accounts WITHOUT the broadcast flag (lands on shard 0 only).
+    {
+        let (_c_pre, coord_pre) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+        let (st, body) = post_sql(
+            &coord_pre,
+            "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+        );
+        assert_eq!(st, 200, "create accounts: {body}");
+        let (st, body) = post_sql(&coord_pre, "INSERT INTO accounts VALUES ('u1','pro')");
+        assert_eq!(st, 200, "insert accounts: {body}");
+    }
+
+    // 2. Restart coordinator WITH --broadcast-dimension-tables accounts; listed tables are never
+    //    refused and accept with a warning that omits add-to-list advice.
+    let (_c, coord) = spawn_coordinator(
+        &[a0.clone(), a1.clone()],
+        &["--broadcast-dimension-tables", "accounts"],
+    );
+    let create_dict = "CREATE OR REPLACE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+                       SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)";
+    let (st, body) = post_sql(&coord, create_dict);
+    assert_eq!(
+        st, 200,
+        "listed table loaded before broadcast flag must return 200 with warning: {body}"
+    );
+    let doc = json::parse(&body).expect("parse create dict json");
+    let warnings = doc
+        .get("warnings")
+        .and_then(|v| v.as_array())
+        .expect("expected warnings array for listed table with different rows");
+    assert!(
+        warnings.iter().filter_map(|v| v.as_str()).any(|w| {
+            w.contains("dictionary 'acc'")
+                && w.contains("accounts")
+                && w.contains("the shards hold different rows now; if nobody writes to the table, load it again")
+                && !w.contains("--broadcast-dimension-tables")
+        }),
+        "listed mismatch warning must use listed wording without add-to-list advice: {warnings:?}"
+    );
+
+    // 3. Repair: TRUNCATE, reload, then recreate dictionary -> 200 without warnings and every span
+    //    resolves to 'pro'.
+    let (st, body) = post_sql(&coord, "TRUNCATE TABLE accounts");
+    assert_eq!(st, 200, "truncate accounts: {body}");
+    let (st, body) = post_sql(&coord, "INSERT INTO accounts VALUES ('u1','pro')");
+    assert_eq!(st, 200, "reload accounts: {body}");
+    let (st, body) = post_sql(&coord, create_dict);
+    assert_eq!(st, 200, "create dictionary after reload: {body}");
+    assert!(
+        json::parse(&body).unwrap().get("warnings").is_none(),
+        "equal rows after reload must omit warnings: {body}"
+    );
+
+    ingest_u1_spans_across_two_shards(&coord, &a0, &a1, 32);
+    let (st, body) = post_sql(
+        &coord,
+        "SELECT dictGetString('acc','plan',user_id) AS plan, count() AS c FROM spans GROUP BY plan",
+    );
+    assert_eq!(st, 200, "dictGetString group by: {body}");
+    assert_eq!(
+        query_rows(&body),
+        vec![vec!["pro".to_string(), "32".to_string()]],
+        "all 32 u1 spans must resolve to 'pro' after repair: {body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_entry_point() {
+    let dir = make_temp_dir("dict_every_entry_point");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let tcp_port = free_port();
+    let pg_port = free_port();
+    let tcp_port_s = tcp_port.to_string();
+    let pg_bind = format!("127.0.0.1:{pg_port}");
+    let (_c, coord) = spawn_coordinator(
+        &[a0.clone(), a1.clone()],
+        &[
+            "--clickhouse-tcp-port",
+            &tcp_port_s,
+            "--pg-bind",
+            &pg_bind,
+        ],
+    );
+
+    // Wait for TCP & PGwire listeners to come up too.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if std::net::TcpStream::connect(format!("127.0.0.1:{tcp_port}")).is_ok()
+            && std::net::TcpStream::connect(&pg_bind).is_ok()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+    );
+    assert_eq!(st, 200, "create accounts: {body}");
+    let (st, body) = post_sql(&coord, "INSERT INTO accounts VALUES ('u1','pro')");
+    assert_eq!(st, 200, "insert accounts: {body}");
+
+    let ddl = "CREATE OR REPLACE DICTIONARY acc (user_id String, plan String) \
+               PRIMARY KEY user_id SOURCE(TRAJECTDB(TABLE 'accounts')) \
+               LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)";
+
+    // 1. REST POST /api/v1/query -> 400
+    let (st, body) = post_sql(&coord, ddl);
+    assert_eq!(st, 400, "REST must refuse with 400: {body}");
+    assert!(body.contains("accounts"), "REST error must name accounts: {body}");
+
+    // 2. ClickHouse HTTP POST / -> 400
+    let (st, _, raw_ch) = http_raw(
+        &coord,
+        "POST",
+        "/",
+        &[("Content-Type", "text/plain")],
+        ddl.as_bytes(),
+    );
+    let ch_body = String::from_utf8_lossy(&raw_ch);
+    assert_eq!(st, 400, "ClickHouse HTTP POST / must refuse with 400: {ch_body}");
+    assert!(
+        ch_body.contains("accounts"),
+        "ClickHouse HTTP error must name accounts: {ch_body}"
+    );
+
+    // 3. ClickHouse Native TCP -> Server::Exception
+    let tcp_res = ch_native_tcp_exec(tcp_port, ddl);
+    let (_, tcp_msg) = tcp_res.expect_err("ClickHouse Native TCP must return error");
+    assert!(
+        tcp_msg.contains("accounts"),
+        "ClickHouse Native TCP error must name accounts: {tcp_msg}"
+    );
+
+    // 4. PostgreSQL wire -> ErrorResponse
+    let pg_res = pg_simple_query_no_auth(pg_port, ddl);
+    let (_, pg_msg) = pg_res.expect_err("PostgreSQL wire must return error");
+    assert!(
+        pg_msg.contains("accounts"),
+        "PostgreSQL wire error must name accounts: {pg_msg}"
+    );
+
+    // 5. MCP POST /mcp -> HTTP 200 with result.isError == true
+    let mcp_req = trajectdb::codec::json::JsonValue::Object(std::collections::BTreeMap::from([
+        (
+            "jsonrpc".to_string(),
+            trajectdb::codec::json::JsonValue::String("2.0".to_string()),
+        ),
+        ("id".to_string(), trajectdb::codec::json::JsonValue::Int(1)),
+        (
+            "method".to_string(),
+            trajectdb::codec::json::JsonValue::String("tools/call".to_string()),
+        ),
+        (
+            "params".to_string(),
+            trajectdb::codec::json::JsonValue::Object(std::collections::BTreeMap::from([
+                (
+                    "name".to_string(),
+                    trajectdb::codec::json::JsonValue::String("trajectdb_query_sql".to_string()),
+                ),
+                (
+                    "arguments".to_string(),
+                    trajectdb::codec::json::JsonValue::Object(std::collections::BTreeMap::from([(
+                        "query".to_string(),
+                        trajectdb::codec::json::JsonValue::String(ddl.to_string()),
+                    )])),
+                ),
+            ])),
+        ),
+    ]))
+    .to_canonical_string();
+    let (st, mcp_resp) = http_request(&coord, "POST", "/mcp", &mcp_req);
+    assert_eq!(st, 200, "MCP HTTP status must be 200: {mcp_resp}");
+    let mcp_doc = json::parse(&mcp_resp).expect("parse MCP JSON");
+    assert_eq!(
+        mcp_doc
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "MCP result.isError must be true: {mcp_resp}"
+    );
+    assert!(
+        mcp_resp.contains("accounts"),
+        "MCP error text must name accounts: {mcp_resp}"
+    );
+
+    for shard in [&a0, &a1] {
+        let (st, show) = post_sql(shard, "SHOW DICTIONARIES");
+        assert_eq!(st, 200, "SHOW DICTIONARIES on {shard}: {show}");
+        assert!(query_rows(&show).is_empty(), "{shard} should have no dicts: {show}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn still_accepted() {
+    let dir = make_temp_dir("dict_still_accepted");
+    let (_r0, r0) = spawn_shard(&dir, "r0");
+    let (_r1, r1) = spawn_shard(&dir, "r1");
+
+    // 1. One shard with two replicas: always accepted without broadcast flag.
+    {
+        let spec = format!("0=http://{r0}|http://{r1}");
+        let (_c1, coord1) = spawn_coord_with_spec(&spec, &[]);
+        let (st, body) = post_sql(
+            &coord1,
+            "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+        );
+        assert_eq!(st, 200, "single-shard create accounts: {body}");
+        let (st, body) = post_sql(&coord1, "INSERT INTO accounts VALUES ('u1','pro')");
+        assert_eq!(st, 200, "single-shard insert accounts: {body}");
+        let (st, body) = post_sql(
+            &coord1,
+            "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(st, 200, "single-shard 2-replica table dict must return 200: {body}");
+    }
+
+    // 2. Two shards, no broadcast flag.
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+
+    // 2a. INLINE dictionary.
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY inline_d (k String, v String DEFAULT '') PRIMARY KEY k \
+         SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(st, 200, "INLINE dict must return 200: {body}");
+
+    // 2b. `traces` keyed by `id`.
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE TABLE traces (id String, name String) ENGINE = MergeTree ORDER BY id",
+    );
+    assert_eq!(st, 200, "create traces: {body}");
+    let (st, body) = post_sql(
+        &coord,
+        "INSERT INTO traces VALUES ('00000000000000000000000000000001','t1')",
+    );
+    assert_eq!(st, 200, "insert traces: {body}");
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY trace_dict (id String, name String DEFAULT '') PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(TABLE 'traces')) LAYOUT(HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(st, 200, "traces keyed by id must return 200: {body}");
+
+    // 2c. Custom table keyed by `trace_id`.
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE TABLE trace_meta (trace_id String, tag String) ENGINE = MergeTree ORDER BY trace_id",
+    );
+    assert_eq!(st, 200, "create trace_meta: {body}");
+    let (st, body) = post_sql(
+        &coord,
+        "INSERT INTO trace_meta VALUES ('00000000000000000000000000000002','fast')",
+    );
+    assert_eq!(st, 200, "insert trace_meta: {body}");
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY trace_meta_dict (trace_id String, tag String DEFAULT '') PRIMARY KEY trace_id \
+         SOURCE(CLICKHOUSE(TABLE 'trace_meta')) LAYOUT(HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(st, 200, "table keyed by trace_id must return 200: {body}");
+
+    // 2d. `IF NOT EXISTS` over `acc` created directly on both shards.
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+    );
+    assert_eq!(st, 200, "create accounts: {body}");
+    let (st, body) = post_sql(&coord, "INSERT INTO accounts VALUES ('u1','pro')");
+    assert_eq!(st, 200, "insert accounts: {body}");
+    let direct_dict_sql = "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+                           SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)";
+    for shard in [&a0, &a1] {
+        let (st, body) = post_sql(shard, direct_dict_sql);
+        assert_eq!(st, 200, "direct CREATE DICTIONARY on {shard}: {body}");
+    }
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY IF NOT EXISTS acc (user_id String, plan String) PRIMARY KEY user_id \
+         SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(
+        st, 200,
+        "IF NOT EXISTS over dictionary present on every shard must return 200: {body}"
+    );
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY IF NOT EXISTS default.acc (user_id String, plan String) PRIMARY KEY user_id \
+         SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(
+        st, 200,
+        "IF NOT EXISTS with default. prefix over existing dictionary must return 200: {body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn split_dict_same_key_diff_value_listed_diff_rows_and_physical_eval_table() {
+    let dir = make_temp_dir("dict_value_hash_and_listed");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+
+    // 1. Unlisted table: same key (`u1`) with DIFFERENT attribute values on the two shards -> 400.
+    {
+        let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+        );
+        assert_eq!(st, 200, "create accounts: {body}");
+
+        // Direct CREATE DICTIONARY over empty unlisted table -> 200 with warning.
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY empty_acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(st, 200, "empty unlisted table dict must return 200: {body}");
+        assert!(
+            body.contains("warnings") && body.contains("empty_acc"),
+            "empty unlisted table dict must return warning: {body}"
+        );
+        let (st, body) = post_sql(&coord, "DROP DICTIONARY empty_acc");
+        assert_eq!(st, 200, "drop empty_acc: {body}");
+
+        // Direct CREATE DICTIONARY over nonexistent table -> 200 with warning.
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY future_dict (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'not_created_yet')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(st, 200, "nonexistent table dict must return 200: {body}");
+        assert!(
+            body.contains("warnings") && body.contains("future_dict"),
+            "nonexistent table dict must return warning: {body}"
+        );
+        let (st, body) = post_sql(&coord, "DROP DICTIONARY future_dict");
+        assert_eq!(st, 200, "drop future_dict: {body}");
+
+        // Seed same key with DIFFERENT values directly on the two shards.
+        let (st, body) = post_sql(&a0, "INSERT INTO accounts VALUES ('u1','free')");
+        assert_eq!(st, 200, "insert shard0: {body}");
+        let (st, body) = post_sql(&a1, "INSERT INTO accounts VALUES ('u1','pro')");
+        assert_eq!(st, 200, "insert shard1: {body}");
+
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 400,
+            "same key with different attribute values across shards must return 400: {body}"
+        );
+        assert!(body.contains("accounts"), "400 must name accounts: {body}");
+        for shard in [&a0, &a1] {
+            let (st, show) = post_sql(shard, "SHOW DICTIONARIES");
+            assert_eq!(st, 200);
+            assert!(query_rows(&show).is_empty(), "{shard} must have no dicts: {show}");
+        }
+
+        // Physical custom table named `tracer_eval_logger_v2` must be checked like every other table.
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE TABLE tracer_eval_logger_v2 (id String, score Float64) ENGINE = MergeTree ORDER BY id",
+        );
+        assert_eq!(st, 200, "create tracer_eval_logger_v2: {body}");
+        let (st, body) = post_sql(&a0, "INSERT INTO tracer_eval_logger_v2 VALUES ('e1', 0.9)");
+        assert_eq!(st, 200, "insert shard0 tracer_eval_logger_v2: {body}");
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY eval_d (id String, score Float64) PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'tracer_eval_logger_v2')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 400,
+            "physical tracer_eval_logger_v2 with rows on 1 shard must return 400: {body}"
+        );
+        assert!(
+            body.contains("tracer_eval_logger_v2"),
+            "400 must name tracer_eval_logger_v2: {body}"
+        );
+    }
+
+    // 2. Listed table (`--broadcast-dimension-tables accounts`) holding different rows on the two
+    //    shards (both non-empty!) is NEVER refused; it returns 200 with a warning.
+    {
+        let (_c, coord) = spawn_coordinator(
+            &[a0.clone(), a1.clone()],
+            &["--broadcast-dimension-tables", "accounts"],
+        );
+        // Currently shard 0 has ('u1','free') and shard 1 has ('u1','pro').
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 200,
+            "listed table with same key / different value across shards must return 200 with warning: {body}"
+        );
+        let doc = json::parse(&body).expect("parse json");
+        let warnings = doc
+            .get("warnings")
+            .and_then(|v| v.as_array())
+            .expect("expected warnings array");
+        assert!(
+            warnings.iter().filter_map(|v| v.as_str()).any(|w| {
+                w.contains("dictionary 'acc'")
+                    && w.contains("the shards hold different rows now; if nobody writes to the table, load it again")
+                    && !w.contains("--broadcast-dimension-tables")
+            }),
+            "unexpected listed diff warning: {warnings:?}"
+        );
+
+        // Also different keys while both shards are non-empty.
+        let (st, body) = post_sql(&a1, "TRUNCATE TABLE accounts");
+        assert_eq!(st, 200, "truncate shard1: {body}");
+        let (st, body) = post_sql(&a1, "INSERT INTO accounts VALUES ('u2','pro')");
+        assert_eq!(st, 200, "insert u2 shard1: {body}");
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE OR REPLACE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 200,
+            "listed table with different keys across shards must return 200 with warning: {body}"
+        );
+        let doc2 = json::parse(&body).expect("parse json");
+        let warnings2 = doc2
+            .get("warnings")
+            .and_then(|v| v.as_array())
+            .expect("expected warnings array on different keys");
+        assert!(
+            warnings2.iter().filter_map(|v| v.as_str()).any(|w| {
+                w.contains("dictionary 'acc'")
+                    && w.contains("the shards hold different rows now; if nobody writes to the table, load it again")
+            }),
+            "unexpected listed diff warning (different keys): {warnings2:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn span_id_dict_over_trace_id_table_accepted_and_other_key_wording() {
+    let dir = make_temp_dir("dict_span_id_trace_col");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE TABLE span_meta (trace_id String, span_id String, parent_span_id String, label String) \
+         ENGINE = MergeTree ORDER BY (trace_id, span_id)",
+    );
+    assert_eq!(st, 200, "create span_meta: {body}");
+
+    // Ingest 24 spans across both shards and insert matching rows into `span_meta` through the
+    // coordinator (which routes each row by `trace_id` to its owning shard).
+    let mut span_objs = Vec::new();
+    let mut expected_by_span: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut expected_by_parent: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for i in 1..=24usize {
+        let tid = format!("{i:032x}");
+        let sid = format!("{i:016x}");
+        let pid = format!("{:016x}", i + 1000);
+        let label = format!("lbl_{i}");
+        span_objs.push(format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","parent_span_id":"{pid}","name":"step","kind":"llm"}}"#
+        ));
+        expected_by_span.insert(sid.clone(), label.clone());
+        expected_by_parent.insert(pid.clone(), label.clone());
+        let (st, body) = post_sql(
+            &coord,
+            &format!("INSERT INTO span_meta VALUES ('{tid}','{sid}','{pid}','{label}')"),
+        );
+        assert_eq!(st, 200, "insert span_meta {i}: {body}");
+    }
+    let batch_body = format!(r#"{{"spans":[{}]}}"#, span_objs.join(","));
+    let (st, resp) = http_request(&coord, "POST", "/api/v1/spans/batch", &batch_body);
+    assert!((200..300).contains(&st), "ingest spans: {st} {resp}");
+
+    let s0_spans = count_rows(&a0, "SELECT count() FROM spans");
+    let s1_spans = count_rows(&a1, "SELECT count() FROM spans");
+    assert!(
+        s0_spans > 0 && s1_spans > 0 && s0_spans + s1_spans == 24,
+        "expected spans on both shards, got s0={s0_spans} s1={s1_spans}"
+    );
+    let s0_meta = count_rows(&a0, "SELECT count() FROM span_meta");
+    let s1_meta = count_rows(&a1, "SELECT count() FROM span_meta");
+    assert_eq!(s0_meta, s0_spans, "span_meta must co-locate with spans on s0");
+    assert_eq!(s1_meta, s1_spans, "span_meta must co-locate with spans on s1");
+
+    // 1. Key `span_id` over table with `trace_id` column -> 200, no warning, and right lookup on
+    //    both shards!
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY span_meta_dict (span_id String, label String DEFAULT 'MISSING') \
+         PRIMARY KEY span_id SOURCE(CLICKHOUSE(TABLE 'span_meta')) LAYOUT(HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(st, 200, "span_id dict over trace_id table must return 200: {body}");
+    assert!(
+        !body.contains("warnings"),
+        "co-located span_id dict must not warn: {body}"
+    );
+
+    // Check lookups on BOTH shards individually AND through coordinator.
+    for target in [&a0, &a1, &coord] {
+        let (st, body) = post_sql(
+            target,
+            "SELECT span_id, dictGetString('span_meta_dict','label',span_id) AS lbl FROM spans",
+        );
+        assert_eq!(st, 200, "dictGetString on {target}: {body}");
+        let rows = query_rows(&body);
+        assert!(!rows.is_empty(), "expected rows on {target}");
+        for r in &rows {
+            let sid = &r[0];
+            let got = &r[1];
+            let exp = expected_by_span
+                .get(sid)
+                .unwrap_or_else(|| panic!("unexpected span_id {sid}"));
+            assert_eq!(
+                got, exp,
+                "wrong lookup for span_id={sid} on {target}: got {got}, expected {exp}"
+            );
+        }
+    }
+
+    // 2. Key `parent_span_id` over table with `trace_id` column -> 200, no warning, and right
+    //    lookup through `parent_span_id` on both shards and the coordinator.
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY parent_meta_dict (parent_span_id String, label String DEFAULT 'MISSING') \
+         PRIMARY KEY parent_span_id SOURCE(CLICKHOUSE(TABLE 'span_meta')) LAYOUT(HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(
+        st, 200,
+        "parent_span_id dict over trace_id table must return 200: {body}"
+    );
+    assert!(
+        json::parse(&body).unwrap().get("warnings").is_none(),
+        "co-located parent_span_id dict must omit warnings: {body}"
+    );
+    for target in [&a0, &a1, &coord] {
+        let (st, body) = post_sql(
+            target,
+            "SELECT parent_span_id, dictGetString('parent_meta_dict','label',parent_span_id) AS lbl FROM spans",
+        );
+        assert_eq!(st, 200, "parent_span_id dictGetString on {target}: {body}");
+        let rows = query_rows(&body);
+        assert!(!rows.is_empty(), "expected rows on {target}");
+        for r in &rows {
+            let pid = &r[0];
+            let got = &r[1];
+            let exp = expected_by_parent
+                .get(pid)
+                .unwrap_or_else(|| panic!("unexpected parent_span_id {pid}"));
+            assert_eq!(
+                got, exp,
+                "wrong lookup for parent_span_id={pid} on {target}: got {got}, expected {exp}"
+            );
+        }
+    }
+
+    // 3. Another key (`label`) over that same `trace_id`-column table -> 400 saying
+    //    "each shard holds other rows" (NOT "lookups would miss").
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY by_label_dict (label String, span_id String) \
+         PRIMARY KEY label SOURCE(CLICKHOUSE(TABLE 'span_meta')) LAYOUT(HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(
+        st, 400,
+        "non-span key over trace_id table with different shard rows must return 400: {body}"
+    );
+    assert!(
+        body.contains("each shard holds other rows"),
+        "error for trace_id table with other key must say 'each shard holds other rows': {body}"
+    );
+    assert!(
+        !body.contains("lookups would miss"),
+        "error for trace_id table with other key must not say 'lookups would miss': {body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_dict_small_query_memory_warns_for_listed_and_migration() {
+    let dir = make_temp_dir("dict_small_qmem");
+    let spawn_small_mem_shard = |name: &str| -> (ChildGuard, String) {
+        let addr = format!("127.0.0.1:{}", free_port());
+        let child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+            .args([
+                "serve",
+                "--bind",
+                &addr,
+                "--data",
+                dir.join(name).to_str().unwrap(),
+                "--max-query-memory-mb",
+                "1",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn small-memory shard");
+        wait_ready(&addr, Duration::from_secs(30));
+        (ChildGuard(child), addr)
+    };
+    let (_s0, a0) = spawn_small_mem_shard("s0");
+    let (_s1, a1) = spawn_small_mem_shard("s1");
+
+    let coord_log = dir.join("coord_small_qmem.log");
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let spec = format!("0=http://{a0},1=http://{a1}");
+    let stderr_file = std::fs::File::create(&coord_log).expect("create coord stderr log");
+    let child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+        .args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--shards",
+            &spec,
+            "--broadcast-dimension-tables",
+            "big_listed",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn coordinator");
+    let _c = ChildGuard(child);
+    wait_ready(&coord_addr, Duration::from_secs(30));
+
+    // Seed enough rows with ~4 KiB payloads so the comparison query exceeds the 1 MiB cap.
+    let pad = "x".repeat(4096);
+    let make_insert_batches = |table: &str| -> Vec<String> {
+        let mut batches = Vec::new();
+        for chunk in 0..8usize {
+            let vals: Vec<String> = (0..100usize)
+                .map(|j| {
+                    let id = chunk * 100 + j;
+                    format!("('u{id:04}','{pad}_{id:04}')")
+                })
+                .collect();
+            batches.push(format!("INSERT INTO {table} VALUES {}", vals.join(",")));
+        }
+        batches
+    };
+
+    // 1. Listed table with EQUAL rows on both shards: comparison hits 1 MiB cap -> 200 + warning.
+    let (st, body) = post_sql(
+        &coord_addr,
+        "CREATE TABLE big_listed (user_id String, payload String) ENGINE = MergeTree ORDER BY user_id",
+    );
+    assert_eq!(st, 200, "create big_listed: {body}");
+    for batch in make_insert_batches("big_listed") {
+        let (st, body) = post_sql(&coord_addr, &batch);
+        assert_eq!(st, 200, "insert big_listed: {body}");
+    }
+    let (st, body) = post_sql(
+        &coord_addr,
+        "CREATE DICTIONARY big_d (user_id String, payload String) PRIMARY KEY user_id \
+         SOURCE(CLICKHOUSE(TABLE 'big_listed')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(
+        st, 200,
+        "listed table hitting query memory limit must return 200 with warning: {body}"
+    );
+    let doc = json::parse(&body).expect("parse create dict response");
+    let warnings = doc
+        .get("warnings")
+        .and_then(|v| v.as_array())
+        .expect("expected warnings array when comparison exceeds memory limit");
+    assert!(
+        warnings.iter().filter_map(|v| v.as_str()).any(|w| {
+            w.contains("dictionary 'big_d'")
+                && w.contains("the rows of big_listed could not be compared across the shards:")
+        }),
+        "expected 'could not be compared' warning for big_listed: {warnings:?}"
+    );
+
+    // 2. Migration over a SPLIT table exceeding the 1 MiB cap -> 200 + warning (never dropped!).
+    let (st, body) = post_sql(
+        &coord_addr,
+        "CREATE TABLE big_split (user_id String, payload String) ENGINE = MergeTree ORDER BY user_id",
+    );
+    assert_eq!(st, 200, "create big_split: {body}");
+    for batch in make_insert_batches("big_split") {
+        let (st, body) = post_sql(&a0, &batch);
+        assert_eq!(st, 200, "insert shard0 big_split: {body}");
+    }
+    let mig_payload = r#"{"version":"901","name":"big_split_dict","statements":["CREATE DICTIONARY big_mig_d (user_id String, payload String) PRIMARY KEY user_id SOURCE(CLICKHOUSE(TABLE 'big_split')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)"]}"#;
+    let (st, body) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        mig_payload,
+    );
+    assert_eq!(
+        st, 200,
+        "migration over split table exceeding memory limit must return 200 with warning: {body}"
+    );
+    let mdoc = json::parse(&body).expect("parse migration response");
+    let mwarnings = mdoc
+        .get("warnings")
+        .and_then(|v| v.as_array())
+        .expect("migration must not drop comparison error warning");
+    assert!(
+        mwarnings.iter().filter_map(|v| v.as_str()).any(|w| {
+            w.contains("dictionary 'big_mig_d'")
+                && w.contains("the rows of big_split could not be compared across the shards:")
+        }),
+        "expected 'could not be compared' migration warning for big_split: {mwarnings:?}"
+    );
+
+    let stderr_text = std::fs::read_to_string(&coord_log).unwrap_or_default();
+    assert!(
+        stderr_text.contains("the rows of big_listed could not be compared across the shards:")
+            && stderr_text.contains("the rows of big_split could not be compared across the shards:"),
+        "coordinator stderr must log both comparison warnings:\n{stderr_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_dict_non_admin_hyphenated_distinct_null_header_and_db_scope() {
+    // Part A: Non-admin role with WRITE + SELECT on admin-created tables (`accounts`, `dim-users`,
+    // and virtual-meaning `end_users`).
+    {
+        let dir = make_temp_dir("dict_non_admin_and_hyphen");
+        let admin_key = "dict_r3_admin_key";
+        let writer_key = "dict_r3_writer_key";
+        let shard_keys = dir.join("shard_keys.txt");
+        std::fs::write(&shard_keys, format!("admin:{admin_key}\n")).unwrap();
+        let coord_keys = dir.join("coord_keys.json");
+        std::fs::write(
+            &coord_keys,
+            format!(
+                r#"[
+  {{"role":"admin","api_key":"{admin_key}","is_admin":true,"can_write":true}},
+  {{"role":"dict_writer","api_key":"{writer_key}","is_admin":false,"can_write":true}}
+]"#
+            ),
+        )
+        .unwrap();
+        let (_s0, a0) = spawn_keyed_shard(&dir, "s0", &shard_keys);
+        let (_s1, a1) = spawn_keyed_shard(&dir, "s1", &shard_keys);
+        let keys_arg = coord_keys.to_str().unwrap().to_string();
+        let (_c, coord) = spawn_coordinator(
+            &[a0.clone(), a1.clone()],
+            &["--api-keys-file", keys_arg.as_str()],
+        );
+        let admin = format!("Bearer {admin_key}");
+        let writer = format!("Bearer {writer_key}");
+
+        let post_as = |addr: &str, auth: &str, sql: &str| -> (u16, String) {
+            let body = format!(
+                r#"{{"query":{}}}"#,
+                json::JsonValue::String(sql.into()).to_canonical_string()
+            );
+            request_with_key(addr, "POST", "/api/v1/query", auth, &body)
+        };
+
+        // Admin creates `accounts`, `dim-users`, and physical `end_users` on both shards,
+        // creates non-admin role `dict_writer` with WRITE and SELECT on those admin tables,
+        // and seeds split rows on shard 0 only.
+        for ddl in [
+            "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+            "CREATE TABLE `dim-users` (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+            "CREATE TABLE end_users (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+        ] {
+            let (st, body) = post_as(&coord, &admin, ddl);
+            assert_eq!(st, 200, "admin DDL `{ddl}`: {body}");
+        }
+        for shard in [&a0, &a1] {
+            for grant in [
+                format!("CREATE ROLE dict_writer WRITE API_KEY '{writer_key}'"),
+                "GRANT SELECT ON accounts TO dict_writer".to_string(),
+                "GRANT SELECT ON `dim-users` TO dict_writer".to_string(),
+                "GRANT SELECT ON end_users TO dict_writer".to_string(),
+            ] {
+                let (st, body) = post_as(shard, &admin, &grant);
+                assert_eq!(st, 200, "setup `{grant}` on {shard}: {body}");
+            }
+        }
+        for ins in [
+            "INSERT INTO accounts VALUES ('u1','pro')",
+            "INSERT INTO `dim-users` VALUES ('u1','pro')",
+            "INSERT INTO end_users VALUES ('u1','pro')",
+        ] {
+            let (st, body) = post_as(&a0, &admin, ins);
+            assert_eq!(st, 200, "seed shard0 `{ins}`: {body}");
+        }
+
+        // Non-admin with WRITE + SELECT on admin-created `accounts` (split, unlisted) -> 400!
+        let (st, body) = post_as(
+            &coord,
+            &writer,
+            "CREATE DICTIONARY writer_acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 400,
+            "non-admin over split admin-created accounts must return 400: {body}"
+        );
+        assert!(body.contains("accounts"), "400 must name accounts: {body}");
+
+        // Non-admin with WRITE + SELECT on hyphenated `dim-users` (split, unlisted) -> 400!
+        let (st, body) = post_as(
+            &coord,
+            &writer,
+            "CREATE DICTIONARY writer_dim (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'dim-users')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 400,
+            "non-admin over split hyphenated dim-users must return 400: {body}"
+        );
+        assert!(body.contains("dim-users"), "400 must name dim-users: {body}");
+
+        // Non-admin over virtual-meaning `end_users` (hidden from non-admin in system.tables)
+        // -> 200 with "could not be compared across the shards" warning (NOT false "is empty").
+        let (st, body) = post_as(
+            &coord,
+            &writer,
+            "CREATE DICTIONARY writer_eu (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 200,
+            "non-admin over virtual-meaning end_users must accept as not-known with warning: {body}"
+        );
+        let doc = json::parse(&body).expect("parse json");
+        let warnings = doc
+            .get("warnings")
+            .and_then(|v| v.as_array())
+            .expect("expected warnings array for non-admin virtual table");
+        assert!(
+            warnings.iter().filter_map(|v| v.as_str()).any(|w| {
+                w.contains("dictionary 'writer_eu'")
+                    && w.contains("the rows of end_users could not be compared across the shards:")
+            }),
+            "expected not-known warning for non-admin end_users: {warnings:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part B, C, D: Duplicate row on one shard, NULL vs "", line break in table name (single
+    // header line), and active-database scoping for `end_users`.
+    {
+        let dir = make_temp_dir("dict_distinct_null_hdr_db");
+        let (_s0, a0) = spawn_shard(&dir, "s0");
+        let (_s1, a1) = spawn_shard(&dir, "s1");
+        let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+
+        // Part B1: Duplicate identical row on one shard -> distinct rows match -> 200, NO warning.
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE TABLE dup_tbl (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+        );
+        assert_eq!(st, 200, "create dup_tbl: {body}");
+        assert_eq!(post_sql(&a0, "INSERT INTO dup_tbl VALUES ('u1','pro')").0, 200);
+        assert_eq!(post_sql(&a0, "INSERT INTO dup_tbl VALUES ('u1','pro')").0, 200);
+        assert_eq!(post_sql(&a1, "INSERT INTO dup_tbl VALUES ('u1','pro')").0, 200);
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY dup_d (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'dup_tbl')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 200,
+            "duplicate identical row on one shard must return 200: {body}"
+        );
+        assert!(
+            json::parse(&body).unwrap().get("warnings").is_none(),
+            "duplicate identical row on one shard must omit warnings: {body}"
+        );
+
+        // Part B2: NULL on shard 0 vs empty string "" on shard 1 -> different -> 400.
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE TABLE null_tbl (user_id String, plan Nullable(String)) ENGINE = MergeTree ORDER BY user_id",
+        );
+        assert_eq!(st, 200, "create null_tbl: {body}");
+        assert_eq!(post_sql(&a0, "INSERT INTO null_tbl VALUES ('u1', NULL)").0, 200);
+        assert_eq!(post_sql(&a1, "INSERT INTO null_tbl VALUES ('u1', '')").0, 200);
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY null_d (user_id String, plan String DEFAULT 'fallback') PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'null_tbl')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 400,
+            "NULL on one shard vs empty string on the other must differ and return 400: {body}"
+        );
+        assert!(body.contains("null_tbl"), "400 must name null_tbl: {body}");
+
+        // Part C: Line break in table name over ClickHouse HTTP POST / -> single X-TrajectDB-Warning
+        // header line and no extra header line.
+        let crlf_sql = "CREATE DICTIONARY hdr_d (user_id String, plan String) PRIMARY KEY user_id                         SOURCE(CLICKHOUSE(TABLE 'future_tbl\r\nX-Extra-Line: 1'))                         LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)";
+        let (st, hdrs, body_bytes) = http_raw(
+            &coord,
+            "POST",
+            "/",
+            &[("Content-Type", "text/plain")],
+            crlf_sql.as_bytes(),
+        );
+        let body_text = String::from_utf8_lossy(&body_bytes);
+        assert_eq!(
+            st, 200,
+            "ClickHouse HTTP CREATE DICTIONARY with line break in table name must return 200: {body_text}"
+        );
+        let warning_lines: Vec<&str> = hdrs
+            .lines()
+            .filter(|l| l.starts_with("x-trajectdb-warning:"))
+            .collect();
+        assert_eq!(
+            warning_lines.len(),
+            1,
+            "expected exactly one X-TrajectDB-Warning header line:
+{hdrs}"
+        );
+        assert!(
+            !hdrs.lines().any(|l| l.starts_with("x-extra-line:")),
+            "line break in table name must never start an extra HTTP header line:
+{hdrs}"
+        );
+        assert!(
+            warning_lines[0].contains("dictionary 'hdr_d'"),
+            "warning header must name dictionary 'hdr_d': {}",
+            warning_lines[0]
+        );
+
+        // Part D: Active-database scoping for virtual-meaning `end_users`.
+        // Physical `analytics.end_users` exists with split rows, and shard 0 also holds a span so
+        // virtual `default.end_users` is non-empty, while physical `default.end_users` does NOT
+        // exist.
+        assert_eq!(post_sql(&coord, "CREATE DATABASE IF NOT EXISTS analytics").0, 200);
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE TABLE analytics.end_users (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+        );
+        assert_eq!(st, 200, "create analytics.end_users: {body}");
+        assert_eq!(
+            post_sql(&a0, "INSERT INTO analytics.end_users VALUES ('u1','pro')").0,
+            200
+        );
+        let span_payload = r#"{"spans":[{"trace_id":"000000000000000000000000000000bb","span_id":"0000000000000001","name":"root","kind":"llm","user_id":"only_shard0_user"}]}"#;
+        let (st, body) = http_request(&a0, "POST", "/api/v1/spans/batch", span_payload);
+        assert!((200..300).contains(&st), "ingest span to shard0: {st} {body}");
+
+                // Direct DDL in `default` over unqualified `end_users` must check `default.end_users`
+        // (not `analytics.end_users`, and never scan virtual `end_users`): the coordinator must
+        // NOT emit a split-table refusal; instead the shards reject with Not found for
+        // `default.end_users`.
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY default_eu_d (user_id String, plan String) PRIMARY KEY user_id              SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(st, 400, "shards must reject missing default.end_users: {body}");
+        assert!(
+            body.contains("default.end_users") && !body.contains("is not complete on every shard"),
+            "unqualified end_users in default must not trigger split-table refusal from analytics.end_users or virtual end_users: {body}"
+        );
+
+        // Direct DDL with `X-ClickHouse-Database: analytics` over unqualified `end_users` MUST
+        // check `analytics.end_users` (which has split rows) and return the split-table refusal!
+        let analytics_req = format!(
+            r#"{{"query":{}}}"#,
+            json::JsonValue::String(
+                "CREATE DICTIONARY default.analytics_eu_d (user_id String, plan String) PRIMARY KEY user_id                  SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)"
+                    .into()
+            )
+            .to_canonical_string()
+        );
+        let (st, _, resp_bytes) = http_raw(
+            &coord,
+            "POST",
+            "/api/v1/query",
+            &[("X-ClickHouse-Database", "analytics")],
+            analytics_req.as_bytes(),
+        );
+        let resp_body = String::from_utf8_lossy(&resp_bytes);
+        assert_eq!(
+            st, 400,
+            "unqualified end_users with X-ClickHouse-Database: analytics must refuse split analytics.end_users: {resp_body}"
+        );
+        assert!(
+            resp_body.contains("end_users") && resp_body.contains("is not complete on every shard"),
+            "400 must be the coordinator split-table refusal for analytics.end_users: {resp_body}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

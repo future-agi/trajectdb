@@ -144,6 +144,10 @@ coordinator:
   workers: 32
   serviceType: ClusterIP
   minAvailable: 1
+  # Custom tables replicated to every shard on coordinator INSERT so table-backed dictionaries
+  # return complete results across all shards. New multi-shard installs should list
+  # ["end_users", "trace_sessions"] before running migrations.
+  broadcastDimensionTables: []
   hpa:
     enabled: true
     minReplicas: 2

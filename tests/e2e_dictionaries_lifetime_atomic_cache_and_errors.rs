@@ -1617,3 +1617,388 @@ fn multi_raft_two_replica_table_dictionary_no_unreplicated_refresh_divergence() 
         );
     }
 }
+
+#[test]
+fn multiraft_migration_split_source_and_seeded_source() {
+    let dir = make_temp_dir("mr_mig_split_dict");
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let mut http0 = String::new();
+    let mut http1 = String::new();
+    let mut raft0 = String::new();
+    let mut raft1 = String::new();
+    let _shards = spawn_and_wait_with_retries("2-shard Multi-Raft cluster", 5, |attempt| {
+        let ports = reserve_distinct_ports(4);
+        http0 = format!("127.0.0.1:{}", ports[0]);
+        raft0 = format!("127.0.0.1:{}", ports[1]);
+        http1 = format!("127.0.0.1:{}", ports[2]);
+        raft1 = format!("127.0.0.1:{}", ports[3]);
+
+        let spawn_mr_shard =
+            |name: &str, shard_id: &str, node_id: &str, http_addr: &str, raft_addr: &str| {
+                let peers = format!("{node_id}={raft_addr}");
+                let data_dir = Path::new(&dir.0).join(format!("{name}_{attempt}"));
+                let mut cmd = Command::new(bin);
+                cmd.args([
+                    "serve",
+                    "--bind",
+                    http_addr,
+                    "--data",
+                    data_dir.to_str().unwrap(),
+                    "--multi-raft-shard-id",
+                    shard_id,
+                    "--multi-raft-node-id",
+                    node_id,
+                    "--multi-raft-bind",
+                    raft_addr,
+                    "--multi-raft-peers",
+                    &peers,
+                    "--multi-raft-heartbeat-ms",
+                    "40",
+                    "--multi-raft-election-timeout-ms",
+                    "160",
+                ]);
+                ChildGuard::spawn(
+                    cmd,
+                    dir.0.join(format!("stderr_{name}_{attempt}.log")),
+                    "Multi-Raft shard",
+                )
+            };
+
+        let s0 = spawn_mr_shard("mr_s0", "0", "1", &http0, &raft0);
+        let s1 = spawn_mr_shard("mr_s1", "1", "2", &http1, &raft1);
+        vec![(http0.clone(), s0), (http1.clone(), s1)]
+    });
+
+    let mr_spec = format!("0=1@http://{http0}|{raft0},1=2@http://{http1}|{raft1}");
+    let coord_nodes = spawn_and_wait_with_retries("2-shard Multi-Raft coordinator", 5, |attempt| {
+        let coord_addr = format!("127.0.0.1:{}", reserve_distinct_ports(1)[0]);
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--multi-raft-shards",
+            &mr_spec,
+        ]);
+        let guard = ChildGuard::spawn(
+            cmd,
+            dir.0.join(format!("stderr_coord_mr_{attempt}.log")),
+            "Multi-Raft coordinator",
+        );
+        vec![(coord_addr, guard)]
+    });
+    let coord_addr = coord_nodes[0].0.clone();
+    let _coord = coord_nodes;
+
+    // Wait for both single-node Raft groups to elect leader via CREATE TABLE.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        let (st, _) = http_sql(
+            &coord_addr,
+            "CREATE TABLE IF NOT EXISTS accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+            &[],
+        );
+        if st == 200 {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    assert!(ready, "Multi-Raft coordinator failed to elect leaders");
+
+    let (st, body) = http_sql(&coord_addr, "INSERT INTO accounts VALUES ('u1','pro')", &[]);
+    assert_eq!(st, 200, "insert accounts: {body}");
+
+    let post_mig = |version: &str, name: &str, statements: &[&str]| -> (u16, String) {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("version".to_string(), JsonValue::String(version.to_string()));
+        m.insert("name".to_string(), JsonValue::String(name.to_string()));
+        m.insert(
+            "checksum".to_string(),
+            JsonValue::String(format!("abcd{version}")),
+        );
+        m.insert(
+            "statements".to_string(),
+            JsonValue::Array(
+                statements
+                    .iter()
+                    .map(|s| JsonValue::String((*s).to_string()))
+                    .collect(),
+            ),
+        );
+        let payload = JsonValue::Object(m).to_canonical_string();
+        http_raw(
+            &coord_addr,
+            "POST",
+            "/api/v1/admin/migrations/record",
+            &[],
+            payload.as_bytes(),
+        )
+    };
+
+    // Split source migration on Multi-Raft must NOT be refused; it returns 200 with a warning.
+    let (st, body) = post_mig(
+        "301",
+        "mr_split_acc_dict",
+        &[
+            "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        ],
+    );
+    assert_eq!(
+        st, 200,
+        "Multi-Raft migration creating dictionary over split table must return 200 with warning: {body}"
+    );
+    let mig_doc = json::parse(&body).expect("parse migration json");
+    let warnings = mig_doc
+        .get("warnings")
+        .and_then(|v| v.as_array())
+        .expect("expected warnings array on split-source Multi-Raft migration");
+    assert!(
+        warnings
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|w| w.contains("dictionary 'acc'") && w.contains("accounts")),
+        "warnings must name dictionary 'acc' and accounts: {warnings:?}"
+    );
+
+    for addr in [&http0, &http1] {
+        let (st, raw) = http_raw(addr, "GET", "/api/v1/admin/migrations", &[], &[]);
+        assert_eq!(st, 200);
+        let doc = json::parse(&raw).unwrap();
+        assert_eq!(
+            doc.get("count").and_then(|v| v.as_u64()),
+            Some(1),
+            "migration 301 must be recorded on {addr}"
+        );
+    }
+
+    // Migration-seeded source on Multi-Raft must still succeed (both 1-step and 2-step).
+    let (st, body) = post_mig(
+        "302",
+        "mr_seeded_one",
+        &[
+            "CREATE TABLE mr_seeded (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+            "INSERT INTO mr_seeded VALUES ('u1','pro')",
+            "CREATE DICTIONARY mr_seeded_dict (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'mr_seeded')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        ],
+    );
+    assert_eq!(st, 200, "Multi-Raft seeded migration must succeed: {body}");
+    assert!(
+        json::parse(&body).unwrap().get("warnings").is_none(),
+        "Multi-Raft seeded migration with equal rows must omit warnings: {body}"
+    );
+    for addr in [&http0, &http1] {
+        let (st, resp) = http_sql(addr, "SELECT dictGetString('mr_seeded_dict','plan','u1')", &[]);
+        assert_eq!(st, 200, "dictGetString on {addr}: {resp}");
+        assert_eq!(
+            query_rows_from_json(&resp),
+            vec![vec!["pro".to_string()]],
+            "Multi-Raft shard {addr} must have mr_seeded_dict populated: {resp}"
+        );
+    }
+}
+
+
+#[test]
+fn multiraft_three_replicas_leader_not_first_no_false_400() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::coordinator::{
+        spawn_coordinator_with_config, CoordinatorConfig,
+    };
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::engine::{DbConfig, TrajectDb};
+    use trajectdb::server::http::spawn_server;
+
+    let dir = make_temp_dir("mr_3rep_leader_not_first");
+
+    let spawn_3rep_shard = |shard_id: u32, base_node_id: u64| {
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut http_srvs = Vec::new();
+        let mut http_addrs = Vec::new();
+        for i in 0..3u64 {
+            let nid = base_node_id + i;
+            let data = dir.0.join(format!("s{shard_id}_n{nid}"));
+            let mut ncfg = MultiRaftNodeConfig::new(nid, "127.0.0.1:0", &data);
+            ncfg.heartbeat_ms = 40;
+            ncfg.election_timeout_ms = 160;
+            let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn MultiRaftClusterNode");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&data)).expect("open TrajectDb"));
+            let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).expect("spawn http server");
+            let http_addr = format!("http://{}", srv.addr);
+            nodes.push(node);
+            dbs.push(db);
+            http_srvs.push(srv);
+            http_addrs.push(http_addr);
+        }
+        for i in 0..3usize {
+            let self_id = nodes[i].node_id();
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|n| n.node_id() != self_id)
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            nodes[i]
+                .add_shard(shard_id, peers, dbs[i].clone(), None)
+                .expect("add shard");
+        }
+        // Wait for elected leader to commit its initial no-op.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let leader_idx = loop {
+            if let Some(pos) = nodes.iter().position(|n| {
+                n.shard_status(shard_id)
+                    .is_ok_and(|st| st.role == RaftRole::Leader && st.commit_index >= 1)
+            }) {
+                break pos;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for shard {shard_id} leader"
+            );
+            thread::sleep(Duration::from_millis(30));
+        };
+        (nodes, dbs, http_srvs, http_addrs, leader_idx)
+    };
+
+    let (s0_nodes, s0_dbs, s0_srvs, s0_http, s0_leader) = spawn_3rep_shard(0, 1);
+    let (s1_nodes, s1_dbs, s1_srvs, s1_http, s1_leader) = spawn_3rep_shard(1, 11);
+
+    // Order BOTH shards so a follower is FIRST and the leader is LAST in the configured list.
+    let s0_lag = (s0_leader + 1) % 3;
+    let s0_other = (s0_leader + 2) % 3;
+    let s0_order = [s0_lag, s0_other, s0_leader];
+
+    let s1_lag = (s1_leader + 1) % 3;
+    let s1_other = (s1_leader + 2) % 3;
+    let s1_order = [s1_lag, s1_other, s1_leader];
+
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, s0_order.iter().map(|&i| s0_http[i].clone()).collect());
+    ring.add_shard(1, s1_order.iter().map(|&i| s1_http[i].clone()).collect());
+
+    let mut replicas: HashMap<u32, Vec<ShardReplicaEndpoint>> = HashMap::new();
+    replicas.insert(
+        0,
+        s0_order
+            .iter()
+            .map(|&i| {
+                ShardReplicaEndpoint::new(
+                    s0_nodes[i].node_id(),
+                    0,
+                    s0_http[i].clone(),
+                    s0_nodes[i].addr().to_string(),
+                )
+            })
+            .collect(),
+    );
+    replicas.insert(
+        1,
+        s1_order
+            .iter()
+            .map(|&i| {
+                ShardReplicaEndpoint::new(
+                    s1_nodes[i].node_id(),
+                    1,
+                    s1_http[i].clone(),
+                    s1_nodes[i].addr().to_string(),
+                )
+            })
+            .collect(),
+    );
+    let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+    let cfg = CoordinatorConfig::new("127.0.0.1:0")
+        .with_multi_raft_router(router)
+        .with_broadcast_dimension_tables(["accounts"]);
+    let coord = spawn_coordinator_with_config(ring, cfg).expect("spawn coordinator");
+    let coord_addr = coord.addr.clone();
+
+    // 1. Create `accounts` across all replicas of both shards, and wait until the first-listed
+    //    follower on shard 0 has applied the physical table.
+    let (st, body) = http_sql(
+        &coord_addr,
+        "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+        &[],
+    );
+    assert_eq!(st, 200, "create accounts: {body}");
+    let lag0_http_addr = s0_http[s0_lag].strip_prefix("http://").unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, resp) = http_sql(&lag0_http_addr, "SELECT count() FROM accounts FINAL", &[]);
+        if st == 200 && query_rows_from_json(&resp) == vec![vec!["0".to_string()]] {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "first-listed follower did not apply CREATE TABLE accounts: {st} {resp}"
+        );
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    // 2. Stop ONLY the Raft node of the first-listed follower (`s0_lag`) while keeping its HTTP
+    //    server live so it continues answering HTTP 200 with 0 rows for `accounts`!
+    s0_nodes[s0_lag].stop();
+
+    // 3. Insert a row through the coordinator (broadcast to both shards; shard 0 commits via
+    //    quorum `{s0_other, s0_leader}` while `s0_lag` stays at 0 rows).
+    let (st, body) = http_sql(&coord_addr, "INSERT INTO accounts VALUES ('u1','pro')", &[]);
+    assert_eq!(st, 200, "insert accounts: {body}");
+
+    // Confirm the first server in shard 0's configured list is still live AND behind (0 rows).
+    let (st, stale_resp) = http_sql(&lag0_http_addr, "SELECT count() FROM accounts FINAL", &[]);
+    assert_eq!(st, 200, "lagging follower HTTP must still answer 200: {stale_resp}");
+    assert_eq!(
+        query_rows_from_json(&stale_resp),
+        vec![vec!["0".to_string()]],
+        "first-listed follower must still hold 0 rows: {stale_resp}"
+    );
+
+    // 4. CREATE DICTIONARY through coordinator must ask the leader first (not the stale first
+    //    server in the list) -> 200, no false 400!
+    let (st, body) = http_sql(
+        &coord_addr,
+        "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+         SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        &[],
+    );
+    assert_eq!(
+        st, 200,
+        "3-replica Multi-Raft CREATE DICTIONARY with leader not first must not return false 400: {body}"
+    );
+    assert!(
+        !body.contains("warnings"),
+        "complete listed table must not warn: {body}"
+    );
+
+    // Confirm lookups succeed on both shards' leaders.
+    let s0_leader_addr = s0_http[s0_leader].strip_prefix("http://").unwrap();
+    let s1_leader_addr = s1_http[s1_leader].strip_prefix("http://").unwrap();
+    for addr in [s0_leader_addr, s1_leader_addr] {
+        let (st, resp) = http_sql(addr, "SELECT dictGetString('acc','plan','u1')", &[]);
+        assert_eq!(st, 200, "dictGetString on leader {addr}: {resp}");
+        assert_eq!(
+            query_rows_from_json(&resp),
+            vec![vec!["pro".to_string()]],
+            "leader {addr} must resolve u1 -> pro: {resp}"
+        );
+    }
+
+    drop(coord);
+    for n in &s0_nodes {
+        n.stop();
+    }
+    for n in &s1_nodes {
+        n.stop();
+    }
+    drop(s0_srvs);
+    drop(s1_srvs);
+    drop(s0_dbs);
+    drop(s1_dbs);
+}
