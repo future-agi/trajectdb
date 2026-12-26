@@ -2840,7 +2840,7 @@ impl CompiledBm25Query {
         if payload.is_empty() {
             return 0;
         }
-        // Ultra-fast zero-allocation ASCII path when both query and payload are pure ASCII.
+        // Fast zero-allocation ASCII path when both query and payload are pure ASCII.
         if self.all_ascii && payload.is_ascii() {
             let n = payload.len();
             let mut i = 0usize;

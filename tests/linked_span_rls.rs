@@ -537,7 +537,7 @@ fn null_literal_policy_never_matches_missing_or_null_project() -> Result<()> {
     }
 
     for pass in ["memtable", "flushed"] {
-        // Under fail-closed NULL RLS semantics (`TRA-226`), a policy value of 'NULL' or 'null'
+        // Under fail-closed NULL RLS semantics, a policy value of 'NULL' or 'null'
         // denies all rows (missing, JSON null, and literal strings) identically across spans and
         // every trace-linked table, while superuser positive control sees all 4 rows.
         for role in ["null_upper_reader", "null_lower_reader"] {
@@ -1507,5 +1507,117 @@ fn replicated_apply_dml_and_mv_match_at_levels_1_and_2() -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn scores_from_column_aliases_keep_stored_trace_id_for_row_policy() -> Result<()> {
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let acme_tid = TraceId([0xa1; 16]);
+        let globex_tid = TraceId([0xb2; 16]);
+        let human_tid = TraceId::parse_flexible("HUMAN")?;
+
+        let populate = |db: &TrajectDb| -> Result<()> {
+            let mut human_sp = span(human_tid, 1, "acme");
+            human_sp.set_raw_ids(Some("HUMAN"), None, None);
+            db.ingest_spans(vec![
+                human_sp,
+                span(acme_tid, 2, "acme"),
+                span(globex_tid, 3, "globex"),
+            ])?;
+            db.flush()
+        };
+        if remote {
+            let cfg = StatelessS3Config::new("scores-alias-rls", dir.0.join("cache"));
+            db.attach_stateless_s3(Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()),
+                cfg,
+                None,
+            )?));
+        }
+        populate(&db)?;
+        db.put_scores(vec![
+            score(acme_tid, None, "acme_score"),
+            score(globex_tid, None, "globex_score"),
+        ])?;
+        roles(&db)?;
+
+        let sql = "SELECT * FROM scores AS s(score_id, real_trace, real_span, name, value_num, value_bool, value_cat, trace_id, experiment_id, dataset_item_id, rationale, created_ns)";
+        assert_eq!(
+            db.query_as_role(sql, Some("owner_su"))?.rows.len(),
+            2,
+            "remote={remote}: superuser must see both scores"
+        );
+        let res = db.query_as_role(sql, Some("tenant_reader"))?;
+        assert_eq!(
+            res.columns,
+            vec![
+                "score_id",
+                "real_trace",
+                "real_span",
+                "name",
+                "value_num",
+                "value_bool",
+                "value_cat",
+                "trace_id",
+                "experiment_id",
+                "dataset_item_id",
+                "rationale",
+                "created_ns",
+            ],
+            "remote={remote}: output columns must reflect FROM aliases"
+        );
+        let names: Vec<JsonValue> = res.rows.iter().map(|r| r[0].clone()).collect();
+        assert_eq!(
+            names,
+            vec![JsonValue::String("acme_score".into())],
+            "remote={remote}: row policy on scores must evaluate stored trace_id before alias rename"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn experiments_from_column_aliases_keep_stored_experiment_id_for_row_policy() -> Result<()> {
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let acme_tid = TraceId([0xc3; 16]);
+        let populate = |db: &TrajectDb| -> Result<()> {
+            let mut own = span(acme_tid, 1, "acme");
+            own.experiment_id = "gpt-4o".into();
+            db.ingest_spans(vec![own])?;
+            db.flush()
+        };
+        if remote {
+            let cfg = StatelessS3Config::new("exp-alias-rls", dir.0.join("cache"));
+            db.attach_stateless_s3(Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()),
+                cfg,
+                None,
+            )?));
+        }
+        populate(&db)?;
+        let exp_json = json::parse(
+            r#"{"experiment_id":"globex_run","name":"globex_run","model":"gpt-4o"}"#,
+        )?;
+        db.put_experiment(Experiment::from_json(&exp_json)?)?;
+        roles(&db)?;
+
+        let sql = "SELECT * FROM experiments AS e(real_id, name, dataset_name, agent_name, agent_version, experiment_id)";
+        assert_eq!(
+            db.query_as_role(sql, Some("owner_su"))?.rows.len(),
+            1,
+            "remote={remote}: superuser must see globex_run"
+        );
+        let res = db.query_as_role(sql, Some("tenant_reader"))?;
+        assert!(
+            res.rows.is_empty(),
+            "remote={remote}: row policy on experiments must evaluate stored experiment_id before alias rename, got {:?}",
+            res.rows
+        );
+    }
     Ok(())
 }

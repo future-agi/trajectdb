@@ -856,7 +856,7 @@ fn normalize_tape_rel_path(rel: &str) -> Result<String> {
 
 /// Restore every verified entry from a `.ttape` archive back into `dst_dir` (preventing path
 /// traversal and NEVER shrinking or overwriting a live append-only `chunks/` file with an older
-/// or divergent copy — `TRA-19`).
+/// or divergent copy).
 pub fn restore_tape_archive(
     tape_path: impl AsRef<Path>,
     dst_dir: impl AsRef<Path>,
@@ -866,7 +866,7 @@ pub fn restore_tape_archive(
 
 /// Same as [`restore_tape_archive`], additionally returning `(any_chunk_file_written, files_written)`
 /// even when Pass 2 fails partway through so callers know whether `merkle_idx/` must be rebuilt
-/// (`TRA-19`).
+/// .
 pub fn restore_tape_archive_with_stats(
     tape_path: impl AsRef<Path>,
     dst_dir: impl AsRef<Path>,
@@ -1070,7 +1070,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
             return (Err(e), any_chunk_written, files_written, Vec::new());
         }
         // Count the renamed file BEFORE directory fsync so a post-rename fsync failure still
-        // triggers `merkle_idx/` rebuild (`TRA-19`).
+        // triggers `merkle_idx/` rebuild.
         files_written += 1;
         if is_chunk_file {
             any_chunk_written = true;
@@ -1081,7 +1081,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
             return (Err(e.into()), any_chunk_written, files_written, Vec::new());
         }
     }
-    // Report actual files written (excluding skipped live/identical entries) as `entries_count` (`TRA-19`).
+    // Report actual files written (excluding skipped live/identical entries) as `entries_count`.
     report.entries_count = files_written;
     (Ok(report), any_chunk_written, files_written, merge_chunks)
 }
