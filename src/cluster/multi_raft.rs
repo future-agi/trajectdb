@@ -16864,10 +16864,13 @@ impl ShardRaftGroup {
                         }
                     }
                 }
-                writes_spans = is_span_ingest_http_write(&auth_req.method, &auth_req.path);
-                if writes_spans && http_write_needs_non_finite_float(&auth_req, self.apply_level())
-                {
-                    batch_needs_non_finite_float = true;
+                if deferred_http_write_precheck_err.is_none() {
+                    writes_spans = is_span_ingest_http_write(&auth_req.method, &auth_req.path);
+                    if writes_spans
+                        && http_write_needs_non_finite_float(&auth_req, self.apply_level())
+                    {
+                        batch_needs_non_finite_float = true;
+                    }
                 }
                 // Resolve a raw image's owner here, from the body and the caller's scope, and
                 // write the resolved `user_id` into the body. The entry is marked as owned in the
@@ -16935,22 +16938,22 @@ impl ShardRaftGroup {
                     mcap_spec_decode =
                         crate::server::routes::mcap_request_requires_spec_decode(&auth_req);
                 }
-                let (http_geo_tids, http_overlay_spans) =
-                    crate::server::routes::extract_replicated_http_geo_trace_ids(
-                        &self.db,
-                        &auth_req,
-                        &verified,
-                    );
-                geo_trace_ids.extend(http_geo_tids);
-                geo_overlay_spans.extend(http_overlay_spans);
                 if deferred_http_write_precheck_err.is_none() {
+                    let (http_geo_tids, http_overlay_spans) =
+                        crate::server::routes::extract_replicated_http_geo_trace_ids(
+                            &self.db,
+                            &auth_req,
+                            &verified,
+                        );
+                    geo_trace_ids.extend(http_geo_tids);
+                    geo_overlay_spans.extend(http_overlay_spans);
                     geo_precheck_http = Some((auth_req.clone(), verified.clone()));
                 }
                 // At apply level 2+, enforce deterministic (cache-free) geo-residency checks for
                 // structured write routes on the leader BEFORE appending `ApplyLocalHttpWrite` to
                 // the Raft log, so disallowed writes are refused without entering the log while
                 // any node-local policy drift on a committed entry still halts followers loudly.
-                {
+                if deferred_http_write_precheck_err.is_none() {
                     geo_pre_checked_level = Some(effective_level);
                     let _level =
                         crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
@@ -17436,7 +17439,8 @@ impl ShardRaftGroup {
                 {
                     reject_reserved_materialized_body_keys(path, &final_body)?;
                 }
-                if check_eqver_below_level
+                if deferred_http_write_precheck_err.is_none()
+                    && check_eqver_below_level
                     && let Some(mut extracted) =
                         crate::server::routes::extract_http_lww_spans_for_raft_propose(
                             &self.db,
