@@ -42203,6 +42203,104 @@ fn propose_register_shard_until_resolved(
     }
 }
 
+const STATELESS_S3_SETTING_QUERY: &[u8] =
+    br#"{"query":"SELECT value FROM system.settings WHERE name = 'stateless_s3'"}"#;
+
+fn parse_stateless_s3_setting(body: &[u8]) -> std::result::Result<bool, String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("invalid UTF-8: {e}"))?;
+    let val = json::parse(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    let rows = val
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "response missing 'rows' array".to_string())?;
+    if rows.len() != 1 {
+        return Err(format!("expected 1 row, got {}", rows.len()));
+    }
+    let cell = rows[0]
+        .get("value")
+        .or_else(|| rows[0].as_array().and_then(|arr| arr.first()))
+        .ok_or_else(|| "row missing 'value'".to_string())?;
+    match cell {
+        JsonValue::String(s) if s == "true" => Ok(true),
+        JsonValue::String(s) if s == "false" => Ok(false),
+        other => Err(format!("unexpected stateless_s3 value: {other:?}")),
+    }
+}
+
+fn stateless_source_rebalance_error(src_sid: u32) -> String {
+    format!(
+        "live rebalance is refused: source shard {src_sid} runs --stateless-s3; its spans are in the object store and cannot be exported for a rebalance"
+    )
+}
+
+/// Check whether any source shard runs in `--stateless-s3` mode by querying `system.settings`
+/// through [`send_with_safe_failover`] so endpoint ordering and failover match the rebalance
+/// export path.
+///
+/// Returns `Ok(None)` when `multi_raft_router` is attached (Multi-Raft replicas cannot run in
+/// stateless mode) or every source answers `"false"`, `Ok(Some(shard_id))` on the first source
+/// that answers `"true"`, passes through HTTP 401/403 from a shard, and fails closed with HTTP
+/// 502 on any other status, transport error, or missing/unexpected response.
+fn find_stateless_source(
+    state: &CoordinatorState,
+    sources: &[(u32, Vec<String>)],
+    hdrs: &[(String, String)],
+) -> std::result::Result<Option<u32>, (u16, String)> {
+    if state.multi_raft_router.is_some() {
+        return Ok(None);
+    }
+    for (src_sid, src_eps) in sources {
+        let (code, body) = send_with_safe_failover(
+            state,
+            src_eps,
+            "POST",
+            "/api/v1/query",
+            STATELESS_S3_SETTING_QUERY,
+            hdrs,
+            true,
+            state.max_fanin_bytes,
+        )
+        .map_err(|e| {
+            (
+                502,
+                format!("failed to check stateless_s3 setting on source shard {src_sid}: {e}"),
+            )
+        })?;
+        if matches!(code, 401 | 403) {
+            return Err((
+                code,
+                format!(
+                    "source shard {src_sid} refused stateless_s3 check (HTTP {code}): {}",
+                    String::from_utf8_lossy(&body)
+                ),
+            ));
+        }
+        if !(200..300).contains(&code) {
+            return Err((
+                502,
+                format!(
+                    "source shard {src_sid} stateless_s3 check returned HTTP {code}: {}",
+                    String::from_utf8_lossy(&body)
+                ),
+            ));
+        }
+        match parse_stateless_s3_setting(&body) {
+            Ok(true) => return Ok(Some(*src_sid)),
+            Ok(false) => {}
+            Err(reason) => {
+                return Err((
+                    502,
+                    format!(
+                        "source shard {src_sid} stateless_s3 check returned unexpected answer ({reason}): {}",
+                        String::from_utf8_lossy(&body)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Background half of the `RegisterShard` roll-forward, run by the roll-forward worker: while
 /// the active pre-cutover migration records an unknown `RegisterShard` outcome, propose the
 /// same idempotent command again, at most once per `next_at` interval, and stop (clearing the
@@ -42234,6 +42332,32 @@ fn retry_unknown_register_shard(state: &CoordinatorState, next_at: &mut Instant)
     // while `rebalance.pruning` is active.
     if fetch_raft_catalog_shard_ids(state).is_some_and(|sids| sids.contains(&shard_id)) {
         set_register_outcome_unknown(state, shard_id, false);
+        return;
+    }
+    // Only a clear confirmation that a source shard runs `--stateless-s3` stops the retry;
+    // an auth or transport error (such as 401 when no default admin key is configured) must
+    // not block local clusters from finishing an in-flight registration.
+    let ring_sources: Vec<(u32, Vec<String>)> = state
+        .ring
+        .read()
+        .ok()
+        .map(|r| {
+            r.all_shards()
+                .into_iter()
+                .filter(|s| s.shard_id != shard_id)
+                .map(|s| (s.shard_id, s.endpoints.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let hdrs = state
+        .roll_forward_hdrs
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if let Ok(Some(src_sid)) = find_stateless_source(state, &ring_sources, &hdrs) {
+        eprintln!(
+            "[trajectdb-coord] warning: refusing RegisterShard({shard_id}) retry because source shard {src_sid} runs --stateless-s3"
+        );
         return;
     }
     let cmd = ClusterCatalogCommand::RegisterShard {
@@ -42807,13 +42931,30 @@ fn handle_cluster_rebalance(
         );
     }
 
+    // Check every existing ring shard before pre-flight or mutating migration state: shards
+    // running `--stateless-s3` store spans in object storage and cannot export them for rebalance.
+    let ring_sources: Vec<(u32, Vec<String>)> = {
+        let Ok(ring) = state.ring.read() else {
+            return HttpResponse::error_json(500, "coordinator ring lock poisoned");
+        };
+        ring.all_shards()
+            .into_iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect()
+    };
+    match find_stateless_source(state, &ring_sources, &internal_hdrs) {
+        Ok(None) => {}
+        Ok(Some(src_sid)) => {
+            return HttpResponse::error_json(400, &stateless_source_rebalance_error(src_sid));
+        }
+        Err((code, msg)) => {
+            return HttpResponse::error_json(code, &msg);
+        }
+    }
+
     // P1-7: Verify caller holds admin privileges against an existing trusted source shard BEFORE
     // dialing any candidate target endpoint or mutating migration state!
-    let preflight_source: Option<(u32, Vec<String>)> = state
-        .ring
-        .read()
-        .ok()
-        .and_then(|r| r.all_shards().first().map(|s| (s.shard_id, s.endpoints.clone())));
+    let preflight_source: Option<(u32, Vec<String>)> = ring_sources.first().cloned();
     if let Some((src_sid, src_eps)) = preflight_source {
         match send_with_safe_failover(
             state,
@@ -44428,6 +44569,9 @@ fn backfill_pass_for_migration(
     rebalance_epoch: u64,
     migrated_by_source: &mut HashMap<u32, HashSet<String>>,
 ) -> std::result::Result<u64, (u16, String)> {
+    if let Some(src_sid) = find_stateless_source(state, source_shards, internal_hdrs)? {
+        return Err((400, stateless_source_rebalance_error(src_sid)));
+    }
     const PAGE_LIMIT: usize = 2_000;
     let mut imported_count = 0u64;
     let dst_probe_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
@@ -50711,6 +50855,8 @@ mod tests {
                     }
                     let (code, body) = if req_line.contains("/route_fence") {
                         (200u16, r#"{"min_route_epoch":7,"drained":true}"#)
+                    } else if req_line.contains("/api/v1/query") {
+                        (200u16, r#"{"rows":[{"value":"false"}]}"#)
                     } else if req_line.contains("/export_scores") {
                         (200u16, r#"{"scores":[]}"#)
                     } else if req_line.contains("/export") {
@@ -55054,6 +55200,9 @@ mod route_fence_cutover_tests {
             Some((status, body)) if line.starts_with(&format!("POST {ROUTE_FENCE_PATH}")) => {
                 (status, body.to_string())
             }
+            _ if line.starts_with("POST /api/v1/query") => {
+                (200, r#"{"rows":[{"value":"false"}]}"#.to_string())
+            }
             _ => (200, ok.clone()),
         })
     }
@@ -55220,6 +55369,249 @@ mod route_fence_cutover_tests {
         assert!(fence < prune);
         assert!(position_of(&target_seen, &fence_line).is_some());
         drop(coord);
+    }
+
+    /// A post-cutover roll-forward refuses to export or prune any source shard that answers
+    /// `stateless_s3 = "true"`, keeping the migration in `Pruning` and never issuing a prune.
+    #[test]
+    fn roll_forward_refuses_a_stateless_source() {
+        let (target, _target_seen) = spawn_rollforward_shard(7, None);
+        // Find a trace ID that routes to target shard 3 in the target ring.
+        let mut ring_for_key = parse_shard_spec("0=http://127.0.0.1:9").unwrap();
+        ring_for_key.add_shard(3, vec![target.clone()]);
+        let moved_tid = (1u64..10_000)
+            .map(|n| {
+                let mut b = [0u8; 16];
+                b[8..16].copy_from_slice(&n.to_be_bytes());
+                crate::TraceId(b).to_hex()
+            })
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                ring_for_key.route(&key).map(|s| s.shard_id) == Some(3)
+            })
+            .expect("must find a trace ID routed to shard 3");
+        let score_body = format!(
+            r#"{{"count":1,"scores":[{{"score_id":"s1","trace_id":"{moved_tid}","name":"quality","value_num":0.9,"source":"HUMAN"}}]}}"#
+        );
+        let fence_prefix = format!("POST {ROUTE_FENCE_PATH}");
+        let (src, src_seen) = spawn_route_stub(move |line| {
+            if line.starts_with(&fence_prefix) {
+                (200, r#"{"drained":true,"min_route_epoch":7}"#.to_string())
+            } else if line.starts_with("POST /api/v1/query") {
+                (200, r#"{"rows":[{"value":"true"}]}"#.to_string())
+            } else if line.starts_with("GET /api/v1/internal/shard/export_scores") {
+                (200, score_body.clone())
+            } else if line.starts_with("GET /api/v1/internal/shard/export") {
+                (200, r#"{"spans":[]}"#.to_string())
+            } else if line.starts_with("POST /api/v1/internal/shard/prune_traces") {
+                (200, r#"{"pruned_traces":1}"#.to_string())
+            } else {
+                (200, r#"{"ok":true}"#.to_string())
+            }
+        });
+
+        let coord = raft_coordinator(&src, &target);
+        let st: &CoordinatorState = coord.state();
+        st.roll_forward_in_progress.store(true, Ordering::Release);
+        *st.active_migration.write().unwrap() = Some(pruning_migration(&src, &target, 7));
+
+        let res = run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(1));
+        assert!(
+            matches!(&res, Err((400, msg)) if msg.contains("--stateless-s3") && msg.contains("shard 0")),
+            "expected HTTP 400 naming stateless source shard 0, got {res:?}"
+        );
+        assert_eq!(phase_of(st), Some(RebalancePhase::Pruning));
+        let last_err = st
+            .active_migration
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.last_error.clone());
+        assert!(
+            last_err
+                .as_deref()
+                .is_some_and(|e| e.contains("--stateless-s3")),
+            "expected last_error to record stateless refusal: {last_err:?}"
+        );
+        let seen = src_seen.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|r| r.starts_with("POST /api/v1/query")),
+            "source shard must be queried for stateless_s3: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/internal/shard/prune_traces")),
+            "prune_traces must never be sent to a stateless source: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|r| r.starts_with("GET /api/v1/internal/shard/export")),
+            "export must not be sent after stateless_s3 refusal: {seen:?}"
+        );
+        drop(coord);
+    }
+
+    /// Background `RegisterShard` retries check ring sources with `roll_forward_hdrs`: a clear
+    /// `"true"` answer stops the proposal, while an error (such as HTTP 401 when no default admin
+    /// key is configured) does not block local clusters from proposing `RegisterShard`.
+    #[test]
+    fn stateless_source_stops_the_register_retry() {
+        let run_case = |src_reply: (u16, &'static str), hdrs: Vec<(String, String)>| {
+            let (src, src_seen) = spawn_route_stub(move |line| {
+                if line.starts_with("POST /api/v1/query") {
+                    (src_reply.0, src_reply.1.to_string())
+                } else {
+                    (200, r#"{"ok":true}"#.to_string())
+                }
+            });
+            let topology = format!(r#"{{"epoch":1,"shards":{{"0":["{src}"]}},"metadata":{{}}}}"#);
+            let (raft, raft_seen) = spawn_route_stub(move |line| {
+                if line.starts_with("POST /propose") {
+                    (200, r#"{"epoch":2}"#.to_string())
+                } else {
+                    (200, topology.clone())
+                }
+            });
+            let ring = parse_shard_spec(&format!("0={src}")).unwrap();
+            let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+            cfg.raft_http_endpoints = vec![raft];
+            cfg.shard_connect_timeout_ms = 500;
+            let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+            let st: &CoordinatorState = coord.state();
+            // Hold rebalance_cutover_started while setting up state so the background thread
+            // does not race with setup, then release and invoke the retry directly.
+            st.rebalance_cutover_started.store(true, Ordering::Release);
+            *st.roll_forward_hdrs.write().unwrap() = hdrs;
+            let mut target_ring = ring.clone();
+            let target_ep = "http://127.0.0.1:19".to_string();
+            target_ring.add_shard(3, vec![target_ep.clone()]);
+            let mut mig = ActiveMigration::new(3, vec![target_ep], target_ring);
+            mig.phase = RebalancePhase::Verifying;
+            mig.dual_write_active = true;
+            mig.register_outcome_unknown = true;
+            *st.active_migration.write().unwrap() = Some(mig);
+            st.rebalance_cutover_started.store(false, Ordering::Release);
+
+            let mut next_at = Instant::now() - Duration::from_secs(1);
+            retry_unknown_register_shard(st, &mut next_at);
+
+            let src_reqs = src_seen.lock().unwrap().clone();
+            let raft_reqs = raft_seen.lock().unwrap().clone();
+            let flag_after = st
+                .active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|m| m.register_outcome_unknown);
+            drop(coord);
+            (src_reqs, raft_reqs, flag_after)
+        };
+
+        // Case 1: Source reports stateless_s3 = "true" -> no RegisterShard proposal is sent.
+        let (src_reqs, raft_reqs, flag_after) = run_case(
+            (200, r#"{"rows":[{"value":"true"}]}"#),
+            vec![("authorization".to_string(), "Bearer retry-admin".to_string())],
+        );
+        assert!(
+            src_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/query") && r.contains("Bearer retry-admin")),
+            "retry check must query stateless_s3 with roll_forward_hdrs: {src_reqs:?}"
+        );
+        assert!(
+            !raft_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
+            "stateless source must stop RegisterShard retry: {raft_reqs:?}"
+        );
+        assert_eq!(
+            flag_after,
+            Some(true),
+            "unknown outcome flag must stay set when retry is withheld"
+        );
+
+        // Case 2: Source answers 401 -> error must NOT stop RegisterShard proposal.
+        let (src_reqs, raft_reqs, _flag_after) =
+            run_case((401, r#"{"error":"unauthorized"}"#), Vec::new());
+        assert!(
+            src_reqs.iter().any(|r| r.starts_with("POST /api/v1/query")),
+            "retry check must have queried the source: {src_reqs:?}"
+        );
+        assert!(
+            raft_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
+            "HTTP 401 from source must not stop RegisterShard retry: {raft_reqs:?}"
+        );
+    }
+
+    /// `find_stateless_source` fails over past HTTP 503 onto a healthy peer answering `"false"`,
+    /// returns HTTP 502 when only 503 or unexpected bodies are returned, passes through 401/403,
+    /// identifies the first stateless source across multiple shards, and skips when Multi-Raft
+    /// replicas are attached.
+    #[test]
+    fn find_stateless_source() {
+        let (ep_503, _) = spawn_route_stub(|_| (503, r#"{"error":"draining"}"#.to_string()));
+        let (ep_false, _) =
+            spawn_route_stub(|_| (200, r#"{"rows":[{"value":"false"}]}"#.to_string()));
+        let (ep_true, _) =
+            spawn_route_stub(|_| (200, r#"{"rows":[{"value":"true"}]}"#.to_string()));
+        let (ep_bad, _) = spawn_route_stub(|_| (200, r#"{"rows":[]}"#.to_string()));
+        let (ep_401, _) = spawn_route_stub(|_| (401, r#"{"error":"unauthorized"}"#.to_string()));
+        let (ep_403, _) = spawn_route_stub(|_| (403, r#"{"error":"forbidden"}"#.to_string()));
+
+        let ring = parse_shard_spec(&format!("0={ep_false}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        // Failover from 503 to "false" yields Ok(None).
+        let res = super::find_stateless_source(
+            st,
+            &[(0, vec![ep_503.clone(), ep_false.clone()])],
+            &[],
+        );
+        assert_eq!(res, Ok(None), "503 followed by false must yield Ok(None)");
+
+        // Only 503 fails closed with 502.
+        let res = super::find_stateless_source(st, &[(0, vec![ep_503.clone()])], &[]);
+        assert!(
+            matches!(res, Err((502, _))),
+            "only 503 must return 502, got {res:?}"
+        );
+
+        // Missing/empty row must never be treated as not stateless.
+        let res = super::find_stateless_source(st, &[(0, vec![ep_bad])], &[]);
+        assert!(
+            matches!(res, Err((502, _))),
+            "empty rows must return 502, got {res:?}"
+        );
+
+        // 401 and 403 are passed through.
+        let res = super::find_stateless_source(st, &[(0, vec![ep_401])], &[]);
+        assert!(matches!(res, Err((401, _))), "expected 401, got {res:?}");
+        let res = super::find_stateless_source(st, &[(0, vec![ep_403])], &[]);
+        assert!(matches!(res, Err((403, _))), "expected 403, got {res:?}");
+
+        // Multiple shards: returns the first stateless shard ID.
+        let res = super::find_stateless_source(
+            st,
+            &[(0, vec![ep_false]), (1, vec![ep_true.clone()])],
+            &[],
+        );
+        assert_eq!(res, Ok(Some(1)));
+        drop(coord);
+
+        // Multi-Raft router attached: always returns Ok(None) without querying endpoints.
+        let router = Arc::new(ShardLeaderRouter::with_replicas(HashMap::new(), None, "localhost"));
+        let mr_cfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router);
+        let mr_coord = spawn_coordinator_with_config(ring, mr_cfg).unwrap();
+        let res = super::find_stateless_source(mr_coord.state(), &[(0, vec![ep_true])], &[]);
+        assert_eq!(res, Ok(None));
+        drop(mr_coord);
     }
 
     /// The recorded fence epoch survives a restart; a file without it (an earlier release)
@@ -57141,6 +57533,8 @@ mod route_fence_cutover_tests {
                             }
                             let (status, body) = if req_line.contains("/internal/shard/import") {
                                 (200u16, imp_b.as_str())
+                            } else if req_line.contains("/api/v1/query") {
+                                (200u16, r#"{"rows":[{"value":"false"}]}"#)
                             } else if req_line.contains("limit=1&") {
                                 (200u16, empty_b.as_str())
                             } else if req_line.contains("offset=0&") {

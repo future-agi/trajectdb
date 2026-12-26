@@ -207,6 +207,32 @@ impl AutomaticSplit {
     }
 
     fn stats(&self, id: u32, endpoints: &[String]) -> Result<ShardLoadSample> {
+        let (setting_status, setting_body) = self.controller.transport().request_any_endpoint(
+            endpoints,
+            "POST",
+            "/api/v1/query",
+            STATELESS_S3_SETTING_QUERY,
+            true,
+            true,
+        )?;
+        if setting_status != 200 {
+            return Err(DbError::Http(format!(
+                "stateless_s3 check from shard {id} returned HTTP {setting_status}"
+            )));
+        }
+        match parse_stateless_s3_setting(&setting_body) {
+            Ok(true) => {
+                return Err(DbError::InvalidArgument(format!(
+                    "automatic split is refused: shard {id} runs --stateless-s3; its spans are in the object store and cannot be exported for a split"
+                )));
+            }
+            Ok(false) => {}
+            Err(reason) => {
+                return Err(DbError::Http(format!(
+                    "shard {id} stateless_s3 check returned unexpected answer: {reason}"
+                )));
+            }
+        }
         let (status, body) = self.controller.transport().request_any_endpoint(
             endpoints,
             "GET",
