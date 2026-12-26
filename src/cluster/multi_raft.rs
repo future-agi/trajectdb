@@ -16194,6 +16194,7 @@ impl ShardRaftGroup {
         // adoption cannot stamp level 2 onto an entry pre-checked at level 1.
         let mut geo_pre_checked_level: Option<u32> = None;
         let mut http_idemp_key: Option<String> = None;
+        let mut rest_object_refusal: Option<DbError> = None;
         // Apply level assumed by a level-sensitive pre-check (score RLS strictness, KMS SHRED, or
         // REST retention stamping). Checked under the runtime lock against
         // `rt.effective_apply_level()` before appending so an adoption or truncation between
@@ -16734,6 +16735,15 @@ impl ShardRaftGroup {
                         verified.resolved_role.as_deref(),
                     );
                 }
+                if self.leader_ready_for_catalog_check()?
+                    && let Err(err) = crate::server::routes::precheck_rest_write_objects(
+                        &self.db,
+                        &auth_req,
+                        &verified,
+                    )
+                {
+                    rest_object_refusal = Some(err);
+                }
                 if method == "POST"
                     && path == "/api/v1/annotations"
                     && let Some(role) = verified.resolved_role.as_deref()
@@ -16756,7 +16766,8 @@ impl ShardRaftGroup {
                     )?;
                     pre_check_apply_level = Some(effective_level);
                 }
-                writes_spans = is_span_ingest_http_write(&auth_req.method, &auth_req.path);
+                writes_spans = rest_object_refusal.is_none()
+                    && is_span_ingest_http_write(&auth_req.method, &auth_req.path);
                 if writes_spans && http_write_needs_non_finite_float(&auth_req, self.apply_level())
                 {
                     batch_needs_non_finite_float = true;
@@ -16786,7 +16797,10 @@ impl ShardRaftGroup {
                 // the log: apply never refuses over the owner, as an earlier release does not.
                 // A push whose chunks have an owner is marked in the log envelope and held back
                 // like an owned image upload.
-                if method.eq_ignore_ascii_case("POST") && path == "/api/v1/edge/sync" {
+                if rest_object_refusal.is_none()
+                    && method.eq_ignore_ascii_case("POST")
+                    && path == "/api/v1/edge/sync"
+                {
                     let edge_level = self.effective_apply_level_snapshot();
                     let resolve_blobs = edge_level
                         >= crate::cluster::apply_level::LEVEL_EDGE_SYNC_BLOB_RESOLUTION;
@@ -16827,20 +16841,21 @@ impl ShardRaftGroup {
                     mcap_spec_decode =
                         crate::server::routes::mcap_request_requires_spec_decode(&auth_req);
                 }
-                let (http_geo_tids, http_overlay_spans) =
-                    crate::server::routes::extract_replicated_http_geo_trace_ids(
-                        &self.db,
-                        &auth_req,
-                        &verified,
-                    );
-                geo_trace_ids.extend(http_geo_tids);
-                geo_overlay_spans.extend(http_overlay_spans);
-                geo_precheck_http = Some((auth_req.clone(), verified.clone()));
-                // At apply level 2+, enforce deterministic (cache-free) geo-residency checks for
-                // structured write routes on the leader BEFORE appending `ApplyLocalHttpWrite` to
-                // the Raft log, so disallowed writes are refused without entering the log while
-                // any node-local policy drift on a committed entry still halts followers loudly.
-                {
+                if rest_object_refusal.is_none() {
+                    let (http_geo_tids, http_overlay_spans) =
+                        crate::server::routes::extract_replicated_http_geo_trace_ids(
+                            &self.db,
+                            &auth_req,
+                            &verified,
+                        );
+                    geo_trace_ids.extend(http_geo_tids);
+                    geo_overlay_spans.extend(http_overlay_spans);
+                    geo_precheck_http = Some((auth_req.clone(), verified.clone()));
+                    // At apply level 2+, enforce deterministic (cache-free) geo-residency checks
+                    // for structured write routes on the leader BEFORE appending
+                    // `ApplyLocalHttpWrite` to the Raft log, so disallowed writes are refused
+                    // without entering the log while any node-local policy drift on a committed
+                    // entry still halts followers loudly.
                     geo_pre_checked_level = Some(effective_level);
                     let _level =
                         crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
@@ -17326,7 +17341,8 @@ impl ShardRaftGroup {
                 {
                     reject_reserved_materialized_body_keys(path, &final_body)?;
                 }
-                if check_eqver_below_level
+                if rest_object_refusal.is_none()
+                    && check_eqver_below_level
                     && let Some(mut extracted) =
                         crate::server::routes::extract_http_lww_spans_for_raft_propose(
                             &self.db,
@@ -17836,6 +17852,9 @@ impl ShardRaftGroup {
                         idemp_guard = Some(ProposerHttpIdempGuard::new(self, ck.clone(), cur_term));
                     }
                 }
+            }
+            if let Some(refusal) = rest_object_refusal.take() {
+                return Err(refusal);
             }
             self.normalize_dataset_http_command(&mut cmd, &rt)?;
             // Span batches with `parts`: keep them once `span_parts_v1` is active, or activate it
@@ -60862,6 +60881,595 @@ mod tests {
         drop(db);
         drop(plain);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Replicate committed Raft entries from `leader` (node 1) to both followers (nodes 2 and 3)
+    /// and apply on all three replicas.
+    fn sync_three_replicas(
+        leader: &ShardRaftGroup,
+        f2: &ShardRaftGroup,
+        f3: &ShardRaftGroup,
+    ) {
+        for _ in 0..6 {
+            for (fid, follower) in [(2u64, f2), (3u64, f3)] {
+                if let Some(PeerGroupRpc::Append(ae)) = leader.next_peer_rpc(fid) {
+                    let resp = follower.handle_append_entries(&ae).unwrap();
+                    let _ = leader.on_append_response(fid, ae.term, Instant::now(), &resp);
+                }
+            }
+            leader.apply_committed().unwrap();
+            f2.apply_committed().unwrap();
+            f3.apply_committed().unwrap();
+        }
+    }
+
+    /// Open a 3-replica shard group pinned to `level` with node 1 elected leader and initial no-op
+    /// replicated to all three servers.
+    fn open_three_replica_group_at_level(
+        dir: &Path,
+        level: u32,
+        admin_token: &str,
+    ) -> ([Arc<TrajectDb>; 3], [Arc<ShardRaftGroup>; 3]) {
+        use crate::cluster::apply_level::{APPLY_LEVEL_STATE_FILE, encode_apply_level_state};
+
+        let addrs = [
+            (1u64, "127.0.0.1:19961"),
+            (2u64, "127.0.0.1:19962"),
+            (3u64, "127.0.0.1:19963"),
+        ];
+        let open_node = |node_id: u64, self_addr: &str| {
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("db_{node_id}")))).unwrap(),
+            );
+            db.set_api_key(vec![admin_token.to_string()]).unwrap();
+            let raft_dir = dir.join(format!("n{node_id}"));
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )
+            .unwrap();
+            let peers: HashMap<u64, String> = addrs
+                .iter()
+                .filter(|(id, _)| *id != node_id)
+                .map(|(id, addr)| (*id, (*addr).to_string()))
+                .collect();
+            let mut cfg =
+                ShardRaftConfig::new(0, node_id, self_addr, peers, raft_dir, db.clone());
+            cfg.apply_level_max_override = Some(level);
+            let group = ShardRaftGroup::open(cfg).unwrap();
+            assert_eq!(group.effective_apply_level_snapshot(), level);
+            (db, group)
+        };
+
+        let (db1, g1) = open_node(1, addrs[0].1);
+        let (db2, g2) = open_node(2, addrs[1].1);
+        let (db3, g3) = open_node(3, addrs[2].1);
+
+        let rv = g1.trigger_election().unwrap().unwrap();
+        let v2 = g2.handle_request_vote(&rv).unwrap();
+        assert!(v2.vote_granted);
+        let _ = g1.on_vote_response(2, &v2);
+        let v3 = g3.handle_request_vote(&rv).unwrap();
+        assert!(v3.vote_granted);
+        let _ = g1.on_vote_response(3, &v3);
+        let supported: Vec<String> = MULTI_RAFT_SUPPORTED_OPS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        {
+            let mut rt = g1.runtime.lock().unwrap();
+            assert_eq!(rt.node.role, RaftRole::Leader);
+            rt.peer_supported_ops.insert(2, supported.clone());
+            rt.peer_supported_ops.insert(3, supported);
+        }
+        sync_three_replicas(&g1, &g2, &g3);
+        ([db1, db2, db3], [g1, g2, g3])
+    }
+
+    /// Edge-sync push component grants (`chunks`, `spans`, `memories`) and dictionary row target /
+    /// write-scope checks run on the leader before appending to the Raft log across apply levels
+    /// 1, 2, and 3. Refused requests match the route handler status and message, leave `log_len`
+    /// unchanged, leave all three replicas unhalted, and let subsequent writes replicate to all
+    /// three servers.
+    #[test]
+    fn rest_object_precheck_refuses_edge_push_and_dictionary_writes_before_log_across_levels() {
+        use crate::server::routes::handle_request;
+
+        let admin_token = "rest-obj-admin-secret".to_string();
+        let dev_token = "k_dev".to_string();
+        let scores_token = "k_scores".to_string();
+        let star_no_tos_token = "k_star_no_tos".to_string();
+
+        let make_post = |path: &str, token: &str, body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(token.to_string()),
+                principal: None,
+            }
+        };
+        let make_direct = |path: &str, token: &str, body: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            }
+        };
+        let extract_error_msg = |resp: &HttpResponse| -> String {
+            let s = String::from_utf8_lossy(&resp.body);
+            json::parse(&s)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or_else(|| s.into_owned())
+        };
+
+        let setup_sqls = [
+            "CREATE DICTIONARY d (k String, v String DEFAULT '') PRIMARY KEY k LAYOUT(HASHED())",
+            "CREATE ROLE dev API_KEY 'k_dev'",
+            "GRANT WRITE ON spans TO dev",
+            "CREATE ROLE scores_only API_KEY 'k_scores'",
+            "GRANT WRITE ON scores TO scores_only",
+            "CREATE ROLE star_no_tos API_KEY 'k_star_no_tos'",
+            "GRANT WRITE ON * TO star_no_tos",
+            "REVOKE WRITE ON tracer_observation_span FROM star_no_tos",
+        ];
+
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("rest_obj_precheck_l{level}"));
+            let plain = Arc::new(TrajectDb::open(DbConfig::new(dir.join("plain"))).unwrap());
+            plain.set_api_key(vec![admin_token.clone()]).unwrap();
+            for sql in setup_sqls {
+                plain.query(sql).unwrap();
+            }
+
+            let ([db1, db2, db3], [g1, g2, g3]) =
+                open_three_replica_group_at_level(&dir, level, &admin_token);
+            for sql in setup_sqls {
+                g1.propose_cmd_local(
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: sql.into(),
+                        caller_role: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                sync_three_replicas(&g1, &g2, &g3);
+            }
+            assert!(!db1.is_multi_raft_apply_halted());
+            assert!(!db2.is_multi_raft_apply_halted());
+            assert!(!db3.is_multi_raft_apply_halted());
+
+            let tid = TraceId::new_random().to_hex();
+            let sid = SpanId::new_random().to_hex();
+            let span_push = format!(
+                r#"{{"mode":"push","spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"s1"}}]}}"#
+            );
+            let chunk_push = r#"{"mode":"push","chunks":[{"hash":"0000000000000000000000000000000000000000000000000000000000000000","data_b64":"AA=="}]}"#;
+            let mem_push = r#"{"mode":"push","memories":[{"memory_id":"m1","user_id":"u1","content":"note"}]}"#;
+            let empty_spans_push = r#"{"mode":"push","spans":[]}"#;
+
+            let cases: [(&str, &str, &str, &str, u16); 7] = [
+                // Edge push memories without memories grant -> 403
+                ("edge_push_memories_no_grant", "/api/v1/edge/sync", &dev_token, mem_push, 403),
+                // Unknown dictionary -> 404
+                (
+                    "unknown_dictionary_rows",
+                    "/api/v1/dictionaries/no_such/rows",
+                    &dev_token,
+                    r#"[{"k":"1"}]"#,
+                    404,
+                ),
+                // Known dictionary without write grant -> 403
+                (
+                    "dictionary_rows_no_grant",
+                    "/api/v1/dictionaries/d/rows",
+                    &dev_token,
+                    r#"[{"k":"1","v":"a"}]"#,
+                    403,
+                ),
+                // Edge push chunks without grant on blobs -> 403
+                ("chunks_no_blobs_grant", "/api/v1/edge/sync", &dev_token, chunk_push, 403),
+                // Edge push spans with WRITE only on scores -> 403
+                (
+                    "spans_scores_only",
+                    "/api/v1/edge/sync",
+                    &scores_token,
+                    &span_push,
+                    403,
+                ),
+                // Edge push spans after GRANT WRITE ON * + REVOKE WRITE ON tracer_observation_span -> 403
+                (
+                    "spans_revoked_alias",
+                    "/api/v1/edge/sync",
+                    &star_no_tos_token,
+                    &span_push,
+                    403,
+                ),
+                // Edge push empty spans array without spans grant -> 403 (matches handler check_span_write_rls_scope)
+                (
+                    "spans_empty_array_scores_only",
+                    "/api/v1/edge/sync",
+                    &scores_token,
+                    empty_spans_push,
+                    403,
+                ),
+            ];
+
+            for (idx, (label, path, token, body, expected_status)) in cases.iter().enumerate() {
+                let direct_resp = handle_request(&plain, &make_direct(path, token, body));
+                assert_eq!(
+                    direct_resp.status, *expected_status,
+                    "level {level} {label}: direct handler status mismatch: {}",
+                    String::from_utf8_lossy(&direct_resp.body)
+                );
+                let expected_msg = extract_error_msg(&direct_resp);
+
+                let log_len_before = g1.status().unwrap().log_len;
+                let err = match g1.propose_cmd_local(make_post(path, token, body), None) {
+                    Err(e) => e,
+                    Ok(ok) => panic!(
+                        "level {level} {label}: must be refused before propose, got {ok:?}"
+                    ),
+                };
+                assert_eq!(
+                    err.http_status(),
+                    *expected_status,
+                    "level {level} {label}: expected HTTP {expected_status}, got {err:?}"
+                );
+                let err_text = err.to_string();
+                let matches_exact = err_text == expected_msg
+                    || err_text
+                        .strip_prefix("Permission denied: ")
+                        .is_some_and(|detail| detail == expected_msg);
+                assert!(
+                    matches_exact,
+                    "level {level} {label}: leader refusal text {err_text:?} did not match handler text {expected_msg:?}"
+                );
+                assert_eq!(
+                    g1.status().unwrap().log_len,
+                    log_len_before,
+                    "level {level} {label}: refused request must not enter the Raft log"
+                );
+                assert!(!db1.is_multi_raft_apply_halted());
+                assert!(!db2.is_multi_raft_apply_halted());
+                assert!(!db3.is_multi_raft_apply_halted());
+
+                // Verify a subsequent valid write replicates cleanly to all 3 servers.
+                let row_key = format!("k_{level}_{idx}");
+                let row_val = format!("v_{level}_{idx}");
+                let ok_body = format!(r#"[{{"k":"{row_key}","v":"{row_val}"}}]"#);
+                let (w_idx, _, _) = g1
+                    .propose_cmd_local(
+                        make_post("/api/v1/dictionaries/d/rows", &admin_token, &ok_body),
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap();
+                sync_three_replicas(&g1, &g2, &g3);
+                for (node_label, node_g, node_db) in [
+                    ("node1", &g1, &db1),
+                    ("node2", &g2, &db2),
+                    ("node3", &g3, &db3),
+                ] {
+                    assert!(
+                        !node_db.is_multi_raft_apply_halted(),
+                        "level {level} {label} {node_label}: must stay unhalted"
+                    );
+                    assert_eq!(
+                        node_g.last_applied_index(),
+                        w_idx,
+                        "level {level} {label} {node_label}: must apply follow-up write"
+                    );
+                    let res = node_db
+                        .query(&format!("SELECT dictGet('d', 'v', '{row_key}')"))
+                        .unwrap();
+                    assert_eq!(
+                        res.rows[0][0].as_str(),
+                        Some(row_val.as_str()),
+                        "level {level} {label} {node_label}: follow-up write must arrive"
+                    );
+                }
+            }
+
+            // Malformed edge-sync body falls through leniently (precheck returns Ok).
+            let malformed_req = make_direct("/api/v1/edge/sync", &dev_token, "{not json");
+            let dev_principal =
+                crate::server::routes::authenticate_http_request(&db1, &malformed_req).unwrap();
+            assert!(
+                crate::server::routes::precheck_rest_write_objects(
+                    &db1,
+                    &malformed_req,
+                    &dev_principal,
+                )
+                .is_ok(),
+                "level {level}: malformed edge-sync body must fall through precheck"
+            );
+
+            drop(g1);
+            drop(g2);
+            drop(g3);
+            drop(db1);
+            drop(db2);
+            drop(db3);
+            drop(plain);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A dictionary row write with an active grant and an `Idempotency-Key` returns HTTP 200 on the
+    /// initial request and replays the cached HTTP 200 on retry even after `REVOKE WRITE ON d`
+    /// runs in between, while a fresh request without the stored key is refused with 403 before
+    /// the Raft log (tested at apply levels 1, 2, and 3).
+    #[test]
+    fn dictionary_rows_idempotency_key_replays_200_after_revoke_across_levels() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_STATE_FILE, encode_apply_level_state};
+
+        let admin_token = "dict-idemp-admin-secret".to_string();
+        let dev_token = "k_dev".to_string();
+
+        let make_post = |path: &str, token: &str, body: &str, idemp_key: Option<&str>| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            if let Some(k) = idemp_key {
+                headers.insert("idempotency-key".to_string(), k.to_string());
+            }
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(token.to_string()),
+                principal: None,
+            }
+        };
+
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("dict_idemp_revoke_l{level}"));
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db"))).unwrap());
+            db.set_api_key(vec![admin_token.clone()]).unwrap();
+            let raft_dir = dir.join("leader_raft");
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )
+            .unwrap();
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                &raft_dir,
+                db.clone(),
+            );
+            cfg.apply_level_max_override = Some(level);
+            let group = ShardRaftGroup::open(cfg).unwrap();
+            assert_eq!(group.effective_apply_level_snapshot(), level);
+            assert!(group.trigger_election().unwrap().is_none());
+            let mgr = MultiRaftManager::new(1, &raft_dir, "127.0.0.1:0");
+            mgr.add_shard_group(group.clone()).unwrap();
+
+            for sql in [
+                "CREATE DICTIONARY d (k String, v String DEFAULT '') PRIMARY KEY k LAYOUT(HASHED())",
+                "CREATE ROLE dev API_KEY 'k_dev'",
+                "GRANT WRITE ON spans TO dev",
+                "GRANT WRITE ON d TO dev",
+            ] {
+                let out = mgr
+                    .propose_cmd_quorum(
+                        0,
+                        MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 0,
+                            sql: sql.into(),
+                            caller_role: None,
+                        },
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .unwrap();
+                assert!(matches!(out, ProposeOutcome::Committed(_)));
+            }
+
+            let body = r#"[{"k":"1","v":"a"}]"#;
+            let first = match mgr
+                .propose_cmd_quorum(
+                    0,
+                    make_post("/api/v1/dictionaries/d/rows", &dev_token, body, Some("dict-k1")),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .unwrap()
+            {
+                ProposeOutcome::Committed(r) => r,
+                other => panic!("level {level}: expected Committed, got {other:?}"),
+            };
+            assert_eq!(first.http_status, Some(200));
+            assert!(!first.idempotency_replayed);
+
+            // Revoke dictionary write grant between initial write and retry.
+            let rev_out = mgr
+                .propose_cmd_quorum(
+                    0,
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: "REVOKE WRITE ON d FROM dev".into(),
+                        caller_role: None,
+                    },
+                    None,
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            assert!(matches!(rev_out, ProposeOutcome::Committed(_)));
+            let log_len_after_revoke = group.status().unwrap().log_len;
+
+            // Retry with the same Idempotency-Key replays the stored HTTP 200 receipt.
+            let replay = match mgr
+                .propose_cmd_quorum(
+                    0,
+                    make_post("/api/v1/dictionaries/d/rows", &dev_token, body, Some("dict-k1")),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .unwrap()
+            {
+                ProposeOutcome::Committed(r) => r,
+                other => panic!("level {level}: expected replayed Committed, got {other:?}"),
+            };
+            assert_eq!(replay.http_status, Some(200));
+            assert!(replay.idempotency_replayed);
+            assert_eq!(replay.index, first.index);
+            assert_eq!(group.status().unwrap().log_len, log_len_after_revoke);
+
+            // A fresh request (new key or no key) is refused with 403 without appending.
+            for fresh_key in [None, Some("dict-k-fresh")] {
+                let err = mgr
+                    .propose_cmd_quorum(
+                        0,
+                        make_post("/api/v1/dictionaries/d/rows", &dev_token, body, fresh_key),
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .expect_err("fresh dictionary write after REVOKE must be refused");
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "level {level} key={fresh_key:?}: expected 403 PermissionDenied, got {err:?}"
+                );
+                assert_eq!(group.status().unwrap().log_len, log_len_after_revoke);
+            }
+            assert!(!db.is_multi_raft_apply_halted());
+
+            drop(mgr);
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// An edge-sync push entry placed directly into the Raft log without leader pre-checks still
+    /// stops follower apply on refusal across apply levels 1, 2, and 3, confirming apply-time
+    /// refusal handling is unchanged.
+    #[test]
+    fn direct_log_entry_edge_push_refusal_stops_follower_apply_across_levels() {
+        let admin_token = "direct-log-admin-secret".to_string();
+
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("direct_log_edge_push_l{level}"));
+            let ([db1, db2, db3], [g1, g2, g3]) =
+                open_three_replica_group_at_level(&dir, level, &admin_token);
+
+            for sql in [
+                "CREATE ROLE dev API_KEY 'k_dev'",
+                "GRANT WRITE ON spans TO dev",
+            ] {
+                g1.propose_cmd_local(
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: sql.into(),
+                        caller_role: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                sync_three_replicas(&g1, &g2, &g3);
+            }
+            let applied_before = g1.last_applied_index();
+            assert_eq!(g2.last_applied_index(), applied_before);
+            assert_eq!(g3.last_applied_index(), applied_before);
+
+            let term = g1.runtime.lock().unwrap().node.current_term;
+            let mem_push =
+                r#"{"mode":"push","memories":[{"memory_id":"m1","user_id":"u1","content":"note"}]}"#;
+            let direct_edge_push = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: term,
+                method: "POST".into(),
+                path: "/api/v1/edge/sync".into(),
+                query: String::new(),
+                body_b64: base64_encode(mem_push.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(ReplicatedPrincipal {
+                    actor: "role:dev".into(),
+                    resolved_role: Some("dev".into()),
+                    is_admin: false,
+                    is_superuser: false,
+                    can_write: true,
+                    tenant_scopes: Vec::new(),
+                    unscoped_single_tenant: true,
+                    auth_method: "api_key".into(),
+                }),
+            };
+
+            // Append the entry directly into the Raft log on node 1 without leader pre-checks.
+            let bad_idx = {
+                let mut rt = g1.runtime.lock().unwrap();
+                let active = rt.active_apply_level;
+                rt.node.propose(direct_edge_push.to_log_bytes(active)).unwrap()
+            };
+            assert!(bad_idx > applied_before);
+
+            // Replicate to both followers (deferred apply so commit index advances cleanly) and
+            // then run apply on both followers.
+            for _ in 0..3 {
+                for (fid, follower) in [(2u64, &g2), (3u64, &g3)] {
+                    if let Some(PeerGroupRpc::Append(ae)) = g1.next_peer_rpc(fid) {
+                        let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+                        assert!(resp.success);
+                        let _ = g1.on_append_response(fid, ae.term, Instant::now(), &resp);
+                    }
+                }
+            }
+
+            for (label, follower, fdb) in [("follower2", &g2, &db2), ("follower3", &g3, &db3)] {
+                let err = match follower.apply_committed() {
+                    Err(e) => e,
+                    Ok(n) => panic!(
+                        "level {level} {label}: direct log entry must stop apply, applied {n}"
+                    ),
+                };
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_))
+                        && err
+                            .to_string()
+                            .contains("not granted write access to table 'memories'"),
+                    "level {level} {label}: expected PermissionDenied halt error, got {err:?}"
+                );
+                assert!(
+                    fdb.is_multi_raft_apply_halted(),
+                    "level {level} {label}: replica must report halted"
+                );
+                assert_eq!(
+                    follower.last_applied_index(),
+                    applied_before,
+                    "level {level} {label}: applied index must not advance past direct log entry"
+                );
+            }
+
+            drop(g1);
+            drop(g2);
+            drop(g3);
+            drop(db1);
+            drop(db2);
+            drop(db3);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// A role with row policies that annotates a hidden, missing, mixed-tenant, or non-matching

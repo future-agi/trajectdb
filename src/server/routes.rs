@@ -3860,6 +3860,106 @@ pub(crate) fn check_rest_write_grant(
     }
 }
 
+/// Pre-check per-request target objects and component write grants for REST write routes whose
+/// target is chosen by the path or body (`POST /api/v1/edge/sync` pushes and
+/// `POST /api/v1/dictionaries/<name>/rows`), reusing the same checks the route handlers run.
+///
+/// Called on ready Multi-Raft leaders before appending to the Raft log; malformed or unreadable
+/// edge-sync bodies fall through unchanged so the handler returns its existing client error.
+pub(crate) fn precheck_rest_write_objects(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    if req.method != "POST" {
+        return Ok(());
+    }
+    if req.path == "/api/v1/edge/sync" {
+        if !principal.can_write {
+            return Err(crate::error::DbError::PermissionDenied(
+                "forbidden: role lacks edge sync privileges".into(),
+            ));
+        }
+        if req.body.len() > MAX_EDGE_SYNC_BODY_BYTES {
+            return Ok(());
+        }
+        let Ok(body_str) = std::str::from_utf8(&req.body) else {
+            return Ok(());
+        };
+        let Ok(val) = json::parse(body_str) else {
+            return Ok(());
+        };
+        if val.get("mode").and_then(|v| v.as_str()) != Some("push") {
+            return Ok(());
+        }
+        if let Some(arr) = val.get("chunks").and_then(|v| v.as_array())
+            && !arr.is_empty()
+            && !principal_can_upload(db, principal, "blobs")
+        {
+            return Err(crate::error::DbError::PermissionDenied(
+                "forbidden: role lacks write access to blobs".into(),
+            ));
+        }
+        if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
+            if !arr.is_empty() {
+                db.check_span_write_rbac(principal.resolved_role.as_deref())?;
+            }
+            check_span_write_rls_scope(db, principal, &mut []).map_err(|msg| {
+                crate::error::DbError::PermissionDenied(
+                    msg.strip_prefix("Permission denied: ")
+                        .unwrap_or(&msg)
+                        .to_string(),
+                )
+            })?;
+        }
+        if let Some(arr) = val.get("memories").and_then(|v| v.as_array())
+            && !arr.is_empty()
+            && let Err((status, msg)) = check_ingest_table_write_grant(db, principal, "memories")
+        {
+            return Err(match status {
+                403 => crate::error::DbError::PermissionDenied(msg),
+                400 => crate::error::DbError::InvalidArgument(msg),
+                404 => crate::error::DbError::NotFound(msg),
+                503 => crate::error::DbError::ResourceExhausted(msg),
+                _ => crate::error::DbError::Storage(format!("HTTP {status}: {msg}")),
+            });
+        }
+        return Ok(());
+    }
+
+    let trimmed = req
+        .path
+        .strip_prefix('/')
+        .unwrap_or(req.path.as_str())
+        .trim_end_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+    if segs.len() == 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "dictionaries"
+        && segs[4] == "rows"
+    {
+        let dict_name = url_decode_path_segment(segs[3]);
+        if db.dictionaries().get_dictionary(&dict_name)?.is_none() {
+            return Err(crate::error::DbError::NotFound(format!(
+                "dictionary '{dict_name}' not found"
+            )));
+        }
+        validate_dictionary_write_scope(db, principal, &dict_name, &mut []).map_err(|msg| {
+            crate::error::DbError::PermissionDenied(
+                msg.strip_prefix("Permission denied: ")
+                    .unwrap_or(&msg)
+                    .to_string(),
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Read scope and WRITE on `table_name` for an ingest write: the grant part of
 /// `resolve_ingest_rls_predicates`. Superusers pass.
 fn check_ingest_table_write_grant(
