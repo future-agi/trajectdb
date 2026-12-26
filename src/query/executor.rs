@@ -33560,53 +33560,6 @@ fn expr_contains_subquery_or_volatile(expr: &Expr) -> bool {
     }
 }
 
-fn is_span_attr_map_name(name_low: &str) -> bool {
-    matches!(
-        name_low,
-        "attrs_string" | "attrs_number" | "attrs_bool" | "attributes" | "attributes_extra"
-    )
-}
-
-fn derived_from_ends_in_spans(stmt: &SelectStmt) -> bool {
-    let mut cur = stmt;
-    let mut depth = 0usize;
-    while depth <= MAX_SELECT_DEPTH {
-        if !cur.joins.is_empty() {
-            return false;
-        }
-        match &cur.from {
-            TableRef::Spans => return true,
-            TableRef::Subquery(sub) => {
-                cur = sub;
-                depth += 1;
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
-/// Drop only the outer derived-table alias from a dotted attribute-map column reference
-/// (`s.attrs_string.k` -> `attrs_string.k`, `s.attrs_bool.k` -> `attrs_bool.k`,
-/// `s.attributes.k` -> `attributes.k`) when its `<alias>.<map>` prefix is in `safe_attr_maps`.
-fn strip_safe_attr_map_alias(c: &str, safe_attr_maps: &HashSet<String>) -> Option<String> {
-    if safe_attr_maps.is_empty() || !c.contains('.') {
-        return None;
-    }
-    let low = c.to_ascii_lowercase();
-    for (idx, ch) in low.char_indices() {
-        if ch == '.' {
-            let prefix = &low[..idx];
-            if safe_attr_maps.contains(prefix)
-                && let Some(last_dot) = prefix.rfind('.')
-            {
-                return Some(c[last_dot + 1..].to_string());
-            }
-        }
-    }
-    None
-}
-
 /// Substitute `Expr::Column` references using `subst` (`col_low -> inner_expr`), optionally skipping
 /// bare names that match `skip_aliases` (for `GROUP BY`/`HAVING`/`ORDER BY` references to outer
 /// `SELECT` aliases).
@@ -33614,7 +33567,6 @@ fn substitute_expr_columns(
     expr: &Expr,
     subst: &HashMap<String, Expr>,
     skip_aliases: Option<&HashSet<String>>,
-    safe_attr_maps: &HashSet<String>,
 ) -> Expr {
     match expr {
         Expr::Column(c) => {
@@ -33628,46 +33580,15 @@ fn substitute_expr_columns(
             if let Some(repl) = subst.get(&low) {
                 return repl.clone();
             }
-            if let Some(stripped) = strip_safe_attr_map_alias(c, safe_attr_maps) {
-                return Expr::Column(stripped);
-            }
             expr.clone()
         }
-        Expr::JsonExtract {
-            column,
-            path,
-            source_column,
-        } => {
+        Expr::JsonExtract { column, path, .. } => {
             let low = column.to_ascii_lowercase();
-            let written = source_column.written_column(column);
-            if let Some(ref w) = written {
-                let w_low = w.to_ascii_lowercase();
-                if let Some(skip) = skip_aliases
-                    && !w.contains('.')
-                    && skip.contains(&w_low)
-                {
-                    return expr.clone();
-                }
-                if safe_attr_maps.contains(&w_low) {
-                    return Expr::JsonExtract {
-                        column: "attributes".to_string(),
-                        path: path.clone(),
-                        source_column: source_column.clone(),
-                    };
-                }
-            }
             if let Some(skip) = skip_aliases
                 && !column.contains('.')
                 && skip.contains(&low)
             {
                 return expr.clone();
-            }
-            if written.is_none() && safe_attr_maps.contains(&low) {
-                return Expr::JsonExtract {
-                    column: "attributes".to_string(),
-                    path: path.clone(),
-                    source_column: source_column.clone(),
-                };
             }
             if let Some(Expr::Column(rc)) = subst.get(&low) {
                 // The written column name no longer names the substituted column, so the
@@ -33681,76 +33602,35 @@ fn substitute_expr_columns(
             expr.clone()
         }
         Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(substitute_expr_columns(
-                left,
-                subst,
-                skip_aliases,
-                safe_attr_maps,
-            )),
+            left: Box::new(substitute_expr_columns(left, subst, skip_aliases)),
             op: *op,
-            right: Box::new(substitute_expr_columns(
-                right,
-                subst,
-                skip_aliases,
-                safe_attr_maps,
-            )),
+            right: Box::new(substitute_expr_columns(right, subst, skip_aliases)),
         },
-        Expr::Not(e) => Expr::Not(Box::new(substitute_expr_columns(
-            e,
-            subst,
-            skip_aliases,
-            safe_attr_maps,
-        ))),
-        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(substitute_expr_columns(
-            e,
-            subst,
-            skip_aliases,
-            safe_attr_maps,
-        ))),
+        Expr::Not(e) => Expr::Not(Box::new(substitute_expr_columns(e, subst, skip_aliases))),
+        Expr::UnaryNeg(e) => {
+            Expr::UnaryNeg(Box::new(substitute_expr_columns(e, subst, skip_aliases)))
+        }
         Expr::Cast {
             expr: e,
             target_type,
         } => Expr::Cast {
-            expr: Box::new(substitute_expr_columns(
-                e,
-                subst,
-                skip_aliases,
-                safe_attr_maps,
-            )),
+            expr: Box::new(substitute_expr_columns(e, subst, skip_aliases)),
             target_type: target_type.clone(),
         },
         Expr::IsNull { expr: e, negated } => Expr::IsNull {
-            expr: Box::new(substitute_expr_columns(
-                e,
-                subst,
-                skip_aliases,
-                safe_attr_maps,
-            )),
+            expr: Box::new(substitute_expr_columns(e, subst, skip_aliases)),
             negated: *negated,
         },
         // Aggregate arguments always resolve against `FROM` columns, never outer SELECT aliases!
-        Expr::CountDistinct(e) => Expr::CountDistinct(Box::new(substitute_expr_columns(
-            e,
-            subst,
-            None,
-            safe_attr_maps,
-        ))),
+        Expr::CountDistinct(e) => {
+            Expr::CountDistinct(Box::new(substitute_expr_columns(e, subst, None)))
+        }
         Expr::InList { expr: e, list } => Expr::InList {
-            expr: Box::new(substitute_expr_columns(
-                e,
-                subst,
-                skip_aliases,
-                safe_attr_maps,
-            )),
+            expr: Box::new(substitute_expr_columns(e, subst, skip_aliases)),
             list: list.clone(),
         },
         Expr::NotInList { expr: e, list } => Expr::NotInList {
-            expr: Box::new(substitute_expr_columns(
-                e,
-                subst,
-                skip_aliases,
-                safe_attr_maps,
-            )),
+            expr: Box::new(substitute_expr_columns(e, subst, skip_aliases)),
             list: list.clone(),
         },
         Expr::Between {
@@ -33759,24 +33639,9 @@ fn substitute_expr_columns(
             high,
             negated,
         } => Expr::Between {
-            expr: Box::new(substitute_expr_columns(
-                e,
-                subst,
-                skip_aliases,
-                safe_attr_maps,
-            )),
-            low: Box::new(substitute_expr_columns(
-                low,
-                subst,
-                skip_aliases,
-                safe_attr_maps,
-            )),
-            high: Box::new(substitute_expr_columns(
-                high,
-                subst,
-                skip_aliases,
-                safe_attr_maps,
-            )),
+            expr: Box::new(substitute_expr_columns(e, subst, skip_aliases)),
+            low: Box::new(substitute_expr_columns(low, subst, skip_aliases)),
+            high: Box::new(substitute_expr_columns(high, subst, skip_aliases)),
             negated: *negated,
         },
         Expr::Function { name, args } => {
@@ -33795,28 +33660,17 @@ fn substitute_expr_columns(
                 name: name.clone(),
                 args: args
                     .iter()
-                    .map(|a| substitute_expr_columns(a, subst, arg_skip, safe_attr_maps))
+                    .map(|a| substitute_expr_columns(a, subst, arg_skip))
                     .collect(),
             }
         }
         Expr::Lambda { params, body } => {
             let param_lows: HashSet<String> =
                 params.iter().map(|p| p.to_ascii_lowercase()).collect();
-            let shadows_subst = param_lows.iter().any(|p| subst.contains_key(p));
-            let shadows_safe = safe_attr_maps.iter().any(|k| {
-                param_lows.contains(k.as_str())
-                    || k.split_once('.')
-                        .is_some_and(|(pfx, _)| param_lows.contains(pfx))
-            });
-            if param_lows.is_empty() || (!shadows_subst && !shadows_safe) {
+            if param_lows.is_empty() || !param_lows.iter().any(|p| subst.contains_key(p)) {
                 Expr::Lambda {
                     params: params.clone(),
-                    body: Box::new(substitute_expr_columns(
-                        body,
-                        subst,
-                        skip_aliases,
-                        safe_attr_maps,
-                    )),
+                    body: Box::new(substitute_expr_columns(body, subst, skip_aliases)),
                 }
             } else {
                 let filtered_subst: HashMap<String, Expr> = subst
@@ -33824,24 +33678,9 @@ fn substitute_expr_columns(
                     .filter(|(k, _)| !param_lows.contains(k.as_str()))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                let filtered_safe: HashSet<String> = safe_attr_maps
-                    .iter()
-                    .filter(|k| {
-                        !param_lows.contains(k.as_str())
-                            && !k
-                                .split_once('.')
-                                .is_some_and(|(pfx, _)| param_lows.contains(pfx))
-                    })
-                    .cloned()
-                    .collect();
                 Expr::Lambda {
                     params: params.clone(),
-                    body: Box::new(substitute_expr_columns(
-                        body,
-                        &filtered_subst,
-                        skip_aliases,
-                        &filtered_safe,
-                    )),
+                    body: Box::new(substitute_expr_columns(body, &filtered_subst, skip_aliases)),
                 }
             }
         }
@@ -33850,31 +33689,21 @@ fn substitute_expr_columns(
             branches,
             else_expr,
         } => Expr::Case {
-            operand: operand.as_deref().map(|o| {
-                Box::new(substitute_expr_columns(
-                    o,
-                    subst,
-                    skip_aliases,
-                    safe_attr_maps,
-                ))
-            }),
+            operand: operand
+                .as_deref()
+                .map(|o| Box::new(substitute_expr_columns(o, subst, skip_aliases))),
             branches: branches
                 .iter()
                 .map(|(c, v)| {
                     (
-                        substitute_expr_columns(c, subst, skip_aliases, safe_attr_maps),
-                        substitute_expr_columns(v, subst, skip_aliases, safe_attr_maps),
+                        substitute_expr_columns(c, subst, skip_aliases),
+                        substitute_expr_columns(v, subst, skip_aliases),
                     )
                 })
                 .collect(),
-            else_expr: else_expr.as_deref().map(|e| {
-                Box::new(substitute_expr_columns(
-                    e,
-                    subst,
-                    skip_aliases,
-                    safe_attr_maps,
-                ))
-            }),
+            else_expr: else_expr
+                .as_deref()
+                .map(|e| Box::new(substitute_expr_columns(e, subst, skip_aliases))),
         },
         Expr::Window {
             func,
@@ -33887,58 +33716,40 @@ fn substitute_expr_columns(
             func: func.clone(),
             args: args
                 .iter()
-                .map(|a| substitute_expr_columns(a, subst, skip_aliases, safe_attr_maps))
+                .map(|a| substitute_expr_columns(a, subst, skip_aliases))
                 .collect(),
-            partition_by: partition_by
-                .iter()
-                .map(|p| strip_safe_attr_map_alias(p, safe_attr_maps).unwrap_or_else(|| p.clone()))
-                .collect(),
+            partition_by: partition_by.clone(),
             partition_by_exprs: partition_by_exprs
                 .iter()
-                .map(|p| substitute_expr_columns(p, subst, skip_aliases, safe_attr_maps))
+                .map(|p| substitute_expr_columns(p, subst, skip_aliases))
                 .collect(),
             order_by: order_by
                 .iter()
                 .map(|ob| OrderByItem {
-                    column: strip_safe_attr_map_alias(&ob.column, safe_attr_maps)
-                        .unwrap_or_else(|| ob.column.clone()),
+                    column: ob.column.clone(),
                     desc: ob.desc,
                     expr: ob
                         .expr
                         .as_ref()
-                        .map(|e| substitute_expr_columns(e, subst, skip_aliases, safe_attr_maps)),
+                        .map(|e| substitute_expr_columns(e, subst, skip_aliases)),
                     nulls_first: ob.nulls_first,
                 })
                 .collect(),
             frame: frame.clone(),
         },
         Expr::InSubquery { expr: e, subquery } => Expr::InSubquery {
-            expr: Box::new(substitute_expr_columns(
-                e,
-                subst,
-                skip_aliases,
-                safe_attr_maps,
-            )),
+            expr: Box::new(substitute_expr_columns(e, subst, skip_aliases)),
             subquery: subquery.clone(),
         },
         Expr::NotInSubquery { expr: e, subquery } => Expr::NotInSubquery {
-            expr: Box::new(substitute_expr_columns(
-                e,
-                subst,
-                skip_aliases,
-                safe_attr_maps,
-            )),
+            expr: Box::new(substitute_expr_columns(e, subst, skip_aliases)),
             subquery: subquery.clone(),
         },
         other => other.clone(),
     }
 }
 
-fn col_has_unrewritable_subst_dot_prefix(
-    low: &str,
-    subst: &HashMap<String, Expr>,
-    safe_attr_maps: Option<&HashSet<String>>,
-) -> bool {
+fn col_has_unrewritable_subst_dot_prefix(low: &str, subst: &HashMap<String, Expr>) -> bool {
     for (idx, ch) in low.char_indices() {
         if ch == '.' {
             let prefix = &low[..idx];
@@ -33950,12 +33761,7 @@ fn col_has_unrewritable_subst_dot_prefix(
                     target,
                     Expr::Column(rc) if !rc.contains('.') && rc.eq_ignore_ascii_case(prefix)
                 );
-                let is_safe_attr_map = safe_attr_maps.is_some_and(|safe| {
-                    safe.contains(prefix)
-                        && !(custom_map_subscript_binding_skipped()
-                            && prefix.rsplit('.').next().unwrap_or(prefix) != "attributes")
-                });
-                if !is_same_bare_col && !is_safe_attr_map {
+                if !is_same_bare_col {
                     return true;
                 }
             }
@@ -33968,7 +33774,6 @@ fn col_name_has_unrewritable_derived_ref(
     c: &str,
     subst: &HashMap<String, Expr>,
     skip_aliases: Option<&HashSet<String>>,
-    safe_attr_maps: &HashSet<String>,
 ) -> bool {
     let low = c.to_ascii_lowercase();
     if let Some(skip) = skip_aliases
@@ -33980,7 +33785,7 @@ fn col_name_has_unrewritable_derived_ref(
     if subst.contains_key(&low) {
         return false;
     }
-    c.contains('.') && col_has_unrewritable_subst_dot_prefix(&low, subst, Some(safe_attr_maps))
+    c.contains('.') && col_has_unrewritable_subst_dot_prefix(&low, subst)
 }
 
 /// Returns `true` when `expr` contains a JSON path extraction or dotted column access rooted at a
@@ -33991,12 +33796,9 @@ fn expr_has_unrewritable_derived_ref(
     expr: &Expr,
     subst: &HashMap<String, Expr>,
     skip_aliases: Option<&HashSet<String>>,
-    safe_attr_maps: &HashSet<String>,
 ) -> bool {
     match expr {
-        Expr::Column(c) => {
-            col_name_has_unrewritable_derived_ref(c, subst, skip_aliases, safe_attr_maps)
-        }
+        Expr::Column(c) => col_name_has_unrewritable_derived_ref(c, subst, skip_aliases),
         Expr::JsonExtract {
             column,
             source_column,
@@ -34008,9 +33810,6 @@ fn expr_has_unrewritable_derived_ref(
                     && !target_col.contains('.')
                     && skip.contains(&low)
                 {
-                    return false;
-                }
-                if safe_attr_maps.contains(&low) {
                     return false;
                 }
                 match subst.get(&low) {
@@ -34026,30 +33825,20 @@ fn expr_has_unrewritable_derived_ref(
                     Some(_) => true,
                     None => {
                         target_col.contains('.')
-                            && col_has_unrewritable_subst_dot_prefix(&low, subst, None)
+                            && col_has_unrewritable_subst_dot_prefix(&low, subst)
                     }
                 }
             };
-            if let Some(written) = source_column.written_column(column) {
-                let written_low = written.to_ascii_lowercase();
-                if let Some(skip) = skip_aliases
-                    && !written.contains('.')
-                    && skip.contains(&written_low)
-                {
-                    return false;
-                }
-                if safe_attr_maps.contains(&written_low) {
-                    return false;
-                }
-                if check_col(&written, true) {
-                    return true;
-                }
+            if let Some(written) = source_column.written_column(column)
+                && check_col(&written, true)
+            {
+                return true;
             }
             check_col(column, false)
         }
         Expr::Binary { left, right, .. } => {
-            expr_has_unrewritable_derived_ref(left, subst, skip_aliases, safe_attr_maps)
-                || expr_has_unrewritable_derived_ref(right, subst, skip_aliases, safe_attr_maps)
+            expr_has_unrewritable_derived_ref(left, subst, skip_aliases)
+                || expr_has_unrewritable_derived_ref(right, subst, skip_aliases)
         }
         Expr::Not(e)
         | Expr::UnaryNeg(e)
@@ -34059,15 +33848,15 @@ fn expr_has_unrewritable_derived_ref(
         | Expr::NotInList { expr: e, .. }
         | Expr::InSubquery { expr: e, .. }
         | Expr::NotInSubquery { expr: e, .. } => {
-            expr_has_unrewritable_derived_ref(e, subst, skip_aliases, safe_attr_maps)
+            expr_has_unrewritable_derived_ref(e, subst, skip_aliases)
         }
-        Expr::CountDistinct(e) => expr_has_unrewritable_derived_ref(e, subst, None, safe_attr_maps),
+        Expr::CountDistinct(e) => expr_has_unrewritable_derived_ref(e, subst, None),
         Expr::Between {
             expr: e, low, high, ..
         } => {
-            expr_has_unrewritable_derived_ref(e, subst, skip_aliases, safe_attr_maps)
-                || expr_has_unrewritable_derived_ref(low, subst, skip_aliases, safe_attr_maps)
-                || expr_has_unrewritable_derived_ref(high, subst, skip_aliases, safe_attr_maps)
+            expr_has_unrewritable_derived_ref(e, subst, skip_aliases)
+                || expr_has_unrewritable_derived_ref(low, subst, skip_aliases)
+                || expr_has_unrewritable_derived_ref(high, subst, skip_aliases)
         }
         Expr::Function { name, args } => {
             let up = name.to_ascii_uppercase();
@@ -34080,41 +33869,20 @@ fn expr_has_unrewritable_derived_ref(
                 skip_aliases
             };
             args.iter()
-                .any(|a| expr_has_unrewritable_derived_ref(a, subst, arg_skip, safe_attr_maps))
+                .any(|a| expr_has_unrewritable_derived_ref(a, subst, arg_skip))
         }
         Expr::Lambda { params, body } => {
             let param_lows: HashSet<String> =
                 params.iter().map(|p| p.to_ascii_lowercase()).collect();
-            let shadows_subst = param_lows.iter().any(|p| subst.contains_key(p));
-            let shadows_safe = safe_attr_maps.iter().any(|k| {
-                param_lows.contains(k.as_str())
-                    || k.split_once('.')
-                        .is_some_and(|(pfx, _)| param_lows.contains(pfx))
-            });
-            if param_lows.is_empty() || (!shadows_subst && !shadows_safe) {
-                expr_has_unrewritable_derived_ref(body, subst, skip_aliases, safe_attr_maps)
+            if param_lows.is_empty() || !param_lows.iter().any(|p| subst.contains_key(p)) {
+                expr_has_unrewritable_derived_ref(body, subst, skip_aliases)
             } else {
                 let filtered_subst: HashMap<String, Expr> = subst
                     .iter()
                     .filter(|(k, _)| !param_lows.contains(k.as_str()))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                let filtered_safe: HashSet<String> = safe_attr_maps
-                    .iter()
-                    .filter(|k| {
-                        !param_lows.contains(k.as_str())
-                            && !k
-                                .split_once('.')
-                                .is_some_and(|(pfx, _)| param_lows.contains(pfx))
-                    })
-                    .cloned()
-                    .collect();
-                expr_has_unrewritable_derived_ref(
-                    body,
-                    &filtered_subst,
-                    skip_aliases,
-                    &filtered_safe,
-                )
+                expr_has_unrewritable_derived_ref(body, &filtered_subst, skip_aliases)
             }
         }
         Expr::Case {
@@ -34122,14 +33890,16 @@ fn expr_has_unrewritable_derived_ref(
             branches,
             else_expr,
         } => {
-            operand.as_deref().is_some_and(|o| {
-                expr_has_unrewritable_derived_ref(o, subst, skip_aliases, safe_attr_maps)
-            }) || branches.iter().any(|(c, v)| {
-                expr_has_unrewritable_derived_ref(c, subst, skip_aliases, safe_attr_maps)
-                    || expr_has_unrewritable_derived_ref(v, subst, skip_aliases, safe_attr_maps)
-            }) || else_expr.as_deref().is_some_and(|e| {
-                expr_has_unrewritable_derived_ref(e, subst, skip_aliases, safe_attr_maps)
-            })
+            operand
+                .as_deref()
+                .is_some_and(|o| expr_has_unrewritable_derived_ref(o, subst, skip_aliases))
+                || branches.iter().any(|(c, v)| {
+                    expr_has_unrewritable_derived_ref(c, subst, skip_aliases)
+                        || expr_has_unrewritable_derived_ref(v, subst, skip_aliases)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_has_unrewritable_derived_ref(e, subst, skip_aliases))
         }
         Expr::Window {
             args,
@@ -34139,23 +33909,23 @@ fn expr_has_unrewritable_derived_ref(
             ..
         } => {
             args.iter()
-                .any(|a| expr_has_unrewritable_derived_ref(a, subst, skip_aliases, safe_attr_maps))
-                || partition_by.iter().any(|p| {
-                    col_name_has_unrewritable_derived_ref(p, subst, skip_aliases, safe_attr_maps)
-                })
-                || partition_by_exprs.iter().any(|p| {
-                    expr_has_unrewritable_derived_ref(p, subst, skip_aliases, safe_attr_maps)
-                })
+                .any(|a| expr_has_unrewritable_derived_ref(a, subst, skip_aliases))
+                || partition_by
+                    .iter()
+                    .any(|p| col_name_has_unrewritable_derived_ref(p, subst, skip_aliases))
+                || partition_by_exprs
+                    .iter()
+                    .any(|p| expr_has_unrewritable_derived_ref(p, subst, skip_aliases))
                 || order_by.iter().any(|ob| {
-                    ob.expr.as_ref().is_some_and(|e| {
-                        expr_has_unrewritable_derived_ref(e, subst, skip_aliases, safe_attr_maps)
-                    }) || (!ob.column.is_empty()
-                        && col_name_has_unrewritable_derived_ref(
-                            &ob.column,
-                            subst,
-                            skip_aliases,
-                            safe_attr_maps,
-                        ))
+                    ob.expr
+                        .as_ref()
+                        .is_some_and(|e| expr_has_unrewritable_derived_ref(e, subst, skip_aliases))
+                        || (!ob.column.is_empty()
+                            && col_name_has_unrewritable_derived_ref(
+                                &ob.column,
+                                subst,
+                                skip_aliases,
+                            ))
                 })
         }
         _ => false,
@@ -34369,7 +34139,7 @@ fn select_has_row_multiplying_func(stmt: &SelectStmt) -> bool {
 /// Flattens `SELECT ... FROM (SELECT ... FROM t1, t2 WHERE ...) AS sub ...` into a single
 /// flat `SelectStmt` whenever `inner` is a pure projection/filter/join (no GROUP BY, aggregates,
 /// DISTINCT, LIMIT/OFFSET, HAVING, window functions, set ops, CTEs, or derived column aliases).
-fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
+fn try_merge_derived_from_subquery_inner(stmt: &mut SelectStmt) -> bool {
     let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy();
     if !stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
@@ -34463,52 +34233,6 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
             subst.insert(format!("{oa}.{clow}"), expr.clone());
         }
     }
-    // Build the set of derived attribute-map column names that are safe to flatten when
-    // referenced through the derived alias (or bare when the inner column is written with the
-    // inner table's own alias). Empty at legacy apply levels (1 and 2) so those stay unchanged.
-    let mut safe_attr_maps: HashSet<String> = HashSet::new();
-    if !crate::cluster::apply_level::legacy_derived_json_no_merge_active() && inner.joins.is_empty()
-    {
-        let inner_from_spans = derived_from_ends_in_spans(inner);
-        let inner_alias_low = inner.from_alias.as_deref().map(str::to_ascii_lowercase);
-        for p in &inner.projections {
-            let SelectItem::Expr { expr, alias } = p else {
-                continue;
-            };
-            let Expr::Column(c) = expr else {
-                continue;
-            };
-            let (col_qual_low, col_bare) = match c.split_once('.') {
-                Some((q, b)) if !b.contains('.') => (Some(q.to_ascii_lowercase()), b),
-                Some(_) => continue,
-                None => (None, c.as_str()),
-            };
-            let col_low = col_bare.to_ascii_lowercase();
-            if !is_span_attr_map_name(&col_low) {
-                continue;
-            }
-            if let Some(al) = alias
-                && !al.eq_ignore_ascii_case(col_bare)
-            {
-                continue;
-            }
-            if col_low != "attributes" && !inner_from_spans {
-                continue;
-            }
-            let written_with_inner_alias = match (&col_qual_low, &inner_alias_low) {
-                (None, _) => false,
-                (Some(q), Some(ia)) if q == ia => true,
-                (Some(_), _) => continue,
-            };
-            if let Some(ref oa) = outer_alias_low {
-                safe_attr_maps.insert(format!("{oa}.{col_low}"));
-            }
-            if written_with_inner_alias || col_low == "attributes" {
-                safe_attr_maps.insert(col_low);
-            }
-        }
-    }
-
     // Bail out when `inner.where_clause` references a bare ClickHouse SELECT alias defined in
     // `inner.projections` (e.g. `SELECT latest_span.5 AS is_deleted FROM (...) WHERE is_deleted = 0`),
     // because moving `inner.where_clause` into `stmt.where_clause` would lose `inner`'s SELECT-alias
@@ -34536,60 +34260,37 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
             })
             .collect();
         if stmt.projections.iter().any(|p| {
-            matches!(p, SelectItem::Expr { expr, .. } if expr_has_unrewritable_derived_ref(expr, &subst, None, &safe_attr_maps))
+            matches!(p, SelectItem::Expr { expr, .. } if expr_has_unrewritable_derived_ref(expr, &subst, None))
         }) || stmt
             .where_clause
             .as_ref()
-            .is_some_and(|w| expr_has_unrewritable_derived_ref(w, &subst, None, &safe_attr_maps))
-            || stmt.group_by.iter().any(|g| {
-                col_name_has_unrewritable_derived_ref(
-                    g,
-                    &subst,
-                    Some(&pre_outer_aliases),
-                    &safe_attr_maps,
-                )
-            })
-            || stmt.group_by_exprs.iter().any(|ge| {
-                expr_has_unrewritable_derived_ref(
-                    ge,
-                    &subst,
-                    Some(&pre_outer_aliases),
-                    &safe_attr_maps,
-                )
-            })
-            || stmt.having.as_ref().is_some_and(|h| {
-                expr_has_unrewritable_derived_ref(
-                    h,
-                    &subst,
-                    Some(&pre_outer_aliases),
-                    &safe_attr_maps,
-                )
-            })
+            .is_some_and(|w| expr_has_unrewritable_derived_ref(w, &subst, None))
+            || stmt
+                .group_by
+                .iter()
+                .any(|g| col_name_has_unrewritable_derived_ref(g, &subst, Some(&pre_outer_aliases)))
+            || stmt
+                .group_by_exprs
+                .iter()
+                .any(|ge| expr_has_unrewritable_derived_ref(ge, &subst, Some(&pre_outer_aliases)))
+            || stmt
+                .having
+                .as_ref()
+                .is_some_and(|h| expr_has_unrewritable_derived_ref(h, &subst, Some(&pre_outer_aliases)))
             || stmt.order_by.iter().any(|ob| {
                 ob.expr.as_ref().is_some_and(|oe| {
-                    expr_has_unrewritable_derived_ref(
-                        oe,
-                        &subst,
-                        Some(&pre_outer_aliases),
-                        &safe_attr_maps,
-                    )
+                    expr_has_unrewritable_derived_ref(oe, &subst, Some(&pre_outer_aliases))
                 }) || (ob.expr.is_none()
                     && !ob.column.is_empty()
                     && col_name_has_unrewritable_derived_ref(
                         &ob.column,
                         &subst,
                         Some(&pre_outer_aliases),
-                        &safe_attr_maps,
                     ))
             })
             || stmt.limit_by.as_ref().is_some_and(|(_, lb_exprs)| {
                 lb_exprs.iter().any(|lbe| {
-                    expr_has_unrewritable_derived_ref(
-                        lbe,
-                        &subst,
-                        Some(&pre_outer_aliases),
-                        &safe_attr_maps,
-                    )
+                    expr_has_unrewritable_derived_ref(lbe, &subst, Some(&pre_outer_aliases))
                 })
             })
         {
@@ -34605,11 +34306,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
     for p in &stmt.projections {
         if let SelectItem::Expr { expr, alias } = p {
             let orig_name = default_expr_name(expr);
-            let dotted_attr_alias_stripped = matches!(
-                expr,
-                Expr::Column(c) if strip_safe_attr_map_alias(c, &safe_attr_maps).is_some()
-            );
-            let new_expr = substitute_expr_columns(expr, &subst, None, &safe_attr_maps);
+            let new_expr = substitute_expr_columns(expr, &subst, None);
             if !shadow_aliases.is_empty()
                 && expr_references_any_bare_col_in(&new_expr, &shadow_aliases)
             {
@@ -34617,7 +34314,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
             }
             let out_alias = if let Some(al) = alias.as_ref() {
                 Some(al.to_ascii_lowercase())
-            } else if new_expr != *expr && !dotted_attr_alias_stripped {
+            } else if new_expr != *expr {
                 Some(orig_name.to_ascii_lowercase())
             } else {
                 None
@@ -34638,7 +34335,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
             return false;
         }
         if let Some(ref ow) = stmt.where_clause {
-            let rw_ow = substitute_expr_columns(ow, &subst, None, &safe_attr_maps);
+            let rw_ow = substitute_expr_columns(ow, &subst, None);
             if expr_references_any_bare_col_in(&rw_ow, &shadow_aliases) {
                 return false;
             }
@@ -34654,12 +34351,8 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
     for p in &mut stmt.projections {
         if let SelectItem::Expr { expr, alias } = p {
             let orig_name = default_expr_name(expr);
-            let dotted_attr_alias_stripped = matches!(
-                expr,
-                Expr::Column(c) if strip_safe_attr_map_alias(c, &safe_attr_maps).is_some()
-            );
-            let new_expr = substitute_expr_columns(expr, &subst, None, &safe_attr_maps);
-            if alias.is_none() && new_expr != *expr && !dotted_attr_alias_stripped {
+            let new_expr = substitute_expr_columns(expr, &subst, None);
+            if alias.is_none() && new_expr != *expr {
                 *alias = Some(orig_name);
             }
             *expr = new_expr;
@@ -34680,7 +34373,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
     let outer_where = stmt
         .where_clause
         .take()
-        .map(|w| substitute_expr_columns(&w, &subst, None, &safe_attr_maps));
+        .map(|w| substitute_expr_columns(&w, &subst, None));
     stmt.where_clause = match (inner.where_clause, outer_where) {
         (Some(iw), Some(ow)) => Some(Expr::Binary {
             left: Box::new(iw),
@@ -34713,9 +34406,6 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
                 new_group_by.push(g);
             }
             new_gb_exprs.push(repl.clone());
-        } else if let Some(stripped) = strip_safe_attr_map_alias(&g, &safe_attr_maps) {
-            new_gb_exprs.push(Expr::Column(stripped.clone()));
-            new_group_by.push(stripped);
         } else {
             new_gb_exprs.push(Expr::Column(g.clone()));
             new_group_by.push(g);
@@ -34724,7 +34414,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
     stmt.group_by = new_group_by;
     if had_gb_exprs {
         for ge in &mut stmt.group_by_exprs {
-            *ge = substitute_expr_columns(ge, &subst, Some(&outer_select_aliases), &safe_attr_maps);
+            *ge = substitute_expr_columns(ge, &subst, Some(&outer_select_aliases));
         }
     } else if needs_exprs {
         stmt.group_by_exprs = new_gb_exprs;
@@ -34732,13 +34422,13 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
 
     // 4. Rewrite HAVING & ORDER BY (preserving outer SELECT aliases!).
     if let Some(ref mut h) = stmt.having {
-        *h = substitute_expr_columns(h, &subst, Some(&outer_select_aliases), &safe_attr_maps);
+        *h = substitute_expr_columns(h, &subst, Some(&outer_select_aliases));
     }
     let legacy_ordinals =
         crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
     for ob in &mut stmt.order_by {
         if let Some(ref mut oe) = ob.expr {
-            *oe = substitute_expr_columns(oe, &subst, Some(&outer_select_aliases), &safe_attr_maps);
+            *oe = substitute_expr_columns(oe, &subst, Some(&outer_select_aliases));
             if let Expr::Column(ref c) = *oe {
                 ob.column = c.clone();
             } else if !legacy_ordinals && !matches!(oe, Expr::Ordinal(_)) {
@@ -34751,20 +34441,16 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
             }
         } else if !ob.column.is_empty() {
             let low = ob.column.to_ascii_lowercase();
-            if !(!ob.column.contains('.') && outer_select_aliases.contains(&low)) {
-                if let Some(repl) = subst.get(&low) {
-                    if let Expr::Column(rc) = repl {
-                        ob.column = rc.clone();
-                    } else {
-                        if !legacy_ordinals {
-                            ob.column.clear();
-                        }
-                        ob.expr = Some(repl.clone());
+            if !(!ob.column.contains('.') && outer_select_aliases.contains(&low))
+                && let Some(repl) = subst.get(&low)
+            {
+                if let Expr::Column(rc) = repl {
+                    ob.column = rc.clone();
+                } else {
+                    if !legacy_ordinals {
+                        ob.column.clear();
                     }
-                } else if let Some(stripped) =
-                    strip_safe_attr_map_alias(&ob.column, &safe_attr_maps)
-                {
-                    ob.column = stripped;
+                    ob.expr = Some(repl.clone());
                 }
             }
         }
@@ -34773,8 +34459,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
         && let Some((_, ref mut lb_exprs)) = stmt.limit_by
     {
         for lbe in lb_exprs {
-            *lbe =
-                substitute_expr_columns(lbe, &subst, Some(&outer_select_aliases), &safe_attr_maps);
+            *lbe = substitute_expr_columns(lbe, &subst, Some(&outer_select_aliases));
         }
     }
 
@@ -34786,6 +34471,1151 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
     stmt.time_travel = inner.time_travel;
     if stmt.branch.is_none() { stmt.branch = inner.branch; }
     stmt.joins = inner.joins;
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DerivedAttrMapTarget {
+    /// Join-free chain of derived queries ending directly in `spans`.
+    SpansChain,
+    /// Inner query has a JOIN and the column belongs to a `spans` source of that JOIN.
+    SpansJoin,
+    /// Single-level direct custom table (`attributes` only).
+    CustomTable,
+}
+
+#[derive(Clone, Debug)]
+struct DerivedAttrMapEntry {
+    /// Exact inner column spelling from the inner SELECT projection.
+    inner_col: String,
+    /// Last segment of `inner_col` (preserving spelling).
+    inner_last: String,
+    /// Optional qualifier of `inner_col` (e.g. `Some("sp")` for `sp.attrs_string`).
+    inner_qual: Option<String>,
+    /// Resolution target for put-back.
+    target: DerivedAttrMapTarget,
+}
+
+#[derive(Clone, Debug)]
+enum TakenDerivedLookup {
+    JsonExtract {
+        placeholder: String,
+        entry: DerivedAttrMapEntry,
+        path: String,
+        source_column: SubscriptSource,
+    },
+    Dotted {
+        placeholder: String,
+        entry: DerivedAttrMapEntry,
+        key: String,
+    },
+}
+
+impl TakenDerivedLookup {
+    fn entry(&self) -> &DerivedAttrMapEntry {
+        match self {
+            Self::JsonExtract { entry, .. } | Self::Dotted { entry, .. } => entry,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OrigDerivedProjMeta {
+    had_no_alias: bool,
+    orig_default_name: String,
+    was_direct_dotted: Option<(String, String)>,
+    had_takeout: bool,
+}
+
+#[inline]
+fn is_derived_attr_map_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "attributes" | "attrs_string" | "attrs_number" | "attrs_bool" | "attributes_extra"
+    )
+}
+
+#[inline]
+fn derived_table_matches_qual(
+    qual: &str,
+    from: &TableRef,
+    from_alias: Option<&str>,
+    from_raw_name: Option<&str>,
+) -> bool {
+    if let Some(al) = from_alias {
+        return qual.eq_ignore_ascii_case(al);
+    }
+    match from {
+        TableRef::Spans => {
+            qual.eq_ignore_ascii_case("spans")
+                || from_raw_name.is_some_and(|r| qual.eq_ignore_ascii_case(r))
+        }
+        TableRef::MaterializedView(name) => {
+            qual.eq_ignore_ascii_case(name)
+                || name
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|b| qual.eq_ignore_ascii_case(b))
+                || from_raw_name.is_some_and(|r| qual.eq_ignore_ascii_case(r))
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `col_expr` traces through a pure, join-free chain of derived queries
+/// (with no set operations, modifiers, aliases, or computed overrides) to an attribute-map column
+/// on `TableRef::Spans`.
+fn derived_col_traces_to_spans(stmt: &SelectStmt, col_expr: &str, depth: usize) -> bool {
+    if depth > 32 || !stmt.joins.is_empty() {
+        return false;
+    }
+    let (qual, base) = match col_expr.rsplit_once('.') {
+        Some((q, b)) => (Some(q), b),
+        None => (None, col_expr),
+    };
+    if let Some(q) = qual {
+        if let Some(ref al) = stmt.from_alias {
+            if !q.eq_ignore_ascii_case(al) {
+                return false;
+            }
+        } else if matches!(stmt.from, TableRef::Spans) {
+            if !derived_table_matches_qual(q, &stmt.from, None, stmt.from_raw_name.as_deref()) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    match &stmt.from {
+        TableRef::Spans => is_derived_attr_map_name(base),
+        TableRef::Subquery(sub) => {
+            if !sub.joins.is_empty()
+                || !sub.set_ops.is_empty()
+                || !sub.ctes.is_empty()
+                || sub.distinct
+                || !sub.group_by.is_empty()
+                || !sub.group_by_exprs.is_empty()
+                || sub.having.is_some()
+                || sub.limit.is_some()
+                || sub.offset != 0
+                || sub.limit_by.is_some()
+                || sub.with_rollup
+                || sub.sample.is_some()
+                || !sub.array_joins.is_empty()
+                || select_has_row_multiplying_func(sub)
+                || !sub.from_column_aliases.is_empty()
+                || stmt_has_window(sub)
+                || sub.projections.is_empty()
+            {
+                return false;
+            }
+            let mut matched_col: Option<&str> = None;
+            for p in &sub.projections {
+                let SelectItem::Expr { expr, alias } = p else {
+                    return false;
+                };
+                let cname = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                if cname.eq_ignore_ascii_case(base) {
+                    if matched_col.is_some() {
+                        return false;
+                    }
+                    let Expr::Column(next_col) = expr else {
+                        return false;
+                    };
+                    matched_col = Some(next_col.as_str());
+                }
+            }
+            matched_col.is_some_and(|next_col| derived_col_traces_to_spans(sub, next_col, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn collect_spans_join_qualifiers(inner: &SelectStmt) -> HashSet<String> {
+    let mut spans_quals: HashSet<String> = HashSet::new();
+    let mut non_spans_quals: HashSet<String> = HashSet::new();
+    let mut record = |tbl: &TableRef, alias: Option<&str>, raw: Option<&str>| {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(al) = alias {
+            names.push(al.to_ascii_lowercase());
+        } else {
+            match tbl {
+                TableRef::Spans => {
+                    names.push("spans".to_string());
+                    if let Some(r) = raw {
+                        names.push(r.to_ascii_lowercase());
+                    }
+                }
+                TableRef::MaterializedView(n) => {
+                    names.push(n.to_ascii_lowercase());
+                    if let Some(b) = n.rsplit('.').next() {
+                        names.push(b.to_ascii_lowercase());
+                    }
+                    if let Some(r) = raw {
+                        names.push(r.to_ascii_lowercase());
+                    }
+                }
+                _ => {
+                    if let Some(r) = raw {
+                        names.push(r.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        let dst = if matches!(tbl, TableRef::Spans) {
+            &mut spans_quals
+        } else {
+            &mut non_spans_quals
+        };
+        for n in names {
+            dst.insert(n);
+        }
+    };
+    record(
+        &inner.from,
+        inner.from_alias.as_deref(),
+        inner.from_raw_name.as_deref(),
+    );
+    for jc in &inner.joins {
+        record(
+            &jc.table,
+            jc.alias.as_deref(),
+            jc.table_raw_name.as_deref(),
+        );
+    }
+    spans_quals.retain(|q| !non_spans_quals.contains(q));
+    spans_quals
+}
+
+struct DerivedTakeOutCtx<'a> {
+    map_table: &'a HashMap<String, DerivedAttrMapEntry>,
+    inner_output_keys: &'a HashSet<String>,
+    outer_explicit_aliases: &'a HashSet<String>,
+    taken: Vec<TakenDerivedLookup>,
+    next_id: usize,
+}
+
+impl<'a> DerivedTakeOutCtx<'a> {
+    fn alloc_placeholder(&mut self) -> String {
+        loop {
+            let cand = format!("__tdb_map_{}", self.next_id);
+            self.next_id += 1;
+            if !self.inner_output_keys.contains(&cand)
+                && !self.outer_explicit_aliases.contains(&cand)
+            {
+                return cand;
+            }
+        }
+    }
+
+    fn try_take_out_dotted_col(
+        &mut self,
+        c: &str,
+        skip_aliases: Option<&HashSet<String>>,
+        blocked_roots: &HashSet<String>,
+    ) -> Option<(String, String)> {
+        if !c.contains('.') || c.ends_with(".*") {
+            return None;
+        }
+        let c_low = c.to_ascii_lowercase();
+        if self.inner_output_keys.contains(&c_low) {
+            return None;
+        }
+        for (idx, ch) in c.char_indices().rev() {
+            if ch != '.' {
+                continue;
+            }
+            let prefix = &c[..idx];
+            let key = &c[idx + 1..];
+            if key.is_empty() || key == "*" {
+                continue;
+            }
+            let prefix_low = prefix.to_ascii_lowercase();
+            if !prefix.contains('.')
+                && skip_aliases.is_some_and(|s| s.contains(&prefix_low))
+            {
+                continue;
+            }
+            let root = prefix_low.split('.').next().unwrap_or(&prefix_low);
+            if blocked_roots.contains(root) || blocked_roots.contains(&prefix_low) {
+                continue;
+            }
+            if let Some(entry) = self.map_table.get(&prefix_low)
+                && matches!(entry.target, DerivedAttrMapTarget::SpansChain)
+                && !entry.inner_last.eq_ignore_ascii_case("attributes_extra")
+            {
+                let entry_cloned = entry.clone();
+                let placeholder = self.alloc_placeholder();
+                self.taken.push(TakenDerivedLookup::Dotted {
+                    placeholder: placeholder.clone(),
+                    entry: entry_cloned,
+                    key: key.to_string(),
+                });
+                return Some((placeholder, key.to_string()));
+            }
+        }
+        None
+    }
+
+    fn take_out_expr(
+        &mut self,
+        expr: &mut Expr,
+        skip_aliases: Option<&HashSet<String>>,
+        blocked_roots: &HashSet<String>,
+        allow_dotted: bool,
+    ) -> bool {
+        match expr {
+            Expr::JsonExtract {
+                column,
+                path,
+                source_column,
+            } => {
+                let written = source_column
+                    .written_column(column)
+                    .unwrap_or_else(|| column.clone());
+                let written_low = written.to_ascii_lowercase();
+                if !written.contains('.')
+                    && skip_aliases.is_some_and(|s| s.contains(&written_low))
+                {
+                    return false;
+                }
+                let root = written_low.split('.').next().unwrap_or(&written_low);
+                if blocked_roots.contains(root) || blocked_roots.contains(&written_low) {
+                    return false;
+                }
+                if let Some(entry) = self.map_table.get(&written_low) {
+                    let entry_cloned = entry.clone();
+                    let path_cloned = path.clone();
+                    let src_cloned = source_column.clone();
+                    let placeholder = self.alloc_placeholder();
+                    self.taken.push(TakenDerivedLookup::JsonExtract {
+                        placeholder: placeholder.clone(),
+                        entry: entry_cloned,
+                        path: path_cloned,
+                        source_column: src_cloned,
+                    });
+                    *expr = Expr::Column(placeholder);
+                    return true;
+                }
+                false
+            }
+            Expr::Column(c) => {
+                if !allow_dotted {
+                    return false;
+                }
+                if let Some((placeholder, _)) =
+                    self.try_take_out_dotted_col(c, skip_aliases, blocked_roots)
+                {
+                    *c = placeholder;
+                    return true;
+                }
+                false
+            }
+            Expr::Binary { left, right, .. } => {
+                let l = self.take_out_expr(left, skip_aliases, blocked_roots, allow_dotted);
+                let r = self.take_out_expr(right, skip_aliases, blocked_roots, allow_dotted);
+                l || r
+            }
+            Expr::Not(e)
+            | Expr::UnaryNeg(e)
+            | Expr::Cast { expr: e, .. }
+            | Expr::IsNull { expr: e, .. }
+            | Expr::InList { expr: e, .. }
+            | Expr::NotInList { expr: e, .. } => {
+                self.take_out_expr(e, skip_aliases, blocked_roots, allow_dotted)
+            }
+            Expr::CountDistinct(e) => self.take_out_expr(e, None, blocked_roots, allow_dotted),
+            Expr::Between {
+                expr: e, low, high, ..
+            } => {
+                let a = self.take_out_expr(e, skip_aliases, blocked_roots, allow_dotted);
+                let b = self.take_out_expr(low, skip_aliases, blocked_roots, allow_dotted);
+                let c = self.take_out_expr(high, skip_aliases, blocked_roots, allow_dotted);
+                a || b || c
+            }
+            Expr::Function { name, args } => {
+                let up = name.to_ascii_uppercase();
+                let arg_skip = if is_known_agg_function(&up)
+                    || is_mv_state_function(&up)
+                    || is_internal_dremel_agg_function(&up)
+                {
+                    None
+                } else {
+                    skip_aliases
+                };
+                let mut changed = false;
+                for a in args {
+                    if self.take_out_expr(a, arg_skip, blocked_roots, allow_dotted) {
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            Expr::Lambda { params, body } => {
+                if params.is_empty() {
+                    self.take_out_expr(body, skip_aliases, blocked_roots, allow_dotted)
+                } else {
+                    let mut next_blocked = blocked_roots.clone();
+                    for p in params {
+                        next_blocked.insert(p.to_ascii_lowercase());
+                    }
+                    self.take_out_expr(body, skip_aliases, &next_blocked, allow_dotted)
+                }
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                let mut changed = false;
+                if let Some(op) = operand
+                    && self.take_out_expr(op, skip_aliases, blocked_roots, allow_dotted)
+                {
+                    changed = true;
+                }
+                for (c, v) in branches {
+                    if self.take_out_expr(c, skip_aliases, blocked_roots, allow_dotted) {
+                        changed = true;
+                    }
+                    if self.take_out_expr(v, skip_aliases, blocked_roots, allow_dotted) {
+                        changed = true;
+                    }
+                }
+                if let Some(e) = else_expr
+                    && self.take_out_expr(e, skip_aliases, blocked_roots, allow_dotted)
+                {
+                    changed = true;
+                }
+                changed
+            }
+            Expr::Window { .. }
+            | Expr::InSubquery { .. }
+            | Expr::NotInSubquery { .. }
+            | Expr::Exists(_)
+            | Expr::ScalarSubquery(_)
+            | Expr::Literal(_)
+            | Expr::Ordinal(_)
+            | Expr::Matches(_)
+            | Expr::SimilarTo { .. }
+            | Expr::Trajectory(_)
+            | Expr::QualifiedTrajectory(_) => false,
+        }
+    }
+}
+
+fn put_back_derived_expr(expr: &mut Expr, replacements: &HashMap<String, Expr>) -> bool {
+    match expr {
+        Expr::Column(c) => {
+            if let Some(repl) = replacements.get(c.as_str()) {
+                *expr = repl.clone();
+                return true;
+            }
+            false
+        }
+        Expr::Binary { left, right, .. } => {
+            let l = put_back_derived_expr(left, replacements);
+            let r = put_back_derived_expr(right, replacements);
+            l || r
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::Lambda { body: e, .. } => put_back_derived_expr(e, replacements),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            let a = put_back_derived_expr(e, replacements);
+            let b = put_back_derived_expr(low, replacements);
+            let c = put_back_derived_expr(high, replacements);
+            a || b || c
+        }
+        Expr::Function { args, .. } => {
+            let mut changed = false;
+            for a in args {
+                if put_back_derived_expr(a, replacements) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let mut changed = false;
+            if let Some(op) = operand
+                && put_back_derived_expr(op, replacements)
+            {
+                changed = true;
+            }
+            for (c, v) in branches {
+                if put_back_derived_expr(c, replacements) {
+                    changed = true;
+                }
+                if put_back_derived_expr(v, replacements) {
+                    changed = true;
+                }
+            }
+            if let Some(e) = else_expr
+                && put_back_derived_expr(e, replacements)
+            {
+                changed = true;
+            }
+            changed
+        }
+        Expr::Window { .. }
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+    }
+}
+
+fn expr_any_col_outside_agg<F>(
+    expr: &Expr,
+    blocked_roots: &HashSet<String>,
+    pred: &F,
+) -> bool
+where
+    F: Fn(&str, &HashSet<String>) -> bool,
+{
+    match expr {
+        Expr::Column(c) | Expr::JsonExtract { column: c, .. } => pred(c, blocked_roots),
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            if is_known_agg_function(&up)
+                || is_mv_state_function(&up)
+                || is_internal_dremel_agg_function(&up)
+            {
+                return false;
+            }
+            args.iter()
+                .any(|a| expr_any_col_outside_agg(a, blocked_roots, pred))
+        }
+        Expr::CountDistinct(_)
+        | Expr::Window { .. }
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => false,
+        Expr::Binary { left, right, .. } => {
+            expr_any_col_outside_agg(left, blocked_roots, pred)
+                || expr_any_col_outside_agg(right, blocked_roots, pred)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. } => expr_any_col_outside_agg(e, blocked_roots, pred),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            expr_any_col_outside_agg(e, blocked_roots, pred)
+                || expr_any_col_outside_agg(low, blocked_roots, pred)
+                || expr_any_col_outside_agg(high, blocked_roots, pred)
+        }
+        Expr::Lambda { params, body } => {
+            if params.is_empty() {
+                expr_any_col_outside_agg(body, blocked_roots, pred)
+            } else {
+                let mut next_blocked = blocked_roots.clone();
+                for p in params {
+                    next_blocked.insert(p.to_ascii_lowercase());
+                }
+                expr_any_col_outside_agg(body, &next_blocked, pred)
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|o| expr_any_col_outside_agg(o, blocked_roots, pred))
+                || branches.iter().any(|(c, v)| {
+                    expr_any_col_outside_agg(c, blocked_roots, pred)
+                        || expr_any_col_outside_agg(v, blocked_roots, pred)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_any_col_outside_agg(e, blocked_roots, pred))
+        }
+        _ => false,
+    }
+}
+
+fn expr_has_bare_col_in_outside_agg(
+    expr: &Expr,
+    names: &HashSet<String>,
+    blocked_roots: &HashSet<String>,
+) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    expr_any_col_outside_agg(expr, blocked_roots, &|c, blocked| {
+        if c.contains('.') {
+            return false;
+        }
+        let low = c.to_ascii_lowercase();
+        !blocked.contains(&low) && names.contains(&low)
+    })
+}
+
+fn col_name_inner_clashes(
+    c: &str,
+    inner_subst: &HashMap<String, Expr>,
+    skip_aliases: Option<&HashSet<String>>,
+    clash_names: &HashSet<String>,
+    blocked_roots: &HashSet<String>,
+) -> bool {
+    let low = c.to_ascii_lowercase();
+    if !c.contains('.') && skip_aliases.is_some_and(|s| s.contains(&low)) {
+        return false;
+    }
+    let root = low.split('.').next().unwrap_or(&low);
+    if blocked_roots.contains(root) || blocked_roots.contains(&low) {
+        return false;
+    }
+    inner_subst.get(&low).is_some_and(|inner_expr| {
+        expr_has_bare_col_in_outside_agg(inner_expr, clash_names, &HashSet::new())
+    })
+}
+
+fn expr_inner_col_clashes_outside_agg(
+    expr: &Expr,
+    inner_subst: &HashMap<String, Expr>,
+    skip_aliases: Option<&HashSet<String>>,
+    clash_names: &HashSet<String>,
+    blocked_roots: &HashSet<String>,
+) -> bool {
+    if clash_names.is_empty() {
+        return false;
+    }
+    expr_any_col_outside_agg(expr, blocked_roots, &|c, blocked| {
+        col_name_inner_clashes(c, inner_subst, skip_aliases, clash_names, blocked)
+    })
+}
+
+/// Wrapper around [`try_merge_derived_from_subquery_inner`] that merges derived-query attribute
+/// map lookups (aliased subscripts, JSON arrows, typed paths, and dotted span attribute accesses)
+/// by temporarily extracting safe lookups into placeholders, running the unmodified core merge,
+/// checking for bare-name output clashes when non-merged execution already succeeds, and putting
+/// the lookups back on the merged statement.
+fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
+    // 1. Everything already merged stays unchanged.
+    if try_merge_derived_from_subquery_inner(stmt) {
+        return true;
+    }
+    // 2. Preserve legacy levels 1 and 2 identically.
+    if crate::cluster::apply_level::legacy_derived_json_no_merge_active() {
+        return false;
+    }
+    let TableRef::Subquery(ref inner) = stmt.from else {
+        return false;
+    };
+    if inner.projections.is_empty() {
+        return false;
+    }
+
+    // 3. Build the map table from the inner SELECT list.
+    let outer_alias_low = stmt.from_alias.as_ref().map(|a| a.to_ascii_lowercase());
+    let mut inner_output_keys: HashSet<String> = HashSet::with_capacity(inner.projections.len() * 2);
+    let mut inner_subst: HashMap<String, Expr> = HashMap::with_capacity(inner.projections.len() * 2);
+    let mut seen_inner_names: HashSet<String> = HashSet::with_capacity(inner.projections.len());
+    let mut map_table: HashMap<String, DerivedAttrMapEntry> = HashMap::new();
+    let spans_join_quals = if !inner.joins.is_empty() {
+        collect_spans_join_qualifiers(inner)
+    } else {
+        HashSet::new()
+    };
+    let inner_is_direct_custom_table =
+        inner.joins.is_empty() && matches!(inner.from, TableRef::MaterializedView(_));
+
+    for p in &inner.projections {
+        let SelectItem::Expr { expr, alias } = p else {
+            return false;
+        };
+        let out_name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+        let out_low = out_name.to_ascii_lowercase();
+        if !seen_inner_names.insert(out_low.clone()) {
+            return false;
+        }
+        inner_output_keys.insert(out_low.clone());
+        inner_subst.insert(out_low.clone(), expr.clone());
+        if let Some(ref oa) = outer_alias_low {
+            let qual_out = format!("{oa}.{out_low}");
+            inner_output_keys.insert(qual_out.clone());
+            inner_subst.insert(qual_out, expr.clone());
+        }
+
+        let Expr::Column(c) = expr else {
+            continue;
+        };
+        let (qual, last_part) = match c.rsplit_once('.') {
+            Some((q, b)) => (Some(q), b),
+            None => (None, c.as_str()),
+        };
+        if !is_derived_attr_map_name(last_part) {
+            continue;
+        }
+
+        let target = if inner.joins.is_empty() && derived_col_traces_to_spans(inner, c, 0) {
+            Some(DerivedAttrMapTarget::SpansChain)
+        } else if !inner.joins.is_empty()
+            && qual.is_some_and(|q| spans_join_quals.contains(&q.to_ascii_lowercase()))
+        {
+            Some(DerivedAttrMapTarget::SpansJoin)
+        } else if inner_is_direct_custom_table
+            && last_part.eq_ignore_ascii_case("attributes")
+            && qual.is_none_or(|q| {
+                derived_table_matches_qual(
+                    q,
+                    &inner.from,
+                    inner.from_alias.as_deref(),
+                    inner.from_raw_name.as_deref(),
+                )
+            })
+        {
+            let outer_has_other_attributes = stmt.projections.iter().any(|op| {
+                let SelectItem::Expr {
+                    expr: oexpr,
+                    alias: oalias,
+                } = op
+                else {
+                    return false;
+                };
+                let oout = oalias
+                    .as_deref()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| default_expr_name(oexpr));
+                if !oout.eq_ignore_ascii_case("attributes") {
+                    return false;
+                }
+                !matches!(oexpr, Expr::Column(ec) if {
+                    let ecl = ec.to_ascii_lowercase();
+                    ecl == out_low
+                        || outer_alias_low
+                            .as_ref()
+                            .is_some_and(|oa| ecl == format!("{oa}.{out_low}"))
+                })
+            });
+            if !outer_has_other_attributes {
+                Some(DerivedAttrMapTarget::CustomTable)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(target) = target {
+            let entry = DerivedAttrMapEntry {
+                inner_col: c.clone(),
+                inner_last: last_part.to_string(),
+                inner_qual: qual.map(str::to_string),
+                target,
+            };
+            map_table.insert(out_low.clone(), entry.clone());
+            if let Some(ref oa) = outer_alias_low {
+                map_table.insert(format!("{oa}.{out_low}"), entry);
+            }
+        }
+    }
+    if map_table.is_empty() {
+        return false;
+    }
+
+    let inner_has_attributes_output = inner_output_keys.contains("attributes");
+    let outer_explicit_aliases: HashSet<String> = stmt
+        .projections
+        .iter()
+        .filter_map(|p| match p {
+            SelectItem::Expr {
+                alias: Some(al), ..
+            } => Some(al.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+
+    // 4. Take out matching lookups and dotted span attribute accesses in a copy of `stmt`.
+    let mut copy = stmt.clone();
+    let empty_blocked: HashSet<String> = HashSet::new();
+    let mut take_ctx = DerivedTakeOutCtx {
+        map_table: &map_table,
+        inner_output_keys: &inner_output_keys,
+        outer_explicit_aliases: &outer_explicit_aliases,
+        taken: Vec::new(),
+        next_id: 0,
+    };
+
+    let mut orig_proj_metas: Vec<OrigDerivedProjMeta> = Vec::with_capacity(copy.projections.len());
+    for p in &mut copy.projections {
+        match p {
+            SelectItem::Wildcard => {
+                orig_proj_metas.push(OrigDerivedProjMeta {
+                    had_no_alias: false,
+                    orig_default_name: String::new(),
+                    was_direct_dotted: None,
+                    had_takeout: false,
+                });
+            }
+            SelectItem::Expr { expr, alias } => {
+                let had_no_alias = alias.is_none();
+                let orig_default_name = default_expr_name(expr);
+                let direct_col = match expr {
+                    Expr::Column(c) => Some(c.clone()),
+                    _ => None,
+                };
+                let before_len = take_ctx.taken.len();
+                let changed = take_ctx.take_out_expr(expr, None, &empty_blocked, true);
+                let was_direct_dotted = if changed
+                    && let Some(orig_col) = direct_col
+                    && take_ctx.taken.len() == before_len + 1
+                    && let TakenDerivedLookup::Dotted { key, .. } = &take_ctx.taken[before_len]
+                {
+                    Some((orig_col, key.clone()))
+                } else {
+                    None
+                };
+                orig_proj_metas.push(OrigDerivedProjMeta {
+                    had_no_alias,
+                    orig_default_name,
+                    was_direct_dotted,
+                    had_takeout: changed,
+                });
+            }
+        }
+    }
+    if let Some(ref mut w) = copy.where_clause {
+        take_ctx.take_out_expr(w, None, &empty_blocked, true);
+    }
+    for g in &mut copy.group_by {
+        if let Some((placeholder, _)) =
+            take_ctx.try_take_out_dotted_col(g, Some(&outer_explicit_aliases), &empty_blocked)
+        {
+            *g = placeholder;
+        }
+    }
+    for ge in &mut copy.group_by_exprs {
+        take_ctx.take_out_expr(ge, Some(&outer_explicit_aliases), &empty_blocked, true);
+    }
+    if let Some(ref mut h) = copy.having {
+        take_ctx.take_out_expr(h, Some(&outer_explicit_aliases), &empty_blocked, true);
+    }
+    for ob in &mut copy.order_by {
+        if let Some(ref mut oe) = ob.expr {
+            take_ctx.take_out_expr(oe, Some(&outer_explicit_aliases), &empty_blocked, true);
+        } else if !ob.column.is_empty()
+            && let Some((placeholder, _)) = take_ctx.try_take_out_dotted_col(
+                &ob.column,
+                Some(&outer_explicit_aliases),
+                &empty_blocked,
+            )
+        {
+            ob.column = placeholder;
+        }
+    }
+    if let Some((_, ref mut lb_exprs)) = copy.limit_by {
+        for lbe in lb_exprs {
+            take_ctx.take_out_expr(lbe, Some(&outer_explicit_aliases), &empty_blocked, false);
+        }
+    }
+
+    if take_ctx.taken.is_empty() {
+        return false;
+    }
+
+    // 5 (pre-check flag): name-clash rule applies whenever all taken-out lookups are on
+    // `attributes`, or on `attributes_extra` while the inner query also outputs `attributes`.
+    let check_name_clash = take_ctx.taken.iter().all(|t| {
+        let last = t.entry().inner_last.to_ascii_lowercase();
+        last == "attributes" || (last == "attributes_extra" && inner_has_attributes_output)
+    });
+    let pre_merge_for_clash = check_name_clash.then(|| copy.clone());
+
+    // 6. Run the unmodified core merge on `copy`.
+    if !try_merge_derived_from_subquery_inner(&mut copy) {
+        return false;
+    }
+
+    // 7. Build put-back replacements for every placeholder and restore them into `copy`.
+    let merged_directly_spans = matches!(copy.from, TableRef::Spans);
+    let mut expr_replacements: HashMap<String, Expr> = HashMap::with_capacity(take_ctx.taken.len());
+    let mut dotted_replacements: HashMap<String, String> = HashMap::new();
+    for t in &take_ctx.taken {
+        match t {
+            TakenDerivedLookup::JsonExtract {
+                placeholder,
+                entry,
+                path,
+                source_column,
+            } => {
+                let restored = if source_column.0.is_some() {
+                    let col = match entry.target {
+                        DerivedAttrMapTarget::SpansChain => "attributes".to_string(),
+                        DerivedAttrMapTarget::SpansJoin => match &entry.inner_qual {
+                            Some(q) => format!("{q}.attributes"),
+                            None => "attributes".to_string(),
+                        },
+                        DerivedAttrMapTarget::CustomTable => entry.inner_col.clone(),
+                    };
+                    Expr::JsonExtract {
+                        column: col,
+                        path: path.clone(),
+                        source_column: SubscriptSource(
+                            Some(entry.inner_last.clone()),
+                            source_column.1,
+                        ),
+                    }
+                } else {
+                    Expr::JsonExtract {
+                        column: entry.inner_col.clone(),
+                        path: path.clone(),
+                        source_column: SubscriptSource::default(),
+                    }
+                };
+                expr_replacements.insert(placeholder.clone(), restored);
+            }
+            TakenDerivedLookup::Dotted {
+                placeholder,
+                entry,
+                key,
+            } => {
+                let col = if merged_directly_spans {
+                    if entry.inner_last.eq_ignore_ascii_case("attrs_bool") {
+                        format!("attrs_bool.{key}")
+                    } else {
+                        format!("attributes.{key}")
+                    }
+                } else {
+                    format!("{}.{key}", entry.inner_last)
+                };
+                dotted_replacements.insert(placeholder.clone(), col.clone());
+                expr_replacements.insert(placeholder.clone(), Expr::Column(col));
+            }
+        }
+    }
+
+    for p in &mut copy.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            put_back_derived_expr(expr, &expr_replacements);
+        }
+    }
+    if let Some(ref mut w) = copy.where_clause {
+        put_back_derived_expr(w, &expr_replacements);
+    }
+    for g in &mut copy.group_by {
+        if let Some(col) = dotted_replacements.get(g.as_str()) {
+            *g = col.clone();
+        }
+    }
+    for ge in &mut copy.group_by_exprs {
+        put_back_derived_expr(ge, &expr_replacements);
+    }
+    if let Some(ref mut h) = copy.having {
+        put_back_derived_expr(h, &expr_replacements);
+    }
+    for ob in &mut copy.order_by {
+        if let Some(ref mut oe) = ob.expr {
+            if put_back_derived_expr(oe, &expr_replacements) {
+                if let Expr::Column(ref c) = *oe {
+                    ob.column = c.clone();
+                } else {
+                    ob.column.clear();
+                }
+            }
+        } else if !ob.column.is_empty()
+            && let Some(repl) = expr_replacements.get(ob.column.as_str())
+        {
+            if let Expr::Column(c) = repl {
+                ob.column = c.clone();
+            } else {
+                ob.expr = Some(repl.clone());
+                ob.column.clear();
+            }
+        }
+    }
+    if let Some((_, ref mut lb_exprs)) = copy.limit_by {
+        for lbe in lb_exprs {
+            put_back_derived_expr(lbe, &expr_replacements);
+        }
+    }
+
+    // Restore SELECT aliases on items that had no alias in the original query and had a take-out.
+    let has_group_or_agg = !copy.group_by.is_empty()
+        || !copy.group_by_exprs.is_empty()
+        || copy.having.is_some()
+        || copy.projections.iter().any(|p| match p {
+            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
+            SelectItem::Wildcard => false,
+        });
+    for (p, meta) in copy.projections.iter_mut().zip(&orig_proj_metas) {
+        if let SelectItem::Expr { alias, .. } = p
+            && meta.had_no_alias
+            && meta.had_takeout
+        {
+            if let Some((ref orig_col, ref key)) = meta.was_direct_dotted {
+                let is_identity_key = matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "project_id" | "tenant_id" | "org_id" | "workspace_id"
+                );
+                if !has_group_or_agg && is_identity_key {
+                    *alias = Some(orig_col.clone());
+                } else {
+                    *alias = None;
+                }
+            } else {
+                *alias = Some(meta.orig_default_name.clone());
+            }
+        }
+    }
+
+    // 5 (enforce): when the name-clash rule applies, reject the merge if any inner column
+    // standing outside aggregate arguments gets a bare name that is also an output name
+    // (alias or default name) of another expression in the outer SELECT list.
+    if let Some(pre_merge) = pre_merge_for_clash {
+        let proj_clash_names: Vec<Option<String>> = copy
+            .projections
+            .iter()
+            .map(|p| {
+                let SelectItem::Expr { expr, alias } = p else {
+                    return None;
+                };
+                let out_name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                let out_low = out_name.to_ascii_lowercase();
+                if out_low.contains('.') {
+                    return None;
+                }
+                let is_same_bare_col =
+                    matches!(expr, Expr::Column(c) if !c.contains('.') && c.eq_ignore_ascii_case(&out_low));
+                (!is_same_bare_col).then_some(out_low)
+            })
+            .collect();
+        let all_clash_names: HashSet<String> = proj_clash_names
+            .iter()
+            .filter_map(|n| n.clone())
+            .collect();
+        if !all_clash_names.is_empty() {
+            // Check inner WHERE moved into the merged statement.
+            if let Some(ref iw) = inner.where_clause
+                && expr_has_bare_col_in_outside_agg(iw, &all_clash_names, &empty_blocked)
+            {
+                return false;
+            }
+            // Check each outer projection against output names of OTHER projections.
+            for (idx, p) in pre_merge.projections.iter().enumerate() {
+                let SelectItem::Expr { expr, .. } = p else {
+                    continue;
+                };
+                let other_clash_names: HashSet<String> = proj_clash_names
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != idx)
+                    .filter_map(|(_, n)| n.clone())
+                    .collect();
+                if !other_clash_names.is_empty()
+                    && expr_inner_col_clashes_outside_agg(
+                        expr,
+                        &inner_subst,
+                        None,
+                        &other_clash_names,
+                        &empty_blocked,
+                    )
+                {
+                    return false;
+                }
+            }
+            // Check outer WHERE, GROUP BY, HAVING, ORDER BY, and LIMIT BY against all output names.
+            if pre_merge.where_clause.as_ref().is_some_and(|w| {
+                expr_inner_col_clashes_outside_agg(
+                    w,
+                    &inner_subst,
+                    None,
+                    &all_clash_names,
+                    &empty_blocked,
+                )
+            }) || (!pre_merge.group_by_exprs.is_empty()
+                && pre_merge.group_by_exprs.iter().any(|ge| {
+                    expr_inner_col_clashes_outside_agg(
+                        ge,
+                        &inner_subst,
+                        Some(&outer_explicit_aliases),
+                        &all_clash_names,
+                        &empty_blocked,
+                    )
+                }))
+                || (pre_merge.group_by_exprs.is_empty()
+                    && pre_merge.group_by.iter().any(|g| {
+                        col_name_inner_clashes(
+                            g,
+                            &inner_subst,
+                            Some(&outer_explicit_aliases),
+                            &all_clash_names,
+                            &empty_blocked,
+                        )
+                    }))
+                || pre_merge.having.as_ref().is_some_and(|h| {
+                    expr_inner_col_clashes_outside_agg(
+                        h,
+                        &inner_subst,
+                        Some(&outer_explicit_aliases),
+                        &all_clash_names,
+                        &empty_blocked,
+                    )
+                })
+                || pre_merge.order_by.iter().any(|ob| {
+                    if let Some(ref oe) = ob.expr {
+                        expr_inner_col_clashes_outside_agg(
+                            oe,
+                            &inner_subst,
+                            Some(&outer_explicit_aliases),
+                            &all_clash_names,
+                            &empty_blocked,
+                        )
+                    } else if !ob.column.is_empty() {
+                        col_name_inner_clashes(
+                            &ob.column,
+                            &inner_subst,
+                            Some(&outer_explicit_aliases),
+                            &all_clash_names,
+                            &empty_blocked,
+                        )
+                    } else {
+                        false
+                    }
+                })
+                || pre_merge.limit_by.as_ref().is_some_and(|(_, lb_exprs)| {
+                    lb_exprs.iter().any(|lbe| {
+                        expr_inner_col_clashes_outside_agg(
+                            lbe,
+                            &inner_subst,
+                            Some(&outer_explicit_aliases),
+                            &all_clash_names,
+                            &empty_blocked,
+                        )
+                    })
+                })
+            {
+                return false;
+            }
+        }
+    }
+
+    *stmt = copy;
     true
 }
 
@@ -54774,6 +55604,12 @@ fn resolve_dot_path_in_row(row: &RowMap, col: &str) -> Option<JsonValue> {
                 return Some(found);
             }
         }
+    }
+    if !crate::cluster::apply_level::legacy_derived_json_no_merge_active()
+        && let Some(key) = extract_dotted_attr_col(col)
+        && let Some(v) = row.get(&format!("attributes->{key}"))
+    {
+        return Some(v.clone());
     }
     None
 }
@@ -117897,7 +118733,7 @@ fn try_vectorized_span_aggregation(
             .saturating_mul(256 + columns.len().saturating_mul(64)),
     )?;
     type DeferredPayloadEntry = (usize, PayloadTextField, PayloadSampleLoc);
-    type AggGroupOut = (RowMap, RowMap, Vec<DeferredPayloadEntry>);
+    type AggGroupOut = (Vec<JsonValue>, RowMap, RowMap, Vec<DeferredPayloadEntry>);
     let mut out_maps: Vec<AggGroupOut> = Vec::with_capacity(groups.len());
     for (gkey, mut accs) in groups {
         let mut synth = BTreeMap::new();
@@ -118013,12 +118849,14 @@ fn try_vectorized_span_aggregation(
             continue;
         }
 
+        let mut vals = Vec::with_capacity(proj_rewrites.len());
         let mut rm = BTreeMap::new();
         for (cname, rw_expr) in &proj_rewrites {
             let val = eval_expr(rw_expr, &synth, ctx);
+            vals.push(val.clone());
             rm.insert(cname.clone(), val);
         }
-        out_maps.push((rm, synth, deferred_locs));
+        out_maps.push((vals, rm, synth, deferred_locs));
     }
 
     // Fast O(G) pre-computed Top-K selection (`select_nth_unstable_by`) + optional spill-to-disk
@@ -118039,7 +118877,8 @@ fn try_vectorized_span_aggregation(
             .collect();
         let mut sorter = ExternalMergeSorter::new(spill_base, specs, spill_thresh)
             .with_key_ring(qctx.spill_key_ring.clone());
-        for (pa, sa, _) in out_maps {
+        let keep_positional = !crate::cluster::apply_level::legacy_derived_json_no_merge_active();
+        for (vals, pa, sa, _) in out_maps {
             let skeys: Vec<JsonValue> = order_rewrites
                 .iter()
                 .map(|(ok_rw, _, _)| match ok_rw {
@@ -118049,10 +118888,14 @@ fn try_vectorized_span_aggregation(
                     OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr(rw_expr, &sa, ctx),
                 })
                 .collect();
-            let row: Vec<JsonValue> = columns
-                .iter()
-                .map(|cname| pa.get(cname).cloned().unwrap_or(JsonValue::Null))
-                .collect();
+            let row: Vec<JsonValue> = if keep_positional {
+                vals
+            } else {
+                columns
+                    .iter()
+                    .map(|cname| pa.get(cname).cloned().unwrap_or(JsonValue::Null))
+                    .collect()
+            };
             sorter.push(skeys, row)?;
         }
         let rows = sorter.finish(stmt.offset, stmt.limit)?;
@@ -118076,9 +118919,9 @@ fn try_vectorized_span_aggregation(
                     .iter()
                     .map(|(ok_rw, _, _)| match ok_rw {
                         OrderKeyRewrite::ProjectedCol(cname) => {
-                            entry.0.get(cname).cloned().unwrap_or(JsonValue::Null)
+                            entry.1.get(cname).cloned().unwrap_or(JsonValue::Null)
                         }
-                        OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr(rw_expr, &entry.1, ctx),
+                        OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr(rw_expr, &entry.2, ctx),
                     })
                     .collect();
                 (skeys, entry)
@@ -118134,14 +118977,14 @@ fn try_vectorized_span_aggregation(
 
     if has_any_payload && !payload_needed_before_limit {
         let mut win_locs: Vec<PayloadSampleLoc> = Vec::new();
-        for (_, _, defs) in &winners {
+        for (_, _, _, defs) in &winners {
             for &(_, _, loc) in defs {
                 win_locs.push(loc);
             }
         }
         if !win_locs.is_empty() {
             let hydrated = hydrate_payload_locs(&win_locs)?;
-            for (rm, synth, defs) in &mut winners {
+            for (vals, rm, synth, defs) in &mut winners {
                 if defs.is_empty() {
                     continue;
                 }
@@ -118155,9 +118998,10 @@ fn try_vectorized_span_aggregation(
                         .unwrap_or_default();
                     synth.insert(format!("__agg_{ai}"), JsonValue::String(s));
                 }
-                for (cname, rw_expr) in &proj_rewrites {
+                for (pi, (cname, rw_expr)) in proj_rewrites.iter().enumerate() {
                     if payload_proj_names.contains(&cname.to_ascii_lowercase()) {
                         let val = eval_expr(rw_expr, synth, ctx);
+                        vals[pi] = val.clone();
                         rm.insert(cname.clone(), val);
                     }
                 }
@@ -118165,13 +119009,18 @@ fn try_vectorized_span_aggregation(
         }
     }
 
+    let keep_positional = !crate::cluster::apply_level::legacy_derived_json_no_merge_active();
     let rows: Vec<Vec<JsonValue>> = winners
         .into_iter()
-        .map(|(rm, _, _)| {
-            columns
-                .iter()
-                .map(|c| rm.get(c).cloned().unwrap_or(JsonValue::Null))
-                .collect()
+        .map(|(vals, rm, _, _)| {
+            if keep_positional {
+                vals
+            } else {
+                columns
+                    .iter()
+                    .map(|c| rm.get(c).cloned().unwrap_or(JsonValue::Null))
+                    .collect()
+            }
         })
         .collect();
 
@@ -150826,6 +151675,180 @@ mod tests {
     }
 
     #[test]
+    fn derived_spans_alias_attr_map_merge_levels_and_refusals() {
+        fn parse_select(sql: &str) -> SelectStmt {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected SELECT: {sql}");
+            };
+            sel
+        }
+        fn where_lhs(sel: &SelectStmt) -> &Expr {
+            let Some(Expr::Binary { left, .. }) = sel.where_clause.as_ref() else {
+                panic!("expected binary WHERE predicate, got {:?}", sel.where_clause);
+            };
+            left.as_ref()
+        }
+
+        // 1. `s.attrs_string['k']`: merges at level 3 preserving `source_column.0 == "attrs_string"`,
+        // and preserves legacy levels 1 and 2 (`s.attributes`) identically.
+        let q_attrs_string =
+            "SELECT count() FROM (SELECT attrs_string FROM spans) AS s WHERE s.attrs_string['k'] = 'v'";
+        let mut sel_l3 = parse_select(q_attrs_string);
+        assert!(try_merge_derived_from_subquery(&mut sel_l3));
+        assert!(matches!(sel_l3.from, TableRef::Spans));
+        match where_lhs(&sel_l3) {
+            Expr::JsonExtract {
+                column,
+                path,
+                source_column,
+            } => {
+                assert_eq!(column, "attributes");
+                assert_eq!(path, "k");
+                assert_eq!(source_column.0.as_deref(), Some("attrs_string"));
+            }
+            other => panic!("expected JsonExtract, got {other:?}"),
+        }
+
+        for level in [1u32, 2u32] {
+            let mut sel_legacy = parse_select(q_attrs_string);
+            let merged = {
+                let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                try_merge_derived_from_subquery(&mut sel_legacy)
+            };
+            assert!(merged, "level {level} must keep legacy merge");
+            match where_lhs(&sel_legacy) {
+                Expr::JsonExtract { column, path, .. } => {
+                    assert_eq!(column, "s.attributes", "level {level} must stay s.attributes");
+                    assert_eq!(path, "k");
+                }
+                other => panic!("level {level}: expected JsonExtract, got {other:?}"),
+            }
+        }
+
+        // 2. `s.attributes['k']`: merges to `attributes` at all levels (levels 1 and 2 via legacy path,
+        // level 3 preserving `source_column.0 == "attributes"`).
+        let q_attributes =
+            "SELECT count() FROM (SELECT attributes FROM spans) AS s WHERE s.attributes['k'] = 'v'";
+        let mut sel_attr_l3 = parse_select(q_attributes);
+        assert!(try_merge_derived_from_subquery(&mut sel_attr_l3));
+        match where_lhs(&sel_attr_l3) {
+            Expr::JsonExtract {
+                column,
+                path,
+                source_column,
+            } => {
+                assert_eq!(column, "attributes");
+                assert_eq!(path, "k");
+                assert_eq!(source_column.0.as_deref(), Some("attributes"));
+            }
+            other => panic!("expected JsonExtract, got {other:?}"),
+        }
+        for level in [1u32, 2u32] {
+            let mut sel_attr_legacy = parse_select(q_attributes);
+            let merged = {
+                let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                try_merge_derived_from_subquery(&mut sel_attr_legacy)
+            };
+            assert!(merged, "level {level} must merge s.attributes['k']");
+            match where_lhs(&sel_attr_legacy) {
+                Expr::JsonExtract { column, path, .. } => {
+                    assert_eq!(column, "attributes");
+                    assert_eq!(path, "k");
+                }
+                other => panic!("level {level}: expected JsonExtract, got {other:?}"),
+            }
+        }
+
+        // 3. `GROUP BY` and `ORDER BY attrs_string['k']` with an explicit outer alias `attrs_string`
+        // over `payload AS attributes`: matches legacy behavior (`payload->'k'`), both via Step 1
+        // directly and when the wrapper also extracts an aliased `s.attrs_string['region']` filter.
+        for sql in [
+            "SELECT s.attributes AS attrs_string, count() FROM (SELECT payload AS attributes FROM spans) AS s GROUP BY attrs_string['k'] ORDER BY attrs_string['k']",
+            "SELECT s.attributes AS attrs_string, count() FROM (SELECT attrs_string, payload AS attributes FROM spans) AS s WHERE s.attrs_string['region'] = 'eu' GROUP BY attrs_string['k'] ORDER BY attrs_string['k']",
+            "SELECT s.attributes AS attrs_string, count() FROM (SELECT payload AS attributes FROM ct) AS s GROUP BY attrs_string['k'] ORDER BY attrs_string['k']",
+        ] {
+            let mut sel = parse_select(sql);
+            assert!(
+                try_merge_derived_from_subquery(&mut sel),
+                "expected merge matching legacy payload rewrite: {sql}"
+            );
+            match &sel.group_by_exprs[0] {
+                Expr::JsonExtract { column, path, .. } => {
+                    assert_eq!(column, "payload", "GROUP BY must bind to payload, not attributes: {sql}");
+                    assert_eq!(path, "k");
+                }
+                other => panic!("expected JsonExtract in GROUP BY, got {other:?}"),
+            }
+            match sel.order_by[0].expr.as_ref() {
+                Some(Expr::JsonExtract { column, path, .. }) => {
+                    assert_eq!(column, "payload", "ORDER BY must bind to payload, not attributes: {sql}");
+                    assert_eq!(path, "k");
+                }
+                other => panic!("expected JsonExtract in ORDER BY, got {other:?}"),
+            }
+        }
+
+        // 4. Standalone migration / level-3 replicated apply merges dotted `s.attrs_string.region`
+        // into `attributes.region` (no replicated-apply exception at level 3).
+        let mut sel_mig = parse_select(
+            "SELECT count() FROM (SELECT attrs_string FROM spans) AS s WHERE s.attrs_string.region = 'eu'",
+        );
+        let merged_mig = {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            try_merge_derived_from_subquery(&mut sel_mig)
+        };
+        assert!(merged_mig, "level-3 standalone migration must merge s.attrs_string.region");
+        assert!(matches!(sel_mig.from, TableRef::Spans));
+        assert_eq!(where_lhs(&sel_mig), &Expr::Column("attributes.region".into()));
+
+        // 5. Soundness refusals: custom table `attrs_string`, non-spans JOIN column, renamed
+        // column `name AS attrs_string`, nested literal override, nested UNION ALL with custom table,
+        // and outer alias clash on `attributes` / `attributes_extra` with inner `attributes`.
+        for (label, sql) in [
+            (
+                "custom table attrs_string",
+                "SELECT count() FROM (SELECT attrs_string FROM ct) AS s WHERE s.attrs_string['region'] = 'eu'",
+            ),
+            (
+                "spans JOIN ct reading ct.attributes",
+                "SELECT count() FROM (SELECT ct.attributes FROM spans AS sp JOIN ct ON sp.name = ct.name) AS s WHERE s.attributes['region'] = 'eu'",
+            ),
+            (
+                "renamed name AS attrs_string",
+                "SELECT count() FROM (SELECT name AS attrs_string FROM spans) AS s WHERE s.attrs_string['region'] = 'eu'",
+            ),
+            (
+                "nested computed literal override for attrs_string",
+                "SELECT count() FROM (SELECT attrs_string FROM (SELECT '{\"region\":\"eu\"}' AS attrs_string FROM spans) AS s1) AS s2 WHERE s2.attrs_string['region'] = 'eu'",
+            ),
+            (
+                "nested UNION ALL mixing spans and custom table",
+                "SELECT count() FROM (SELECT attrs_string FROM (SELECT attrs_string FROM spans UNION ALL SELECT attrs_string FROM ct) AS s1) AS s2 WHERE s2.attrs_string['region'] = 'eu'",
+            ),
+            (
+                "attributes_extra clash with inner attributes and outer alias name",
+                "SELECT upper(s.name) AS name, count() FROM (SELECT name, start_ns, attributes, attributes_extra FROM spans) AS s WHERE s.attributes_extra['region'] = 'eu' GROUP BY s.name",
+            ),
+            (
+                "attributes.status clash with ORDER BY s.status",
+                "SELECT s.attributes.status, s.status FROM (SELECT attributes, status FROM spans) AS s ORDER BY s.status",
+            ),
+            (
+                "attributes.status clash with inner status AS st and ORDER BY s.st",
+                "SELECT s.attributes.status, s.st FROM (SELECT attributes, status AS st FROM spans) AS s ORDER BY s.st",
+            ),
+        ] {
+            let mut sel = parse_select(sql);
+            assert!(
+                !try_merge_derived_from_subquery(&mut sel),
+                "merge must stay refused for {label}: {sql}"
+            );
+        }
+    }
+
+    #[test]
     fn worker_pool_skips_eval_budget_and_level1_merges_array_join_derived() {
         let q = "SELECT count(*) FROM (SELECT arrayJoin([1,2,3]) AS x FROM t_aj) AS t";
         let dir = test_temp_dir("level1_aj_merge");
@@ -150880,221 +151903,6 @@ mod tests {
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn derived_spans_alias_attribute_map_merge_and_apply_level_guards() {
-        use crate::cluster::apply_level::ApplyLevelScope;
-
-        let parse_select = |sql: &str| -> SelectStmt {
-            match crate::query::parser::parse_query(sql).unwrap() {
-                Statement::Select(sel) => sel,
-                other => panic!("{sql}: expected SELECT, got {other:?}"),
-            }
-        };
-
-        fn where_lhs(sel: &SelectStmt) -> &Expr {
-            match sel.where_clause.as_ref().expect("WHERE clause") {
-                Expr::Binary { left, .. } => left.as_ref(),
-                other => panic!("expected binary WHERE predicate, got {other:?}"),
-            }
-        }
-
-        // `s.attrs_string['k']`: becomes `attributes` with `source_column.0 == Some("attrs_string")`
-        // at level 3, and stays `s.attributes` at levels 1 and 2.
-        let q_attrs_string = "SELECT count() FROM (SELECT attrs_string FROM spans) AS s WHERE s.attrs_string['k'] = 'v'";
-        {
-            let _lvl = ApplyLevelScope::enter(3);
-            let mut sel = parse_select(q_attrs_string);
-            assert!(try_merge_derived_from_subquery(&mut sel));
-            match where_lhs(&sel) {
-                Expr::JsonExtract {
-                    column,
-                    path,
-                    source_column,
-                } => {
-                    assert_eq!(column, "attributes");
-                    assert_eq!(path, "k");
-                    assert_eq!(source_column.0.as_deref(), Some("attrs_string"));
-                }
-                other => panic!("expected JsonExtract at level 3, got {other:?}"),
-            }
-        }
-        for legacy_level in [1u32, 2u32] {
-            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
-            let _lvl = ApplyLevelScope::enter(legacy_level);
-            let mut sel = parse_select(q_attrs_string);
-            assert!(try_merge_derived_from_subquery(&mut sel));
-            match where_lhs(&sel) {
-                Expr::JsonExtract {
-                    column,
-                    path,
-                    source_column,
-                } => {
-                    assert_eq!(
-                        column, "s.attributes",
-                        "level {legacy_level} must keep s.attributes"
-                    );
-                    assert_eq!(path, "k");
-                    assert_eq!(source_column.0.as_deref(), Some("attrs_string"));
-                }
-                other => panic!("expected JsonExtract at level {legacy_level}, got {other:?}"),
-            }
-        }
-
-        // `s.attributes['k']`: becomes `attributes` at all levels, preserving `source_column.0` at level 3.
-        let q_attributes =
-            "SELECT count() FROM (SELECT attributes FROM spans) AS s WHERE s.attributes['k'] = 'v'";
-        for level in [1u32, 2u32, 3u32] {
-            let _lvl = ApplyLevelScope::enter(level);
-            let mut sel = parse_select(q_attributes);
-            assert!(try_merge_derived_from_subquery(&mut sel));
-            match where_lhs(&sel) {
-                Expr::JsonExtract {
-                    column,
-                    path,
-                    source_column,
-                } => {
-                    assert_eq!(
-                        column, "attributes",
-                        "level {level} must flatten to attributes"
-                    );
-                    assert_eq!(path, "k");
-                    if level >= 3 {
-                        assert_eq!(source_column.0.as_deref(), Some("attributes"));
-                    }
-                }
-                other => panic!("expected JsonExtract at level {level}, got {other:?}"),
-            }
-        }
-
-        // Dotted `s.attrs_bool.ok = 1` drops only the alias (keeps `attrs_bool.ok`, NOT `attributes.ok`).
-        {
-            let mut sel = parse_select(
-                "SELECT count() FROM (SELECT attrs_bool FROM spans) AS s WHERE s.attrs_bool.ok = 1",
-            );
-            assert!(try_merge_derived_from_subquery(&mut sel));
-            assert_eq!(where_lhs(&sel), &Expr::Column("attrs_bool.ok".to_string()));
-        }
-
-        // `s.attrs_string.status` next to `s.status` merges without setting an automatic alias.
-        {
-            let mut sel = parse_select(
-                "SELECT s.attrs_string.status, s.status FROM (SELECT attrs_string, status FROM spans) AS s",
-            );
-            assert!(try_merge_derived_from_subquery(&mut sel));
-            match &sel.projections[0] {
-                SelectItem::Expr { expr, alias } => {
-                    assert_eq!(expr, &Expr::Column("attrs_string.status".to_string()));
-                    assert_eq!(alias, &None);
-                }
-                other => panic!("unexpected projection 0: {other:?}"),
-            }
-            match &sel.projections[1] {
-                SelectItem::Expr { expr, .. } => {
-                    assert_eq!(expr, &Expr::Column("status".to_string()));
-                }
-                other => panic!("unexpected projection 1: {other:?}"),
-            }
-        }
-
-        // Dotted alias stripping also updates GROUP BY, ORDER BY, and Window name strings.
-        {
-            let mut sel = parse_select(
-                "SELECT s.attrs_string.region, count() FROM (SELECT attrs_string FROM spans) AS s GROUP BY s.attrs_string.region ORDER BY s.attrs_string.region",
-            );
-            assert!(try_merge_derived_from_subquery(&mut sel));
-            assert_eq!(sel.group_by, vec!["attrs_string.region".to_string()]);
-            assert_eq!(sel.order_by[0].column, "attrs_string.region");
-
-            let win_sel = parse_select(
-                "SELECT count() OVER (PARTITION BY s.attrs_string.region ORDER BY s.attrs_number.score) FROM spans",
-            );
-            let SelectItem::Expr { expr: win_expr, .. } = &win_sel.projections[0] else {
-                panic!("expected Window projection");
-            };
-            let subst = HashMap::from([
-                (
-                    "attrs_string".to_string(),
-                    Expr::Column("attrs_string".to_string()),
-                ),
-                (
-                    "s.attrs_string".to_string(),
-                    Expr::Column("attrs_string".to_string()),
-                ),
-                (
-                    "attrs_number".to_string(),
-                    Expr::Column("attrs_number".to_string()),
-                ),
-                (
-                    "s.attrs_number".to_string(),
-                    Expr::Column("attrs_number".to_string()),
-                ),
-            ]);
-            let safe = HashSet::from(["s.attrs_string".to_string(), "s.attrs_number".to_string()]);
-            let rewritten = substitute_expr_columns(win_expr, &subst, None, &safe);
-            match rewritten {
-                Expr::Window {
-                    partition_by,
-                    order_by,
-                    ..
-                } => {
-                    assert_eq!(partition_by, vec!["attrs_string.region".to_string()]);
-                    assert_eq!(order_by[0].column, "attrs_number.score");
-                }
-                other => panic!("expected rewritten Window, got {other:?}"),
-            }
-        }
-
-        // Refused cases: custom table, JOIN, renamed inner column, and dotted attrs_* in replicated apply.
-        for (label, sql) in [
-            (
-                "custom table attrs_string",
-                "SELECT count() FROM (SELECT attrs_string FROM ct) AS s WHERE s.attrs_string['region'] = 'eu'",
-            ),
-            (
-                "spans JOIN ct",
-                "SELECT count() FROM (SELECT sp.attrs_string FROM spans AS sp JOIN ct ON sp.name = ct.name) AS s WHERE s.attrs_string['region'] = 'eu'",
-            ),
-            (
-                "spans JOIN ct bare inner",
-                "SELECT count() FROM (SELECT attrs_string FROM spans JOIN ct ON spans.name = ct.name) AS s WHERE s.attrs_string['region'] = 'eu'",
-            ),
-            (
-                "renamed name AS attrs_string",
-                "SELECT count() FROM (SELECT name AS attrs_string FROM spans) AS s WHERE s.attrs_string['region'] = 'eu'",
-            ),
-            (
-                "renamed attributes AS attrs_string",
-                "SELECT count() FROM (SELECT attributes AS attrs_string FROM spans) AS s WHERE s.attrs_string['region'] = 'eu'",
-            ),
-        ] {
-            let mut sel = parse_select(sql);
-            assert!(
-                !try_merge_derived_from_subquery(&mut sel),
-                "merge must stay refused for {label}"
-            );
-        }
-
-        // Dotted `s.attrs_string.region` stays refused at level 3 during replicated apply.
-        let q_dotted = "SELECT count() FROM (SELECT attrs_string FROM spans) AS s WHERE s.attrs_string.region = 'eu'";
-        {
-            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
-            let _lvl = ApplyLevelScope::enter(3);
-            let mut sel = parse_select(q_dotted);
-            assert!(
-                !try_merge_derived_from_subquery(&mut sel),
-                "dotted attrs_* must stay refused during replicated apply at level 3"
-            );
-        }
-        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
-            let _lvl = ApplyLevelScope::enter(3);
-            let mut sel = parse_select(q_dotted);
-            assert!(
-                !try_merge_derived_from_subquery(&mut sel),
-                "dotted attrs_* must stay refused inside Multi-Raft level-3 apply"
-            );
-        });
     }
 
     #[test]

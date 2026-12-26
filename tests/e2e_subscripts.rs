@@ -933,20 +933,23 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
     use trajectdb::query::executor::execute_statement_with_ctx;
     use trajectdb::query::parser::parse_query;
 
-    let run_counted = |db: &TrajectDb, sql: &str| -> (Vec<Vec<JsonValue>>, u64) {
+    let run_counted = |db: &TrajectDb, sql: &str| -> (Vec<String>, Vec<Vec<JsonValue>>, u64) {
         let qctx = db.default_query_ctx(None);
         let res = execute_statement_with_ctx(db, parse_query(sql).unwrap(), None, "", &qctx)
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
-        (res.rows, qctx.exec_stats.vectorized_span_aggs())
+        (res.columns, res.rows, qctx.exec_stats.vectorized_span_aggs())
     };
 
     with_uncached_db(|db| {
         let make_span = |name: &str,
                          status: SpanStatus,
                          region: &str,
+                         tier: &str,
                          attr_status: &str,
+                         project_id: &str,
                          score: i64,
                          ok: bool,
+                         tokens: u64,
                          ts: u64| {
             Span {
                 trace_id: TraceId::new_random(),
@@ -955,9 +958,13 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
                 status,
                 start_ns: ts,
                 end_ns: ts + 1_000,
+                input_tokens: tokens,
+                output_tokens: 0,
                 attributes: BTreeMap::from([
                     ("region".to_string(), string(region)),
+                    ("tier".to_string(), string(tier)),
                     ("status".to_string(), string(attr_status)),
+                    ("project_id".to_string(), string(project_id)),
                     ("score".to_string(), Int(score)),
                     ("ok".to_string(), Bool(ok)),
                 ]),
@@ -969,9 +976,12 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
             "s1",
             SpanStatus::Ok,
             "eu",
+            "gold",
             "attr_a",
+            "proj_1",
             20,
             true,
+            100,
             1_700_000_000_000_000_000,
         ))
         .unwrap();
@@ -979,9 +989,12 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
             "s2",
             SpanStatus::Error,
             "eu",
+            "gold",
             "attr_b",
+            "proj_2",
             30,
             true,
+            200,
             1_700_000_000_000_001_000,
         ))
         .unwrap();
@@ -989,17 +1002,33 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
             "s3",
             SpanStatus::Ok,
             "us",
+            "silver",
             "attr_c",
+            "proj_1",
             5,
             false,
+            50,
             1_700_000_000_000_002_000,
         ))
         .unwrap();
 
-        db.query("CREATE TABLE ct_attr_ctrl (id Int64, attributes Map(String, String)) ENGINE = MergeTree ORDER BY id")
-            .unwrap();
-        db.query("INSERT INTO ct_attr_ctrl VALUES (1, map('region', 'eu'))")
-            .unwrap();
+        db.query(
+            "CREATE TABLE ct_attr_ctrl (id Int64, name String, attributes Map(String, String)) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO ct_attr_ctrl VALUES (1, 's1', map('region', 'eu', 'tier', 'gold')), (2, 's2', map('region', 'eu', 'tier', 'gold')), (3, 's3', map('region', 'us', 'tier', 'silver'))",
+        )
+        .unwrap();
+
+        db.query(
+            "CREATE TABLE ct_json_map (id Int64, attrs_string JSON, attributes Map(String, String)) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            r#"INSERT INTO ct_json_map VALUES (1, '{"tier":"platinum"}', map('tier', 'bronze'))"#,
+        )
+        .unwrap();
 
         for flush in [false, true] {
             if flush {
@@ -1017,7 +1046,7 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
                     "SELECT count() FROM (SELECT attrs_string FROM spans) AS s WHERE s.attrs_string.region = 'eu'",
                 ),
                 (
-                    "attributes subscript with alias",
+                    "attributes subscript with alias (Query 4)",
                     "SELECT count() FROM (SELECT attributes, start_time FROM spans) AS s WHERE s.attributes['region'] = 'eu'",
                 ),
                 (
@@ -1027,6 +1056,18 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
                 (
                     "attrs_string subscript nested two levels with inner alias",
                     "SELECT count() FROM (SELECT s1.attrs_string FROM (SELECT attrs_string FROM spans) AS s1) AS s2 WHERE s2.attrs_string['region'] = 'eu'",
+                ),
+                (
+                    "attrs_string over spans.attrs_string",
+                    "SELECT count() FROM (SELECT spans.attrs_string FROM spans) AS s WHERE s.attrs_string['region'] = 'eu'",
+                ),
+                (
+                    "attrs_string AS attributes",
+                    "SELECT count() FROM (SELECT attrs_string AS attributes FROM spans) AS s WHERE s.attributes['region'] = 'eu'",
+                ),
+                (
+                    "count() AS attributes with attrs_string filter",
+                    "SELECT count() AS attributes FROM (SELECT attrs_string FROM spans) AS s WHERE s.attrs_string['region'] = 'eu'",
                 ),
                 (
                     "attrs_number subscript",
@@ -1049,7 +1090,7 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
                     "SELECT count() FROM (SELECT attributes_extra FROM spans) AS s WHERE s.attributes_extra['region'] = 'eu'",
                 ),
             ] {
-                let (got, vec_aggs) = run_counted(db, sql);
+                let (_, got, vec_aggs) = run_counted(db, sql);
                 assert_eq!(got, vec![vec![Int(2)]], "{label} (flushed={flush})");
                 assert_eq!(
                     vec_aggs, 1,
@@ -1057,18 +1098,80 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
                 );
             }
 
-            // Inner column written with the inner table's own alias and referenced bare in the outer query.
+            // Additional return-2 cases: inner alias, next to `upper(name) AS attributes`,
+            // inner JOIN with `sp.attrs_string`, and `s.attributes->'tier' = 'gold'` with `sp.`.
+            for (label, sql) in [
+                (
+                    "bare outer lookup over inner-aliased sp.attrs_string",
+                    "SELECT count() FROM (SELECT sp.attrs_string FROM spans AS sp) AS s WHERE attrs_string['region'] = 'eu'",
+                ),
+                (
+                    "s.attrs_string['region'] next to upper(name) AS attributes",
+                    "SELECT count() FROM (SELECT upper(s.name) AS attributes FROM (SELECT name, attrs_string FROM spans) AS s WHERE s.attrs_string['region'] = 'eu') AS t",
+                ),
+                (
+                    "s.attrs_string['region'] over inner JOIN with sp.attrs_string",
+                    "SELECT count() FROM (SELECT sp.attrs_string FROM spans AS sp JOIN ct_attr_ctrl AS ct ON sp.name = ct.name) AS s WHERE s.attrs_string['region'] = 'eu'",
+                ),
+                (
+                    "s.attrs_string['region'] AND s.attributes->'tier' = 'gold' with sp. inside",
+                    "SELECT count() FROM (SELECT sp.attrs_string, sp.attributes FROM spans AS sp) AS s WHERE s.attrs_string['region'] = 'eu' AND s.attributes->'tier' = 'gold'",
+                ),
+            ] {
+                assert_eq!(
+                    rows(db, sql),
+                    vec![vec![Int(2)]],
+                    "{label} (flushed={flush})"
+                );
+            }
+
+            // Also verify `upper(s.name) AS attributes` directly on the same SELECT level.
             assert_eq!(
                 rows(
                     db,
-                    "SELECT count() FROM (SELECT sp.attrs_string FROM spans AS sp) AS s WHERE attrs_string['region'] = 'eu'",
+                    "SELECT upper(s.name) AS attributes, count() FROM (SELECT name, attrs_string FROM spans) AS s WHERE s.attrs_string['region'] = 'eu' GROUP BY upper(s.name) ORDER BY attributes",
                 ),
-                vec![vec![Int(2)]],
-                "bare outer lookup over inner-aliased attrs_string (flushed={flush})"
+                vec![
+                    vec![string("S1"), Int(1)],
+                    vec![string("S2"), Int(1)],
+                ],
+                "upper(s.name) AS attributes alongside s.attrs_string['region'] (flushed={flush})"
+            );
+
+            // Grouped queries with sum/ORDER BY/HAVING and `count() AS attributes`.
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT sum(s.total_tokens) AS total_tokens, s.attrs_string['region'] FROM (SELECT total_tokens, attrs_string FROM spans) AS s GROUP BY s.attrs_string['region'] ORDER BY sum(s.total_tokens) DESC",
+                ),
+                vec![
+                    vec![JsonValue::Float(300.0), string("eu")],
+                    vec![JsonValue::Float(50.0), string("us")],
+                ],
+                "sum(total_tokens) AS total_tokens GROUP BY s.attrs_string['region'] ORDER BY sum DESC (flushed={flush})"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT sum(s.total_tokens) AS total_tokens, s.attrs_string['region'] FROM (SELECT total_tokens, attrs_string FROM spans) AS s GROUP BY s.attrs_string['region'] HAVING sum(s.total_tokens) > 100 ORDER BY sum(s.total_tokens) DESC",
+                ),
+                vec![vec![JsonValue::Float(300.0), string("eu")]],
+                "sum(total_tokens) AS total_tokens GROUP BY s.attrs_string['region'] with HAVING (flushed={flush})"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT count() AS attributes, s.attrs_string['region'] AS region FROM (SELECT attrs_string FROM spans) AS s GROUP BY s.attrs_string['region'] ORDER BY s.attrs_string['region']",
+                ),
+                vec![
+                    vec![Int(2), string("eu")],
+                    vec![Int(1), string("us")],
+                ],
+                "count() AS attributes, s.attrs_string['region'] AS region ORDER BY s.attrs_string['region'] (flushed={flush})"
             );
 
             // `s.attrs_string['status']` and dotted `s.attrs_string.status` next to `s.status`
-            // must not collide or refuse merge.
+            // (including GROUP BY + HAVING s.status = 'OK' and non-vectorized ORDER BY s.start_ns).
             assert_eq!(
                 rows(
                     db,
@@ -1081,7 +1184,27 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
                 ],
                 "s.attrs_string['status'] alongside s.status simple SELECT (flushed={flush})"
             );
-            let (st_gb_rows, st_gb_vec) = run_counted(
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT s.attrs_string.status, s.status FROM (SELECT attrs_string, status, start_ns FROM spans) AS s ORDER BY s.start_ns",
+                ),
+                vec![
+                    vec![string("attr_a"), string("OK")],
+                    vec![string("attr_b"), string("ERROR")],
+                    vec![string("attr_c"), string("OK")],
+                ],
+                "s.attrs_string.status alongside s.status non-vectorized ORDER BY (flushed={flush})"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT DISTINCT s.attrs_string.region FROM (SELECT attrs_string FROM spans) AS s ORDER BY s.attrs_string.region",
+                ),
+                vec![vec![string("eu")], vec![string("us")]],
+                "SELECT DISTINCT s.attrs_string.region flushed/unflushed parity (flushed={flush})"
+            );
+            let (_, st_gb_rows, st_gb_vec) = run_counted(
                 db,
                 "SELECT s.attrs_string.status, s.status, count() FROM (SELECT attrs_string, status FROM spans) AS s GROUP BY s.attrs_string.status, s.status ORDER BY s.attrs_string.status",
             );
@@ -1098,15 +1221,31 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
                 st_gb_vec, 1,
                 "s.attrs_string.status alongside s.status GROUP BY must vectorize (flushed={flush})"
             );
+            let (_, having_rows, having_vec) = run_counted(
+                db,
+                "SELECT s.attrs_string.status, s.status, count() FROM (SELECT attrs_string, status FROM spans) AS s GROUP BY s.attrs_string.status, s.status HAVING s.status = 'OK' ORDER BY s.attrs_string.status",
+            );
+            assert_eq!(
+                having_rows,
+                vec![
+                    vec![string("attr_a"), string("OK"), Int(1)],
+                    vec![string("attr_c"), string("OK"), Int(1)],
+                ],
+                "GROUP BY s.attrs_string.status, s.status HAVING s.status = 'OK' (flushed={flush})"
+            );
+            assert_eq!(
+                having_vec, 1,
+                "GROUP BY s.attrs_string.status, s.status HAVING s.status = 'OK' must vectorize (flushed={flush})"
+            );
 
             // GROUP BY and ORDER BY with dotted alias.
-            let (gb_rows, gb_vec) = run_counted(
+            let (_, gb_rows, gb_vec) = run_counted(
                 db,
                 "SELECT s.attrs_string.region, count() FROM (SELECT attrs_string FROM spans) AS s GROUP BY s.attrs_string.region ORDER BY s.attrs_string.region",
             );
             assert_eq!(
                 gb_rows,
-                vec![vec![string("eu"), Int(2)], vec![string("us"), Int(1)],],
+                vec![vec![string("eu"), Int(2)], vec![string("us"), Int(1)]],
                 "GROUP BY / ORDER BY dotted alias (flushed={flush})"
             );
             assert_eq!(
@@ -1114,11 +1253,92 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
                 "GROUP BY dotted alias must use vectorized span aggregation (flushed={flush})"
             );
 
-            // Control: custom table `attributes Map(String, String)` keeps missing-key empty string.
+            // As base behavior, not worse:
+            // - `s.attributes_extra.model` returns 0 when no extension column exists.
             assert_eq!(
                 rows(
                     db,
-                    "SELECT s.attributes['missing'] FROM (SELECT attributes FROM ct_attr_ctrl) s",
+                    "SELECT count() FROM (SELECT attributes_extra FROM spans) AS s WHERE s.attributes_extra.model = 'gpt-4'",
+                ),
+                vec![vec![Int(0)]],
+                "s.attributes_extra.model without extension column returns 0 (flushed={flush})"
+            );
+            // - `SELECT s.attributes.status ... ORDER BY s.status` sorts by span status ('ERROR' < 'OK'),
+            //   NOT by attribute status ('attr_a' < 'attr_b' < 'attr_c'), both directly and via `status AS st`.
+            let ord_status = rows(
+                db,
+                "SELECT s.attributes.status, s.status FROM (SELECT attributes, status, start_ns FROM spans) AS s ORDER BY s.status, s.start_ns",
+            );
+            assert_eq!(
+                ord_status,
+                vec![
+                    vec![string("attr_b"), string("ERROR")],
+                    vec![string("attr_a"), string("OK")],
+                    vec![string("attr_c"), string("OK")],
+                ],
+                "ORDER BY s.status must sort by span status, not attributes.status (flushed={flush})"
+            );
+            let ord_st = rows(
+                db,
+                "SELECT s.attributes.status, s.st FROM (SELECT attributes, status AS st, start_ns FROM spans) AS s ORDER BY s.st, s.start_ns",
+            );
+            assert_eq!(
+                ord_st,
+                vec![
+                    vec![string("attr_b"), string("ERROR")],
+                    vec![string("attr_a"), string("OK")],
+                    vec![string("attr_c"), string("OK")],
+                ],
+                "ORDER BY s.st with inner status AS st must sort by span status (flushed={flush})"
+            );
+            // - `LIMIT 1 BY s.attributes.status` stays intact.
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT s.attributes.status, s.name FROM (SELECT attributes, name, start_ns FROM spans) AS s ORDER BY s.start_ns LIMIT 1 BY s.attributes.status",
+                ),
+                vec![
+                    vec![string("attr_a"), string("s1")],
+                    vec![string("attr_b"), string("s2")],
+                    vec![string("attr_c"), string("s3")],
+                ],
+                "LIMIT 1 BY s.attributes.status (flushed={flush})"
+            );
+            // - `s.attrs_string['tier']` through two levels over custom table with JSON `attrs_string` next to `attributes`.
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT s2.attrs_string['tier'] FROM (SELECT attrs_string, attributes FROM (SELECT attrs_string, attributes FROM ct_json_map) s1) s2",
+                ),
+                vec![vec![string("platinum")]],
+                "two-level custom table JSON attrs_string next to attributes (flushed={flush})"
+            );
+            // - Custom table in a JOIN with `s.attributes['missing'] = ''`.
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT count() FROM (SELECT ct.attributes FROM spans AS sp JOIN ct_attr_ctrl AS ct ON sp.name = ct.name) AS s WHERE s.attributes['missing'] = ''",
+                ),
+                vec![vec![Int(3)]],
+                "custom table in JOIN keeps Map missing-key empty string (flushed={flush})"
+            );
+            // - `count() AS attributes, s.attributes['tier']` over custom Map.
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT count() AS attributes, s.attributes['tier'] FROM (SELECT attributes FROM ct_attr_ctrl) AS s GROUP BY s.attributes['tier'] ORDER BY s.attributes['tier']",
+                ),
+                vec![
+                    vec![Int(2), string("gold")],
+                    vec![Int(1), string("silver")],
+                ],
+                "count() AS attributes alongside s.attributes['tier'] over custom Map (flushed={flush})"
+            );
+            // - Control: custom table `attributes Map(String, String)` keeps missing-key empty string.
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT s.attributes['missing'] FROM (SELECT attributes FROM ct_attr_ctrl WHERE id = 1) s",
                 ),
                 vec![vec![string("")]],
                 "custom table attributes control (flushed={flush})"
@@ -1126,10 +1346,167 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
             assert_eq!(
                 rows(
                     db,
-                    "SELECT s2.attributes['missing'] FROM (SELECT attributes FROM (SELECT attributes FROM ct_attr_ctrl) s1) s2",
+                    "SELECT s2.attributes['missing'] FROM (SELECT attributes FROM (SELECT attributes FROM ct_attr_ctrl WHERE id = 1) s1) s2",
                 ),
                 vec![vec![string("")]],
                 "nested custom table attributes control (flushed={flush})"
+            );
+
+            // Column names: `concat(s.name, s.attrs_string['region'])` never leaks `__tdb_map_0`,
+            // and `s.attrs_string.project_id` keeps full old text alone and `project_id` with GROUP BY.
+            let (concat_cols, concat_rows, _) = run_counted(
+                db,
+                "SELECT concat(s.name, s.attrs_string['region']) FROM (SELECT name, attrs_string, start_ns FROM spans) AS s ORDER BY s.start_ns",
+            );
+            assert_eq!(
+                concat_cols,
+                vec!["CONCAT(name,s.attributes->region)".to_string()],
+                "concat column name must match original expression and never leak placeholder (flushed={flush})"
+            );
+            assert_eq!(
+                concat_rows,
+                vec![
+                    vec![string("s1eu")],
+                    vec![string("s2eu")],
+                    vec![string("s3us")],
+                ],
+                "concat values (flushed={flush})"
+            );
+            let (pid_cols, pid_rows, _) = run_counted(
+                db,
+                "SELECT s.attrs_string.project_id FROM (SELECT attrs_string FROM spans) AS s",
+            );
+            assert_eq!(
+                pid_cols,
+                vec!["s.attrs_string.project_id".to_string()],
+                "non-grouped s.attrs_string.project_id keeps full dotted column name (flushed={flush})"
+            );
+            assert_eq!(pid_rows.len(), 3);
+            let (pid_gb_cols, pid_gb_rows, _) = run_counted(
+                db,
+                "SELECT s.attrs_string.project_id, count() FROM (SELECT attrs_string FROM spans) AS s GROUP BY s.attrs_string.project_id ORDER BY s.attrs_string.project_id",
+            );
+            assert_eq!(
+                pid_gb_cols[0], "project_id",
+                "grouped s.attrs_string.project_id uses bare key name (flushed={flush})"
+            );
+            assert_eq!(
+                pid_gb_rows,
+                vec![
+                    vec![string("proj_1"), Int(2)],
+                    vec![string("proj_2"), Int(1)],
+                ],
+                "grouped s.attrs_string.project_id values (flushed={flush})"
+            );
+        }
+
+        // Materialized view in a standalone migration on one server with `s.attrs_string.region`.
+        let mig_dir = std::env::temp_dir().join(format!(
+            "trajectdb_derived_alias_mv_mig_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&mig_dir).unwrap();
+        std::fs::write(
+            mig_dir.join("0001_mv_derived_alias.sql"),
+            "CREATE MATERIALIZED VIEW mv_derived_alias_region AS SELECT count() AS c FROM (SELECT attrs_string FROM spans) AS s WHERE s.attrs_string.region = 'eu';\n",
+        )
+        .unwrap();
+        let applied = db.apply_migrations_dir(&mig_dir, None).unwrap();
+        let _ = std::fs::remove_dir_all(&mig_dir);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(
+            rows(db, "SELECT c FROM mv_derived_alias_region"),
+            vec![vec![Int(2)]],
+            "standalone migration MV with s.attrs_string.region must populate 2"
+        );
+    });
+
+    // Name-clash tests with spans named 'a' and 'A' (both `region = 'eu'`):
+    // 1. `GROUP BY s.attributes['region'], s.name` with outer alias `upper(s.name) AS name`.
+    // 2. `WHERE s.attributes_extra['region'] = 'eu' GROUP BY s.name` when inner also selects `attributes`.
+    with_uncached_db(|db| {
+        for (idx, name) in ["a", "A"].iter().enumerate() {
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: (*name).into(),
+                start_ns: 1_700_000_000_000_000_000 + (idx as u64) * 1_000,
+                end_ns: 1_700_000_000_000_001_000 + (idx as u64) * 1_000,
+                attributes: BTreeMap::from([("region".to_string(), string("eu"))]),
+                ..Span::default()
+            })
+            .unwrap();
+        }
+        for flush in [false, true] {
+            if flush {
+                db.flush().unwrap();
+            }
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT upper(s.name) AS name, s.attributes['region'], count() FROM (SELECT name, attributes FROM spans) AS s GROUP BY s.attributes['region'], s.name",
+                ),
+                vec![
+                    vec![string("A"), string("eu"), Int(1)],
+                    vec![string("A"), string("eu"), Int(1)],
+                ],
+                "GROUP BY s.attributes['region'], s.name with outer alias name must keep 2 rows (flushed={flush})"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT upper(s.name) AS name, count() FROM (SELECT name, start_ns, attributes, attributes_extra FROM spans) AS s WHERE s.attributes_extra['region'] = 'eu' GROUP BY s.name",
+                ),
+                vec![
+                    vec![string("A"), Int(1)],
+                    vec![string("A"), Int(1)],
+                ],
+                "attributes_extra lookup with inner attributes and outer alias name must keep 2 rows (flushed={flush})"
+            );
+        }
+    });
+
+    // Extension column `attributes_extra` on `spans`: typed JSON path `.:String` and dotted
+    // `s.attributes_extra.custom_key` both preserve reading the extension column.
+    with_uncached_db(|db| {
+        db.query("ALTER TABLE spans ADD COLUMN IF NOT EXISTS attributes_extra String DEFAULT '{}'")
+            .unwrap();
+        db.ingest_span(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "ext_span".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_001_000,
+            attributes: BTreeMap::from([(
+                "attributes_extra".to_string(),
+                string(r#"{"gen_ai":{"request":{"model":"gpt-4o"}},"custom_key":"custom_val"}"#),
+            )]),
+            ..Span::default()
+        })
+        .unwrap();
+        for flush in [false, true] {
+            if flush {
+                db.flush().unwrap();
+            }
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT s.attributes_extra.gen_ai.request.model.:String FROM (SELECT attributes_extra FROM spans) AS s",
+                ),
+                vec![vec![string("gpt-4o")]],
+                "s.attributes_extra.gen_ai.request.model.:String must read extension column (flushed={flush})"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT s.attributes_extra.custom_key FROM (SELECT attributes_extra FROM spans) AS s",
+                ),
+                vec![vec![string("custom_val")]],
+                "s.attributes_extra.custom_key must read extension column (flushed={flush})"
             );
         }
     });
