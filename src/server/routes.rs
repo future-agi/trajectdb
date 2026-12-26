@@ -4625,18 +4625,11 @@ fn resolve_rl_signal_explicit_tenant_l2(
     }
 }
 
-/// Leader pre-proposal geo-residency check for replicated `ApplyLocalHttpWrite` write routes at
-/// apply level 2+. Structured routes use cache-free deterministic tenant extraction matching
-/// level-2 replicated apply, while `/api/v1/edge/sync` push memories (along with `/api/v1/memories`,
-/// `/mcp` `trajectdb_store_memory`, and `/api/v1/rl/signals`) are pre-checked in
-/// `precheck_replicated_http_geo_residency` using leader-stamped `resolved_trace_tenants`, so
-/// disallowed writes are refused before entering the Raft log without weakening fail-closed
-/// follower halt semantics on policy drift.
-/// Leader-side pre-check for replicated `POST /api/v1/iceberg/export`: uses the export writer's
-/// metadata picker and reader to validate any existing target metadata before the request enters
-/// the Multi-Raft log, and refuses `.gz.metadata.json` targets at every apply level so corrupt or
-/// unsupported target metadata never halts followers during apply. Returns `Ok(true)` when a
-/// target check ran.
+/// Leader-side pre-check for replicated `POST /api/v1/iceberg/export`: validates local export
+/// paths and uses the export writer's metadata picker and reader at `apply_level` to validate any
+/// existing target metadata, schema, and manifest list before the request enters the Multi-Raft
+/// log, so invalid paths or corrupt/unsupported target metadata never halt followers during apply.
+/// Returns `Ok(true)` when a target check ran.
 pub(crate) fn pre_check_local_http_write_iceberg_export_target(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -4682,13 +4675,20 @@ pub(crate) fn pre_check_local_http_write_iceberg_export_target(
     } else {
         match validate_local_export_path(db, target, "exports") {
             Ok(p) => p,
-            Err(_) => return Ok(false),
+            Err(msg) => return Err(crate::error::DbError::InvalidArgument(msg)),
         }
     };
     db.pre_check_export_iceberg_v2_target(&validated_target, table_name, use_s3, apply_level)?;
     Ok(true)
 }
 
+/// Leader pre-proposal geo-residency check for replicated `ApplyLocalHttpWrite` write routes at
+/// apply level 2+. Structured routes use cache-free deterministic tenant extraction matching
+/// level-2 replicated apply, while `/api/v1/edge/sync` push memories (along with `/api/v1/memories`,
+/// `/mcp` `trajectdb_store_memory`, and `/api/v1/rl/signals`) are pre-checked in
+/// `precheck_replicated_http_geo_residency` using leader-stamped `resolved_trace_tenants`, so
+/// disallowed writes are refused before entering the Raft log without weakening fail-closed
+/// follower halt semantics on policy drift.
 pub(crate) fn pre_check_local_http_write_geo_residency(
     db: &TrajectDb,
     method: &str,

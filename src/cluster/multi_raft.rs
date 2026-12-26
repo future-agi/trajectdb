@@ -6476,9 +6476,11 @@ impl AppliedEntryError {
     /// collision or cross-tenant scope violations derived from the replicated principal).
     /// Excludes local replica faults (locked KMS KeyRing, read-only replica, missing/diverged RBAC
     /// roles or grants) so a follower with diverged RBAC state NEVER silently skips a committed write.
-    /// The one exception is the exact level-3 `CreateCustomTable` existing-table collision refusal
-    /// (`"permission denied: table '<name>' already exists"`), which depends on the replicated
-    /// table catalog and role grants rather than a transient replica fault.
+    /// Two exceptions follow from the replicated catalog and table state rather than a transient
+    /// replica fault: the exact level-3 `CreateCustomTable` existing-table collision refusal
+    /// (`"permission denied: table '<name>' already exists"`), and row-policy write refusals
+    /// (`is_row_policy_refusal`). A replica whose row policies or rows have already diverged
+    /// records the refusal and advances, so only a comparison of results reports that drift.
     fn is_deterministic_ownership_or_privilege_conflict(err: &DbError) -> bool {
         if Self::is_transient_local_state_error(err) {
             return false;
@@ -7263,6 +7265,41 @@ fn sql_catalog_effect(sql: &str, dialect: crate::query::lexer::SqlDialect) -> Ca
     }
 }
 
+const ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX: &str =
+    "Iceberg export refused before the log, the leader cannot read the target: ";
+
+fn iceberg_export_target_label(body: &[u8]) -> String {
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+        .and_then(|v| {
+            v.get("path")
+                .or_else(|| v.get("prefix"))
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "<unknown>".into())
+}
+
+fn map_iceberg_export_precheck_err(shard_id: u32, body: &[u8], err: DbError) -> DbError {
+    let (kind, detail) = match err {
+        DbError::Corruption(msg) => ("corruption", msg),
+        DbError::Codec(msg) => ("codec", msg),
+        DbError::Io(io) => ("io", io.to_string()),
+        DbError::Storage(msg) => ("storage", msg),
+        DbError::Http(msg) => ("http", msg),
+        DbError::Timeout(msg) => ("timeout", msg),
+        DbError::Json(msg) => ("json", msg),
+        other => return other,
+    };
+    let target = iceberg_export_target_label(body);
+    eprintln!(
+        "WARN: Multi-Raft shard {shard_id} refused Iceberg export before the log          (target={target:?}, kind={kind}): {detail}"
+    );
+    DbError::InvalidArgument(format!("{ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX}{detail}"))
+}
+
 /// Catalog effect of proposing `cmd` ([`CatalogEffect`]). Any request it cannot place counts as
 /// a change, which only orders it more strictly.
 fn catalog_effect(cmd: &MultiRaftCmd) -> CatalogEffect {
@@ -7906,14 +7943,19 @@ fn classify_local_http_write_response(
             // request / cross-tenant scope). NEVER allowlist general local RBAC role/grant
             // denials: if a leader-authorized write hits an RBAC 403 on a follower, the
             // follower's RBAC catalog diverged and apply MUST halt rather than silently skipping
-            // committed writes. The one exception is the exact level-3 `CreateCustomTable`
-            // existing-table collision refusal (`is_exact_http_existing_table_create_denial`),
-            // which follows from the replicated table catalog and role grants.
+            // committed writes. Two exceptions follow from the replicated catalog and table
+            // state: the exact level-3 `CreateCustomTable` existing-table collision refusal
+            // (`is_exact_http_existing_table_create_denial`), and row-policy write refusals
+            // (`is_row_policy_403`). A replica whose row policies or rows have already diverged
+            // records the refusal and advances, so only a comparison of results reports that drift.
             let norm_path = path.trim_end_matches('/');
             let is_row_policy_403 = resp.status == 403
                 && (norm_path.is_empty() || norm_path == "/api/v1/query")
                 && extract_server_http_error_text_low(bs, low).is_some_and(|text| {
-                    let inner = text.strip_prefix("permission denied: ").unwrap_or(&text);
+                    let inner = text
+                        .strip_prefix("permission denied: ")
+                        .or_else(|| text.strip_prefix("invalid argument: "))
+                        .unwrap_or(&text);
                     is_row_policy_refusal(inner)
                 });
             let is_deterministic_403 = is_row_policy_403
@@ -16863,7 +16905,10 @@ impl ShardRaftGroup {
                         &auth_req,
                         &verified,
                         effective_level,
-                    )?
+                    )
+                    .map_err(|err| {
+                        map_iceberg_export_precheck_err(self.shard_id, &auth_req.body, err)
+                    })?
                 {
                     pre_check_apply_level = Some(effective_level);
                 }
@@ -20709,10 +20754,23 @@ impl MultiRaftTransport {
         )))
     }
 
+    pub(crate) fn rpc_timeout(&self) -> Duration {
+        self.rpc_timeout
+    }
+
     pub fn send_status(&self, raft_addr: &str, shard_id: u32) -> Result<ShardGroupStatus> {
+        self.send_status_with_timeout(raft_addr, shard_id, self.rpc_timeout)
+    }
+
+    pub(crate) fn send_status_with_timeout(
+        &self,
+        raft_addr: &str,
+        shard_id: u32,
+        timeout: Duration,
+    ) -> Result<ShardGroupStatus> {
         let path = format!("/raft/group/{shard_id}/status");
         let (status, resp_bytes) =
-            self.send_http_request(raft_addr, "GET", &path, &[], self.rpc_timeout)?;
+            self.send_http_request(raft_addr, "GET", &path, &[], timeout)?;
         if status != 200 {
             return Err(DbError::Http(format!(
                 "status to {raft_addr}{path} returned HTTP {status}"
@@ -23388,6 +23446,23 @@ impl ShardLeaderTracker {
                 non_finite_float_activated: false,
                 apply_level_3_activated: false,
             });
+            let replicas_changed = {
+                let mut old_keys: Vec<_> = entry
+                    .replicas
+                    .iter()
+                    .map(|e| (e.node_id, e.shard_id, e.http_addr.as_str(), e.raft_addr.as_str()))
+                    .collect();
+                let mut new_keys: Vec<_> = replicas
+                    .iter()
+                    .map(|e| (e.node_id, e.shard_id, e.http_addr.as_str(), e.raft_addr.as_str()))
+                    .collect();
+                old_keys.sort_unstable();
+                new_keys.sort_unstable();
+                old_keys != new_keys
+            };
+            if replicas_changed {
+                entry.apply_level_3_activated = false;
+            }
             entry.replicas = replicas;
             entry.replica_supported_ops.clear();
         }
@@ -23908,65 +23983,95 @@ impl ShardLeaderRouter {
         shard_ids: &[u32],
     ) -> std::result::Result<bool, String> {
         let min_level = crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT;
+        let mut seen = HashSet::new();
         let mut pending: Vec<u32> = shard_ids
             .iter()
             .copied()
-            .filter(|&sid| !self.tracker.shard_apply_level_3_activated(sid))
+            .filter(|&sid| seen.insert(sid) && !self.tracker.shard_apply_level_3_activated(sid))
             .collect();
         if pending.is_empty() {
             return Ok(true);
         }
         let deadline = Instant::now() + self.iceberg_commit_rules_probe_timeout;
         loop {
-            let probes: Vec<(u32, String)> = pending
+            let unregistered: Vec<u32> = pending
                 .iter()
-                .flat_map(|&sid| {
-                    self.tracker
-                        .replicas(sid)
-                        .into_iter()
-                        .map(move |ep| (sid, ep.raft_addr))
-                })
+                .copied()
+                .filter(|&sid| self.tracker.replicas(sid).is_empty())
                 .collect();
-            let answers: Vec<(u32, u32)> = std::thread::scope(|scope| {
-                let transport = &self.transport;
-                let handles: Vec<_> = probes
-                    .iter()
-                    .map(|(sid, addr)| {
-                        scope.spawn(move || {
-                            transport
-                                .send_status(addr, *sid)
-                                .ok()
-                                .map(|st| (*sid, st.apply_level))
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|h| h.join().ok().flatten())
-                    .collect()
-            });
-            let mut saw_below = false;
+            if !unregistered.is_empty() {
+                return Err(format!(
+                    "unable to determine apply level for shard(s) {unregistered:?} with no registered replicas before Iceberg commit; retry after shards are reachable"
+                ));
+            }
             let mut still_pending = Vec::new();
-            for &sid in &pending {
-                let highest = answers
-                    .iter()
-                    .filter(|(s, _)| *s == sid)
-                    .map(|(_, lvl)| *lvl)
-                    .max();
+            for (pos, &sid) in pending.iter().enumerate() {
+                if Instant::now() >= deadline {
+                    still_pending.extend_from_slice(&pending[pos..]);
+                    break;
+                }
+                let replicas: Vec<String> = self
+                    .tracker
+                    .replicas(sid)
+                    .into_iter()
+                    .map(|ep| ep.raft_addr)
+                    .collect();
+                if replicas.is_empty() {
+                    return Err(format!(
+                        "unable to determine apply level for shard(s) [{sid}] with no registered replicas before Iceberg commit; retry after shards are reachable"
+                    ));
+                }
+                let probe_timeout = self
+                    .transport
+                    .rpc_timeout()
+                    .min(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(1)),
+                    );
+                let (tx, rx) = std::sync::mpsc::channel();
+                let total = replicas.len();
+                for addr in replicas {
+                    let transport = Arc::clone(&self.transport);
+                    let tx = tx.clone();
+                    let _ = std::thread::spawn(move || {
+                        let lvl = transport
+                            .send_status_with_timeout(&addr, sid, probe_timeout)
+                            .ok()
+                            .map(|st| st.apply_level);
+                        let _ = tx.send(lvl);
+                    });
+                }
+                drop(tx);
+                let mut highest: Option<u32> = None;
+                let mut received = 0usize;
+                while received < total {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    match rx.recv_timeout(remaining) {
+                        Ok(Some(lvl)) => {
+                            received += 1;
+                            highest = Some(highest.map_or(lvl, |cur| cur.max(lvl)));
+                            if lvl >= min_level {
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            received += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 match highest {
                     Some(lvl) if lvl >= min_level => {
                         self.tracker.record_apply_level_3_activated(sid);
                     }
                     Some(_) => {
-                        saw_below = true;
+                        return Ok(false);
                     }
                     None => {
                         still_pending.push(sid);
                     }
                 }
-            }
-            if saw_below {
-                return Ok(false);
             }
             if still_pending.is_empty() {
                 return Ok(true);
@@ -88731,9 +88836,9 @@ mod routed_replication_tests {
             uuid
         };
 
-        let staged_req = |uuid: &str| {
+        let staged_req = |uuid: &str, snap_id: i64| {
             format!(
-                r#"{{"requirements":[{{"type":"assert-table-uuid","uuid":"{uuid}"}}],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":200,"parent-snapshot-id":999,"timestamp-ms":2000,"summary":{{"operation":"append"}},"manifest-list":"s3://b/m2.avro","schema-id":0}}}}]}}"#
+                r#"{{"requirements":[{{"type":"assert-table-uuid","uuid":"{uuid}"}}],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":{snap_id},"parent-snapshot-id":999,"timestamp-ms":2000,"summary":{{"operation":"append"}},"manifest-list":"s3://b/m2.avro","schema-id":0}}}}]}}"#
             )
         };
         let parent_mismatch_req = |snap_id: i64| {
@@ -88749,7 +88854,7 @@ mod routed_replication_tests {
 
         // 1. Level 2 WITH header `3`: entry level < 3 still keeps v1.13.2 rules (200, 250, log kept).
         let uuid_l2 = setup_table(20, "tbl_l2", 2);
-        let (st, b) = apply_http_hdr(22, 2, "POST", "/v1/namespaces/ns/tables/tbl_l2", staged_req(&uuid_l2).as_bytes(), Some("3"));
+        let (st, b) = apply_http_hdr(22, 2, "POST", "/v1/namespaces/ns/tables/tbl_l2", staged_req(&uuid_l2, 200).as_bytes(), Some("3"));
         assert_eq!(st, 200);
         assert_eq!(b.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()), Some(200));
         let (st, b) = apply_http_hdr(23, 2, "POST", "/v1/namespaces/ns/tables/tbl_l2", parent_mismatch_req(250).as_bytes(), Some("3"));
@@ -88767,7 +88872,7 @@ mod routed_replication_tests {
 
         // 2. Level 3 WITHOUT header: keeps v1.13.2 rules (200, 250, log kept).
         let uuid_l3_no_hdr = setup_table(30, "tbl_l3_no_hdr", 3);
-        let (st, b) = apply_http_hdr(32, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3_no_hdr", staged_req(&uuid_l3_no_hdr).as_bytes(), None);
+        let (st, b) = apply_http_hdr(32, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3_no_hdr", staged_req(&uuid_l3_no_hdr, 200).as_bytes(), None);
         assert_eq!(st, 200);
         assert_eq!(b.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()), Some(200));
         let (st, b) = apply_http_hdr(33, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3_no_hdr", parent_mismatch_req(250).as_bytes(), None);
@@ -88788,7 +88893,7 @@ mod routed_replication_tests {
 
         // 3. Level 3 WITH header `3`: staged commit & parent mismatch stay at 100, remove-snapshots trims log.
         let uuid_l3 = setup_table(40, "tbl_l3", 3);
-        let (st, b) = apply_http_hdr(42, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3", staged_req(&uuid_l3).as_bytes(), Some("3"));
+        let (st, b) = apply_http_hdr(42, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3", staged_req(&uuid_l3, 200).as_bytes(), Some("3"));
         assert_eq!(st, 200);
         assert_eq!(b.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()), Some(100));
         let (st, b) = apply_http_hdr(43, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3", parent_mismatch_req(250).as_bytes(), Some("3"));
@@ -88820,7 +88925,7 @@ mod routed_replication_tests {
             path: "/v1/namespaces/ns/tables/tbl_l3".into(),
             query: String::new(),
             headers: HashMap::new(),
-            body: staged_req(&uuid_l3).replace("200", "205").into_bytes(),
+            body: staged_req(&uuid_l3, 205).into_bytes(),
         };
         let resp_single = crate::server::routes::handle_request_with_principal(
             &db,
@@ -88962,6 +89067,195 @@ mod routed_replication_tests {
             db.query("SELECT name FROM ft_targets ORDER BY name").unwrap().rows,
             vec![vec![JsonValue::String("keep_me".into())]]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_1_2_3_worker_thread_matches_513_operands_one_vs_six_segments() {
+        let dir = temp_dir("worker_matches_513_segs");
+        let mut terms: Vec<String> = (1..=512).map(|i| format!("w{i}")).collect();
+        terms.push("-keep".to_string());
+        let query_513 = terms.join(" ");
+        let long_bytes_query = format!("w1 {} -keep", "a".repeat(66_000));
+
+        let tids: Vec<TraceId> = (1u128..=6).map(|n| TraceId(n.to_be_bytes())).collect();
+        let seed_spans = |db: &TrajectDb, flush_each: bool| {
+            for (idx, tid) in tids.iter().enumerate() {
+                let is_keep = idx % 2 == 1;
+                let sp = Span {
+                    trace_id: *tid,
+                    span_id: SpanId::from_hex(&format!("{:016x}", idx + 1)).unwrap(),
+                    name: format!("sp_{idx}"),
+                    model: "m_shared".into(),
+                    output_text: if is_keep {
+                        "w1 keep alpha".into()
+                    } else {
+                        "w1 alpha".into()
+                    },
+                    start_ns: 1_700_000_000_000_000_000 + (idx as u64) * 1_000_000,
+                    end_ns: 1_700_000_000_000_001_000 + (idx as u64) * 1_000_000,
+                    ..Default::default()
+                };
+                db.ingest_span(sp).unwrap();
+                if flush_each {
+                    db.flush().unwrap();
+                }
+            }
+            if !flush_each {
+                db.flush().unwrap();
+            }
+        };
+
+        // Expected remaining traces after DELETE removes traces that DO NOT match `query_513`
+        // (the 3 traces with `keep`, since `-keep` excludes them from the inner correlated subquery).
+        let expected_remaining_after_delete: Vec<Vec<JsonValue>> = [0usize, 2, 4]
+            .into_iter()
+            .map(|i| vec![JsonValue::String(tids[i].to_hex())])
+            .collect();
+
+        let del_sql_513 = format!(
+            "DELETE FROM t_del WHERE id IN (SELECT trace_id FROM spans WHERE trace_id NOT IN \
+             (SELECT i.trace_id FROM spans AS i WHERE i.model = spans.model AND MATCHES '{query_513}'))"
+        );
+        let del_sql_bytes = format!(
+            "DELETE FROM t_del WHERE id IN (SELECT trace_id FROM spans WHERE trace_id NOT IN \
+             (SELECT i.trace_id FROM spans AS i WHERE i.model = spans.model AND MATCHES '{long_bytes_query}'))"
+        );
+        let del_sql_bm25_tuned = "DELETE FROM t_bm25 WHERE id IN (SELECT trace_id FROM spans WHERE trace_id NOT IN \
+             (SELECT i.trace_id FROM spans AS i WHERE i.model = spans.model AND BM25_SCORE('w1 -keep', 2.0, 0.5) > 0))";
+
+        let mut bm25_l3_rows_by_layout: Vec<Vec<Vec<JsonValue>>> = Vec::new();
+        for (seg_label, flush_each) in [("1seg", false), ("6segs", true)] {
+            let (db, group) = open_single_leader_at_level(
+                &dir,
+                seg_label,
+                3,
+                DbConfig::new(dir.join(format!("db_{seg_label}"))),
+            );
+            seed_spans(&db, flush_each);
+
+            let mut log_idx = 10u64;
+            for level in [1u32, 2u32, 3u32] {
+                for (q_label, sql) in [("513w", &del_sql_513), ("66KB", &del_sql_bytes)] {
+                    db.query("DROP TABLE IF EXISTS t_del").unwrap();
+                    db.query("CREATE TABLE t_del (id String) ENGINE = MergeTree ORDER BY id")
+                        .unwrap();
+                    for tid in &tids {
+                        db.query(&format!(
+                            "INSERT INTO t_del (id) VALUES ('{}')",
+                            tid.to_hex()
+                        ))
+                        .unwrap();
+                    }
+                    let entry_del = RaftLogEntry {
+                        index: log_idx,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, sql.clone(), None)
+                            .to_log_bytes(level),
+                    };
+                    log_idx += 1;
+                    let out_del = group.apply_single_entry(&entry_del, true).unwrap();
+                    assert!(
+                        out_del.apply_error.is_none(),
+                        "{seg_label} level-{level} {q_label} DELETE correlated MATCHES failed: {:?}",
+                        out_del.apply_error
+                    );
+                    let del_rows = db.query("SELECT id FROM t_del ORDER BY id").unwrap().rows;
+                    assert_eq!(
+                        del_rows, expected_remaining_after_delete,
+                        "{seg_label} level-{level} {q_label} DELETE rows mismatch"
+                    );
+                }
+            }
+
+            // At level 3, correlated `BM25_SCORE('w1 -keep', 2.0, 0.5) > 0` inside DELETE applies
+            // identically across 1 flushed segment and 6 flushed segments (pool worker threads).
+            db.query("DROP TABLE IF EXISTS t_bm25").unwrap();
+            db.query("CREATE TABLE t_bm25 (id String) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            for tid in &tids {
+                db.query(&format!(
+                    "INSERT INTO t_bm25 (id) VALUES ('{}')",
+                    tid.to_hex()
+                ))
+                .unwrap();
+            }
+            let entry_bm25 = RaftLogEntry {
+                index: log_idx,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(1, del_sql_bm25_tuned.into(), None)
+                    .to_log_bytes(3),
+            };
+            let out_bm25 = group.apply_single_entry(&entry_bm25, true).unwrap();
+            assert!(
+                out_bm25.apply_error.is_none(),
+                "{seg_label} level-3 DELETE correlated BM25_SCORE('w1 -keep', 2.0, 0.5) failed: {:?}",
+                out_bm25.apply_error
+            );
+            bm25_l3_rows_by_layout.push(db.query("SELECT id FROM t_bm25 ORDER BY id").unwrap().rows);
+        }
+        assert_eq!(
+            bm25_l3_rows_by_layout[0], bm25_l3_rows_by_layout[1],
+            "level-3 correlated BM25_SCORE('w1 -keep', 2.0, 0.5) must produce identical rows for 1 vs 6 segments"
+        );
+
+        // Deterministically invoke `validate_fulltext_query_operands` on a real scoped pool helper
+        // thread (caller waits for a pool worker, avoiding scheduler races):
+        // - Levels 1 and 2: accept 513-word and >65,536-byte queries, reject `---` (v1.13.2 rule).
+        // - Level 3: skip the check altogether (`---` also returns Ok).
+        let run_on_pool_helper = |q: &str| -> std::result::Result<(), String> {
+            let helper_ran = std::sync::atomic::AtomicBool::new(false);
+            let helper_res: Mutex<Option<std::result::Result<(), String>>> = Mutex::new(None);
+            let _ = crate::query::morsel::run_scoped_map(4, 4, |_| {
+                if crate::query::morsel::in_scoped_pool_worker() {
+                    let res =
+                        crate::query::executor::validate_fulltext_query_operands("MATCHES", q)
+                            .map_err(|e| e.to_string());
+                    *helper_res.lock().unwrap() = Some(res);
+                    helper_ran.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !helper_ran.load(std::sync::atomic::Ordering::Acquire)
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            });
+            assert!(
+                helper_ran.load(std::sync::atomic::Ordering::Acquire),
+                "expected a real scoped pool helper thread to run"
+            );
+            helper_res.into_inner().unwrap().unwrap()
+        };
+
+        for (level, expect_dash_err) in [(1u32, true), (2u32, true), (3u32, false)] {
+            with_raft_apply_entry_for_test(0, 500 + u64::from(level), || {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                assert!(
+                    run_on_pool_helper(&query_513).is_ok(),
+                    "level-{level} pool helper must accept 513-word MATCHES"
+                );
+                assert!(
+                    run_on_pool_helper(&long_bytes_query).is_ok(),
+                    "level-{level} pool helper must accept >65,536-byte MATCHES"
+                );
+                let dash_res = run_on_pool_helper("---");
+                assert_eq!(
+                    dash_res.is_err(),
+                    expect_dash_err,
+                    "level-{level} pool helper `---` unexpected result: {dash_res:?}"
+                );
+                if expect_dash_err {
+                    let err_msg = dash_res.unwrap_err();
+                    assert!(
+                        err_msg.contains("has no letters, digits or '_'"),
+                        "level-{level} pool helper `---` must report uncapped operand error, got: {err_msg}"
+                    );
+                }
+            });
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -89416,8 +89710,13 @@ mod routed_replication_tests {
             .propose_cmd_local(mk_export_cmd(&damaged_gz_dir), None)
             .unwrap_err();
         assert!(
-            matches!(err_dmg, DbError::Corruption(_) | DbError::Io(_) | DbError::Json(_)),
-            "level-3 leader must refuse damaged gzip metadata before log, got {err_dmg:?}"
+            matches!(
+                err_dmg,
+                DbError::InvalidArgument(ref m)
+                    if m.starts_with(ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX)
+                        && m.contains("missing a valid gzip header")
+            ),
+            "level-3 leader must refuse damaged gzip metadata before log with exact text, got {err_dmg:?}"
         );
         assert_eq!(
             group_l3.status().unwrap().log_len,
@@ -89439,8 +89738,13 @@ mod routed_replication_tests {
                 .propose_cmd_local(mk_export_cmd(&corrupt_json_dir), None)
                 .unwrap_err();
             assert!(
-                matches!(err_json, DbError::Corruption(_) | DbError::Json(_)),
-                "{label} leader must refuse corrupt plain metadata before log, got {err_json:?}"
+                matches!(
+                    err_json,
+                    DbError::InvalidArgument(ref m)
+                        if m.starts_with(ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX)
+                            && m.contains("invalid Iceberg metadata")
+                ),
+                "{label} leader must refuse corrupt plain metadata before log with exact text, got {err_json:?}"
             );
             assert_eq!(grp.status().unwrap().log_len, log_before);
         }
@@ -89448,6 +89752,373 @@ mod routed_replication_tests {
         drop(db_l2);
         drop(db_l3);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_iceberg_export_precheck_bad_path_and_error_mapping() {
+        use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+
+        // Custom ObjectStore that injects each object-store / parse error variant on demand.
+        struct ExportPrecheckFaultStore {
+            // 0 = Ok(empty), 1 = Io, 2 = Corruption, 3 = Codec, 4 = Storage, 5 = Http, 6 = Timeout, 7 = Json
+            fault_mode: AtomicU8,
+        }
+
+        impl ExportPrecheckFaultStore {
+            fn inject_fault(&self) -> Result<()> {
+                match self.fault_mode.load(AtomicOrdering::SeqCst) {
+                    1 => Err(DbError::Io(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "injected object store io error",
+                    ))),
+                    2 => Err(DbError::Corruption(
+                        "injected corrupt object store metadata".into(),
+                    )),
+                    3 => Err(DbError::Codec(
+                        "injected corrupt avro manifest codec".into(),
+                    )),
+                    4 => Err(DbError::Storage(
+                        "injected s3 bucket HTTP 403/503 storage error".into(),
+                    )),
+                    5 => Err(DbError::Http(
+                        "injected upstream http 502 error".into(),
+                    )),
+                    6 => Err(DbError::Timeout(
+                        "injected object store request timeout".into(),
+                    )),
+                    7 => Err(DbError::Json(
+                        "injected malformed json response".into(),
+                    )),
+                    _ => Ok(()),
+                }
+            }
+        }
+
+        impl crate::storage::object_store::ObjectStore for ExportPrecheckFaultStore {
+            fn put(&self, _key: &str, _data: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn put_if_none_match(&self, _key: &str, _data: &[u8]) -> Result<bool> {
+                Ok(true)
+            }
+            fn get(&self, _key: &str) -> Result<Vec<u8>> {
+                self.inject_fault()?;
+                Err(DbError::NotFound("not found".into()))
+            }
+            fn get_range(&self, _key: &str, _start: u64, _end_inclusive: u64) -> Result<Vec<u8>> {
+                self.inject_fault()?;
+                Err(DbError::NotFound("not found".into()))
+            }
+            fn exists(&self, _key: &str) -> Result<bool> {
+                self.inject_fault()?;
+                Ok(false)
+            }
+            fn delete(&self, _key: &str) -> Result<()> {
+                Ok(())
+            }
+            fn list(&self, _prefix: &str) -> Result<Vec<String>> {
+                self.inject_fault()?;
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = temp_dir("iceberg_export_precheck_err_map");
+        let fault_store = Arc::new(ExportPrecheckFaultStore {
+            fault_mode: AtomicU8::new(0),
+        });
+
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.cold_store = Some(fault_store.clone());
+        let lake_root = dir.join("lake_root");
+        fs::create_dir_all(&lake_root).unwrap();
+        db_cfg.copy_allowed_dir = Some(lake_root.clone());
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let raft_node_dir = dir.join("raft_node");
+        let shard_state_dir = raft_node_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&shard_state_dir).unwrap();
+        fs::write(
+            shard_state_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+            crate::cluster::apply_level::encode_apply_level_state(
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
+            ),
+        )
+        .unwrap();
+        let node = MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(
+            1,
+            &addr,
+            raft_node_dir,
+        ))
+        .unwrap();
+        let group = node.add_shard(0, HashMap::new(), db.clone(), None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if group.status().unwrap().role == RaftRole::Leader {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(group.status().unwrap().role, RaftRole::Leader);
+
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, &addr, &addr)],
+        );
+        let router = ShardLeaderRouter::with_replicas(replicas, None, "");
+
+        let mk_cmd = |path_or_prefix: &str, use_s3: bool| {
+            let mut body = BTreeMap::new();
+            body.insert(
+                if use_s3 { "prefix" } else { "path" }.into(),
+                JsonValue::String(path_or_prefix.into()),
+            );
+            body.insert("object_store".into(), JsonValue::Bool(use_s3));
+            body.insert("table_name".into(), JsonValue::String("spans".into()));
+            body.insert("query".into(), JsonValue::String("SELECT 1 AS id".into()));
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/iceberg/export".into(),
+                query: String::new(),
+                body_b64: base64_encode(JsonValue::Object(body).to_canonical_string().as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin_replicated_principal()),
+            }
+        };
+
+        // 1. Bad local export paths must be refused with InvalidArgument carrying the exact
+        //    `validate_local_export_path` error text BEFORE entering the Raft log.
+        let outside_path = dir.join("outside_allowed").to_string_lossy().replace('\\', "/");
+        for (bad_path, expected_text) in [
+            ("../escape_tbl", "path cannot contain '..' traversal"),
+            (
+                "bad\\backslash",
+                "path cannot contain NUL, backslashes, or control characters",
+            ),
+            (outside_path.as_str(), "is outside allowed export directory"),
+        ] {
+            let log_before = group.status().unwrap().log_len;
+            let err = group
+                .propose_cmd_local(mk_cmd(bad_path, false), None)
+                .expect_err("bad local export path must be refused before log");
+            assert!(
+                matches!(err, DbError::InvalidArgument(ref m) if m.contains(expected_text)),
+                "bad local export path `{bad_path}` must return InvalidArgument containing `{expected_text}`, got {err:?}"
+            );
+            assert_eq!(
+                group.status().unwrap().log_len,
+                log_before,
+                "bad local export path `{bad_path}` must not append to the Raft log"
+            );
+        }
+
+        // 2. Io, Corruption, Codec, Storage, Http, Timeout, and Json errors from the export
+        //    pre-check map to InvalidArgument prefixed with ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX
+        //    without proposing, so ShardLeaderRouter never reports "outcome unknown".
+        for (mode, label, needle) in [
+            (1u8, "Io", "injected object store io error"),
+            (2u8, "Corruption", "injected corrupt object store metadata"),
+            (3u8, "Codec", "injected corrupt avro manifest codec"),
+            (4u8, "Storage", "injected s3 bucket HTTP 403/503 storage error"),
+            (5u8, "Http", "injected upstream http 502 error"),
+            (6u8, "Timeout", "injected object store request timeout"),
+            (7u8, "Json", "injected malformed json response"),
+        ] {
+            fault_store.fault_mode.store(mode, AtomicOrdering::SeqCst);
+            let log_before = group.status().unwrap().log_len;
+
+            let local_err = group
+                .propose_cmd_local(mk_cmd("bucket_prefix", true), None)
+                .expect_err("faulting pre-check must fail before log");
+            assert!(
+                matches!(
+                    local_err,
+                    DbError::InvalidArgument(ref m)
+                        if m.starts_with(ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX)
+                            && m.contains(needle)
+                ),
+                "{label}: expected prefixed InvalidArgument containing `{needle}`, got {local_err:?}"
+            );
+            assert_eq!(
+                group.status().unwrap().log_len,
+                log_before,
+                "{label}: pre-check failure must not append to the Raft log"
+            );
+
+            let router_err = router
+                .propose_cmd_with_failover(
+                    0,
+                    &mk_cmd("bucket_prefix", true),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .expect_err("router must receive definite pre-check refusal");
+            assert!(
+                matches!(
+                    router_err,
+                    DbError::InvalidArgument(ref m)
+                        if m.starts_with(ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX)
+                            && m.contains(needle)
+                ),
+                "{label}: router must receive prefixed InvalidArgument (never outcome unknown), got {router_err:?}"
+            );
+            assert!(
+                !router_err.to_string().contains(PROPOSE_OUTCOME_UNKNOWN_MSG),
+                "{label}: router error must not say outcome unknown: {router_err}"
+            );
+            assert_eq!(
+                group.status().unwrap().log_len,
+                log_before,
+                "{label}: router pre-check refusal must not append to the Raft log"
+            );
+        }
+
+        node.stop();
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_iceberg_commit_rules_v3_cache_invalidation_unregistered_and_short_circuit() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let spawn_status_server = |shard_id: u32, node_id: u64, role: &str, level: u32| -> (String, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = Arc::clone(&hits);
+            let body = format!(
+                r#"{{"shard_id":{shard_id},"node_id":{node_id},"role":"{role}","current_term":1,"protocol_version":3,"binary_version":"1.13.2","apply_level":{level},"supported_ops":["apply_local_http_write"]}}"#
+            );
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut s = stream;
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf);
+                    hits_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
+            });
+            (addr, hits)
+        };
+
+        // 1. register_shard forgets "level 3 seen" when servers of a shard change, and keeps it
+        //    when re-registered with the exact same servers.
+        let (s0_l3_addr, _s0_l3_hits) = spawn_status_server(0, 1, "LEADER", 3);
+        let (s0_l2_addr, _s0_l2_hits) = spawn_status_server(0, 1, "LEADER", 2);
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, &s0_l3_addr, &s0_l3_addr)],
+        );
+        let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+        assert_eq!(router.resolve_iceberg_commit_rules_v3(&[0]), Ok(true));
+        assert!(router.tracker().shard_apply_level_3_activated(0));
+
+        // Same replicas -> cache preserved.
+        router.register_shard(
+            0,
+            vec![ShardReplicaEndpoint::new(1, 0, &s0_l3_addr, &s0_l3_addr)],
+        );
+        assert!(
+            router.tracker().shard_apply_level_3_activated(0),
+            "register_shard with unchanged replicas must preserve level-3 cache"
+        );
+
+        // Changed replicas -> cache forgotten, re-probe observes level 2.
+        router.register_shard(
+            0,
+            vec![ShardReplicaEndpoint::new(1, 0, &s0_l2_addr, &s0_l2_addr)],
+        );
+        assert!(
+            !router.tracker().shard_apply_level_3_activated(0),
+            "register_shard with changed replicas must clear level-3 cache"
+        );
+        assert_eq!(router.resolve_iceberg_commit_rules_v3(&[0]), Ok(false));
+
+        // 2. Unregistered shard (or shard with empty replica list) returns Err immediately
+        //    without waiting for the 30s probe timeout.
+        let router_long = ShardLeaderRouter::with_replicas(HashMap::new(), None, "localhost")
+            .with_iceberg_commit_rules_probe_timeout(Duration::from_secs(30));
+        router_long.register_shard(
+            0,
+            vec![ShardReplicaEndpoint::new(1, 0, &s0_l3_addr, &s0_l3_addr)],
+        );
+        let start = Instant::now();
+        let err = router_long
+            .resolve_iceberg_commit_rules_v3(&[0, 99])
+            .expect_err("unregistered shard must fail immediately");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "unregistered shard must return immediately instead of waiting for probe timeout (took {:?})",
+            start.elapsed()
+        );
+        assert!(
+            err.contains("99"),
+            "error must name the unregistered shard: {err}"
+        );
+
+        router_long.register_shard(1, Vec::new());
+        let start_empty = Instant::now();
+        let err_empty = router_long
+            .resolve_iceberg_commit_rules_v3(&[0, 1])
+            .expect_err("shard with zero replicas must fail immediately");
+        assert!(
+            start_empty.elapsed() < Duration::from_secs(2),
+            "empty-replica shard must return immediately (took {:?})",
+            start_empty.elapsed()
+        );
+        assert!(err_empty.contains("1"), "unexpected error: {err_empty}");
+
+        // 3. Stop asking remaining shards as soon as one shard is known to be below level 3.
+        let (s1_l3_addr, s1_l3_hits) = spawn_status_server(1, 2, "LEADER", 3);
+        let router_short = ShardLeaderRouter::with_replicas(HashMap::new(), None, "localhost");
+        router_short.register_shard(
+            0,
+            vec![ShardReplicaEndpoint::new(1, 0, &s0_l2_addr, &s0_l2_addr)],
+        );
+        router_short.register_shard(
+            1,
+            vec![ShardReplicaEndpoint::new(2, 1, &s1_l3_addr, &s1_l3_addr)],
+        );
+        assert_eq!(
+            router_short.resolve_iceberg_commit_rules_v3(&[0, 1]),
+            Ok(false)
+        );
+        assert_eq!(
+            s1_l3_hits.load(AtomicOrdering::SeqCst),
+            0,
+            "must stop probing remaining shards once shard 0 is known to be below level 3"
+        );
+        assert!(!router_short.tracker().shard_apply_level_3_activated(1));
+
+        // Multi-replica shard with lagging follower at level 2 and leader at level 3 still reaches
+        // level 3 (highest level across replicas wins).
+        let router_multi_rep = ShardLeaderRouter::with_replicas(HashMap::new(), None, "localhost");
+        router_multi_rep.register_shard(
+            0,
+            vec![
+                ShardReplicaEndpoint::new(1, 0, &s0_l2_addr, &s0_l2_addr),
+                ShardReplicaEndpoint::new(2, 0, &s0_l3_addr, &s0_l3_addr),
+            ],
+        );
+        assert_eq!(
+            router_multi_rep.resolve_iceberg_commit_rules_v3(&[0]),
+            Ok(true)
+        );
+        assert!(router_multi_rep.tracker().shard_apply_level_3_activated(0));
     }
 
     #[test]
@@ -89567,8 +90238,13 @@ mod routed_replication_tests {
             .propose_cmd_local(mk_export_cmd(&corrupt_uuid_dir), None)
             .unwrap_err();
         assert!(
-            matches!(err_l3, DbError::Corruption(_) | DbError::Json(_)),
-            "level-3 leader must refuse corrupt 00000-<uuid>.metadata.json: {err_l3:?}"
+            matches!(
+                err_l3,
+                DbError::InvalidArgument(ref m)
+                    if m.starts_with(ICEBERG_EXPORT_PRECHECK_REFUSAL_PREFIX)
+                        && m.contains("invalid Iceberg metadata")
+            ),
+            "level-3 leader must refuse corrupt 00000-<uuid>.metadata.json with exact text: {err_l3:?}"
         );
         assert_eq!(group_l3.status().unwrap().log_len, l3_log_before);
         let ok_l2_fresh = group_l2
@@ -92442,18 +93118,21 @@ mod routed_replication_tests {
                         );
                     }
 
-                    // HTTP 403 from POST / (ClickHouse HTTP text exception).
-                    let ch_resp = HttpResponse::bytes(
-                        403,
-                        "text/plain; charset=utf-8",
-                        format!("Code: 497. DB::Exception: Permission denied: {msg}\n").into_bytes(),
-                    )
-                    .with_header("X-TrajectDB-Error-Class", "permission_denied");
-                    assert!(
-                        classify_local_http_write_response("POST", "/", &ch_resp, flags, false)
-                            .is_ok(),
-                        "level {level}, table {table:?}: POST / 403 must record"
-                    );
+                    // HTTP 403 from POST / (ClickHouse HTTP text exception, both `Permission denied:`
+                    // and `Invalid argument:` prefixes such as a relational table named `permissions`).
+                    for ch_prefix in ["Permission denied: ", "Invalid argument: "] {
+                        let ch_resp = HttpResponse::bytes(
+                            403,
+                            "text/plain; charset=utf-8",
+                            format!("Code: 497. DB::Exception: {ch_prefix}{msg}\n").into_bytes(),
+                        )
+                        .with_header("X-TrajectDB-Error-Class", "permission_denied");
+                        assert!(
+                            classify_local_http_write_response("POST", "/", &ch_resp, flags, false)
+                                .is_ok(),
+                            "level {level}, table {table:?}, prefix {ch_prefix:?}: POST / 403 must record"
+                        );
+                    }
 
                     // Non-SQL endpoints must not record arbitrary 403 replies via this rule.
                     let non_sql_resp =

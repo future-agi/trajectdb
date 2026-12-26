@@ -54420,7 +54420,10 @@ Content-Length: {}
             );
         }
         assert!(!router_mixed.tracker().shard_apply_level_3_activated(0));
-        assert!(router_mixed.tracker().shard_apply_level_3_activated(1));
+        assert!(
+            !router_mixed.tracker().shard_apply_level_3_activated(1),
+            "probing must stop once shard 0 answers below level 3 without probing shard 1"
+        );
 
         // 2. All shards at level 3 (including follower-only answer for shard 1): coordinator MUST
         //    attach `x-trajectdb-iceberg-commit-rules: 3` on staged & remove commits, omit on
