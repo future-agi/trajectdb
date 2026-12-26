@@ -37508,10 +37508,26 @@ mod tests {
     /// empty and non-empty followers.
     #[test]
     fn streamed_snapshot_install_merges_two_versioned_parts_with_long_values() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_SPAN_MERGE_LONG_VALUES;
+
         let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
         let sid = "00f067aa0ba902b7";
-        let (part1, part2, long_a, long_b, long_c) =
+        let dd_trace_id: u64 = 12_345_678_901_234_567_890;
+        let (mut part1, part2, long_a, long_b, long_c) =
             make_long_value_span_parts(tid, sid, true);
+        match part1.attributes.get_mut("doc") {
+            Some(JsonValue::Object(doc)) => {
+                doc.insert("dd_trace_id".into(), JsonValue::from_u64(dd_trace_id));
+            }
+            other => panic!("expected doc object in part1, got {other:?}"),
+        }
+        let expected_dd_trace_id = part1
+            .attributes
+            .get("doc")
+            .and_then(|v| v.get("dd_trace_id"))
+            .cloned()
+            .expect("leader part1 must carry dd_trace_id");
+        assert_eq!(expected_dd_trace_id, JsonValue::UInt(dd_trace_id));
 
         for non_empty_follower in [false, true] {
             let dir = temp_dir(if non_empty_follower {
@@ -37562,7 +37578,7 @@ mod tests {
                         leader_id: 2,
                         last_included_index: 2,
                         last_included_term: 1,
-                        data: chunk.to_bytes(),
+                        data: chunk.to_bytes_at_level(Some(LEVEL_SPAN_MERGE_LONG_VALUES)),
                     }
                 };
 
@@ -37585,6 +37601,16 @@ mod tests {
                         "streamed snapshot empty live"
                     },
                 )?;
+                let live_hydrated = group.db.get_trace_spans_hydrated_by_str(tid)?;
+                assert_eq!(live_hydrated.len(), 1);
+                assert_eq!(
+                    live_hydrated[0]
+                        .attributes
+                        .get("doc")
+                        .and_then(|v| v.get("dd_trace_id")),
+                    Some(&expected_dd_trace_id),
+                    "streamed snapshot live (non_empty={non_empty_follower}) must preserve exact u64 > i64::MAX in doc"
+                );
                 drop(group);
             }
 
@@ -37604,6 +37630,16 @@ mod tests {
                         "streamed snapshot empty reopen"
                     },
                 )?;
+                let reopened_hydrated = reopened.get_trace_spans_hydrated_by_str(tid)?;
+                assert_eq!(reopened_hydrated.len(), 1);
+                assert_eq!(
+                    reopened_hydrated[0]
+                        .attributes
+                        .get("doc")
+                        .and_then(|v| v.get("dd_trace_id")),
+                    Some(&expected_dd_trace_id),
+                    "streamed snapshot reopen (non_empty={non_empty_follower}) must preserve exact u64 > i64::MAX in doc"
+                );
             }
             let _ = fs::remove_dir_all(dir);
         }
@@ -52903,10 +52939,13 @@ mod tests {
                         o2.apply_error
                     );
                 } else {
-                    assert!(
-                        o2.apply_error.is_some(),
-                        "level {level} v={versioned} must record client error on part 2"
-                    );
+                    match &o2.apply_error {
+                        Some(AppliedEntryError::InvalidArgument(msg))
+                            if msg.contains("reserved internal FastCDC blob pointer prefix") => {}
+                        other => panic!(
+                            "level {level} v={versioned} must record InvalidArgument with reserved prefix on part 2, got {other:?}"
+                        ),
+                    }
                 }
                 let hydrated = db.get_trace_spans_hydrated_by_str(tid)?;
                 assert_eq!(hydrated.len(), 1);
@@ -53234,6 +53273,141 @@ mod tests {
                     &format!("after chunks restored v={versioned}"),
                 )?;
             }
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        Ok(())
+    }
+
+    /// Replicated span writes carrying a client-supplied reserved internal FastCDC pointer prefix
+    /// must never halt apply during equal-version comparison on any apply level (1, 2, or 3):
+    /// levels 2 and 3 record a deterministic 400 `InvalidArgument` with the reserved-prefix message
+    /// (and versioned updates do the same at level 1), neither replica halts, and subsequent
+    /// ordinary spans continue applying normally.
+    #[test]
+    fn replicated_client_cdc_pointer_records_400_without_halting_apply() -> Result<()> {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid_eq = "00f067aa0ba902e1";
+        let sid_eq_ok = "00f067aa0ba902e2";
+        let sid_ver = "00f067aa0ba902e3";
+        let sid_ver_ok = "00f067aa0ba902e4";
+        let forged_ptr = format!("__tdb_cdc__:{}", "1".repeat(64));
+
+        let make_span = |sid: &str, attr_key: &str, attr_val: &str, version: Option<u64>| -> Span {
+            let ver_field = version.map_or_else(String::new, |v| format!(r#","_version":{v}"#));
+            let raw = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"client_ptr_test","start_ns":1760000000000000000,"end_ns":1760000001000000000{ver_field},"attributes":{{"{attr_key}":"{attr_val}"}}}}"#
+            );
+            Span::from_json(&json::parse(&raw).unwrap()).unwrap()
+        };
+
+        for level in [1u32, 2u32, 3u32] {
+            let dir = temp_dir(&format!("client_cdc_ptr_no_halt_l{level}"));
+            let open_store = |tag: &str| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+                let db_dir = dir.join(format!("db_{tag}"));
+                let raft_dir = dir.join(format!("raft_{tag}"));
+                let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+                fs::create_dir_all(&persist_dir)?;
+                fs::write(
+                    persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(level),
+                )?;
+                let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+                let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    raft_dir,
+                    Arc::clone(&db),
+                ))?;
+                Ok((db, group))
+            };
+
+            let (db_a, grp_a) = open_store("a")?;
+            let (db_b, grp_b) = open_store("b")?;
+
+            let mk_entry = |index: u64, sp: Span| RaftLogEntry {
+                index,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[sp]).to_log_bytes(level),
+            };
+
+            // Equal-version sequence (no _version): hits `spans_logically_equal` on levels 2 & 3.
+            let e1 = mk_entry(1, make_span(sid_eq, "x", "a", None));
+            let e2 = mk_entry(2, make_span(sid_eq, "x", &forged_ptr, None));
+            let e3 = mk_entry(3, make_span(sid_eq_ok, "ok", "yes", None));
+
+            // Versioned sequence (_version 1 -> 2): rejected with 400 on all three levels (1, 2, 3).
+            let e4 = mk_entry(4, make_span(sid_ver, "x", "a", Some(1)));
+            let e5 = mk_entry(5, make_span(sid_ver, "x", &forged_ptr, Some(2)));
+            let e6 = mk_entry(6, make_span(sid_ver_ok, "ok", "v2", None));
+
+            let assert_reserved_400 = |label: &str, out: &ApplyEntryOutcome| match &out.apply_error {
+                Some(AppliedEntryError::InvalidArgument(msg))
+                    if msg.contains("reserved internal FastCDC blob pointer prefix") => {}
+                other => panic!(
+                    "{label}: expected InvalidArgument with reserved prefix, got {other:?}"
+                ),
+            };
+
+            for (tag, db, grp, flush_after_first) in [
+                ("store_a_flushed", &db_a, &grp_a, true),
+                ("store_b_memtable", &db_b, &grp_b, false),
+            ] {
+                let o1 = grp.apply_single_entry(&e1, false)?;
+                assert!(o1.apply_error.is_none(), "l{level} {tag} e1: {:?}", o1.apply_error);
+                if flush_after_first {
+                    db.flush()?;
+                }
+                let o2 = grp.apply_single_entry(&e2, false).unwrap_or_else(|e| {
+                    panic!("l{level} {tag} e2 must not halt apply on client pointer: {e:?}")
+                });
+                if level == 1 {
+                    assert!(
+                        o2.apply_error.is_none(),
+                        "l1 {tag} equal-version live must keep level-1 skip semantics, got {:?}",
+                        o2.apply_error
+                    );
+                } else {
+                    assert_reserved_400(&format!("l{level} {tag} e2"), &o2);
+                }
+                let o3 = grp.apply_single_entry(&e3, false)?;
+                assert!(o3.apply_error.is_none(), "l{level} {tag} e3: {:?}", o3.apply_error);
+
+                let o4 = grp.apply_single_entry(&e4, false)?;
+                assert!(o4.apply_error.is_none(), "l{level} {tag} e4: {:?}", o4.apply_error);
+                if flush_after_first {
+                    db.flush()?;
+                }
+                let o5 = grp.apply_single_entry(&e5, false).unwrap_or_else(|e| {
+                    panic!("l{level} {tag} e5 must not halt apply on client pointer: {e:?}")
+                });
+                assert_reserved_400(&format!("l{level} {tag} e5"), &o5);
+                let o6 = grp.apply_single_entry(&e6, false)?;
+                assert!(o6.apply_error.is_none(), "l{level} {tag} e6: {:?}", o6.apply_error);
+
+                let spans = db.get_trace_spans_hydrated_by_str(tid)?;
+                let find_attr = |sid: &str, key: &str| -> Option<String> {
+                    spans
+                        .iter()
+                        .find(|s| s.span_id.to_hex() == sid)
+                        .and_then(|s| s.attributes.get(key))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                };
+                assert_eq!(find_attr(sid_eq, "x").as_deref(), Some("a"), "l{level} {tag} sid_eq");
+                assert_eq!(find_attr(sid_eq_ok, "ok").as_deref(), Some("yes"), "l{level} {tag} sid_eq_ok");
+                assert_eq!(find_attr(sid_ver, "x").as_deref(), Some("a"), "l{level} {tag} sid_ver");
+                assert_eq!(find_attr(sid_ver_ok, "ok").as_deref(), Some("v2"), "l{level} {tag} sid_ver_ok");
+            }
+
+            drop(grp_a);
+            drop(grp_b);
+            drop(db_a);
+            drop(db_b);
             let _ = fs::remove_dir_all(dir);
         }
 
