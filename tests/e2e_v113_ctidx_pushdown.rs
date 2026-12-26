@@ -1,7 +1,7 @@
 //! End-to-end verification & mathematical-exactness parity tests for `.ctidx` (`CTIX1`)
 //! query pushdown across ALL SearchBench execution paths:
 //! 1. Zero-scan `COUNT(*)` (`Q01`, `Q09` MinShouldMatch, `Q13` Proximity, `Q14` Phrase OR Term,
-//!    `Q19` Regex, `Q22` Fuzzy + adversarial `"conncetion"` boundary transposition where the
+//!    `Q19` Regex, `Q22` Fuzzy + hardening `"conncetion"` boundary transposition where the
 //!    ClickHouse pigeonhole `SubstrCi` guard MUST stay active and exclude `"conncetion"`,
 //!    `Q28` AND NOT, `Q30` interior window) + `table_ctidx_io_stats` proof.
 //! 2. Zero-Timestamp-I/O `toStartOfMinute` (`Q61–Q65`), un-flushed memtable rows, AND NULL
@@ -177,7 +177,7 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
             Some("Conection retry to cXche service while charging card"),
             "t1",
         ),
-        // Adversarial DL=1 boundary transposition: "conncetion" has DL("conncetion","connection") == 1,
+        // Hardening DL=1 boundary transposition: "conncetion" has DL("conncetion","connection") == 1,
         // but contains NEITHER "conne" NOR "ction"! The ClickHouse pigeonhole SubstrCi guard MUST
         // stay active on this segment and EXCLUDE this row!
         make_row(
@@ -321,7 +321,7 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
     );
 
     // 2. Verify Q09 (MinShouldMatch), Q13 (Proximity), Q14 (Phrase OR Term), Q19 (Regex),
-    //    Q22 (Fuzzy + adversarial 'conncetion' pigeonhole guard!), Q28 (AND NOT), Q30 (interior window),
+    //    Q22 (Fuzzy + hardening 'conncetion' pigeonhole guard!), Q28 (AND NOT), Q30 (interior window),
     //    Q31 (hybrid ServiceName + Body + window), and Q54–Q67 (GROUP BY SeverityText / ScopeName).
     db.custom_tables()
         .reset_table_ctidx_io_stats("logs_idx")
@@ -336,9 +336,9 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
         "SELECT count() FROM {T} WHERE matchPhrase(Body, 'failed to place order') OR hasToken(Body, 'charge')",
         // Q19: Single-char regex c.che (matches "cache" and "cxche")
         "SELECT count() FROM {T} WHERE position(lower(Body), 'che') > 0 AND arrayExists(x -> match(x, '^c.che$'), tokens(lower(Body), 'splitByNonAlpha'))",
-        // Q22: Fuzzy DL<=1 WITH pigeonhole guard (MUST exclude adversarial "conncetion"!)
+        // Q22: Fuzzy DL<=1 WITH pigeonhole guard (MUST exclude hardening "conncetion"!)
         "SELECT count() FROM {T} WHERE (position(lower(Body), 'conne') > 0 OR position(lower(Body), 'ction') > 0) AND arrayExists(x -> damerauLevenshteinDistance(x, 'connection') <= 1, tokens(lower(Body), 'splitByNonAlpha'))",
-        // Pure Fuzzy DL<=1 WITHOUT pigeonhole guard (MUST INCLUDE adversarial "conncetion"!)
+        // Pure Fuzzy DL<=1 WITHOUT pigeonhole guard (MUST INCLUDE hardening "conncetion"!)
         "SELECT count() FROM {T} WHERE arrayExists(x -> damerauLevenshteinDistance(x, 'connection') <= 1, tokens(lower(Body), 'splitByNonAlpha'))",
         // Q28: AND NOT
         "SELECT count() FROM {T} WHERE hasToken(Body, 'error') AND NOT hasToken(Body, 'cache')",
@@ -360,7 +360,7 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
         assert_sql_exact_parity(&db, q);
     }
 
-    // Explicitly verify adversarial Q22 count excludes "conncetion" while pure fuzzy includes it!
+    // Explicitly verify hardening Q22 count excludes "conncetion" while pure fuzzy includes it!
     let q22_guarded = db
         .query("SELECT count() FROM logs_idx WHERE (position(lower(Body), 'conne') > 0 OR position(lower(Body), 'ction') > 0) AND arrayExists(x -> damerauLevenshteinDistance(x, 'connection') <= 1, tokens(lower(Body), 'splitByNonAlpha'))")
         .unwrap();

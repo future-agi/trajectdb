@@ -78,28 +78,28 @@ path = "tests/linked_span_rls_scale.rs"
 required-features = ["full"]
 
 [[test]]
-name = "e2e_tra237_vector_budget"
-path = "tests/e2e_tra237_vector_budget.rs"
+name = "e2e_vector_budget"
+path = "tests/e2e_vector_budget.rs"
 required-features = ["full"]
 
 [[test]]
-name = "e2e_tra337_matches_budget_alloc"
-path = "tests/e2e_tra337_matches_budget_alloc.rs"
+name = "e2e_matches_budget_alloc"
+path = "tests/e2e_matches_budget_alloc.rs"
 required-features = ["full"]
 
 # Asserts that a process-global decoded-span counter stays at 0, so no other test may share it.
 [[test]]
-name = "e2e_tra337_index_path_control_10k"
-path = "tests/e2e_tra337_index_path_control_10k.rs"
+name = "e2e_index_path_control_10k"
+path = "tests/e2e_index_path_control_10k.rs"
 required-features = ["full"]
 
 [[test]]
-name = "e2e_tra42_edge_checkpoint_dir_fsync"
-path = "tests/e2e_tra42_edge_checkpoint_dir_fsync.rs"
+name = "e2e_edge_checkpoint_dir_fsync"
+path = "tests/e2e_edge_checkpoint_dir_fsync.rs"
 
 [[test]]
-name = "e2e_tra96_ch_tcp_memory_bound"
-path = "tests/e2e_tra96_ch_tcp_memory_bound.rs"
+name = "e2e_ch_tcp_memory_bound"
+path = "tests/e2e_ch_tcp_memory_bound.rs"
 required-features = ["full"]
 
 # Raises the process-wide open-file limit for 3,000 client sockets.

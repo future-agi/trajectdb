@@ -134,7 +134,7 @@ const SPANS: &str = "/api/v1/spans";
 const CH: &str = "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow";
 
 #[test]
-fn tra138_invalid_times_are_named_and_rejected() {
+fn invalid_times_are_named_and_rejected() {
     let server = Server::start();
     for path in [SPANS, CH] {
         for (field, fields) in [
@@ -172,7 +172,7 @@ fn tra138_invalid_times_are_named_and_rejected() {
 }
 
 #[test]
-fn tra138_exact_time_and_omitted_time_controls() {
+fn exact_time_and_omitted_time_controls() {
     let server = Server::start();
     let before = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -208,7 +208,7 @@ fn tra138_exact_time_and_omitted_time_controls() {
 }
 
 #[test]
-fn tra138_lower_priority_aliases_and_nulls() {
+fn lower_priority_aliases_and_nulls() {
     let row = json::parse(r#"{"start_ns":7,"end_ns":9,"timestamp":"bad"}"#).unwrap();
     assert!(
         Span::from_json(&row)
@@ -241,7 +241,7 @@ const BAD_EMBEDDINGS: &[(&str, &str)] = &[
 const GOOD: &str = r#"{"trace_id":"0123456789abcdef0123456789abcdef","span_id":"00000000000000a2","name":"good","embedding":[0.5,0.75,0.25,0.125]}"#;
 
 #[test]
-fn tra240_embedding_parser_preserves_positions_or_fails() {
+fn embedding_parser_preserves_positions_or_fails() {
     for &(array, field) in BAD_EMBEDDINGS {
         let row = json::parse(&format!(r#"{{"embedding":{array}}}"#)).unwrap();
         let err = Span::from_json(&row).unwrap_err().to_string();
@@ -258,7 +258,7 @@ fn tra240_embedding_parser_preserves_positions_or_fails() {
 }
 
 #[test]
-fn tra240_invalid_embedding_rejects_whole_batch() {
+fn invalid_embedding_rejects_whole_batch() {
     let server = Server::start();
     for &(array, field) in BAD_EMBEDDINGS {
         let row = format!(
@@ -287,7 +287,7 @@ fn tra240_invalid_embedding_rejects_whole_batch() {
 }
 
 #[test]
-fn tra240_valid_embedding_round_trip_and_vector_search() {
+fn valid_embedding_round_trip_and_vector_search() {
     let server = Server::start();
     assert_eq!(server.post(SPANS, GOOD).0, 201);
     let rows = server.query("SELECT span_id, embedding FROM spans ORDER BY span_id");
@@ -306,7 +306,7 @@ fn tra240_valid_embedding_round_trip_and_vector_search() {
 }
 
 #[test]
-fn tra240_media_embedding_validation() {
+fn media_embedding_validation() {
     let server = Server::start();
     let (status, body) = server.post("/api/v1/media/tracks", r#"{"track_id":"track","modality":"audio","codec":"pcm_s16le","sample_rate_hz":16000,"channels":1}"#);
     assert_eq!(status, 201, "{body}");

@@ -1286,3 +1286,322 @@ fn concurrent_cold_lww_purge_not_overwritten_by_flush_reconcile() {
         assert_eq!(res.rows.len(), 1, "missing trace_id '{tid}'");
     }
 }
+
+
+#[test]
+fn apply_retention_compacted_duplicate_segment_id_expiry_by_file_across_apply_levels() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let fresh_ns = now.saturating_sub(60 * 1_000_000_000);
+
+    for apply_level in [None, Some(1u32), Some(2u32), Some(3u32)] {
+        let label = match apply_level {
+            None => "direct".to_string(),
+            Some(lvl) => format!("level-{lvl}"),
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("primary-retention-dup-id/{label}");
+        let writer_dir = TempDir::new(&format!("ret-dup-writer-{label}"));
+        let comp_dir = TempDir::new(&format!("ret-dup-comp-{label}"));
+
+        let mut cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+        cfg.cold_store = Some(Arc::clone(&store));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = prefix.clone();
+        let writer = TrajectDb::open(cfg).expect("open object_store_primary writer");
+
+        // Flush two old segments (segment_id = 1 and 2).
+        writer
+            .ingest_spans(make_spans(1, 1, old_ns))
+            .expect("ingest old batch 1");
+        writer.flush().expect("flush old batch 1");
+        writer
+            .ingest_spans(make_spans(2, 1, old_ns))
+            .expect("ingest old batch 2");
+        writer.flush().expect("flush old batch 2");
+
+        // External compaction merges them into a new compacted segment with segment_id = 3.
+        let compactor = StatelessCompactor::new(
+            format!("compactor-dup-ret-{label}"),
+            Arc::clone(&store),
+            &prefix,
+            comp_dir.path(),
+            None,
+        )
+        .expect("create compactor");
+        let comp_rep = compactor
+            .compact_once(2, 100_000)
+            .expect("compact two old segments");
+        assert!(comp_rep.committed, "{label}: compaction must commit");
+
+        // Flush a fresh span before the writer refreshes its manifest so the new segment also
+        // receives numeric segment_id = 3 while carrying a distinct remote key / local path.
+        writer
+            .ingest_spans(make_spans(3, 1, fresh_ns))
+            .expect("ingest fresh batch 3");
+        writer.flush().expect("flush fresh batch 3");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), &prefix);
+        let manifest = catalog
+            .load_latest()
+            .expect("load latest manifest")
+            .expect("manifest exists");
+        let segs = manifest
+            .all_segments(store.as_ref())
+            .expect("list manifest segments");
+        assert_eq!(segs.len(), 2, "{label}: expected 2 mounted manifest segments");
+        assert_eq!(
+            segs[0].segment_id, segs[1].segment_id,
+            "{label}: compacted old segment and newly flushed segment must share segment_id"
+        );
+        assert_ne!(
+            segs[0].object_key, segs[1].object_key,
+            "{label}: duplicate-ID segments must have distinct object keys"
+        );
+
+        writer
+            .set_retention_policy(RetentionPolicy {
+                policy_id: "expire_1d".into(),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(86_400),
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: now,
+            })
+            .expect("set retention policy");
+
+        let rep = {
+            let _scope = apply_level.map(ApplyLevelScope::enter);
+            writer
+                .apply_retention(None, None, Some(now))
+                .unwrap_or_else(|e| panic!("{label}: apply_retention failed: {e}"))
+        };
+
+        if matches!(apply_level, None | Some(3)) {
+            assert_eq!(
+                rep.get("expired").and_then(JsonValue::as_i64),
+                Some(1),
+                "{label}: expected expired=1: {rep:?}"
+            );
+            assert_eq!(
+                rep.get("expired_spans").and_then(JsonValue::as_i64),
+                Some(2),
+                "{label}: level 3 must expire only the 2 old spans: {rep:?}"
+            );
+            assert_eq!(
+                count_rows(&writer, "SELECT COUNT(*) FROM spans"),
+                1,
+                "{label}: only the fresh span must remain"
+            );
+            let fresh_tid = trace_hex(3, 0);
+            assert_eq!(
+                count_rows(
+                    &writer,
+                    &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{fresh_tid}'")
+                ),
+                1,
+                "{label}: fresh span trace must survive retention"
+            );
+        } else {
+            assert_eq!(
+                rep.get("expired_spans").and_then(JsonValue::as_i64),
+                Some(3),
+                "{label}: below level 3 numeric segment_id logs all 3 spans across both files: {rep:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lww_new_version_targets_duplicate_id_local_segment_by_path() {
+    fn make_trace_span(trace_num: u64, base_ns: u64, version: u64, name: &str) -> Span {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("_version".to_string(), JsonValue::Int(version as i64));
+        Span {
+            trace_id: TraceId::parse_flexible(&format!("{trace_num:032x}")).expect("trace id"),
+            span_id: SpanId::parse_flexible(&format!("{trace_num:016x}")).expect("span id"),
+            name: name.to_string(),
+            output_text: format!("trace-{trace_num}-v{version}"),
+            start_ns: base_ns + trace_num * 1_000_000 + version * 1_000,
+            end_ns: base_ns + trace_num * 1_000_000 + version * 1_000 + 500,
+            attributes: attrs,
+            ..Default::default()
+        }
+    }
+
+    fn assert_expected_state(
+        db: &TrajectDb,
+        label: &str,
+        expected: &[(u64, &str, &str)],
+    ) {
+        assert_eq!(
+            count_rows(db, "SELECT COUNT(*) FROM spans"),
+            expected.len() as i64,
+            "{label}: total span count mismatch"
+        );
+        for &(trace_num, expected_name, expected_output) in expected {
+            let tid = format!("{trace_num:032x}");
+            let res = db
+                .query(&format!(
+                    "SELECT name, output_text FROM spans WHERE trace_id = '{tid}'"
+                ))
+                .expect("query trace");
+            assert_eq!(
+                res.rows.len(),
+                1,
+                "{label}: trace {trace_num} ({tid}) must have exactly 1 row, got {:?}",
+                res.rows
+            );
+            assert_eq!(
+                res.rows[0][0],
+                JsonValue::String(expected_name.to_string()),
+                "{label}: trace {trace_num} name mismatch"
+            );
+            assert_eq!(
+                res.rows[0][1],
+                JsonValue::String(expected_output.to_string()),
+                "{label}: trace {trace_num} output_text mismatch"
+            );
+        }
+    }
+
+    // Sub-case A: partial local segment update (version 2 of trace 5 when local seg 3 holds
+    // traces 5 and 6 and compacted remote seg 3 holds traces 1..4).
+    // Sub-case B: full local segment supersede (version 2 of traces 5 and 6 in one batch so the
+    // local seg 3 retirement path runs while compacted remote seg 3 shares numeric segment_id 3).
+    for full_local_supersede in [false, true] {
+        let tag = if full_local_supersede { "full" } else { "partial" };
+        let inner_store = Arc::new(TogglePutFailStore::new());
+        let store: Arc<dyn ObjectStore> = inner_store.clone();
+        let prefix = format!("primary-refresh/lww-dup-seg-id-{tag}");
+        let writer_dir = TempDir::new(&format!("lww-dup-writer-{tag}"));
+        let comp_dir = TempDir::new(&format!("lww-dup-comp-{tag}"));
+        let reader_dir = TempDir::new(&format!("lww-dup-reader-{tag}"));
+        let base_ns = now_unix_nanos().saturating_sub(10_000_000_000);
+
+        let open_writer = || {
+            let mut cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+            cfg.cold_store = Some(Arc::clone(&store));
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = prefix.clone();
+            TrajectDb::open(cfg).expect("open writer")
+        };
+
+        let writer = open_writer();
+
+        // 1. Flush traces 1 & 2 (remote seg 1), then traces 3 & 4 (remote seg 2).
+        writer
+            .ingest_spans_lww(vec![
+                make_trace_span(1, base_ns, 1, "t1-v1"),
+                make_trace_span(2, base_ns, 1, "t2-v1"),
+            ])
+            .expect("ingest traces 1-2");
+        writer.flush().expect("flush traces 1-2");
+
+        writer
+            .ingest_spans_lww(vec![
+                make_trace_span(3, base_ns, 1, "t3-v1"),
+                make_trace_span(4, base_ns, 1, "t4-v1"),
+            ])
+            .expect("ingest traces 3-4");
+        writer.flush().expect("flush traces 3-4");
+
+        // 2. Write traces 5 & 6; fail upload so segment 3 stays local.
+        writer
+            .ingest_spans_lww(vec![
+                make_trace_span(5, base_ns, 1, "t5-v1"),
+                make_trace_span(6, base_ns, 1, "t6-v1"),
+            ])
+            .expect("ingest traces 5-6");
+        inner_store.set_fail_puts(true);
+        assert!(writer.flush().is_err(), "{tag}: upload failure must fail flush");
+        inner_store.set_fail_puts(false);
+
+        // 3. Compactor merges remote segs 1 and 2 into remote compacted seg 3.
+        let compactor = StatelessCompactor::new(
+            format!("compactor-lww-dup-{tag}"),
+            Arc::clone(&store),
+            &prefix,
+            comp_dir.path(),
+            None,
+        )
+        .expect("create compactor");
+        let rep = compactor
+            .compact_once(8, 100_000)
+            .expect("compact remote segs 1 and 2");
+        assert!(rep.committed);
+        assert_eq!(rep.retired_keys.len(), 2);
+        let deleted = compactor.gc_retired_segments(0).expect("gc retired");
+        assert_eq!(deleted.len(), 2);
+        let deleted_before_lww = inner_store.deleted_tseg_count();
+
+        // Mount compacted remote seg 3 first, ahead of local unpublished seg 3.
+        writer
+            .refresh_object_store_manifest()
+            .expect("refresh manifest");
+
+        // 4. Write version 2 of trace 5 (or both traces 5 & 6 for full-segment retirement).
+        let update_batch = if full_local_supersede {
+            vec![
+                make_trace_span(5, base_ns, 2, "t5-v2"),
+                make_trace_span(6, base_ns, 2, "t6-v2"),
+            ]
+        } else {
+            vec![make_trace_span(5, base_ns, 2, "t5-v2")]
+        };
+        writer
+            .ingest_spans_lww(update_batch)
+            .expect("ingest v2 LWW update");
+
+        assert_eq!(
+            inner_store.deleted_tseg_count(),
+            deleted_before_lww,
+            "{tag}: local LWW supersede must never delete the remote bucket object sharing segment_id 3"
+        );
+
+        let expected: Vec<(u64, &str, &str)> = if full_local_supersede {
+            vec![
+                (1, "t1-v1", "trace-1-v1"),
+                (2, "t2-v1", "trace-2-v1"),
+                (3, "t3-v1", "trace-3-v1"),
+                (4, "t4-v1", "trace-4-v1"),
+                (5, "t5-v2", "trace-5-v2"),
+                (6, "t6-v2", "trace-6-v2"),
+            ]
+        } else {
+            vec![
+                (1, "t1-v1", "trace-1-v1"),
+                (2, "t2-v1", "trace-2-v1"),
+                (3, "t3-v1", "trace-3-v1"),
+                (4, "t4-v1", "trace-4-v1"),
+                (5, "t5-v2", "trace-5-v2"),
+                (6, "t6-v1", "trace-6-v1"),
+            ]
+        };
+
+        assert_expected_state(&writer, &format!("{tag}/immediate"), &expected);
+
+        // Flush, verify, reopen writer, verify, then verify in a fresh read-only reader.
+        writer.flush().expect("flush after v2 update");
+        assert_expected_state(&writer, &format!("{tag}/after-flush"), &expected);
+        drop(writer);
+
+        let reopened = open_writer();
+        assert_expected_state(&reopened, &format!("{tag}/after-reopen"), &expected);
+        drop(reopened);
+
+        let mut reader_cfg = DbConfig::new(reader_dir.path())
+            .with_read_only(true)
+            .with_manifest_poll_interval_ms(60_000);
+        reader_cfg.cold_store = Some(Arc::clone(&store));
+        reader_cfg.object_store_primary = true;
+        reader_cfg.object_store_prefix = prefix.clone();
+        let reader = TrajectDb::open(reader_cfg).expect("open new reader");
+        assert_expected_state(&reader, &format!("{tag}/new-reader"), &expected);
+    }
+}

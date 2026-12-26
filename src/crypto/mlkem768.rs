@@ -838,17 +838,16 @@ fn generate_matrix_a(rho: &[u8; 32]) -> [[Poly; MLKEM768_K]; MLKEM768_K] {
     core::array::from_fn(|i| core::array::from_fn(|j| sample_ntt(rho, j as u8, i as u8)))
 }
 
-/// FIPS 203 Algorithm 13 (`K-PKE.KeyGen`) returning `(ek_pke, dk_pke, a_hat, t_hat, s_hat)`.
-#[allow(clippy::type_complexity)]
-fn kpke_keygen_full(
-    d: &[u8; 32],
-) -> (
+type KpkeKeygenFull = (
     [u8; MLKEM768_EK_LEN],
     [u8; 1152],
     [[Poly; MLKEM768_K]; MLKEM768_K],
     [Poly; MLKEM768_K],
     [Poly; MLKEM768_K],
-) {
+);
+
+/// FIPS 203 Algorithm 13 (`K-PKE.KeyGen`) returning `(ek_pke, dk_pke, a_hat, t_hat, s_hat)`.
+fn kpke_keygen_full(d: &[u8; 32]) -> KpkeKeygenFull {
     // FIPS 203 Final Section 5.1 Algorithm 13 line 1: (rho, sigma) <- G(d || k) with k = 3!
     let (rho, mut sigma) = hash_g_pair(d, &[MLKEM768_K as u8]);
     let a_hat = generate_matrix_a(&rho);
