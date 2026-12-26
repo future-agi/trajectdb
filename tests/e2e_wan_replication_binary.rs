@@ -3368,6 +3368,49 @@ fn test_wan_edge_sync_output_blob_after_long_attribute_and_higher_version() {
     )
     .unwrap();
     assert_eq!(st2, 200, "edge push failed: {}", String::from_utf8_lossy(&r2));
+    // Inspect Part 2's outbound WAN batch before syncing to verify BIT_OUTPUT_TEXT is set with the
+    // pushed output and Part 1's earlier prompt is omitted (BIT_INPUT cleared, input_messages empty).
+    {
+        use trajectdb::cluster::geo_replication::{WanRecordOp, WanWalRecord, decode_wan_frame};
+        use trajectdb::model::span::PartialSpanMask;
+
+        us_mesh.stream().enqueue_batches_for_peer(&eu, false).unwrap();
+        let pending = us_mesh
+            .stream()
+            .peek_pending_batch(&eu)
+            .unwrap()
+            .expect("Part 2 pending WAN batch");
+        let (_hdr, raw_payload) = decode_wan_frame(&pending.wire_frame, None, false).unwrap();
+        let batch_json = json::parse(&String::from_utf8(raw_payload).unwrap()).unwrap();
+        let recs = batch_json
+            .get("records")
+            .and_then(|v| v.as_array())
+            .expect("pending WAN batch records");
+        let p2_span = recs
+            .iter()
+            .filter_map(|item| WanWalRecord::from_json(item).ok())
+            .find_map(|rec| match rec.op {
+                WanRecordOp::SpanUpsert { span } if span.span_id.to_hex() == sid_str => Some(span),
+                _ => None,
+            })
+            .expect("Part 2 SpanUpsert in pending WAN batch");
+        assert_eq!(p2_span.output_text, "output-after-long-attr");
+        assert!(
+            p2_span.input_messages.is_empty(),
+            "Part 1's earlier prompt must not be re-sent when only output_blob was pushed"
+        );
+        let mask = p2_span
+            .partial_mask()
+            .expect("Part 2 outbound span must carry partial mask");
+        assert!(
+            mask.has(PartialSpanMask::BIT_OUTPUT_TEXT),
+            "Part 2 outbound span must mark BIT_OUTPUT_TEXT"
+        );
+        assert!(
+            !mask.has(PartialSpanMask::BIT_INPUT),
+            "Part 2 outbound span must leave BIT_INPUT cleared"
+        );
+    }
     us_mesh.sync_peer(&eu).unwrap();
 
     let (us_sp, eu_sp) = assert_hydrated_spans_equal(&us_db, &eu_db, &tid, "long attr then output_blob");
@@ -3376,9 +3419,8 @@ fn test_wan_edge_sync_output_blob_after_long_attribute_and_higher_version() {
     assert_eq!(eu_sp.attributes.get("long_attr").and_then(|v| v.as_str()), Some(long_attr.as_str()));
     assert_eq!(eu_sp.input_messages.len(), 1);
     assert_eq!(eu_sp.input_messages[0].content, "keep me");
-    // Verify the outbound WAN record marked BIT_OUTPUT_TEXT so a subsequent partial update
-    // preserves the output in eu-west-1 instead of dropping it, and verify Part 1s earlier prompt
-    // was not re-sent redundantly when only output_blob was pushed.
+    // Also verify a subsequent partial update in us-east-1 preserves both output_text and the
+    // earlier prompt in eu-west-1.
     let p3_ver = hi_ver + 1;
     let p3 = format!(
         r#"{{"spans":[{{"trace_id":"{tid_str}","span_id":"{sid_str}","attributes":{{"tenant_id":"global-saas","_version":{p3_ver}}},"cost_usd":0.25}}]}}"#
@@ -3850,6 +3892,170 @@ fn test_wan_edge_sync_seven_spans_sharing_14mib_output_hits_96mib_budget() {
         gjson.get("texts_not_sent").and_then(|v| v.as_i64()),
         Some(1),
         "texts_not_sent must be 1 for the 7th 14 MiB output: {gjson:?}"
+    );
+
+    http.stop();
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn test_wan_edge_sync_seven_tenantless_14mib_spans_first_push_all_arrive() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::{
+        GeoResidencyRegistry, RegionId, WanAuthConfig, WanReplicationMesh, WanStreamConfig,
+    };
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::server::http::spawn_server;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_edge_sync_7x14mib_tenantless_first");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+    // Empty residency registry (no region rules) and no prior peer sync after startup.
+    let us_reg = Arc::new(GeoResidencyRegistry::new());
+    let eu_reg = Arc::new(GeoResidencyRegistry::new());
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let eu_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("eu_db"))).unwrap());
+    let us_mesh = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&us_db),
+            us_reg,
+            WanStreamConfig::new(us.clone()),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let eu_mesh = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&eu_db),
+            eu_reg,
+            WanStreamConfig::new(eu.clone()),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    us_mesh
+        .add_peer(
+            eu.clone(),
+            eu_mesh.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    eu_mesh
+        .add_peer(
+            us,
+            us_mesh.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    us_db.attach_wan_mesh(Arc::clone(&us_mesh)).unwrap();
+    eu_db.attach_wan_mesh(Arc::clone(&eu_mesh)).unwrap();
+
+    let http = spawn_server(us_db.as_ref().clone(), "127.0.0.1:0", 2).unwrap();
+
+    // 14 MiB blob via 224 x 64 KiB identical chunks, shared by 7 tenantless spans in one push.
+    let (chunk_h, chunk_b64, blob_h, parts) = build_repeated_chunk_recipe(b'C', 64 * 1024, 224);
+    let tid_str = "8bf92f3577b34da6a3ce929d0e0e4709";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+
+    let mut span_vals = Vec::with_capacity(7);
+    for i in 0..7u64 {
+        span_vals.push(JsonValue::Object(BTreeMap::from([
+            ("trace_id".into(), JsonValue::String(tid_str.into())),
+            ("span_id".into(), JsonValue::String(format!("44f067aa0ba9028{i}"))),
+            ("name".into(), JsonValue::String(format!("tenantless_14m_{i}"))),
+            ("model".into(), JsonValue::String("gpt-5-mini".into())),
+            ("input_tokens".into(), JsonValue::Int((100 + i) as i64)),
+            ("output_tokens".into(), JsonValue::Int((50 + i) as i64)),
+            (
+                "start_ns".into(),
+                JsonValue::Int((1_760_000_000_000_000_000u64 + i) as i64),
+            ),
+            ("output_blob".into(), JsonValue::String(blob_h.clone())),
+        ])));
+    }
+
+    let req_obj = BTreeMap::from([
+        ("mode".into(), JsonValue::String("push".into())),
+        (
+            "chunks".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
+                ("hash".into(), JsonValue::String(chunk_h)),
+                ("data_b64".into(), JsonValue::String(chunk_b64)),
+            ]))]),
+        ),
+        (
+            "blobs".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
+                ("hash".into(), JsonValue::String(blob_h)),
+                ("chunk_hashes".into(), JsonValue::Array(parts)),
+            ]))]),
+        ),
+        ("spans".into(), JsonValue::Array(span_vals)),
+    ]);
+    let body = JsonValue::Object(req_obj).to_canonical_string();
+    let (st, resp) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        Some(body.as_bytes()),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(st, 200, "tenantless 7x14 MiB push failed: {}", String::from_utf8_lossy(&resp));
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let mut eu_spans = eu_db.get_trace_spans_hydrated(&tid).unwrap();
+    eu_spans.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(
+        eu_spans.len(),
+        7,
+        "all 7 tenantless spans must arrive in eu-west-1 on the first push after startup"
+    );
+    for (i, sp) in eu_spans.iter().enumerate() {
+        assert_eq!(sp.name, format!("tenantless_14m_{i}"));
+        assert_eq!(sp.model, "gpt-5-mini");
+        assert_eq!(sp.input_tokens, 100 + i as u64);
+        assert_eq!(sp.output_tokens, 50 + i as u64);
+    }
+    let with_output = eu_spans
+        .iter()
+        .filter(|s| s.output_text.len() == 14 * 1024 * 1024)
+        .count();
+    let without_output = eu_spans.iter().filter(|s| s.output_text.is_empty()).count();
+    assert_eq!(with_output, 1, "first 14 MiB span fits in the 16 MiB holding store");
+    assert_eq!(without_output, 6, "5 held spans lose their texts + 1 hits the 96 MiB budget");
+
+    let (_retained, overflow_dropped, _disk_reads) =
+        us_mesh.stream().held_store_stats(&eu).unwrap().unwrap();
+    assert_eq!(overflow_dropped, 0, "no span should be dropped by holding store overflow");
+
+    let (gst, gbody) = http_req_timeout(
+        &http.addr,
+        "GET",
+        "/api/v1/cluster/geo/status",
+        None,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(gst, 200);
+    let gjson = json::parse(&String::from_utf8_lossy(&gbody)).unwrap();
+    assert_eq!(
+        gjson.get("texts_not_sent").and_then(|v| v.as_i64()),
+        Some(6),
+        "texts_not_sent must count 1 push-budget omission + 5 holding-store strips: {gjson:?}"
     );
 
     http.stop();

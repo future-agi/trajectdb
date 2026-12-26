@@ -4786,6 +4786,36 @@ impl HeldRecordStore {
         Ok((frame, json_len))
     }
 
+    fn encode_record_frame_if_fits(
+        &self,
+        kind: HeldKind,
+        rec: &WanWalRecord,
+        max_json_bytes: u64,
+    ) -> Option<(Vec<u8>, usize)> {
+        let json_bytes = rec.to_json().to_canonical_string().into_bytes();
+        let json_len = json_bytes.len();
+        if (json_len as u64) > max_json_bytes {
+            return None;
+        }
+        let mut inner = Vec::with_capacity(2 + json_len);
+        inner.push(HELD_FRAME_RECORD);
+        inner.push(kind as u8);
+        inner.extend_from_slice(&json_bytes);
+        let sealed = seal_state_file(
+            TWLH_HELD_MAGIC,
+            TWLH_AEAD_AAD,
+            &inner,
+            self.key_ring.as_ref(),
+            self.max_sealed_frame_bytes(),
+        )
+        .ok()?;
+        let len_u32 = u32::try_from(sealed.len()).ok()?;
+        let mut frame = Vec::with_capacity(4 + sealed.len());
+        frame.extend_from_slice(&len_u32.to_le_bytes());
+        frame.extend_from_slice(&sealed);
+        Some((frame, json_len))
+    }
+
     fn encode_overflow_frame(&self, overflow_total: u64) -> Result<Vec<u8>> {
         let mut inner = [0u8; 9];
         inner[0] = HELD_FRAME_OVERFLOW;
@@ -5047,13 +5077,14 @@ impl HeldRecordStore {
         Ok(out)
     }
 
-    fn append_records(&mut self, items: &[(HeldKind, WanWalRecord)]) -> Result<(usize, u64)> {
+    fn append_records(&mut self, items: &[(HeldKind, WanWalRecord)]) -> Result<(usize, u64, u64)> {
         if items.is_empty() {
-            return Ok((0, 0));
+            return Ok((0, 0, 0));
         }
         let now_ns = now_unix_nanos().max(1);
         let mut added = 0usize;
         let mut overflow_added = 0u64;
+        let mut texts_not_sent = 0u64;
         let mut staged_frames: Vec<u8> = Vec::new();
         let mut staged_mem: Vec<(HeldKind, WanWalRecord, usize)> = Vec::new();
 
@@ -5062,28 +5093,43 @@ impl HeldRecordStore {
             if self.seen_keys.contains(&key) {
                 continue;
             }
-            let (frame, json_len) = match self.encode_record_frame(*kind, rec) {
-                Ok(pair) => pair,
-                Err(_) => {
-                    self.overflow_dropped = self.overflow_dropped.saturating_add(1);
-                    overflow_added = overflow_added.saturating_add(1);
-                    continue;
-                }
-            };
-            if self.record_count >= self.max_records
-                || self.data_bytes.saturating_add(json_len as u64) > self.max_bytes
-            {
+            if self.record_count >= self.max_records {
                 self.overflow_dropped = self.overflow_dropped.saturating_add(1);
                 overflow_added = overflow_added.saturating_add(1);
                 continue;
             }
-            self.record_meta(*kind, rec, json_len, now_ns);
-            if self.path.is_some() {
-                staged_frames.extend_from_slice(&frame);
-            } else {
-                staged_mem.push((*kind, rec.clone(), json_len));
+            let remaining_bytes = self.max_bytes.saturating_sub(self.data_bytes);
+            if let Some((frame, json_len)) =
+                self.encode_record_frame_if_fits(*kind, rec, remaining_bytes)
+            {
+                self.record_meta(*kind, rec, json_len, now_ns);
+                if self.path.is_some() {
+                    staged_frames.extend_from_slice(&frame);
+                } else {
+                    staged_mem.push((*kind, rec.clone(), json_len));
+                }
+                added += 1;
+                continue;
             }
-            added += 1;
+            // When a span record with loaded texts does not fit in the holding store, drop only
+            // its four text payloads, clear their bits in the partial mask, and hold the small
+            // metadata record instead of dropping the entire span.
+            if let Some((stripped_rec, stripped_count)) = strip_wan_record_texts(rec)
+                && let Some((frame, json_len)) =
+                    self.encode_record_frame_if_fits(*kind, &stripped_rec, remaining_bytes)
+            {
+                self.record_meta(*kind, &stripped_rec, json_len, now_ns);
+                if self.path.is_some() {
+                    staged_frames.extend_from_slice(&frame);
+                } else {
+                    staged_mem.push((*kind, stripped_rec, json_len));
+                }
+                added += 1;
+                texts_not_sent = texts_not_sent.saturating_add(stripped_count);
+                continue;
+            }
+            self.overflow_dropped = self.overflow_dropped.saturating_add(1);
+            overflow_added = overflow_added.saturating_add(1);
         }
 
         if let Some(ref path) = self.path {
@@ -5110,7 +5156,7 @@ impl HeldRecordStore {
         } else {
             self.in_mem.extend(staged_mem);
         }
-        Ok((added, overflow_added))
+        Ok((added, overflow_added, texts_not_sent))
     }
 
     fn replace_retained(&mut self, kept: Vec<(HeldKind, WanWalRecord)>) -> Result<()> {
@@ -5407,6 +5453,62 @@ impl PeerOutboundState {
     }
 }
 
+/// Remove the four text payloads from a `SpanUpsert` record, clear their corresponding bits in
+/// the span's partial mask, and return the compact record along with the count of non-empty texts
+/// removed. Returns `None` when the record is not a span upsert or carries none of the four texts.
+fn strip_wan_record_texts(rec: &WanWalRecord) -> Option<(WanWalRecord, u64)> {
+    let WanRecordOp::SpanUpsert { span } = &rec.op else {
+        return None;
+    };
+    let has_input = !span.input_messages.is_empty();
+    let has_output = !span.output_text.is_empty();
+    let has_tool_args = !span.tool_args.is_empty();
+    let has_tool_result = !span.tool_result.is_empty();
+    if !(has_input || has_output || has_tool_args || has_tool_result) {
+        return None;
+    }
+    let mut stripped = rec.clone();
+    let WanRecordOp::SpanUpsert { ref mut span } = stripped.op else {
+        unreachable!();
+    };
+    let mut cleared_bits: u64 = 0;
+    let mut stripped_count: u64 = 0;
+    if has_input {
+        span.input_messages = Vec::new();
+        cleared_bits |= crate::model::span::PartialSpanMask::BIT_INPUT;
+        stripped_count += 1;
+    }
+    if has_output {
+        span.output_text = String::new();
+        cleared_bits |= crate::model::span::PartialSpanMask::BIT_OUTPUT_TEXT;
+        stripped_count += 1;
+    }
+    if has_tool_args {
+        span.tool_args = String::new();
+        cleared_bits |= crate::model::span::PartialSpanMask::BIT_TOOL_ARGS;
+        stripped_count += 1;
+    }
+    if has_tool_result {
+        span.tool_result = String::new();
+        cleared_bits |= crate::model::span::PartialSpanMask::BIT_TOOL_RESULT;
+        stripped_count += 1;
+    }
+    let mut mask = span
+        .partial_mask()
+        .unwrap_or_else(crate::model::span::PartialSpanMask::full);
+    let orig = mask.present;
+    mask.present &= !cleared_bits;
+    if mask.present != orig {
+        span.set_partial_mask(Some(&mask));
+    }
+    Some((stripped, stripped_count))
+}
+
+fn sync_has_peers(has_peers: &AtomicBool, st: &WanStreamState) {
+    let any_streaming = st.peers.values().any(|p| !p.needs_resync);
+    has_peers.store(any_streaming, AtomicOrdering::Release);
+}
+
 fn peer_retention_floor_seq(p: &PeerOutboundState, durable: bool) -> u64 {
     if durable {
         p.acked_seq.saturating_add(1)
@@ -5458,7 +5560,11 @@ struct WanStreamState {
 /// queued frame then holds the only copy that matters. A peer that would hold more than
 /// `max_retained_bytes` is marked as needing a full resync and stops holding log space. With
 /// no peer left to hold records, the log is trimmed to the cap.
-fn release_outbound_log(st: &mut WanStreamState, max_retained_bytes: u64) {
+fn release_outbound_log(
+    st: &mut WanStreamState,
+    max_retained_bytes: u64,
+    has_peers: &AtomicBool,
+) {
     let durable = st.log.is_durable();
     let end = st.log.end_offset();
     let mut changed: Vec<RegionId> = Vec::new();
@@ -5504,6 +5610,7 @@ fn release_outbound_log(st: &mut WanStreamState, max_retained_bytes: u64) {
     if let Err(e) = res {
         eprintln!("[trajectdb] WAN outbound log release error: {e}");
     }
+    sync_has_peers(has_peers, st);
 }
 
 /// Append the record of a local span write to the outbound log. When the write is already
@@ -5773,9 +5880,15 @@ impl WanReplicationStream {
         &self.local_region
     }
 
-    /// Returns `true` once at least one remote peer region is registered on this stream.
+    /// Returns `true` when at least one registered remote peer region is streaming
+    /// (peers marked `needs_resync` are treated like no peer).
     pub fn has_peers(&self) -> bool {
         self.has_peers.load(AtomicOrdering::Acquire)
+    }
+
+    /// Configured per-peer outbound log retention cap in bytes (`0` means uncapped).
+    pub fn max_retained_bytes(&self) -> u64 {
+        self.max_retained_bytes
     }
 
     /// Cumulative count of local spans dropped before entering the outbound WAN log.
@@ -6149,7 +6262,7 @@ impl WanReplicationStream {
         }
         self.bound_conflict_table(st);
         if !records.is_empty() || scrubbed_any {
-            release_outbound_log(st, self.max_retained_bytes);
+            release_outbound_log(st, self.max_retained_bytes, &self.has_peers);
         }
         Ok(records.len())
     }
@@ -6331,7 +6444,7 @@ impl WanReplicationStream {
             return Err(err);
         }
         if !records.is_empty() {
-            release_outbound_log(st, self.max_retained_bytes);
+            release_outbound_log(st, self.max_retained_bytes, &self.has_peers);
         }
         Ok(records.len())
     }
@@ -6514,7 +6627,7 @@ impl WanReplicationStream {
             eprintln!("[trajectdb] WAN peer '{peer_region}' needs a full resync but the cursor could not be persisted: {e}");
         }
         st.peers.insert(peer_region, p);
-        self.has_peers.store(true, AtomicOrdering::Release);
+        sync_has_peers(&self.has_peers, &st);
         Ok(())
     }
 
@@ -6888,7 +7001,7 @@ impl WanReplicationStream {
         p.acked_seq = next.saturating_sub(1);
         p.acked_offset = end;
         self.persist_outbound_cursor(&mut st, peer)?;
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         Ok(())
     }
 
@@ -7140,7 +7253,7 @@ impl WanReplicationStream {
             st.conflict_table.insert(k, v);
         }
         self.bound_conflict_table(&mut st);
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         Ok((stamp, record))
     }
 
@@ -7225,7 +7338,7 @@ impl WanReplicationStream {
             st.conflict_table.insert(k, v);
         }
         self.bound_conflict_table(&mut st);
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         Ok((stamp, record))
     }
 
@@ -7285,7 +7398,7 @@ impl WanReplicationStream {
         };
         apply_table_row_record(&mut st, &record);
         st.log.append(std::slice::from_ref(&record))?;
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         Ok((stamp, record))
     }
 
@@ -7343,7 +7456,7 @@ impl WanReplicationStream {
         };
         apply_table_row_record(&mut st, &record);
         st.log.append(std::slice::from_ref(&record))?;
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         Ok((stamp, record))
     }
 
@@ -7632,8 +7745,9 @@ impl WanReplicationStream {
                 let mut overflow_added = 0u64;
                 if !new_held.is_empty() {
                     let p = st.peers.get_mut(peer_region).unwrap();
-                    let (_added, ov) = p.held.append_records(&new_held)?;
+                    let (_added, ov, held_texts_not_sent) = p.held.append_records(&new_held)?;
                     overflow_added = ov;
+                    self.record_texts_not_sent(held_texts_not_sent);
                 }
 
                 if batch_records.is_empty()
@@ -7718,7 +7832,7 @@ impl WanReplicationStream {
             return Err(e);
         }
         // Release the outbound records no registered peer still needs.
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         if any_violation_audit {
             let _ = self.registry.save();
         }
@@ -7799,8 +7913,9 @@ impl WanReplicationStream {
             let mut overflow_added = 0u64;
             if !to_hold.is_empty() {
                 let p = st.peers.get_mut(peer_region).unwrap();
-                let (_added, ov) = p.held.append_records(&to_hold)?;
+                let (_added, ov, held_texts_not_sent) = p.held.append_records(&to_hold)?;
                 overflow_added = ov;
+                self.record_texts_not_sent(held_texts_not_sent);
             }
             let p = st.peers.get_mut(peer_region).unwrap();
             p.records_filtered_residency = p
@@ -7979,7 +8094,7 @@ impl WanReplicationStream {
                 p.last_error = Some(format!("outbound cursor could not be persisted: {e}"));
             }
         }
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         Ok(())
     }
 
@@ -10130,9 +10245,15 @@ impl WanReplicationMesh {
         &self.stream
     }
 
-    /// Returns `true` when at least one remote peer region is registered on this mesh.
+    /// Returns `true` when at least one registered remote peer region is streaming
+    /// (peers marked `needs_resync` are treated like no peer).
     pub fn has_peers(&self) -> bool {
         self.stream.has_peers()
+    }
+
+    /// Configured per-peer outbound log retention cap in bytes (`0` means uncapped).
+    pub fn max_retained_bytes(&self) -> u64 {
+        self.stream.max_retained_bytes()
     }
 
     /// Add a remote active-active peer region endpoint.
@@ -14146,5 +14267,203 @@ mod tests {
         drop(db_b);
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn held_record_store_strips_texts_before_dropping_in_memory_and_durable() {
+        use crate::model::span::{ChatMessage, PartialSpanMask};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_held_strip_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let us = RegionId::new("us-east-1").unwrap();
+
+        let make_rec = |lsn: u64, output_len: usize, with_prompt: bool, big_attr_len: usize| {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("span_{lsn}"),
+                model: "gpt-5-mini".into(),
+                input_tokens: 10 + lsn,
+                output_tokens: 20 + lsn,
+                output_text: "O".repeat(output_len),
+                tool_args: if output_len > 0 { r#"{"k":1}"#.into() } else { String::new() },
+                tool_result: String::new(),
+                input_messages: if with_prompt {
+                    vec![ChatMessage::new("user", "hello")]
+                } else {
+                    Vec::new()
+                },
+                ..Span::default()
+            };
+            if big_attr_len > 0 {
+                sp.attributes.insert(
+                    "huge_attr".into(),
+                    JsonValue::String("X".repeat(big_attr_len)),
+                );
+            }
+            WanWalRecord {
+                lsn,
+                tenant_id: "default".into(),
+                stamp: LwwStamp {
+                    hlc_ts_ns: 1_000 + lsn,
+                    hlc_logical: 0,
+                    region_id: us.clone(),
+                    lsn,
+                    is_deleted: false,
+                },
+                vector_clock: RegionVectorClock::new(),
+                op: WanRecordOp::SpanUpsert {
+                    span: Box::new(sp),
+                },
+            }
+        };
+
+        // Test both in-memory and durable TWLH01 holding stores with a 4 KiB byte cap.
+        for durable in [false, true] {
+            let held_path = dir.join("held.twlh");
+            let _ = fs::remove_file(&held_path);
+            let mut store = if durable {
+                HeldRecordStore::open(held_path.clone(), None, 8, 4096).unwrap()
+            } else {
+                HeldRecordStore::in_memory(8, 4096)
+            };
+
+            // Rec 1 (~2.5 KiB): fits with its texts intact.
+            let r1 = make_rec(1, 2000, true, 0);
+            // Rec 2 (~2.5 KiB): exceeds remaining ~1.5 KiB -> strips 3 non-empty texts
+            // (input_messages, output_text, tool_args) and holds the compact ~400 B record.
+            let r2 = make_rec(2, 2000, true, 0);
+            // Rec 3 (~5 KiB non-text attribute): even stripped does not fit -> overflow drop,
+            // must NOT increment texts_not_sent.
+            let r3 = make_rec(3, 500, false, 5000);
+
+            let (added, ov, tns) = store
+                .append_records(&[
+                    (HeldKind::ExtendedTenantDeferred, r1),
+                    (HeldKind::ExtendedTenantDeferred, r2),
+                    (HeldKind::ExtendedTenantDeferred, r3),
+                ])
+                .unwrap();
+            assert_eq!(added, 2, "durable={durable}: r1 and stripped r2 must both be held");
+            assert_eq!(ov, 1, "durable={durable}: only r3 should overflow-drop");
+            assert_eq!(
+                tns, 3,
+                "durable={durable}: r2 stripped input_messages, output_text, tool_args (3 texts)"
+            );
+
+            let mut reloaded = if durable {
+                HeldRecordStore::open(held_path.clone(), None, 8, 4096).unwrap()
+            } else {
+                store
+            };
+            let entries = reloaded.read_all_entries().unwrap();
+            assert_eq!(entries.len(), 2, "durable={durable}");
+
+            let WanRecordOp::SpanUpsert { span: s1 } = &entries[0].1.op else {
+                panic!("expected SpanUpsert");
+            };
+            assert_eq!(s1.name, "span_1");
+            assert_eq!(s1.output_text.len(), 2000);
+            assert_eq!(s1.input_messages.len(), 1);
+            assert_eq!(s1.tool_args, r#"{"k":1}"#);
+
+            let WanRecordOp::SpanUpsert { span: s2 } = &entries[1].1.op else {
+                panic!("expected SpanUpsert");
+            };
+            assert_eq!(s2.name, "span_2");
+            assert_eq!(s2.model, "gpt-5-mini");
+            assert_eq!(s2.input_tokens, 12);
+            assert_eq!(s2.output_tokens, 22);
+            assert!(s2.input_messages.is_empty());
+            assert!(s2.output_text.is_empty());
+            assert!(s2.tool_args.is_empty());
+            assert!(s2.tool_result.is_empty());
+            let m2 = s2.partial_mask().expect("stripped span must carry partial mask");
+            assert!(!m2.has(PartialSpanMask::BIT_INPUT));
+            assert!(!m2.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+            assert!(!m2.has(PartialSpanMask::BIT_TOOL_ARGS));
+            assert!(m2.has(PartialSpanMask::BIT_NAME));
+            assert!(m2.has(PartialSpanMask::BIT_MODEL));
+            assert!(m2.has(PartialSpanMask::BIT_INPUT_TOKENS));
+            assert!(m2.has(PartialSpanMask::BIT_OUTPUT_TOKENS));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_peers_ignores_needs_resync_peers_and_recovers_after_rebuild() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_has_peers_resync_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let ap = RegionId::new("ap-south-1").unwrap();
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let reg = Arc::new(GeoResidencyRegistry::new());
+        reg.set_default_deny_unregistered(false).unwrap();
+        let ckpt = dir.join("wan_checkpoint.twnc");
+        let log_dir = dir.join("wan_outbound");
+
+        let cfg = WanStreamConfig::new(us.clone())
+            .with_checkpoint(&ckpt, None)
+            .with_outbound_log_dir(&log_dir)
+            .with_max_retained_bytes(1);
+        let stream = WanReplicationStream::new(Arc::clone(&db), Arc::clone(&reg), cfg).unwrap();
+        assert!(!stream.has_peers(), "no peers registered yet");
+
+        stream.register_peer(eu.clone()).unwrap();
+        assert!(stream.has_peers(), "streaming peer registered");
+
+        // Enqueue one span exceeding the 1-byte cap -> eu enters needs_resync -> has_peers() is false.
+        let sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "trigger_resync".into(),
+            ..Span::default()
+        };
+        assert_eq!(stream.enqueue_local_spans(&[sp]).unwrap(), 1);
+        assert!(stream.peer_resync_reason(&eu).unwrap().is_some());
+        assert!(
+            !stream.has_peers(),
+            "sole peer in needs_resync must be treated like no peer"
+        );
+
+        // Restarting with a persisted needs_resync peer keeps has_peers() == false.
+        drop(stream);
+        let cfg2 = WanStreamConfig::new(us)
+            .with_checkpoint(&ckpt, None)
+            .with_outbound_log_dir(&log_dir)
+            .with_max_retained_bytes(1);
+        let stream2 = WanReplicationStream::new(Arc::clone(&db), Arc::clone(&reg), cfg2).unwrap();
+        stream2.register_peer(eu.clone()).unwrap();
+        assert!(stream2.peer_resync_reason(&eu).unwrap().is_some());
+        assert!(
+            !stream2.has_peers(),
+            "persisted needs_resync peer must keep has_peers() == false after restart"
+        );
+
+        // Adding a second streaming peer flips has_peers() to true while eu is still needs_resync.
+        stream2.register_peer(ap).unwrap();
+        assert!(stream2.has_peers(), "second streaming peer makes has_peers() == true");
+
+        // Resetting eu after rebuild clears needs_resync and keeps has_peers() == true.
+        stream2.reset_peer_after_rebuild(&eu).unwrap();
+        assert!(stream2.peer_resync_reason(&eu).unwrap().is_none());
+        assert!(stream2.has_peers());
+
+        drop(stream2);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -16647,16 +16647,16 @@ impl TrajectDb {
                 sp.clear_loaded_text_pointers();
             }
         }
-        let wan_outbound_spans = if matches!(
+        let (wan_outbound_spans, wan_batch_texts_not_sent) = if matches!(
             source,
             SpanWriteSource::Append | SpanWriteSource::Versioned
         ) && self.wan_feed_enabled()
         {
             let mut outbound = prepared_spans.clone();
-            self.load_pushed_texts(&mut outbound);
-            Some(outbound)
+            let not_sent = self.load_pushed_texts(&mut outbound);
+            (Some(outbound), not_sent)
         } else {
-            None
+            (None, 0)
         };
 
         let training_span_hints = collect_span_training_hints(&prepared_spans);
@@ -17223,6 +17223,9 @@ impl TrajectDb {
         // flush once that lock is released.
         let flush_wan = if let Some(wan_spans) = wan_outbound_spans {
             self.stage_wan_lww_feed(wan_spans);
+            if wan_batch_texts_not_sent > 0 {
+                self.record_committed_wan_texts_not_sent(wan_batch_texts_not_sent);
+            }
             !already_lww_reconciled
         } else {
             false
@@ -40346,38 +40349,50 @@ impl TrajectDb {
     }
 
     /// Activate a thread-local guard holding the server-interned text pointers of an in-flight
-    /// `POST /api/v1/edge/sync` push and its 96 MiB WAN outbound text budget. Only activates when
-    /// [`Self::wan_feed_enabled`] is true and at least one WAN peer is registered (`has_peers`);
-    /// `--wan-bind` without peers stays inert.
+    /// `POST /api/v1/edge/sync` push and its WAN outbound text budget (`min(96 MiB,
+    /// wan_max_retained_bytes / 4)` when `wan_max_retained_bytes != 0`, else `96 MiB`). Only
+    /// activates when [`Self::wan_feed_enabled`] is true and at least one streaming WAN peer is
+    /// registered (`has_peers`); `--wan-bind` without streaming peers stays inert.
     pub(crate) fn enter_wan_edge_pushed_texts_guard(
         &self,
         spans: &[Span],
     ) -> WanEdgePushedTextsGuard {
-        if !self.wan_feed_enabled()
-            || !self
-                .attached_wan_mesh()
-                .is_some_and(|mesh| mesh.has_peers())
-        {
+        let Some(mesh) = self.attached_wan_mesh() else {
+            return WanEdgePushedTextsGuard {
+                prev: None,
+                active: false,
+            };
+        };
+        if !self.wan_feed_enabled() || !mesh.has_peers() {
             return WanEdgePushedTextsGuard {
                 prev: None,
                 active: false,
             };
         }
-        enter_wan_edge_pushed_texts_guard_inner(spans, MAX_WAN_EDGE_PUSH_TEXT_BYTES)
+        let max_retained = mesh.max_retained_bytes();
+        let budget_bytes = if max_retained == 0 {
+            MAX_WAN_EDGE_PUSH_TEXT_BYTES
+        } else {
+            let quarter = usize::try_from(max_retained / 4).unwrap_or(usize::MAX);
+            MAX_WAN_EDGE_PUSH_TEXT_BYTES.min(quarter)
+        };
+        enter_wan_edge_pushed_texts_guard_inner(spans, budget_bytes)
     }
 
-    /// Populate edge-pushed blob/DAG texts into an outbound WAN copy of committed spans while a
-    /// [`WanEdgePushedTextsGuard`] is active on this thread.
+    /// Populate edge-pushed blob/DAG texts into an outbound WAN copy of spans while a
+    /// [`WanEdgePushedTextsGuard`] is active on this thread, returning the number of omitted texts
+    /// to account only after the batch commits.
     ///
     /// Takes only pointers belonging to the active push off each span, runs
-    /// [`Span::unmark_unloaded_texts`] on any remaining non-pushed pointers, then loads or
-    /// validates the pushed texts within the 15 MiB per-span JSON limit and the push's 96 MiB
-    /// budget (checking stored length before JSON length). Any text that does not fit or cannot be
-    /// read gets its pointer back and stays out while the push succeeds; refused prompts consume
-    /// the budget they were given because their DAG chain was walked.
-    fn load_pushed_texts(&self, spans: &mut [Span]) {
+    /// [`Span::unmark_unloaded_texts`] on any remaining non-pushed pointers, then loads outputs
+    /// and tool texts across the whole batch before loading prompts within the 15 MiB per-span
+    /// JSON limit and the push budget (checking stored length before JSON length and counting
+    /// per-message memory overhead). Any text that does not fit or cannot be read gets its pointer
+    /// back and stays out while the push succeeds; refused prompts consume the budget they were
+    /// given because their DAG chain was walked.
+    fn load_pushed_texts(&self, spans: &mut [Span]) -> u64 {
         if spans.is_empty() {
-            return;
+            return 0;
         }
         let any_matched = WAN_EDGE_PUSHED_TEXTS.with(|cell| {
             let borrow = cell.borrow();
@@ -40397,15 +40412,25 @@ impl TrajectDb {
             })
         });
         if !any_matched {
-            return;
+            return 0;
         }
         let merkle_handle = self.inner.read().ok().map(|db| db.merkle.read_handle());
-        let batch_not_sent = load_pushed_texts_with_handle(spans, merkle_handle.as_ref());
-        if batch_not_sent > 0
-            && let Some(mesh) = self.attached_wan_mesh()
-        {
-            mesh.stream().record_texts_not_sent(batch_not_sent);
+        load_pushed_texts_with_handle(spans, merkle_handle.as_ref())
+    }
+
+    /// Account edge-pushed texts omitted from outbound WAN records AFTER the local batch commits.
+    fn record_committed_wan_texts_not_sent(&self, count: u64) {
+        if count == 0 {
+            return;
         }
+        if let Some(mesh) = self.attached_wan_mesh() {
+            mesh.stream().record_texts_not_sent(count);
+        }
+        WAN_EDGE_PUSHED_TEXTS.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                st.committed_not_sent = st.committed_not_sent.saturating_add(count);
+            }
+        });
     }
 
     /// Hold committed span writes (live versions and LWW tombstones) for the WAN stream. Called
@@ -61537,6 +61562,10 @@ const MAX_WAN_EDGE_SPAN_JSON_BYTES: usize = 15 * 1024 * 1024;
 /// Maximum cumulative text JSON bytes loaded across a single `POST /api/v1/edge/sync` push for
 /// outbound WAN replication.
 const MAX_WAN_EDGE_PUSH_TEXT_BYTES: usize = 96 * 1024 * 1024;
+/// Approximate per-message in-memory overhead (`ChatMessage` struct plus heap allocations)
+/// counted against the push budget alongside compact JSON bytes so large numbers of tiny turns
+/// stay bounded in RAM.
+const WAN_EDGE_PROMPT_MSG_MEM_OVERHEAD: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum EdgePushedTextField {
@@ -61550,7 +61579,9 @@ struct WanEdgePushedTextsState {
     keyed: HashSet<(TraceId, SpanId, EdgePushedTextField, Hash256)>,
     unkeyed: HashSet<(EdgePushedTextField, Hash256)>,
     remaining_budget: usize,
-    not_sent: u64,
+    committed_not_sent: u64,
+    unreadable_blobs: HashSet<Hash256>,
+    unreadable_prompts: HashSet<Hash256>,
 }
 
 impl WanEdgePushedTextsState {
@@ -61580,11 +61611,11 @@ impl Drop for WanEdgePushedTextsGuard {
             std::mem::replace(&mut *cell.borrow_mut(), self.prev.take())
         });
         if let Some(st) = finished
-            && st.not_sent > 0
+            && st.committed_not_sent > 0
         {
             eprintln!(
-                "[trajectdb] WAN replication omitted {} edge-pushed span text(s) exceeding size or budget limits (local push succeeded)",
-                st.not_sent
+                "[trajectdb] WAN replication omitted {} edge-pushed span text(s) too large, over the budget or not readable",
+                st.committed_not_sent
             );
         }
     }
@@ -61622,7 +61653,9 @@ fn enter_wan_edge_pushed_texts_guard_inner(
         keyed,
         unkeyed,
         remaining_budget: budget_bytes,
-        not_sent: 0,
+        committed_not_sent: 0,
+        unreadable_blobs: HashSet::new(),
+        unreadable_prompts: HashSet::new(),
     };
     let prev = WAN_EDGE_PUSHED_TEXTS.with(|cell| cell.borrow_mut().replace(state));
     WanEdgePushedTextsGuard { prev, active: true }
@@ -61640,12 +61673,15 @@ fn json_escaped_str_len(s: &str) -> usize {
     len
 }
 
-fn input_messages_json_len_bounded(
+fn input_messages_budget_len_bounded(
     msgs: &[crate::model::span::ChatMessage],
     limit: usize,
 ) -> Option<usize> {
-    // `,"input_messages":[` (19) + `]` (1) + commas between elements + each message JSON.
-    let mut total = 20usize.saturating_add(msgs.len().saturating_sub(1));
+    // `,"input_messages":[` (19) + `]` (1) + commas between elements + per-message memory
+    // overhead + each message's compact JSON bytes.
+    let mut total = 20usize
+        .saturating_add(msgs.len().saturating_sub(1))
+        .saturating_add(msgs.len().saturating_mul(WAN_EDGE_PROMPT_MSG_MEM_OVERHEAD));
     if total > limit {
         return None;
     }
@@ -61677,6 +61713,15 @@ fn take_pushed_ptr(
     }
 }
 
+struct PendingSpanPromptLoad {
+    span_idx: usize,
+    pushed_input: Option<Hash256>,
+    pre_input: Vec<crate::model::span::ChatMessage>,
+    span_remaining: usize,
+    loaded_bits: u64,
+    refused_bits: u64,
+}
+
 fn load_pushed_texts_with_handle(
     spans: &mut [Span],
     merkle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
@@ -61687,7 +61732,11 @@ fn load_pushed_texts_with_handle(
         let Some(st) = borrow.as_mut() else {
             return;
         };
-        for sp in spans.iter_mut() {
+        let mut pending_prompts: Vec<PendingSpanPromptLoad> = Vec::with_capacity(spans.len());
+
+        // Pass 1: load outputs and tool texts across every span in the batch first so a long
+        // conversation or refused prompts never starve small outputs of later spans.
+        for (span_idx, sp) in spans.iter_mut().enumerate() {
             let tid = sp.trace_id;
             let sid = sp.span_id;
             let pushed_output =
@@ -61762,12 +61811,17 @@ fn load_pushed_texts_with_handle(
                 let Some(h) = pushed else {
                     return;
                 };
+                if preloaded.is_empty() && st.unreadable_blobs.contains(&h) {
+                    *target_ptr = Some(h);
+                    refused_bits |= bit;
+                    batch_not_sent = batch_not_sent.saturating_add(1);
+                    return;
+                }
                 let allowed = span_remaining.min(st.remaining_budget);
                 let min_overhead = key_overhead.saturating_add(2);
                 if allowed < min_overhead {
                     *target_ptr = Some(h);
                     refused_bits |= bit;
-                    st.not_sent = st.not_sent.saturating_add(1);
                     batch_not_sent = batch_not_sent.saturating_add(1);
                     return;
                 }
@@ -61776,7 +61830,6 @@ fn load_pushed_texts_with_handle(
                     if preloaded.len() > max_raw {
                         *target_ptr = Some(h);
                         refused_bits |= bit;
-                        st.not_sent = st.not_sent.saturating_add(1);
                         batch_not_sent = batch_not_sent.saturating_add(1);
                         return;
                     }
@@ -61786,7 +61839,6 @@ fn load_pushed_texts_with_handle(
                     let Some(mh) = merkle else {
                         *target_ptr = Some(h);
                         refused_bits |= bit;
-                        st.not_sent = st.not_sent.saturating_add(1);
                         batch_not_sent = batch_not_sent.saturating_add(1);
                         return;
                     };
@@ -61799,10 +61851,12 @@ fn load_pushed_texts_with_handle(
                             };
                             (s, raw_len)
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            if !matches!(e, DbError::PayloadTooLarge(_)) {
+                                st.unreadable_blobs.insert(h);
+                            }
                             *target_ptr = Some(h);
                             refused_bits |= bit;
-                            st.not_sent = st.not_sent.saturating_add(1);
                             batch_not_sent = batch_not_sent.saturating_add(1);
                             return;
                         }
@@ -61818,7 +61872,6 @@ fn load_pushed_texts_with_handle(
                     st.remaining_budget = st.remaining_budget.saturating_sub(read_raw_len);
                     *target_ptr = Some(h);
                     refused_bits |= bit;
-                    st.not_sent = st.not_sent.saturating_add(1);
                     batch_not_sent = batch_not_sent.saturating_add(1);
                 }
             };
@@ -61850,60 +61903,86 @@ fn load_pushed_texts_with_handle(
                 &mut sp.tool_result_ref,
             );
 
-            if let Some(head) = pushed_input {
-                let allowed = span_remaining.min(st.remaining_budget);
+            pending_prompts.push(PendingSpanPromptLoad {
+                span_idx,
+                pushed_input,
+                pre_input,
+                span_remaining,
+                loaded_bits,
+                refused_bits,
+            });
+        }
+
+        // Pass 2: load prompt histories across the batch after all outputs and tool texts.
+        for mut item in pending_prompts {
+            let sp = &mut spans[item.span_idx];
+            if let Some(head) = item.pushed_input {
                 const PROMPT_KEY_OVERHEAD: usize = 20; // `,"input_messages":[]`
-                if allowed < PROMPT_KEY_OVERHEAD {
+                if item.pre_input.is_empty() && st.unreadable_prompts.contains(&head) {
                     sp.context_dag_head = Some(head);
-                    refused_bits |= crate::model::span::PartialSpanMask::BIT_INPUT;
-                    st.not_sent = st.not_sent.saturating_add(1);
+                    item.refused_bits |= crate::model::span::PartialSpanMask::BIT_INPUT;
                     batch_not_sent = batch_not_sent.saturating_add(1);
                 } else {
-                    let max_raw = allowed - PROMPT_KEY_OVERHEAD;
-                    let loaded_msgs = if !pre_input.is_empty() {
-                        Some(pre_input)
-                    } else {
-                        merkle.and_then(|mh| {
-                            mh.reconstruct_messages_bounded(head, max_raw)
-                                .ok()
-                                .flatten()
-                        })
-                    };
-                    let mut accepted = false;
-                    if let Some(msgs) = loaded_msgs
-                        && !msgs.is_empty()
-                        && let Some(json_len) = input_messages_json_len_bounded(&msgs, allowed)
-                    {
-                        sp.input_messages = msgs;
-                        span_remaining -= json_len;
-                        st.remaining_budget -= json_len;
-                        loaded_bits |= crate::model::span::PartialSpanMask::BIT_INPUT;
-                        accepted = true;
-                    }
-                    if !accepted {
-                        // A refused prompt uses up the budget it was given because its DAG chain
-                        // was walked.
-                        st.remaining_budget = st.remaining_budget.saturating_sub(allowed);
+                    let allowed = item.span_remaining.min(st.remaining_budget);
+                    if allowed < PROMPT_KEY_OVERHEAD {
                         sp.context_dag_head = Some(head);
-                        refused_bits |= crate::model::span::PartialSpanMask::BIT_INPUT;
-                        st.not_sent = st.not_sent.saturating_add(1);
+                        item.refused_bits |= crate::model::span::PartialSpanMask::BIT_INPUT;
                         batch_not_sent = batch_not_sent.saturating_add(1);
+                    } else {
+                        let max_raw = allowed - PROMPT_KEY_OVERHEAD;
+                        let loaded_msgs = if !item.pre_input.is_empty() {
+                            Some(item.pre_input)
+                        } else if let Some(mh) = merkle {
+                            match mh.reconstruct_messages_bounded_with_overhead(
+                                head,
+                                max_raw,
+                                WAN_EDGE_PROMPT_MSG_MEM_OVERHEAD,
+                            ) {
+                                Ok(opt) => opt,
+                                Err(_) => {
+                                    st.unreadable_prompts.insert(head);
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let mut accepted = false;
+                        if let Some(msgs) = loaded_msgs
+                            && !msgs.is_empty()
+                            && let Some(budget_len) =
+                                input_messages_budget_len_bounded(&msgs, allowed)
+                        {
+                            sp.input_messages = msgs;
+                            item.span_remaining -= budget_len;
+                            st.remaining_budget -= budget_len;
+                            item.loaded_bits |= crate::model::span::PartialSpanMask::BIT_INPUT;
+                            accepted = true;
+                        }
+                        if !accepted {
+                            // A refused prompt uses up the budget it was given because its DAG
+                            // chain was walked.
+                            st.remaining_budget = st.remaining_budget.saturating_sub(allowed);
+                            sp.context_dag_head = Some(head);
+                            item.refused_bits |= crate::model::span::PartialSpanMask::BIT_INPUT;
+                            batch_not_sent = batch_not_sent.saturating_add(1);
+                        }
                     }
                 }
             }
 
-            if loaded_bits != 0
+            if item.loaded_bits != 0
                 && let Some(mut mask) = sp.partial_mask()
             {
-                mask.present |= loaded_bits;
+                mask.present |= item.loaded_bits;
                 sp.set_partial_mask(Some(&mask));
             }
-            if refused_bits != 0 {
+            if item.refused_bits != 0 {
                 let mut mask = sp
                     .partial_mask()
                     .unwrap_or_else(crate::model::span::PartialSpanMask::full);
                 let orig = mask.present;
-                mask.present &= !refused_bits;
+                mask.present &= !item.refused_bits;
                 if mask.present != orig {
                     sp.set_partial_mask(Some(&mask));
                 }
@@ -86487,7 +86566,17 @@ mod tests {
         {
             let guard = db.enter_wan_edge_pushed_texts_guard(std::slice::from_ref(&sp_esc));
             assert!(guard.active);
-            db.load_pushed_texts(std::slice::from_mut(&mut sp_esc));
+            let omitted = db.load_pushed_texts(std::slice::from_mut(&mut sp_esc));
+            assert_eq!(omitted, 2);
+            // Counter and log state must NOT increment until after the batch commits.
+            assert_eq!(mesh.stream().texts_not_sent(), 0);
+            let pre_commit_logged = WAN_EDGE_PUSHED_TEXTS
+                .with(|c| c.borrow().as_ref().unwrap().committed_not_sent);
+            assert_eq!(pre_commit_logged, 0);
+            db.record_committed_wan_texts_not_sent(omitted);
+            let post_commit_logged = WAN_EDGE_PUSHED_TEXTS
+                .with(|c| c.borrow().as_ref().unwrap().committed_not_sent);
+            assert_eq!(post_commit_logged, 2);
         }
         // Oversized-after-escape output and missing tool_args get their pointers back and bits cleared;
         // small tool_result succeeds and gets BIT_TOOL_RESULT set.
@@ -86546,6 +86635,285 @@ mod tests {
         let _ = db.detach_wan_mesh();
         drop(mesh);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_edge_pushed_texts_r2_budget_cap_batch_order_msg_overhead_cache_and_post_commit() {
+        use crate::cluster::geo_replication::{
+            GeoResidencyRegistry, RegionId, WanAuthConfig, WanReplicationMesh, WanStreamConfig,
+        };
+        use crate::model::span::ChatMessage;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_wan_edge_pushed_texts_r2_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+
+        // 1. Push budget cap: min(96 MiB, wan_max_retained_bytes / 4) when non-zero, 96 MiB when 0.
+        let db_small_cap = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_small"))).unwrap());
+        let reg = Arc::new(GeoResidencyRegistry::new());
+        let small_retained: u64 = 16 * 1024 * 1024;
+        let mesh_small = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_small_cap),
+                Arc::clone(&reg),
+                WanStreamConfig::new(us.clone()).with_max_retained_bytes(small_retained),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_small.stream().register_peer(eu.clone()).unwrap();
+        db_small_cap.attach_wan_mesh(Arc::clone(&mesh_small)).unwrap();
+
+        let (small_h, big_prompt_h, many_tiny_prompt_h) = {
+            let mut g = db_small_cap.inner.write().unwrap();
+            let small_h = g.merkle.intern_blob(b"later-span-output").unwrap();
+            let mut parent = None;
+            for i in 1..=16u32 {
+                let msg = ChatMessage::new("user", "p".repeat(1024 * 1024));
+                parent = Some(g.merkle.intern_dag_node_for_message(&msg, parent, i).unwrap());
+            }
+            // 1,000 one-word turns: compact JSON is ~30 KiB, plus 1,000 * 200 B = ~200 KiB overhead (~230 KiB total).
+            let mut tiny_parent = None;
+            for i in 1..=1_000u32 {
+                let msg = ChatMessage::new("user", "a");
+                tiny_parent = Some(
+                    g.merkle
+                        .intern_dag_node_for_message(&msg, tiny_parent, i)
+                        .unwrap(),
+                );
+            }
+            g.merkle.flush_batch(false).unwrap();
+            (small_h, parent.unwrap(), tiny_parent.unwrap())
+        };
+
+        let probe_sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            output_blob_ref: Some(small_h),
+            ..Span::default()
+        };
+        {
+            let guard =
+                db_small_cap.enter_wan_edge_pushed_texts_guard(std::slice::from_ref(&probe_sp));
+            assert!(guard.active);
+            let budget =
+                WAN_EDGE_PUSHED_TEXTS.with(|c| c.borrow().as_ref().unwrap().remaining_budget);
+            assert_eq!(
+                budget,
+                (small_retained / 4) as usize,
+                "budget must be wan_max_retained_bytes / 4 when smaller than 96 MiB"
+            );
+        }
+
+        // Uncapped (`max_retained_bytes == 0`) uses full 96 MiB.
+        let db_uncapped = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_uncap"))).unwrap());
+        let mesh_uncapped = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_uncapped),
+                Arc::clone(&reg),
+                WanStreamConfig::new(us.clone()).with_max_retained_bytes(0),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_uncapped.stream().register_peer(eu.clone()).unwrap();
+        db_uncapped.attach_wan_mesh(Arc::clone(&mesh_uncapped)).unwrap();
+        {
+            let guard =
+                db_uncapped.enter_wan_edge_pushed_texts_guard(std::slice::from_ref(&probe_sp));
+            assert!(guard.active);
+            let budget =
+                WAN_EDGE_PUSHED_TEXTS.with(|c| c.borrow().as_ref().unwrap().remaining_budget);
+            assert_eq!(budget, MAX_WAN_EDGE_PUSH_TEXT_BYTES);
+        }
+
+        // 2. Batch load order: outputs/tools across all spans load BEFORE prompts, so a refused
+        //    16 MiB prompt on span 0 cannot starve span 1's small output even at a 15 MiB budget.
+        let mh = db_small_cap.inner.read().unwrap().merkle.read_handle();
+        let sp_first_big_prompt = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            context_dag_head: Some(big_prompt_h),
+            context_depth: 16,
+            ..Span::default()
+        };
+        let sp_later_small_out = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            output_blob_ref: Some(small_h),
+            ..Span::default()
+        };
+        {
+            let mut batch = vec![sp_first_big_prompt.clone(), sp_later_small_out.clone()];
+            let _guard = enter_wan_edge_pushed_texts_guard_inner(&batch, 15 * 1024 * 1024);
+            let omitted = load_pushed_texts_with_handle(&mut batch, Some(&mh));
+            assert_eq!(omitted, 1, "only the 16 MiB prompt should be omitted");
+            assert!(batch[0].input_messages.is_empty());
+            assert_eq!(batch[0].context_dag_head, Some(big_prompt_h));
+            assert_eq!(
+                batch[1].output_text, "later-span-output",
+                "later span's output must load before earlier span's prompt"
+            );
+            assert_eq!(batch[1].output_blob_ref, None);
+        }
+
+        // 3. Per-message 200-byte overhead: 1,000 one-word turns (~30 KiB JSON + 200 KiB overhead)
+        //    is refused under a 150 KiB budget and accepted under a 300 KiB budget.
+        let sp_many_tiny = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            context_dag_head: Some(many_tiny_prompt_h),
+            context_depth: 1_000,
+            ..Span::default()
+        };
+        {
+            let mut batch = vec![sp_many_tiny.clone()];
+            let _guard = enter_wan_edge_pushed_texts_guard_inner(&batch, 150 * 1024);
+            let omitted = load_pushed_texts_with_handle(&mut batch, Some(&mh));
+            assert_eq!(
+                omitted, 1,
+                "1,000 tiny turns (~200 KiB overhead) must be refused under 150 KiB budget"
+            );
+            assert!(batch[0].input_messages.is_empty());
+        }
+        {
+            let mut batch = vec![sp_many_tiny.clone()];
+            let _guard = enter_wan_edge_pushed_texts_guard_inner(&batch, 300 * 1024);
+            let omitted = load_pushed_texts_with_handle(&mut batch, Some(&mh));
+            assert_eq!(
+                omitted, 0,
+                "1,000 tiny turns (~230 KiB total) must fit under 300 KiB budget"
+            );
+            assert_eq!(batch[0].input_messages.len(), 1_000);
+        }
+
+        // 4. Unreadable blob hash cache: 5 spans sharing a missing blob only perform 1 Merkle read.
+        let missing_blob = Hash256(crate::crypto::blake3::hash(b"missing-blob-for-cache-test"));
+        let mut missing_batch: Vec<Span> = (0..5)
+            .map(|_| Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                output_blob_ref: Some(missing_blob),
+                ..Span::default()
+            })
+            .collect();
+        let reads_before = mh.chunk_reads();
+        {
+            let _guard = enter_wan_edge_pushed_texts_guard_inner(&missing_batch, 10 * 1024 * 1024);
+            let omitted = load_pushed_texts_with_handle(&mut missing_batch, Some(&mh));
+            assert_eq!(omitted, 5);
+        }
+        let reads_after = mh.chunk_reads();
+        assert_eq!(
+            reads_after - reads_before,
+            1,
+            "unreadable blob must be remembered and not re-read for every span"
+        );
+
+        // 5. Commit-only counting: a failed ingest does not bump texts_not_sent, while a
+        //    committed ingest does.
+        let before_count = mesh_small.stream().texts_not_sent();
+        let missing_span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "commit_gate_span".into(),
+            output_blob_ref: Some(missing_blob),
+            ..Span::default()
+        };
+        db_small_cap.forced_read_only.store(true, Ordering::Release);
+        {
+            let _guard =
+                db_small_cap.enter_wan_edge_pushed_texts_guard(std::slice::from_ref(&missing_span));
+            assert!(db_small_cap.ingest_spans(vec![missing_span.clone()]).is_err());
+            let committed_in_guard = WAN_EDGE_PUSHED_TEXTS
+                .with(|c| c.borrow().as_ref().unwrap().committed_not_sent);
+            assert_eq!(committed_in_guard, 0);
+        }
+        assert_eq!(
+            mesh_small.stream().texts_not_sent(),
+            before_count,
+            "failed ingest must not increment texts_not_sent"
+        );
+        db_small_cap.forced_read_only.store(false, Ordering::Release);
+        {
+            let _guard =
+                db_small_cap.enter_wan_edge_pushed_texts_guard(std::slice::from_ref(&missing_span));
+            db_small_cap.ingest_spans(vec![missing_span.clone()]).unwrap();
+            let committed_in_guard = WAN_EDGE_PUSHED_TEXTS
+                .with(|c| c.borrow().as_ref().unwrap().committed_not_sent);
+            assert_eq!(committed_in_guard, 1);
+        }
+        assert_eq!(
+            mesh_small.stream().texts_not_sent(),
+            before_count + 1,
+            "committed ingest must increment texts_not_sent"
+        );
+
+        // 6. Peer in needs_resync is treated like no peer in enter_wan_edge_pushed_texts_guard.
+        let db_resync = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_resync"))).unwrap());
+        let mesh_resync = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_resync),
+                Arc::clone(&reg),
+                WanStreamConfig::new(us).with_max_retained_bytes(1),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_resync.stream().register_peer(eu.clone()).unwrap();
+        db_resync.attach_wan_mesh(Arc::clone(&mesh_resync)).unwrap();
+        mesh_resync
+            .stream()
+            .enqueue_local_spans(&[Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "push_over_1b".into(),
+                ..Span::default()
+            }])
+            .unwrap();
+        assert!(!mesh_resync.has_peers());
+        {
+            let guard =
+                db_resync.enter_wan_edge_pushed_texts_guard(std::slice::from_ref(&probe_sp));
+            assert!(
+                !guard.active,
+                "guard must stay inert when all peers are in needs_resync"
+            );
+        }
+        mesh_resync.stream().reset_peer_after_rebuild(&eu).unwrap();
+        assert!(mesh_resync.has_peers());
+        {
+            let guard =
+                db_resync.enter_wan_edge_pushed_texts_guard(std::slice::from_ref(&probe_sp));
+            assert!(
+                guard.active,
+                "guard must activate again once peer recovers from needs_resync"
+            );
+        }
+
+        mesh_resync.shutdown();
+        mesh_uncapped.shutdown();
+        mesh_small.shutdown();
+        let _ = db_resync.detach_wan_mesh();
+        let _ = db_uncapped.detach_wan_mesh();
+        let _ = db_small_cap.detach_wan_mesh();
+        drop(mesh_resync);
+        drop(mesh_uncapped);
+        drop(mesh_small);
+        drop(db_resync);
+        drop(db_uncapped);
+        drop(db_small_cap);
         let _ = fs::remove_dir_all(&dir);
     }
 }
