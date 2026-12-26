@@ -98003,6 +98003,10 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             left: VjColRef,
             op: VjCmpOp,
             right: VjColRef,
+            left_date_ty: Option<CustomColType>,
+            right_date_ty: Option<CustomColType>,
+            left_ts_name: bool,
+            right_ts_name: bool,
         },
     }
 
@@ -98123,17 +98127,49 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         }
     }
 
-    fn is_date_col_in_schema(schema: &CustomTableSchema, col_name: &str) -> bool {
+    fn date_col_type_in_schema(schema: &CustomTableSchema, col_name: &str) -> Option<CustomColType> {
         schema
             .columns
             .iter()
             .find(|c| c.name == col_name)
-            .is_some_and(|c| {
-                matches!(
-                    unwrap_custom_col_type(&c.col_type),
-                    CustomColType::Date | CustomColType::Date32
-                )
+            .and_then(|c| match unwrap_custom_col_type(&c.col_type) {
+                CustomColType::Date => Some(CustomColType::Date),
+                CustomColType::Date32 => Some(CustomColType::Date32),
+                _ => None,
             })
+    }
+
+    fn is_date_col_in_schema(schema: &CustomTableSchema, col_name: &str) -> bool {
+        date_col_type_in_schema(schema, col_name).is_some()
+    }
+
+    fn normalize_date_cmp_digit_text(v: &JsonValue) -> Option<Option<JsonValue>> {
+        let JsonValue::String(s) = v else {
+            return Some(None);
+        };
+        let t = s.trim();
+        let is_digits_only = !t.is_empty()
+            && (t.bytes().all(|b| b.is_ascii_digit())
+                || (t.starts_with('-')
+                    && t.len() > 1
+                    && t[1..].bytes().all(|b| b.is_ascii_digit())));
+        if !is_digits_only {
+            return Some(None);
+        }
+        let b = t.as_bytes();
+        if b.len() == 8 && !t.starts_with('-') {
+            let y = ((b[0] - b'0') as i64) * 1000
+                + ((b[1] - b'0') as i64) * 100
+                + ((b[2] - b'0') as i64) * 10
+                + ((b[3] - b'0') as i64);
+            let m = ((b[4] - b'0') as u32) * 10 + ((b[5] - b'0') as u32);
+            let d = ((b[6] - b'0') as u32) * 10 + ((b[7] - b'0') as u32);
+            let max_d = days_in_month(y, m);
+            if max_d != 0 && d >= 1 && d <= max_d {
+                return Some(Some(JsonValue::String(format!("{y:04}-{m:02}-{d:02}"))));
+            }
+        }
+        None
     }
 
     fn compile_lj_bool(
@@ -98255,6 +98291,10 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                                 left: add_col(r1, &c1, k1),
                                 op: cmp,
                                 right: add_col(r2, &c2, k2),
+                                left_date_ty: date_col_type_in_schema(schemas[r1], &c1),
+                                right_date_ty: date_col_type_in_schema(schemas[r2], &c2),
+                                left_ts_name: is_timestamp_col_name(&c1),
+                                right_ts_name: is_timestamp_col_name(&c2),
                             })
                         }
                         _ => None,
@@ -98498,7 +98538,15 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         })
                     }
                 },
-                Self::CmpColCol { left, op, right } => {
+                Self::CmpColCol {
+                    left,
+                    op,
+                    right,
+                    left_date_ty,
+                    right_date_ty,
+                    left_ts_name,
+                    right_ts_name,
+                } => {
                     let read_json = |cr: VjColRef| -> Option<JsonValue> {
                         let v = if cr.rel == 0 {
                             tile.cols[cr.col].json_at(lr)
@@ -98512,15 +98560,51 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     };
                     let lv = read_json(*left)?;
                     let rv = read_json(*right)?;
-                    let ord = compare_json_total(&lv, &rv);
-                    Some(match op {
-                        VjCmpOp::Eq => ord == Ordering::Equal,
-                        VjCmpOp::Neq => ord != Ordering::Equal,
-                        VjCmpOp::Lt => ord == Ordering::Less,
-                        VjCmpOp::Le => ord != Ordering::Greater,
-                        VjCmpOp::Gt => ord == Ordering::Greater,
-                        VjCmpOp::Ge => ord != Ordering::Less,
-                    })
+                    let any_date = left_date_ty.is_some() || right_date_ty.is_some();
+                    let ord = match (&lv, &rv) {
+                        (JsonValue::String(la), JsonValue::String(rb))
+                            if same_simple_utc_ts_format_exec(la.as_bytes(), rb.as_bytes()) =>
+                        {
+                            la.as_bytes().cmp(rb.as_bytes())
+                        }
+                        (JsonValue::Int(li), JsonValue::Int(ri))
+                            if any_date
+                                && (li.unsigned_abs() < 10_000_000)
+                                    == (ri.unsigned_abs() < 10_000_000) =>
+                        {
+                            li.cmp(ri)
+                        }
+                        _ if any_date => {
+                            if let (Some(lv_opt), Some(rv_opt)) = (
+                                normalize_date_cmp_digit_text(&lv),
+                                normalize_date_cmp_digit_text(&rv),
+                            ) && let (Some(na), Some(nb)) = (
+                                temporal_operand_to_unix_ns(
+                                    lv_opt.as_ref().unwrap_or(&lv),
+                                    left_date_ty.as_ref(),
+                                    right_date_ty.as_ref(),
+                                    false,
+                                ),
+                                temporal_operand_to_unix_ns(
+                                    rv_opt.as_ref().unwrap_or(&rv),
+                                    right_date_ty.as_ref(),
+                                    left_date_ty.as_ref(),
+                                    false,
+                                ),
+                            ) {
+                                na.cmp(&nb)
+                            } else {
+                                compare_json_total(&lv, &rv)
+                            }
+                        }
+                        (JsonValue::String(la), JsonValue::String(rb))
+                            if *left_ts_name || *right_ts_name =>
+                        {
+                            cmp_bytes_maybe_ts(la.as_bytes(), rb.as_bytes(), true)
+                        }
+                        _ => compare_json_total(&lv, &rv),
+                    };
+                    Some(op.matches_ord(ord))
                 }
             }
         }
