@@ -304,7 +304,8 @@ fn trigram_target_has_case_mapping(expr: &Expr) -> bool {
 /// Returns `true` when `col` is a dotted span attribute name (`attributes.<k>`,
 /// `attrs_string.<k>`, `attrs_number.<k>`, `attrs_bool.<k>`) whose built-in column planner hints
 /// must be suppressed at apply level [`crate::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH`]
-/// and above.
+/// and above (except `project_id`, `org_id`, and `workspace_id` in `apply_col_hint`, whose
+/// segment index is built from those attributes).
 #[inline]
 fn skip_dotted_attr_col_hint(col: &str) -> bool {
     !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
@@ -790,7 +791,15 @@ fn lit_to_timestamp_ns(lit: &Literal) -> Option<u64> {
 }
 
 fn apply_col_hint(col: &str, op: BinOp, lit: &Literal, hints: &mut PushdownHints) {
-    if skip_dotted_attr_col_hint(col) {
+    if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+        && let Some(key) = crate::query::executor::extract_dotted_attr_col(col)
+    {
+        if matches!(key.as_str(), "project_id" | "org_id" | "workspace_id")
+            && let (BinOp::Eq, Literal::Str(s)) = (op, lit)
+            && !s.is_empty()
+        {
+            push_project_id(hints, s);
+        }
         return;
     }
     let bare = col.rsplit('.').next().unwrap_or(col);
@@ -2692,7 +2701,7 @@ mod tests {
                 right: Box::new(Expr::Literal(Literal::Str(tid_attr.to_hex()))),
             },
             Expr::Binary {
-                left: Box::new(Expr::Column("attrs_string.project_id".into())),
+                left: Box::new(Expr::Column("attributes.gcp.project_id".into())),
                 op: BinOp::Eq,
                 right: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
             },
@@ -2777,7 +2786,157 @@ mod tests {
                 }),
                 list: vec![Literal::Str(tid_attr.to_hex())],
             },
+            // Non-exact tenant key names, non-`=` operators, and non-string/numeric literals stay unhinted.
+            Expr::Binary {
+                left: Box::new(Expr::Column("spans.attributes.gcp.org_id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("org_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.Project_ID".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attrs_string.Org_Id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("org_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.Workspace_ID".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("ws_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.project_id".into())),
+                op: BinOp::Neq,
+                right: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.org_id".into())),
+                op: BinOp::Gt,
+                right: Box::new(Expr::Literal(Literal::Str("org_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.workspace_id".into())),
+                op: BinOp::Like,
+                right: Box::new(Expr::Literal(Literal::Str("%ws_other%".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.project_id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Int(42))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.project_id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str(String::new()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.project_id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("42".into()))),
+            },
         ];
+
+        // Exact `project_id`, `org_id`, and `workspace_id` string equality keep the tenant bloom hint.
+        let tenant_hint_exprs = [
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("attrs_string.project_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+                },
+                "proj_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("attributes.project_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+                },
+                "proj_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("spans.attributes.project_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+                },
+                "proj_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Column("attributes.project_id".into())),
+                },
+                "proj_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("attributes.org_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("org_other".into()))),
+                },
+                "org_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("spans.attrs_string.org_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("org_other".into()))),
+                },
+                "org_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("attributes.workspace_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("ws_other".into()))),
+                },
+                "ws_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("spans.attrs_string.workspace_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("ws_other".into()))),
+                },
+                "ws_other",
+            ),
+        ];
+        let assert_tenant_hints = |ctx: &str| {
+            for (i, (expr, expected)) in tenant_hint_exprs.iter().enumerate() {
+                let mut hints = PushdownHints::default();
+                extract_pushdown_hints(expr, &mut hints);
+                assert_eq!(
+                    hints.project_id.as_deref(),
+                    Some(*expected),
+                    "{ctx}: tenant_hint_exprs[{i}] must emit project_id hint: {hints:?}"
+                );
+                assert_eq!(
+                    hints.project_ids,
+                    vec![(*expected).to_string()],
+                    "{ctx}: tenant_hint_exprs[{i}] must populate project_ids: {hints:?}"
+                );
+                assert!(
+                    !segment_may_match(&zm, &hints, true),
+                    "{ctx}: tenant_hint_exprs[{i}] must prune non-matching segment"
+                );
+            }
+            let mut hit = PushdownHints::default();
+            extract_pushdown_hints(
+                &Expr::Binary {
+                    left: Box::new(Expr::Column("attributes.project_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("proj_a".into()))),
+                },
+                &mut hit,
+            );
+            assert_eq!(hit.project_id.as_deref(), Some("proj_a"));
+            assert!(segment_may_match(&zm, &hit, true));
+        };
 
         // Direct and level 3: zero built-in pruning hints emitted for any dotted attribute name.
         for (i, expr) in dotted_exprs.iter().enumerate() {
@@ -2789,6 +2948,7 @@ mod tests {
             );
             assert!(segment_may_match(&zm, &hints, true));
         }
+        assert_tenant_hints("direct");
 
         // Built-in columns remain fully prunable at level 3.
         let mut builtin_hints = PushdownHints::default();
@@ -2830,6 +2990,18 @@ mod tests {
             extract_pushdown_hints(&dotted_exprs[18], &mut h_tid);
             assert_eq!(h_tid.trace_ids_in, vec![tid_attr]);
             assert!(!segment_may_match(&zm, &h_tid, true));
+
+            let mut h_nested_proj = PushdownHints::default();
+            extract_pushdown_hints(&dotted_exprs[8], &mut h_nested_proj);
+            assert_eq!(h_nested_proj.project_id.as_deref(), Some("proj_other"));
+            assert!(!segment_may_match(&zm, &h_nested_proj, true));
+
+            let mut h_case_proj = PushdownHints::default();
+            extract_pushdown_hints(&dotted_exprs[22], &mut h_case_proj);
+            assert_eq!(h_case_proj.project_id.as_deref(), Some("proj_other"));
+            assert!(!segment_may_match(&zm, &h_case_proj, true));
+
+            assert_tenant_hints(&format!("legacy_lvl={legacy_lvl}"));
         }
 
         // Level 3 inside explicit ApplyLevelScope suppresses all three helpers again.
@@ -2843,6 +3015,7 @@ mod tests {
                     "level-3 expr[{i}] must not emit built-in hints: {hints:?}"
                 );
             }
+            assert_tenant_hints("level_3");
         }
     }
 }

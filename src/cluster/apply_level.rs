@@ -980,9 +980,11 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 /// First level at which Multi-Raft apply suppresses built-in span column planner hints
 /// (zonemap/bloom equality and range hints, trigram bloom needles, and `trace_id` IN-list
 /// pruning) for dotted attribute names (`attributes.<key>`, `attrs_string.<key>`,
-/// `attrs_number.<key>`, `attrs_bool.<key>`). Below this level (levels 1 and 2, plus unstamped
-/// Multi-Raft entries), replicated apply keeps the v1.13.2 planner hint behaviour so entries
-/// committed under earlier builds produce identical results across mixed-version replicas.
+/// `attrs_number.<key>`, `attrs_bool.<key>`), except `project_id`, `org_id`, and `workspace_id`
+/// string equality (whose segment index is built from those attributes). Below this level
+/// (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps the v1.13.2
+/// planner hint behaviour so entries committed under earlier builds produce identical results
+/// across mixed-version replicas.
 pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
 
 /// First level at which Multi-Raft apply uses a per-backup `.copy-<16 hex>.restore.tmp` staging

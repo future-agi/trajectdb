@@ -995,3 +995,94 @@ fn dotted_attr_queries_do_not_prune_by_builtin_column_hints() {
         }
     });
 }
+
+#[test]
+fn dotted_attr_tenant_keys_preserve_segment_pruning() {
+    with_uncached_db(|db| {
+        for i in 0..5u64 {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("seg_{i}"),
+                model: "gpt-4o".into(),
+                start_ns: 1_790_000_000_000_000_000 + i * 1_000_000,
+                end_ns: 1_790_000_000_000_500_000 + i * 1_000_000,
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("project_id".into(), JsonValue::String(format!("proj_{i}")));
+            sp.attributes
+                .insert("org_id".into(), JsonValue::String(format!("org_{i}")));
+            sp.attributes
+                .insert("workspace_id".into(), JsonValue::String(format!("ws_{i}")));
+            if i == 4 {
+                sp.attributes.insert(
+                    "gcp.project_id".into(),
+                    JsonValue::String("proj_nested".into()),
+                );
+                sp.attributes
+                    .insert("Project_ID".into(), JsonValue::String("proj_upper".into()));
+            }
+            db.ingest_spans(vec![sp]).unwrap();
+            db.flush().unwrap();
+        }
+
+        // Exact `project_id`, `org_id`, and `workspace_id` dotted predicates must prune flushed segments.
+        for sql in [
+            "SELECT count() FROM spans WHERE attributes.project_id = 'proj_1'",
+            "SELECT count() FROM spans WHERE attrs_string.project_id = 'proj_1'",
+            "SELECT count() FROM spans WHERE spans.attributes.project_id = 'proj_1'",
+            "SELECT count() FROM spans WHERE 'proj_1' = attributes.project_id",
+            "SELECT count() FROM spans WHERE attributes.org_id = 'org_2'",
+            "SELECT count() FROM spans WHERE attrs_string.org_id = 'org_2'",
+            "SELECT count() FROM spans WHERE spans.attrs_string.org_id = 'org_2'",
+            "SELECT count() FROM spans WHERE attributes.workspace_id = 'ws_3'",
+            "SELECT count() FROM spans WHERE attrs_string.workspace_id = 'ws_3'",
+            "SELECT count() FROM spans WHERE spans.attributes.workspace_id = 'ws_3'",
+        ] {
+            let res = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(res.rows, vec![vec![Int(1)]], "{sql}: unexpected row count");
+            assert!(
+                res.segments_pruned > 0,
+                "{sql}: expected segments_pruned > 0 across 5 flushed segments, got {}",
+                res.segments_pruned
+            );
+        }
+
+        for (sql, expected_name) in [
+            (
+                "SELECT name FROM spans WHERE attributes.project_id = 'proj_1'",
+                "seg_1",
+            ),
+            (
+                "SELECT name FROM spans WHERE attributes.org_id = 'org_2'",
+                "seg_2",
+            ),
+            (
+                "SELECT name FROM spans WHERE attributes.workspace_id = 'ws_3'",
+                "seg_3",
+            ),
+        ] {
+            let res = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(res.rows, vec![vec![string(expected_name)]], "{sql}");
+            assert!(
+                res.segments_pruned > 0,
+                "{sql}: expected segments_pruned > 0, got {}",
+                res.segments_pruned
+            );
+        }
+
+        // Nested and differently cased keys must NOT emit the tenant hint or falsely prune segment 4.
+        for sql in [
+            "SELECT count() FROM spans WHERE attributes.gcp.project_id = 'proj_nested'",
+            "SELECT count() FROM spans WHERE attributes.Project_ID = 'proj_upper'",
+        ] {
+            let res = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(res.rows, vec![vec![Int(1)]], "{sql}: must not prune segment 4");
+            assert_eq!(
+                res.segments_pruned, 0,
+                "{sql}: expected no tenant-index pruning"
+            );
+        }
+    });
+}
