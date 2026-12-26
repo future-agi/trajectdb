@@ -10265,6 +10265,7 @@ impl ColumnarStore {
             .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
                 target_rows,
                 watermark_barriers,
+                true,
                 None,
             )?
             .0)
@@ -10274,20 +10275,83 @@ impl ColumnarStore {
         &mut self,
         target_rows: usize,
         watermark_barriers: &[u64],
+        lww_read_dedup_needed: bool,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         self.compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
             target_rows,
             watermark_barriers,
+            lww_read_dedup_needed,
             None,
         )
+    }
+
+    pub(crate) fn retire_fully_deleted_local_segments(
+        &mut self,
+        is_pinned: impl Fn(u64) -> bool,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(usize, Vec<crate::model::ids::Hash256>)> {
+        let fully_deleted_ids: Vec<u64> = self
+            .segments
+            .iter()
+            .filter(|s| {
+                !s.is_cold_remote()
+                    && !is_pinned(s.zonemap.segment_id)
+                    && s.deleted_row_count() != 0
+                    && s.live_row_count() == 0
+            })
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        let mut total_compacted = 0usize;
+        let mut all_superseded = Vec::new();
+        for seg_id in fully_deleted_ids {
+            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            if let Some(idx) = self
+                .segments
+                .iter()
+                .position(|s| s.zonemap.segment_id == seg_id)
+            {
+                let (r, sup) = self.compact_tenant_partitioned_hot_indices(
+                    16_384,
+                    vec![idx],
+                    true,
+                    shutdown_cancel,
+                )?;
+                total_compacted += r.compacted;
+                all_superseded.extend(sup);
+            }
+        }
+        Ok((total_compacted, all_superseded))
     }
 
     pub(crate) fn compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
         &mut self,
         target_rows: usize,
         watermark_barriers: &[u64],
+        lww_read_dedup_needed: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+        if self.write_order() && lww_read_dedup_needed && !self.pending_cold.is_empty() {
+            eprintln!(
+                "[trajectdb] compaction (compact_tenant_partitioned): merging waits until the cold store is attached ({} pending cold segment(s))",
+                self.pending_cold.len()
+            );
+            let (compacted, superseded) =
+                self.retire_fully_deleted_local_segments(|_| false, shutdown_cancel)?;
+            return Ok((
+                HotCompactionReport {
+                    compacted,
+                    fully_reconciled: false,
+                },
+                superseded,
+            ));
+        }
         let covers_all = watermark_barriers.is_empty()
             && self.pending_cold.is_empty()
             && self.segments.iter().all(|s| !s.is_cold_remote());
@@ -14415,6 +14479,31 @@ mod tests {
         assert!(segment_may_match(&inverted, &range_hints, true));
 
         drop(seg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_raft_member_empty_dir_uses_segment_id_order_and_description() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_multi_raft_member_empty_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        assert!(
+            store.write_order(),
+            "empty folder defaults to write_order without multi_raft_member"
+        );
+        store.set_multi_raft_member(true);
+        assert!(
+            !store.write_order(),
+            "empty folder with multi_raft_member=true must use segment_id order"
+        );
+        assert_eq!(
+            store.write_order_startup_description(),
+            ("segment_id", "multi-raft shard".to_string()),
+            "write_order_startup_description must report segment_id for multi-raft shard"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

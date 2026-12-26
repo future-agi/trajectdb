@@ -160,6 +160,7 @@ fn local_vacuum_multi_segment_partial_merge_preserves_newer_unversioned_span() {
         SpanStatus::Unset,
         "old_value",
     );
+    old_sp.model = "old_model_v1".into();
     old_sp.input_tokens = 11;
     db.ingest_spans(vec![old_sp])
     .unwrap();
@@ -186,6 +187,7 @@ fn local_vacuum_multi_segment_partial_merge_preserves_newer_unversioned_span() {
         SpanStatus::Ok,
         "new_value",
     );
+    new_sp.model = "new_model_v2".into();
     new_sp.input_tokens = 777;
     db.ingest_spans(vec![new_sp])
     .unwrap();
@@ -282,6 +284,78 @@ fn local_vacuum_multi_segment_partial_merge_preserves_newer_unversioned_span() {
         "vectorized LWW sum(input_tokens) must reflect newer uncompacted segment after partial VACUUM"
     );
 
+    let assert_search_rollup_and_mv = |conn: &TrajectDb, tag: &str| {
+        // 1. Full-text search: "new" hits target_sid; "old" does NOT.
+        let new_hits = conn.search_fulltext("new", 10).expect("search new");
+        assert!(
+            new_hits.iter().any(|h| h.doc_ref.span_id == target_sid),
+            "[{tag}] fulltext search for `new` must return target_sid (hits={:?})",
+            new_hits.iter().map(|h| h.doc_ref.span_id.to_hex()).collect::<Vec<_>>()
+        );
+        let old_hits = conn.search_fulltext("old", 10).expect("search old");
+        assert!(
+            !old_hits.iter().any(|h| h.doc_ref.span_id == target_sid),
+            "[{tag}] fulltext search for `old` must not return target_sid (hits={:?})",
+            old_hits.iter().map(|h| h.doc_ref.span_id.to_hex()).collect::<Vec<_>>()
+        );
+
+        // 2. Rollup view grouped by model: sees new_model_v2 (count=1) and NOT old_model_v1.
+        let rv_name = format!("rv_check_{tag}");
+        conn.query(&format!(
+            "CREATE ROLLUP VIEW {rv_name} BUCKET 60s GROUP BY model METRICS COUNT"
+        ))
+        .expect("create rollup view");
+        let rv_res = conn
+            .query(&format!("SELECT * FROM rollup('{rv_name}')"))
+            .expect("query rollup view");
+        let model_col = rv_res
+            .columns
+            .iter()
+            .position(|c| c == "model")
+            .expect("rollup model col");
+        let count_col = rv_res
+            .columns
+            .iter()
+            .position(|c| c == "count" || c == "span_count" || c.contains("count"))
+            .expect("rollup count col");
+        let has_new_model = rv_res.rows.iter().any(|r| {
+            r.get(model_col).and_then(|v| v.as_str()) == Some("new_model_v2")
+                && r.get(count_col).and_then(|v| v.as_i64()) == Some(1)
+        });
+        let has_old_model = rv_res.rows.iter().any(|r| {
+            r.get(model_col).and_then(|v| v.as_str()) == Some("old_model_v1")
+        });
+        assert!(
+            has_new_model,
+            "[{tag}] rollup must show new_model_v2 with count=1 (rows={:?})",
+            rv_res.rows
+        );
+        assert!(
+            !has_old_model,
+            "[{tag}] rollup must not show superseded old_model_v1 (rows={:?})",
+            rv_res.rows
+        );
+
+        // 3. New materialized view on spans sees new_value / new_model_v2 / 777.
+        let mv_name = format!("mv_check_{tag}");
+        conn.query(&format!(
+            "CREATE MATERIALIZED VIEW {mv_name} AS SELECT output_text, model, input_tokens FROM spans WHERE trace_id = '{}'",
+            tid.to_hex()
+        ))
+        .expect("create materialized view");
+        let mv_res = conn
+            .query(&format!(
+                "SELECT output_text, model, input_tokens FROM {mv_name}"
+            ))
+            .expect("query materialized view");
+        assert_eq!(mv_res.rows.len(), 1, "[{tag}] MV expected 1 row, got {:?}", mv_res.rows);
+        assert_eq!(mv_res.rows[0][0].as_str(), Some("new_value"));
+        assert_eq!(mv_res.rows[0][1].as_str(), Some("new_model_v2"));
+        assert_eq!(mv_res.rows[0][2].as_i64(), Some(777));
+    };
+
+    assert_search_rollup_and_mv(&db, "after_first_vacuum");
+
     // Second VACUUM merges the rewritten older batch with segment #9: newer copy MUST win!
     db.query("VACUUM").expect("second full VACUUM");
     assert_span_value_everywhere(
@@ -292,8 +366,9 @@ fn local_vacuum_multi_segment_partial_merge_preserves_newer_unversioned_span() {
         SpanStatus::Ok,
         "after second VACUUM",
     );
+    assert_search_rollup_and_mv(&db, "after_second_vacuum");
 
-    // Reopen from disk and verify newer copy still survives!
+    // Reopen from disk and verify newer copy still survives across SQL, search, rollup, and MV!
     drop(db);
     let reopened = TrajectDb::open(local_db_cfg(&db_dir)).expect("reopen db");
     assert_span_value_everywhere(
@@ -304,6 +379,7 @@ fn local_vacuum_multi_segment_partial_merge_preserves_newer_unversioned_span() {
         SpanStatus::Ok,
         "after reopen",
     );
+    assert_search_rollup_and_mv(&reopened, "after_reopen");
 }
 
 #[test]
@@ -1415,8 +1491,10 @@ fn local_vacuum_reclaims_deletes_in_equal_max_lsn_group_preserving_order() {
     }
 
     // Part 2: Two segments in an equal-max_lsn group where the first holds an older copy of span S
-    // plus a deleted row and the second holds a newer copy of span S. After VACUUM reclaims the
-    // deleted row, zero deleted rows remain AND span S still resolves to the newer copy!
+    // plus a deleted row and the second holds a newer copy of span S. VACUUM skips reclaiming the
+    // first segment so span S still resolves to the newer copy (leaving the deleted row in place),
+    // and a subsequent `OPTIMIZE TABLE spans FINAL` removes the deleted row while preserving the
+    // newer copy.
     {
         let db_dir = tmp.0.join("part2_db");
         let segs_dir = db_dir.join("segments");
@@ -3126,6 +3204,263 @@ fn compact_tenant_partitioned_preserves_cold_and_watermark_lww_state() {
         assert_eq!(
             x_copies, 2,
             "both copies of X across the Iceberg watermark barrier must stay stored"
+        );
+    }
+}
+
+
+#[test]
+fn multi_raft_member_flag_on_empty_folder_uses_segment_id_order() {
+    let tmp = DirGuard::new("multi_raft_member_empty_folder");
+    let db_dir = tmp.0.join("db");
+    fs::create_dir_all(&db_dir).unwrap();
+
+    // Open an empty folder with `multi_raft_member = true` (same switch set by
+    // `trajectdb --cluster` shard initialization): must NOT create `raft_apply_level.state`,
+    // yet must run in segment_id order.
+    {
+        let mut cfg = local_db_cfg(&db_dir);
+        cfg.multi_raft_member = true;
+        let db = TrajectDb::open(cfg).expect("open empty db with multi_raft_member=true");
+        assert!(
+            !db_dir.join("raft_apply_level.state").exists(),
+            "opening with multi_raft_member=true must not write raft_apply_level.state"
+        );
+        drop(db);
+    }
+
+    // Seed two segments where the higher segment_id has a LOWER max_lsn (seg1 [10,20] newer_lsn,
+    // seg2 [1,5] older_lsn). Under segment_id order (`multi_raft_member=true`), seg2 wins;
+    // under standalone write_order (`multi_raft_member=false`), seg1 wins.
+    let segs_dir = db_dir.join("segments");
+    let base_ns = 1_750_900_000_000_000_000u64;
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    {
+        let mut store = ColumnarStore::open(&segs_dir).unwrap();
+        let s1 = plain_span(tid, sid, base_ns, "from_higher_lsn_seg1", SpanStatus::Ok, "");
+        let s2 = plain_span(tid, sid, base_ns + 1_000, "from_higher_id_seg2", SpanStatus::Ok, "");
+        store.flush_spans(&[s1], 10, 20).unwrap();
+        store.flush_spans(&[s2], 1, 5).unwrap();
+    }
+    fs::write(db_dir.join("lww_unreconciled"), b"1").unwrap();
+
+    // Reopen with `multi_raft_member = true` on a folder that has NO `raft_apply_level.state`:
+    // segment_id order picks seg2 ("from_higher_id_seg2").
+    {
+        let mut cfg = local_db_cfg(&db_dir);
+        cfg.multi_raft_member = true;
+        let db = TrajectDb::open(cfg).expect("open db with multi_raft_member=true");
+        assert!(!db_dir.join("raft_apply_level.state").exists());
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid.to_hex(),
+                    sid.to_hex()
+                )
+            ),
+            "from_higher_id_seg2",
+            "multi_raft_member=true must use segment_id order even without raft_apply_level.state"
+        );
+    }
+
+    // Sanity check: the exact same folder opened standalone (`multi_raft_member = false`)
+    // uses write_order and picks seg1 ("from_higher_lsn_seg1").
+    {
+        let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("open standalone db");
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid.to_hex(),
+                    sid.to_hex()
+                )
+            ),
+            "from_higher_lsn_seg1",
+            "standalone open must use write_order"
+        );
+    }
+}
+
+#[test]
+fn detached_cold_store_blocks_vacuum_and_offline_compact_preserving_newer_cold_copy() {
+    use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+
+    let build_three_file_fixture = |root: &Path| -> (PathBuf, Arc<dyn ObjectStore>, TraceId, SpanId, TraceId) {
+        let db_dir = root.join("db");
+        let segs_dir = db_dir.join("segments");
+        let cold_dir = root.join("cold_store");
+        fs::create_dir_all(&segs_dir).unwrap();
+        let cold_store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFsObjectStore::new(&cold_dir).unwrap());
+
+        let base_ns = 1_750_950_000_000_000_000u64;
+        let tid_x = TraceId::new_random();
+        let sid_x = SpanId::new_random();
+        let tid_dead = TraceId::new_random();
+
+        {
+            let mut store = ColumnarStore::open(&segs_dir).unwrap();
+            // File 1 [1,10]: old copy of X.
+            let old_x = plain_span(tid_x, sid_x, base_ns, "old_x", SpanStatus::Ok, "");
+            let _f1 = store.flush_spans(&[old_x], 1, 10).unwrap().zonemap.segment_id;
+
+            // File 2 [11,20]: new copy of X -> offloaded to cold store.
+            let new_x = plain_span(
+                tid_x,
+                sid_x,
+                base_ns + 1_000,
+                "new_x",
+                SpanStatus::Ok,
+                "",
+            );
+            let f2 = store.flush_spans(&[new_x], 11, 20).unwrap().zonemap.segment_id;
+            let f2_path = segs_dir.join(format!("seg_{f2:08}.tseg"));
+            let f2_bytes = fs::read(&f2_path).unwrap();
+            let remote_key = format!("cold/seg_{f2:08}.tseg");
+            cold_store.put(&remote_key, &f2_bytes).unwrap();
+            assert!(
+                store
+                    .mark_segment_cold(f2, remote_key, cold_store.clone())
+                    .unwrap(),
+                "file 2 must become a cold segment"
+            );
+
+            // File 3 [21,30]: small local filler segment.
+            let filler = plain_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + 2_000,
+                "filler",
+                SpanStatus::Ok,
+                "filler_val",
+            );
+            let _f3 = store.flush_spans(&[filler], 21, 30).unwrap().zonemap.segment_id;
+
+            // File 4 [31,40]: a local file whose single row we will fully delete via .tdv
+            // so we also verify 100%-deleted files can still be retired alone while live files
+            // never merge without the cold store.
+            let dead = plain_span(
+                tid_dead,
+                SpanId::new_random(),
+                base_ns + 3_000,
+                "dead_only",
+                SpanStatus::Ok,
+                "dead_val",
+            );
+            let f4 = store.flush_spans(&[dead], 31, 40).unwrap().zonemap.segment_id;
+            let f4_path = segs_dir.join(format!("seg_{f4:08}.tseg"));
+            let mut f4_seg = trajectdb::storage::columnar_seg::ColumnarSegment::open(&f4_path).unwrap();
+            f4_seg.mark_deleted_rows(&[0]).unwrap();
+        }
+        fs::write(db_dir.join("lww_unreconciled"), b"1").unwrap();
+        (db_dir, cold_store, tid_x, sid_x, tid_dead)
+    };
+
+    // Case A: VACUUM without cold store must not merge file 1 and file 3 (may only retire 100%-deleted file 4),
+    // so reopening with the cold store still shows `new_x`.
+    {
+        let tmp = DirGuard::new("detached_cold_vacuum");
+        let (db_dir, cold_store, tid_x, sid_x, _tid_dead) = build_three_file_fixture(&tmp.0);
+
+        {
+            let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("open without cold store");
+            assert!(fs::read_to_string(db_dir.join("segments/MANIFEST")).unwrap().contains("cold_seg="));
+            db.query("VACUUM").expect("VACUUM without cold store");
+            let local_tsegs: usize = fs::read_dir(db_dir.join("segments"))
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .ok()
+                        .and_then(|d| {
+                            d.path()
+                                .extension()
+                                .and_then(|x| x.to_str())
+                                .map(|s| s == "tseg")
+                        })
+                        .unwrap_or(false)
+                })
+                .count();
+            assert_eq!(
+                local_tsegs, 2,
+                "VACUUM without cold store must leave live files 1 and 3 unmerged (retiring only 100%-deleted file 4)"
+            );
+        }
+
+        let mut cfg_with_cold = local_db_cfg(&db_dir);
+        cfg_with_cold.cold_store = Some(cold_store);
+        let db = TrajectDb::open(cfg_with_cold).expect("reopen with cold store");
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid_x.to_hex(),
+                    sid_x.to_hex()
+                )
+            ),
+            "new_x",
+            "reopening with cold store after detached VACUUM must show newer cold copy new_x"
+        );
+    }
+
+    // Case B: Offline `trajectdb compact --tenant-partition` path (no cold store configured)
+    // must likewise not merge file 1 and file 3, so reopening with cold store still shows `new_x`.
+    {
+        let tmp = DirGuard::new("detached_cold_offline_compact");
+        let (db_dir, cold_store, tid_x, sid_x, _tid_dead) = build_three_file_fixture(&tmp.0);
+
+        {
+            let mut offline_cfg = DbConfig::new(&db_dir);
+            offline_cfg.disable_inmem_secondary_indexes = true;
+            offline_cfg.max_mmap_segments = 0;
+            offline_cfg.enable_query_cache = false;
+            let db = TrajectDb::open(offline_cfg).expect("open offline compact without cold store");
+            assert!(fs::read_to_string(db_dir.join("segments/MANIFEST")).unwrap().contains("cold_seg="));
+            let (segs_in, _ssts_in) = db
+                .compact_tenant_partitioned(262_144)
+                .expect("offline compact_tenant_partitioned without cold store");
+            assert_eq!(
+                segs_in, 1,
+                "offline compact without cold store must retire only the 100%-deleted file and merge zero live files"
+            );
+            let local_tsegs: usize = fs::read_dir(db_dir.join("segments"))
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .ok()
+                        .and_then(|d| {
+                            d.path()
+                                .extension()
+                                .and_then(|x| x.to_str())
+                                .map(|s| s == "tseg")
+                        })
+                        .unwrap_or(false)
+                })
+                .count();
+            assert_eq!(
+                local_tsegs, 2,
+                "offline compact without cold store must leave live files 1 and 3 unmerged"
+            );
+        }
+
+        let mut cfg_with_cold = local_db_cfg(&db_dir);
+        cfg_with_cold.cold_store = Some(cold_store);
+        let db = TrajectDb::open(cfg_with_cold).expect("reopen with cold store");
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid_x.to_hex(),
+                    sid_x.to_hex()
+                )
+            ),
+            "new_x",
+            "reopening with cold store after detached offline compact must show newer cold copy new_x"
         );
     }
 }

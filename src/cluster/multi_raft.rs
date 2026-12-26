@@ -89799,8 +89799,9 @@ mod routed_replication_tests {
     }
 
     /// Guard test: write-order ranking stays disabled on Raft cluster replicas across apply levels
-    /// 1, 2, and 3 (both live and after restart), so `VACUUM` + `INSERT INTO t SELECT ... FROM spans`
-    /// reproduces exact legacy segment-ID order deterministically across all replicas.
+    /// 1, 2, and 3 (both live and after restart), so `VACUUM`, `ALTER TABLE ... UPDATE`, and
+    /// `CREATE MATERIALIZED VIEW` reproduce exact legacy segment-ID order deterministically across
+    /// all replicas.
     #[test]
     fn cluster_write_order_disabled_across_apply_levels_1_2_and_3() -> Result<()> {
         use crate::storage::fst_index::{

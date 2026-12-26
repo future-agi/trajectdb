@@ -977,24 +977,27 @@ fn test_th13530_pending_only_lww_delete_survives_compaction_cold_attach_and_reco
         db.ingest_spans(vec![plain_span("local_filler_2")]).unwrap();
         db.flush().unwrap();
 
+        // Standalone server (write_order = true) with dedup on and a detached cold segment
+        // must not merge live local segments until the cold store is attached.
         let (sc1, _) = db.compact().unwrap();
-        assert!(sc1 >= 2, "local segments must be compacted");
+        assert_eq!(sc1, 0, "standalone compaction must wait until cold store is attached");
         assert!(
             unreconciled_marker(&dir).exists(),
             "compaction while cold segment is pending MUST keep dedup ON"
         );
-        let _ = db.compact_tenant_partitioned(16_384).unwrap();
+        let (tp_segs, _) = db.compact_tenant_partitioned(16_384).unwrap();
+        assert_eq!(tp_segs, 0, "tenant compaction must wait until cold store is attached");
         assert!(unreconciled_marker(&dir).exists());
         let _ = db.vacuum().unwrap();
         assert!(unreconciled_marker(&dir).exists());
 
-        // Verify the winning tombstones are STILL physically retained in the local segment!
+        // Verify the winning tombstones are STILL physically retained across the local segments!
         let local_segs = manifest_local_segments(&dir);
-        assert_eq!(local_segs.len(), 1);
-        let seg_spans = ColumnarSegment::open(&local_segs[0])
-            .unwrap()
-            .read_all_spans()
-            .unwrap();
+        assert_eq!(local_segs.len(), 3);
+        let seg_spans: Vec<_> = local_segs
+            .iter()
+            .flat_map(|p| ColumnarSegment::open(p).unwrap().read_all_spans().unwrap())
+            .collect();
         assert!(
             seg_spans
                 .iter()
@@ -1575,15 +1578,24 @@ fn test_th13530_cow_branch_pinned_compaction_retains_tombstones_while_cold_pendi
         db.ingest_spans(vec![plain_span("unpinned_filler")]).unwrap();
         db.flush().unwrap();
 
+        // Standalone server (write_order = true) with dedup on and a detached cold segment
+        // must not merge live local segments until the cold store is attached.
         let (sc, _) = db.compact().unwrap();
-        assert!(sc >= 2, "unpinned compaction must merge unpinned segments");
-        let _ = db.compact_tenant_partitioned(16_384).unwrap();
+        assert_eq!(sc, 0, "standalone compaction must wait until cold store is attached");
+        let (tp, _) = db.compact_tenant_partitioned(16_384).unwrap();
+        assert_eq!(tp, 0, "unpinned tenant compaction must wait until cold store is attached");
         assert!(unreconciled_marker(&dir).exists());
 
         db.attach_cold_object_store(store.clone()).unwrap();
+        // Once the cold store is attached, unpinned compaction merges the unpinned local
+        // segments while retaining tombstones so `cold_only_k` never resurrects.
+        let (sc_after, _) = db.compact().unwrap();
+        assert!(sc_after >= 2, "unpinned compaction after cold attach must merge unpinned segments");
+        let _ = db.compact_tenant_partitioned(16_384).unwrap();
+        assert!(unreconciled_marker(&dir).exists());
         assert!(
             names_for_trace(&db, tid).is_empty(),
-            "unpinned compaction while cold is pending MUST retain tombstones so cold_only_k never resurrects!"
+            "unpinned compaction MUST retain tombstones so cold_only_k never resurrects!"
         );
         assert_eq!(count_where(&db, ""), 3, "cold_surv + pinned_branch_span + unpinned_filler");
     }

@@ -139,6 +139,27 @@ impl ColumnarStore {
                 })
                 .collect();
             (active_batches, merging, reclaim)
+        } else if lww_read_dedup_needed && !self.pending_cold.is_empty() {
+            eprintln!(
+                "[trajectdb] compaction (hot_merge): merging waits until the cold store is attached ({} pending cold segment(s))",
+                self.pending_cold.len()
+            );
+            let active_batches: Vec<Vec<usize>> = Vec::new();
+            let merging: HashSet<usize> = HashSet::new();
+            let reclaim: Vec<usize> = self
+                .segments
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, s)| {
+                    (reclaim_deletes
+                        && !s.is_cold_remote()
+                        && s.deleted_row_count() != 0
+                        && s.live_row_count() == 0
+                        && !pinned(s.zonemap.segment_id))
+                    .then_some(idx)
+                })
+                .collect();
+            (active_batches, merging, reclaim)
         } else {
             let (all_sorted, runs, run_issues) = write_order_runs(
                 &self.segments,

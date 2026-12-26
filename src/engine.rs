@@ -9472,6 +9472,7 @@ impl TrajectDb {
                     let (
                         snapshot,
                         has_pending_cold,
+                        lww_read_dedup_needed,
                         seg_dir,
                         kr,
                         merkle_handle,
@@ -9484,6 +9485,7 @@ impl TrajectDb {
                         (
                             guard.columnar.snapshot_segments(),
                             guard.columnar.has_pending_cold(),
+                            guard.lww_read_dedup_needed.load(Ordering::Acquire),
                             guard.columnar.dir().to_path_buf(),
                             guard.columnar.key_ring_clone(),
                             guard.merkle.read_handle(),
@@ -9493,19 +9495,25 @@ impl TrajectDb {
                     };
                     // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
                     // MUST ALWAYS retain winning LWW tombstones (`[T0-2]`).
-                    let _ = has_pending_cold;
                     let barriers = weak_iceberg
                         .upgrade()
                         .map(|s| TrajectDb::iceberg_watermark_barriers_for(&s))
                         .unwrap_or_default();
                     let total_segs = usize::MAX;
-                    let selected = select_mixed_segments_for_cycle_with_pin_check_and_barriers(
-                        &snapshot,
-                        &pass_cfg,
-                        |sid| branches_strong.is_segment_pinned(sid),
-                        &barriers,
-                        write_order,
-                    );
+                    let selected = if write_order && lww_read_dedup_needed && has_pending_cold {
+                        eprintln!(
+                            "[trajectdb] compaction (auto_tenant_compactor): merging waits until the cold store is attached"
+                        );
+                        Vec::new()
+                    } else {
+                        select_mixed_segments_for_cycle_with_pin_check_and_barriers(
+                            &snapshot,
+                            &pass_cfg,
+                            |sid| branches_strong.is_segment_pinned(sid),
+                            &barriers,
+                            write_order,
+                        )
+                    };
                     let mixed_detected = selected.len();
                     let mut segments_repacked = 0usize;
                     let mut output_segments_created = 0usize;
@@ -37807,10 +37815,15 @@ impl TrajectDb {
             .collect();
         let barriers = self.active_iceberg_watermark_barriers();
         let no_pinned_before = self.branches.pinned_segment_refcounts().is_empty();
+        let lww_dedup = db.lww_read_dedup_needed.load(Ordering::Acquire);
         let (segs_compacted, fully_reconciled, superseded_refs) = if no_pinned_before {
             let (report, superseded_refs) = db
                 .columnar
-                .compact_tenant_partitioned_with_reclaim_and_barriers(target_rows, &barriers)?;
+                .compact_tenant_partitioned_with_reclaim_and_barriers(
+                    target_rows,
+                    &barriers,
+                    lww_dedup,
+                )?;
             (report.compacted, report.fully_reconciled, superseded_refs)
         } else {
             let merkle_handle = db.merkle.read_handle();
@@ -37821,6 +37834,7 @@ impl TrajectDb {
                     target_rows,
                     |seg_id| self.branches.is_segment_pinned(seg_id),
                     &barriers,
+                    lww_dedup,
                 )?;
             (compacted, false, superseded_refs)
         };
@@ -37943,6 +37957,7 @@ impl TrajectDb {
             .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
                 LWW_FULL_RECONCILE_TARGET_ROWS,
                 &barriers,
+                true,
                 Some(&self.shutdown_cancel),
             )?;
         if !superseded_refs.is_empty()

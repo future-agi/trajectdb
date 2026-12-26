@@ -3329,8 +3329,9 @@ pub fn is_mixed_tenant_segment(seg: &ColumnarSegment) -> bool {
     }
 }
 
-/// Select up to `config.max_segments_per_cycle` local mixed-tenant segments ordered by
-/// `segment_id ASC` for monotonic LWW compaction; returns empty if fewer than `min_mixed_segments`.
+/// Select up to `config.max_segments_per_cycle` local mixed-tenant segments in write order
+/// (`(max_lsn, segment_id) ASC`) for monotonic LWW compaction; returns empty if fewer than
+/// `min_mixed_segments`.
 pub fn select_mixed_segments_for_cycle(
     segments: &[Arc<ColumnarSegment>],
     config: &AutoTenantCompactorConfig,
@@ -3387,15 +3388,8 @@ where
         for (_, mut mixed) in by_bucket {
             if mixed.len() >= min_req {
                 mixed.sort_by_key(|s| s.zonemap.segment_id);
-                for chunk in mixed.chunks(max_per_cycle) {
-                    if chunk.len() >= min_req
-                        && discover_tenant_repack_work(chunk, config)
-                            .map(|w| w.is_some())
-                            .unwrap_or(true)
-                    {
-                        return chunk.to_vec();
-                    }
-                }
+                mixed.truncate(max_per_cycle);
+                return mixed;
             }
         }
         return Vec::new();
@@ -3500,6 +3494,12 @@ where
     let snapshot = columnar.snapshot_segments();
     let total_segments_before = snapshot.len();
     let has_pending_cold = columnar.has_pending_cold();
+    if write_order && has_pending_cold {
+        eprintln!(
+            "[trajectdb] compaction (compact_local_unpinned): merging waits until the cold store is attached"
+        );
+        return Ok(0);
+    }
     let mut batches: Vec<Vec<usize>> = Vec::new();
     if !write_order {
         let mut by_bucket: std::collections::BTreeMap<usize, Vec<usize>> =
@@ -3743,6 +3743,7 @@ where
         target_rows,
         is_pinned,
         &[],
+        true,
     )?
     .0)
 }
@@ -3753,6 +3754,7 @@ pub(crate) fn compact_local_tenant_partitioned_unpinned_with_reclaim_and_barrier
     target_rows: usize,
     is_pinned: F,
     watermark_barriers: &[u64],
+    lww_read_dedup_needed: bool,
 ) -> Result<(usize, Vec<crate::model::ids::Hash256>)>
 where
     F: Fn(u64) -> bool,
@@ -3761,7 +3763,14 @@ where
     // Detached pending cold segments may hold older versions of keys tombstoned locally;
     // inflate `total_segs` so `build_tenant_repack_offlock` keeps `retain_tombstones == true`.
     let write_order = columnar.write_order();
-    let total_segs = snapshot.len() + usize::from(columnar.has_pending_cold());
+    let has_pending_cold = columnar.has_pending_cold();
+    if write_order && lww_read_dedup_needed && has_pending_cold {
+        eprintln!(
+            "[trajectdb] compaction (compact_local_unpinned_tenant): merging waits until the cold store is attached"
+        );
+        return columnar.retire_fully_deleted_local_segments(is_pinned, None);
+    }
+    let total_segs = snapshot.len() + usize::from(has_pending_cold);
     let mut runs: Vec<Vec<Arc<ColumnarSegment>>> = Vec::new();
     if !write_order {
         let mut by_bucket: std::collections::BTreeMap<usize, Vec<Arc<ColumnarSegment>>> =
@@ -4562,16 +4571,24 @@ pub fn run_auto_compaction_pass_on_stores(
 
     let snapshot = columnar.snapshot_segments();
     let write_order = columnar.write_order();
+    let has_pending_cold = columnar.has_pending_cold();
     // Detached pending cold segments may hold older versions of keys tombstoned locally;
     // inflate `total_segs` so `build_tenant_repack_offlock` keeps `retain_tombstones == true`.
-    let total_segs = snapshot.len() + usize::from(columnar.has_pending_cold());
-    let selected = select_mixed_segments_for_cycle_with_pin_check_and_barriers(
-        &snapshot,
-        config,
-        |_| false,
-        &[],
-        write_order,
-    );
+    let total_segs = snapshot.len() + usize::from(has_pending_cold);
+    let selected = if write_order && has_pending_cold {
+        eprintln!(
+            "[trajectdb] compaction (auto_tenant_compactor): merging waits until the cold store is attached"
+        );
+        Vec::new()
+    } else {
+        select_mixed_segments_for_cycle_with_pin_check_and_barriers(
+            &snapshot,
+            config,
+            |_| false,
+            &[],
+            write_order,
+        )
+    };
     let mixed_detected = selected.len();
 
     let mut segments_repacked = 0usize;
@@ -6157,6 +6174,137 @@ mod tests {
             total_rows,
             (num_files * rows_per_file) as u64,
             "all rows must be preserved across auto tenant compaction passes"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_tenant_compactor_legacy_order_returns_first_16_without_advancing() {
+        let nonce = SpanId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("trajectdb_legacy_first16_{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        let mut first_16_ids = Vec::with_capacity(16);
+        let mut tail_4_ids = Vec::with_capacity(4);
+
+        // 16 mixed segments with unique disjoint tenants per segment and total live rows
+        // (16 * 1,030 = 16,480) > target_rows (16,384), so the first 16 have NO repack work.
+        let mut global_seq = 1u64;
+        for file_idx in 0..16usize {
+            let mut spans = Vec::with_capacity(1_030);
+            for r in 0..1_030usize {
+                let tenant = if r < 515 {
+                    format!("nowork_f{file_idx}_a")
+                } else {
+                    format!("nowork_f{file_idx}_b")
+                };
+                let mut tb = [0u8; 16];
+                tb[0..8].copy_from_slice(&(file_idx as u64).to_be_bytes());
+                tb[8..16].copy_from_slice(&(r as u64).to_be_bytes());
+                let mut sb = [0u8; 8];
+                sb.copy_from_slice(&global_seq.to_be_bytes());
+                global_seq += 1;
+                let mut attrs = std::collections::BTreeMap::new();
+                attrs.insert("project_id".to_string(), crate::codec::json::JsonValue::String(tenant));
+                spans.push(Span {
+                    trace_id: TraceId(tb),
+                    span_id: SpanId(sb),
+                    name: "s".into(),
+                    start_ns: base_ns + global_seq * 10,
+                    end_ns: base_ns + global_seq * 10 + 5,
+                    attributes: attrs,
+                    ..Span::default()
+                });
+            }
+            let min_lsn = (file_idx as u64) * 10 + 1;
+            let max_lsn = min_lsn + 9;
+            let id = store.flush_spans(&spans, min_lsn, max_lsn).unwrap().zonemap.segment_id;
+            first_16_ids.push(id);
+        }
+
+        // 4 mixed segments behind them that DO have fragmented-tenant work.
+        for file_idx in 16..20usize {
+            let mut spans = Vec::with_capacity(2);
+            for tenant in ["work_shared_a", "work_shared_b"] {
+                let mut tb = [0u8; 16];
+                tb[0..8].copy_from_slice(&(file_idx as u64).to_be_bytes());
+                tb[8..16].copy_from_slice(&global_seq.to_be_bytes());
+                let mut sb = [0u8; 8];
+                sb.copy_from_slice(&global_seq.to_be_bytes());
+                global_seq += 1;
+                let mut attrs = std::collections::BTreeMap::new();
+                attrs.insert(
+                    "project_id".to_string(),
+                    crate::codec::json::JsonValue::String(tenant.to_string()),
+                );
+                spans.push(Span {
+                    trace_id: TraceId(tb),
+                    span_id: SpanId(sb),
+                    name: "s".into(),
+                    start_ns: base_ns + global_seq * 10,
+                    end_ns: base_ns + global_seq * 10 + 5,
+                    attributes: attrs,
+                    ..Span::default()
+                });
+            }
+            let min_lsn = (file_idx as u64) * 10 + 1;
+            let max_lsn = min_lsn + 9;
+            let id = store.flush_spans(&spans, min_lsn, max_lsn).unwrap().zonemap.segment_id;
+            tail_4_ids.push(id);
+        }
+
+        let cfg = AutoTenantCompactorConfig {
+            enabled: true,
+            min_mixed_segments: 2,
+            max_segments_per_cycle: 16,
+            tenant_split_threshold_rows: 16_384,
+            ..AutoTenantCompactorConfig::default()
+        };
+        let snapshot = store.snapshot_segments();
+        assert_eq!(snapshot.len(), 20);
+        assert!(
+            discover_tenant_repack_work(&snapshot[..16], &cfg)
+                .unwrap()
+                .is_none(),
+            "precondition: first 16 mixed files must have no repack work"
+        );
+        assert!(
+            discover_tenant_repack_work(&snapshot[16..], &cfg)
+                .unwrap()
+                .is_some(),
+            "precondition: trailing mixed files must have repack work"
+        );
+
+        let legacy_selected = select_mixed_segments_for_cycle_with_pin_check_and_barriers(
+            &snapshot,
+            &cfg,
+            |_| false,
+            &[],
+            false,
+        );
+        let legacy_ids: Vec<u64> = legacy_selected
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        assert_eq!(
+            legacy_ids, first_16_ids,
+            "write_order=false must return exactly the first 16 mixed files without advancing"
+        );
+
+        let wo_selected = select_mixed_segments_for_cycle_with_pin_check_and_barriers(
+            &snapshot,
+            &cfg,
+            |_| false,
+            &[],
+            true,
+        );
+        let wo_ids: Vec<u64> = wo_selected.iter().map(|s| s.zonemap.segment_id).collect();
+        assert_eq!(
+            wo_ids, tail_4_ids,
+            "write_order=true must skip the no-work first 16 and pick the trailing work window"
         );
 
         let _ = fs::remove_dir_all(&dir);
