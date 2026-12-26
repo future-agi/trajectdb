@@ -16735,14 +16735,21 @@ impl ShardRaftGroup {
                         verified.resolved_role.as_deref(),
                     );
                 }
-                if self.leader_ready_for_catalog_check()?
-                    && let Err(err) = crate::server::routes::precheck_rest_write_objects(
+                if crate::server::routes::is_edge_push_or_dictionary_rows(&auth_req)
+                    && self.leader_ready_for_catalog_check()?
+                {
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                    if let Err(err) = crate::server::routes::precheck_rest_write_objects(
                         &self.db,
                         &auth_req,
                         &verified,
-                    )
-                {
-                    rest_object_refusal = Some(err);
+                    ) {
+                        rest_object_refusal = Some(err);
+                    }
+                    if auth_req.path == "/api/v1/edge/sync" {
+                        pre_check_apply_level.get_or_insert(effective_level);
+                    }
                 }
                 if method == "POST"
                     && path == "/api/v1/annotations"
@@ -16819,7 +16826,7 @@ impl ShardRaftGroup {
                         &verified,
                         resolve_blobs,
                     )?;
-                    pre_check_apply_level = Some(edge_level);
+                    pre_check_apply_level.get_or_insert(edge_level);
                 }
                 crate::server::routes::pre_check_replicated_memory_write_sizes(
                     &self.db,
@@ -17854,6 +17861,15 @@ impl ShardRaftGroup {
                 }
             }
             if let Some(refusal) = rest_object_refusal.take() {
+                if let Some(checked_level) = pre_check_apply_level
+                    && checked_level != stamp_level
+                {
+                    *apply_level_changed = true;
+                    return Err(DbError::ResourceExhausted(format!(
+                        "shard {} apply level changed from {checked_level} to {stamp_level} during proposal; retry write",
+                        self.shard_id
+                    )));
+                }
                 return Err(refusal);
             }
             self.normalize_dataset_http_command(&mut cmd, &rt)?;
@@ -60968,19 +60984,23 @@ mod tests {
         ([db1, db2, db3], [g1, g2, g3])
     }
 
-    /// Edge-sync push component grants (`chunks`, `spans`, `memories`) and dictionary row target /
+    /// Edge-sync push component grants (`chunks`, `spans`, `memories`), plain span write alias
+    /// grants (`/api/v1/spans`, `/api/v1/spans/batch`, `/v1/traces`), and dictionary row target /
     /// write-scope checks run on the leader before appending to the Raft log across apply levels
-    /// 1, 2, and 3. Refused requests match the route handler status and message, leave `log_len`
-    /// unchanged, leave all three replicas unhalted, and let subsequent writes replicate to all
-    /// three servers.
+    /// 1, 2, and 3. Refused requests returned by `/raft/group/0/propose` match the direct route
+    /// handler status and HTTP body strictly, preserve handler check ordering across apply levels,
+    /// leave `log_len` unchanged, leave all three replicas unhalted, and let subsequent writes
+    /// replicate to all three servers.
     #[test]
     fn rest_object_precheck_refuses_edge_push_and_dictionary_writes_before_log_across_levels() {
+        use crate::cluster::apply_level::ApplyLevelScope;
         use crate::server::routes::handle_request;
 
         let admin_token = "rest-obj-admin-secret".to_string();
         let dev_token = "k_dev".to_string();
         let scores_token = "k_scores".to_string();
         let star_no_tos_token = "k_star_no_tos".to_string();
+        let star_no_tos_no_mem_token = "k_star_no_tos_no_mem".to_string();
 
         let make_post = |path: &str, token: &str, body: &str| {
             let mut headers = BTreeMap::new();
@@ -60996,6 +61016,18 @@ mod tests {
                 principal: None,
             }
         };
+        let make_propose_http = |cmd: &MultiRaftCmd| {
+            let mut obj = BTreeMap::new();
+            obj.insert("cmd".to_string(), cmd.to_json());
+            obj.insert("timeout_ms".to_string(), JsonValue::Int(500));
+            HttpRequest {
+                method: "POST".into(),
+                path: "/raft/group/0/propose".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: JsonValue::Object(obj).to_canonical_string().into_bytes(),
+            }
+        };
         let make_direct = |path: &str, token: &str, body: &str| {
             let mut headers = HashMap::new();
             headers.insert("authorization".to_string(), format!("Bearer {token}"));
@@ -61007,13 +61039,6 @@ mod tests {
                 body: body.as_bytes().to_vec(),
             }
         };
-        let extract_error_msg = |resp: &HttpResponse| -> String {
-            let s = String::from_utf8_lossy(&resp.body);
-            json::parse(&s)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
-                .unwrap_or_else(|| s.into_owned())
-        };
 
         let setup_sqls = [
             "CREATE DICTIONARY d (k String, v String DEFAULT '') PRIMARY KEY k LAYOUT(HASHED())",
@@ -61024,6 +61049,10 @@ mod tests {
             "CREATE ROLE star_no_tos API_KEY 'k_star_no_tos'",
             "GRANT WRITE ON * TO star_no_tos",
             "REVOKE WRITE ON tracer_observation_span FROM star_no_tos",
+            "CREATE ROLE star_no_tos_no_mem API_KEY 'k_star_no_tos_no_mem'",
+            "GRANT WRITE ON * TO star_no_tos_no_mem",
+            "REVOKE WRITE ON tracer_observation_span FROM star_no_tos_no_mem",
+            "REVOKE WRITE ON memories FROM star_no_tos_no_mem",
         ];
 
         for level in [1u32, 2, 3] {
@@ -61036,6 +61065,8 @@ mod tests {
 
             let ([db1, db2, db3], [g1, g2, g3]) =
                 open_three_replica_group_at_level(&dir, level, &admin_token);
+            let mgr1 = MultiRaftManager::new(1, dir.join("n1"), "127.0.0.1:19961");
+            mgr1.add_shard_group(g1.clone()).unwrap();
             for sql in setup_sqls {
                 g1.propose_cmd_local(
                     MultiRaftCmd::ExecuteDdl {
@@ -61055,14 +61086,21 @@ mod tests {
 
             let tid = TraceId::new_random().to_hex();
             let sid = SpanId::new_random().to_hex();
-            let span_push = format!(
-                r#"{{"mode":"push","spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"s1"}}]}}"#
+            let span_obj = format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"s1"}}"#);
+            let span_batch = format!("[{span_obj}]");
+            let otlp_trace = format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid}","spanId":"{sid}","name":"s1","startTimeUnixNano":1,"endTimeUnixNano":2}}]}}]}}]}}"#
             );
+            let span_push = format!(r#"{{"mode":"push","spans":[{span_obj}]}}"#);
             let chunk_push = r#"{"mode":"push","chunks":[{"hash":"0000000000000000000000000000000000000000000000000000000000000000","data_b64":"AA=="}]}"#;
             let mem_push = r#"{"mode":"push","memories":[{"memory_id":"m1","user_id":"u1","content":"note"}]}"#;
             let empty_spans_push = r#"{"mode":"push","spans":[]}"#;
+            let empty_spans_and_mem_push = r#"{"mode":"push","spans":[],"memories":[{"memory_id":"m_ord_1","user_id":"u1","content":"note"}]}"#;
+            let spans_and_mem_push = format!(
+                r#"{{"mode":"push","spans":[{span_obj}],"memories":[{{"memory_id":"m_ord_2","user_id":"u1","content":"note"}}]}}"#
+            );
 
-            let cases: [(&str, &str, &str, &str, u16); 7] = [
+            let cases: [(&str, &str, &str, &str, u16); 12] = [
                 // Edge push memories without memories grant -> 403
                 ("edge_push_memories_no_grant", "/api/v1/edge/sync", &dev_token, mem_push, 403),
                 // Unknown dictionary -> 404
@@ -61084,13 +61122,7 @@ mod tests {
                 // Edge push chunks without grant on blobs -> 403
                 ("chunks_no_blobs_grant", "/api/v1/edge/sync", &dev_token, chunk_push, 403),
                 // Edge push spans with WRITE only on scores -> 403
-                (
-                    "spans_scores_only",
-                    "/api/v1/edge/sync",
-                    &scores_token,
-                    &span_push,
-                    403,
-                ),
+                ("spans_scores_only", "/api/v1/edge/sync", &scores_token, &span_push, 403),
                 // Edge push spans after GRANT WRITE ON * + REVOKE WRITE ON tracer_observation_span -> 403
                 (
                     "spans_revoked_alias",
@@ -61099,7 +61131,7 @@ mod tests {
                     &span_push,
                     403,
                 ),
-                // Edge push empty spans array without spans grant -> 403 (matches handler check_span_write_rls_scope)
+                // Edge push empty spans array without spans grant -> 403
                 (
                     "spans_empty_array_scores_only",
                     "/api/v1/edge/sync",
@@ -61107,38 +61139,96 @@ mod tests {
                     empty_spans_push,
                     403,
                 ),
+                // Plain span routes with GRANT WRITE ON * + REVOKE WRITE ON tracer_observation_span -> 403 before log
+                ("plain_spans_revoked_alias", "/api/v1/spans", &star_no_tos_token, &span_obj, 403),
+                (
+                    "plain_spans_batch_revoked_alias",
+                    "/api/v1/spans/batch",
+                    &star_no_tos_token,
+                    &span_batch,
+                    403,
+                ),
+                (
+                    "plain_otlp_traces_revoked_alias",
+                    "/v1/traces",
+                    &star_no_tos_token,
+                    &otlp_trace,
+                    403,
+                ),
+                // Edge push failing both memories and span scope: level 1 reports spans, levels 2-3 report memories
+                (
+                    "edge_push_empty_spans_and_memories_order",
+                    "/api/v1/edge/sync",
+                    &scores_token,
+                    empty_spans_and_mem_push,
+                    403,
+                ),
+                (
+                    "edge_push_revoked_alias_spans_and_memories_order",
+                    "/api/v1/edge/sync",
+                    &star_no_tos_no_mem_token,
+                    &spans_and_mem_push,
+                    403,
+                ),
             ];
 
             for (idx, (label, path, token, body, expected_status)) in cases.iter().enumerate() {
-                let direct_resp = handle_request(&plain, &make_direct(path, token, body));
+                let direct_resp = {
+                    let _scope = ApplyLevelScope::enter(level);
+                    handle_request(&plain, &make_direct(path, token, body))
+                };
                 assert_eq!(
                     direct_resp.status, *expected_status,
                     "level {level} {label}: direct handler status mismatch: {}",
                     String::from_utf8_lossy(&direct_resp.body)
                 );
-                let expected_msg = extract_error_msg(&direct_resp);
 
                 let log_len_before = g1.status().unwrap().log_len;
-                let err = match g1.propose_cmd_local(make_post(path, token, body), None) {
-                    Err(e) => e,
-                    Ok(ok) => panic!(
-                        "level {level} {label}: must be refused before propose, got {ok:?}"
-                    ),
-                };
+                let cmd = make_post(path, token, body);
+                let propose_resp =
+                    MultiRaftTransport::dispatch_http_request(&mgr1, &make_propose_http(&cmd));
                 assert_eq!(
-                    err.http_status(),
-                    *expected_status,
-                    "level {level} {label}: expected HTTP {expected_status}, got {err:?}"
+                    propose_resp.status, *expected_status,
+                    "level {level} {label}: /raft/group/0/propose status mismatch: {}",
+                    String::from_utf8_lossy(&propose_resp.body)
                 );
-                let err_text = err.to_string();
-                let matches_exact = err_text == expected_msg
-                    || err_text
-                        .strip_prefix("Permission denied: ")
-                        .is_some_and(|detail| detail == expected_msg);
-                assert!(
-                    matches_exact,
-                    "level {level} {label}: leader refusal text {err_text:?} did not match handler text {expected_msg:?}"
-                );
+                let propose_body = String::from_utf8_lossy(&propose_resp.body);
+                let direct_body = String::from_utf8_lossy(&direct_resp.body);
+                if *expected_status == 404 {
+                    let parsed = parse_json_bytes(&propose_resp.body).unwrap();
+                    assert_eq!(
+                        parsed.get("error_class").and_then(|v| v.as_str()),
+                        Some(PROPOSE_DEFINITE_ERROR_CLASS),
+                        "level {level} {label}: 404 propose reply must carry definite error_class: {propose_body}"
+                    );
+                    let inner = parsed
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .expect("404 propose reply must carry error text");
+                    let forwarded = format!(
+                        r#"{{"error":{}}}"#,
+                        JsonValue::String(DbError::NotFound(inner.to_string()).to_string())
+                            .to_canonical_string()
+                    );
+                    assert_eq!(
+                        forwarded, direct_body,
+                        "level {level} {label}: forwarded 404 body must match direct handler body"
+                    );
+                } else {
+                    assert_eq!(
+                        propose_body, direct_body,
+                        "level {level} {label}: /raft/group/0/propose body must match direct handler body"
+                    );
+                }
+                if *label == "edge_push_empty_spans_and_memories_order"
+                    || *label == "edge_push_revoked_alias_spans_and_memories_order"
+                {
+                    let expected_table = if level == 1 { "'spans'" } else { "'memories'" };
+                    assert!(
+                        propose_body.contains(expected_table),
+                        "level {level} {label}: expected refusal to name {expected_table}, got {propose_body}"
+                    );
+                }
                 assert_eq!(
                     g1.status().unwrap().log_len,
                     log_len_before,
@@ -61199,6 +61289,7 @@ mod tests {
                 "level {level}: malformed edge-sync body must fall through precheck"
             );
 
+            drop(mgr1);
             drop(g1);
             drop(g2);
             drop(g3);
@@ -61208,6 +61299,447 @@ mod tests {
             drop(plain);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Requests with an earlier client error (`400`) keep their first answer instead of being
+    /// masked by a later `404` or `403` pre-check (empty body for an unknown dictionary -> 400,
+    /// wrong chunk hash together with unauthorized spans -> 400, client-supplied `derived_chunks`
+    /// with unauthorized spans at levels 2-3 -> 400), and followers stay unhalted across levels
+    /// 1, 2, and 3. Superusers return before parsing the edge-sync body while still pre-checking
+    /// unknown dictionaries with valid bodies.
+    #[test]
+    fn rest_object_precheck_preserves_client_400_and_superuser_fast_path_across_levels() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::server::routes::handle_request;
+
+        let admin_token = "rest-obj-400-admin-secret".to_string();
+        let dev_token = "k_dev".to_string();
+        let blobs_only_token = "k_blobs".to_string();
+
+        let make_post = |path: &str, token: &str, body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(token.to_string()),
+                principal: None,
+            }
+        };
+        let make_direct = |path: &str, token: &str, body: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            }
+        };
+
+        let setup_sqls = [
+            "CREATE ROLE dev API_KEY 'k_dev'",
+            "GRANT WRITE ON spans TO dev",
+            "CREATE ROLE blobs_only API_KEY 'k_blobs'",
+            "GRANT WRITE ON blobs TO blobs_only",
+        ];
+
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("rest_obj_400_l{level}"));
+            let plain = Arc::new(TrajectDb::open(DbConfig::new(dir.join("plain"))).unwrap());
+            plain.set_api_key(vec![admin_token.clone()]).unwrap();
+            for sql in setup_sqls {
+                plain.query(sql).unwrap();
+            }
+
+            let ([db1, db2, db3], [g1, g2, g3]) =
+                open_three_replica_group_at_level(&dir, level, &admin_token);
+            for sql in setup_sqls {
+                g1.propose_cmd_local(
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: sql.into(),
+                        caller_role: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                sync_three_replicas(&g1, &g2, &g3);
+            }
+
+            let tid = TraceId::new_random().to_hex();
+            let sid = SpanId::new_random().to_hex();
+            let bad_chunk_and_unauth_spans = format!(
+                r#"{{"mode":"push","chunks":[{{"hash":"0000000000000000000000000000000000000000000000000000000000000000","data_b64":"AA=="}}],"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"s1"}}]}}"#
+            );
+            let derived_chunks_and_unauth_spans = format!(
+                r#"{{"mode":"push","derived_chunks":[{{"hash":"0000000000000000000000000000000000000000000000000000000000000000","data_b64":"AA=="}}],"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"s1"}}]}}"#
+            );
+
+            let mut cases: Vec<(&str, &str, &str, &str)> = vec![
+                ("empty_body_unknown_dict_role", "/api/v1/dictionaries/no_such/rows", &dev_token, ""),
+                ("empty_body_unknown_dict_admin", "/api/v1/dictionaries/no_such/rows", &admin_token, ""),
+                (
+                    "bad_chunk_hash_with_unauth_spans",
+                    "/api/v1/edge/sync",
+                    &blobs_only_token,
+                    &bad_chunk_and_unauth_spans,
+                ),
+            ];
+            if level >= 2 {
+                cases.push((
+                    "derived_chunks_with_unauth_spans",
+                    "/api/v1/edge/sync",
+                    &blobs_only_token,
+                    &derived_chunks_and_unauth_spans,
+                ));
+            }
+
+            for (label, path, token, body) in cases {
+                let direct_resp = {
+                    let _scope = ApplyLevelScope::enter(level);
+                    handle_request(&plain, &make_direct(path, token, body))
+                };
+                assert_eq!(
+                    direct_resp.status, 400,
+                    "level {level} {label}: direct handler must return 400, got {}: {}",
+                    direct_resp.status,
+                    String::from_utf8_lossy(&direct_resp.body)
+                );
+
+                let (idx, term, spans) = g1
+                    .propose_cmd_local(make_post(path, token, body), None)
+                    .unwrap_or_else(|e| {
+                        panic!("level {level} {label}: 400 request must pass precheck, got {e:?}")
+                    })
+                    .unwrap();
+                sync_three_replicas(&g1, &g2, &g3);
+                let receipt = g1
+                    .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+                    .unwrap();
+                assert_eq!(
+                    receipt.http_status,
+                    Some(400),
+                    "level {level} {label}: committed entry must return HTTP 400"
+                );
+                let applied_body = base64_decode(receipt.http_body_b64.as_deref().unwrap()).unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&applied_body),
+                    String::from_utf8_lossy(&direct_resp.body),
+                    "level {level} {label}: applied 400 body must match direct handler body"
+                );
+                assert!(!db1.is_multi_raft_apply_halted());
+                assert!(!db2.is_multi_raft_apply_halted());
+                assert!(!db3.is_multi_raft_apply_halted());
+            }
+
+            // Superuser fast path skips edge-sync body parsing (even on invalid UTF-8 / huge body)
+            // while still refusing unknown dictionaries with a valid body before the Raft log.
+            let mut su_headers = HashMap::new();
+            su_headers.insert("authorization".to_string(), format!("Bearer {admin_token}"));
+            let su_edge_req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/edge/sync".into(),
+                query: String::new(),
+                headers: su_headers,
+                body: vec![0xff, 0xfe, 0xfd],
+            };
+            let su_principal =
+                crate::server::routes::authenticate_http_request(&db1, &su_edge_req).unwrap();
+            assert!(su_principal.is_superuser);
+            assert!(
+                crate::server::routes::precheck_rest_write_objects(
+                    &db1,
+                    &su_edge_req,
+                    &su_principal,
+                )
+                .is_ok(),
+                "level {level}: superuser edge-sync must return Ok without body parsing"
+            );
+            let log_before = g1.status().unwrap().log_len;
+            let err = g1
+                .propose_cmd_local(
+                    make_post("/api/v1/dictionaries/no_such/rows", &admin_token, r#"[{"k":"1"}]"#),
+                    None,
+                )
+                .expect_err("superuser unknown dictionary with valid body must still be refused before log");
+            assert!(matches!(err, DbError::NotFound(_)), "got {err:?}");
+            assert_eq!(g1.status().unwrap().log_len, log_before);
+
+            drop(g1);
+            drop(g2);
+            drop(g3);
+            drop(db1);
+            drop(db2);
+            drop(db3);
+            drop(plain);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Positive edge-sync pushes across apply levels 1, 2, and 3: a role granted WRITE on spans,
+    /// memories, and blobs pushes all three (HTTP 200, rows and blob stored on all three servers),
+    /// and a role with a row policy pushes its own span (HTTP 200, row stored on all three
+    /// servers).
+    #[test]
+    fn edge_push_authorized_and_rls_scoped_replicates_across_levels() {
+        let admin_token = "edge-pos-admin-secret".to_string();
+        let all_token = "k_edge_all".to_string();
+        let rls_token = "k_edge_rls".to_string();
+
+        let make_post = |path: &str, token: &str, body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(token.to_string()),
+                principal: None,
+            }
+        };
+
+        let base_setup_sqls = [
+            "CREATE ROLE edge_all API_KEY 'k_edge_all'",
+            "GRANT WRITE ON spans TO edge_all",
+            "GRANT WRITE ON memories TO edge_all",
+            "GRANT WRITE ON blobs TO edge_all",
+        ];
+        let rls_setup_sqls = [
+            "CREATE ROLE edge_rls API_KEY 'k_edge_rls'",
+            "GRANT WRITE ON spans TO edge_rls",
+            "CREATE POLICY p_edge_rls ON spans FOR edge_rls USING (tenant_id = 'tenant_edge_ok')",
+        ];
+
+        // BLAKE3("abc")
+        let chunk_payload = b"abc";
+        let chunk_hash = crate::model::ids::Hash256(crate::crypto::blake3::hash(chunk_payload));
+        let chunk_hash_hex = chunk_hash.to_hex();
+        let chunk_b64 = base64_encode(chunk_payload);
+
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("edge_push_positive_l{level}"));
+            let ([db1, db2, db3], [g1, g2, g3]) =
+                open_three_replica_group_at_level(&dir, level, &admin_token);
+            for sql in base_setup_sqls {
+                g1.propose_cmd_local(
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: sql.into(),
+                        caller_role: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                sync_three_replicas(&g1, &g2, &g3);
+            }
+
+            // 1. Role with grants on spans, memories, and blobs pushes all three.
+            let tid1 = TraceId::new_random().to_hex();
+            let sid1 = SpanId::new_random().to_hex();
+            let mem_id = format!("mem_edge_ok_{level}");
+            let full_push = format!(
+                r#"{{"mode":"push","chunks":[{{"hash":"{chunk_hash_hex}","data_b64":"{chunk_b64}"}}],"spans":[{{"trace_id":"{tid1}","span_id":"{sid1}","name":"edge_all_span"}}],"memories":[{{"memory_id":"{mem_id}","user_id":"u_edge","content":"stored_via_edge"}}]}}"#
+            );
+            let (idx1, term1, spans1) = g1
+                .propose_cmd_local(make_post("/api/v1/edge/sync", &all_token, &full_push), None)
+                .unwrap()
+                .unwrap();
+            sync_three_replicas(&g1, &g2, &g3);
+            let receipt1 = g1
+                .wait_for_commit(idx1, term1, spans1, Duration::from_secs(5))
+                .unwrap();
+            let body1 = receipt1
+                .http_body_b64
+                .as_deref()
+                .and_then(|b| base64_decode(b).ok())
+                .map(|v| String::from_utf8_lossy(&v).into_owned())
+                .unwrap_or_default();
+            assert_eq!(
+                receipt1.http_status,
+                Some(200),
+                "level {level}: full push must return 200, got body={body1}"
+            );
+
+            for (node_label, node_db) in [("node1", &db1), ("node2", &db2), ("node3", &db3)] {
+                assert!(!node_db.is_multi_raft_apply_halted());
+                let span_res = node_db
+                    .query(&format!("SELECT name FROM spans WHERE trace_id = '{tid1}'"))
+                    .unwrap();
+                assert_eq!(span_res.rows.len(), 1, "level {level} {node_label}: span row missing");
+                assert_eq!(span_res.rows[0][0].as_str(), Some("edge_all_span"));
+
+                let mem_res = node_db
+                    .query(&format!(
+                        "SELECT content FROM memories WHERE memory_id = '{mem_id}'"
+                    ))
+                    .unwrap();
+                assert_eq!(mem_res.rows.len(), 1, "level {level} {node_label}: memory row missing");
+                assert_eq!(mem_res.rows[0][0].as_str(), Some("stored_via_edge"));
+
+                let stored_blob = node_db
+                    .inner
+                    .read()
+                    .unwrap()
+                    .merkle
+                    .read_blob(chunk_hash)
+                    .unwrap();
+                assert_eq!(
+                    stored_blob.as_slice(),
+                    chunk_payload,
+                    "level {level} {node_label}: blob chunk missing"
+                );
+            }
+
+            // 2. Role with a row policy pushes its own span.
+            for sql in rls_setup_sqls {
+                g1.propose_cmd_local(
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: sql.into(),
+                        caller_role: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                sync_three_replicas(&g1, &g2, &g3);
+            }
+            let tid2 = TraceId::new_random().to_hex();
+            let sid2 = SpanId::new_random().to_hex();
+            let rls_push = format!(
+                r#"{{"mode":"push","spans":[{{"trace_id":"{tid2}","span_id":"{sid2}","name":"edge_rls_span","attributes":{{"tenant_id":"tenant_edge_ok"}}}}]}}"#
+            );
+            let (idx2, term2, spans2) = g1
+                .propose_cmd_local(make_post("/api/v1/edge/sync", &rls_token, &rls_push), None)
+                .unwrap()
+                .unwrap();
+            sync_three_replicas(&g1, &g2, &g3);
+            let receipt2 = g1
+                .wait_for_commit(idx2, term2, spans2, Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(receipt2.http_status, Some(200), "level {level}: RLS push must return 200");
+
+            for (node_label, node_db) in [("node1", &db1), ("node2", &db2), ("node3", &db3)] {
+                assert!(!node_db.is_multi_raft_apply_halted());
+                let span_res = node_db
+                    .query(&format!("SELECT name FROM spans WHERE trace_id = '{tid2}'"))
+                    .unwrap();
+                assert_eq!(
+                    span_res.rows.len(),
+                    1,
+                    "level {level} {node_label}: RLS span row missing"
+                );
+                assert_eq!(span_res.rows[0][0].as_str(), Some("edge_rls_span"));
+            }
+
+            drop(g1);
+            drop(g2);
+            drop(g3);
+            drop(db1);
+            drop(db2);
+            drop(db3);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Unrelated HTTP write routes that do not read the catalog (`POST /api/v1/experiments` and
+    /// `POST /api/v1/datasets`) are still appended while a schema change is logged but not yet
+    /// applied on the leader, whereas edge-sync pushes and dictionary row writes still wait for
+    /// the pending schema change.
+    #[test]
+    fn unrelated_rest_writes_not_blocked_by_unapplied_schema_change() {
+        let dir = temp_dir("unrelated_writes_during_schema_change");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let admin_token = "unrelated-schema-admin-secret".to_string();
+        db.set_api_key(vec![admin_token.clone()]).unwrap();
+        let leader = leader_with_silent_peer(&dir, db.clone());
+
+        let (ddl_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE TABLE pending_schema_t (id Int64) ENGINE = MergeTree ORDER BY id"
+                        .into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            leader.runtime.lock().unwrap().last_catalog_change_index,
+            ddl_idx,
+            "schema change is logged but not applied because peer is silent"
+        );
+
+        let make_post = |path: &str, body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {admin_token}"));
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(admin_token.clone()),
+                principal: None,
+            }
+        };
+
+        let log_before_exp = leader.status().unwrap().log_len;
+        leader
+            .propose_cmd_local(make_post("/api/v1/experiments", r#"{"name":"exp_pending_ddl"}"#), None)
+            .expect("POST /api/v1/experiments must not be blocked by an unapplied schema change")
+            .unwrap();
+        assert!(
+            leader.status().unwrap().log_len > log_before_exp,
+            "POST /api/v1/experiments must be appended to the Raft log"
+        );
+
+        let log_before_ds = leader.status().unwrap().log_len;
+        leader
+            .propose_cmd_local(
+                make_post("/api/v1/datasets", r#"{"name":"ds_pending_ddl","items":[]}"#),
+                None,
+            )
+            .expect("POST /api/v1/datasets must not be blocked by an unapplied schema change")
+            .unwrap();
+        assert!(
+            leader.status().unwrap().log_len > log_before_ds,
+            "POST /api/v1/datasets must be appended to the Raft log"
+        );
+
+        // Meanwhile edge push and dictionary row writes still wait for the unapplied schema change.
+        let log_before_wait = leader.status().unwrap().log_len;
+        for (path, body) in [
+            ("/api/v1/dictionaries/d/rows", r#"[{"k":"1"}]"#),
+            ("/api/v1/edge/sync", r#"{"mode":"push","spans":[]}"#),
+        ] {
+            let err = leader
+                .propose_cmd_local(make_post(path, body), None)
+                .expect_err("checked route must wait for unapplied schema change");
+            assert!(
+                matches!(err, DbError::ResourceExhausted(_)),
+                "{path}: expected ResourceExhausted, got {err:?}"
+            );
+            assert_eq!(leader.status().unwrap().log_len, log_before_wait);
+        }
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A dictionary row write with an active grant and an `Idempotency-Key` returns HTTP 200 on the

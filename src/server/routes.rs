@@ -3733,7 +3733,7 @@ fn principal_can_write_globally(db: &TrajectDb, principal: &AuthenticatedPrincip
 /// the leader's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RestWriteGrant {
-    /// WRITE on `spans` or its alias `observations` (`TrajectDb::check_span_write_rbac`).
+    /// WRITE on `spans` (`TrajectDb::check_span_write_rbac` and `check_span_write_rls_scope`).
     Spans,
     /// WRITE on `scores` or one of its aliases (`TrajectDb::check_score_write_rbac`).
     Scores,
@@ -3745,8 +3745,8 @@ pub(crate) enum RestWriteGrant {
     Upload(&'static str),
     /// Role-wide WRITE.
     Global,
-    /// The handler decides from the request body or from the stored object it writes (the sync
-    /// mode, the dictionary's owner). Before proposing, the leader checks only `can_write`.
+    /// The handler decides from the request body or stored object (sync mode, dictionary owner);
+    /// ready leaders pre-check those targets via [`precheck_rest_write_objects`] before proposing.
     Handler,
 }
 
@@ -3829,7 +3829,7 @@ pub(crate) fn check_rest_write_grant(
     let role = principal.resolved_role.as_deref();
     let refusal = |e: crate::error::DbError| (e.http_status(), e.to_string());
     match grant {
-        RestWriteGrant::Spans => db.check_span_write_rbac(role).map_err(refusal),
+        RestWriteGrant::Spans => check_span_write_grant(db, principal),
         RestWriteGrant::Scores => db.check_score_write_rbac(role).map_err(refusal),
         RestWriteGrant::Table(table) => check_ingest_table_write_grant(db, principal, table),
         RestWriteGrant::AllTables(tables) => {
@@ -3858,106 +3858,6 @@ pub(crate) fn check_rest_write_grant(
         }
         RestWriteGrant::Handler => Ok(()),
     }
-}
-
-/// Pre-check per-request target objects and component write grants for REST write routes whose
-/// target is chosen by the path or body (`POST /api/v1/edge/sync` pushes and
-/// `POST /api/v1/dictionaries/<name>/rows`), reusing the same checks the route handlers run.
-///
-/// Called on ready Multi-Raft leaders before appending to the Raft log; malformed or unreadable
-/// edge-sync bodies fall through unchanged so the handler returns its existing client error.
-pub(crate) fn precheck_rest_write_objects(
-    db: &TrajectDb,
-    req: &HttpRequest,
-    principal: &AuthenticatedPrincipal,
-) -> crate::error::Result<()> {
-    if req.method != "POST" {
-        return Ok(());
-    }
-    if req.path == "/api/v1/edge/sync" {
-        if !principal.can_write {
-            return Err(crate::error::DbError::PermissionDenied(
-                "forbidden: role lacks edge sync privileges".into(),
-            ));
-        }
-        if req.body.len() > MAX_EDGE_SYNC_BODY_BYTES {
-            return Ok(());
-        }
-        let Ok(body_str) = std::str::from_utf8(&req.body) else {
-            return Ok(());
-        };
-        let Ok(val) = json::parse(body_str) else {
-            return Ok(());
-        };
-        if val.get("mode").and_then(|v| v.as_str()) != Some("push") {
-            return Ok(());
-        }
-        if let Some(arr) = val.get("chunks").and_then(|v| v.as_array())
-            && !arr.is_empty()
-            && !principal_can_upload(db, principal, "blobs")
-        {
-            return Err(crate::error::DbError::PermissionDenied(
-                "forbidden: role lacks write access to blobs".into(),
-            ));
-        }
-        if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
-            if !arr.is_empty() {
-                db.check_span_write_rbac(principal.resolved_role.as_deref())?;
-            }
-            check_span_write_rls_scope(db, principal, &mut []).map_err(|msg| {
-                crate::error::DbError::PermissionDenied(
-                    msg.strip_prefix("Permission denied: ")
-                        .unwrap_or(&msg)
-                        .to_string(),
-                )
-            })?;
-        }
-        if let Some(arr) = val.get("memories").and_then(|v| v.as_array())
-            && !arr.is_empty()
-            && let Err((status, msg)) = check_ingest_table_write_grant(db, principal, "memories")
-        {
-            return Err(match status {
-                403 => crate::error::DbError::PermissionDenied(msg),
-                400 => crate::error::DbError::InvalidArgument(msg),
-                404 => crate::error::DbError::NotFound(msg),
-                503 => crate::error::DbError::ResourceExhausted(msg),
-                _ => crate::error::DbError::Storage(format!("HTTP {status}: {msg}")),
-            });
-        }
-        return Ok(());
-    }
-
-    let trimmed = req
-        .path
-        .strip_prefix('/')
-        .unwrap_or(req.path.as_str())
-        .trim_end_matches('/');
-    let segs: Vec<&str> = if trimmed.is_empty() {
-        Vec::new()
-    } else {
-        trimmed.split('/').collect()
-    };
-    if segs.len() == 5
-        && segs[0] == "api"
-        && segs[1] == "v1"
-        && segs[2] == "dictionaries"
-        && segs[4] == "rows"
-    {
-        let dict_name = url_decode_path_segment(segs[3]);
-        if db.dictionaries().get_dictionary(&dict_name)?.is_none() {
-            return Err(crate::error::DbError::NotFound(format!(
-                "dictionary '{dict_name}' not found"
-            )));
-        }
-        validate_dictionary_write_scope(db, principal, &dict_name, &mut []).map_err(|msg| {
-            crate::error::DbError::PermissionDenied(
-                msg.strip_prefix("Permission denied: ")
-                    .unwrap_or(&msg)
-                    .to_string(),
-            )
-        })?;
-    }
-    Ok(())
 }
 
 /// Read scope and WRITE on `table_name` for an ingest write: the grant part of
@@ -11722,6 +11622,13 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
         if arr.is_empty() {
             return Ok(None);
         }
+        if let Some(chunk_arr) = val.get("chunks").and_then(|v| v.as_array())
+            && (chunk_arr.len() > MAX_EDGE_SYNC_CHUNKS
+                || (!chunk_arr.is_empty() && !principal_can_upload(db, principal, "blobs"))
+                || decode_edge_sync_chunks(chunk_arr).is_err())
+        {
+            return Ok(None);
+        }
         if arr.len() > MAX_EDGE_SYNC_SPANS {
             return Err(DbError::InvalidArgument(format!(
                 "push exceeds maximum {MAX_EDGE_SYNC_SPANS} spans per request"
@@ -12127,20 +12034,301 @@ fn validate_dictionary_write_scope(
         .map_err(|e| e.to_string())
 }
 
-fn handle_upsert_dictionary_rows(
+fn check_span_write_grant(
     db: &TrajectDb,
-    dict_name: &str,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<(), (u16, String)> {
+    let role = principal.resolved_role.as_deref();
+    db.check_span_write_rbac(role)
+        .map_err(|e| (e.http_status(), e.to_string()))?;
+    check_span_write_rls_scope(db, principal, &mut []).map_err(|msg| (403, msg))
+}
+
+fn dictionary_rows_path_name(path: &str) -> Option<String> {
+    let trimmed = path.strip_prefix('/').unwrap_or(path).trim_end_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+    if segs.len() == 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "dictionaries"
+        && segs[4] == "rows"
+    {
+        Some(url_decode_path_segment(segs[3]))
+    } else {
+        None
+    }
+}
+
+/// Fast path predicate for REST write routes whose target object or component grants are
+/// pre-checked on ready Multi-Raft leaders by [`precheck_rest_write_objects`].
+pub(crate) fn is_edge_push_or_dictionary_rows(req: &HttpRequest) -> bool {
+    req.method == "POST"
+        && (req.path == "/api/v1/edge/sync" || dictionary_rows_path_name(&req.path).is_some())
+}
+
+fn check_edge_sync_memories_write_grant(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    if principal.is_superuser {
+        return Ok(());
+    }
+    match principal_can_access_memories_table(db, principal) {
+        Ok(true) if principal_can_write_table(db, principal, "memories") => Ok(()),
+        Ok(_) => {
+            let role_label = principal.resolved_role.as_deref().unwrap_or("unknown");
+            Err(crate::error::DbError::PermissionDenied(format!(
+                "forbidden: role '{role_label}' is not granted write access to table 'memories'"
+            )))
+        }
+        Err((status, msg)) => Err(match status {
+            403 => crate::error::DbError::PermissionDenied(msg),
+            400 => crate::error::DbError::InvalidArgument(msg),
+            404 => crate::error::DbError::NotFound(msg),
+            503 => crate::error::DbError::ResourceExhausted(msg),
+            _ => crate::error::DbError::Storage(format!("HTTP {status}: {msg}")),
+        }),
+    }
+}
+
+/// Pre-check per-request target objects and component write grants for REST write routes whose
+/// target is chosen by the path or body (`POST /api/v1/edge/sync` pushes and
+/// `POST /api/v1/dictionaries/<name>/rows`), reusing the same checks and order the route handlers
+/// run.
+///
+/// Called on ready Multi-Raft leaders before appending to the Raft log; requests that an earlier
+/// handler check would refuse with `400` or `413` fall through unchanged so the handler returns
+/// its existing first answer.
+pub(crate) fn precheck_rest_write_objects(
+    db: &TrajectDb,
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
-) -> HttpResponse {
-    use crate::storage::dictionaries::DictValue;
+) -> crate::error::Result<()> {
+    if req.method != "POST" {
+        return Ok(());
+    }
+    if req.path == "/api/v1/edge/sync" {
+        if !principal.can_write {
+            return Err(crate::error::DbError::PermissionDenied(
+                "forbidden: role lacks edge sync privileges".into(),
+            ));
+        }
+        // Superusers pass every edge-sync component authorization check; skip parsing up-to-32 MiB
+        // JSON payloads on the leader.
+        if principal.is_superuser {
+            return Ok(());
+        }
+        if req.body.len() > MAX_EDGE_SYNC_BODY_BYTES {
+            return Ok(());
+        }
+        let Ok(body_str) = std::str::from_utf8(&req.body) else {
+            return Ok(());
+        };
+        let Ok(val) = json::parse(body_str) else {
+            return Ok(());
+        };
+        if val.get("mode").and_then(|v| v.as_str()) != Some("push") {
+            return Ok(());
+        }
+        let legacy_coord_compat = req
+            .headers
+            .contains_key(crate::server::route_fence::ROUTE_EPOCH_HEADER)
+            && !req.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-trajectdb-edge-sync-resolution") && v.trim() == "1"
+            });
+        let resolve_blobs = !legacy_coord_compat
+            && crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_EDGE_SYNC_BLOB_RESOLUTION,
+            );
 
-    let Ok(body_str) = std::str::from_utf8(&req.body) else {
-        return HttpResponse::error_json(400, "invalid utf8 body");
+        let chunks_arr = val.get("chunks").and_then(|v| v.as_array());
+        let spans_arr = val.get("spans").and_then(|v| v.as_array());
+        let memories_arr = val.get("memories").and_then(|v| v.as_array());
+
+        let chunks_denied = chunks_arr
+            .is_some_and(|arr| !arr.is_empty() && !principal_can_upload(db, principal, "blobs"));
+        let spans_rbac_err = if spans_arr.is_some_and(|arr| !arr.is_empty()) {
+            db.check_span_write_rbac(principal.resolved_role.as_deref())
+                .err()
+                .map(|e| match e {
+                    crate::error::DbError::PermissionDenied(_) => {
+                        crate::error::DbError::PermissionDenied(e.to_string())
+                    }
+                    other => other,
+                })
+        } else {
+            None
+        };
+        let spans_rls_err = if spans_arr.is_some() {
+            check_span_write_rls_scope(db, principal, &mut [])
+                .err()
+                .map(crate::error::DbError::PermissionDenied)
+        } else {
+            None
+        };
+        let memories_err = if memories_arr.is_some_and(|arr| !arr.is_empty()) {
+            check_edge_sync_memories_write_grant(db, principal).err()
+        } else {
+            None
+        };
+
+        // Fast path: every present component is authorized, so no refusal can occur regardless of
+        // any earlier 400/413 body check.
+        if !chunks_denied
+            && spans_rbac_err.is_none()
+            && spans_rls_err.is_none()
+            && memories_err.is_none()
+        {
+            return Ok(());
+        }
+
+        // At least one authorization check would fail; run the handler's earlier size, chunk,
+        // `derived_chunks`, blob-ref, and span-parse checks in the exact same order so requests
+        // that would first fail with 400/413 pass through to the handler unchanged, and multiple
+        // authorization failures report the same table as the handler.
+        let verified_chunks = if let Some(arr) = chunks_arr {
+            if arr.len() > MAX_EDGE_SYNC_CHUNKS {
+                return Ok(());
+            }
+            if chunks_denied {
+                return Err(crate::error::DbError::PermissionDenied(
+                    "forbidden: role lacks write access to blobs".into(),
+                ));
+            }
+            match decode_edge_sync_chunks(arr) {
+                Ok(v) => v,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            Vec::new()
+        };
+
+        if resolve_blobs && edge_sync_reject_client_derived_chunks(&val).is_err() {
+            return Ok(());
+        }
+
+        if let Some(arr) = spans_arr {
+            if arr.len() > MAX_EDGE_SYNC_SPANS {
+                return Ok(());
+            }
+            if let Some(err) = spans_rbac_err {
+                return Err(err);
+            }
+        }
+
+        // At apply levels 2 and 3 (`resolve_blobs`), the handler checks memories cap/RBAC before
+        // blob resolution and span RLS scope; at level 1, span parse/RLS runs first.
+        if resolve_blobs
+            && let Some(arr) = memories_arr
+        {
+            if arr.len() > MAX_EDGE_SYNC_MEMORIES {
+                return Ok(());
+            }
+            if let Some(err) = memories_err {
+                return Err(err);
+            }
+        }
+
+        if resolve_blobs {
+            let Ok(merkle_handle) = db.inner.read().map(|guard| guard.merkle.read_handle()) else {
+                return Ok(());
+            };
+            let standalone_stateless_s3 = db.stateless_s3().is_some();
+            let read_stored = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
+                let hex = h.to_hex();
+                if !principal.is_admin && !db.can_read_media_for_principal(&hex, principal) {
+                    return Ok(None);
+                }
+                match merkle_handle.read_blob_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(crate::error::DbError::NotFound(_)) => Ok(None),
+                    Err(e) => Err((e.http_status(), e.to_string())),
+                }
+            };
+            let probe_stored_len = |h: &Hash256| -> EdgeSyncResult<Option<usize>> {
+                let hex = h.to_hex();
+                if !principal.is_admin && !db.can_read_media_for_principal(&hex, principal) {
+                    return Ok(None);
+                }
+                match merkle_handle.blob_raw_len(*h) {
+                    Ok(Some(len)) => Ok(Some(len as usize)),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err((e.http_status(), e.to_string())),
+                }
+            };
+            let stored_ref: EdgeSyncStoredChunk<'_> = &read_stored;
+            let stored_len_ref: EdgeSyncStoredBlobLen<'_> = &probe_stored_len;
+            if verify_edge_sync_blob_refs(
+                &val,
+                &verified_chunks,
+                Some(stored_ref),
+                Some(stored_len_ref),
+                true,
+                standalone_stateless_s3,
+                &[],
+            )
+            .is_err()
+            {
+                return Ok(());
+            }
+        }
+
+        if let Some(arr) = spans_arr {
+            for item in arr {
+                if Span::from_json(&normalize_edge_sync_span_json(item)).is_err() {
+                    return Ok(());
+                }
+            }
+            if let Some(err) = spans_rls_err {
+                return Err(err);
+            }
+        }
+
+        if !resolve_blobs
+            && let Some(arr) = memories_arr
+        {
+            if arr.len() > MAX_EDGE_SYNC_MEMORIES {
+                return Ok(());
+            }
+            if let Some(err) = memories_err {
+                return Err(err);
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(dict_name) = dictionary_rows_path_name(&req.path) {
+        let dict_exists = db.dictionaries().get_dictionary(&dict_name)?.is_some();
+        if dict_exists && principal.is_superuser {
+            return Ok(());
+        }
+        if parse_dictionary_rows_body(&req.body).is_err() {
+            return Ok(());
+        }
+        if !dict_exists {
+            return Err(crate::error::DbError::NotFound(format!(
+                "dictionary '{dict_name}' not found"
+            )));
+        }
+        validate_dictionary_write_scope(db, principal, &dict_name, &mut [])
+            .map_err(crate::error::DbError::PermissionDenied)?;
+    }
+    Ok(())
+}
+
+fn parse_dictionary_rows_body(
+    body: &[u8],
+) -> std::result::Result<Vec<BTreeMap<String, JsonValue>>, String> {
+    let Ok(body_str) = std::str::from_utf8(body) else {
+        return Err("invalid utf8 body".into());
     };
     let trimmed = body_str.trim();
     if trimmed.is_empty() {
-        return HttpResponse::error_json(400, "empty dictionary rows body");
+        return Err("empty dictionary rows body".into());
     }
 
     let mut raw_objects: Vec<BTreeMap<String, JsonValue>> = Vec::new();
@@ -12151,10 +12339,9 @@ fn handle_upsert_dictionary_rows(
                 match item {
                     JsonValue::Object(map) => raw_objects.push(map),
                     _ => {
-                        return HttpResponse::error_json(
-                            400,
-                            &format!("dictionary row at index {idx} must be a JSON object"),
-                        );
+                        return Err(format!(
+                            "dictionary row at index {idx} must be a JSON object"
+                        ));
                     }
                 }
             }
@@ -12166,10 +12353,9 @@ fn handle_upsert_dictionary_rows(
                     match item {
                         JsonValue::Object(map) => raw_objects.push(map),
                         _ => {
-                            return HttpResponse::error_json(
-                                400,
-                                &format!("dictionary row at index {idx} must be a JSON object"),
-                            );
+                            return Err(format!(
+                                "dictionary row at index {idx} must be a JSON object"
+                            ));
                         }
                     }
                 }
@@ -12182,9 +12368,8 @@ fn handle_upsert_dictionary_rows(
             }
         }
         Ok(_) => {
-            return HttpResponse::error_json(
-                400,
-                "dictionary rows payload must be a JSON object, JSON array, or NDJSON",
+            return Err(
+                "dictionary rows payload must be a JSON object, JSON array, or NDJSON".into(),
             );
         }
         Err(_) => {
@@ -12200,23 +12385,35 @@ fn handle_upsert_dictionary_rows(
                         match v {
                             JsonValue::Object(map) => raw_objects.push(map),
                             _ => {
-                                return HttpResponse::error_json(
-                                    400,
-                                    &format!("NDJSON line {} must be a JSON object", lineno + 1),
-                                );
+                                return Err(format!(
+                                    "NDJSON line {} must be a JSON object",
+                                    lineno + 1
+                                ));
                             }
                         }
                     }
                     Err(e) => {
-                        return HttpResponse::error_json(
-                            400,
-                            &format!("NDJSON line {}: {e}", lineno + 1),
-                        );
+                        return Err(format!("NDJSON line {}: {e}", lineno + 1));
                     }
                 }
             }
         }
     }
+    Ok(raw_objects)
+}
+
+fn handle_upsert_dictionary_rows(
+    db: &TrajectDb,
+    dict_name: &str,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    use crate::storage::dictionaries::DictValue;
+
+    let mut raw_objects = match parse_dictionary_rows_body(&req.body) {
+        Ok(rows) => rows,
+        Err(msg) => return HttpResponse::error_json(400, &msg),
+    };
 
     if let Err(msg) = validate_dictionary_write_scope(db, principal, dict_name, &mut raw_objects) {
         return HttpResponse::error_json(403, &msg);
