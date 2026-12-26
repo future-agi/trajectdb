@@ -46098,6 +46098,167 @@ mod tests {
         Ok(())
     }
 
+    /// Replicated `POST /api/v1/edge/sync` pushes carrying blob references mark held text fields
+    /// (`input`, `output`, `tool_args`, `tool_result`, and non-empty `status_message`) in the
+    /// partial mask only at [`LEVEL_EDGE_PUSH_TEXT_MARKS`] (level 3) and above. Replaying the push
+    /// entry twice and again after a later cost update preserves all five texts at level 3, while
+    /// level 2 retains prior rolling-upgrade apply semantics.
+    #[test]
+    fn edge_sync_push_text_marks_follow_apply_level_3() -> Result<()> {
+        use crate::cluster::apply_level::{
+            LEVEL_EDGE_PUSH_TEXT_MARKS, LEVEL_EDGE_SYNC_BLOB_RESOLUTION,
+        };
+        use crate::codec::base64::base64_encode;
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let span_id = "00f067aa0ba902b7";
+        let text_bytes = b"abc";
+        let text_hex = crate::model::ids::Hash256(crate::crypto::blake3::hash(text_bytes)).to_hex();
+        let text_b64 = base64_encode(text_bytes);
+        let attrs_bytes = br#"{"env":"prod"}"#;
+        let attrs_hex =
+            crate::model::ids::Hash256(crate::crypto::blake3::hash(attrs_bytes)).to_hex();
+        let attrs_b64 = base64_encode(attrs_bytes);
+
+        let push_body = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{text_hex}","data_b64":"{text_b64}"}},{{"hash":"{attrs_hex}","data_b64":"{attrs_b64}"}}],"spans":[{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"chat","start_ns":1760000000000000000,"prompt_head_hash":"{text_hex}","output_blob":"{text_hex}","tool_args_blob":"{text_hex}","tool_result_blob":"{text_hex}","error_blob":"{text_hex}","attrs_blob":"{attrs_hex}"}}]}}"#
+        );
+        let cost_body =
+            format!(r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","cost_usd":0.1}}"#);
+
+        let make_http_cmd = |path: &str, query: &str, body: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin.clone()),
+        };
+
+        let query_sql = format!(
+            "SELECT input, output, tool_args, tool_result, status_message, cost_usd, attributes->'env' \
+             FROM spans WHERE trace_id = '{trace_id}' AND span_id = '{span_id}'"
+        );
+
+        // 1. Level 3: push entry twice, then cost entry, then push entry again -> all 5 texts stay.
+        {
+            let dir = temp_dir("edge_push_text_marks_l3");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+            let mut cfg = ShardRaftConfig::new(11, 1, "127.0.0.1:0", HashMap::new(), &dir, db);
+            cfg.apply_level_max_override = Some(LEVEL_EDGE_PUSH_TEXT_MARKS);
+            let group = ShardRaftGroup::open(cfg)?;
+
+            let push_entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: make_http_cmd("/api/v1/edge/sync", "", &push_body)
+                    .to_log_bytes(LEVEL_EDGE_PUSH_TEXT_MARKS),
+            };
+            let cost_entry = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: make_http_cmd("/api/v1/spans", "dedup_span_id=1", &cost_body)
+                    .to_log_bytes(LEVEL_EDGE_PUSH_TEXT_MARKS),
+            };
+
+            for stage in ["first push", "second push"] {
+                let out = group.apply_single_entry(&push_entry, false)?;
+                assert_eq!(out.http_response.as_ref().map(|(s, _)| *s), Some(200), "{stage}");
+                let rows = group.db.query(&query_sql)?.rows;
+                assert_eq!(rows.len(), 1, "{stage}: row count");
+                assert!(rows[0][0].as_str().is_some_and(|s| s.contains("abc")), "{stage}: input");
+                assert_eq!(rows[0][1].as_str(), Some("abc"), "{stage}: output");
+                assert_eq!(rows[0][2].as_str(), Some("abc"), "{stage}: tool_args");
+                assert_eq!(rows[0][3].as_str(), Some("abc"), "{stage}: tool_result");
+                assert_eq!(rows[0][4].as_str(), Some("abc"), "{stage}: status_message");
+                assert_eq!(rows[0][6].as_str(), Some("prod"), "{stage}: attrs_blob");
+            }
+
+            let cost_out = group.apply_single_entry(&cost_entry, false)?;
+            assert_eq!(cost_out.http_response.as_ref().map(|(s, _)| *s), Some(201));
+
+            for stage in ["after cost", "after replayed push post-cost"] {
+                if stage == "after replayed push post-cost" {
+                    let out = group.apply_single_entry(&push_entry, false)?;
+                    assert_eq!(out.http_response.as_ref().map(|(s, _)| *s), Some(200), "{stage}");
+                }
+                let rows = group.db.query(&query_sql)?.rows;
+                assert_eq!(rows.len(), 1, "{stage}: row count");
+                assert!(
+                    rows[0][0].as_str().is_some_and(|s| s.contains("abc")),
+                    "{stage}: input got {:?}",
+                    rows[0][0]
+                );
+                assert_eq!(rows[0][1].as_str(), Some("abc"), "{stage}: output");
+                assert_eq!(rows[0][2].as_str(), Some("abc"), "{stage}: tool_args");
+                assert_eq!(rows[0][3].as_str(), Some("abc"), "{stage}: tool_result");
+                assert_eq!(rows[0][4].as_str(), Some("abc"), "{stage}: status_message");
+                let cost = rows[0][5].as_f64().unwrap_or(f64::NAN);
+                assert!((cost - 0.1).abs() < 1e-9, "{stage}: cost got {cost:?}");
+                assert_eq!(rows[0][6].as_str(), Some("prod"), "{stage}: attrs_blob");
+            }
+
+            drop(group);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // 2. Level 2: preserve prior apply semantics (texts remain unmarked and empty after cost).
+        {
+            let dir = temp_dir("edge_push_text_marks_l2");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+            let mut cfg = ShardRaftConfig::new(12, 1, "127.0.0.1:0", HashMap::new(), &dir, db);
+            cfg.apply_level_max_override = Some(LEVEL_EDGE_SYNC_BLOB_RESOLUTION);
+            let group = ShardRaftGroup::open(cfg)?;
+
+            let push_entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: make_http_cmd("/api/v1/edge/sync", "", &push_body)
+                    .to_log_bytes(LEVEL_EDGE_SYNC_BLOB_RESOLUTION),
+            };
+            let cost_entry = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: make_http_cmd("/api/v1/spans", "dedup_span_id=1", &cost_body)
+                    .to_log_bytes(LEVEL_EDGE_SYNC_BLOB_RESOLUTION),
+            };
+
+            let p_out = group.apply_single_entry(&push_entry, false)?;
+            assert_eq!(p_out.http_response.as_ref().map(|(s, _)| *s), Some(200));
+            let c_out = group.apply_single_entry(&cost_entry, false)?;
+            assert_eq!(c_out.http_response.as_ref().map(|(s, _)| *s), Some(201));
+
+            let rows = group.db.query(&query_sql)?.rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0][0].as_str(), Some(""), "level 2: input emptied");
+            assert_eq!(rows[0][1].as_str(), Some(""), "level 2: output emptied");
+            assert_eq!(rows[0][2].as_str(), Some(""), "level 2: tool_args emptied");
+            assert_eq!(rows[0][3].as_str(), Some(""), "level 2: tool_result emptied");
+            assert_eq!(rows[0][4].as_str(), Some(""), "level 2: status_message emptied");
+            let cost = rows[0][5].as_f64().unwrap_or(f64::NAN);
+            assert!((cost - 0.1).abs() < 1e-9, "level 2: cost got {cost:?}");
+            assert_eq!(rows[0][6].as_str(), Some("prod"), "level 2: attrs_blob preserved");
+
+            drop(group);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn tra312_multiraft_leader_allocates_unapplied_versions_and_enforces_auth_first() {
         use crate::codec::base64::base64_encode;

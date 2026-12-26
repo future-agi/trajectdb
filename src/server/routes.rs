@@ -26140,6 +26140,20 @@ fn handle_edge_sync_push_with_compat(
                 }
             }
 
+            if crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_EDGE_PUSH_TEXT_MARKS,
+            ) {
+                for (local_idx, sp) in batch_spans.iter_mut().enumerate() {
+                    if repair_candidate_flags
+                        .get(cursor + local_idx)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        sp.mark_held_texts();
+                    }
+                }
+            }
+
             let batch_ingested =
                 match db.ingest_spans_edge_sync_as_role(batch_spans, &repair_keys, edge_role) {
                     Ok(ids) => ids.len(),
