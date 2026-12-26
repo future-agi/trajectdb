@@ -16844,6 +16844,12 @@ fn execute_statement_inner_body(
                         DbError::InvalidArgument(msg)
                     });
                 }
+                if !(crate::engine::in_replicated_apply()
+                    || crate::cluster::multi_raft::current_raft_apply_entry().is_some())
+                {
+                    qctx.check()?;
+                    db.bump_erase_seq_under_write_lock()?;
+                }
                 let spans = db.get_trace_spans(&tid)?;
                 let main_all_caller = !spans.is_empty()
                     && spans

@@ -2111,10 +2111,17 @@ impl CoordinatorState {
 
     /// True if a migration is currently in flight (preparing, backfilling, verifying, or pruning).
     fn has_active_migration_in_flight(&self) -> bool {
-        self.active_migration
-            .read()
-            .ok()
-            .is_some_and(|g| g.as_ref().is_some_and(|m| m.phase.is_in_flight()))
+        self.active_migration_new_shard_id().is_some()
+    }
+
+    /// Target shard ID of an in-flight migration (`Preparing`, `Backfilling`, `Verifying`, or
+    /// `Pruning`), if any.
+    fn active_migration_new_shard_id(&self) -> Option<u32> {
+        self.active_migration.read().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|m| m.phase.is_in_flight())
+                .map(|m| m.new_shard_id)
+        })
     }
 
     fn check_coord_admin_auth(&self, req: &HttpRequest) -> bool {
@@ -12586,43 +12593,28 @@ fn forward_to_key_shard_inner(
         body.to_vec()
     };
 
+    let mut deferred_new_delete: Option<(u32, Vec<String>, bool)> = None;
     if is_delete {
-        // Mirror DELETE to dual-write target shard (during Preparing/Backfilling/Verifying)
+        let active_new_sid = state.active_migration_new_shard_id();
+        // During a move (including Pruning), send DELETE to `active_migration.new_shard_id`
+        // last, after every old shard has answered, so the new shard's `erase_seq` never
+        // advances while an old shard still holds rows that a concurrent backfill could copy.
         if let Some((new_sid, ref new_eps, ref t_ring)) = dual_write_target
             && t_ring.route(key).map(|sg| sg.shard_id) == Some(new_sid)
             && new_sid != primary_sid
         {
-            let dual_hdrs = derive_shard_headers(fwd_hdrs, new_sid);
-            match send_shard_write(
-                state,
-                new_sid,
-                new_eps,
-                method,
-                path,
-                &forward_body,
-                &dual_hdrs,
-            ) {
-                Ok((200..=299 | 404, _)) => {}
-                Ok((code, b)) => {
-                    return HttpResponse::error_json(
-                        code,
-                        &format!(
-                            "dual-write target shard {new_sid} DELETE HTTP {code}: {}",
-                            String::from_utf8_lossy(&b)
-                        ),
-                    );
-                }
-                Err(e) => {
-                    return HttpResponse::error_json(
-                        502,
-                        &format!("dual-write target shard {new_sid} DELETE error: {e}"),
-                    );
-                }
-            }
+            deferred_new_delete = Some((new_sid, new_eps.clone(), true));
         }
-        // Mirror DELETE to any unpruned source shards (during Pruning) so unpruned copies are removed immediately!
+        // Mirror DELETE to any unpruned source shards (during Pruning) before `primary_sid`
+        // (and before any deferred new shard) so unpruned copies are removed first.
         for (src_sid, src_eps) in state.pending_prune_source_shards() {
             if src_sid == primary_sid {
+                continue;
+            }
+            if active_new_sid == Some(src_sid) {
+                if deferred_new_delete.is_none() {
+                    deferred_new_delete = Some((src_sid, src_eps, false));
+                }
                 continue;
             }
             let sh_hdrs = derive_shard_headers(fwd_hdrs, src_sid);
@@ -12655,7 +12647,7 @@ fn forward_to_key_shard_inner(
         }
     }
 
-    match send_shard_write(
+    let primary_resp = match send_shard_write(
         state,
         primary_sid,
         &primary_eps,
@@ -12664,15 +12656,62 @@ fn forward_to_key_shard_inner(
         &forward_body,
         fwd_hdrs,
     ) {
-        Ok((status, resp_body)) => {
-            HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body)
-        }
+        Ok((status, resp_body)) => (status, resp_body),
         Err(e) => {
             let msg = e.to_string();
             let code = if msg.contains("413") { 413 } else { 502 };
-            HttpResponse::error_json(code, &msg)
+            return HttpResponse::error_json(code, &msg);
+        }
+    };
+
+    if let Some((new_sid, new_eps, is_dual_target)) = deferred_new_delete {
+        let (primary_status, _) = &primary_resp;
+        if !(200..=299).contains(primary_status) && *primary_status != 404 {
+            return HttpResponse::bytes(
+                primary_resp.0,
+                "application/json; charset=utf-8",
+                primary_resp.1,
+            );
+        }
+        let dual_hdrs = derive_shard_headers(fwd_hdrs, new_sid);
+        let label = if is_dual_target {
+            "dual-write target"
+        } else {
+            "pruning source"
+        };
+        match send_shard_write(
+            state,
+            new_sid,
+            &new_eps,
+            method,
+            path,
+            &forward_body,
+            &dual_hdrs,
+        ) {
+            Ok((200..=299 | 404, _)) => {}
+            Ok((code, b)) => {
+                return HttpResponse::error_json(
+                    code,
+                    &format!(
+                        "{label} shard {new_sid} DELETE HTTP {code}: {}",
+                        String::from_utf8_lossy(&b)
+                    ),
+                );
+            }
+            Err(e) => {
+                return HttpResponse::error_json(
+                    502,
+                    &format!("{label} shard {new_sid} DELETE error: {e}"),
+                );
+            }
         }
     }
+
+    HttpResponse::bytes(
+        primary_resp.0,
+        "application/json; charset=utf-8",
+        primary_resp.1,
+    )
 }
 
 fn infer_forwarded_content_type(req: &HttpRequest, body: &[u8]) -> &'static str {
@@ -20482,72 +20521,86 @@ fn broadcast_cluster_ddl(
     } else {
         Duration::from_secs(30)
     };
-    let outcomes: Vec<ShardHttpOutcome> = thread::scope(|scope| {
+    // During an active shard move (including Pruning), send cluster DDL/erasure statements to
+    // `active_migration.new_shard_id` last, after all old shards have answered, so the new
+    // shard's `erase_seq` never advances while an old shard still holds rows.
+    let deferred_new_shard: Option<(u32, Vec<String>)> = state
+        .active_migration_new_shard_id()
+        .filter(|_| shards.len() > 1)
+        .and_then(|new_sid| {
+            shards
+                .iter()
+                .position(|(sid, _)| *sid == new_sid)
+                .map(|pos| shards.remove(pos))
+        });
+    let dispatch_one = |sid: u32, eps: &[String]| -> ShardHttpOutcome {
+        let q_bytes = q_body.as_slice();
+        if let Some(ref router) = state.multi_raft_router {
+            if router.tracker().candidate_replicas(sid).is_empty() {
+                return (
+                    sid,
+                    Ok((
+                        503,
+                        format!(
+                            "Multi-Raft shard {sid} has no registered Raft replicas; refusing single-replica HTTP DDL fallback"
+                        )
+                        .into_bytes(),
+                    )),
+                );
+            }
+            if allow_direct_multiraft {
+                let ddl_cmd = crate::cluster::multi_raft::MultiRaftCmd::execute_ddl(
+                    0,
+                    sql.to_string(),
+                    role_ref.map(str::to_string),
+                );
+                let res = match router.propose_cmd_with_admin_assertion_and_fields(
+                    sid,
+                    &ddl_cmd,
+                    None,
+                    ddl_assertion_ref,
+                    spans_clear_propose_fields_ref,
+                    propose_timeout,
+                ) {
+                    Ok(_) => Ok((200u16, Vec::new())),
+                    Err(e) => Ok(map_direct_ddl_propose_err_to_http(sid, sql, e)),
+                };
+                return (sid, res);
+            }
+            let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+            let res = propose_http_write_via_multiraft_with_fields_and_timeout(
+                router,
+                sid,
+                "POST",
+                "/api/v1/query",
+                q_bytes,
+                &sh_hdrs,
+                spans_clear_propose_fields_ref,
+                propose_timeout,
+            );
+            return (sid, res);
+        }
+        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+        let res = send_with_safe_failover(
+            state,
+            eps,
+            "POST",
+            "/api/v1/query",
+            q_bytes,
+            &sh_hdrs,
+            false,
+            state.max_fanin_bytes,
+        );
+        (sid, res)
+    };
+    let mut outcomes: Vec<ShardHttpOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = shards
             .iter()
             .map(|(sid_ref, eps_ref)| {
                 let sid = *sid_ref;
                 let eps = eps_ref.clone();
-                let q_bytes = q_body.as_slice();
-                scope.spawn(move || {
-                    if let Some(ref router) = state.multi_raft_router {
-                        if router.tracker().candidate_replicas(sid).is_empty() {
-                            return (
-                                sid,
-                                Ok((
-                                    503,
-                                    format!(
-                                        "Multi-Raft shard {sid} has no registered Raft replicas; refusing single-replica HTTP DDL fallback"
-                                    )
-                                    .into_bytes(),
-                                )),
-                            );
-                        }
-                        if allow_direct_multiraft {
-                            let ddl_cmd = crate::cluster::multi_raft::MultiRaftCmd::execute_ddl(
-                                0,
-                                sql.to_string(),
-                                role_ref.map(str::to_string),
-                            );
-                            let res = match router.propose_cmd_with_admin_assertion_and_fields(
-                                sid,
-                                &ddl_cmd,
-                                None,
-                                ddl_assertion_ref,
-                                spans_clear_propose_fields_ref,
-                                propose_timeout,
-                            ) {
-                                Ok(_) => Ok((200u16, Vec::new())),
-                                Err(e) => Ok(map_direct_ddl_propose_err_to_http(sid, sql, e)),
-                            };
-                            return (sid, res);
-                        }
-                        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
-                        let res = propose_http_write_via_multiraft_with_fields_and_timeout(
-                            router,
-                            sid,
-                            "POST",
-                            "/api/v1/query",
-                            q_bytes,
-                            &sh_hdrs,
-                            spans_clear_propose_fields_ref,
-                            propose_timeout,
-                        );
-                        return (sid, res);
-                    }
-                    let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
-                    let res = send_with_safe_failover(
-                        state,
-                        &eps,
-                        "POST",
-                        "/api/v1/query",
-                        q_bytes,
-                        &sh_hdrs,
-                        false,
-                        state.max_fanin_bytes,
-                    );
-                    (sid, res)
-                })
+                let dispatch = &dispatch_one;
+                scope.spawn(move || dispatch(sid, &eps))
             })
             .collect();
         handles
@@ -20559,6 +20612,9 @@ fn broadcast_cluster_ddl(
             })
             .collect()
     });
+    if let Some((sid, eps)) = deferred_new_shard {
+        outcomes.push(dispatch_one(sid, &eps));
+    }
 
     let mut committed = Vec::new();
     let mut failed = Vec::new();
@@ -44379,17 +44435,21 @@ fn run_post_cutover_roll_forward_inner(
     Ok(report_json)
 }
 
-/// Probe a shard's per-column `spans` `CLEAR COLUMN` modes via `/api/v1/internal/shard/export`
-/// (`None` when a legacy replica omits `spans_clear_modes`, `Some(map)` otherwise) and immediately
-/// release any pinned export snapshot.
-fn probe_shard_spans_clear_modes(
+/// Probe a shard's per-column `spans` `CLEAR COLUMN` modes and `erase_seq` via
+/// `/api/v1/internal/shard/export` (`None` when an earlier release or Multi-Raft shard omits a
+/// field) and immediately release any pinned export snapshot.
+#[allow(clippy::type_complexity)]
+fn probe_shard_export_metadata(
     state: &CoordinatorState,
     shard_id: u32,
     endpoints: &[String],
     internal_hdrs: &[(String, String)],
     rebalance_epoch: u64,
     del_seq: u64,
-) -> std::result::Result<Option<BTreeMap<String, crate::engine::SpansClearMode>>, (u16, String)> {
+) -> std::result::Result<
+    (Option<BTreeMap<String, crate::engine::SpansClearMode>>, Option<u64>),
+    (u16, String),
+> {
     let probe_seq = state.migration_export_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let export_id =
         format!("rebalance-{rebalance_epoch}-modes-s{shard_id}-d{del_seq}-p{probe_seq}");
@@ -44439,7 +44499,20 @@ fn probe_shard_spans_clear_modes(
             state.max_fanin_bytes,
         );
     }
-    Ok(crate::engine::parse_spans_clear_modes_json(&val))
+    let erase_seq = if state.multi_raft_router.is_some() {
+        None
+    } else {
+        val.get("erase_seq").and_then(|v| v.as_u64())
+    };
+    Ok((crate::engine::parse_spans_clear_modes_json(&val), erase_seq))
+}
+
+fn is_migration_aborted(state: &CoordinatorState, new_shard_id: u32) -> bool {
+    state.active_migration.read().ok().is_some_and(|g| {
+        g.as_ref().is_some_and(|m| {
+            m.new_shard_id == new_shard_id && matches!(m.phase, RebalancePhase::Aborted(_))
+        })
+    })
 }
 
 /// Paginate hydrated spans AND eval scores from every source shard, select records owned by
@@ -44460,14 +44533,7 @@ fn backfill_pass_for_migration(
     let mut imported_count = 0u64;
     let dst_probe_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
     let mut dst_clear_modes_seq = state.migration_delete_seq.load(Ordering::Acquire);
-    let mut dst_clear_modes = probe_shard_spans_clear_modes(
-        state,
-        new_shard_id,
-        new_eps,
-        &dst_probe_hdrs,
-        rebalance_epoch,
-        dst_clear_modes_seq,
-    )?;
+    let mut dst_clear_modes: Option<BTreeMap<String, crate::engine::SpansClearMode>> = None;
 
     const MAX_EXPORT_CONFLICT_RESTARTS: u32 = 3;
 
@@ -44482,23 +44548,20 @@ fn backfill_pass_for_migration(
         let mut offset = 0usize;
         let mut src_migrated_traces: HashSet<String> = HashSet::new();
         let mut src_imported_count = 0u64;
+        let mut src_erase_seq: Option<u64> = None;
+        let mut dst_erase_seq: Option<u64> = None;
+        let mut need_dst_probe = true;
         loop {
-            if state
-                .active_migration
-                .read()
-                .ok()
-                .is_some_and(|g| {
-                    g.as_ref().is_some_and(|m| {
-                        m.new_shard_id == new_shard_id
-                            && matches!(m.phase, RebalancePhase::Aborted(_))
-                    })
-                })
-            {
+            if is_migration_aborted(state, new_shard_id) {
                 return Err((409, "migration aborted during backfill".into()));
             }
             // Serialize each `(export_page -> import_page)` step against concurrent deletes/purges
-            // (`TRA-18`) so a page exported BEFORE a delete can NEVER be imported AFTER the delete!
+            // on this coordinator, while `if_erase_seq` fences concurrent erasures routed through
+            // sibling coordinators.
             let _page_mut_lock = state.migration_mutation_lock.lock().ok();
+            if is_migration_aborted(state, new_shard_id) {
+                return Err((409, "migration aborted during backfill".into()));
+            }
             let observed_del_seq = state.migration_delete_seq.load(Ordering::Acquire);
             if observed_del_seq != current_del_seq {
                 current_del_seq = observed_del_seq;
@@ -44509,10 +44572,12 @@ fn backfill_pass_for_migration(
                 offset = 0;
                 src_migrated_traces.clear();
                 src_imported_count = 0;
+                src_erase_seq = None;
+                need_dst_probe = true;
             }
-            if observed_del_seq != dst_clear_modes_seq {
+            if observed_del_seq != dst_clear_modes_seq || (offset == 0 && need_dst_probe) {
                 dst_clear_modes_seq = observed_del_seq;
-                dst_clear_modes = probe_shard_spans_clear_modes(
+                let (modes, eq) = probe_shard_export_metadata(
                     state,
                     new_shard_id,
                     new_eps,
@@ -44520,6 +44585,9 @@ fn backfill_pass_for_migration(
                     rebalance_epoch,
                     dst_clear_modes_seq,
                 )?;
+                dst_clear_modes = modes;
+                dst_erase_seq = eq;
+                need_dst_probe = false;
             }
             let path = format!(
                 "/api/v1/internal/shard/export?offset={offset}&limit={PAGE_LIMIT}&export_id={export_id}"
@@ -44535,21 +44603,37 @@ fn backfill_pass_for_migration(
                 state.max_fanin_bytes,
             )
             .map_err(|e| (502, format!("export from shard {src_sid} failed: {e}")))?;
-            if state
-                .active_migration
-                .read()
-                .ok()
-                .is_some_and(|g| {
-                    g.as_ref().is_some_and(|m| {
-                        m.new_shard_id == new_shard_id
-                            && matches!(m.phase, RebalancePhase::Aborted(_))
-                    })
-                })
-            {
+            if is_migration_aborted(state, new_shard_id) {
                 return Err((409, "migration aborted during backfill".into()));
             }
 
             if code == 409 && offset > 0 {
+                let src_409_erase_seq = if state.multi_raft_router.is_some() {
+                    None
+                } else {
+                    json::parse(&String::from_utf8_lossy(&body))
+                        .ok()
+                        .and_then(|v| v.get("erase_seq").and_then(|x| x.as_u64()))
+                };
+                let src_erased = matches!(
+                    (src_erase_seq, src_409_erase_seq),
+                    (Some(prev), Some(curr)) if curr != prev
+                );
+                if src_erased {
+                    export_attempt += 1;
+                    eprintln!(
+                        "[trajectdb][coordinator] backfill export from shard {src_sid} (export_id={export_id}) received HTTP 409 at offset {offset} after source erase_seq changed; restarting from offset 0"
+                    );
+                    export_id = format!(
+                        "rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}-p{pass_seq}-t{export_attempt}"
+                    );
+                    offset = 0;
+                    src_migrated_traces.clear();
+                    src_imported_count = 0;
+                    src_erase_seq = None;
+                    need_dst_probe = true;
+                    continue;
+                }
                 if conflict_restarts < MAX_EXPORT_CONFLICT_RESTARTS {
                     conflict_restarts += 1;
                     export_attempt += 1;
@@ -44562,6 +44646,8 @@ fn backfill_pass_for_migration(
                     offset = 0;
                     src_migrated_traces.clear();
                     src_imported_count = 0;
+                    src_erase_seq = None;
+                    need_dst_probe = true;
                     continue;
                 }
                 return Err((
@@ -44592,6 +44678,9 @@ fn backfill_pass_for_migration(
                     format!("invalid JSON from shard {src_sid} export: {e}"),
                 )
             })?;
+            if offset == 0 && state.multi_raft_router.is_none() {
+                src_erase_seq = val.get("erase_seq").and_then(|v| v.as_u64());
+            }
             let src_clear_modes = crate::engine::parse_spans_clear_modes_json(&val);
             // Fail closed on the coordinator BEFORE proposing any `/shard/import` Raft entry
             // whenever source and target shards hold mismatched L1/L2 `CLEAR COLUMN` modes (or
@@ -44629,7 +44718,7 @@ fn backfill_pass_for_migration(
                     .to_canonical_string()
                     .into_bytes();
                 let imp_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
-                let imp_path = match src_clear_modes.as_ref() {
+                let mut imp_path = match src_clear_modes.as_ref() {
                     None => format!(
                         "/api/v1/internal/shard/import?spans_clear_modes={}",
                         crate::engine::SPANS_CLEAR_MODES_LEGACY_UNKNOWN
@@ -44640,6 +44729,10 @@ fn backfill_pass_for_migration(
                     ),
                     Some(_) => "/api/v1/internal/shard/import".to_string(),
                 };
+                if let Some(seq) = dst_erase_seq {
+                    let sep = if imp_path.contains('?') { '&' } else { '?' };
+                    imp_path.push_str(&format!("{sep}if_erase_seq={seq}"));
+                }
                 let (imp_code, imp_body) = send_shard_write(
                     state,
                     new_shard_id,
@@ -44655,6 +44748,21 @@ fn backfill_pass_for_migration(
                         format!("import into new shard {new_shard_id} failed: {e}"),
                     )
                 })?;
+                if imp_code == 409 && crate::server::routes::is_erased_since_export_body(&imp_body) {
+                    export_attempt += 1;
+                    eprintln!(
+                        "[trajectdb][coordinator] import into new shard {new_shard_id} from shard {src_sid} received HTTP 409 erased_since_export; restarting source from offset 0"
+                    );
+                    export_id = format!(
+                        "rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}-p{pass_seq}-t{export_attempt}"
+                    );
+                    offset = 0;
+                    src_migrated_traces.clear();
+                    src_imported_count = 0;
+                    src_erase_seq = None;
+                    need_dst_probe = true;
+                    continue;
+                }
                 if !(200..300).contains(&imp_code) {
                     let err_code = if matches!(imp_code, 401 | 403 | 409) {
                         imp_code
@@ -44687,58 +44795,118 @@ fn backfill_pass_for_migration(
         imported_count += src_imported_count;
 
         // Also export & migrate eval scores belonging to traces routed to `new_shard_id`
-        // (serialized under `migration_mutation_lock` so deleted scores cannot resurrect!).
-        let _score_mut_lock = state.migration_mutation_lock.lock().ok();
-        let exported_scores = export_scores_for_rebalance(state, *src_sid, src_eps, internal_hdrs)?;
-        let mut scores_to_transfer = Vec::new();
-        for row in &exported_scores {
-            if let Some(tid_raw) = row.get("trace_id").and_then(|v| v.as_str()) {
-                let key = canonical_shard_key(tid_raw);
-                if target_ring.route(&key).map(|s| s.shard_id) == Some(new_shard_id)
-                    && let Ok(sc) = EvalScore::from_json(row)
-                {
-                    migrated_by_source
-                        .entry(*src_sid)
-                        .or_default()
-                        .insert(tid_raw.to_string());
-                    scores_to_transfer.push(sc.to_replication_json());
+        // (serialized under `migration_mutation_lock` and fenced with `if_erase_seq` so erased
+        // scores from sibling coordinators cannot land after an erasure).
+        let mut accepted_scores: HashSet<(String, u64)> = HashSet::new();
+        loop {
+            if is_migration_aborted(state, new_shard_id) {
+                return Err((409, "migration aborted during backfill".into()));
+            }
+            let score_mut_lock = state.migration_mutation_lock.lock().ok();
+            if is_migration_aborted(state, new_shard_id) {
+                drop(score_mut_lock);
+                return Err((409, "migration aborted during backfill".into()));
+            }
+            let score_del_seq = state.migration_delete_seq.load(Ordering::Acquire);
+            let score_dst_erase_seq = if state.multi_raft_router.is_some() {
+                None
+            } else {
+                let (_, eq) = probe_shard_export_metadata(
+                    state,
+                    new_shard_id,
+                    new_eps,
+                    &dst_probe_hdrs,
+                    rebalance_epoch,
+                    score_del_seq,
+                )?;
+                eq
+            };
+            let exported_scores =
+                export_scores_for_rebalance(state, *src_sid, src_eps, internal_hdrs)?;
+            if is_migration_aborted(state, new_shard_id) {
+                drop(score_mut_lock);
+                return Err((409, "migration aborted during backfill".into()));
+            }
+            let mut scores_to_transfer: Vec<((String, u64), JsonValue)> = Vec::new();
+            for row in &exported_scores {
+                if let Some(tid_raw) = row.get("trace_id").and_then(|v| v.as_str()) {
+                    let key = canonical_shard_key(tid_raw);
+                    if target_ring.route(&key).map(|s| s.shard_id) == Some(new_shard_id)
+                        && let Ok(sc) = EvalScore::from_json(row)
+                    {
+                        migrated_by_source
+                            .entry(*src_sid)
+                            .or_default()
+                            .insert(tid_raw.to_string());
+                        let raw_ver = row.get("version_ns").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let dedup_key = (sc.lsm_key(), raw_ver);
+                        if !accepted_scores.contains(&dedup_key) {
+                            scores_to_transfer.push((dedup_key, sc.to_replication_json()));
+                        }
+                    }
                 }
             }
-        }
-        for chunk in scores_to_transfer.chunks(1_000) {
-            let payload = JsonValue::Array(chunk.to_vec())
-                .to_canonical_string()
-                .into_bytes();
-            let sc_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
-            let (imp_code, imp_body) = send_shard_write(
-                state,
-                new_shard_id,
-                new_eps,
-                "POST",
-                "/api/v1/scores",
-                &payload,
-                &sc_hdrs,
-            )
-            .map_err(|e| {
-                (
-                    502,
-                    format!("score import into new shard {new_shard_id} failed: {e}"),
+            let score_path = match score_dst_erase_seq {
+                Some(seq) => format!("/api/v1/scores?if_erase_seq={seq}"),
+                None => "/api/v1/scores".to_string(),
+            };
+            let mut erased_conflict = false;
+            for chunk in scores_to_transfer.chunks(1_000) {
+                if is_migration_aborted(state, new_shard_id) {
+                    drop(score_mut_lock);
+                    return Err((409, "migration aborted during backfill".into()));
+                }
+                let chunk_json: Vec<JsonValue> =
+                    chunk.iter().map(|(_, rep)| rep.clone()).collect();
+                let payload = JsonValue::Array(chunk_json)
+                    .to_canonical_string()
+                    .into_bytes();
+                let sc_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
+                let (imp_code, imp_body) = send_shard_write(
+                    state,
+                    new_shard_id,
+                    new_eps,
+                    "POST",
+                    &score_path,
+                    &payload,
+                    &sc_hdrs,
                 )
-            })?;
-            if !(200..300).contains(&imp_code) {
-                let err_code = if imp_code == 401 || imp_code == 403 {
-                    imp_code
-                } else {
-                    502
-                };
-                return Err((
-                    err_code,
-                    format!(
-                        "score import into new shard {new_shard_id} HTTP {imp_code}: {}",
-                        String::from_utf8_lossy(&imp_body)
-                    ),
-                ));
+                .map_err(|e| {
+                    (
+                        502,
+                        format!("score import into new shard {new_shard_id} failed: {e}"),
+                    )
+                })?;
+                if imp_code == 409 && crate::server::routes::is_erased_since_export_body(&imp_body) {
+                    erased_conflict = true;
+                    break;
+                }
+                if !(200..300).contains(&imp_code) {
+                    let err_code = if imp_code == 401 || imp_code == 403 {
+                        imp_code
+                    } else {
+                        502
+                    };
+                    return Err((
+                        err_code,
+                        format!(
+                            "score import into new shard {new_shard_id} HTTP {imp_code}: {}",
+                            String::from_utf8_lossy(&imp_body)
+                        ),
+                    ));
+                }
+                for (dedup_key, _) in chunk {
+                    accepted_scores.insert(dedup_key.clone());
+                }
             }
+            drop(score_mut_lock);
+            if erased_conflict {
+                if is_migration_aborted(state, new_shard_id) {
+                    return Err((409, "migration aborted during backfill".into()));
+                }
+                continue;
+            }
+            break;
         }
     }
     Ok(imported_count)
@@ -57896,4 +58064,341 @@ mod route_fence_cutover_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+}
+
+
+#[cfg(test)]
+mod erase_seq_backfill_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn read_http_req(stream: &mut std::net::TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let req_line = head.lines().next().unwrap_or_default().to_string();
+        let body_len = head
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while buf.len() < head_end + body_len {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        Some((req_line, buf[head_end..head_end + body_len.min(buf.len() - head_end)].to_vec()))
+    }
+
+    #[test]
+    fn score_backfill_retries_only_unaccepted_scores_and_handles_legacy_shards_without_erase_seq() {
+        let mut source_ring = ConsistentHashRing::new(16);
+        let mut target_ring = ConsistentHashRing::new(16);
+        // Pick a trace_id routed to shard 1 in target_ring.
+        source_ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        target_ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        target_ring.add_shard(1, vec!["http://127.0.0.1:2".into()]);
+        let target_tid = (1u128..5000)
+            .map(|k| format!("{:032x}", 0x9900_0000_0000_0000u128 + k))
+            .find(|tid| target_ring.route(tid).map(|s| s.shard_id) == Some(1))
+            .expect("trace routed to shard 1");
+
+        // Build 1,200 scores so chunk 1 has 1,000 and chunk 2 has 200.
+        let mut scores_initial = Vec::with_capacity(1_200);
+        for i in 0..1_200usize {
+            let mut m = BTreeMap::new();
+            m.insert("score_id".into(), JsonValue::String(format!("sc-{i:04}")));
+            m.insert("trace_id".into(), JsonValue::String(target_tid.clone()));
+            m.insert("name".into(), JsonValue::String("acc".into()));
+            m.insert("value_num".into(), JsonValue::Float(1.0));
+            m.insert("source".into(), JsonValue::String("API".into()));
+            m.insert("version_ns".into(), JsonValue::Int(1_700_000_000_000_000_000 + i as i64));
+            scores_initial.push(JsonValue::Object(m));
+        }
+        // On second export (after erasure), drop sc-1199 (from chunk 2) and keep the rest.
+        let mut scores_after_erase = scores_initial.clone();
+        scores_after_erase.pop();
+
+        let src_export_calls = Arc::new(AtomicU64::new(0));
+        let src_calls_c = src_export_calls.clone();
+        let scores_1 = JsonValue::Object(BTreeMap::from([
+            ("count".into(), JsonValue::Int(scores_initial.len() as i64)),
+            ("scores".into(), JsonValue::Array(scores_initial)),
+        ]))
+        .to_canonical_string();
+        let scores_2 = JsonValue::Object(BTreeMap::from([
+            ("count".into(), JsonValue::Int(scores_after_erase.len() as i64)),
+            ("scores".into(), JsonValue::Array(scores_after_erase)),
+        ]))
+        .to_canonical_string();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let src_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let src_addr = format!("http://{}", src_listener.local_addr().unwrap());
+        src_listener.set_nonblocking(true).unwrap();
+        let stop_src = stop.clone();
+        let src_t = thread::spawn(move || {
+            while !stop_src.load(Ordering::Acquire) {
+                match src_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        let (status, body) = if req_line.contains("/internal/shard/export_scores") {
+                            let n = src_calls_c.fetch_add(1, Ordering::AcqRel) + 1;
+                            if n == 1 {
+                                (200, scores_1.as_str())
+                            } else {
+                                (200, scores_2.as_str())
+                            }
+                        } else {
+                            (200, r#"{"count":0,"erase_seq":50,"spans":[]}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dst_seq = Arc::new(AtomicU64::new(77));
+        let dst_score_posts: Arc<Mutex<Vec<(String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let dst_posts_c = dst_score_posts.clone();
+        let dst_seq_c = dst_seq.clone();
+        let dst_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dst_addr = format!("http://{}", dst_listener.local_addr().unwrap());
+        dst_listener.set_nonblocking(true).unwrap();
+        let stop_dst = stop.clone();
+        let dst_t = thread::spawn(move || {
+            while !stop_dst.load(Ordering::Acquire) {
+                match dst_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let Some((req_line, body)) = read_http_req(&mut s) else { continue };
+                        let (status, resp_body) = if req_line.contains("/api/v1/scores") {
+                            let count = json::parse(&String::from_utf8_lossy(&body))
+                                .ok()
+                                .and_then(|v| v.as_array().map(|a| a.len()))
+                                .unwrap_or(0);
+                            let mut posts = dst_posts_c.lock().unwrap();
+                            let post_idx = posts.len() + 1;
+                            posts.push((req_line.clone(), count));
+                            drop(posts);
+                            if post_idx == 2 {
+                                // Simulate erasure bumping dst erase_seq before chunk 2 lands!
+                                dst_seq_c.store(78, Ordering::Release);
+                                (
+                                    409,
+                                    r#"{"error":"Conflict: erased_since_export","error_class":"erased_since_export"}"#
+                                        .to_string(),
+                                )
+                            } else {
+                                (201, format!(r#"{{"upserted":{count}}}"#))
+                            }
+                        } else {
+                            let cur = dst_seq_c.load(Ordering::Acquire);
+                            (200, format!(r#"{{"count":0,"erase_seq":{cur},"spans":[]}}"#))
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut s_ring = ConsistentHashRing::new(16);
+        s_ring.add_shard(0, vec![src_addr.clone()]);
+        let mut t_ring = s_ring.clone();
+        t_ring.add_shard(1, vec![dst_addr.clone()]);
+        let coord = spawn_coordinator_with_config(s_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut migrated = HashMap::new();
+        backfill_pass_for_migration(
+            coord.state(),
+            &[(0, vec![src_addr])],
+            1,
+            &[dst_addr],
+            &t_ring,
+            &[],
+            11,
+            &mut migrated,
+        )
+        .expect("score backfill must succeed after partial-chunk 409 retry");
+
+        let posts = dst_score_posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 3, "expected chunk1(201), chunk2(409), retry(201): {posts:?}");
+        assert_eq!(posts[0].1, 1_000, "chunk 1 sends 1,000 scores");
+        assert!(posts[0].0.contains("if_erase_seq=77"), "chunk 1 uses seq 77: {}", posts[0].0);
+        assert_eq!(posts[1].1, 200, "chunk 2 sends 200 scores");
+        assert!(posts[1].0.contains("if_erase_seq=77"), "chunk 2 uses seq 77: {}", posts[1].0);
+        assert_eq!(
+            posts[2].1, 199,
+            "retry must skip the 1,000 already-accepted scores and send only the 199 remaining unaccepted scores"
+        );
+        assert!(posts[2].0.contains("if_erase_seq=78"), "retry uses refreshed seq 78: {}", posts[2].0);
+
+        stop.store(true, Ordering::Release);
+        let _ = src_t.join();
+        let _ = dst_t.join();
+
+        // Also confirm a legacy target shard omitting erase_seq receives no if_erase_seq param.
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let leg_posts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let leg_posts_c = leg_posts.clone();
+        let leg_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let leg_addr = format!("http://{}", leg_listener.local_addr().unwrap());
+        leg_listener.set_nonblocking(true).unwrap();
+        let stop2_c = stop2.clone();
+        let leg_t = thread::spawn(move || {
+            while !stop2_c.load(Ordering::Acquire) {
+                match leg_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        leg_posts_c.lock().unwrap().push(req_line.clone());
+                        let (status, body) = if req_line.contains("/api/v1/scores") {
+                            (201, r#"{"upserted":1}"#)
+                        } else if req_line.contains("/internal/shard/export_scores") {
+                            (200, r#"{"count":0,"scores":[]}"#)
+                        } else {
+                            (200, r#"{"count":0,"spans":[]}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut s_ring2 = ConsistentHashRing::new(16);
+        s_ring2.add_shard(0, vec![leg_addr.clone()]);
+        let mut t_ring2 = s_ring2.clone();
+        t_ring2.add_shard(1, vec![leg_addr.clone()]);
+        let coord2 = spawn_coordinator_with_config(s_ring2, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut migrated2 = HashMap::new();
+        backfill_pass_for_migration(
+            coord2.state(),
+            &[(0, vec![leg_addr.clone()])],
+            1,
+            &[leg_addr],
+            &t_ring2,
+            &[],
+            12,
+            &mut migrated2,
+        )
+        .expect("legacy shard without erase_seq must copy cleanly");
+        assert!(
+            leg_posts
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|l| !l.contains("if_erase_seq")),
+            "legacy shard omitting erase_seq must not receive if_erase_seq"
+        );
+        stop2.store(true, Ordering::Release);
+        let _ = leg_t.join();
+    }
+
+    #[test]
+    fn keyed_delete_sends_active_migration_new_shard_last() {
+        let order: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawn_rec = |sid: u32, order: Arc<Mutex<Vec<u32>>>, stop: Arc<AtomicBool>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let j = thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                            if req_line.starts_with("DELETE ") {
+                                order.lock().unwrap().push(sid);
+                            }
+                            let body = r#"{"spans_purged":0}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, j)
+        };
+
+        let (addr0, j0) = spawn_rec(0, order.clone(), stop.clone());
+        let (addr1, j1) = spawn_rec(1, order.clone(), stop.clone());
+
+        let mut source_ring = ConsistentHashRing::new(16);
+        source_ring.add_shard(0, vec![addr0.clone()]);
+        let mut target_ring = source_ring.clone();
+        target_ring.add_shard(1, vec![addr1.clone()]);
+        let tid = (1u128..5000)
+            .map(|k| format!("{:032x}", 0x8800_0000_0000_0000u128 + k))
+            .find(|t| target_ring.route(t).map(|sg| sg.shard_id) == Some(1))
+            .unwrap();
+
+        let coord = spawn_coordinator_with_config(source_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut mig = ActiveMigration::new(1, vec![addr1], target_ring);
+        mig.dual_write_active = true;
+        mig.phase = RebalancePhase::Backfilling;
+        *coord.state().active_migration.write().unwrap() = Some(mig);
+
+        let resp = forward_to_key_shard(
+            coord.state(),
+            &tid,
+            "DELETE",
+            &format!("/api/v1/traces/{tid}"),
+            &[],
+            &[],
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![0, 1],
+            "keyed DELETE must ask old shard 0 before active_migration.new_shard_id (1)"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = j0.join();
+        let _ = j1.join();
+    }
 }

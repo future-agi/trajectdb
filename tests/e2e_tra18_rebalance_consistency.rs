@@ -2360,3 +2360,1479 @@ fn test_11_raft_restart_in_preparing_auto_abort_and_subsequent_rebalance() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+// ── Two-Coordinator Rebalance Erasure Consistency Tests ──────────────────────────────────────────
+
+fn http_req_raw_timeout(
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    read_timeout: Duration,
+) -> std::io::Result<(u16, String, Vec<u8>)> {
+    let mut stream = TcpStream::connect_timeout(
+        &addr.parse().expect("valid socket addr"),
+        Duration::from_secs(5),
+    )?;
+    stream.set_read_timeout(Some(read_timeout))?;
+    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+    let body_bytes = body.unwrap_or(&[]);
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body_bytes.len()
+    );
+    let mut has_ct = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            has_ct = true;
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_ct && !body_bytes.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes())?;
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes)?;
+    }
+    stream.flush()?;
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP header end")
+        })?;
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut content_type = "application/json; charset=utf-8".to_string();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-type")
+        {
+            content_type = v.trim().to_string();
+        }
+    }
+    let mut resp_body = raw[header_end + 4..].to_vec();
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        resp_body = decode_chunked(&resp_body);
+    }
+    Ok((status, content_type, resp_body))
+}
+
+fn http_req_timeout(
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    read_timeout: Duration,
+) -> std::io::Result<(u16, String)> {
+    let (st, _ct, bytes) = http_req_raw_timeout(addr, method, path, headers, body, read_timeout)?;
+    Ok((st, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+struct GateRule {
+    id: &'static str,
+    method: &'static str,
+    bare_path: &'static str,
+    query_contains: Option<String>,
+    query_excludes: Vec<String>,
+    target_occurrences: Option<std::collections::HashSet<usize>>,
+    matched_count: usize,
+    armed: bool,
+}
+
+struct HeldGateRequest {
+    rule_id: &'static str,
+    path: String,
+    body: Vec<u8>,
+    released: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+struct RecordedGateRequest {
+    method: String,
+    path: String,
+    status: u16,
+}
+
+#[derive(Default)]
+struct GateProxyInner {
+    rules: Vec<GateRule>,
+    held: Vec<HeldGateRequest>,
+    started: Vec<(String, String)>,
+    recorded: Vec<RecordedGateRequest>,
+}
+
+struct GateProxy {
+    listen_addr: String,
+    state: Arc<(Mutex<GateProxyInner>, std::sync::Condvar)>,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl GateProxy {
+    fn spawn(upstream: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind gate proxy");
+        let listen_addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+
+        let state = Arc::new((Mutex::new(GateProxyInner::default()), std::sync::Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let st_bg = state.clone();
+        let stop_bg = stop.clone();
+
+        let join = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let up = upstream.clone();
+                        let st = st_bg.clone();
+                        let sp = stop_bg.clone();
+                        thread::spawn(move || {
+                            let _ = handle_gate_proxy_conn(stream, &up, &st, &sp);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            listen_addr,
+            state,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn add_rule(
+        &self,
+        id: &'static str,
+        method: &'static str,
+        bare_path: &'static str,
+        query_contains: Option<&str>,
+        query_excludes: &[&str],
+        target_occurrences: Option<&[usize]>,
+    ) {
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        g.rules.push(GateRule {
+            id,
+            method,
+            bare_path,
+            query_contains: query_contains.map(str::to_string),
+            query_excludes: query_excludes.iter().map(|s| (*s).to_string()).collect(),
+            target_occurrences: target_occurrences.map(|s| s.iter().copied().collect()),
+            matched_count: 0,
+            armed: true,
+        });
+        cv.notify_all();
+    }
+
+    fn disarm(&self, rule_id: &str) {
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        for r in &mut g.rules {
+            if r.id == rule_id {
+                r.armed = false;
+            }
+        }
+        cv.notify_all();
+    }
+
+    fn wait_for_held(&self, rule_id: &str, timeout: Duration) -> (String, Vec<u8>) {
+        let (lock, cv) = &*self.state;
+        let deadline = Instant::now() + timeout;
+        let mut g = lock.lock().unwrap();
+        loop {
+            if let Some(item) = g.held.iter().find(|h| h.rule_id == rule_id) {
+                return (item.path.clone(), item.body.clone());
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out after {timeout:?} waiting for GateProxy rule '{rule_id}'"
+            );
+            let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+            g = ng;
+        }
+    }
+
+    fn release_one(&self, rule_id: &str) {
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        if let Some(pos) = g.held.iter().position(|h| h.rule_id == rule_id) {
+            let item = g.held.remove(pos);
+            let (rl, rcv) = &*item.released;
+            *rl.lock().unwrap() = true;
+            rcv.notify_all();
+            cv.notify_all();
+        }
+    }
+
+    fn release_all_and_disarm(&self) {
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        for r in &mut g.rules {
+            r.armed = false;
+        }
+        for item in g.held.drain(..) {
+            let (rl, rcv) = &*item.released;
+            *rl.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            rcv.notify_all();
+        }
+        cv.notify_all();
+    }
+
+    fn count_started(&self, method: &str, bare_path: &str) -> usize {
+        let (lock, _) = &*self.state;
+        let g = lock.lock().unwrap();
+        g.started
+            .iter()
+            .filter(|(m, p)| m == method && p.split('?').next().unwrap_or(p) == bare_path)
+            .count()
+    }
+
+    fn count_recorded_status(&self, method: &str, bare_path: &str, status: u16) -> usize {
+        let (lock, _) = &*self.state;
+        let g = lock.lock().unwrap();
+        g.recorded
+            .iter()
+            .filter(|r| {
+                r.method == method
+                    && r.path.split('?').next().unwrap_or(&r.path) == bare_path
+                    && r.status == status
+            })
+            .count()
+    }
+
+    fn wait_for_recorded_status(
+        &self,
+        method: &str,
+        bare_path: &str,
+        status: u16,
+        min_count: usize,
+        timeout: Duration,
+    ) {
+        let (lock, cv) = &*self.state;
+        let deadline = Instant::now() + timeout;
+        let mut g = lock.lock().unwrap();
+        loop {
+            let cnt = g
+                .recorded
+                .iter()
+                .filter(|r| {
+                    r.method == method
+                        && r.path.split('?').next().unwrap_or(&r.path) == bare_path
+                        && r.status == status
+                })
+                .count();
+            if cnt >= min_count {
+                return;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out after {timeout:?} waiting for {min_count}x {method} {bare_path} HTTP {status} (got {cnt})"
+            );
+            let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+            g = ng;
+        }
+    }
+}
+
+impl Drop for GateProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.release_all_and_disarm();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn handle_gate_proxy_conn(
+    stream: TcpStream,
+    upstream: &str,
+    state: &Arc<(Mutex<GateProxyInner>, std::sync::Condvar)>,
+    stop: &Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let mut req_line = String::new();
+        let n = reader.read_line(&mut req_line)?;
+        if n == 0 {
+            break;
+        }
+        let parts: Vec<&str> = req_line.split_whitespace().collect();
+        if parts.len() < 2 {
+            break;
+        }
+        let method = parts[0].to_string();
+        let path = parts[1].to_string();
+        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut content_len = 0usize;
+        let mut conn_close = false;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let t = line.trim_end_matches(['\r', '\n']);
+            if t.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = t.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vv = v.trim().to_string();
+                if kl == "content-length" {
+                    content_len = vv.parse().unwrap_or(0);
+                } else if kl == "connection" && vv.eq_ignore_ascii_case("close") {
+                    conn_close = true;
+                }
+                headers.push((k.trim().to_string(), vv));
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut body)?;
+        }
+
+        let bare = path.split('?').next().unwrap_or(&path);
+        let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let hold_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>> = {
+            let (lock, cv) = &**state;
+            let mut g = lock.lock().unwrap();
+            g.started.push((method.clone(), path.clone()));
+            let mut matched_rule_id: Option<&'static str> = None;
+            for r in &mut g.rules {
+                if !r.armed || r.method != method || r.bare_path != bare {
+                    continue;
+                }
+                if let Some(ref must) = r.query_contains
+                    && !query.contains(must.as_str())
+                {
+                    continue;
+                }
+                if r.query_excludes.iter().any(|ex| query.contains(ex.as_str())) {
+                    continue;
+                }
+                r.matched_count += 1;
+                let should_hold = r
+                    .target_occurrences
+                    .as_ref()
+                    .is_none_or(|occ| occ.contains(&r.matched_count));
+                if should_hold {
+                    matched_rule_id = Some(r.id);
+                    break;
+                }
+            }
+            if let Some(rule_id) = matched_rule_id {
+                let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                g.held.push(HeldGateRequest {
+                    rule_id,
+                    path: path.clone(),
+                    body: body.clone(),
+                    released: gate.clone(),
+                });
+                cv.notify_all();
+                Some(gate)
+            } else {
+                None
+            }
+        };
+
+        if let Some(gate) = hold_gate {
+            let (rl, rcv) = &*gate;
+            let mut done = rl.lock().unwrap();
+            while !*done && !stop.load(Ordering::Acquire) {
+                let (nd, _) = rcv.wait_timeout(done, Duration::from_millis(50)).unwrap();
+                done = nd;
+            }
+        }
+
+        let fwd_hdrs: Vec<(&str, &str)> = headers
+            .iter()
+            .filter(|(k, _)| {
+                !k.eq_ignore_ascii_case("host")
+                    && !k.eq_ignore_ascii_case("content-length")
+                    && !k.eq_ignore_ascii_case("connection")
+            })
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let (st, resp_ct, resp_bytes) = http_req_raw_timeout(
+            upstream,
+            &method,
+            &path,
+            &fwd_hdrs,
+            if body.is_empty() { None } else { Some(&body) },
+            Duration::from_secs(60),
+        )?;
+        {
+            let (lock, cv) = &**state;
+            let mut g = lock.lock().unwrap();
+            g.recorded.push(RecordedGateRequest {
+                method: method.clone(),
+                path: path.clone(),
+                status: st,
+            });
+            cv.notify_all();
+        }
+        let conn_hdr = if conn_close { "close" } else { "keep-alive" };
+        write!(
+            writer,
+            "HTTP/1.1 {st} OK\r\nContent-Type: {resp_ct}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+            resp_bytes.len()
+        )?;
+        writer.write_all(&resp_bytes)?;
+        writer.flush()?;
+        if conn_close {
+            break;
+        }
+    }
+    Ok(())
+}
+
+struct TwoCoordCluster {
+    dir: PathBuf,
+    _raft: ChildGuard,
+    _shards: Vec<ChildGuard>,
+    shard_addrs: Vec<String>,
+    proxy0: Option<GateProxy>,
+    proxy3: GateProxy,
+    _coord_a: ChildGuard,
+    _coord_b: ChildGuard,
+    coord_a: String,
+    coord_b: String,
+}
+
+impl TwoCoordCluster {
+    fn spawn(
+        prefix: &str,
+        use_proxy0: bool,
+        api_keys_file: Option<&Path>,
+        pre_init_shard: Option<&dyn Fn(&Path)>,
+    ) -> Self {
+        let bin = env!("CARGO_BIN_EXE_trajectdb");
+        let dir = make_temp_dir(prefix);
+
+        let raft_rpc_addr = format!("127.0.0.1:{}", free_port());
+        let raft_http_addr = format!("127.0.0.1:{}", free_port());
+        let raft = ChildGuard::new(
+            Command::new(bin)
+                .args([
+                    "raft",
+                    "--id",
+                    "1",
+                    "--bind",
+                    &raft_rpc_addr,
+                    "--health-bind",
+                    &raft_http_addr,
+                    "--data",
+                    dir.join("raft1").to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn raft"),
+        );
+        wait_until(Duration::from_secs(15), "raft control plane ready", || {
+            http_req(&raft_http_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+        });
+
+        let mut shard_addrs = Vec::new();
+        let mut shards = Vec::new();
+        for i in 0..4usize {
+            let sdir = dir.join(format!("shard_{i}"));
+            if let Some(init_fn) = pre_init_shard {
+                init_fn(&sdir);
+            }
+            let addr = format!("127.0.0.1:{}", free_port());
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                "serve",
+                "--data",
+                sdir.to_str().unwrap(),
+                "--node-id",
+                &format!("s{i}"),
+                "--bind",
+                &addr,
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--wal-fsync-every",
+                "1",
+            ]);
+            if let Some(kf) = api_keys_file {
+                cmd.args(["--api-keys-file", kf.to_str().unwrap()]);
+            }
+            shards.push(ChildGuard::new(
+                cmd.stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn shard"),
+            ));
+            shard_addrs.push(addr);
+        }
+        wait_until(Duration::from_secs(15), "4 shards healthy", || {
+            shard_addrs
+                .iter()
+                .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+        });
+
+        let proxy0 = use_proxy0.then(|| GateProxy::spawn(shard_addrs[0].clone()));
+        let proxy3 = GateProxy::spawn(shard_addrs[3].clone());
+        let s0_ep = proxy0
+            .as_ref()
+            .map(|p| p.listen_addr.as_str())
+            .unwrap_or(shard_addrs[0].as_str());
+        let shards_spec = format!(
+            "0=http://{s0_ep},1=http://{s1},2=http://{s2}",
+            s1 = shard_addrs[1],
+            s2 = shard_addrs[2]
+        );
+        let raft_ep_url = format!("http://{raft_http_addr}");
+
+        let spawn_coord = |tag: &str| {
+            let bind = format!("127.0.0.1:{}", free_port());
+            let sdir = dir.join(format!("coord_{tag}"));
+            let child = Command::new(bin)
+                .args([
+                    "coordinator",
+                    "--bind",
+                    &bind,
+                    "--shards",
+                    &shards_spec,
+                    "--raft-endpoints",
+                    &raft_ep_url,
+                    "--state-dir",
+                    sdir.to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn coordinator");
+            wait_until(Duration::from_secs(15), "coordinator ready", || {
+                http_req(&bind, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+            });
+            (bind, ChildGuard::new(child))
+        };
+
+        let (coord_a, coord_a_guard) = spawn_coord("a");
+        let (coord_b, coord_b_guard) = spawn_coord("b");
+
+        Self {
+            dir,
+            _raft: raft,
+            _shards: shards,
+            shard_addrs,
+            proxy0,
+            proxy3,
+            _coord_a: coord_a_guard,
+            _coord_b: coord_b_guard,
+            coord_a,
+            coord_b,
+        }
+    }
+
+    fn start_rebalance(&self, auth_hdr: Option<String>) -> thread::JoinHandle<(u16, String)> {
+        let coord_a = self.coord_a.clone();
+        let body = format!(
+            r#"{{"shard_id":3,"endpoints":["http://{}"]}}"#,
+            self.proxy3.listen_addr
+        );
+        thread::spawn(move || {
+            let mut hdrs = Vec::new();
+            if let Some(ref h) = auth_hdr {
+                hdrs.push(("Authorization", h.as_str()));
+            }
+            http_req_timeout(
+                &coord_a,
+                "POST",
+                "/api/v1/cluster/rebalance",
+                &hdrs,
+                Some(body.as_bytes()),
+                Duration::from_secs(120),
+            )
+            .expect("rebalance request")
+        })
+    }
+
+    fn wait_coord_b_status(&self, needle: &str) {
+        let coord_b = self.coord_b.clone();
+        wait_until(
+            Duration::from_secs(15),
+            &format!("coord B status contains {needle}"),
+            || {
+                http_req(&coord_b, "GET", "/api/v1/cluster/rebalance/status", &[], None)
+                    .is_ok_and(|(c, b)| c == 200 && b.contains(needle))
+            },
+        );
+    }
+}
+
+impl Drop for TwoCoordCluster {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn build_ring(num_shards: u32) -> trajectdb::ConsistentHashRing {
+    let mut ring = trajectdb::ConsistentHashRing::new(128);
+    for s in 0..num_shards {
+        ring.add_shard(s, vec![format!("s{s}")]);
+    }
+    ring
+}
+
+fn collect_trace_ids_matching(
+    base: u128,
+    count: usize,
+    ring3_shard: Option<u32>,
+    ring4_shard: Option<u32>,
+) -> Vec<String> {
+    let r3 = build_ring(3);
+    let r4 = build_ring(4);
+    let mut out = Vec::with_capacity(count);
+    let mut k = 1u128;
+    while out.len() < count {
+        let tid = format!("{:032x}", base + k);
+        k += 1;
+        if let Some(s3) = ring3_shard
+            && r3.route(&tid).map(|sg| sg.shard_id) != Some(s3)
+        {
+            continue;
+        }
+        if let Some(s4) = ring4_shard
+            && r4.route(&tid).map(|sg| sg.shard_id) != Some(s4)
+        {
+            continue;
+        }
+        out.push(tid);
+    }
+    out
+}
+
+fn ingest_span_batches(
+    addr: &str,
+    headers: &[(&str, &str)],
+    items: &[(String, String, Option<&str>)],
+    span_id_base: u64,
+) {
+    for (chunk_idx, chunk) in items.chunks(500).enumerate() {
+        let mut payload = String::from("[");
+        for (i, (tid, user_id, project_id)) in chunk.iter().enumerate() {
+            if i > 0 {
+                payload.push(',');
+            }
+            let seq = (chunk_idx * 500 + i) as u64;
+            let sid = format!("{:016x}", span_id_base + seq);
+            let ts = 1_700_000_000_000_000_000u64 + seq;
+            if let Some(proj) = project_id {
+                payload.push_str(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"sp_{seq}","user_id":"{user_id}","start_ns":{ts},"end_ns":{},"attributes":{{"project_id":"{proj}"}}}}"#,
+                    ts + 1_000
+                ));
+            } else {
+                payload.push_str(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"sp_{seq}","user_id":"{user_id}","start_ns":{ts},"end_ns":{}}}"#,
+                    ts + 1_000
+                ));
+            }
+        }
+        payload.push(']');
+        let (st, resp) = http_req_timeout(
+            addr,
+            "POST",
+            "/api/v1/spans/batch",
+            headers,
+            Some(payload.as_bytes()),
+            Duration::from_secs(60),
+        )
+        .expect("span batch ingest");
+        assert!((200..300).contains(&st), "span batch ingest HTTP {st}: {resp}");
+    }
+}
+
+/// Test 1: With two coordinators, hold `POST /api/v1/internal/shard/import` at the new shard and
+/// run all four erasure statements (`DELETE USER`, `PURGE TRACE`, `DELETE FROM spans`,
+/// `DELETE /api/v1/traces/<id>`) plus `PURGE TRACE` as an admin with a row policy on every shard
+/// through Coordinator B for traces present in the held import -> 0 rows after COMMITTED.
+/// Repeat with 3,000 traces of `u1` on shard 0 with the second import held -> 0 rows.
+#[test]
+fn test_12_two_coordinators_erasure_during_held_import_zero_resurrection() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Part A: All four erasure statements + RLS-bound admin PURGE TRACE on every shard.
+    {
+        let su_key = "rebal-su-admin-key-0123456789";
+        let scoped_key = "rebal-scoped-admin-key-987654";
+        let key_dir = make_temp_dir("rebal_erasure_keys");
+        let keys_file = key_dir.join("api_keys.txt");
+        fs::write(&keys_file, format!("admin:{su_key}\n")).unwrap();
+
+        let pre_init = |sdir: &Path| {
+            let db = trajectdb::TrajectDb::open(trajectdb::DbConfig::new(sdir)).unwrap();
+            db.create_role(trajectdb::security::RoleDef {
+                role_name: "scoped_admin".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: std::collections::HashSet::from(["*".into()]),
+                api_key: None,
+                created_ns: 1_700_000_000_000_000_000,
+            })
+            .unwrap();
+            db.set_role_api_key("scoped_admin", Some(scoped_key)).unwrap();
+            db.query("CREATE POLICY p_scoped ON spans FOR scoped_admin USING (project_id = 'proj_a')")
+                .unwrap();
+            db.flush().unwrap();
+        };
+
+        let cluster = TwoCoordCluster::spawn(
+            "two_coord_all_four_erasure",
+            false,
+            Some(&keys_file),
+            Some(&pre_init),
+        );
+        let su_auth = format!("Bearer {su_key}");
+        let su_hdrs = [("Authorization", su_auth.as_str())];
+        let scoped_auth = format!("Bearer {scoped_key}");
+        let scoped_hdrs = [("Authorization", scoped_auth.as_str())];
+
+        // 300 traces of u1 (1 span each) + 4 specific traces on shard 0 moving to shard 3 + 20 keepers.
+        let mut batch: Vec<(String, String, Option<&str>)> = Vec::new();
+        for k in 1..=300u128 {
+            batch.push((
+                format!("{:032x}", 0x1100_0000_0000_0000u128 + k),
+                "u1".into(),
+                Some("proj_a"),
+            ));
+        }
+        let target_tids =
+            collect_trace_ids_matching(0x1200_0000_0000_0000u128, 4, Some(0), Some(3));
+        let tid_purge = target_tids[0].clone();
+        let tid_del_spans = target_tids[1].clone();
+        let tid_del_rest = target_tids[2].clone();
+        let tid_purge_rls = target_tids[3].clone();
+        batch.push((tid_purge.clone(), "u_purge".into(), Some("proj_a")));
+        batch.push((tid_del_spans.clone(), "u_del_spans".into(), Some("proj_a")));
+        batch.push((tid_del_rest.clone(), "u_del_rest".into(), Some("proj_a")));
+        batch.push((tid_purge_rls.clone(), "u_purge_rls".into(), Some("proj_a")));
+        for k in 1..=20u128 {
+            batch.push((
+                format!("{:032x}", 0x1300_0000_0000_0000u128 + k),
+                "u_keep".into(),
+                Some("proj_a"),
+            ));
+        }
+        ingest_span_batches(&cluster.coord_a, &su_hdrs, &batch, 0x1000_0001);
+
+        // Hold the first 5 imports on shard 3 (one per erasure mechanism).
+        cluster.proxy3.add_rule(
+            "hold_import",
+            "POST",
+            "/api/v1/internal/shard/import",
+            None,
+            &[],
+            Some(&[1, 2, 3, 4, 5]),
+        );
+
+        let rebal = cluster.start_rebalance(Some(su_auth.clone()));
+        cluster.wait_coord_b_status("\"dual_write_active\":true");
+
+        // 1. DELETE USER 'u1'
+        let (_p1, body1) = cluster
+            .proxy3
+            .wait_for_held("hold_import", Duration::from_secs(20));
+        assert!(
+            String::from_utf8_lossy(&body1).contains("\"u1\""),
+            "held import #1 must contain u1 rows"
+        );
+        let (st1, resp1) = sql_exec(&cluster.coord_b, &su_hdrs, "DELETE USER 'u1'");
+        assert_eq!(st1, 200, "DELETE USER failed on B: {resp1}");
+        cluster.proxy3.release_one("hold_import");
+        cluster.proxy3.wait_for_recorded_status(
+            "POST",
+            "/api/v1/internal/shard/import",
+            409,
+            1,
+            Duration::from_secs(20),
+        );
+
+        // 2. PURGE TRACE
+        let (_p2, body2) = cluster
+            .proxy3
+            .wait_for_held("hold_import", Duration::from_secs(20));
+        assert!(
+            String::from_utf8_lossy(&body2).contains(&tid_purge),
+            "held import #2 must contain tid_purge {tid_purge}"
+        );
+        let (st2, resp2) = sql_exec(
+            &cluster.coord_b,
+            &su_hdrs,
+            &format!("PURGE TRACE '{tid_purge}'"),
+        );
+        assert_eq!(st2, 200, "PURGE TRACE failed on B: {resp2}");
+        cluster.proxy3.release_one("hold_import");
+        cluster.proxy3.wait_for_recorded_status(
+            "POST",
+            "/api/v1/internal/shard/import",
+            409,
+            2,
+            Duration::from_secs(20),
+        );
+
+        // 3. DELETE FROM spans
+        let (_p3, body3) = cluster
+            .proxy3
+            .wait_for_held("hold_import", Duration::from_secs(20));
+        assert!(
+            String::from_utf8_lossy(&body3).contains(&tid_del_spans),
+            "held import #3 must contain tid_del_spans {tid_del_spans}"
+        );
+        let (st3, resp3) = sql_exec(
+            &cluster.coord_b,
+            &su_hdrs,
+            &format!("DELETE FROM spans WHERE trace_id = '{tid_del_spans}'"),
+        );
+        assert_eq!(st3, 200, "DELETE FROM spans failed on B: {resp3}");
+        cluster.proxy3.release_one("hold_import");
+        cluster.proxy3.wait_for_recorded_status(
+            "POST",
+            "/api/v1/internal/shard/import",
+            409,
+            3,
+            Duration::from_secs(20),
+        );
+
+        // 4. DELETE /api/v1/traces/<id>
+        let (_p4, body4) = cluster
+            .proxy3
+            .wait_for_held("hold_import", Duration::from_secs(20));
+        assert!(
+            String::from_utf8_lossy(&body4).contains(&tid_del_rest),
+            "held import #4 must contain tid_del_rest {tid_del_rest}"
+        );
+        let (st4, resp4) = http_req(
+            &cluster.coord_b,
+            "DELETE",
+            &format!("/api/v1/traces/{tid_del_rest}"),
+            &su_hdrs,
+            None,
+        )
+        .unwrap();
+        assert_eq!(st4, 200, "DELETE /api/v1/traces failed on B: {resp4}");
+        cluster.proxy3.release_one("hold_import");
+        cluster.proxy3.wait_for_recorded_status(
+            "POST",
+            "/api/v1/internal/shard/import",
+            409,
+            4,
+            Duration::from_secs(20),
+        );
+
+        // 5. PURGE TRACE as RLS-bound admin (`scoped_admin` with row policy on every shard)
+        let (_p5, body5) = cluster
+            .proxy3
+            .wait_for_held("hold_import", Duration::from_secs(20));
+        assert!(
+            String::from_utf8_lossy(&body5).contains(&tid_purge_rls),
+            "held import #5 must contain tid_purge_rls {tid_purge_rls}"
+        );
+        let (st5, resp5) = sql_exec(
+            &cluster.coord_b,
+            &scoped_hdrs,
+            &format!("PURGE TRACE '{tid_purge_rls}'"),
+        );
+        assert_eq!(st5, 200, "RLS-bound admin PURGE TRACE failed on B: {resp5}");
+        cluster.proxy3.disarm("hold_import");
+        cluster.proxy3.release_one("hold_import");
+        cluster.proxy3.wait_for_recorded_status(
+            "POST",
+            "/api/v1/internal/shard/import",
+            409,
+            5,
+            Duration::from_secs(20),
+        );
+
+        let (rc, rb) = rebal.join().expect("rebalance join");
+        assert_eq!(rc, 200, "rebalance must COMMIT, got {rc}: {rb}");
+        assert!(rb.contains("COMMITTED"), "expected COMMITTED: {rb}");
+
+        for sql in [
+            "SELECT count(*) FROM spans WHERE user_id = 'u1'".to_string(),
+            format!("SELECT count(*) FROM spans WHERE trace_id = '{tid_purge}'"),
+            format!("SELECT count(*) FROM spans WHERE trace_id = '{tid_del_spans}'"),
+            format!("SELECT count(*) FROM spans WHERE trace_id = '{tid_del_rest}'"),
+            format!("SELECT count(*) FROM spans WHERE trace_id = '{tid_purge_rls}'"),
+        ] {
+            assert_eq!(
+                sql_query_count(&cluster.coord_a, &su_hdrs, &sql).unwrap(),
+                0,
+                "coord A must return 0 for {sql}"
+            );
+            assert_eq!(
+                sql_query_count(&cluster.coord_b, &su_hdrs, &sql).unwrap(),
+                0,
+                "coord B must return 0 for {sql}"
+            );
+            for (sid, saddr) in cluster.shard_addrs.iter().enumerate() {
+                assert_eq!(
+                    sql_query_count(saddr, &su_hdrs, &sql).unwrap(),
+                    0,
+                    "shard {sid} must return 0 for {sql}"
+                );
+            }
+        }
+        assert_eq!(
+            sql_query_count(
+                &cluster.coord_a,
+                &su_hdrs,
+                "SELECT count(*) FROM spans WHERE user_id = 'u_keep'"
+            )
+            .unwrap(),
+            20
+        );
+        let _ = fs::remove_dir_all(&key_dir);
+    }
+
+    // Part B: 3,000 traces of u1 on shard 0, second import held -> 0 rows after COMMITTED.
+    {
+        let cluster = TwoCoordCluster::spawn("two_coord_3000_second_import", false, None, None);
+        let u1_tids = collect_trace_ids_matching(0x1400_0000_0000_0000u128, 3_000, Some(0), None);
+        let mut batch: Vec<(String, String, Option<&str>)> = u1_tids
+            .into_iter()
+            .map(|tid| (tid, "u1".into(), None))
+            .collect();
+        for k in 1..=10u128 {
+            batch.push((
+                format!("{:032x}", 0x1500_0000_0000_0000u128 + k),
+                "u_keep".into(),
+                None,
+            ));
+        }
+        ingest_span_batches(&cluster.coord_a, &[], &batch, 0x2000_0001);
+        assert_eq!(
+            sql_query_count(
+                &cluster.shard_addrs[0],
+                &[],
+                "SELECT count(*) FROM spans WHERE user_id = 'u1'"
+            )
+            .unwrap(),
+            3_000
+        );
+
+        // Let import #1 succeed, hold import #2.
+        cluster.proxy3.add_rule(
+            "hold_second_import",
+            "POST",
+            "/api/v1/internal/shard/import",
+            None,
+            &[],
+            Some(&[2]),
+        );
+
+        let rebal = cluster.start_rebalance(None);
+        cluster.wait_coord_b_status("\"dual_write_active\":true");
+
+        let (_path, body) = cluster
+            .proxy3
+            .wait_for_held("hold_second_import", Duration::from_secs(30));
+        assert!(
+            String::from_utf8_lossy(&body).contains("\"u1\""),
+            "held second import must carry u1 spans"
+        );
+        assert_eq!(
+            cluster.proxy3.count_recorded_status("POST", "/api/v1/internal/shard/import", 201),
+            1,
+            "first import must already have landed on shard 3"
+        );
+
+        let (st, resp) = sql_exec(&cluster.coord_b, &[], "DELETE USER 'u1'");
+        assert_eq!(st, 200, "DELETE USER 'u1' on B failed: {resp}");
+
+        cluster.proxy3.disarm("hold_second_import");
+        cluster.proxy3.release_one("hold_second_import");
+        cluster.proxy3.wait_for_recorded_status(
+            "POST",
+            "/api/v1/internal/shard/import",
+            409,
+            1,
+            Duration::from_secs(30),
+        );
+
+        let (rc, rb) = rebal.join().expect("rebalance join");
+        assert_eq!(rc, 200, "3000-trace rebalance must COMMIT, got {rc}: {rb}");
+        assert!(rb.contains("COMMITTED"), "{rb}");
+
+        for (sid, saddr) in cluster.shard_addrs.iter().enumerate() {
+            assert_eq!(
+                sql_query_count(saddr, &[], "SELECT count(*) FROM spans WHERE user_id = 'u1'")
+                    .unwrap(),
+                0,
+                "shard {sid} must have 0 u1 spans"
+            );
+        }
+        assert_eq!(
+            sql_query_count(
+                &cluster.coord_a,
+                &[],
+                "SELECT count(*) FROM spans WHERE user_id = 'u1'"
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            sql_query_count(
+                &cluster.coord_a,
+                &[],
+                "SELECT count(*) FROM spans WHERE user_id = 'u_keep'"
+            )
+            .unwrap(),
+            10
+        );
+    }
+}
+
+/// Test 2: Hold `POST /api/v1/scores` at the new shard; send `PURGE TRACE` then `DELETE USER` to
+/// Coordinator B -> 0 erased scores after COMMITTED. Then hold `POST /api/v1/scores`, abort the
+/// rebalance, and release -> no further score import is sent.
+#[test]
+fn test_13_two_coordinators_held_score_import_erasure_and_abort() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let post_scores = |coord: &str, items: &[(String, &str, f64)]| {
+        for (idx, (tid, sc_id, val)) in items.iter().enumerate() {
+            let body = format!(
+                r#"{{"score_id":"{sc_id}","trace_id":"{tid}","name":"quality","value_num":{val},"source":"API","version_ns":{}}}"#,
+                1_700_000_100_000_000_000u64 + idx as u64
+            );
+            let (st, resp) =
+                http_req(coord, "POST", "/api/v1/scores", &[], Some(body.as_bytes())).unwrap();
+            assert!((200..300).contains(&st), "POST /api/v1/scores failed {st}: {resp}");
+        }
+    };
+
+    // Part A: Hold POST /api/v1/scores; send PURGE TRACE, then DELETE USER, to B -> 0 erased scores.
+    {
+        let cluster = TwoCoordCluster::spawn("two_coord_scores_erasure", false, None, None);
+        let tids = collect_trace_ids_matching(0x2100_0000_0000_0000u128, 4, Some(0), Some(3));
+        let tid_purge = tids[0].clone();
+        let tid_u1_a = tids[1].clone();
+        let tid_u1_b = tids[2].clone();
+        let tid_keep = tids[3].clone();
+
+        ingest_span_batches(
+            &cluster.coord_a,
+            &[],
+            &[
+                (tid_purge.clone(), "u_sc_purge".into(), None),
+                (tid_u1_a.clone(), "u_sc_user".into(), None),
+                (tid_u1_b.clone(), "u_sc_user".into(), None),
+                (tid_keep.clone(), "u_sc_keep".into(), None),
+            ],
+            0x3000_0001,
+        );
+        post_scores(
+            &cluster.coord_a,
+            &[
+                (tid_purge.clone(), "sc_purge_1", 0.1),
+                (tid_u1_a.clone(), "sc_user_1", 0.2),
+                (tid_u1_b.clone(), "sc_user_2", 0.3),
+                (tid_keep.clone(), "sc_keep_1", 0.9),
+            ],
+        );
+
+        // Hold first two score imports on shard 3 (first for PURGE TRACE, second for DELETE USER).
+        cluster.proxy3.add_rule(
+            "hold_scores",
+            "POST",
+            "/api/v1/scores",
+            None,
+            &[],
+            Some(&[1, 2]),
+        );
+
+        let rebal = cluster.start_rebalance(None);
+        cluster.wait_coord_b_status("\"dual_write_active\":true");
+
+        let (_p1, body1) = cluster
+            .proxy3
+            .wait_for_held("hold_scores", Duration::from_secs(20));
+        assert!(
+            String::from_utf8_lossy(&body1).contains("sc_purge_1"),
+            "held score batch #1 must contain sc_purge_1"
+        );
+        let (st1, resp1) = sql_exec(
+            &cluster.coord_b,
+            &[],
+            &format!("PURGE TRACE '{tid_purge}'"),
+        );
+        assert_eq!(st1, 200, "PURGE TRACE failed on B: {resp1}");
+        cluster.proxy3.release_one("hold_scores");
+        cluster.proxy3.wait_for_recorded_status(
+            "POST",
+            "/api/v1/scores",
+            409,
+            1,
+            Duration::from_secs(20),
+        );
+
+        let (_p2, body2) = cluster
+            .proxy3
+            .wait_for_held("hold_scores", Duration::from_secs(20));
+        let b2_str = String::from_utf8_lossy(&body2);
+        assert!(!b2_str.contains("sc_purge_1"), "purged score must not be re-exported");
+        assert!(
+            b2_str.contains("sc_user_1"),
+            "held score batch #2 must contain u_sc_user scores"
+        );
+        let (st2, resp2) = sql_exec(&cluster.coord_b, &[], "DELETE USER 'u_sc_user'");
+        assert_eq!(st2, 200, "DELETE USER failed on B: {resp2}");
+        cluster.proxy3.disarm("hold_scores");
+        cluster.proxy3.release_one("hold_scores");
+        cluster.proxy3.wait_for_recorded_status(
+            "POST",
+            "/api/v1/scores",
+            409,
+            2,
+            Duration::from_secs(20),
+        );
+
+        let (rc, rb) = rebal.join().expect("rebalance join");
+        assert_eq!(rc, 200, "rebalance must COMMIT, got {rc}: {rb}");
+        assert!(rb.contains("COMMITTED"), "{rb}");
+
+        for (sid, saddr) in cluster.shard_addrs.iter().enumerate() {
+            assert_eq!(
+                sql_query_count(
+                    saddr,
+                    &[],
+                    &format!("SELECT count(*) FROM scores WHERE trace_id = '{tid_purge}'")
+                )
+                .unwrap(),
+                0,
+                "shard {sid} must have 0 purged trace scores"
+            );
+            assert_eq!(
+                sql_query_count(
+                    saddr,
+                    &[],
+                    &format!(
+                        "SELECT count(*) FROM scores WHERE trace_id IN ('{tid_u1_a}','{tid_u1_b}')"
+                    )
+                )
+                .unwrap(),
+                0,
+                "shard {sid} must have 0 deleted user scores"
+            );
+        }
+        assert_eq!(
+            sql_query_count(&cluster.coord_a, &[], "SELECT count(*) FROM scores").unwrap(),
+            1,
+            "only keeper score must remain"
+        );
+    }
+
+    // Part B: Hold POST /api/v1/scores, abort, release -> no further score import.
+    {
+        let cluster = TwoCoordCluster::spawn("two_coord_scores_abort", false, None, None);
+        let tids = collect_trace_ids_matching(0x2200_0000_0000_0000u128, 3, Some(0), Some(3));
+        let span_items: Vec<(String, String, Option<&str>)> = tids
+            .iter()
+            .map(|t| (t.clone(), "u_abort".into(), None))
+            .collect();
+        ingest_span_batches(&cluster.coord_a, &[], &span_items, 0x3100_0001);
+        post_scores(
+            &cluster.coord_a,
+            &[
+                (tids[0].clone(), "sc_ab_1", 0.5),
+                (tids[1].clone(), "sc_ab_2", 0.6),
+                (tids[2].clone(), "sc_ab_3", 0.7),
+            ],
+        );
+
+        cluster.proxy3.add_rule("hold_scores", "POST", "/api/v1/scores", None, &[], None);
+        let rebal = cluster.start_rebalance(None);
+
+        let _ = cluster
+            .proxy3
+            .wait_for_held("hold_scores", Duration::from_secs(20));
+
+        let (ab_st, ab_body) =
+            http_req(&cluster.coord_a, "POST", "/api/v1/cluster/rebalance/abort", &[], Some(b"{}"))
+                .unwrap();
+        assert_eq!(ab_st, 200, "abort must succeed: {ab_body}");
+        assert!(ab_body.contains("ABORTED"), "{ab_body}");
+
+        cluster.proxy3.disarm("hold_scores");
+        cluster.proxy3.release_one("hold_scores");
+
+        let (rc, _rb) = rebal.join().expect("aborted rebalance join");
+        assert_ne!(rc, 200, "aborted rebalance must not return 200");
+        thread::sleep(Duration::from_millis(300));
+
+        assert_eq!(
+            cluster.proxy3.count_started("POST", "/api/v1/scores"),
+            1,
+            "no further POST /api/v1/scores may be sent after abort and release"
+        );
+        assert_eq!(
+            sql_query_count(&cluster.shard_addrs[3], &[], "SELECT count(*) FROM scores").unwrap(),
+            0,
+            "aborted target shard must hold 0 scores"
+        );
+    }
+}
+
+/// Test 3: Hold export and erasure at shard 0, and the new shard's flush; release in this exact
+/// order (export -> erasure -> flush) -> 0 rows. Repeat in Pruning.
+#[test]
+fn test_14_two_coordinators_erasure_ordered_new_shard_last_backfill_and_pruning() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    for &in_pruning in &[false, true] {
+        let tag = if in_pruning {
+            "two_coord_order_pruning"
+        } else {
+            "two_coord_order_backfill"
+        };
+        let key_dir = make_temp_dir(&format!("{tag}_keys"));
+        let keys_file = key_dir.join("api_keys.txt");
+        let admin_key = "rebal-order-admin-key-01234567";
+        fs::write(&keys_file, format!("admin:{admin_key}\n")).unwrap();
+        let auth_val = format!("Bearer {admin_key}");
+        let auth_hdrs = [("Authorization", auth_val.as_str())];
+
+        let cluster = TwoCoordCluster::spawn(tag, true, Some(&keys_file), None);
+        let proxy0 = cluster.proxy0.as_ref().unwrap();
+
+        let target_tids =
+            collect_trace_ids_matching(0x3100_0000_0000_0000u128, 30, Some(0), Some(3));
+        let mut batch: Vec<(String, String, Option<&str>)> = target_tids
+            .into_iter()
+            .map(|t| (t, "u_ord".into(), None))
+            .collect();
+        for k in 1..=10u128 {
+            batch.push((
+                format!("{:032x}", 0x3200_0000_0000_0000u128 + k),
+                "u_keep".into(),
+                None,
+            ));
+        }
+        ingest_span_batches(&cluster.coord_a, &auth_hdrs, &batch, 0x4000_0001);
+
+        let target_occ = if in_pruning { [2usize] } else { [1usize] };
+        proxy0.add_rule(
+            "hold_export",
+            "GET",
+            "/api/v1/internal/shard/export",
+            None,
+            &["preflight", "limit=1"],
+            Some(&target_occ),
+        );
+        cluster.proxy3.add_rule(
+            "hold_flush",
+            "POST",
+            "/api/v1/admin/flush",
+            None,
+            &[],
+            Some(&target_occ),
+        );
+
+        let rebal = cluster.start_rebalance(Some(auth_val.clone()));
+        let _ = proxy0.wait_for_held("hold_export", Duration::from_secs(30));
+
+        if in_pruning {
+            cluster.wait_coord_b_status("\"phase\":\"PRUNING\"");
+        } else {
+            cluster.wait_coord_b_status("\"dual_write_active\":true");
+        }
+
+        // Now arm shard 0's query gate to hold the erasure from Coordinator B.
+        proxy0.add_rule("hold_erasure", "POST", "/api/v1/query", None, &[], None);
+        let coord_b = cluster.coord_b.clone();
+        let auth_b = auth_val.clone();
+        let del_thread = thread::spawn(move || {
+            let hdrs = [("Authorization", auth_b.as_str())];
+            http_req_timeout(
+                &coord_b,
+                "POST",
+                "/api/v1/query",
+                &hdrs,
+                Some(br#"{"query":"DELETE USER 'u_ord'"}"#),
+                Duration::from_secs(60),
+            )
+            .expect("DELETE USER on B")
+        });
+
+        let _ = proxy0.wait_for_held("hold_erasure", Duration::from_secs(20));
+        // Coordinator B must NOT send the erasure to shard 3 while shard 0 has not answered!
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            cluster.proxy3.count_started("POST", "/api/v1/query"),
+            0,
+            "[{tag}] Coordinator B must wait for old shards before sending erasure to new shard 3"
+        );
+
+        // Release in exact order: 1) export at shard 0, 2) erasure at shard 0, 3) flush at shard 3.
+        proxy0.disarm("hold_export");
+        proxy0.release_one("hold_export");
+        let _ = cluster
+            .proxy3
+            .wait_for_held("hold_flush", Duration::from_secs(30));
+
+        proxy0.disarm("hold_erasure");
+        proxy0.release_one("hold_erasure");
+        let (dst, dbody) = del_thread.join().expect("DELETE USER join");
+        assert_eq!(dst, 200, "[{tag}] DELETE USER on B failed: {dbody}");
+
+        cluster.proxy3.disarm("hold_flush");
+        cluster.proxy3.release_one("hold_flush");
+        let (rc, rb) = rebal.join().expect("rebalance join");
+        assert_eq!(rc, 200, "[{tag}] rebalance must COMMIT, got {rc}: {rb}");
+        assert!(rb.contains("COMMITTED"), "{rb}");
+
+        for (sid, saddr) in cluster.shard_addrs.iter().enumerate() {
+            assert_eq!(
+                sql_query_count(
+                    saddr,
+                    &auth_hdrs,
+                    "SELECT count(*) FROM spans WHERE user_id = 'u_ord'"
+                )
+                .unwrap(),
+                0,
+                "[{tag}] shard {sid} must have 0 erased rows"
+            );
+        }
+        assert_eq!(
+            sql_query_count(
+                &cluster.coord_a,
+                &auth_hdrs,
+                "SELECT count(*) FROM spans WHERE user_id = 'u_ord'"
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            sql_query_count(
+                &cluster.coord_a,
+                &auth_hdrs,
+                "SELECT count(*) FROM spans WHERE user_id = 'u_keep'"
+            )
+            .unwrap(),
+            10
+        );
+        let _ = fs::remove_dir_all(&key_dir);
+    }
+}
+
+/// Test 4: Five erasures sent through Coordinator B between two pages of one source shard
+/// invalidate the source export snapshot five times; because the source's `erase_seq` advanced
+/// each time, those restarts do not hit the 3-restart cap and the rebalance reaches COMMITTED
+/// with 0 erased rows.
+#[test]
+fn test_15_two_coordinators_five_erasures_between_export_pages_commits() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cluster = TwoCoordCluster::spawn("two_coord_five_erasures_pages", true, None, None);
+    let proxy0 = cluster.proxy0.as_ref().unwrap();
+
+    // Seed 2,500 spans on shard 0: 5 users x 20 traces (all moving to shard 3) + 2,400 keepers on
+    // shard 0 so shard 0 always spans 2 export pages (PAGE_LIMIT = 2,000) across all 5 erasures.
+    let mut batch: Vec<(String, String, Option<&str>)> = Vec::with_capacity(2_500);
+    let erased_tids = collect_trace_ids_matching(0x4100_0000_0000_0000u128, 100, Some(0), Some(3));
+    for (idx, tid) in erased_tids.into_iter().enumerate() {
+        let user = format!("u_e{}", (idx / 20) + 1);
+        batch.push((tid, user, None));
+    }
+    let keeper_tids = collect_trace_ids_matching(0x4200_0000_0000_0000u128, 2_400, Some(0), None);
+    for tid in keeper_tids {
+        batch.push((tid, "u_keep".into(), None));
+    }
+    ingest_span_batches(&cluster.coord_a, &[], &batch, 0x5000_0001);
+    assert_eq!(
+        sql_query_count(&cluster.shard_addrs[0], &[], "SELECT count(*) FROM spans").unwrap(),
+        2_500
+    );
+
+    proxy0.add_rule(
+        "hold_page2",
+        "GET",
+        "/api/v1/internal/shard/export",
+        Some("offset=2000"),
+        &[],
+        Some(&[1, 2, 3, 4, 5]),
+    );
+
+    let rebal = cluster.start_rebalance(None);
+    cluster.wait_coord_b_status("\"dual_write_active\":true");
+
+    for i in 1..=5usize {
+        let _ = proxy0.wait_for_held("hold_page2", Duration::from_secs(30));
+        let (st, resp) = sql_exec(&cluster.coord_b, &[], &format!("DELETE USER 'u_e{i}'"));
+        assert_eq!(st, 200, "erasure #{i} on B failed: {resp}");
+        proxy0.release_one("hold_page2");
+        proxy0.wait_for_recorded_status(
+            "GET",
+            "/api/v1/internal/shard/export",
+            409,
+            i,
+            Duration::from_secs(30),
+        );
+    }
+
+    let (rc, rb) = rebal.join().expect("rebalance join");
+    assert_eq!(
+        rc, 200,
+        "rebalance must COMMIT after 5 erasures between export pages, got {rc}: {rb}"
+    );
+    assert!(rb.contains("COMMITTED"), "{rb}");
+
+    for i in 1..=5usize {
+        let q = format!("SELECT count(*) FROM spans WHERE user_id = 'u_e{i}'");
+        assert_eq!(sql_query_count(&cluster.coord_a, &[], &q).unwrap(), 0);
+        assert_eq!(sql_query_count(&cluster.coord_b, &[], &q).unwrap(), 0);
+        for (sid, saddr) in cluster.shard_addrs.iter().enumerate() {
+            assert_eq!(
+                sql_query_count(saddr, &[], &q).unwrap(),
+                0,
+                "shard {sid} must have 0 rows for u_e{i}"
+            );
+        }
+    }
+    assert_eq!(
+        sql_query_count(
+            &cluster.coord_a,
+            &[],
+            "SELECT count(*) FROM spans WHERE user_id = 'u_keep'"
+        )
+        .unwrap(),
+        2_400
+    );
+}

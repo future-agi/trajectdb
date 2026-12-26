@@ -2446,12 +2446,25 @@ struct ScoreCommitAck {
 
 type ScoreGroupCommitDone = Arc<(Mutex<Option<Result<ScoreCommitAck>>>, std::sync::Condvar)>;
 
+/// Error class returned with HTTP 409 when a rebalance import or score copy carries an
+/// `if_erase_seq` that no longer matches this shard's erasure sequence counter.
+pub const ERASED_SINCE_EXPORT_ERROR_CLASS: &str = "erased_since_export";
+
+fn initial_erase_seq() -> u64 {
+    let raw = u64::from_be_bytes(SpanId::new_random().0)
+        ^ u64::from(std::process::id()).rotate_left(29);
+    // Keep the top two bits clear so the initial counter and subsequent increments always
+    // serialize losslessly as positive `JsonValue::Int(i64)`.
+    (raw & 0x3fff_ffff_ffff_ffff).max(1)
+}
+
 struct ScoreGroupCommitReq {
     items: Vec<PreparedScoreItem>,
     retire_in_apply: bool,
     retire_candidates: bool,
     replicated_apply_ns: Option<u64>,
     has_mvs: bool,
+    if_erase_seq: Option<u64>,
     done: ScoreGroupCommitDone,
 }
 
@@ -4630,6 +4643,9 @@ pub struct TrajectDb {
     manifest_refresh_lock: Arc<Mutex<()>>,
     /// Minimum routing epoch for coordinator-stamped writes during live rebalancing.
     route_fence: Arc<crate::server::route_fence::RouteFence>,
+    /// Process-local monotonic counter with a random start on every open, advanced under the
+    /// exclusive write lock by span/trace/user erasures to fence stale rebalance imports.
+    erase_seq: Arc<AtomicU64>,
     /// Bounded in-memory ClickHouse HTTP session `readonly` state (`?session_id=...`).
     ch_http_sessions: Arc<crate::server::ch_http_format::ClickHouseHttpSessionStore>,
     storage_root: PathBuf,
@@ -9816,6 +9832,7 @@ impl TrajectDb {
                         .any(|d| storage_root.starts_with(d)))
                 .then(|| storage_root.join(crate::server::route_fence::ROUTE_FENCE_FILE)),
             )),
+            erase_seq: Arc::new(AtomicU64::new(initial_erase_seq())),
             ch_http_sessions: Arc::new(
                 crate::server::ch_http_format::ClickHouseHttpSessionStore::default(),
             ),
@@ -14265,6 +14282,49 @@ impl TrajectDb {
         }
     }
 
+    /// Current process-local erasure sequence counter, or `None` on Multi-Raft shards where
+    /// replicas maintain independent local counters.
+    pub fn erase_seq(&self) -> Option<u64> {
+        if self.is_multi_raft_replica_guard() {
+            None
+        } else {
+            Some(self.erase_seq.load(Ordering::Acquire))
+        }
+    }
+
+    #[inline]
+    fn bump_erase_seq(&self) {
+        self.erase_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Advance the erasure sequence counter under `quiesce_bg_flush_and_lock_write` so any
+    /// concurrent rebalance import or score copy either finishes before this call or observes the
+    /// incremented counter under its write/flush lock.
+    pub(crate) fn bump_erase_seq_under_write_lock(&self) -> Result<()> {
+        let (_flush_write_guard, _db) = self.quiesce_bg_flush_and_lock_write()?;
+        self.bump_erase_seq();
+        Ok(())
+    }
+
+    #[inline]
+    fn check_if_erase_seq(&self, if_erase_seq: Option<u64>) -> Result<()> {
+        let Some(expected) = if_erase_seq else {
+            return Ok(());
+        };
+        if in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return Ok(());
+        }
+        let current = self.erase_seq.load(Ordering::Acquire);
+        if current != expected {
+            return Err(DbError::Conflict(format!(
+                "{ERASED_SINCE_EXPORT_ERROR_CLASS}: shard erase sequence changed since export (expected {expected}, current {current})"
+            )));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub(crate) fn ensure_writable(&self) -> Result<()> {
         if self.read_only {
@@ -15822,7 +15882,7 @@ impl TrajectDb {
         source: SpanWriteSource,
         pre_redacted_pii: Option<u64>,
     ) -> Result<Vec<(TraceId, SpanId)>> {
-        self.ingest_spans_internal_with_options(spans, source, None, false, pre_redacted_pii)
+        self.ingest_spans_internal_with_options(spans, source, None, false, pre_redacted_pii, None)
             .map(|res| res.ids)
     }
 
@@ -15833,6 +15893,7 @@ impl TrajectDb {
         lww_memtable_prune: Option<LwwMemtablePrune<'_>>,
         defer_auto_flush: bool,
         pre_redacted_pii: Option<u64>,
+        if_erase_seq: Option<u64>,
     ) -> Result<SpanIngestResult> {
         let already_lww_reconciled = source != SpanWriteSource::Append;
         // Callers that already ran geo-residency checks and PII redaction on the raw batch (the
@@ -16236,6 +16297,7 @@ impl TrajectDb {
                 .memtable_flush_gate
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            self.check_if_erase_seq(if_erase_seq)?;
             // A rollup view registered under the exclusive cut after this batch decided
             // without rollups must still see the batch.
             let late_rollups =
@@ -16437,6 +16499,7 @@ impl TrajectDb {
             .memtable_flush_gate
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.check_if_erase_seq(if_erase_seq)?;
         // `CREATE ROLLUP VIEW` registers its view under the exclusive form of this cut. A
         // batch that decided before it, without rollups, commits after the view pinned its
         // snapshot, so it must still feed the view.
@@ -18807,6 +18870,17 @@ impl TrajectDb {
         rows: &[JsonValue],
         role: Option<&str>,
     ) -> Result<usize> {
+        self.ingest_score_json_as_role_if_erase_seq(rows, role, None)
+    }
+
+    /// Role-enforced JSON score ingest with an optional `if_erase_seq` precondition checked under
+    /// `commit_score_group_batch`'s exclusive write lock (ignored during replicated apply).
+    pub fn ingest_score_json_as_role_if_erase_seq(
+        &self,
+        rows: &[JsonValue],
+        role: Option<&str>,
+        if_erase_seq: Option<u64>,
+    ) -> Result<usize> {
         self.ensure_writable()?;
         self.check_score_write_rbac(role)?;
         let mut scores = Vec::with_capacity(rows.len());
@@ -18828,7 +18902,7 @@ impl TrajectDb {
             || crate::cluster::multi_raft::raft_apply_semantics_at_least(
                 LEGACY_RAW_SPAN_SCORE_RETIRE_SEMANTICS_LEVEL,
             );
-        self.put_scores_lww_inner(items, repair_raw_span_legacy)
+        self.put_scores_lww_inner_with_erase_seq(items, repair_raw_span_legacy, if_erase_seq)
     }
 
     /// [`Self::put_scores_lww`] for a Multi-Raft `ingest_score_batch` entry being applied. From an
@@ -18896,8 +18970,31 @@ impl TrajectDb {
         items: Vec<(EvalScore, bool)>,
         repair_raw_span_legacy: bool,
     ) -> Result<usize> {
+        self.put_scores_lww_inner_with_erase_seq(items, repair_raw_span_legacy, None)
+    }
+
+    fn put_scores_lww_inner_with_erase_seq(
+        &self,
+        items: Vec<(EvalScore, bool)>,
+        repair_raw_span_legacy: bool,
+        if_erase_seq: Option<u64>,
+    ) -> Result<usize> {
         self.ensure_writable()?;
+        let effective_if_erase_seq = if in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            None
+        } else {
+            if_erase_seq
+        };
         if items.is_empty() {
+            if effective_if_erase_seq.is_some() {
+                let _db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                self.check_if_erase_seq(effective_if_erase_seq)?;
+            }
             return Ok(0);
         }
         // Fail-closed cross-region geo-residency enforcement BEFORE WAL / LSM mutation (`[RT5-P0-4]`)!
@@ -18973,6 +19070,7 @@ impl TrajectDb {
             retire_candidates,
             replicated_apply_ns,
             has_mvs,
+            effective_if_erase_seq,
         )?;
         let live_scores_for_mv = ack.live_scores_for_mv;
         let score_deletes_for_mv = ack.score_deletes_for_mv;
@@ -18997,6 +19095,7 @@ impl TrajectDb {
         retire_candidates: bool,
         replicated_apply_ns: Option<u64>,
         has_mvs: bool,
+        if_erase_seq: Option<u64>,
     ) -> Result<ScoreCommitAck> {
         let done: ScoreGroupCommitDone = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
         let req = ScoreGroupCommitReq {
@@ -19005,6 +19104,7 @@ impl TrajectDb {
             retire_candidates,
             replicated_apply_ns,
             has_mvs,
+            if_erase_seq,
             done: done.clone(),
         };
 
@@ -19193,6 +19293,10 @@ impl TrajectDb {
         };
 
         for req in batch.iter_mut() {
+            if let Err(e) = self.check_if_erase_seq(req.if_erase_seq) {
+                per_req.push(Err(e));
+                continue;
+            }
             if req.retire_candidates
                 && let Err(e) = db.eval_lsm.ensure_remote_ssts_attached()
             {
@@ -24445,6 +24549,7 @@ impl TrajectDb {
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         let rebuild_res = self.complete_span_erasure(&db, mem_removed + seg_removed, retry)
             .and(rebuild_res);
+        self.bump_erase_seq();
         self.clear_rebalance_export_snapshots();
         if wan_feed_on {
             self.stage_wan_erasure(
@@ -24612,6 +24717,7 @@ impl TrajectDb {
                 Ok(matched)
             })?;
             db.data_generation.fetch_add(1, Ordering::Relaxed);
+            self.bump_erase_seq();
             self.clear_rebalance_export_snapshots();
             if wan_feed_on && !wan_targets.is_empty() {
                 let keys = wan_targets.iter().map(|t| t.lww_key.clone()).collect();
@@ -24961,6 +25067,7 @@ impl TrajectDb {
             };
             self.stage_wan_erasure(scrub, wan_targets);
         }
+        self.bump_erase_seq();
         self.clear_rebalance_export_snapshots();
         let erase_res = self.complete_span_erasure(&db, removed, retry);
         drop(db);
@@ -25772,6 +25879,7 @@ impl TrajectDb {
             )
         };
         db.data_generation.fetch_add(1, Ordering::Relaxed);
+        self.bump_erase_seq();
         self.clear_rebalance_export_snapshots();
         if wan_feed_on {
             self.stage_wan_erasure(
@@ -39235,14 +39343,28 @@ impl TrajectDb {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<Span>> {
+        self.export_rebalanced_spans_page_for_key_with_erase_seq(export_key, offset, limit)
+            .map(|(spans, _)| spans)
+    }
+
+    /// Like [`Self::export_rebalanced_spans_page_for_key`], also returning this shard's
+    /// `erase_seq` captured under the same `inner.read()` lock as the export snapshot (or `None`
+    /// on Multi-Raft shards).
+    pub fn export_rebalanced_spans_page_for_key_with_erase_seq(
+        &self,
+        export_key: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<Span>, Option<u64>)> {
         if self.is_stateless_s3() {
             return Err(DbError::InvalidArgument(
                 "this shard runs --stateless-s3; its spans are in the object store and cannot be exported for a rebalance".into(),
             ));
         }
-        let mut spans = self.export_hydrated_spans_page_for(export_key, offset, limit)?;
+        let (mut spans, _, erase_seq) =
+            self.export_spans_page_inner(export_key, offset, limit, false)?;
         self.materialize_spans_for_rebalance(&mut spans)?;
-        Ok(spans)
+        Ok((spans, erase_seq))
     }
 
     fn materialize_spans_for_rebalance(&self, spans: &mut [Span]) -> Result<()> {
@@ -39401,6 +39523,7 @@ impl TrajectDb {
         limit: usize,
     ) -> Result<(Vec<Span>, usize)> {
         self.export_spans_page_inner(export_id, offset, limit, false)
+            .map(|(page, total, _)| (page, total))
     }
 
     /// Paginate a span snapshot previously pinned via [`Self::pin_export_snapshot`]. Unlike
@@ -39414,6 +39537,7 @@ impl TrajectDb {
         limit: usize,
     ) -> Result<(Vec<Span>, usize)> {
         self.export_spans_page_inner(export_id, offset, limit, true)
+            .map(|(page, total, _)| (page, total))
     }
 
     fn export_spans_page_inner(
@@ -39422,66 +39546,26 @@ impl TrajectDb {
         offset: usize,
         limit: usize,
         require_existing_pin: bool,
-    ) -> Result<(Vec<Span>, usize)> {
+    ) -> Result<(Vec<Span>, usize, Option<u64>)> {
         let limit = limit.clamp(1, 2_000);
         let key = export_id.trim();
-        let (segments, memtable_snap, expected_live_rows, merkle_handle, pin_key) = if key.is_empty()
-        {
-            if require_existing_pin {
-                return Err(DbError::InvalidArgument(
-                    "export_id is required for pinned span export".into(),
-                ));
-            }
-            if offset > 0 {
-                return Err(DbError::InvalidArgument(
-                    "export_id query parameter is required when offset > 0".into(),
-                ));
-            }
-            let db = self
-                .inner
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let segs = db.columnar.segments.clone();
-            let mem = db.snapshot_all_memtable();
-            let expected_live_rows = segs
-                .iter()
-                .map(|s| s.live_row_count() as usize)
-                .fold(0usize, usize::saturating_add)
-                .saturating_add(mem.len());
-            let merkle_handle = db.merkle.read_handle();
-            (segs, mem, expected_live_rows, merkle_handle, None)
-        } else {
-            // Keep lock order strict (`self.inner` -> `self.rebalance_export_snaps`) and capture
-            // both the export pin and the Merkle read handle under ONE `self.inner.read()` lock so
-            // a concurrent VACUUM repack cannot swap the Merkle handle between pin lookup and read.
-            let db = self
-                .inner
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let merkle_handle = db.merkle.read_handle();
-            let mut snaps = self
-                .rebalance_export_snaps
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            snaps.evict_expired();
-            let now_ms = snaps.now_ms();
-            let (segs, mem, expected_live_rows) = if require_existing_pin || offset > 0 {
-                match snaps.entries.get_mut(key) {
-                    Some(entry) => {
-                        entry.last_used_ms = now_ms;
-                        (
-                            entry.segments.clone(),
-                            entry.memtable.clone(),
-                            entry.expected_live_rows,
-                        )
-                    }
-                    None => {
-                        return Err(DbError::Conflict(format!(
-                            "span export snapshot pin '{key}' was invalidated or evicted before offset {offset}; restart export from offset 0"
-                        )));
-                    }
+        let (segments, memtable_snap, expected_live_rows, merkle_handle, pin_key, erase_seq) =
+            if key.is_empty() {
+                if require_existing_pin {
+                    return Err(DbError::InvalidArgument(
+                        "export_id is required for pinned span export".into(),
+                    ));
                 }
-            } else {
+                if offset > 0 {
+                    return Err(DbError::InvalidArgument(
+                        "export_id query parameter is required when offset > 0".into(),
+                    ));
+                }
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let erase_seq = self.erase_seq();
                 let segs = db.columnar.segments.clone();
                 let mem = db.snapshot_all_memtable();
                 let expected_live_rows = segs
@@ -39489,22 +39573,71 @@ impl TrajectDb {
                     .map(|s| s.live_row_count() as usize)
                     .fold(0usize, usize::saturating_add)
                     .saturating_add(mem.len());
-                if !snaps.entries.contains_key(key) {
-                    snaps.enforce_cap();
-                }
-                snaps.entries.insert(
-                    key.to_string(),
-                    ExportSnapshotEntry {
-                        last_used_ms: now_ms,
-                        expected_live_rows,
-                        segments: segs.clone(),
-                        memtable: mem.clone(),
-                    },
-                );
-                (segs, mem, expected_live_rows)
+                let merkle_handle = db.merkle.read_handle();
+                (segs, mem, expected_live_rows, merkle_handle, None, erase_seq)
+            } else {
+                // Keep lock order strict (`self.inner` -> `self.rebalance_export_snaps`) and capture
+                // the export pin, Merkle read handle, and `erase_seq` under ONE `self.inner.read()`
+                // lock so a concurrent VACUUM repack or erasure cannot interleave between them.
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let erase_seq = self.erase_seq();
+                let merkle_handle = db.merkle.read_handle();
+                let mut snaps = self
+                    .rebalance_export_snaps
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                snaps.evict_expired();
+                let now_ms = snaps.now_ms();
+                let (segs, mem, expected_live_rows) = if require_existing_pin || offset > 0 {
+                    match snaps.entries.get_mut(key) {
+                        Some(entry) => {
+                            entry.last_used_ms = now_ms;
+                            (
+                                entry.segments.clone(),
+                                entry.memtable.clone(),
+                                entry.expected_live_rows,
+                            )
+                        }
+                        None => {
+                            return Err(DbError::Conflict(format!(
+                                "span export snapshot pin '{key}' was invalidated or evicted before offset {offset}; restart export from offset 0"
+                            )));
+                        }
+                    }
+                } else {
+                    let segs = db.columnar.segments.clone();
+                    let mem = db.snapshot_all_memtable();
+                    let expected_live_rows = segs
+                        .iter()
+                        .map(|s| s.live_row_count() as usize)
+                        .fold(0usize, usize::saturating_add)
+                        .saturating_add(mem.len());
+                    if !snaps.entries.contains_key(key) {
+                        snaps.enforce_cap();
+                    }
+                    snaps.entries.insert(
+                        key.to_string(),
+                        ExportSnapshotEntry {
+                            last_used_ms: now_ms,
+                            expected_live_rows,
+                            segments: segs.clone(),
+                            memtable: mem.clone(),
+                        },
+                    );
+                    (segs, mem, expected_live_rows)
+                };
+                (
+                    segs,
+                    mem,
+                    expected_live_rows,
+                    merkle_handle,
+                    Some(key),
+                    erase_seq,
+                )
             };
-            (segs, mem, expected_live_rows, merkle_handle, Some(key))
-        };
 
         let mut page = Vec::with_capacity(limit.min(512));
         let mut cursor = 0usize; // cumulative LIVE rows across segments + memtable
@@ -39579,7 +39712,7 @@ impl TrajectDb {
         {
             snaps.entries.remove(pin_key);
         }
-        Ok((page, expected_live_rows))
+        Ok((page, expected_live_rows, erase_seq))
     }
 
     /// Version-aware Last-Write-Wins (LWW) span ingest for ClickHouse `ReplacingMergeTree` /
@@ -39712,12 +39845,22 @@ impl TrajectDb {
     /// live write replaces an earlier live row at equal version) and returns the inserted/updated
     /// live `(TraceId, SpanId)` list.
     pub fn ingest_spans_dedup(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
+        self.ingest_spans_dedup_if_erase_seq(spans, None)
+    }
+
+    /// Version-aware idempotent span ingest with an optional `if_erase_seq` precondition checked
+    /// under the flush gate (ignored during replicated apply).
+    pub fn ingest_spans_dedup_if_erase_seq(
+        &self,
+        spans: Vec<Span>,
+        if_erase_seq: Option<u64>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
         if !crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
         ) {
             validate_spans_i64_timestamps(&spans)?;
         }
-        self.ingest_spans_dedup_trusted(spans)
+        self.ingest_spans_dedup_trusted_with_erase_seq(spans, if_erase_seq)
     }
 
     /// Trusted internal version-aware idempotent span import for shard rebalancing without
@@ -39726,12 +39869,26 @@ impl TrajectDb {
         &self,
         spans: Vec<Span>,
     ) -> Result<Vec<(TraceId, SpanId)>> {
+        self.ingest_spans_dedup_trusted_with_erase_seq(spans, None)
+    }
+
+    fn ingest_spans_dedup_trusted_with_erase_seq(
+        &self,
+        spans: Vec<Span>,
+        if_erase_seq: Option<u64>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
         // Shard rebalancing and internal shard imports move rows that were already queued for
         // WAN peers where they were first written; queueing them again with new stamps could
         // bring back rows a peer has since deleted.
         let _no_wan_feed = crate::cluster::geo_replication::WanFeedSuppressGuard::new();
-        let (live_ids, _) =
-            self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::Versioned, None)?;
+        let (live_ids, _) = self.ingest_spans_lww_inner_with_options(
+            spans,
+            &[],
+            SpanWriteSource::Versioned,
+            None,
+            None,
+            if_erase_seq,
+        )?;
         Ok(live_ids)
     }
 
@@ -39753,7 +39910,17 @@ impl TrajectDb {
     /// `spans` clear epoch, re-stamps non-deleted rows with the target shard's current epoch so
     /// surviving attributes stay visible under the target's existing clears while still being
     /// masked by any future `CLEAR COLUMN` on the target.
-    pub fn import_rebalanced_spans(&self, mut spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
+    pub fn import_rebalanced_spans(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
+        self.import_rebalanced_spans_if_erase_seq(spans, None)
+    }
+
+    /// Import rebalanced shard rows with an optional `if_erase_seq` precondition checked under
+    /// the flush gate (ignored during replicated apply).
+    pub fn import_rebalanced_spans_if_erase_seq(
+        &self,
+        mut spans: Vec<Span>,
+        if_erase_seq: Option<u64>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
         let _no_wan_feed = crate::cluster::geo_replication::WanFeedSuppressGuard::new();
         if !crate::cluster::apply_level::legacy_spans_clear_epoch_active() {
             let ep = self.write_epoch_for_current_apply();
@@ -39772,8 +39939,14 @@ impl TrajectDb {
                 }
             }
         }
-        let (live_ids, _) =
-            self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow, None)?;
+        let (live_ids, _) = self.ingest_spans_lww_inner_with_options(
+            spans,
+            &[],
+            SpanWriteSource::StoredRow,
+            None,
+            None,
+            if_erase_seq,
+        )?;
         Ok(live_ids)
     }
 
@@ -40898,6 +41071,7 @@ impl TrajectDb {
             Some(proven_winners),
             Some(wan_tenants),
             None,
+            None,
         )
     }
 
@@ -40925,6 +41099,25 @@ impl TrajectDb {
         wan_tenants: Option<&[String]>,
         allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
     ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
+        self.ingest_spans_lww_inner_with_options(
+            spans,
+            write_rls_policies,
+            source,
+            wan_tenants,
+            allow_equal_version_replace,
+            None,
+        )
+    }
+
+    fn ingest_spans_lww_inner_with_options(
+        &self,
+        spans: Vec<Span>,
+        write_rls_policies: &[RlsPolicy],
+        source: SpanWriteSource,
+        wan_tenants: Option<&[String]>,
+        allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
+        if_erase_seq: Option<u64>,
+    ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
         let guard = self.lock_dedup_import()?;
         let out = self.ingest_spans_lww_with_guard(
             &guard,
@@ -40934,6 +41127,7 @@ impl TrajectDb {
             None,
             wan_tenants,
             allow_equal_version_replace,
+            if_erase_seq,
         )?;
         drop(guard);
         out.finish_stateless_rollup_publish(self);
@@ -40950,13 +41144,22 @@ impl TrajectDb {
         wan_proven_winners: Option<&HashSet<SpanLwwKey>>,
         wan_tenants: Option<&[String]>,
         allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
+        if_erase_seq: Option<u64>,
     ) -> Result<LwwIngestOutcome> {
         use crate::storage::columnar_seg::ColMask;
 
         self.ensure_writable()?;
         if spans.is_empty() {
+            if if_erase_seq.is_some() {
+                let _flush_read = self
+                    .memtable_flush_gate
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                self.check_if_erase_seq(if_erase_seq)?;
+            }
             return Ok(LwwIngestOutcome::empty());
         }
+        self.check_if_erase_seq(if_erase_seq)?;
         // Before Phase 5a removes superseded versions from the secondary indexes.
         self.refuse_span_write_without_master_key()?;
         // v1.11.0 Fail-Closed Cross-Region Geo-Residency Enforcement BEFORE PII redaction
@@ -41042,9 +41245,25 @@ impl TrajectDb {
 
         if batch_winners.is_empty() {
             if always_insert.is_empty() {
+                if if_erase_seq.is_some() {
+                    let _flush_read = self
+                        .memtable_flush_gate
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    self.check_if_erase_seq(if_erase_seq)?;
+                }
                 return Ok(LwwIngestOutcome::empty());
             }
-            let inserted = self.ingest_spans_internal(always_insert, source)?;
+            let inserted = self
+                .ingest_spans_internal_with_options(
+                    always_insert,
+                    source,
+                    None,
+                    false,
+                    None,
+                    if_erase_seq,
+                )?
+                .ids;
             #[cfg(test)]
             wan_erasure_race_tests::pause_after_lww_live_commit(self);
             return Ok(LwwIngestOutcome {
@@ -41204,6 +41423,7 @@ impl TrajectDb {
                     .memtable_flush_gate
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                self.check_if_erase_seq(if_erase_seq)?;
                 // A rollup view registered under the exclusive cut after this batch decided
                 // without rollups must still see the batch.
                 let late_rollups =
@@ -41312,6 +41532,12 @@ impl TrajectDb {
                         let _ = self.streaming_alerts.evaluate_event(&ev);
                     }
                 }
+            } else if if_erase_seq.is_some() {
+                let _flush_read = self
+                    .memtable_flush_gate
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                self.check_if_erase_seq(if_erase_seq)?;
             }
             let applied_tombstones = tombstones_to_record.len();
             if (!tombstones_to_record.is_empty() || !resurrected_live_keys.is_empty())
@@ -41982,6 +42208,7 @@ impl TrajectDb {
             || !local_tdv_deletes.is_empty()
             || !cold_delete_keys.is_empty();
 
+        self.check_if_erase_seq(if_erase_seq)?;
         // Phase 5a: Evict superseded `(trace_id, span_id)` entries from secondary indexes in O(k)
         // strictly BEFORE ingesting winning live updates so FIFO ordering is `Remove(old) -> Batch(new)`,
         // then write winning live inserts/updates durably FIRST (zero data loss on crash!).
@@ -42013,7 +42240,8 @@ impl TrajectDb {
         // an error later in this call cannot drop the feed for changes already stored: a retry of
         // the same version is skipped as a duplicate and would never be queued.
         let wan_feed_on = source == SpanWriteSource::Versioned && self.wan_feed_enabled();
-        let (inserted_ids, phase5a_min_lsn) = if live_to_insert.is_empty() {
+        let phase5a_empty = live_to_insert.is_empty();
+        let (inserted_ids, phase5a_min_lsn) = if phase5a_empty {
             (Vec::new(), None)
         } else {
             let prune = (!live_updates_to_prune.is_empty()).then_some(LwwMemtablePrune {
@@ -42027,6 +42255,7 @@ impl TrajectDb {
                 prune,
                 need_cleanup,
                 None,
+                if_erase_seq,
             )?;
             #[cfg(test)]
             wan_erasure_race_tests::pause_after_lww_live_commit(self);
@@ -42042,6 +42271,9 @@ impl TrajectDb {
             // between (TRA-281).
             let _cut = self.mv_catalog.source_write(&MvSourceTable::Spans)?;
             let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+            if phase5a_empty {
+                self.check_if_erase_seq(if_erase_seq)?;
+            }
 
             let mut removed_any = false;
 
@@ -42614,6 +42846,12 @@ impl TrajectDb {
             if need_indexer_sync {
                 self.indexer.sync_barrier();
             }
+        } else if phase5a_empty && if_erase_seq.is_some() {
+            let _flush_read = self
+                .memtable_flush_gate
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            self.check_if_erase_seq(if_erase_seq)?;
         }
 
         if need_cleanup
@@ -76918,6 +77156,7 @@ mod tests {
             retire_candidates: false,
             replicated_apply_ns: None,
             has_mvs,
+            if_erase_seq: None,
             done: Arc::new((Mutex::new(None), std::sync::Condvar::new())),
         };
 
@@ -82110,6 +82349,165 @@ mod tests {
         );
 
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn erase_seq_fences_stale_rebalance_import_and_scores_across_purge_and_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_erase_seq_fence_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let make_span = |tag: u8| {
+            let tid = TraceId([tag; 16]).to_hex();
+            let sid = SpanId([tag; 8]).to_hex();
+            let start_ns = 1_700_000_000_000_000_000u64 + u64::from(tag);
+            let end_ns = start_ns + 1_000;
+            let v = crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"sp-{tag}","user_id":"user-{tag}","start_ns":{start_ns},"end_ns":{end_ns}}}"#
+            ))
+            .unwrap();
+            Span::from_json(&v).unwrap()
+        };
+        let make_score_json = |tag: u8| {
+            let tid = TraceId([tag; 16]).to_hex();
+            crate::codec::json::parse(&format!(
+                r#"{{"score_id":"sc-{tag}","trace_id":"{tid}","name":"accuracy","value_num":0.9,"source":"API","version_ns":{}}}"#,
+                1_700_000_000_000_000_000u64 + u64::from(tag)
+            ))
+            .unwrap()
+        };
+
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let seq0 = db.erase_seq().expect("standalone store exposes erase_seq");
+        assert!(seq0 > 0);
+
+        // Clearing export snapshots alone (as VACUUM does) must not advance erase_seq.
+        db.clear_rebalance_export_snapshots();
+        assert_eq!(db.erase_seq(), Some(seq0));
+
+        // PURGE TRACE on an unknown trace must still advance erase_seq.
+        let unknown_tid = TraceId([0xee; 16]);
+        db.query(&format!("PURGE TRACE '{}'", unknown_tid.to_hex()))
+            .unwrap();
+        let seq1 = db.erase_seq().unwrap();
+        assert_ne!(seq1, seq0, "PURGE TRACE on unknown trace must advance erase_seq");
+
+        // Importing with the old counter returns 409 Conflict (`erased_since_export`) and writes 0 rows.
+        let err = db
+            .import_rebalanced_spans_if_erase_seq(vec![make_span(1)], Some(seq0))
+            .unwrap_err();
+        assert_eq!(err.http_status(), 409, "expected 409, got {err:?}");
+        assert!(
+            err.to_string().contains(ERASED_SINCE_EXPORT_ERROR_CLASS),
+            "expected erased_since_export error, got: {err}"
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans").unwrap().rows,
+            vec![vec![JsonValue::Int(0)]],
+            "stale span import must write 0 rows"
+        );
+
+        let sc_err = db
+            .ingest_score_json_as_role_if_erase_seq(&[make_score_json(1)], None, Some(seq0))
+            .unwrap_err();
+        assert_eq!(sc_err.http_status(), 409, "expected 409 for score, got {sc_err:?}");
+        assert!(
+            sc_err.to_string().contains(ERASED_SINCE_EXPORT_ERROR_CLASS),
+            "expected erased_since_export error for score, got: {sc_err}"
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM scores").unwrap().rows,
+            vec![vec![JsonValue::Int(0)]],
+            "stale score import must write 0 rows"
+        );
+
+        // RLS-bound non-superuser admin running PURGE TRACE on an unknown trace must also advance erase_seq.
+        db.create_role(RoleDef {
+            role_name: "scoped_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: None,
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.query("CREATE POLICY p_scoped ON spans FOR scoped_admin USING (project_id = 'p1')")
+            .unwrap();
+        db.query_as_role(
+            &format!("PURGE TRACE '{}'", TraceId([0xef; 16]).to_hex()),
+            Some("scoped_admin"),
+        )
+        .unwrap();
+        let seq2 = db.erase_seq().unwrap();
+        assert_ne!(
+            seq2, seq1,
+            "RLS-bound admin PURGE TRACE on unknown trace must advance erase_seq"
+        );
+        let err_after_rls = db
+            .import_rebalanced_spans_if_erase_seq(vec![make_span(2)], Some(seq1))
+            .unwrap_err();
+        assert_eq!(err_after_rls.http_status(), 409);
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans").unwrap().rows,
+            vec![vec![JsonValue::Int(0)]]
+        );
+
+        // Importing with the current counter succeeds, and importing with None succeeds.
+        db.import_rebalanced_spans_if_erase_seq(vec![make_span(3)], Some(seq2))
+            .unwrap();
+        db.import_rebalanced_spans_if_erase_seq(vec![make_span(4)], None)
+            .unwrap();
+        db.ingest_score_json_as_role_if_erase_seq(&[make_score_json(3)], None, Some(seq2))
+            .unwrap();
+        db.ingest_score_json_as_role_if_erase_seq(&[make_score_json(4)], None, None)
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans").unwrap().rows,
+            vec![vec![JsonValue::Int(2)]]
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM scores").unwrap().rows,
+            vec![vec![JsonValue::Int(2)]]
+        );
+
+        // Multi-Raft replica guard hides erase_seq.
+        db.set_multi_raft_replica_guard(true);
+        assert_eq!(db.erase_seq(), None);
+        db.set_multi_raft_replica_guard(false);
+        assert_eq!(db.erase_seq(), Some(seq2));
+
+        // Reopen: random start invalidates the pre-restart counter.
+        drop(db);
+        let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let seq_reopen = db2.erase_seq().unwrap();
+        assert_ne!(seq_reopen, seq2, "reopen must choose a new random erase_seq");
+
+        let reopen_err = db2
+            .import_rebalanced_spans_if_erase_seq(vec![make_span(5)], Some(seq2))
+            .unwrap_err();
+        assert_eq!(reopen_err.http_status(), 409);
+        assert!(reopen_err.to_string().contains(ERASED_SINCE_EXPORT_ERROR_CLASS));
+        let reopen_sc_err = db2
+            .ingest_score_json_as_role_if_erase_seq(&[make_score_json(5)], None, Some(seq2))
+            .unwrap_err();
+        assert_eq!(reopen_sc_err.http_status(), 409);
+        assert!(reopen_sc_err.to_string().contains(ERASED_SINCE_EXPORT_ERROR_CLASS));
+        assert_eq!(
+            db2.query("SELECT count(*) FROM spans").unwrap().rows,
+            vec![vec![JsonValue::Int(2)]],
+            "stale import after reopen must write 0 additional spans"
+        );
+        assert_eq!(
+            db2.query("SELECT count(*) FROM scores").unwrap().rows,
+            vec![vec![JsonValue::Int(2)]],
+            "stale score import after reopen must write 0 additional scores"
+        );
+
+        drop(db2);
         let _ = fs::remove_dir_all(&dir);
     }
 }
