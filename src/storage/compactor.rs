@@ -268,18 +268,20 @@ pub struct ObjectStoreManifest {
 pub struct RaftCheckpoint {
     pub shard_id: u32,
     pub applied_index: u64,
-    /// Wall-clock time (Unix nanoseconds) up to which the writer had applied every entry its Raft
-    /// group had committed, taken when it captured this checkpoint; 0 when unknown. On a
-    /// follower it is the time the follower received, from its current-term leader, a commit
-    /// index it has since applied; on a leader it is the time of an apply pass that ended
-    /// caught up while the leader held a quorum. It never advances without leader or quorum
-    /// contact. The published data therefore holds every write the leader had committed when it
-    /// sent that index (up to the transit time of that message), so a reader reports
-    /// `now - captured_ns` as a bound on its staleness. Stored in the manifest as
-    /// `raft_checkpoint_ns`, which earlier releases ignore. It is advisory: two checkpoints that
-    /// name the same shard and index are equal whatever their times, so compaction and
-    /// garbage collection carry it forward unchanged and a flush without new entries does not
-    /// publish a new manifest just to refresh it.
+    /// Wall-clock freshness time (Unix nanoseconds) taken when the writer captured this
+    /// checkpoint; 0 when unknown. On a leader it is the time of an apply pass that ended caught
+    /// up on every entry its Raft group had committed while the leader held a quorum; on a
+    /// follower it is the later time the follower received, from its current-term leader, a
+    /// commit index or `apply_results.through` index it has since applied, so a follower's time
+    /// means it had applied everything the leader had applied by then (not necessarily everything
+    /// committed). It never advances without leader or quorum contact. The published data
+    /// therefore holds everything the leader had applied (or, on a leader, committed) by that
+    /// time (up to the transit time of that message), so a reader reports `now - captured_ns` as
+    /// a bound on its staleness. Stored in the manifest as `raft_checkpoint_ns`, which earlier
+    /// releases ignore. It is advisory: two checkpoints that name the same shard and index are
+    /// equal whatever their times, so compaction and garbage collection carry it forward
+    /// unchanged and a flush without new entries does not publish a new manifest just to refresh
+    /// it.
     pub captured_ns: u64,
 }
 

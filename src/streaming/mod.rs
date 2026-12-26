@@ -500,7 +500,7 @@ fn write_atomic_0600_staged(
         )));
     }
     if path.is_dir() {
-        return Err(DbError::InvalidArgument("checkpoint path is a directory".into()));
+        return Err(DbError::Storage("checkpoint path is a directory".into()));
     }
     let fname = path
         .file_name()

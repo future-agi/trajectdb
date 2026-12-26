@@ -6128,6 +6128,16 @@ impl ExternalTableRegistry {
         Ok(guard.get(&key).cloned())
     }
 
+    /// Return all registered external tables sorted by name.
+    pub(crate) fn list_all_tables(&self) -> Result<Vec<ExternalTableDef>> {
+        let guard = self.tables.read().map_err(|_| {
+            DbError::LockPoisoned("ExternalTableRegistry lock poisoned".into())
+        })?;
+        let mut out: Vec<ExternalTableDef> = guard.values().cloned().collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
     /// List all registered external tables in deterministic sorted order.
     pub fn list(&self) -> Result<Vec<ExternalTableDef>> {
         let guard = self.tables.read().map_err(|_| {

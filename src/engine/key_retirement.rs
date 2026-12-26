@@ -437,7 +437,8 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             return Ok(map.get(name).filter(|record| record.pending).cloned());
         }
-        let record = self.build_local_pending_retirement_record(ring, name)?;
+        let mut record = self.build_local_pending_retirement_record(ring, name)?;
+        record.raft_apply = crate::cluster::multi_raft::peek_raft_apply_step();
         self.save_retirement(guard, ring, record.clone())?;
         // Commit the smaller vault before changing the live ring. If this
         // fails, both still have the old slot and SHRED can be retried.

@@ -4782,9 +4782,10 @@ pub fn reader_replica(id: usize, group: &ReaderGroup) -> Option<&TrajectDb> {
     select_reader_replica(id, &group.replicas, group.require_checkpoint).map(|(db, _)| db)
 }
 
-/// Age in milliseconds, measured at `now_ns`, of a reader checkpoint whose writer had applied
-/// every committed entry by `captured_ns`; `None` when the writer recorded no time. A time ahead
-/// of the local clock counts as age 0.
+/// Age in milliseconds, measured at `now_ns`, of a reader checkpoint with freshness time
+/// `captured_ns` (when a leader had applied every committed entry, or when a follower had applied
+/// everything the leader had applied); `None` when the writer recorded no time. A time ahead of
+/// the local clock counts as age 0.
 pub(crate) fn checkpoint_age_ms(captured_ns: u64, now_ns: u64) -> Option<u64> {
     if captured_ns == 0 {
         None

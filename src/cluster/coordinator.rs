@@ -13624,10 +13624,10 @@ fn route_media_track_chunk_or_slice(
         // own. With one shard the track can only be there, so the chunk goes to it below.
         if !located && !others.is_empty() {
             if state.multi_raft_router.is_some() {
-                // A shard group without the track would commit the append and answer 404 from
-                // apply, and its followers treat a missing object at apply as divergence and
-                // stop applying. So no append, not even an empty probe, goes to a group that is
-                // not known to store the track.
+                // Probing a shard group without the track would commit a refused entry to its log
+                // (and below apply level 3 its followers would stop applying at the missing track).
+                // So no append, not even an empty probe, goes to a group that is not known to store
+                // the track.
                 return HttpResponse::error_json(
                     404,
                     &format!(
@@ -14223,8 +14223,9 @@ mod shard_fanout_routing_tests {
     }
 
     /// With Multi-Raft shard groups, an append for a track that no group shows to the caller is
-    /// refused with 404 and nothing is proposed to any group: a group without the track would
-    /// commit the append, and its followers would stop applying at the missing track.
+    /// refused with 404 and nothing is proposed to any group: probing a group without the track
+    /// would commit a refused entry to its log (and below apply level 3 its followers would stop
+    /// applying at the missing track).
     #[test]
     fn chunk_append_for_an_unseen_track_on_multi_raft_proposes_nothing() {
         let track_id = format!("trk_multi_raft_unseen_{}", SpanId::new_random().to_hex());
