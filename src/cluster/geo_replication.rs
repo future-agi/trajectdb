@@ -6214,6 +6214,7 @@ impl WanReplicationStream {
             }
             let stored_ver = raw_span.lww_version();
             let mut span = raw_span.clone();
+            span.unmark_unloaded_texts();
             span.attributes.remove(ATTR_GEO_TENANT_COL);
             span.attributes.remove(ATTR_WAN_TENANT_PROVENANCE);
             if is_custom_oidc_only

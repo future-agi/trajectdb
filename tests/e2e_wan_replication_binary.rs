@@ -1492,7 +1492,7 @@ struct TwoRegions {
     us_db: std::sync::Arc<trajectdb::TrajectDb>,
     us_mesh: std::sync::Arc<trajectdb::cluster::geo_replication::WanReplicationMesh>,
     eu_db: std::sync::Arc<trajectdb::TrajectDb>,
-    _eu_mesh: std::sync::Arc<trajectdb::cluster::geo_replication::WanReplicationMesh>,
+    eu_mesh: std::sync::Arc<trajectdb::cluster::geo_replication::WanReplicationMesh>,
 }
 
 /// Two in-process regions, `us-east-1` (running on `us_db`) sending to `eu-west-1`, with
@@ -1547,7 +1547,7 @@ fn two_region_meshes(dir: &Path, us_db: std::sync::Arc<trajectdb::TrajectDb>) ->
         us_db,
         us_mesh,
         eu_db,
-        _eu_mesh: eu_mesh,
+        eu_mesh,
     }
 }
 
@@ -1594,7 +1594,7 @@ fn test_wan_pinned_tenant_versioned_writes_and_tombstones_never_leave_the_region
         us_db,
         us_mesh,
         eu_db,
-        _eu_mesh,
+        eu_mesh: _eu_mesh,
     } = two_region_meshes(&dir, us_db);
     let eu = RegionId::new("eu-west-1").unwrap();
 
@@ -1652,7 +1652,7 @@ fn test_wan_stateless_node_replicates_append_and_versioned_writes() {
         us_db,
         us_mesh,
         eu_db,
-        _eu_mesh,
+        eu_mesh: _eu_mesh,
     } = two_region_meshes(&dir, us_db);
     let eu = RegionId::new("eu-west-1").unwrap();
 
@@ -2132,7 +2132,7 @@ fn test_wan_partial_span_merge_long_values_complete_in_both_regions() {
         us_db,
         us_mesh,
         eu_db,
-        _eu_mesh,
+        eu_mesh: _eu_mesh,
     } = two_region_meshes(&dir, us_db);
     let eu = RegionId::new("eu-west-1").unwrap();
 
@@ -2210,6 +2210,615 @@ fn test_wan_partial_span_merge_long_values_complete_in_both_regions() {
     }
 
     drop(_eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+fn now_unix_nanos_i64() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64
+}
+
+fn parse_span_json(raw: &str) -> trajectdb::Span {
+    trajectdb::Span::from_json(&json::parse(raw).unwrap()).unwrap()
+}
+
+fn strip_wan_replication_attrs(val: &mut JsonValue) {
+    if let JsonValue::Object(map) = val
+        && let Some(JsonValue::Object(attrs)) = map.get_mut("attributes")
+    {
+        attrs.retain(|k, _| {
+            k != "_version" && k != "_peerdb_version" && !k.starts_with("_geo_")
+        });
+        if attrs.is_empty() {
+            map.remove("attributes");
+        }
+    }
+}
+
+fn assert_hydrated_spans_equal(
+    us_db: &trajectdb::TrajectDb,
+    eu_db: &trajectdb::TrajectDb,
+    tid: &trajectdb::model::ids::TraceId,
+    ctx: &str,
+) -> (trajectdb::Span, trajectdb::Span) {
+    let us_spans = us_db.get_trace_spans_hydrated(tid).unwrap();
+    let eu_spans = eu_db.get_trace_spans_hydrated(tid).unwrap();
+    assert_eq!(us_spans.len(), 1, "{ctx}: expected 1 span in us-east-1");
+    assert_eq!(eu_spans.len(), 1, "{ctx}: expected 1 span in eu-west-1");
+    let us = us_spans.into_iter().next().unwrap();
+    let eu = eu_spans.into_iter().next().unwrap();
+
+    assert_eq!(us.trace_id, eu.trace_id, "{ctx}: trace_id");
+    assert_eq!(us.span_id, eu.span_id, "{ctx}: span_id");
+    assert_eq!(us.parent_span_id, eu.parent_span_id, "{ctx}: parent_span_id");
+    assert_eq!(us.session_id, eu.session_id, "{ctx}: session_id");
+    assert_eq!(us.conversation_id, eu.conversation_id, "{ctx}: conversation_id");
+    assert_eq!(us.user_id, eu.user_id, "{ctx}: user_id");
+    assert_eq!(us.agent_name, eu.agent_name, "{ctx}: agent_name");
+    assert_eq!(us.agent_version, eu.agent_version, "{ctx}: agent_version");
+    assert_eq!(us.generation_id, eu.generation_id, "{ctx}: generation_id");
+    assert_eq!(us.rollout_group_id, eu.rollout_group_id, "{ctx}: rollout_group_id");
+    assert_eq!(us.embodiment_id, eu.embodiment_id, "{ctx}: embodiment_id");
+    assert_eq!(us.name, eu.name, "{ctx}: name");
+    assert_eq!(us.operation_name, eu.operation_name, "{ctx}: operation_name");
+    assert_eq!(us.kind, eu.kind, "{ctx}: kind");
+    assert_eq!(us.provider, eu.provider, "{ctx}: provider");
+    assert_eq!(us.model, eu.model, "{ctx}: model");
+    assert_eq!(us.start_ns, eu.start_ns, "{ctx}: start_ns");
+    assert_eq!(us.end_ns, eu.end_ns, "{ctx}: end_ns");
+    assert_eq!(us.status, eu.status, "{ctx}: status");
+    assert_eq!(us.status_message, eu.status_message, "{ctx}: status_message");
+    assert_eq!(us.finish_reason, eu.finish_reason, "{ctx}: finish_reason");
+    assert_eq!(us.input_tokens, eu.input_tokens, "{ctx}: input_tokens");
+    assert_eq!(us.output_tokens, eu.output_tokens, "{ctx}: output_tokens");
+    assert_eq!(us.cache_read_tokens, eu.cache_read_tokens, "{ctx}: cache_read_tokens");
+    assert_eq!(us.cache_write_tokens, eu.cache_write_tokens, "{ctx}: cache_write_tokens");
+    assert_eq!(us.reasoning_tokens, eu.reasoning_tokens, "{ctx}: reasoning_tokens");
+    assert!(
+        (us.cost_usd - eu.cost_usd).abs() < 1e-12,
+        "{ctx}: cost_usd mismatch us={} eu={}",
+        us.cost_usd,
+        eu.cost_usd
+    );
+    assert_eq!(us.step_index, eu.step_index, "{ctx}: step_index");
+    assert_eq!(us.tool_name, eu.tool_name, "{ctx}: tool_name");
+    assert_eq!(us.mcp_method, eu.mcp_method, "{ctx}: mcp_method");
+    assert_eq!(us.mcp_resource_uri, eu.mcp_resource_uri, "{ctx}: mcp_resource_uri");
+    assert_eq!(us.context_dag_head, eu.context_dag_head, "{ctx}: context_dag_head");
+    assert_eq!(us.context_depth, eu.context_depth, "{ctx}: context_depth");
+    assert_eq!(us.output_blob_ref, eu.output_blob_ref, "{ctx}: output_blob_ref");
+    assert_eq!(us.tool_args_ref, eu.tool_args_ref, "{ctx}: tool_args_ref");
+    assert_eq!(us.tool_result_ref, eu.tool_result_ref, "{ctx}: tool_result_ref");
+    let us_msgs: Vec<_> = us.input_messages.iter().map(|m| m.to_json()).collect();
+    let eu_msgs: Vec<_> = eu.input_messages.iter().map(|m| m.to_json()).collect();
+    assert_eq!(us_msgs, eu_msgs, "{ctx}: input_messages");
+    assert_eq!(us.output_text, eu.output_text, "{ctx}: output_text");
+    assert_eq!(us.tool_args, eu.tool_args, "{ctx}: tool_args");
+    assert_eq!(us.tool_result, eu.tool_result, "{ctx}: tool_result");
+    assert_eq!(us.experiment_id, eu.experiment_id, "{ctx}: experiment_id");
+    assert_eq!(us.dataset_item_id, eu.dataset_item_id, "{ctx}: dataset_item_id");
+    assert_eq!(us.forked_from_trace, eu.forked_from_trace, "{ctx}: forked_from_trace");
+    assert_eq!(us.forked_from_step, eu.forked_from_step, "{ctx}: forked_from_step");
+    assert_eq!(us.tags, eu.tags, "{ctx}: tags");
+    assert_eq!(us.events, eu.events, "{ctx}: events");
+
+    let mut us_json = us.to_json();
+    let mut eu_json = eu.to_json();
+    assert!(
+        !us_json.to_canonical_string().contains("__tdb_cdc__"),
+        "{ctx}: us-east-1 must contain no __tdb_cdc__ pointers"
+    );
+    assert!(
+        !eu_json.to_canonical_string().contains("__tdb_cdc__"),
+        "{ctx}: eu-west-1 must contain no __tdb_cdc__ pointers"
+    );
+    strip_wan_replication_attrs(&mut us_json);
+    strip_wan_replication_attrs(&mut eu_json);
+    assert_eq!(
+        us_json.to_canonical_string(),
+        eu_json.to_canonical_string(),
+        "{ctx}: normalized span JSON must match across regions"
+    );
+    (us, eu)
+}
+
+fn assert_expected_three_part_texts(span: &trajectdb::Span, ctx: &str) {
+    assert_eq!(span.name, "chat", "{ctx}: name");
+    assert_eq!(span.start_ns, 1_760_000_000_000_000_000, "{ctx}: start_ns");
+    assert_eq!(span.end_ns, 1_760_000_001_000_000_000, "{ctx}: end_ns");
+    assert_eq!(span.status, trajectdb::SpanStatus::Ok, "{ctx}: status");
+    assert!((span.cost_usd - 0.001).abs() < 1e-12, "{ctx}: cost_usd");
+    assert_eq!(span.input_messages.len(), 1, "{ctx}: input_messages len");
+    assert_eq!(span.input_messages[0].role, "user", "{ctx}: input_messages[0].role");
+    assert_eq!(
+        span.input_messages[0].content, "What is 2+2?",
+        "{ctx}: input_messages[0].content"
+    );
+    assert_eq!(span.output_text, "4", "{ctx}: output_text");
+    assert_eq!(span.tool_args, r#"{"expr":"2+2"}"#, "{ctx}: tool_args");
+    assert_eq!(span.tool_result, "4", "{ctx}: tool_result");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_three_parts_to_us(
+    us_db: &trajectdb::TrajectDb,
+    us_mesh: &trajectdb::cluster::geo_replication::WanReplicationMesh,
+    eu_db: &trajectdb::TrajectDb,
+    eu: &trajectdb::cluster::geo_replication::RegionId,
+    tid_str: &str,
+    sid_str: &str,
+    extra_part1_attr: Option<(&str, &str)>,
+    flush_eu_after_each: bool,
+    inspect_third_outbound: bool,
+) {
+    use trajectdb::cluster::geo_replication::decode_wan_frame;
+    use trajectdb::model::span::PartialSpanMask;
+    use trajectdb::Span;
+
+    let extra_attr = match extra_part1_attr {
+        Some((k, v)) => format!(r#","{k}":"{v}""#),
+        None => String::new(),
+    };
+    let part1 = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"chat","start_ns":1760000000000000000,"input_messages":[{{"role":"user","content":"What is 2+2?"}}],"tool_args":"{{\"expr\":\"2+2\"}}","tool_result":"4","attributes":{{"tenant_id":"global-saas"{extra_attr}}}}}"#
+    ));
+    let part2 = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","output":"4","status":"OK","end_ns":1760000001000000000,"attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    let part3 = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","cost_usd":0.001,"attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+
+    us_db.ingest_spans_dedup_as_role(vec![part1], None).unwrap();
+    us_mesh.sync_peer(eu).unwrap();
+    if flush_eu_after_each {
+        eu_db.flush().unwrap();
+    }
+
+    us_db.ingest_spans_dedup_as_role(vec![part2], None).unwrap();
+    us_mesh.sync_peer(eu).unwrap();
+    if flush_eu_after_each {
+        eu_db.flush().unwrap();
+    }
+
+    us_db.ingest_spans_dedup_as_role(vec![part3], None).unwrap();
+    if inspect_third_outbound {
+        us_mesh.stream().enqueue_batches_for_peer(eu, false).unwrap();
+        let batch = us_mesh
+            .stream()
+            .peek_pending_batch(eu)
+            .unwrap()
+            .expect("expected third outbound batch queued for eu-west-1");
+        let (_, payload) = decode_wan_frame(&batch.wire_frame, None, false).unwrap();
+        let parsed = json::parse(std::str::from_utf8(&payload).unwrap()).unwrap();
+        let records = parsed.get("records").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(records.len(), 1, "expected 1 record in third outbound batch");
+        let span_json = records[0]
+            .get("span")
+            .expect("third outbound record must carry span");
+        assert!(
+            span_json.get("input_messages").is_none(),
+            "third outbound record must not carry input_messages"
+        );
+        assert!(
+            span_json.get("output_text").is_none() && span_json.get("output").is_none(),
+            "third outbound record must not carry output"
+        );
+        assert!(
+            span_json.get("tool_args").is_none(),
+            "third outbound record must not carry tool_args"
+        );
+        assert!(
+            span_json.get("tool_result").is_none(),
+            "third outbound record must not carry tool_result"
+        );
+        let wire_span = Span::from_internal_json(span_json).unwrap();
+        assert!(wire_span.input_messages.is_empty());
+        assert!(wire_span.output_text.is_empty());
+        assert!(wire_span.tool_args.is_empty());
+        assert!(wire_span.tool_result.is_empty());
+        let mask = wire_span
+            .partial_mask()
+            .expect("third outbound record must carry a partial mask");
+        assert!(!mask.has(PartialSpanMask::BIT_INPUT));
+        assert!(!mask.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+        assert!(!mask.has(PartialSpanMask::BIT_TOOL_ARGS));
+        assert!(!mask.has(PartialSpanMask::BIT_TOOL_RESULT));
+    }
+    us_mesh.sync_peer(eu).unwrap();
+    if flush_eu_after_each {
+        eu_db.flush().unwrap();
+    }
+}
+
+#[test]
+fn test_wan_partial_span_merge_preserves_texts_across_regions() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let tid_str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid_str = "00f067aa0ba902b7";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    // Case 1a: three parts with tool_args & tool_result in part 1 -> all fields equal in both regions.
+    {
+        let dir = make_temp_dir("wan_partial_texts_basic");
+        let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+        let TwoRegions {
+            us_db,
+            us_mesh,
+            eu_db,
+            eu_mesh,
+        } = two_region_meshes(&dir, us_db);
+
+        send_three_parts_to_us(
+            &us_db, &us_mesh, &eu_db, &eu, tid_str, sid_str, None, false, false,
+        );
+        let (us_sp, eu_sp) = assert_hydrated_spans_equal(&us_db, &eu_db, &tid, "basic");
+        assert_expected_three_part_texts(&us_sp, "basic us-east-1");
+        assert_expected_three_part_texts(&eu_sp, "basic eu-west-1");
+
+        eu_mesh.shutdown();
+        us_mesh.shutdown();
+        let _ = eu_db.detach_wan_mesh();
+        let _ = us_db.detach_wan_mesh();
+        drop(eu_mesh);
+        drop(us_mesh);
+        drop(eu_db);
+        drop(us_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Case 1b: repeat with flush in region 2, VACUUM, and reopen.
+    {
+        let dir = make_temp_dir("wan_partial_texts_vacuum_reopen");
+        let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+        let TwoRegions {
+            us_db,
+            us_mesh,
+            eu_db,
+            eu_mesh,
+        } = two_region_meshes(&dir, us_db);
+
+        send_three_parts_to_us(
+            &us_db, &us_mesh, &eu_db, &eu, tid_str, sid_str, None, true, false,
+        );
+        eu_db.flush().unwrap();
+        eu_db.vacuum().unwrap();
+
+        eu_mesh.shutdown();
+        us_mesh.shutdown();
+        let _ = eu_db.detach_wan_mesh();
+        let _ = us_db.detach_wan_mesh();
+        drop(eu_mesh);
+        drop(us_mesh);
+        drop(eu_db);
+        let eu_reopened = TrajectDb::open(DbConfig::new(dir.join("eu_db"))).unwrap();
+        let (us_sp, eu_sp) =
+            assert_hydrated_spans_equal(&us_db, &eu_reopened, &tid, "vacuum+reopen");
+        assert_expected_three_part_texts(&us_sp, "vacuum+reopen us-east-1");
+        assert_expected_three_part_texts(&eu_sp, "vacuum+reopen eu-west-1");
+
+        drop(eu_reopened);
+        drop(us_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Case 1c: repeat with a 3,000-byte attribute in part 1 and inspect the 3rd outbound record.
+    {
+        let dir = make_temp_dir("wan_partial_texts_long_attr");
+        let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+        let TwoRegions {
+            us_db,
+            us_mesh,
+            eu_db,
+            eu_mesh,
+        } = two_region_meshes(&dir, us_db);
+
+        let long_attr = "x".repeat(3_000);
+        send_three_parts_to_us(
+            &us_db,
+            &us_mesh,
+            &eu_db,
+            &eu,
+            tid_str,
+            sid_str,
+            Some(("note", long_attr.as_str())),
+            false,
+            true,
+        );
+        let (us_sp, eu_sp) = assert_hydrated_spans_equal(&us_db, &eu_db, &tid, "long-attr");
+        assert_expected_three_part_texts(&us_sp, "long-attr us-east-1");
+        assert_expected_three_part_texts(&eu_sp, "long-attr eu-west-1");
+        assert_eq!(
+            eu_sp.attributes.get("note").and_then(|v| v.as_str()),
+            Some(long_attr.as_str()),
+            "long-attr eu-west-1 note attribute"
+        );
+
+        eu_mesh.shutdown();
+        us_mesh.shutdown();
+        let _ = eu_db.detach_wan_mesh();
+        let _ = us_db.detach_wan_mesh();
+        drop(eu_mesh);
+        drop(us_mesh);
+        drop(eu_db);
+        drop(us_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn test_wan_maskless_span_followed_by_partial_cost_keeps_texts_in_second_region() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::model::span::ChatMessage;
+    use trajectdb::{DbConfig, Span, TrajectDb};
+
+    let dir = make_temp_dir("wan_maskless_then_cost");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid_str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid_str = "00f067aa0ba902b7";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+    let sid = SpanId::parse_flexible(sid_str).unwrap();
+
+    let mut attrs = BTreeMap::new();
+    attrs.insert("tenant_id".to_string(), JsonValue::String("global-saas".into()));
+    let part1 = Span {
+        trace_id: tid,
+        span_id: sid,
+        name: "chat".into(),
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_001_000_000_000,
+        status: trajectdb::SpanStatus::Ok,
+        input_messages: vec![ChatMessage::new("user", "What is 2+2?")],
+        output_text: "4".into(),
+        tool_args: r#"{"expr":"2+2"}"#.into(),
+        tool_result: "4".into(),
+        attributes: attrs,
+        ..Span::default()
+    };
+    assert!(
+        part1.partial_mask().is_none(),
+        "part 1 must have no partial mask (like OTLP)"
+    );
+
+    us_db.ingest_spans_dedup_as_role(vec![part1], None).unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let part2 = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","cost_usd":0.1,"attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    us_db.ingest_spans_dedup_as_role(vec![part2], None).unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let (_, eu_sp) = assert_hydrated_spans_equal(&us_db, &eu_db, &tid, "maskless+cost");
+    assert_eq!(eu_sp.input_messages.len(), 1);
+    assert_eq!(eu_sp.input_messages[0].content, "What is 2+2?");
+    assert_eq!(eu_sp.output_text, "4");
+    assert_eq!(eu_sp.tool_args, r#"{"expr":"2+2"}"#);
+    assert_eq!(eu_sp.tool_result, "4");
+    assert!((eu_sp.cost_usd - 0.1).abs() < 1e-12);
+
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_partial_update_from_second_region_preserves_texts_in_first_region() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_second_region_tags_sync_back");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid_str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid_str = "00f067aa0ba902b7";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+
+    send_three_parts_to_us(
+        &us_db, &us_mesh, &eu_db, &eu, tid_str, sid_str, None, false, false,
+    );
+
+    let eu_stored_ver = eu_db.get_trace_spans_hydrated(&tid).unwrap()[0].lww_version() as i64;
+    let ver = now_unix_nanos_i64().max(eu_stored_ver + 1);
+    let tag_part = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","tags":["checked"],"attributes":{{"tenant_id":"global-saas","_version":{ver}}}}}"#
+    ));
+    eu_db
+        .ingest_spans_dedup_as_role(vec![tag_part], None)
+        .unwrap();
+    eu_mesh.sync_peer(&us).unwrap();
+
+    let (us_sp, eu_sp) = assert_hydrated_spans_equal(&us_db, &eu_db, &tid, "tags-sync-back");
+    assert_expected_three_part_texts(&us_sp, "tags-sync-back us-east-1");
+    assert_expected_three_part_texts(&eu_sp, "tags-sync-back eu-west-1");
+    assert_eq!(us_sp.tags, vec!["checked".to_string()]);
+    assert_eq!(eu_sp.tags, vec!["checked".to_string()]);
+
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_explicit_empty_texts_clear_only_targeted_fields_in_both_regions() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_explicit_empty_texts");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid_str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid_str = "00f067aa0ba902b7";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+
+    let part1 = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"chat","start_ns":1760000000000000000,"input_messages":[{{"role":"user","content":"What is 2+2?"}}],"output":"4","tool_args":"{{\"expr\":\"2+2\"}}","tool_result":"4","attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    let part2 = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","output":"","tool_args":"","attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    let part3 = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","cost_usd":0.001,"attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+
+    for part in [part1, part2, part3] {
+        us_db.ingest_spans_dedup_as_role(vec![part], None).unwrap();
+        us_mesh.sync_peer(&eu).unwrap();
+    }
+
+    let (us_sp, eu_sp) = assert_hydrated_spans_equal(&us_db, &eu_db, &tid, "explicit-empty");
+    for (region, sp) in [("us-east-1", &us_sp), ("eu-west-1", &eu_sp)] {
+        assert!(sp.output_text.is_empty(), "{region}: output_text must be empty");
+        assert!(sp.tool_args.is_empty(), "{region}: tool_args must be empty");
+        assert_eq!(sp.input_messages.len(), 1, "{region}: input_messages len");
+        assert_eq!(sp.input_messages[0].content, "What is 2+2?", "{region}: input_messages");
+        assert_eq!(sp.tool_result, "4", "{region}: tool_result");
+        assert!((sp.cost_usd - 0.001).abs() < 1e-12, "{region}: cost_usd");
+    }
+
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_repair_full_span_needs_higher_version_and_restores_second_region_texts() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_repair_full_span");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid_str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid_str = "00f067aa0ba902b7";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+
+    send_three_parts_to_us(
+        &us_db, &us_mesh, &eu_db, &eu, tid_str, sid_str, None, false, false,
+    );
+
+    // Empty all texts in region 2 only (explicit empty values, current _version, no sync back).
+    let eu_stored_ver = eu_db.get_trace_spans_hydrated(&tid).unwrap()[0].lww_version() as i64;
+    let empty_ver = now_unix_nanos_i64().max(eu_stored_ver + 1);
+    let clear_eu = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","input_messages":[],"output":"","tool_args":"","tool_result":"","attributes":{{"tenant_id":"global-saas","_version":{empty_ver}}}}}"#
+    ));
+    eu_db
+        .ingest_spans_dedup_as_role(vec![clear_eu], None)
+        .unwrap();
+    let eu_cleared = &eu_db.get_trace_spans_hydrated(&tid).unwrap()[0];
+    assert!(eu_cleared.input_messages.is_empty());
+    assert!(eu_cleared.output_text.is_empty());
+    assert!(eu_cleared.tool_args.is_empty());
+    assert!(eu_cleared.tool_result.is_empty());
+
+    // Send the full span to region 1 without _version: identical retry is skipped (no new record).
+    let (_, next_before, _) = us_mesh.stream().outbound_log_stats().unwrap();
+    let full_no_ver = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"chat","start_ns":1760000000000000000,"end_ns":1760000001000000000,"status":"OK","cost_usd":0.001,"input_messages":[{{"role":"user","content":"What is 2+2?"}}],"output":"4","tool_args":"{{\"expr\":\"2+2\"}}","tool_result":"4","attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    us_db
+        .ingest_spans_dedup_as_role(vec![full_no_ver], None)
+        .unwrap();
+    let (_, next_after_no_ver, _) = us_mesh.stream().outbound_log_stats().unwrap();
+    assert_eq!(
+        next_after_no_ver, next_before,
+        "identical full span without _version must queue no new outbound record"
+    );
+
+    // Send the full span to region 1 with a current _version: region 2 recovers all texts.
+    let repair_ver = now_unix_nanos_i64().max(empty_ver + 1);
+    let full_with_ver = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"chat","start_ns":1760000000000000000,"end_ns":1760000001000000000,"status":"OK","cost_usd":0.001,"input_messages":[{{"role":"user","content":"What is 2+2?"}}],"output":"4","tool_args":"{{\"expr\":\"2+2\"}}","tool_result":"4","attributes":{{"tenant_id":"global-saas","_version":{repair_ver}}}}}"#
+    ));
+    us_db
+        .ingest_spans_dedup_as_role(vec![full_with_ver], None)
+        .unwrap();
+    let (_, next_after_ver, _) = us_mesh.stream().outbound_log_stats().unwrap();
+    assert_eq!(
+        next_after_ver,
+        next_before + 1,
+        "full span with higher _version must queue a new outbound record"
+    );
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let (us_sp, eu_sp) = assert_hydrated_spans_equal(&us_db, &eu_db, &tid, "repair");
+    assert_expected_three_part_texts(&us_sp, "repair us-east-1");
+    assert_expected_three_part_texts(&eu_sp, "repair eu-west-1");
+
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
     drop(us_mesh);
     drop(eu_db);
     drop(us_db);

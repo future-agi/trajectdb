@@ -2695,6 +2695,35 @@ impl Span {
         }
     }
 
+    /// Clear in-memory text payloads and their [`PartialSpanMask`] bits for any text field backed
+    /// by a local storage pointer (`context_dag_head`, `output_blob_ref`, `tool_args_ref`, or
+    /// `tool_result_ref`). Used before queueing outbound WAN replication records so a merged span
+    /// neither re-sends already-replicated texts nor marks unloaded texts as present empty values.
+    /// Leaves the span untouched when none of the four pointers change a mask bit.
+    pub(crate) fn unmark_unloaded_texts(&mut self) {
+        let mut mask = self.partial_mask().unwrap_or_else(PartialSpanMask::full);
+        let orig_present = mask.present;
+        if self.context_dag_head.is_some() {
+            self.input_messages.clear();
+            mask.present &= !PartialSpanMask::BIT_INPUT;
+        }
+        if self.output_blob_ref.is_some() {
+            self.output_text.clear();
+            mask.present &= !PartialSpanMask::BIT_OUTPUT_TEXT;
+        }
+        if self.tool_args_ref.is_some() {
+            self.tool_args.clear();
+            mask.present &= !PartialSpanMask::BIT_TOOL_ARGS;
+        }
+        if self.tool_result_ref.is_some() {
+            self.tool_result.clear();
+            mask.present &= !PartialSpanMask::BIT_TOOL_RESULT;
+        }
+        if mask.present != orig_present {
+            self.set_partial_mask(Some(&mask));
+        }
+    }
+
     #[inline]
     fn is_partial_attr_control_key(k: &str) -> bool {
         is_internal_raw_id_attr(k)
@@ -4276,5 +4305,78 @@ mod cost_auto_tests {
             assert_eq!(Span::from_internal_json(&int_json)?.cost_provenance, prov);
         }
         Ok(())
+    }
+
+    #[test]
+    fn unmark_unloaded_texts_handles_pointers_maskless_and_explicit_empties() {
+        let h = Hash256([0x11; 32]);
+
+        // 1. No pointers set: leaves a maskless span and explicit empty fields untouched.
+        let mut no_ptrs = Span {
+            output_text: String::new(),
+            tool_args: String::new(),
+            input_messages: vec![ChatMessage::new("user", "hi")],
+            ..Span::default()
+        };
+        no_ptrs.unmark_unloaded_texts();
+        assert!(no_ptrs.partial_mask().is_none());
+        assert_eq!(no_ptrs.input_messages.len(), 1);
+
+        // 2. Maskless span with pointers and hydrated texts: clears texts and stamps mask from full.
+        let mut maskless = Span {
+            context_dag_head: Some(h),
+            output_blob_ref: Some(h),
+            tool_args_ref: Some(h),
+            tool_result_ref: Some(h),
+            input_messages: vec![ChatMessage::new("user", "hi")],
+            output_text: "4".into(),
+            tool_args: "{}".into(),
+            tool_result: "ok".into(),
+            ..Span::default()
+        };
+        maskless.unmark_unloaded_texts();
+        assert!(maskless.input_messages.is_empty());
+        assert!(maskless.output_text.is_empty());
+        assert!(maskless.tool_args.is_empty());
+        assert!(maskless.tool_result.is_empty());
+        let mask = maskless
+            .partial_mask()
+            .expect("maskless span with pointers must receive a partial mask");
+        assert!(mask.clear_all_attrs);
+        assert!(!mask.has(PartialSpanMask::BIT_INPUT));
+        assert!(!mask.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+        assert!(!mask.has(PartialSpanMask::BIT_TOOL_ARGS));
+        assert!(!mask.has(PartialSpanMask::BIT_TOOL_RESULT));
+        assert!(mask.has(PartialSpanMask::BIT_COST_USD));
+
+        // 3. Partial span with explicit empty output/tool_args (no pointer) and pointer-backed input/tool_result:
+        //    clears only the pointer-backed bits and preserves explicit empty deletions.
+        let mut partial = Span {
+            context_dag_head: Some(h),
+            tool_result_ref: Some(h),
+            input_messages: vec![ChatMessage::new("user", "hi")],
+            output_text: String::new(),
+            tool_args: String::new(),
+            tool_result: "ok".into(),
+            ..Span::default()
+        };
+        let mut init_mask = PartialSpanMask {
+            present: PartialSpanMask::BIT_INPUT
+                | PartialSpanMask::BIT_OUTPUT_TEXT
+                | PartialSpanMask::BIT_TOOL_ARGS
+                | PartialSpanMask::BIT_TOOL_RESULT
+                | PartialSpanMask::BIT_COST_USD,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::from(["old_attr".to_string()]),
+        };
+        partial.set_partial_mask(Some(&init_mask));
+        partial.unmark_unloaded_texts();
+        assert!(partial.input_messages.is_empty());
+        assert!(partial.tool_result.is_empty());
+        let updated = partial.partial_mask().unwrap();
+        init_mask.present &= !(PartialSpanMask::BIT_INPUT | PartialSpanMask::BIT_TOOL_RESULT);
+        assert_eq!(updated, init_mask);
+        assert!(updated.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+        assert!(updated.has(PartialSpanMask::BIT_TOOL_ARGS));
     }
 }
