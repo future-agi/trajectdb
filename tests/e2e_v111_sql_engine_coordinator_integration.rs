@@ -1160,3 +1160,226 @@ fn test_v111_e2e_05_streaming_admin_sql_and_coordinator_spill_skew_integration()
     coord.stop();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn second_name_policy_filters_two_shard_coordinator() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    use trajectdb::cluster::coordinator::CoordinatorApiKeyPolicy;
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+    use trajectdb::server::http::spawn_server;
+
+    let dir = temp_dir("second_name_two_shard_coord");
+    let admin_key = "sn-coord-admin-key-0123456789";
+    let obs_key = "sn-coord-obs-key-0123456789";
+    let ann_key = "sn-coord-ann-key-0123456789";
+    let usr_key = "sn-coord-usr-key-0123456789";
+
+    let mut shard_handles = Vec::new();
+    let mut ring = ConsistentHashRing::new(64);
+    let now = now_unix_nanos();
+
+    for shard_id in 0..2u32 {
+        let sdir = dir.join(format!("shard_{shard_id}"));
+        let mut scfg = DbConfig::new(&sdir);
+        scfg.api_keys = vec![admin_key.to_string()];
+        let db = TrajectDb::open(scfg).unwrap();
+
+        let tid_a = TraceId::new_random();
+        let tid_b = TraceId::new_random();
+        let mut attrs_a = BTreeMap::new();
+        attrs_a.insert("project_id".into(), JsonValue::String("a".into()));
+        attrs_a.insert("user_id".into(), JsonValue::String(format!("ua_{shard_id}")));
+        attrs_a.insert("session_id".into(), JsonValue::String("sess_a".into()));
+        let mut attrs_b = BTreeMap::new();
+        attrs_b.insert("project_id".into(), JsonValue::String("b".into()));
+        attrs_b.insert("user_id".into(), JsonValue::String(format!("ub_{shard_id}")));
+        attrs_b.insert("session_id".into(), JsonValue::String("sess_b".into()));
+
+        db.ingest_spans(vec![
+            Span {
+                trace_id: tid_a,
+                span_id: SpanId::new_random(),
+                name: format!("sp_a_{shard_id}"),
+                session_id: "sess_a".into(),
+                conversation_id: "sess_a".into(),
+                user_id: format!("ua_{shard_id}"),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: now,
+                end_ns: now + 100,
+                attributes: attrs_a,
+                ..Span::default()
+            },
+            Span {
+                trace_id: tid_b,
+                span_id: SpanId::new_random(),
+                name: format!("sp_b_{shard_id}"),
+                session_id: "sess_b".into(),
+                conversation_id: "sess_b".into(),
+                user_id: format!("ub_{shard_id}"),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: now + 10,
+                end_ns: now + 110,
+                attributes: attrs_b,
+                ..Span::default()
+            },
+        ])
+        .unwrap();
+
+        for (sid, tid, proj) in [
+            (format!("sc_a_{shard_id}"), tid_a, "a"),
+            (format!("sc_b_{shard_id}"), tid_b, "b"),
+        ] {
+            db.put_score(EvalScore {
+                score_id: sid,
+                trace_id: tid,
+                span_id: None,
+                name: "quality".into(),
+                value_num: Some(0.9),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Api,
+                evaluator_version: "1".into(),
+                rationale: format!(r#"{{"project_id":"{proj}"}}"#),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: now,
+                version_ns: now,
+            })
+            .unwrap();
+        }
+
+        for sql in [
+            format!("CREATE ROLE r_obs_c API_KEY '{obs_key}'"),
+            "GRANT SELECT ON spans TO r_obs_c".to_string(),
+            "CREATE POLICY p_obs_c ON observations FOR r_obs_c USING (project_id = 'a')"
+                .to_string(),
+            format!("CREATE ROLE r_ann_c API_KEY '{ann_key}'"),
+            "GRANT SELECT ON scores TO r_ann_c".to_string(),
+            "CREATE POLICY p_ann_c ON annotations FOR r_ann_c USING (project_id = 'a')"
+                .to_string(),
+            format!("CREATE ROLE r_usr_c API_KEY '{usr_key}'"),
+            "GRANT SELECT ON conversations TO r_usr_c".to_string(),
+            "CREATE POLICY p_usr_c ON trace_sessions FOR r_usr_c USING (session_id = 'sess_a')"
+                .to_string(),
+        ] {
+            db.query(&sql).unwrap_or_else(|e| panic!("shard {shard_id} `{sql}`: {e}"));
+        }
+
+        let srv = spawn_server(db, "127.0.0.1:0", 2).unwrap();
+        ring.add_shard(shard_id, vec![format!("http://{}", srv.addr)]);
+        shard_handles.push(srv);
+    }
+
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0")
+        .with_state_dir(dir.join("coord"))
+        .with_api_key_policies(vec![
+            CoordinatorApiKeyPolicy::new("admin", admin_key, true, true, BTreeMap::new()),
+            CoordinatorApiKeyPolicy::new("r_obs_c", obs_key, false, false, BTreeMap::new()),
+            CoordinatorApiKeyPolicy::new("r_ann_c", ann_key, false, false, BTreeMap::new()),
+            CoordinatorApiKeyPolicy::new("r_usr_c", usr_key, false, false, BTreeMap::new()),
+        ]);
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).unwrap();
+
+    let post_sql = |key: &str, sql: &str| -> (u16, String) {
+        let body = JsonValue::Object(BTreeMap::from([(
+            "query".to_string(),
+            JsonValue::String(sql.to_string()),
+        )]))
+        .to_canonical_string();
+        let mut s = TcpStream::connect(&coord.addr).expect("connect coordinator");
+        s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let req = format!(
+            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            coord.addr,
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).unwrap();
+        let raw = String::from_utf8_lossy(&resp);
+        let st = raw
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        let resp_body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (st, resp_body)
+    };
+
+    for sql in [
+        "SELECT project_id, count(*) FROM observations GROUP BY project_id",
+        "SELECT project_id, count(*) FROM spans GROUP BY project_id",
+    ] {
+        let (st, body) = post_sql(obs_key, sql);
+        assert_eq!(st, 200, "coordinator `{sql}` failed: {body}");
+        let parsed = trajectdb::codec::json::parse(&body).unwrap();
+        let rows = parsed.get("rows").unwrap().as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "coordinator `{sql}` across 2 shards must return 1 project row: {body}"
+        );
+        assert_eq!(
+            rows[0].get("project_id").and_then(|v| v.as_str()),
+            Some("a"),
+            "coordinator `{sql}` must return only project a: {body}"
+        );
+        assert_eq!(
+            rows[0].get("COUNT(*)").and_then(|v| v.as_i64()),
+            Some(2),
+            "coordinator `{sql}` count across 2 shards must be 2: {body}"
+        );
+    }
+
+    let (st, body) = post_sql(ann_key, "SELECT score_id FROM scores ORDER BY score_id");
+    assert_eq!(st, 200, "coordinator scores failed: {body}");
+    let parsed = trajectdb::codec::json::parse(&body).unwrap();
+    let score_ids: Vec<&str> = parsed
+        .get("rows")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.get("score_id").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(
+        score_ids,
+        vec!["sc_a_0", "sc_a_1"],
+        "coordinator scores across 2 shards must filter via annotations policy: {body}"
+    );
+
+    // Coordinator distributed conversations shuffle path.
+    let (st, body) = post_sql(
+        usr_key,
+        "SELECT session_id FROM conversations ORDER BY session_id",
+    );
+    assert_eq!(st, 200, "coordinator conversations failed: {body}");
+    let parsed = trajectdb::codec::json::parse(&body).unwrap();
+    let sessions: Vec<&str> = parsed
+        .get("rows")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.get("session_id").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(
+        sessions,
+        vec!["sess_a"],
+        "coordinator conversations shuffle must filter via trace_sessions policy: {body}"
+    );
+
+    coord.stop();
+    drop(shard_handles);
+    let _ = fs::remove_dir_all(&dir);
+}

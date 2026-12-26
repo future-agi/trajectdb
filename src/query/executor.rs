@@ -7595,9 +7595,9 @@ fn collect_mv_stmt_base_tables(
     visited_views: &mut HashSet<String>,
     depth: usize,
     out: &mut BTreeSet<String>,
-) -> std::result::Result<(), ()> {
+) -> std::result::Result<(), Option<DbError>> {
     if depth > MAX_LIVE_VIEW_DEPTH {
-        return Err(());
+        return Err(None);
     }
     match stmt {
         Statement::Select(sel) => collect_mv_select_base_tables(
@@ -7613,7 +7613,7 @@ fn collect_mv_stmt_base_tables(
             collect_mv_stmt_base_tables(left, db, guard, visited_views, depth, out)?;
             collect_mv_stmt_base_tables(right, db, guard, visited_views, depth, out)
         }
-        _ => Err(()),
+        _ => Err(None),
     }
 }
 
@@ -7625,7 +7625,7 @@ fn collect_mv_expr_base_tables(
     visited_views: &mut HashSet<String>,
     depth: usize,
     out: &mut BTreeSet<String>,
-) -> std::result::Result<(), ()> {
+) -> std::result::Result<(), Option<DbError>> {
     match expr {
         Expr::ScalarSubquery(sub) | Expr::Exists(sub) => {
             collect_mv_select_base_tables(sub, ctes, db, guard, visited_views, depth, out)
@@ -7716,7 +7716,7 @@ fn collect_mv_tref_base_tables(
     visited_views: &mut HashSet<String>,
     depth: usize,
     out: &mut BTreeSet<String>,
-) -> std::result::Result<(), ()> {
+) -> std::result::Result<(), Option<DbError>> {
     let (tref, raw_name) = tref_pair;
     match tref {
         TableRef::Subquery(sub) => {
@@ -7743,16 +7743,16 @@ fn collect_mv_tref_base_tables(
                 && let Some(nested_mv) = guard
                     .eval_lsm
                     .get_materialized_view(bare_low)
-                    .map_err(|_| ())?
+                    .map_err(Some)?
             {
                 if depth >= MAX_LIVE_VIEW_DEPTH || !visited_views.insert(bare_low.to_string()) {
-                    return Err(());
+                    return Err(None);
                 }
                 let raw_sql = nested_mv
                     .query_sql
                     .strip_prefix(LIVE_VIEW_PREFIX)
                     .unwrap_or(&nested_mv.query_sql);
-                let (parsed_nested, _) = parse_view_sql_with_dialect(raw_sql).map_err(|_| ())?;
+                let (parsed_nested, _) = parse_view_sql_with_dialect(raw_sql).map_err(|_| None)?;
                 let res = collect_mv_stmt_base_tables(
                     &parsed_nested,
                     db,
@@ -7764,12 +7764,12 @@ fn collect_mv_tref_base_tables(
                 visited_views.remove(bare_low);
                 return res;
             }
-            if let Some(inc_mv) = db
-                .mv_catalog()
-                .get_mv(name)
-                .map_err(|_| ())?
-                .or_else(|| db.mv_catalog().get_mv(bare_low).ok().flatten())
-            {
+            let inc_mv = match db.mv_catalog().get_mv(name).map_err(Some)? {
+                Some(mv) => Some(mv),
+                None if bare_low != name => db.mv_catalog().get_mv(bare_low).map_err(Some)?,
+                None => None,
+            };
+            if let Some(inc_mv) = inc_mv {
                 out.insert(inc_mv.source_table.as_str().to_ascii_lowercase());
                 out.insert(bare_low.to_string());
                 return Ok(());
@@ -7798,7 +7798,7 @@ fn collect_mv_select_base_tables(
     visited_views: &mut HashSet<String>,
     depth: usize,
     out: &mut BTreeSet<String>,
-) -> std::result::Result<(), ()> {
+) -> std::result::Result<(), Option<DbError>> {
     let mut ctes = outer_ctes.clone();
     for cte in &sel.ctes {
         collect_mv_select_base_tables(&cte.query, &ctes, db, guard, visited_views, depth, out)?;
@@ -7921,6 +7921,29 @@ fn direct_source_col_of_expr(
     }
 }
 
+pub(crate) const REPLICATED_POLICY_REFUSAL_MSG: &str =
+    "a row policy does not allow this statement to read one of its tables";
+
+fn is_replicated_level3_policy_apply() -> bool {
+    crate::cluster::apply_level::dict_in_replicated_apply()
+        && !crate::cluster::apply_level::dict_replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES,
+        )
+}
+
+/// Return `outside` outside a Multi-Raft entry, in a standalone migration, or at apply levels 1
+/// and 2; inside a Multi-Raft apply entry at [`LEVEL_SECOND_NAME_POLICIES`] or higher (including
+/// on scoped worker pool threads), return a deterministic `InvalidArgument` with a fixed message
+/// (without table/role names or `"permission denied"`) so every replica records the same refusal
+/// and advances without halting.
+fn policy_refusal(outside: DbError) -> DbError {
+    if is_replicated_level3_policy_apply() {
+        DbError::InvalidArgument(REPLICATED_POLICY_REFUSAL_MSG.to_string())
+    } else {
+        outside
+    }
+}
+
 /// Enforce source-table row-level security policies on a non-superuser reader of a snapshot
 /// materialized view, filtering materialized rows when every applicable policy column is directly
 /// projected from a single source table and failing closed otherwise.
@@ -7937,9 +7960,9 @@ fn enforce_snapshot_mv_rls(
     }
     let (mv_name, mv_query_sql, mv_columns) = mv_meta;
     let deny = |source_table: &str, col: &str| -> DbError {
-        DbError::PermissionDenied(format!(
+        policy_refusal(DbError::PermissionDenied(format!(
             "permission denied: materialized view '{mv_name}' reads '{source_table}' without exposing row-level security column '{col}'"
-        ))
+        )))
     };
     let fallback_policy = span_rls_policies.first().or_else(|| role_policies.first());
     let (parsed_stmt, _) = match parse_view_sql_with_dialect(mv_query_sql) {
@@ -7948,31 +7971,50 @@ fn enforce_snapshot_mv_rls(
             if let Some(pol) = fallback_policy {
                 return Err(deny(&pol.table_name, &pol.filter_column));
             }
-            return Err(DbError::PermissionDenied(format!(
+            return Err(policy_refusal(DbError::PermissionDenied(format!(
                 "permission denied: materialized view '{mv_name}' cannot be verified against row-level security policies"
-            )));
+            ))));
         }
     };
 
     let mut referenced_tables: BTreeSet<String> = BTreeSet::new();
     let mut visited_views: HashSet<String> = HashSet::new();
     visited_views.insert(mv_name.to_ascii_lowercase());
-    if collect_mv_stmt_base_tables(
+    if let Err(err) = collect_mv_stmt_base_tables(
         &parsed_stmt,
         db,
         guard,
         &mut visited_views,
         0,
         &mut referenced_tables,
-    )
-    .is_err()
-    {
+    ) {
+        if let Some(read_err) = err {
+            if !crate::cluster::apply_level::dict_in_replicated_apply() {
+                return Err(read_err);
+            }
+            if is_replicated_level3_policy_apply() {
+                match read_err {
+                    DbError::Io(_)
+                    | DbError::Storage(_)
+                    | DbError::StorageFull(_)
+                    | DbError::LockPoisoned(_)
+                    | DbError::Corruption(_) => return Err(read_err),
+                    #[cfg(feature = "full")]
+                    DbError::Unavailable { .. } => return Err(read_err),
+                    DbError::Codec(msg) | DbError::NotFound(msg) => {
+                        return Err(DbError::Corruption(msg));
+                    }
+                    DbError::Json(_) | DbError::InvalidArgument(_) => {}
+                    other => return Err(other),
+                }
+            }
+        }
         if let Some(pol) = fallback_policy {
             return Err(deny(&pol.table_name, &pol.filter_column));
         }
-        return Err(DbError::PermissionDenied(format!(
+        return Err(policy_refusal(DbError::PermissionDenied(format!(
             "permission denied: materialized view '{mv_name}' cannot be verified against row-level security policies"
-        )));
+        ))));
     }
 
     let mut applicable: Vec<(String, &RlsPolicy)> = Vec::new();
@@ -8817,10 +8859,10 @@ fn enforce_explain_table_access_inner(
             )
             && guard.has_policy_for_role_effective(&role.role_name)?
         {
-            return Err(DbError::PermissionDenied(format!(
+            return Err(policy_refusal(DbError::PermissionDenied(format!(
                 "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
                 role.role_name, bare
-            )));
+            ))));
         }
         return Ok(());
     }
@@ -8924,10 +8966,10 @@ fn enforce_explain_table_access_inner(
         && (is_unfiltered_query_log || is_unfiltered_table_stats)
         && guard.has_policy_for_role_effective(&role.role_name)?
     {
-        return Err(DbError::PermissionDenied(format!(
+        return Err(policy_refusal(DbError::PermissionDenied(format!(
             "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
             role.role_name, effective_lower
-        )));
+        ))));
     }
     if let TableRef::MaterializedView(view_name) = tref
         && guard.eval_lsm.get_materialized_view(&table_lower)?.is_none()
@@ -9331,7 +9373,9 @@ fn pre_check_analyze_table_ref_exists(
                             .inner
                             .read()
                             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                        let role_policies = guard.policies_for_role_effective(role_name)?;
+                        let role_policies = crate::engine::with_own_names(
+                            guard.policies_for_role_effective(role_name)?,
+                        );
                         let span_rls_policies: Vec<RlsPolicy> = role_policies
                             .iter()
                             .filter(|p| p.table_name == "spans" || p.table_name == "*")
@@ -9428,7 +9472,9 @@ fn pre_check_analyze_table_ref_exists(
                                 && !role.is_superuser
                                 && !is_mv_owner
                             {
-                                let role_policies = guard.policies_for_role_effective(role_name)?;
+                                let role_policies = crate::engine::with_own_names(
+                                    guard.policies_for_role_effective(role_name)?,
+                                );
                                 let span_rls_policies: Vec<RlsPolicy> = role_policies
                                     .iter()
                                     .filter(|p| p.table_name == "spans" || p.table_name == "*")
@@ -15031,32 +15077,7 @@ fn execute_statement_inner_body(
             let canonical = if custom_schema.is_some() || inc_mv.is_some() || dict_def.is_some() {
                 low.as_str()
             } else {
-                match low.as_str() {
-                    "observations" | "tracer_observation_span" | "tracer_observation_span_v2" => {
-                        "spans"
-                    }
-                    "tracer_trace" => "traces",
-                    "sessions" | "trace_sessions" => "conversations",
-                    "end_users" => "users",
-                    "eval_results"
-                    | "annotations"
-                    | "tracer_eval_logger"
-                    | "tracer_eval_logger_v2"
-                    | "model_hub_score" => "scores",
-                    "dataset" => "datasets",
-                    "dataset_runs" | "experiment" => "experiments",
-                    "observed_attribute_keys" | "property_definition_catalog" => {
-                        "attribute_catalog"
-                    }
-                    "media" => "media_assets",
-                    "computer_use" => "computer_actions",
-                    "calls" => "voice_sessions",
-                    "streams" => "media_tracks",
-                    "tiers" => "storage_tiers",
-                    "pg_stats" => "table_stats",
-                    "system.query_log" => "query_log",
-                    other => other,
-                }
+                crate::engine::own_table_name(low.as_str()).unwrap_or(low.as_str())
             };
             if let Some(role_name) = active_role {
                 let role_opt = {
@@ -21868,12 +21889,12 @@ impl EvalContext {
         if let DbError::PermissionDenied(ref msg) = err {
             let _ = self.permission_error.set(msg.clone());
         }
-        self.eval_failed.store(true, AtomicOrdering::Release);
         if let Ok(mut guard) = self.eval_error.lock()
             && guard.is_none()
         {
             *guard = Some(err);
         }
+        self.eval_failed.store(true, AtomicOrdering::Release);
     }
 
     #[inline]
@@ -32955,10 +32976,11 @@ fn caller_masks_media_track_stats_locked(
     if !role.can_admin {
         return Ok(true);
     }
-    Ok(guard
-        .policies_for_role_effective(role_name)?
-        .iter()
-        .any(|p| policy_scopes_media_track_stats(p, role_name)))
+    Ok(
+        crate::engine::with_own_names(guard.policies_for_role_effective(role_name)?)
+            .iter()
+            .any(|p| policy_scopes_media_track_stats(p, role_name)),
+    )
 }
 
 /// Tables read by a `SELECT` or set-operation statement: both sides of every set operation, and
@@ -43133,10 +43155,10 @@ fn execute_select_leaf_inner(
                 )
                 && guard.has_policy_for_role_effective(&role.role_name)?
             {
-                return Err(DbError::PermissionDenied(format!(
+                return Err(policy_refusal(DbError::PermissionDenied(format!(
                     "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
                     role.role_name, bare
-                )));
+                ))));
             }
         }
         let is_safe_system_introspection = (!crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
@@ -43215,10 +43237,10 @@ fn execute_select_leaf_inner(
             && (is_unfiltered_query_log || is_unfiltered_table_stats)
             && guard.has_policy_for_role_effective(&role.role_name)?
         {
-            return Err(DbError::PermissionDenied(format!(
+            return Err(policy_refusal(DbError::PermissionDenied(format!(
                 "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
                 role.role_name, table_name_lower
-            )));
+            ))));
         }
         if !role.is_superuser {
             let oidc_col = db
@@ -43226,7 +43248,7 @@ fn execute_select_leaf_inner(
                 .config_snapshot()
                 .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
-            for p in guard.policies_for_role_effective(role_name)? {
+            for p in crate::engine::with_own_names(guard.policies_for_role_effective(role_name)?) {
                 if p.table_name == table_name_lower || p.table_name == "*" {
                     let col_low = p.filter_column.trim().to_ascii_lowercase();
                     if caller_tenant_scope.is_none()
@@ -43261,10 +43283,10 @@ fn execute_select_leaf_inner(
             && matches!(stmt.from, TableRef::Datasets | TableRef::Generations)
             && !role.allowed_tables.contains(&table_name_lower)
         {
-            return Err(DbError::InvalidArgument(format!(
+            return Err(policy_refusal(DbError::InvalidArgument(format!(
                 "permission denied for role '{}' on table '{}' while tenant spans RLS is active",
                 role.role_name, table_name_lower
-            )));
+            ))));
         }
     }
 
@@ -48649,7 +48671,12 @@ fn execute_select_leaf_inner(
                             if mv_def.source_table == MvSourceTable::Scores
                                 && let Some(role_name) = active_role
                             {
-                                for p in guard_opt.as_ref().unwrap().policies_for_role_effective(role_name)? {
+                                for p in crate::engine::with_own_names(
+                                    guard_opt
+                                        .as_ref()
+                                        .unwrap()
+                                        .policies_for_role_effective(role_name)?,
+                                ) {
                                     if p.table_name == "scores" {
                                         required_mv_policies.push(p);
                                     }
@@ -48658,7 +48685,12 @@ fn execute_select_leaf_inner(
                         }
                         MvSourceTable::Custom(src_tbl) => {
                             if let Some(role_name) = active_role {
-                                for p in guard_opt.as_ref().unwrap().policies_for_role_effective(role_name)? {
+                                for p in crate::engine::with_own_names(
+                                    guard_opt
+                                        .as_ref()
+                                        .unwrap()
+                                        .policies_for_role_effective(role_name)?,
+                                ) {
                                     if p.table_name.eq_ignore_ascii_case(src_tbl)
                                         || p.table_name == "*"
                                     {
@@ -48697,12 +48729,12 @@ fn execute_select_leaf_inner(
                                 .is_some_and(|src| src.eq_ignore_ascii_case(&pol.filter_column))
                         });
                         let Some(gk) = matched_gk else {
-                            return Err(DbError::PermissionDenied(format!(
+                            return Err(policy_refusal(DbError::PermissionDenied(format!(
                                 "permission denied: materialized view '{}' reads '{}' without exposing row-level security column '{}'",
                                 mv_def.name,
                                 mv_def.source_table.as_str(),
                                 pol.filter_column
-                            )));
+                            ))));
                         };
                         mv_policy_filters.push((gk.output_name().to_string(), pol));
                     }
@@ -50337,8 +50369,9 @@ fn execute_select_leaf_inner(
                         )
                         && let Some(role_name) = active_role
                     {
-                        let role_policies: Vec<RlsPolicy> =
-                            guard.policies_for_role_effective(role_name)?;
+                        let role_policies: Vec<RlsPolicy> = crate::engine::with_own_names(
+                            guard.policies_for_role_effective(role_name)?,
+                        );
                         enforce_snapshot_mv_rls(
                             db,
                             guard,
@@ -51167,7 +51200,9 @@ fn execute_select_leaf_inner(
                     )));
                 }
                 if !role.is_superuser {
-                    for p in r_guard.policies_for_role_exact_effective(role_name)? {
+                    for p in crate::engine::with_own_names(
+                        r_guard.policies_for_role_exact_effective(role_name)?,
+                    ) {
                         if p.table_name == r_actual_low || p.table_name == "*" {
                             r_rls_policies.push(p);
                         }
@@ -91281,7 +91316,9 @@ fn try_execute_ctseg_distinct_join_count(
             )));
         }
         if !role.is_superuser {
-            for p in r_guard.policies_for_role_exact_effective(role_name)? {
+            for p in crate::engine::with_own_names(
+                r_guard.policies_for_role_exact_effective(role_name)?,
+            ) {
                 if p.table_name == b_actual_low || p.table_name == "*" {
                     b_rls_policies.push(p);
                 }
@@ -91813,7 +91850,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             )));
         };
         let role_pols = if !role.is_superuser {
-            r_guard.policies_for_role_exact_effective(role_name)?
+            crate::engine::with_own_names(r_guard.policies_for_role_exact_effective(role_name)?)
         } else {
             Vec::new()
         };
@@ -96499,7 +96536,7 @@ fn compute_ctseg_left_join_key_counts(
             }
             let l_low = left_actual.to_ascii_lowercase();
             let r_low = right_actual.to_ascii_lowercase();
-            for p in r_guard.policies_for_role_effective(role_name)? {
+            for p in crate::engine::with_own_names(r_guard.policies_for_role_effective(role_name)?) {
                 if p.table_name == l_low || p.table_name == "*" {
                     left_rls.push(p.clone());
                 }
@@ -97742,7 +97779,9 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             )));
         }
         if !role.is_superuser {
-            for p in r_guard.policies_for_role_exact_effective(role_name)? {
+            for p in crate::engine::with_own_names(
+                r_guard.policies_for_role_exact_effective(role_name)?,
+            ) {
                 if p.table_name == right_low || p.table_name == "*" {
                     right_rls_policies.push(p);
                 }
@@ -100349,7 +100388,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                     role.role_name, tbl_low
                 )));
             }
-            for p in r_guard.policies_for_role_effective(role_name)? {
+            for p in crate::engine::with_own_names(r_guard.policies_for_role_effective(role_name)?) {
                 if p.table_name == tbl_low || p.table_name == "*" {
                     table_rls.push(p);
                 } else if p.table_name == "spans" {
@@ -128534,7 +128573,7 @@ pub fn extract_entity_shuffle_accumulators_with_exclude(
                     )));
                 }
                 allow_scores_lookup = rdef.allows_table("scores");
-                for p in g.policies_for_role_effective(rn)? {
+                for p in crate::engine::with_own_names(g.policies_for_role_effective(rn)?) {
                     if p.table_name == "spans" || p.table_name == "*" {
                         s_rls.push(p.clone());
                     }
@@ -129150,7 +129189,7 @@ pub fn extract_trace_entity_lookup(
                         rdef.role_name
                     )));
                 }
-                for p in g.policies_for_role_effective(rn)? {
+                for p in crate::engine::with_own_names(g.policies_for_role_effective(rn)?) {
                     if p.table_name == "spans" || p.table_name == "*" {
                         s_pols.push(p.clone());
                     } else if matches!(
@@ -132053,7 +132092,7 @@ fn load_rls_policies_for_table_locked(
         return Ok(Vec::new());
     }
     let mut pols = Vec::new();
-    for p in guard.policies_for_role_effective(role_name)? {
+    for p in crate::engine::with_own_names(guard.policies_for_role_effective(role_name)?) {
         if p.table_name == table_lower || p.table_name == "*" {
             pols.push(p);
         }
