@@ -1261,3 +1261,231 @@ fn unbound_inventory_from_earlier_builds_still_pins_offloaded_payloads() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn restore_after_reingest_dedups_plain_spans_across_reopen() -> Result<()> {
+    for flush_before_restore in [false, true] {
+        let f = Fixture::new()?;
+        let db = f.open()?;
+        let span = f.spans[1].clone();
+        db.ingest_span(span.clone())?;
+        let tape = f.root.join("reingest.ttape");
+        db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", tape.display()))?;
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+            Some(0)
+        );
+
+        db.ingest_span(span.clone())?;
+        if flush_before_restore {
+            db.query("FLUSH")?;
+        }
+        db.query(&format!("RESTORE FROM TAPE '{}'", tape.display()))?;
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+            Some(1),
+            "restored plain span must not double-count (flush_before_restore={flush_before_restore})"
+        );
+        check_live(&db, std::slice::from_ref(&span))?;
+        drop(db);
+
+        let reopened = f.open()?;
+        assert_eq!(
+            reopened.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+            Some(1),
+            "restored plain span must stay deduplicated after reopen (flush_before_restore={flush_before_restore})"
+        );
+        check_live(&reopened, std::slice::from_ref(&span))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn same_tape_restores_twice_after_purge_and_vacuum() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.open()?;
+    let mut bob = f.spans[1].clone();
+    bob.output_text = "bob retained payload".into();
+    let mut carol = f.spans[4].clone();
+    carol.output_text = "carol retained payload".into();
+
+    db.ingest_span(bob.clone())?;
+    let tape1 = f.root.join("seg1.ttape");
+    db.archive_to_tape(&tape1, None, true)?;
+
+    db.ingest_span(carol.clone())?;
+    let tape2 = f.root.join("seg2.ttape");
+    db.archive_to_tape(&tape2, None, true)?;
+
+    let (_, e1) = read_and_verify_tape_archive(&tape1)?;
+    let (_, e2) = read_and_verify_tape_archive(&tape2)?;
+    let mut combined_entries = Vec::new();
+    for (name, bytes) in e1.into_iter().chain(e2) {
+        if name.starts_with("segments/") && name.ends_with(".tseg") {
+            combined_entries.push((name, bytes));
+        }
+    }
+    let combined = f.root.join("combined.ttape");
+    write_tape_archive(&combined, &combined_entries)?;
+
+    // Purge an unrelated user and VACUUM so `chunks/repacked` enables segment-only restore.
+    let mut alice = f.spans[0].clone();
+    alice.output_text = "alice purged payload".into();
+    db.ingest_span(alice)?;
+    db.delete_user_data("alice")?;
+    assert_eq!(
+        db.vacuum()?.get("merkle_reclaim").and_then(|v| v.as_str()),
+        Some("reclaimed_local")
+    );
+    assert!(f.root.join("data/chunks/repacked").exists());
+
+    // First restore mounts seg1, second restore of the same tape must also succeed.
+    db.restore_from_tape(&tape1)?;
+    db.restore_from_tape(&tape1)?;
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+        Some(1)
+    );
+    assert_eq!(
+        db.get_trace_spans_hydrated(&bob.trace_id)?[0].output_text,
+        bob.output_text
+    );
+
+    // Restoring a tape that holds already-mounted seg1 alongside offloaded seg2 must succeed,
+    // and restoring that same combined tape a second time must also succeed.
+    db.restore_from_tape(&combined)?;
+    db.restore_from_tape(&combined)?;
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+        Some(2)
+    );
+    check_live(&db, &[bob.clone(), carol.clone()])?;
+    assert_eq!(
+        db.get_trace_spans_hydrated(&bob.trace_id)?[0].output_text,
+        bob.output_text
+    );
+    assert_eq!(
+        db.get_trace_spans_hydrated(&carol.trace_id)?[0].output_text,
+        carol.output_text
+    );
+    drop(db);
+
+    let reopened = f.open()?;
+    assert_eq!(
+        reopened.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+        Some(2)
+    );
+    check_live(&reopened, &[bob, carol])?;
+    drop(reopened);
+
+    // Also verify a segment that held both a purged user and a retained user restores twice
+    // cleanly without losing the local deletion vector or failing on reclaimed deleted payloads.
+    let f2 = Fixture::new()?;
+    let db2 = f2.open()?;
+    let mut alice2 = f2.spans[0].clone();
+    alice2.output_text = "alice shared-seg purged payload".into();
+    let mut bob2 = f2.spans[1].clone();
+    bob2.output_text = "bob shared-seg retained payload".into();
+    db2.ingest_spans(vec![alice2, bob2.clone()])?;
+    let shared_tape = f2.root.join("shared.ttape");
+    db2.archive_to_tape(&shared_tape, None, true)?;
+    let mut alice_live = f2.spans[2].clone();
+    alice_live.output_text = "alice live purged payload".into();
+    db2.ingest_span(alice_live)?;
+    db2.delete_user_data("alice")?;
+    assert_eq!(
+        db2.vacuum()?.get("merkle_reclaim").and_then(|v| v.as_str()),
+        Some("reclaimed_local")
+    );
+    assert!(f2.root.join("data/chunks/repacked").exists());
+    db2.restore_from_tape(&shared_tape)?;
+    check_live(&db2, std::slice::from_ref(&bob2))?;
+    // Repeat restore while the segment is mounted with its `.tdv` succeeds and keeps `alice`
+    // deleted without overwriting the local file or its deletion vector.
+    db2.restore_from_tape(&shared_tape)?;
+    check_live(&db2, std::slice::from_ref(&bob2))?;
+    assert_eq!(
+        db2.get_trace_spans_hydrated(&bob2.trace_id)?[0].output_text,
+        bob2.output_text
+    );
+    // Once VACUUM physically rewrites and unmounts the partially deleted segment, the old
+    // tape holds a superseded segment that is no longer mounted and must be refused.
+    db2.vacuum()?;
+    assert!(
+        db2.restore_from_tape(&shared_tape).is_err(),
+        "superseded segment unmounted by VACUUM must be refused after purge"
+    );
+    check_live(&db2, std::slice::from_ref(&bob2))?;
+    Ok(())
+}
+
+#[test]
+fn restore_after_purge_refuses_mounted_segment_with_different_bytes_or_alias_name() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.open()?;
+    let mut bob = f.spans[1].clone();
+    bob.output_text = "bob live payload".into();
+    db.ingest_span(bob.clone())?;
+    let tape = f.root.join("live.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+
+    let mut alice = f.spans[0].clone();
+    alice.output_text = "alice purged payload".into();
+    db.ingest_span(alice)?;
+    db.delete_user_data("alice")?;
+    assert_eq!(
+        db.vacuum()?.get("merkle_reclaim").and_then(|v| v.as_str()),
+        Some("reclaimed_local")
+    );
+    assert!(f.root.join("data/chunks/repacked").exists());
+    db.restore_from_tape(&tape)?;
+
+    let (_, entries) = read_and_verify_tape_archive(&tape)?;
+    let (seg_rel, live_bytes) = entries
+        .into_iter()
+        .find(|(name, _)| name.starts_with("segments/") && name.ends_with(".tseg"))
+        .expect("expected segment entry on tape");
+    let live_path = f.root.join("data").join(&seg_rel);
+    assert_eq!(fs::read(&live_path)?, live_bytes);
+
+    // Build a valid `.tseg` with the exact same segment ID and file name from a separate DB,
+    // holding different span bytes.
+    let mut other_cfg = DbConfig::new(f.root.join("other_data"));
+    other_cfg.copy_allowed_dir = Some(f.root.clone());
+    other_cfg.auto_sketch_embeddings = false;
+    other_cfg.async_secondary_indexing = false;
+    let other_db = TrajectDb::open(other_cfg)?;
+    other_db.ingest_span(f.spans[4].clone())?;
+    other_db.query("FLUSH")?;
+    drop(other_db);
+    let other_bytes = fs::read(f.root.join("other_data").join(&seg_rel))?;
+    assert_ne!(other_bytes, live_bytes);
+
+    let different = f.root.join("different_bytes.ttape");
+    write_tape_archive(&different, &[(seg_rel.clone(), other_bytes)])?;
+    assert!(
+        db.restore_from_tape(&different).is_err(),
+        "mounted segment with different bytes on tape must be rejected after purge"
+    );
+    assert_eq!(fs::read(&live_path)?, live_bytes);
+    check_live(&db, std::slice::from_ref(&bob))?;
+
+    // Same bytes under a different segment filename must also be rejected and not written.
+    let alias_rel = "segments/alias_copy.tseg".to_string();
+    let alias_tape = f.root.join("alias.ttape");
+    write_tape_archive(&alias_tape, &[(alias_rel.clone(), live_bytes)])?;
+    assert!(
+        db.restore_from_tape(&alias_tape).is_err(),
+        "mounted segment bytes under an alias filename must be rejected after purge"
+    );
+    assert!(!f.root.join("data").join(&alias_rel).exists());
+    check_live(&db, std::slice::from_ref(&bob))?;
+
+    // If the mounted local segment file is missing on disk, fail closed instead of accepting.
+    fs::remove_file(&live_path)?;
+    assert!(
+        db.restore_from_tape(&tape).is_err(),
+        "mounted segment missing on disk must not be treated as identical"
+    );
+    Ok(())
+}

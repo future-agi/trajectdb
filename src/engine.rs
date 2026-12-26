@@ -22459,7 +22459,29 @@ impl TrajectDb {
                     // proof that *every row* is still live on tape, even rows with
                     // only shared hashes or no hashes at all. An exact offload is
                     // itself a live root, even if its local inventory was lost.
+                    // A segment already mounted locally at the same path with
+                    // identical bytes is left untouched (preserving its local
+                    // deletion vector), so repeat or partial restores after a
+                    // purge do not fail on it.
                     let sid = seg.zonemap.segment_id;
+                    if let Some(mounted) = db
+                        .columnar
+                        .segments
+                        .iter()
+                        .find(|s| s.zonemap.segment_id == sid)
+                    {
+                        let same_local_bytes = mounted.remote_key.is_none()
+                            && mounted.path.file_name().and_then(|n| n.to_str())
+                                == name.strip_prefix("segments/")
+                            && mounted.path == data_dir.join(name)
+                            && fs::read(&mounted.path).is_ok_and(|live| live == bytes);
+                        if same_local_bytes {
+                            return Ok(());
+                        }
+                        return Err(DbError::Storage(format!(
+                            "cannot verify live tape offload for segment {sid} after purge"
+                        )));
+                    }
                     let offloaded = db.tier_manager.records.get(&sid).is_some_and(|rec| {
                         rec.tier == StorageTier::ArchiveTape
                             && name.strip_prefix("segments/") == Some(rec.file_name.as_str())
@@ -22468,7 +22490,7 @@ impl TrajectDb {
                         .tape_hashes
                         .get(&sid)
                         .is_some_and(|hash| hash.0 == crate::crypto::blake3::hash(bytes));
-                    if !offloaded || db.columnar.segments.iter().any(|s| s.zonemap.segment_id == sid) {
+                    if !offloaded {
                         return Err(DbError::Storage(format!(
                             "cannot verify live tape offload for segment {sid} after purge"
                         )));
@@ -22636,20 +22658,36 @@ impl TrajectDb {
             let cur_flushed = db.columnar.flushed_lsn;
             db.wal.fast_forward_lsn(cur_flushed);
             // A restored segment (even a plain one without LWW attrs) can hold older
-            // versions of keys whose newer LWW version sits locally, and a persisted
-            // `lww_reconciled` would skip the open-time derive. Switch dedup on per
-            // segment, before a later entry can fail.
-            let restored_missing = !db
-                .columnar
-                .segments
-                .iter()
-                .any(|s| s.zonemap.segment_id == sid);
-            if restored_missing
-                || db.memtable_has_lww_attrs()
-                || db.has_active_lww_tombstones()
-                || store_may_hold_lww_rows(&db.columnar)
-            {
-                set_lww_dedup_needed_durable(&db);
+            // versions of keys whose newer LWW version sits locally, or duplicate plain
+            // spans already mounted in another segment, and a persisted `lww_reconciled`
+            // would skip the open-time derive. Switch dedup on per segment, before a
+            // later entry can fail.
+            let dedup_already_durable = db.lww_read_dedup_needed.load(Ordering::Acquire)
+                && db.lww_unreconciled_path.exists()
+                && !lww_reconciled_marker_path(&db).exists();
+            if !dedup_already_durable {
+                let restored_seg = db
+                    .columnar
+                    .segments
+                    .iter()
+                    .find(|s| s.zonemap.segment_id == sid);
+                let needs_dedup = match restored_seg {
+                    None => true,
+                    Some(seg) => {
+                        db.memtable_has_lww_attrs()
+                            || db.has_active_lww_tombstones()
+                            || store_may_hold_lww_rows(&db.columnar)
+                            || seg.zonemap.may_have_duplicate_span_ids
+                            || restored_segment_shares_live_span_id(
+                                seg,
+                                &db.columnar.segments,
+                                &db.span_memtable,
+                            )
+                    }
+                };
+                if needs_dedup {
+                    set_lww_dedup_needed_durable(&db);
+                }
             }
             if let Some(rec) = db.tier_manager.records.get_mut(&sid) {
                 if rec.tier == StorageTier::ArchiveTape {
@@ -46527,6 +46565,53 @@ fn segments_contain_any_span_id(
         }
     }
     false
+}
+
+/// Returns `true` when `restored` shares any live `(trace_id, span_id)` with another mounted
+/// segment or the span memtable (or when its live IDs cannot be read safely).
+fn restored_segment_shares_live_span_id(
+    restored: &ColumnarSegment,
+    all_segments: &[Arc<ColumnarSegment>],
+    span_memtable: &StripedSpanMemTable,
+) -> bool {
+    if restored.live_row_count() == 0 {
+        return false;
+    }
+    let others: Vec<Arc<ColumnarSegment>> = all_segments
+        .iter()
+        .filter(|s| s.zonemap.segment_id != restored.zonemap.segment_id && s.live_row_count() > 0)
+        .cloned()
+        .collect();
+    let check_memtable = !span_memtable.is_empty();
+    if others.is_empty() && !check_memtable {
+        return false;
+    }
+    if restored.is_cold_remote() || !restored.path.exists() {
+        return true;
+    }
+    let mut id_mask = crate::storage::columnar_seg::ColMask::default();
+    id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+    id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+    let proj = match restored.read_projected_columns(id_mask) {
+        Ok(proj) => proj,
+        Err(_) => return true,
+    };
+    let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) else {
+        return true;
+    };
+    let mut restored_ids = HashSet::with_capacity(restored.live_row_count() as usize);
+    for (i, (&t, &s)) in tids.iter().zip(sids.iter()).enumerate() {
+        if restored.is_row_deleted(i) {
+            continue;
+        }
+        if check_memtable && span_memtable.contains_span_id(&t, &s) {
+            return true;
+        }
+        if !restored_ids.insert((t, s)) {
+            return true;
+        }
+    }
+    segments_contain_any_span_id(&others, &restored_ids)
 }
 
 /// Durably write an LWW marker file: write and fsync the file through one handle, then fsync the
