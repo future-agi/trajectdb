@@ -53,16 +53,12 @@ fn lz4_err(msg: &'static str) -> DbError {
     DbError::Codec(msg.into())
 }
 
-/// Decompress framed LZ4 block back to original bytes, rejecting any declared
-/// output size exceeding `max_decompressed` (also capped at `MAX_DECOMPRESSED_SIZE`)
-/// BEFORE allocating output memory.
-pub fn decompress_bounded(input: &[u8], max_decompressed: usize) -> Result<Vec<u8>> {
+fn decompress_with_cap(input: &[u8], cap: usize) -> Result<Vec<u8>> {
     if input.len() < 5 {
         return Err(lz4_err("LZ4 frame too short"));
     }
     let mode = input[0];
     let orig_len = u32::from_le_bytes([input[1], input[2], input[3], input[4]]) as usize;
-    let cap = max_decompressed.min(MAX_DECOMPRESSED_SIZE);
     if orig_len > cap {
         #[cfg(target_arch = "wasm32")]
         return Err(lz4_err("LZ4 output exceeds limit"));
@@ -91,6 +87,21 @@ pub fn decompress_bounded(input: &[u8], max_decompressed: usize) -> Result<Vec<u
             }
         }
     }
+}
+
+/// Decompress framed LZ4 block back to original bytes, rejecting any declared
+/// output size exceeding `max_decompressed` (also capped at `MAX_DECOMPRESSED_SIZE`)
+/// BEFORE allocating output memory.
+pub fn decompress_bounded(input: &[u8], max_decompressed: usize) -> Result<Vec<u8>> {
+    decompress_with_cap(input, max_decompressed.min(MAX_DECOMPRESSED_SIZE))
+}
+
+/// Decompress a single-block `.thnsw` (`THNS`/`THN3`) graph payload up to the
+/// 32-bit frame length field limit (`u32::MAX`). Restricted to vector graph loading so
+/// all other callers stay bounded by `MAX_DECOMPRESSED_SIZE`.
+#[cfg(feature = "full")]
+pub(crate) fn decompress_vector_graph_legacy(input: &[u8]) -> Result<Vec<u8>> {
+    decompress_with_cap(input, u32::MAX as usize)
 }
 
 /// Decompress framed LZ4 block back to original bytes.
@@ -367,5 +378,33 @@ mod tests {
         over_global.extend_from_slice(&((MAX_DECOMPRESSED_SIZE as u32) + 1).to_le_bytes());
         over_global.push(0u8);
         assert!(decompress_bounded(&over_global, usize::MAX).is_err());
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn test_lz4_decompress_vector_graph_legacy_allows_over_256mib() {
+        // Construct a valid LZ4 frame whose decoded length is 256 MiB + 1 using a single RLE match.
+        let orig_len = MAX_DECOMPRESSED_SIZE + 1;
+        let last_lits = LAST_LITERALS;
+        let match_len = orig_len - 1 - last_lits;
+        let mut frame = Vec::new();
+        frame.push(1u8); // lz4
+        frame.extend_from_slice(&(orig_len as u32).to_le_bytes());
+        frame.push((1u8 << 4) | 15u8); // 1 literal, match_len >= 19
+        frame.push(0x42);
+        frame.extend_from_slice(&1u16.to_le_bytes()); // offset = 1 (RLE repeat of 0x42)
+        write_extended_len((match_len - MIN_MATCH) - 15, &mut frame);
+        emit_last_literals(&[0x42; LAST_LITERALS], &mut frame);
+
+        // Standard decompressors still enforce the 256 MiB safety cap.
+        assert!(decompress(&frame).is_err());
+        assert!(decompress_bounded(&frame, usize::MAX).is_err());
+
+        // Legacy vector-graph helper allows up to u32::MAX.
+        let decoded = decompress_vector_graph_legacy(&frame).unwrap();
+        assert_eq!(decoded.len(), orig_len);
+        assert_eq!(decoded[0], 0x42);
+        assert_eq!(decoded[orig_len / 2], 0x42);
+        assert_eq!(decoded[orig_len - 1], 0x42);
     }
 }
