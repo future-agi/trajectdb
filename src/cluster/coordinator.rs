@@ -33302,6 +33302,8 @@ fn build_dremel_plan_with_dialect_full(
             .clone()
             .or_else(|| format_expr_label(expr))
             .unwrap_or_else(|| "expr".into());
+        let folded_expr = crate::query::planner::fold_constant_expr(expr.clone());
+        let expr = &folded_expr;
         if let Some((_, _, ref defer_set)) = late_payload_info
             && defer_set.contains(&proj_idx)
             && let Some(is_last) = is_heavy_payload_any_agg(expr)
@@ -33346,7 +33348,7 @@ fn build_dremel_plan_with_dialect_full(
             )?;
             final_specs.push(FinalColSpec::PostExpr {
                 name: col_name,
-                expr: expr.clone(),
+                expr: folded_expr,
             });
         } else {
             let expr_sql = format_expr_sql_with_dialect(expr, sql_dialect)?;
@@ -33429,7 +33431,11 @@ fn build_dremel_plan_with_dialect_full(
         gb_sql_items.push(gb_clause_sql);
     }
 
-    if let Some(ref hav) = sel.having {
+    let folded_having = sel
+        .having
+        .as_ref()
+        .map(|h| crate::query::planner::fold_constant_expr(h.clone()));
+    if let Some(ref hav) = folded_having {
         collect_dremel_expr_leaves(
             hav,
             &mut map_items,
@@ -33472,7 +33478,7 @@ fn build_dremel_plan_with_dialect_full(
         map_sql,
         map_kinds,
         final_specs,
-        having: sel.having.clone(),
+        having: folded_having,
         having_aggs,
         group_key_map,
         has_group_by,
@@ -37471,6 +37477,7 @@ fn eval_dremel_scalar_fn(
     name: &str,
     exprs: &[crate::query::ast::Expr],
     args: Vec<JsonValue>,
+    sources: &crate::query::executor::ComparisonSources,
 ) -> JsonValue {
     match name {
         "TOYEAR" | "TOMONTH" | "TODAYOFMONTH" | "TODAYOFWEEK" | "TOSTARTOFYEAR"
@@ -37514,14 +37521,24 @@ fn eval_dremel_scalar_fn(
             if args.len() < 2 {
                 return args.into_iter().next().unwrap_or(JsonValue::Null);
             }
+            let has_nan = !crate::cluster::apply_level::legacy_ieee_nan_comparisons_active()
+                && (matches!(args[0], JsonValue::Float(f) if f.is_nan())
+                    || matches!(args[1], JsonValue::Float(f) if f.is_nan()));
             let eq = !matches!(args[0], JsonValue::Null)
                 && !matches!(args[1], JsonValue::Null)
+                && !has_nan
                 && if crate::cluster::apply_level::bool_number_compare_active()
+                    && exprs.len() >= 2
+                    && !crate::query::executor::is_span_attr_num_vs_bool_lit(
+                        &args[0],
+                        &args[1],
+                        &exprs[0],
+                        &exprs[1],
+                        sources,
+                    )
                     && let Some((a, b)) = crate::codec::json::bool_as_number(&args[0], &args[1])
                 {
-                    !matches!(a, JsonValue::Float(f) if f.is_nan())
-                        && !matches!(b, JsonValue::Float(f) if f.is_nan())
-                        && crate::query::spill::cmp_json_total(&a, &b) == std::cmp::Ordering::Equal
+                    crate::query::spill::cmp_json_total(&a, &b) == std::cmp::Ordering::Equal
                 } else {
                     cell_sort_cmp(&args[0], &args[1]) == std::cmp::Ordering::Equal
                 };
@@ -37804,6 +37821,12 @@ fn expr_is_unix_ns_active(e: &crate::query::ast::Expr) -> bool {
 
 /// Finalizers may run on several workers. Only touch the shared flag on a
 /// failed conversion; the caller rejects the entire result after reduction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoordPredCmp {
+    Ordered(std::cmp::Ordering),
+    Unordered,
+}
+
 fn predicate_cmp(
     a: &JsonValue,
     b: &JsonValue,
@@ -37811,7 +37834,8 @@ fn predicate_cmp(
     operands: (&crate::query::ast::Expr, &crate::query::ast::Expr),
     is_equality: bool,
     already_ns: (bool, bool),
-) -> Option<std::cmp::Ordering> {
+) -> Option<CoordPredCmp> {
+    let is_nan = |v: &JsonValue| matches!(v, JsonValue::Float(f) if f.is_nan());
     let needs_temporal_str_cmp = (already_ns.0 || already_ns.1)
         && matches!((a, b), (JsonValue::String(_), JsonValue::String(_)));
     if !needs_temporal_str_cmp
@@ -37821,6 +37845,11 @@ fn predicate_cmp(
                 | (JsonValue::String(_), JsonValue::Int(_) | JsonValue::Float(_))
         )
     {
+        if !crate::cluster::apply_level::legacy_ieee_nan_comparisons_active()
+            && (is_nan(a) || is_nan(b))
+        {
+            return Some(CoordPredCmp::Unordered);
+        }
         if crate::cluster::apply_level::bool_number_compare_active()
             && !crate::query::executor::is_span_attr_num_vs_bool_lit(
                 a,
@@ -37831,9 +37860,11 @@ fn predicate_cmp(
             )
             && let Some((na, nb)) = crate::codec::json::bool_as_number(a, b)
         {
-            return Some(crate::query::spill::cmp_json_total(&na, &nb));
+            return Some(CoordPredCmp::Ordered(crate::query::spill::cmp_json_total(
+                &na, &nb,
+            )));
         }
-        return Some(cell_sort_cmp(a, b));
+        return Some(CoordPredCmp::Ordered(cell_sort_cmp(a, b)));
     }
     let equality = is_equality.then_some((operands.0, operands.1, &numeric.sources));
     let ord = crate::query::executor::compare_predicate_values_with_ns_flags(
@@ -37846,8 +37877,14 @@ fn predicate_cmp(
     );
     if ord.is_none() {
         numeric.invalid.store(true, Ordering::Relaxed);
+        return None;
     }
-    ord
+    if !crate::cluster::apply_level::legacy_ieee_nan_comparisons_active()
+        && (is_nan(a) || is_nan(b))
+    {
+        return Some(CoordPredCmp::Unordered);
+    }
+    ord.map(CoordPredCmp::Ordered)
 }
 
 fn eval_having_val_guarded(
@@ -37947,7 +37984,12 @@ fn eval_having_val_guarded(
                 .iter()
                 .map(|a| eval_having_val_guarded(a, acc, plan, active_specs, depth + 1))
                 .collect();
-            eval_dremel_scalar_fn(&name.to_ascii_uppercase(), args, eval_args)
+            eval_dremel_scalar_fn(
+                &name.to_ascii_uppercase(),
+                args,
+                eval_args,
+                &plan.numeric.sources,
+            )
         }
         Expr::Case {
             operand,
@@ -37968,7 +38010,7 @@ fn eval_having_val_guarded(
                                 (op, when_expr),
                                 true,
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
-                            ) == Some(std::cmp::Ordering::Equal)
+                            ) == Some(CoordPredCmp::Ordered(std::cmp::Ordering::Equal))
                         {
                             return eval_having_val_guarded(val, acc, plan, active_specs, depth + 1);
                         }
@@ -38039,8 +38081,17 @@ fn eval_having_val_guarded(
                 false,
                 (expr_ns, expr_is_unix_ns_active(high)),
             );
-            let inside = lower != Some(std::cmp::Ordering::Less)
-                && upper != Some(std::cmp::Ordering::Greater);
+            let inside = matches!(
+                lower,
+                Some(CoordPredCmp::Ordered(
+                    std::cmp::Ordering::Greater | std::cmp::Ordering::Equal
+                ))
+            ) && matches!(
+                upper,
+                Some(CoordPredCmp::Ordered(
+                    std::cmp::Ordering::Less | std::cmp::Ordering::Equal
+                ))
+            );
             JsonValue::Bool(if *negated { !inside } else { inside })
         }
         Expr::InList { expr, list } => {
@@ -38060,7 +38111,7 @@ fn eval_having_val_guarded(
                 );
                 !matches!(lv, JsonValue::Null)
                     && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
-                        == Some(std::cmp::Ordering::Equal)
+                        == Some(CoordPredCmp::Ordered(std::cmp::Ordering::Equal))
             });
             JsonValue::Bool(found)
         }
@@ -38081,7 +38132,7 @@ fn eval_having_val_guarded(
                 );
                 !matches!(lv, JsonValue::Null)
                     && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
-                        == Some(std::cmp::Ordering::Equal)
+                        == Some(CoordPredCmp::Ordered(std::cmp::Ordering::Equal))
             });
             JsonValue::Bool(!found)
         }
@@ -38126,7 +38177,7 @@ fn eval_having_val_guarded(
                     {
                         return JsonValue::Null;
                     }
-                    let Some(ord) = predicate_cmp(
+                    let Some(cmp) = predicate_cmp(
                         &lv,
                         &rv,
                         numeric,
@@ -38136,14 +38187,17 @@ fn eval_having_val_guarded(
                     ) else {
                         return JsonValue::Null;
                     };
-                    let res = match op {
-                        BinOp::Eq => ord == std::cmp::Ordering::Equal,
-                        BinOp::Neq => ord != std::cmp::Ordering::Equal,
-                        BinOp::Lt => ord == std::cmp::Ordering::Less,
-                        BinOp::Le => ord != std::cmp::Ordering::Greater,
-                        BinOp::Gt => ord == std::cmp::Ordering::Greater,
-                        BinOp::Ge => ord != std::cmp::Ordering::Less,
-                        _ => false,
+                    let res = match cmp {
+                        CoordPredCmp::Unordered => matches!(op, BinOp::Neq),
+                        CoordPredCmp::Ordered(ord) => match op {
+                            BinOp::Eq => ord == std::cmp::Ordering::Equal,
+                            BinOp::Neq => ord != std::cmp::Ordering::Equal,
+                            BinOp::Lt => ord == std::cmp::Ordering::Less,
+                            BinOp::Le => ord != std::cmp::Ordering::Greater,
+                            BinOp::Gt => ord == std::cmp::Ordering::Greater,
+                            BinOp::Ge => ord != std::cmp::Ordering::Less,
+                            _ => false,
+                        },
                     };
                     JsonValue::Bool(res)
                 }
@@ -38919,7 +38973,7 @@ fn eval_derived_binop(
                 return JsonValue::Null;
             }
             let is_equality = matches!(op, BinOp::Eq | BinOp::Neq);
-            let Some(ord) = predicate_cmp(
+            let Some(cmp) = predicate_cmp(
                 &lv,
                 &rv,
                 numeric,
@@ -38932,14 +38986,17 @@ fn eval_derived_binop(
             ) else {
                 return JsonValue::Null;
             };
-            let res = match op {
-                BinOp::Eq => ord == std::cmp::Ordering::Equal,
-                BinOp::Neq => ord != std::cmp::Ordering::Equal,
-                BinOp::Lt => ord == std::cmp::Ordering::Less,
-                BinOp::Le => ord != std::cmp::Ordering::Greater,
-                BinOp::Gt => ord == std::cmp::Ordering::Greater,
-                BinOp::Ge => ord != std::cmp::Ordering::Less,
-                _ => false,
+            let res = match cmp {
+                CoordPredCmp::Unordered => matches!(op, BinOp::Neq),
+                CoordPredCmp::Ordered(ord) => match op {
+                    BinOp::Eq => ord == std::cmp::Ordering::Equal,
+                    BinOp::Neq => ord != std::cmp::Ordering::Equal,
+                    BinOp::Lt => ord == std::cmp::Ordering::Less,
+                    BinOp::Le => ord != std::cmp::Ordering::Greater,
+                    BinOp::Gt => ord == std::cmp::Ordering::Greater,
+                    BinOp::Ge => ord != std::cmp::Ordering::Less,
+                    _ => false,
+                },
             };
             JsonValue::Bool(res)
         }
@@ -39359,7 +39416,12 @@ fn eval_derived_row_expr_guarded(
                     )
                 })
                 .collect();
-            eval_dremel_scalar_fn(&name.to_ascii_uppercase(), args, eval_args)
+            eval_dremel_scalar_fn(
+                &name.to_ascii_uppercase(),
+                args,
+                eval_args,
+                &ctx.numeric.sources,
+            )
         }
         Expr::Case {
             operand,
@@ -39395,7 +39457,7 @@ fn eval_derived_row_expr_guarded(
                                 (op, when_expr),
                                 true,
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
-                            ) == Some(std::cmp::Ordering::Equal)
+                            ) == Some(CoordPredCmp::Ordered(std::cmp::Ordering::Equal))
                         {
                             return eval_derived_row_expr_guarded(
                                 val,
@@ -39514,8 +39576,17 @@ fn eval_derived_row_expr_guarded(
                 false,
                 (expr_ns, expr_is_unix_ns_active(high)),
             );
-            let inside = lower != Some(std::cmp::Ordering::Less)
-                && upper != Some(std::cmp::Ordering::Greater);
+            let inside = matches!(
+                lower,
+                Some(CoordPredCmp::Ordered(
+                    std::cmp::Ordering::Greater | std::cmp::Ordering::Equal
+                ))
+            ) && matches!(
+                upper,
+                Some(CoordPredCmp::Ordered(
+                    std::cmp::Ordering::Less | std::cmp::Ordering::Equal
+                ))
+            );
             JsonValue::Bool(if *negated { !inside } else { inside })
         }
         Expr::InList { expr, list } => {
@@ -39537,7 +39608,7 @@ fn eval_derived_row_expr_guarded(
                 let lv = eval_literal_json(lit);
                 !matches!(lv, JsonValue::Null)
                     && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
-                        == Some(std::cmp::Ordering::Equal)
+                        == Some(CoordPredCmp::Ordered(std::cmp::Ordering::Equal))
             });
             JsonValue::Bool(found)
         }
@@ -39560,7 +39631,7 @@ fn eval_derived_row_expr_guarded(
                 let lv = eval_literal_json(lit);
                 !matches!(lv, JsonValue::Null)
                     && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
-                        == Some(std::cmp::Ordering::Equal)
+                        == Some(CoordPredCmp::Ordered(std::cmp::Ordering::Equal))
             });
             JsonValue::Bool(!found)
         }
@@ -40885,7 +40956,12 @@ fn eval_derived_group_expr(
             for a in args {
                 eval_args.push(eval_derived_group_expr(a, group, ctx, active_projs, depth + 1)?);
             }
-            Ok(eval_dremel_scalar_fn(&upper, args, eval_args))
+            Ok(eval_dremel_scalar_fn(
+                &upper,
+                args,
+                eval_args,
+                &ctx.numeric.sources,
+            ))
         }
         Expr::Case {
             operand,
@@ -40911,7 +40987,7 @@ fn eval_derived_group_expr(
                                 (op, when_expr),
                                 true,
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
-                            ) == Some(std::cmp::Ordering::Equal)
+                            ) == Some(CoordPredCmp::Ordered(std::cmp::Ordering::Equal))
                         {
                             return eval_derived_group_expr(
                                 val,
@@ -40978,8 +41054,17 @@ fn eval_derived_group_expr(
                 false,
                 (expr_ns, expr_is_unix_ns_active(high)),
             );
-            let inside = lower != Some(std::cmp::Ordering::Less)
-                && upper != Some(std::cmp::Ordering::Greater);
+            let inside = matches!(
+                lower,
+                Some(CoordPredCmp::Ordered(
+                    std::cmp::Ordering::Greater | std::cmp::Ordering::Equal
+                ))
+            ) && matches!(
+                upper,
+                Some(CoordPredCmp::Ordered(
+                    std::cmp::Ordering::Less | std::cmp::Ordering::Equal
+                ))
+            );
             Ok(JsonValue::Bool(if *negated { !inside } else { inside }))
         }
         Expr::InList { expr, list } => {
@@ -40993,7 +41078,7 @@ fn eval_derived_group_expr(
                 let lv = eval_literal_json(lit);
                 !matches!(lv, JsonValue::Null)
                     && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
-                        == Some(std::cmp::Ordering::Equal)
+                        == Some(CoordPredCmp::Ordered(std::cmp::Ordering::Equal))
             });
             Ok(JsonValue::Bool(found))
         }
@@ -41008,7 +41093,7 @@ fn eval_derived_group_expr(
                 let lv = eval_literal_json(lit);
                 !matches!(lv, JsonValue::Null)
                     && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
-                        == Some(std::cmp::Ordering::Equal)
+                        == Some(CoordPredCmp::Ordered(std::cmp::Ordering::Equal))
             });
             Ok(JsonValue::Bool(!found))
         }
@@ -41087,6 +41172,21 @@ fn eval_select_over_derived_table_with_dialect(
 ) -> DerivedTableResult {
     use crate::query::ast::{Expr, SelectItem};
     validate_derived_outer_aggs(sel)?;
+    let orig_sel = sel;
+    let mut folded_sel = sel.clone();
+    if let Some(w) = folded_sel.where_clause.take() {
+        folded_sel.where_clause = Some(crate::query::planner::fold_constant_expr(w));
+    }
+    if let Some(h) = folded_sel.having.take() {
+        folded_sel.having = Some(crate::query::planner::fold_constant_expr(h));
+    }
+    for p in &mut folded_sel.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            let taken = std::mem::replace(expr, Expr::Literal(crate::query::ast::Literal::Null));
+            *expr = crate::query::planner::fold_constant_expr(taken);
+        }
+    }
+    let sel = &folded_sel;
     let from_alias = sel.from_alias.as_deref();
 
     let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
@@ -41104,28 +41204,37 @@ fn eval_select_over_derived_table_with_dialect(
     let mut out_cols: Vec<String> = Vec::new();
     let mut proj_expr_sqls: Vec<Option<String>> = Vec::new();
     let mut outer_projs: Vec<(String, &Expr)> = Vec::new();
-    for p in &sel.projections {
-        match p {
-            SelectItem::Wildcard => {
+    for (p, orig_p) in sel.projections.iter().zip(orig_sel.projections.iter()) {
+        match (p, orig_p) {
+            (SelectItem::Wildcard, _) => {
                 for c in in_cols {
                     out_cols.push(c.clone());
                     proj_expr_sqls.push(Some(c.to_ascii_lowercase()));
                 }
             }
-            SelectItem::Expr { expr, alias } => {
+            (
+                SelectItem::Expr { expr, alias },
+                SelectItem::Expr {
+                    expr: orig_expr, ..
+                },
+            ) => {
                 let name = alias
                     .clone()
-                    .or_else(|| format_expr_label(expr))
+                    .or_else(|| format_expr_label(orig_expr))
                     .unwrap_or_else(|| "expr".into());
                 out_cols.push(name.clone());
-                proj_expr_sqls.push(format_expr_sql(expr).map(|s| s.to_ascii_lowercase()));
+                proj_expr_sqls.push(format_expr_sql(orig_expr).map(|s| s.to_ascii_lowercase()));
                 outer_projs.push((name, expr));
             }
+            _ => {}
         }
     }
 
     let ctx = &DerivedEvalCtx {
-        numeric: NumericComparisons::default(),
+        numeric: NumericComparisons {
+            sources: crate::query::executor::ComparisonSources::for_select(sel),
+            ..Default::default()
+        },
         in_cols,
         from_alias,
         outer_projs: &outer_projs,
@@ -48403,11 +48512,13 @@ mod tests {
             Expr::Literal(Literal::Int(1)),
             Expr::Column("ts".into()),
         ];
+        let empty_sources = crate::query::executor::ComparisonSources::default();
         assert_eq!(
             eval_dremel_scalar_fn(
                 "DATEADD",
                 &date_add_args,
-                vec![JsonValue::Int(40), JsonValue::Int(1), JsonValue::Int(MIN_TS)]
+                vec![JsonValue::Int(40), JsonValue::Int(1), JsonValue::Int(MIN_TS)],
+                &empty_sources,
             ),
             JsonValue::Int(MAX_TS)
         );
@@ -48415,19 +48526,26 @@ mod tests {
             eval_dremel_scalar_fn(
                 "DATEADD",
                 &date_add_args,
-                vec![JsonValue::Null, JsonValue::Int(1), JsonValue::Null]
+                vec![JsonValue::Null, JsonValue::Int(1), JsonValue::Null],
+                &empty_sources,
             ),
             JsonValue::Null
         );
         assert_eq!(
-            eval_dremel_scalar_fn("TOYEAR", &[Expr::Column("ts".into())], vec![JsonValue::Null]),
+            eval_dremel_scalar_fn(
+                "TOYEAR",
+                &[Expr::Column("ts".into())],
+                vec![JsonValue::Null],
+                &empty_sources,
+            ),
             JsonValue::Null
         );
         assert_eq!(
             eval_dremel_scalar_fn(
                 "TOTYPENAME",
                 &[Expr::Literal(Literal::Int(256))],
-                vec![JsonValue::Int(256)]
+                vec![JsonValue::Int(256)],
+                &empty_sources,
             ),
             JsonValue::String("UInt16".into())
         );
@@ -57034,6 +57152,65 @@ mod route_fence_cutover_tests {
                 vec![JsonValue::Int(2), JsonValue::Bool(false)],
             ],
             "NULLIF(max(ok), 1)"
+        );
+
+        let nul_num = post_sql(
+            "SELECT id, NULLIF(id, true) AS x, NULLIF(1, true) AS c FROM t GROUP BY id ORDER BY id",
+            &["id", "x", "c"],
+        );
+        assert_eq!(
+            nul_num,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Null, JsonValue::Null],
+                vec![JsonValue::Int(2), JsonValue::Int(2), JsonValue::Null],
+            ],
+            "custom table NULLIF(id, true) and NULLIF(1, true) at level 3"
+        );
+
+        // NaN compared with Bool in coordinator HAVING/SELECT must follow IEEE unordered semantics
+        // rather than falling through cmp_json_total total order.
+        let nan_eq = post_sql(
+            "SELECT id FROM t GROUP BY id HAVING CAST('NaN' AS Float64) = true ORDER BY id",
+            &["id"],
+        );
+        assert!(nan_eq.is_empty(), "HAVING NaN = true must match no groups");
+        let nan_gt = post_sql(
+            "SELECT id FROM t GROUP BY id HAVING CAST('NaN' AS Float64) > true ORDER BY id",
+            &["id"],
+        );
+        assert!(nan_gt.is_empty(), "HAVING NaN > true must match no groups");
+        let nan_neq = post_sql(
+            "SELECT id FROM t GROUP BY id HAVING CAST('NaN' AS Float64) != true ORDER BY id",
+            &["id"],
+        );
+        assert_eq!(
+            nan_neq,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]],
+            "HAVING NaN != true must match both groups"
+        );
+        let nan_proj = post_sql(
+            "SELECT id, (CAST('NaN' AS Float64) = true) AS eq, (CAST('NaN' AS Float64) > true) AS gt,              (CAST('NaN' AS Float64) != true) AS neq, (CAST('NaN' AS Float64) BETWEEN 0 AND true) AS btw              FROM t GROUP BY id ORDER BY id",
+            &["id", "eq", "gt", "neq", "btw"],
+        );
+        assert_eq!(
+            nan_proj,
+            vec![
+                vec![
+                    JsonValue::Int(1),
+                    JsonValue::Bool(false),
+                    JsonValue::Bool(false),
+                    JsonValue::Bool(true),
+                    JsonValue::Bool(false),
+                ],
+                vec![
+                    JsonValue::Int(2),
+                    JsonValue::Bool(false),
+                    JsonValue::Bool(false),
+                    JsonValue::Bool(true),
+                    JsonValue::Bool(false),
+                ],
+            ],
+            "coordinator post-agg NaN vs true comparisons"
         );
 
         coord.stop();

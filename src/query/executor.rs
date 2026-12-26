@@ -12015,6 +12015,10 @@ fn execute_statement_inner_body(
                                     action_qctx,
                                 )?;
                             }
+                            fold_dml_expr_at_level_3(&mut where_clause, &ctx);
+                            for (_, expr) in &mut assignments {
+                                fold_dml_expr_at_level_3(expr, &ctx);
+                            }
                             let updated = execute_custom_table_update(
                                 db,
                                 (database, &actual_name),
@@ -12078,7 +12082,7 @@ fn execute_statement_inner_body(
                                 session_id,
                                 action_qctx,
                             )?;
-                            fold_delete_where_at_level_3(&mut where_clause, &ctx);
+                            fold_dml_expr_at_level_3(&mut where_clause, &ctx);
                             let deleted =
                                 db.custom_tables().delete_where_fallible_in(&actual_name, Some(database), |row| {
                                     if !rls_policies.is_empty()
@@ -12287,7 +12291,7 @@ fn execute_statement_inner_body(
                                 session_id,
                                 action_qctx,
                             )?;
-                            fold_delete_where_at_level_3(&mut where_clause, &ctx);
+                            fold_dml_expr_at_level_3(&mut where_clause, &ctx);
                             let deleted = db.delete_spans_where_with_ctx(
                                 Some(&where_clause),
                                 &rls_policies,
@@ -12376,7 +12380,7 @@ fn execute_statement_inner_body(
                             session_id,
                             action_qctx,
                         )?;
-                        fold_delete_where_at_level_3(&mut where_clause, &ctx);
+                        fold_dml_expr_at_level_3(&mut where_clause, &ctx);
                         let deleted = db.delete_from_user_table_in(
                             session_id,
                             &table,
@@ -12399,7 +12403,7 @@ fn execute_statement_inner_body(
                         affected += deleted;
                     }
                     AlterTableAction::Update {
-                        assignments,
+                        mut assignments,
                         mut where_clause,
                     } => {
                         validate_constant_regexes_in_expr(&where_clause)?;
@@ -12428,6 +12432,10 @@ fn execute_statement_inner_body(
                                 session_id,
                                 action_qctx,
                             )?;
+                        }
+                        fold_dml_expr_at_level_3(&mut where_clause, &ctx);
+                        for (_, expr) in &mut assignments {
+                            fold_dml_expr_at_level_3(expr, &ctx);
                         }
                         let mut stmt_now_ns: Option<i128> = None;
                         let assigned_cols: Vec<&str> =
@@ -13292,6 +13300,12 @@ fn execute_statement_inner_body(
                     qctx,
                 )?;
             }
+            if let Some(w) = &mut where_clause {
+                fold_dml_expr_at_level_3(w, &ctx);
+            }
+            for (_, expr) in &mut assignments {
+                fold_dml_expr_at_level_3(expr, &ctx);
+            }
             if let Some(actual_name) = custom_target {
                 qctx.check()?;
                 let updated = execute_custom_table_update(
@@ -13485,7 +13499,7 @@ fn execute_statement_inner_body(
             if is_spans {
                 if let Some(w) = &mut where_clause {
                     coerce_numeric_predicates(w, &|col| numeric_builtin_column(&TableRef::Spans, col))?;
-                    fold_delete_where_at_level_3(w, &ctx);
+                    fold_dml_expr_at_level_3(w, &ctx);
                 }
                 let deleted = db.delete_spans_where_with_ctx_and_qctx(
                     where_clause.as_ref(),
@@ -13498,7 +13512,7 @@ fn execute_statement_inner_body(
             }
             if let Some(actual_name) = custom_target {
                 if let Some(w) = &mut where_clause {
-                    fold_delete_where_at_level_3(w, &ctx);
+                    fold_dml_expr_at_level_3(w, &ctx);
                 }
                 qctx.check()?;
                 let deleted = db.custom_tables().delete_where_fallible_in(&actual_name, Some(database), |row| {
@@ -13519,7 +13533,7 @@ fn execute_statement_inner_body(
                 return Ok(ok_status_res("DELETE", deleted as i64, start));
             }
             if let Some(w) = &mut where_clause {
-                fold_delete_where_at_level_3(w, &ctx);
+                fold_dml_expr_at_level_3(w, &ctx);
             }
             let deleted = match db.delete_from_user_table_in(
                 session_id,
@@ -20632,6 +20646,7 @@ impl TupleSubquerySet {
         }
         let mut non_null_set: HashSet<Vec<TypedGroupKey>> = HashSet::new();
         let mut non_null_raw_seen: HashSet<Vec<TypedGroupKey>> = HashSet::new();
+        let mut bool_uint_only_norm_keys: HashSet<Vec<TypedGroupKey>> = HashSet::new();
         let mut non_null_rows: Vec<Vec<JsonValue>> = Vec::new();
         let mut null_seen: HashSet<Vec<TypedGroupKey>> = HashSet::new();
         let mut null_rows: Vec<Vec<JsonValue>> = Vec::new();
@@ -20664,11 +20679,12 @@ impl TupleSubquerySet {
                     null_rows.push(r);
                 }
             } else {
-                let norm_keys = if bool_num_normalized
+                let needs_norm = bool_num_normalized
                     && r.iter()
-                        .any(|v| matches!(v, JsonValue::Bool(_) | JsonValue::UInt(_)))
-                {
-                    r.iter()
+                        .any(|v| matches!(v, JsonValue::Bool(_) | JsonValue::UInt(_)));
+                let is_new_raw = if needs_norm {
+                    let norm_keys: Vec<TypedGroupKey> = r
+                        .iter()
                         .enumerate()
                         .map(|(i, v)| {
                             to_tuple_group_key(
@@ -20677,12 +20693,19 @@ impl TupleSubquerySet {
                                 true,
                             )
                         })
-                        .collect()
+                        .collect();
+                    if non_null_set.insert(norm_keys.clone()) {
+                        bool_uint_only_norm_keys.insert(norm_keys);
+                    }
+                    non_null_raw_seen.insert(raw_keys)
+                } else if !bool_uint_only_norm_keys.is_empty()
+                    && bool_uint_only_norm_keys.remove(&raw_keys)
+                {
+                    true
                 } else {
-                    raw_keys.clone()
+                    non_null_set.insert(raw_keys)
                 };
-                non_null_set.insert(norm_keys);
-                if non_null_raw_seen.insert(raw_keys) {
+                if is_new_raw {
                     if non_null_col_types.len() < r.len() {
                         non_null_col_types.resize(r.len(), 0);
                     }
@@ -21415,6 +21438,7 @@ fn numeric_json_to_u64_ns(v: &JsonValue, already_ns: bool) -> Option<u64> {
 #[derive(Clone, Default)]
 pub(crate) struct ComparisonSources {
     bare_spans: bool,
+    derived_spans: bool,
     bare_custom: bool,
     span_names: Vec<String>,
     custom: Vec<(String, Arc<HashSet<String>>)>,
@@ -21443,21 +21467,52 @@ pub(crate) struct ComparisonSources {
 }
 
 impl ComparisonSources {
+    fn select_reads_spans(stmt: &SelectStmt) -> bool {
+        fn table_ref_reads_spans(tref: &TableRef) -> bool {
+            match tref {
+                TableRef::Spans => true,
+                TableRef::MaterializedView(n) if n.starts_with("__subq_spans_") => true,
+                TableRef::Subquery(sub) => ComparisonSources::select_reads_spans(sub),
+                _ => false,
+            }
+        }
+        table_ref_reads_spans(&stmt.from)
+            || stmt.joins.iter().any(|j| table_ref_reads_spans(&j.table))
+            || stmt
+                .set_ops
+                .iter()
+                .any(|(_, branch)| Self::select_reads_spans(branch))
+    }
+
     pub(crate) fn for_select(stmt: &SelectStmt) -> Self {
         let mut sources = Self::default();
         if matches!(stmt.from, TableRef::Spans) {
             sources.bare_spans = true;
             sources.span_names.push(
-                stmt.from_alias.as_deref().or(stmt.from_raw_name.as_deref())
-                    .unwrap_or("spans").to_owned(),
+                stmt.from_alias
+                    .as_deref()
+                    .or(stmt.from_raw_name.as_deref())
+                    .unwrap_or("spans")
+                    .to_owned(),
             );
+        } else if matches!(&stmt.from, TableRef::MaterializedView(n) if n.starts_with("__subq_spans_"))
+            || matches!(&stmt.from, TableRef::Subquery(sub) if Self::select_reads_spans(sub))
+        {
+            sources.derived_spans = true;
         }
         for join in &stmt.joins {
             if matches!(join.table, TableRef::Spans) {
                 sources.span_names.push(
-                    join.alias.as_deref().or(join.table_raw_name.as_deref())
-                        .unwrap_or("spans").to_owned(),
+                    join.alias
+                        .as_deref()
+                        .or(join.table_raw_name.as_deref())
+                        .unwrap_or("spans")
+                        .to_owned(),
                 );
+            } else if matches!(&join.table, TableRef::MaterializedView(n) if n.starts_with("__subq_spans_"))
+                || matches!(&join.table, TableRef::Subquery(sub) if Self::select_reads_spans(sub))
+            {
+                sources.derived_spans = true;
             }
         }
         sources
@@ -21721,7 +21776,7 @@ impl ComparisonSources {
 
     #[inline]
     fn reads_spans(&self) -> bool {
-        self.bare_spans || !self.span_names.is_empty()
+        self.bare_spans || self.derived_spans || !self.span_names.is_empty()
     }
 
     fn extra(&self, name: &str) -> bool {
@@ -31675,18 +31730,20 @@ fn enforce_dml_subquery_rbac_in_expr(
     enforce_dml_subquery_rbac_in_expr_with_ctes(db, expr, role_name, &HashSet::new())
 }
 
-/// Fold precomputed scalar/EXISTS subqueries and constant expressions in a `DELETE`
-/// `WHERE` predicate at apply level 3+, matching `SELECT` (e.g. `= (SELECT true)`,
-/// `= (1 = 1)`, and `= CAST(1 AS Bool)`). Levels 1 and 2 keep the unfolded v1.13.2 AST.
-fn fold_delete_where_at_level_3(where_clause: &mut Expr, ctx: &EvalContext) {
+/// Fold precomputed `ScalarSubquery` / `Exists` subqueries and constant expressions in a DML
+/// (`DELETE`, `UPDATE`, `ALTER TABLE ... DELETE/UPDATE`) expression at apply level 3+, matching
+/// `SELECT` (e.g. `= (SELECT true)`, `= (1 = 1)`, and `= CAST(1 AS Bool)`). `InSubquery` and
+/// `NotInSubquery` are intentionally NOT flattened to `InList` so `in_subquery_matches` keeps
+/// O(1) hash lookup, deterministic replica behavior, and exact `NumericInKeys`/temporal semantics.
+/// Levels 1 and 2 keep the unfolded v1.13.2 AST.
+fn fold_dml_expr_at_level_3(expr: &mut Expr, ctx: &EvalContext) {
     if !crate::cluster::apply_level::bool_number_compare_active() {
         return;
     }
     let mut changed = false;
-    substitute_precomputed_subqueries_in_expr(where_clause, ctx, &mut changed);
-    let taken = std::mem::replace(where_clause, Expr::Literal(Literal::Null));
-    *where_clause =
-        crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(taken));
+    substitute_precomputed_subqueries_in_expr_ex(expr, ctx, &mut changed, false);
+    let taken = std::mem::replace(expr, Expr::Literal(Literal::Null));
+    *expr = crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(taken));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -34592,6 +34649,15 @@ fn substitute_precomputed_subqueries_in_expr(
     ctx: &EvalContext,
     changed: &mut bool,
 ) {
+    substitute_precomputed_subqueries_in_expr_ex(expr, ctx, changed, true);
+}
+
+fn substitute_precomputed_subqueries_in_expr_ex(
+    expr: &mut Expr,
+    ctx: &EvalContext,
+    changed: &mut bool,
+    flatten_in_subqueries: bool,
+) {
     match expr {
         Expr::ScalarSubquery(sub) => {
             let key = format!("{sub:?}");
@@ -34617,7 +34683,10 @@ fn substitute_precomputed_subqueries_in_expr(
             }
         }
         Expr::InSubquery { expr: lhs, subquery } => {
-            substitute_precomputed_subqueries_in_expr(lhs, ctx, changed);
+            substitute_precomputed_subqueries_in_expr_ex(lhs, ctx, changed, flatten_in_subqueries);
+            if !flatten_in_subqueries {
+                return;
+            }
             let key = format!("{subquery:?}");
             let keep_subquery = ctx
                 .extras
@@ -34649,7 +34718,10 @@ fn substitute_precomputed_subqueries_in_expr(
             }
         }
         Expr::NotInSubquery { expr: lhs, subquery } => {
-            substitute_precomputed_subqueries_in_expr(lhs, ctx, changed);
+            substitute_precomputed_subqueries_in_expr_ex(lhs, ctx, changed, flatten_in_subqueries);
+            if !flatten_in_subqueries {
+                return;
+            }
             let key = format!("{subquery:?}");
             let keep_subquery = ctx
                 .extras
@@ -34681,8 +34753,8 @@ fn substitute_precomputed_subqueries_in_expr(
             }
         }
         Expr::Binary { left, right, .. } => {
-            substitute_precomputed_subqueries_in_expr(left, ctx, changed);
-            substitute_precomputed_subqueries_in_expr(right, ctx, changed);
+            substitute_precomputed_subqueries_in_expr_ex(left, ctx, changed, flatten_in_subqueries);
+            substitute_precomputed_subqueries_in_expr_ex(right, ctx, changed, flatten_in_subqueries);
         }
         Expr::Not(e)
         | Expr::UnaryNeg(e)
@@ -34692,18 +34764,18 @@ fn substitute_precomputed_subqueries_in_expr(
         | Expr::InList { expr: e, .. }
         | Expr::NotInList { expr: e, .. }
         | Expr::Lambda { body: e, .. } => {
-            substitute_precomputed_subqueries_in_expr(e, ctx, changed);
+            substitute_precomputed_subqueries_in_expr_ex(e, ctx, changed, flatten_in_subqueries);
         }
         Expr::Between {
             expr: e, low, high, ..
         } => {
-            substitute_precomputed_subqueries_in_expr(e, ctx, changed);
-            substitute_precomputed_subqueries_in_expr(low, ctx, changed);
-            substitute_precomputed_subqueries_in_expr(high, ctx, changed);
+            substitute_precomputed_subqueries_in_expr_ex(e, ctx, changed, flatten_in_subqueries);
+            substitute_precomputed_subqueries_in_expr_ex(low, ctx, changed, flatten_in_subqueries);
+            substitute_precomputed_subqueries_in_expr_ex(high, ctx, changed, flatten_in_subqueries);
         }
         Expr::Function { args, .. } => {
             for a in args {
-                substitute_precomputed_subqueries_in_expr(a, ctx, changed);
+                substitute_precomputed_subqueries_in_expr_ex(a, ctx, changed, flatten_in_subqueries);
             }
         }
         Expr::Case {
@@ -34712,14 +34784,14 @@ fn substitute_precomputed_subqueries_in_expr(
             else_expr,
         } => {
             if let Some(op) = operand {
-                substitute_precomputed_subqueries_in_expr(op, ctx, changed);
+                substitute_precomputed_subqueries_in_expr_ex(op, ctx, changed, flatten_in_subqueries);
             }
             for (c, v) in branches {
-                substitute_precomputed_subqueries_in_expr(c, ctx, changed);
-                substitute_precomputed_subqueries_in_expr(v, ctx, changed);
+                substitute_precomputed_subqueries_in_expr_ex(c, ctx, changed, flatten_in_subqueries);
+                substitute_precomputed_subqueries_in_expr_ex(v, ctx, changed, flatten_in_subqueries);
             }
             if let Some(e) = else_expr {
-                substitute_precomputed_subqueries_in_expr(e, ctx, changed);
+                substitute_precomputed_subqueries_in_expr_ex(e, ctx, changed, flatten_in_subqueries);
             }
         }
         Expr::Window {
@@ -34729,14 +34801,14 @@ fn substitute_precomputed_subqueries_in_expr(
             ..
         } => {
             for a in args {
-                substitute_precomputed_subqueries_in_expr(a, ctx, changed);
+                substitute_precomputed_subqueries_in_expr_ex(a, ctx, changed, flatten_in_subqueries);
             }
             for p in partition_by_exprs {
-                substitute_precomputed_subqueries_in_expr(p, ctx, changed);
+                substitute_precomputed_subqueries_in_expr_ex(p, ctx, changed, flatten_in_subqueries);
             }
             for ob in order_by {
                 if let Some(ref mut oe) = ob.expr {
-                    substitute_precomputed_subqueries_in_expr(oe, ctx, changed);
+                    substitute_precomputed_subqueries_in_expr_ex(oe, ctx, changed, flatten_in_subqueries);
                 }
             }
         }
@@ -42168,7 +42240,15 @@ fn execute_select_with_ctes_depth_inner(
             return Ok(Box::new(rn_res));
         }
         if matches!(stmt.from, TableRef::Subquery(_)) {
-            let synth_name = format!("__subq_d{depth}_{}", merged_ctes.len());
+            let derived_reads_spans = matches!(
+                &stmt.from,
+                TableRef::Subquery(sub) if ComparisonSources::select_reads_spans(sub)
+            );
+            let synth_name = if derived_reads_spans {
+                format!("__subq_spans_d{depth}_{}", merged_ctes.len())
+            } else {
+                format!("__subq_d{depth}_{}", merged_ctes.len())
+            };
             let prev_from = std::mem::replace(
                 &mut stmt.from,
                 TableRef::MaterializedView(synth_name.clone()),
@@ -48911,8 +48991,11 @@ fn execute_select_leaf_inner(
                     .iter()
                     .all(|j| matches!(j.kind, JoinKind::Inner | JoinKind::Left))
                     && let Some(ref l_alias) = stmt.from_alias
-                    && let Some(left_where) =
-                        extract_alias_only_where(stmt.where_clause.as_ref(), l_alias)
+                    && let Some(left_where) = extract_alias_only_where_ex(
+                        stmt.where_clause.as_ref(),
+                        l_alias,
+                        ctx.comparison_sources.reads_spans(),
+                    )
                 {
                     let (preds, _) = extract_custom_ct_predicates_with_aliases(
                         Some(&left_where),
@@ -51294,7 +51377,11 @@ fn execute_select_leaf_inner(
             if matches!(jc.kind, JoinKind::Inner)
                 && !has_later_right_or_full
                 && let Some(ref r_alias) = jc.alias
-                && let Some(pushed_w) = extract_alias_only_where(stmt.where_clause.as_ref(), r_alias)
+                && let Some(pushed_w) = extract_alias_only_where_ex(
+                    stmt.where_clause.as_ref(),
+                    r_alias,
+                    ctx.comparison_sources.reads_spans(),
+                )
             {
                 let (preds, all_pushed) =
                     extract_custom_ct_predicates(Some(&pushed_w), None, &r_schema);
@@ -51325,7 +51412,9 @@ fn execute_select_leaf_inner(
                 let mut right_only_conjs: Vec<Expr> = Vec::new();
                 let mut kept_on_conjs: Vec<Expr> = Vec::new();
                 for conj in split_and_conjuncts_vec(on_expr) {
-                    if expr_contains_subquery_or_volatile(&conj) {
+                    if expr_contains_subquery_or_volatile(&conj)
+                        || (ctx.comparison_sources.reads_spans() && expr_contains_bool_const(&conj))
+                    {
                         kept_on_conjs.push(conj);
                         continue;
                     }
@@ -51715,6 +51804,7 @@ fn execute_select_leaf_inner(
                 if !ctx.comparison_sources.span_names.is_empty() {
                     right_sources.span_names = ctx.comparison_sources.span_names.clone();
                 }
+                right_sources.derived_spans = ctx.comparison_sources.derived_spans;
                 if !ctx.comparison_sources.already_ns_scalar_subqueries.is_empty() {
                     right_sources.already_ns_scalar_subqueries =
                         ctx.comparison_sources.already_ns_scalar_subqueries.clone();
@@ -51866,7 +51956,11 @@ fn execute_select_leaf_inner(
         if matches!(jc.kind, JoinKind::Inner)
             && !has_later_right_or_full
             && let Some(ref r_alias) = jc.alias
-            && let Some(pushed) = extract_alias_only_where(stmt.where_clause.as_ref(), r_alias)
+            && let Some(pushed) = extract_alias_only_where_ex(
+                stmt.where_clause.as_ref(),
+                r_alias,
+                ctx.comparison_sources.reads_spans() && !matches!(jc.table, TableRef::Spans),
+            )
         {
             right_where_conjuncts.push(pushed);
         }
@@ -54382,14 +54476,14 @@ pub(crate) fn is_span_attr_num_vs_bool_lit(
     let is_num = |v: &JsonValue| {
         matches!(v, JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_))
     };
-    (is_num(lv)
-        && is_span_attr_operand(left, sources)
-        && matches!(rv, JsonValue::Bool(_))
-        && is_const_bool_lit_expr(right))
-        || (is_num(rv)
-            && is_span_attr_operand(right, sources)
-            && matches!(lv, JsonValue::Bool(_))
-            && is_const_bool_lit_expr(left))
+    (matches!(rv, JsonValue::Bool(_))
+        && is_num(lv)
+        && is_const_bool_lit_expr(right)
+        && is_span_attr_operand(left, sources))
+        || (matches!(lv, JsonValue::Bool(_))
+            && is_num(rv)
+            && is_const_bool_lit_expr(left)
+            && is_span_attr_operand(right, sources))
 }
 
 #[inline]
@@ -55155,12 +55249,22 @@ fn in_subquery_matches(
     }
     if crate::cluster::apply_level::bool_number_compare_active() {
         match value {
-            JsonValue::Bool(b) if set.contains(&TypedGroupKey::Int(i64::from(*b))) => {
+            JsonValue::Bool(b)
+                if !(ctx.comparison_sources.reads_spans() && is_const_bool_lit_expr(lhs))
+                    && (set.contains(&TypedGroupKey::Int(i64::from(*b)))
+                        || set.contains(&TypedGroupKey::UInt(u64::from(*b)))) =>
+            {
                 return true;
             }
             JsonValue::Int(i @ (0 | 1))
                 if !is_span_attr_operand(lhs, &ctx.comparison_sources)
                     && set.contains(&TypedGroupKey::Bool(*i != 0)) =>
+            {
+                return true;
+            }
+            JsonValue::UInt(u @ (0 | 1))
+                if !is_span_attr_operand(lhs, &ctx.comparison_sources)
+                    && set.contains(&TypedGroupKey::Bool(*u != 0)) =>
             {
                 return true;
             }
@@ -57900,15 +58004,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         _ => None,
                     })
                     .unwrap_or("=");
-                let lhs = args
-                    .get(1)
+                let lhs_expr = args.get(1);
+                let rhs_expr = args.get(2);
+                let lhs = lhs_expr
                     .map(|a| eval_expr(a, row, ctx))
                     .unwrap_or(JsonValue::Null);
-                let rhs = args
-                    .get(2)
+                let rhs = rhs_expr
                     .map(|a| eval_expr(a, row, ctx))
                     .unwrap_or(JsonValue::Null);
-                eval_quantified_comparison(&lhs, op_str, &rhs, is_all, ctx)
+                eval_quantified_comparison(&lhs, lhs_expr, op_str, &rhs, rhs_expr, is_all, ctx)
             }
             "GETSETTING"
                 if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active() =>
@@ -75175,6 +75279,41 @@ fn eval_agg_expr(
                     Some(inner) => eval_agg_expr(inner, group, projected, ctx, qctx),
                     None => Ok(JsonValue::Array(Vec::new())),
                 }
+            }
+            "NULLIF" => {
+                if args.len() < 2 {
+                    return Ok(JsonValue::Null);
+                }
+                let a = eval_agg_expr(&args[0], group, projected, ctx, qctx)?;
+                let b = eval_agg_expr(&args[1], group, projected, ctx, qctx)?;
+                Ok(if val_eq_sql(&a, &b, &args[0], &args[1], ctx) {
+                    JsonValue::Null
+                } else {
+                    a
+                })
+            }
+            "__QUANTIFIED_ANY__" | "__QUANTIFIED_ALL__" => {
+                let is_all = name.eq_ignore_ascii_case("__QUANTIFIED_ALL__");
+                let op_str = args
+                    .first()
+                    .and_then(|a| match a {
+                        Expr::Literal(Literal::Str(s)) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("=");
+                let lhs_expr = args.get(1);
+                let rhs_expr = args.get(2);
+                let lhs = match lhs_expr {
+                    Some(a) => eval_agg_expr(a, group, projected, ctx, qctx)?,
+                    None => JsonValue::Null,
+                };
+                let rhs = match rhs_expr {
+                    Some(a) => eval_agg_expr(a, group, projected, ctx, qctx)?,
+                    None => JsonValue::Null,
+                };
+                Ok(eval_quantified_comparison(
+                    &lhs, lhs_expr, op_str, &rhs, rhs_expr, is_all, ctx,
+                ))
             }
             _ => {
                 // If this scalar function contains no aggregates and every column it
@@ -121510,15 +121649,65 @@ fn strip_alias_prefix_expr(expr: &Expr, alias: &str) -> Expr {
     }
 }
 
-fn extract_alias_necessary_where_inner(expr: &Expr, alias: &str) -> Option<Expr> {
+fn expr_contains_bool_const(expr: &Expr) -> bool {
+    if is_const_bool_lit_expr(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Binary { left, right, .. } => {
+            expr_contains_bool_const(left) || expr_contains_bool_const(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::IsNull { expr: e, .. }
+        | Expr::Cast { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::Lambda { body: e, .. } => expr_contains_bool_const(e),
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            ..
+        } => {
+            expr_contains_bool_const(e)
+                || expr_contains_bool_const(low)
+                || expr_contains_bool_const(high)
+        }
+        Expr::InList { expr: e, list } | Expr::NotInList { expr: e, list } => {
+            expr_contains_bool_const(e) || list.iter().any(|l| matches!(l, Literal::Bool(_)))
+        }
+        Expr::InSubquery { expr: e, .. } | Expr::NotInSubquery { expr: e, .. } => {
+            expr_contains_bool_const(e)
+        }
+        Expr::Function { args, .. } => args.iter().any(expr_contains_bool_const),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_bool_const)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_contains_bool_const(c) || expr_contains_bool_const(v))
+                || else_expr.as_deref().is_some_and(expr_contains_bool_const)
+        }
+        _ => false,
+    }
+}
+
+fn extract_alias_necessary_where_inner(
+    expr: &Expr,
+    alias: &str,
+    skip_bool_const: bool,
+) -> Option<Expr> {
     match expr {
         Expr::Binary {
             left,
             op: BinOp::And,
             right,
         } => {
-            let l = extract_alias_necessary_where_inner(left, alias);
-            let r = extract_alias_necessary_where_inner(right, alias);
+            let l = extract_alias_necessary_where_inner(left, alias, skip_bool_const);
+            let r = extract_alias_necessary_where_inner(right, alias, skip_bool_const);
             match (l, r) {
                 (Some(a), Some(b)) => Some(Expr::Binary {
                     left: Box::new(a),
@@ -121536,8 +121725,8 @@ fn extract_alias_necessary_where_inner(expr: &Expr, alias: &str) -> Option<Expr>
         } => {
             // 3VL-sound disjunctive pushdown: `(A1 AND B1) OR (A2 AND B2) => (A1 OR A2)`.
             // Only emit when BOTH branches yield a necessary predicate on `alias`.
-            let l = extract_alias_necessary_where_inner(left, alias)?;
-            let r = extract_alias_necessary_where_inner(right, alias)?;
+            let l = extract_alias_necessary_where_inner(left, alias, skip_bool_const)?;
+            let r = extract_alias_necessary_where_inner(right, alias, skip_bool_const)?;
             Some(Expr::Binary {
                 left: Box::new(l),
                 op: BinOp::Or,
@@ -121545,7 +121734,9 @@ fn extract_alias_necessary_where_inner(expr: &Expr, alias: &str) -> Option<Expr>
             })
         }
         other => {
-            if expr_only_uses_alias(other, alias) {
+            if expr_only_uses_alias(other, alias)
+                && !(skip_bool_const && expr_contains_bool_const(other))
+            {
                 Some(strip_alias_prefix_expr(other, alias))
             } else {
                 None
@@ -121555,8 +121746,16 @@ fn extract_alias_necessary_where_inner(expr: &Expr, alias: &str) -> Option<Expr>
 }
 
 fn extract_alias_only_where(where_clause: Option<&Expr>, alias: &str) -> Option<Expr> {
+    extract_alias_only_where_ex(where_clause, alias, false)
+}
+
+fn extract_alias_only_where_ex(
+    where_clause: Option<&Expr>,
+    alias: &str,
+    skip_bool_const: bool,
+) -> Option<Expr> {
     let w = where_clause?;
-    extract_alias_necessary_where_inner(w, alias)
+    extract_alias_necessary_where_inner(w, alias, skip_bool_const)
 }
 
 fn collect_alias_referenced_cols(stmt: &SelectStmt, alias: &str) -> Option<Vec<String>> {
@@ -129462,8 +129661,12 @@ pub(crate) fn lookup_shuffle_source<'a>(
 pub(crate) fn eval_expr_bool_row_checked(
     expr: &Expr,
     row: &BTreeMap<String, JsonValue>,
+    sources: &ComparisonSources,
 ) -> Result<bool> {
-    let ctx = EvalContext::default();
+    let ctx = EvalContext {
+        comparison_sources: sources.clone(),
+        ..EvalContext::default()
+    };
     let hit = eval_bool(expr, row, &ctx);
     if let Some(err) = ctx.take_eval_error() {
         return Err(err);
@@ -129475,13 +129678,36 @@ pub(crate) fn eval_expr_bool_row_checked(
 /// `SELECT` alias projection, `DISTINCT`, `ORDER BY`, `LIMIT BY`, `OFFSET`, `LIMIT`) over
 /// pre-joined rows produced by the distributed hash-repartitioned shuffle join engine.
 pub(crate) fn finish_shuffled_select(
-    stmt: SelectStmt,
+    mut stmt: SelectStmt,
     default_cols: Vec<String>,
     mut source_rows: Vec<BTreeMap<String, JsonValue>>,
     start: Instant,
     qctx: Option<&QueryExecutionContext>,
 ) -> Result<QueryResult> {
     validate_select_functions(&stmt)?;
+    if let Some(w) = stmt.where_clause.take() {
+        let folded = crate::query::planner::fold_constant_expr(w);
+        if !matches!(folded, Expr::Literal(Literal::Bool(true))) {
+            stmt.where_clause = Some(folded);
+        }
+    }
+    if let Some(h) = stmt.having.take() {
+        let folded = crate::query::planner::fold_constant_expr(h);
+        if !matches!(folded, Expr::Literal(Literal::Bool(true))) {
+            stmt.having = Some(folded);
+        }
+    }
+    for p in &mut stmt.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            let taken = std::mem::replace(expr, Expr::Literal(Literal::Null));
+            *expr = crate::query::planner::fold_constant_expr(taken);
+        }
+    }
+    for ob in &mut stmt.order_by {
+        if let Some(oe) = ob.expr.take() {
+            ob.expr = Some(crate::query::planner::fold_constant_expr(oe));
+        }
+    }
     if let Some(frac) = stmt.sample {
         let f = frac.clamp(0.0, 1.0);
         if f < 1.0 {
@@ -129499,7 +129725,10 @@ pub(crate) fn finish_shuffled_select(
                 .collect();
         }
     }
-    let ctx = EvalContext::default();
+    let ctx = EvalContext {
+        comparison_sources: ComparisonSources::for_select(&stmt),
+        ..EvalContext::default()
+    };
     let plan = crate::query::planner::QueryPlan {
         table: table_ref_canonical_name(&stmt.from),
         hints: crate::query::planner::PushdownHints::default(),
@@ -129611,7 +129840,10 @@ pub fn execute_select_over_table_rows_with_ctx(
         }
     }
 
-    let ctx = EvalContext::default();
+    let ctx = EvalContext {
+        comparison_sources: ComparisonSources::for_select(&stmt),
+        ..EvalContext::default()
+    };
     for jc in &stmt.joins {
         let (r_cols, r_rows) = resolve_tref(&jc.table, jc.table_raw_name.as_deref(), &local_tables)?;
         let l_pad_cols = default_cols.clone();
@@ -129621,6 +129853,9 @@ pub fn execute_select_over_table_rows_with_ctx(
             }
         }
         let mut eff_jc = jc.clone();
+        if let Some(on_e) = eff_jc.on.take() {
+            eff_jc.on = Some(crate::query::planner::fold_constant_expr(on_e));
+        }
         if eff_jc.alias.is_none() {
             let rn = table_ref_canonical_name(&jc.table);
             if !rn.is_empty() && !rn.eq_ignore_ascii_case("__dual__") {
@@ -132775,8 +133010,10 @@ fn eval_server_meta_func(name: &str, ctx: &EvalContext) -> JsonValue {
 /// three-valued SQL NULL semantics.
 fn eval_quantified_comparison(
     lhs: &JsonValue,
+    lhs_expr: Option<&Expr>,
     op_str: &str,
     rhs: &JsonValue,
+    rhs_expr: Option<&Expr>,
     is_all: bool,
     ctx: &EvalContext,
 ) -> JsonValue {
@@ -132801,23 +133038,65 @@ fn eval_quantified_comparison(
     if elems.is_empty() {
         return JsonValue::Bool(is_all);
     }
+    let array_elem_exprs = match rhs_expr {
+        Some(Expr::Function { name, args }) if name.eq_ignore_ascii_case("ARRAY") => {
+            Some(args.as_slice())
+        }
+        _ => None,
+    };
+    let rhs_is_pure_const =
+        array_elem_exprs.is_none() && rhs_expr.is_some_and(expr_is_pure_vec_const);
+    let fallback_null = Expr::Literal(Literal::Null);
+    let bool_true_expr = Expr::Literal(Literal::Bool(true));
+    let bool_false_expr = Expr::Literal(Literal::Bool(false));
+    let lhs_e = lhs_expr.unwrap_or(&fallback_null);
+    let is_equality = matches!(op, BinOp::Eq | BinOp::Neq);
     let mut saw_null = false;
-    for elem in elems {
+    for (idx, elem) in elems.iter().enumerate() {
         let cmp = if matches!(lhs, JsonValue::Null) || matches!(elem, JsonValue::Null) {
             JsonValue::Null
         } else {
             match op {
                 BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    match compare_sql(
+                    let elem_e = if let Some(args) = array_elem_exprs {
+                        args.get(idx).unwrap_or(&fallback_null)
+                    } else if rhs_is_pure_const {
+                        match elem {
+                            JsonValue::Bool(true) => &bool_true_expr,
+                            JsonValue::Bool(false) => &bool_false_expr,
+                            _ => &fallback_null,
+                        }
+                    } else {
+                        rhs_expr.unwrap_or(&fallback_null)
+                    };
+                    let pred_cmp = if is_span_attr_num_vs_bool_lit(
                         lhs,
                         elem,
-                        false,
-                        OperandScale::Plain,
-                        OperandScale::Plain,
-                        None,
-                        ctx,
+                        lhs_e,
+                        elem_e,
+                        &ctx.comparison_sources,
                     ) {
-                        Some(ord) => JsonValue::Bool(match op {
+                        if !crate::cluster::apply_level::legacy_ieee_nan_comparisons_active()
+                            && (is_json_nan(lhs) || is_json_nan(elem))
+                        {
+                            Some(SqlPredCmp::Unordered)
+                        } else {
+                            Some(SqlPredCmp::Ordered(compare_json_total(lhs, elem)))
+                        }
+                    } else {
+                        compare_sql_pred(
+                            lhs,
+                            elem,
+                            false,
+                            OperandScale::Plain,
+                            OperandScale::Plain,
+                            is_equality.then_some((lhs_e, elem_e)),
+                            ctx,
+                        )
+                    };
+                    match pred_cmp {
+                        Some(SqlPredCmp::Unordered) => JsonValue::Bool(matches!(op, BinOp::Neq)),
+                        Some(SqlPredCmp::Ordered(ord)) => JsonValue::Bool(match op {
                             BinOp::Eq => ord == Ordering::Equal,
                             BinOp::Neq => ord != Ordering::Equal,
                             BinOp::Lt => ord == Ordering::Less,
@@ -153404,9 +153683,11 @@ mod tests {
                 let caller_tid = std::thread::current().id();
                 let saw_worker = AtomicBool::new(false);
                 let worker_ok = AtomicBool::new(true);
-                crate::query::morsel::run_scoped(32, |_| {
+                crate::query::morsel::run_scoped(64, |_| {
                     if std::thread::current().id() != caller_tid {
                         saw_worker.store(true, AtomicOrdering::Relaxed);
+                    } else if !saw_worker.load(AtomicOrdering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     let eq = compare_predicate_values(
                         &JsonValue::Bool(true),
@@ -153423,7 +153704,10 @@ mod tests {
                     worker_ok.load(AtomicOrdering::Relaxed),
                     "pool worker mismatch at level {level}"
                 );
-                let _ = saw_worker.load(AtomicOrdering::Relaxed);
+                assert!(
+                    saw_worker.load(AtomicOrdering::Relaxed),
+                    "morsel pool worker thread must execute at level {level}"
+                );
             });
         }
 
@@ -153456,6 +153740,270 @@ mod tests {
             db.query("SELECT count(*) FROM spans").unwrap().rows,
             vec![vec![JsonValue::Int(1)]],
             "span must survive DELETE ... = (SELECT true) and = (1 = 1) at all levels"
+        );
+
+        for (rhs_idx, (rhs_tag, rhs)) in [("sub", "(SELECT true)"), ("eq", "(1 = 1)")].into_iter().enumerate() {
+            for (level, expected_ids) in [(1u32, vec![1i64, 2]), (2u32, vec![1, 2]), (3u32, vec![2])] {
+                let tbl = format!("t_fold_{rhs_tag}_l{level}");
+                db.query(&format!(
+                    "CREATE TABLE {tbl} (id Int64, n Int64) ENGINE = MergeTree ORDER BY id"
+                ))
+                .unwrap();
+                db.query(&format!("INSERT INTO {tbl} VALUES (1, 1), (2, 0)"))
+                    .unwrap();
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    360 + (rhs_idx as u64) * 10 + level as u64,
+                    || {
+                        let _level = ApplyLevelScope::enter(level);
+                        db.query(&format!("DELETE FROM {tbl} WHERE n = {rhs}"))
+                            .unwrap();
+                    },
+                );
+                let surv: Vec<i64> = db
+                    .query(&format!("SELECT id FROM {tbl} ORDER BY id"))
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_i64().unwrap())
+                    .collect();
+                assert_eq!(
+                    surv, expected_ids,
+                    "custom table DELETE WHERE n = {rhs} at level {level}"
+                );
+            }
+        }
+
+        // 5. Small vs unflattened (`in_subquery_matches`) `true IN (SELECT <int>)` on spans:
+        // Constant boolean literal LHS stays non-coercing on spans across both paths, while
+        // `attributes->b IN (SELECT 1)` and non-spans `true IN (SELECT 1)` continue matching.
+        db.query("CREATE TABLE t_in_num (n Int64) ENGINE = MergeTree ORDER BY n")
+            .unwrap();
+        db.query("INSERT INTO t_in_num VALUES (1)").unwrap();
+        let otlp_bool = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"44444444444444444444444444444445","spanId":"0000000000000002","name":"sb","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{"key":"b","value":{"boolValue":true}}]}]}]}]}"#;
+        assert_eq!(db.ingest_otlp_json(otlp_bool).unwrap(), 1);
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans WHERE true IN (SELECT n FROM t_in_num)")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(0)]],
+            "small `true IN (SELECT n)` on spans must not coerce"
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans WHERE attributes->b IN (SELECT n FROM t_in_num)")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "small `attributes->b IN (SELECT n)` on spans must match"
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM t_in_num WHERE true IN (SELECT n FROM t_in_num)")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "small `true IN (SELECT n)` on custom table must match"
+        );
+
+        let mut int_set: HashSet<TypedGroupKey> = HashSet::new();
+        int_set.insert(TypedGroupKey::Int(1));
+        let mut spans_ctx = EvalContext::default();
+        spans_ctx.comparison_sources.bare_spans = true;
+        let custom_ctx = EvalContext::default();
+        let lit_true = Expr::Literal(Literal::Bool(true));
+        let not_false = Expr::Not(Box::new(Expr::Literal(Literal::Bool(false))));
+        let attr_b = Expr::JsonExtract {
+            column: "attributes".into(),
+            path: "b".into(),
+            source_column: Default::default(),
+        };
+        assert!(
+            !in_subquery_matches(&spans_ctx, "sub", &int_set, &lit_true, &JsonValue::Bool(true)),
+            "unflattened in_subquery_matches: `true IN (SELECT 1)` on spans must not coerce"
+        );
+        assert!(
+            !in_subquery_matches(&spans_ctx, "sub", &int_set, &not_false, &JsonValue::Bool(true)),
+            "unflattened in_subquery_matches: `(NOT false) IN (SELECT 1)` on spans must not coerce"
+        );
+        assert!(
+            in_subquery_matches(&spans_ctx, "sub", &int_set, &attr_b, &JsonValue::Bool(true)),
+            "unflattened in_subquery_matches: `attributes->b IN (SELECT 1)` on spans must match"
+        );
+        assert!(
+            in_subquery_matches(&custom_ctx, "sub", &int_set, &lit_true, &JsonValue::Bool(true)),
+            "unflattened in_subquery_matches: `true IN (SELECT 1)` on custom table must match"
+        );
+
+        // Also exercise the SQL unflattened path via DELETE (where `keep_in_subquery` / DML
+        // evaluates `in_subquery_matches` without flattening to `InList`).
+        assert_eq!(
+            db.query("DELETE FROM spans WHERE true IN (SELECT n FROM t_in_num)")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("DELETE".into()), JsonValue::Int(0)]],
+            "DELETE FROM spans WHERE true IN (SELECT n) must delete 0 rows"
+        );
+
+        // 6. Narrow DML fold keeps `IN (SELECT ...)` and `NOT IN (SELECT ...)` unflattened across
+        // custom tables, relational tables, and `ALTER TABLE ... DELETE`, preserving exact
+        // `NumericInKeys` matching (with `'500.0'` + `'other'`, reverse `'abc'` + `'500'` vs `500`),
+        // `DateTime64(3)` vs `DateTime` `IN`/`NOT IN`, and deterministic L1/L2/L3 replay across
+        // both insertion orders. Also verifies `UPDATE` / `ALTER ... UPDATE` narrow fold at level 3.
+        db.query("CREATE TABLE dml_choices_a (key String) ENGINE = MergeTree ORDER BY key")
+            .unwrap();
+        db.query("INSERT INTO dml_choices_a VALUES ('500.0'), ('other'), ('zzz')")
+            .unwrap();
+        db.query("CREATE TABLE dml_choices_b (key String) ENGINE = MergeTree ORDER BY key")
+            .unwrap();
+        db.query("INSERT INTO dml_choices_b VALUES ('other'), ('aaa'), ('500.0')")
+            .unwrap();
+        db.query("CREATE TABLE dml_nums (n Int64) ENGINE = MergeTree ORDER BY n")
+            .unwrap();
+        db.query("INSERT INTO dml_nums VALUES (500)").unwrap();
+
+        for use_alter in [false, true] {
+            let tbl = if use_alter { "ev_ct_alter" } else { "ev_ct_del" };
+            db.query(&format!(
+                "CREATE TABLE {tbl} (id Int64, amount Int64, label String) ENGINE = MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES (1, 500, 'abc'), (2, 7, '500'), (3, 9, 'abc')"
+            ))
+            .unwrap();
+            let q1 = if use_alter {
+                format!("ALTER TABLE {tbl} DELETE WHERE amount IN (SELECT key FROM dml_choices_a)")
+            } else {
+                format!("DELETE FROM {tbl} WHERE amount IN (SELECT key FROM dml_choices_a)")
+            };
+            db.query(&q1).unwrap();
+            let q2 = if use_alter {
+                format!("ALTER TABLE {tbl} DELETE WHERE label IN (SELECT n FROM dml_nums)")
+            } else {
+                format!("DELETE FROM {tbl} WHERE label IN (SELECT n FROM dml_nums)")
+            };
+            db.query(&q2).unwrap();
+            assert_eq!(
+                db.query(&format!("SELECT id FROM {tbl} ORDER BY id")).unwrap().rows,
+                vec![vec![JsonValue::Int(3)]],
+                "{tbl}: numeric-text & reverse DELETE IN (SELECT ...) must keep only row 3"
+            );
+        }
+
+        for use_alter in [false, true] {
+            let tbl = if use_alter { "ev_rel_alter" } else { "ev_rel_del" };
+            db.query(&format!(
+                "CREATE TABLE {tbl} (id INT PRIMARY KEY, amount INT, label TEXT)"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES (1, 500, 'abc'), (2, 7, '500'), (3, 9, 'abc')"
+            ))
+            .unwrap();
+            let q1 = if use_alter {
+                format!("ALTER TABLE {tbl} DELETE WHERE amount IN (SELECT key FROM dml_choices_b)")
+            } else {
+                format!("DELETE FROM {tbl} WHERE amount IN (SELECT key FROM dml_choices_b)")
+            };
+            db.query(&q1).unwrap();
+            let q2 = if use_alter {
+                format!("ALTER TABLE {tbl} DELETE WHERE label IN (SELECT n FROM dml_nums)")
+            } else {
+                format!("DELETE FROM {tbl} WHERE label IN (SELECT n FROM dml_nums)")
+            };
+            db.query(&q2).unwrap();
+            assert_eq!(
+                db.query(&format!("SELECT id FROM {tbl} ORDER BY id")).unwrap().rows,
+                vec![vec![JsonValue::Int(3)]],
+                "{tbl}: relational numeric-text & reverse DELETE IN (SELECT ...) must keep only row 3"
+            );
+        }
+
+        let mut entry_seq = 500u64;
+        for level in [1u32, 2u32, 3u32] {
+            for choices_tbl in ["dml_choices_a", "dml_choices_b"] {
+                for rep in 0..3 {
+                    entry_seq += 1;
+                    let tbl = format!("ev_rep_l{level}_{choices_tbl}_{rep}");
+                    db.query(&format!(
+                        "CREATE TABLE {tbl} (id Int64, amount Int64) ENGINE = MergeTree ORDER BY id"
+                    ))
+                    .unwrap();
+                    db.query(&format!("INSERT INTO {tbl} VALUES (1, 500)")).unwrap();
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, entry_seq, || {
+                        let _level = ApplyLevelScope::enter(level);
+                        db.query(&format!(
+                            "DELETE FROM {tbl} WHERE amount IN (SELECT key FROM {choices_tbl})"
+                        ))
+                        .unwrap();
+                    });
+                    let rem = db.query(&format!("SELECT count(*) FROM {tbl}")).unwrap().rows;
+                    // LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX = 2: level 1 keeps legacy
+                    // dynamic-only index (row survives), while levels 2 & 3 match deterministically.
+                    let expected_rem = if level < 2 { 1 } else { 0 };
+                    assert_eq!(
+                        rem,
+                        vec![vec![JsonValue::Int(expected_rem)]],
+                        "level {level} {choices_tbl} rep {rep}: deterministic DELETE IN (SELECT ...) count"
+                    );
+                }
+            }
+        }
+
+        // DateTime64(3) vs DateTime `NOT IN (SELECT ...)` and `IN (SELECT ...)` in DELETE.
+        db.query("CREATE TABLE keep_dt (ts DateTime) ENGINE = MergeTree ORDER BY ts")
+            .unwrap();
+        db.query("INSERT INTO keep_dt VALUES ('2026-04-27 00:00:00')").unwrap();
+        db.query(
+            "CREATE TABLE ev_dt (id Int64, ts DateTime64(3, 'UTC')) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO ev_dt VALUES (1, '2026-04-27 00:00:00.000'), (2, '2026-04-28 00:00:00.000')",
+        )
+        .unwrap();
+        db.query("DELETE FROM ev_dt WHERE id = 1 AND ts NOT IN (SELECT ts FROM keep_dt)")
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM ev_dt ORDER BY id").unwrap().rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]],
+            "DateTime64(3) NOT IN (SELECT DateTime) must keep matching row 1"
+        );
+        db.query("DELETE FROM ev_dt WHERE ts IN (SELECT ts FROM keep_dt)")
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM ev_dt ORDER BY id").unwrap().rows,
+            vec![vec![JsonValue::Int(2)]],
+            "DateTime64(3) IN (SELECT DateTime) must delete matching row 1"
+        );
+
+        // Narrow fold on UPDATE and ALTER TABLE ... UPDATE at level 3.
+        db.query(
+            "CREATE TABLE upd_attr (id Int64, n Int64, x Int64, attributes String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(r#"INSERT INTO upd_attr VALUES (1, 1, 0, '{"n":1}')"#).unwrap();
+        db.query("UPDATE upd_attr SET x = 1 WHERE attributes->'n' = (SELECT true)")
+            .unwrap();
+        db.query("ALTER TABLE upd_attr UPDATE x = 2 WHERE attributes->'n' = (1 = 1)")
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT x FROM upd_attr").unwrap().rows,
+            vec![vec![JsonValue::Int(0)]],
+            "UPDATE / ALTER UPDATE attributes->'n' = (SELECT true) / (1 = 1) must update 0 rows"
+        );
+        db.query("UPDATE upd_attr SET x = 5 WHERE n = (SELECT true)")
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT x FROM upd_attr").unwrap().rows,
+            vec![vec![JsonValue::Int(5)]],
+            "UPDATE plain numeric column n = (SELECT true) must update at level 3"
+        );
+        db.query("ALTER TABLE upd_attr UPDATE x = 7 WHERE n = (1 = 1)")
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT x FROM upd_attr").unwrap().rows,
+            vec![vec![JsonValue::Int(7)]],
+            "ALTER UPDATE plain numeric column n = (1 = 1) must update at level 3"
         );
 
         drop(db);
@@ -153548,10 +154096,17 @@ mod tests {
                 // - `HAVING attributes->'n' BETWEEN 5 AND 9`: `rewrite_agg_expr` does not
                 //   rewrite `Between`, so it falls back to in-memory `execute_aggregation` where
                 //   `outside_attribute_range` sees `JsonExtract` and returns `[[7, 1]]` at levels 1, 2, 3.
-                let b_fast = db_fast.query(q_b_fast);
-                assert!(
-                    b_fast.is_err(),
-                    "level {level} fast path HAVING b > 0 with text value must error as in v1.13.2, got {b_fast:?}"
+                let assert_22p02 = |res: Result<QueryResult>, label: &str| {
+                    let err = res.expect_err(&format!("{label}: must fail with SQLSTATE 22P02"));
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains("22P02"),
+                        "{label}: expected 22P02 in error text, got: {msg}"
+                    );
+                };
+                assert_22p02(
+                    db_fast.query(q_b_fast),
+                    &format!("level {level} fast path HAVING b > 0 with text value"),
                 );
                 let n_fast = db_fast.query(q_n_fast).unwrap().rows;
                 assert_eq!(
@@ -153561,25 +154116,21 @@ mod tests {
                 );
 
                 // Tiny spill limit (both fast-path spill and general row spill) — v1.13.2 raises 22P02:
-                let b_spill_fast = db_spill.query(q_b_fast);
-                assert!(
-                    b_spill_fast.is_err(),
-                    "level {level} spill fast HAVING b > 0 with text value must error as in v1.13.2, got {b_spill_fast:?}"
+                assert_22p02(
+                    db_spill.query(q_b_fast),
+                    &format!("level {level} spill fast HAVING b > 0 with text value"),
                 );
-                let b_spill_rows = db_spill.query(q_b_rows);
-                assert!(
-                    b_spill_rows.is_err(),
-                    "level {level} spill rows HAVING b > 0 with text value must error as in v1.13.2, got {b_spill_rows:?}"
+                assert_22p02(
+                    db_spill.query(q_b_rows),
+                    &format!("level {level} spill rows HAVING b > 0 with text value"),
                 );
-                let n_spill_fast = db_spill.query(q_n_fast);
-                assert!(
-                    n_spill_fast.is_err(),
-                    "level {level} spill fast HAVING n BETWEEN 5 AND 9 with text value must error as in v1.13.2, got {n_spill_fast:?}"
+                assert_22p02(
+                    db_spill.query(q_n_fast),
+                    &format!("level {level} spill fast HAVING n BETWEEN 5 AND 9 with text value"),
                 );
-                let n_spill_rows = db_spill.query(q_n_rows);
-                assert!(
-                    n_spill_rows.is_err(),
-                    "level {level} spill rows HAVING n BETWEEN 5 AND 9 with text value must error as in v1.13.2, got {n_spill_rows:?}"
+                assert_22p02(
+                    db_spill.query(q_n_rows),
+                    &format!("level {level} spill rows HAVING n BETWEEN 5 AND 9 with text value"),
                 );
             });
         }

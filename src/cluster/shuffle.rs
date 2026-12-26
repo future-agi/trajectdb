@@ -43,9 +43,9 @@ use crate::model::ids::TraceId;
 use crate::query::ast::{BinOp, Expr, JoinClause, JoinKind, SelectItem, SelectStmt, TableRef};
 use crate::query::cbo::BloomJoinFilter;
 use crate::query::executor::{
-    eval_expr_bool_row_checked, execute_select_over_table_rows_with_ctx, finish_shuffled_select,
-    table_ref_canonical_name, QueryExecutionContext, QueryResult, ShuffleTableData,
-    ShuffleTableMap,
+    ComparisonSources, eval_expr_bool_row_checked, execute_select_over_table_rows_with_ctx,
+    finish_shuffled_select, table_ref_canonical_name, QueryExecutionContext, QueryResult,
+    ShuffleTableData, ShuffleTableMap,
 };
 use crate::query::spill::{
     blake3_join_partition, canonicalize_join_key, encode_join_key_bytes, AggInput, AggKind,
@@ -2975,6 +2975,7 @@ fn execute_repartitioned_rowmap_join(
     cfg: &ShuffleJoinConfig,
     qctx: Option<&QueryExecutionContext>,
     pad: &ShuffleJoinNullPad<'_>,
+    sources: &ComparisonSources,
 ) -> RowMapJoinResult {
     let mut mem = ShuffleJoinMemTracker::new(qctx);
     mem.check()?;
@@ -3207,7 +3208,7 @@ fn execute_repartitioned_rowmap_join(
                                 &left_cols, lv, None, &right_cols, rv, r_alias,
                             );
                             for p in &residuals {
-                                match eval_expr_bool_row_checked(p, &merged) {
+                                match eval_expr_bool_row_checked(p, &merged, sources) {
                                     Ok(true) => {}
                                     Ok(false) => return false,
                                     Err(e) => {
@@ -3393,7 +3394,7 @@ fn execute_repartitioned_rowmap_join(
                             let merged = merge_rowmaps_with_right_alias(lrow, &rp[ri].1, r_alias);
                             let mut passed = true;
                             for p in residuals_ref {
-                                match eval_expr_bool_row_checked(p, &merged) {
+                                match eval_expr_bool_row_checked(p, &merged, sources) {
                                     Ok(true) => {}
                                     Ok(false) => {
                                         passed = false;
@@ -3549,7 +3550,7 @@ fn execute_repartitioned_rowmap_join(
             }
             let merged = merge_rowmaps_with_right_alias(l, r, r_alias);
             let ok = match &jc.on {
-                Some(cond) => eval_expr_bool_row_checked(cond, &merged)
+                Some(cond) => eval_expr_bool_row_checked(cond, &merged, sources)
                     .map_err(|e| (e.http_status(), e.to_string()))?,
                 None => true,
             };
@@ -3717,13 +3718,24 @@ pub fn execute_multiway_shuffle_select(
             }
             eff_jc.on = pred;
         }
+        if let Some(on_e) = eff_jc.on.take() {
+            eff_jc.on = Some(crate::query::planner::fold_constant_expr(on_e));
+        }
         let pad = ShuffleJoinNullPad {
             left_cols: &l_pad_cols,
             left_alias: left_alias.as_deref(),
             right_cols: &r_cols,
         };
-        let (joined, _metrics) =
-            execute_repartitioned_rowmap_join(source_rows, r_rows, &eff_jc, join_cfg, qctx, &pad)?;
+        let sources = ComparisonSources::for_select(sel);
+        let (joined, _metrics) = execute_repartitioned_rowmap_join(
+            source_rows,
+            r_rows,
+            &eff_jc,
+            join_cfg,
+            qctx,
+            &pad,
+            &sources,
+        )?;
         source_rows = joined;
     }
 

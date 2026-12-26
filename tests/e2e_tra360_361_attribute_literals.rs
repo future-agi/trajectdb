@@ -267,12 +267,21 @@ fn bool_attr_number() {
             )
             .unwrap()
             .rows,
-            vec![vec![Int(1)]],
-            "{phase}: derived table with new column name compares Bool as 1/0"
+            vec![vec![Int(0)]],
+            "{phase}: derived table over spans with LIMIT keeps non-coercing comparison"
+        );
+        assert_eq!(
+            db.query(
+                "SELECT count(*) FROM (SELECT attributes->'n' AS v FROM spans) d WHERE v = true"
+            )
+            .unwrap()
+            .rows,
+            vec![vec![Int(0)]],
+            "{phase}: plain derived table over spans keeps non-coercing comparison"
         );
     }
 
-    // 2. Transparent materialized view rewrite path (`mv_rewrite.rs::json_eq_loose_for_key`).
+    // 2. Transparent materialized view rewrite path (`mv_rewrite.rs::json_eq_loose`).
     db.query(
         "CREATE MATERIALIZED VIEW mv_bool_attr POPULATE AS \
          SELECT attributes->'b' AS b, attributes->'n' AS n, count(*) AS cnt \
@@ -654,7 +663,7 @@ fn spans_bool_literal_order_by_alias_and_two_shard_parity() {
     use trajectdb::cluster::coordinator::{
         parse_shard_spec, spawn_coordinator_with_config, CoordinatorConfig,
     };
-    use trajectdb::codec::json::JsonValue::Bool;
+    use trajectdb::codec::json::JsonValue::{Bool, Null};
     use trajectdb::server::http::spawn_server;
 
     // 1. `ORDER BY v = true DESC, v LIMIT 1` with n = 1 and n = 0 must return group 0
@@ -712,9 +721,29 @@ fn spans_bool_literal_order_by_alias_and_two_shard_parity() {
     let dir_s1 = Store::new();
     let db_s0 = dir_s0.open();
     let db_s1 = dir_s1.open();
-    ingest(&db_s0, 1, r#"{"key":"n","value":{"intValue":"1"}}"#);
-    ingest(&db_s1, 2, r#"{"key":"n","value":{"intValue":"1"}}"#);
-    ingest(&db_s1, 3, r#"{"key":"n","value":{"intValue":"0"}}"#);
+    ingest(
+        &db_s0,
+        1,
+        r#"{"key":"n","value":{"intValue":"1"}},{"key":"b","value":{"boolValue":true}},{"key":"gen_ai.usage.input_tokens","value":{"intValue":"1"}}"#,
+    );
+    ingest(
+        &db_s1,
+        2,
+        r#"{"key":"n","value":{"intValue":"1"}},{"key":"b","value":{"boolValue":true}}"#,
+    );
+    ingest(
+        &db_s1,
+        3,
+        r#"{"key":"n","value":{"intValue":"0"}},{"key":"b","value":{"boolValue":false}}"#,
+    );
+    for (db_shard, row_sql) in [(&db_s0, "(1, 1)"), (&db_s1, "(2, 0)")] {
+        db_shard
+            .query("CREATE TABLE ct_nullif (id Int64, n Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db_shard
+            .query(&format!("INSERT INTO ct_nullif VALUES {row_sql}"))
+            .unwrap();
+    }
     let srv0 = spawn_server(db_s0.clone(), "127.0.0.1:0", 2).unwrap();
     let srv1 = spawn_server(db_s1.clone(), "127.0.0.1:0", 2).unwrap();
     let spec = format!("0=http://{},1=http://{}", srv0.addr, srv1.addr);
@@ -726,7 +755,24 @@ fn spans_bool_literal_order_by_alias_and_two_shard_parity() {
                        FROM spans GROUP BY attributes->'n' ORDER BY v";
     let q_with_having = "SELECT attributes->'n' AS v, if(v = true, count(*), 0) AS x \
                          FROM spans GROUP BY attributes->'n' HAVING count(*) > 0 ORDER BY v";
+    let q_nullif_no_having = "SELECT attributes->'n' AS v, NULLIF(v, true) AS x \
+                              FROM spans GROUP BY attributes->'n' ORDER BY v";
+    let q_nullif_with_having = "SELECT attributes->'n' AS v, NULLIF(v, true) AS x \
+                                FROM spans GROUP BY attributes->'n' HAVING count(*) > 0 ORDER BY v";
+    let q_nullif_bool = "SELECT attributes->'b' AS b, NULLIF(b, 1) AS x \
+                         FROM spans GROUP BY attributes->'b' ORDER BY b";
+    let q_ct_nullif = "SELECT id, NULLIF(max(n), true) AS x, NULLIF(1, true) AS c \
+                       FROM ct_nullif GROUP BY id ORDER BY id";
     let expected_if = vec![vec![Int(0), Int(0)], vec![Int(1), Int(0)]];
+    let expected_nullif = vec![vec![Int(0), Int(0)], vec![Int(1), Int(1)]];
+    let expected_nullif_bool = vec![
+        vec![Bool(false), Bool(false)],
+        vec![Bool(true), Null],
+    ];
+    let expected_ct_nullif = vec![
+        vec![Int(1), Null, Null],
+        vec![Int(2), Int(0), Null],
+    ];
     for phase in ["hot", "cold"] {
         if phase == "cold" {
             db_s0.flush().unwrap();
@@ -737,6 +783,139 @@ fn spans_bool_literal_order_by_alias_and_two_shard_parity() {
         assert_eq!(no_hav, expected_if, "{phase}: without HAVING");
         assert_eq!(with_hav, expected_if, "{phase}: with HAVING");
         assert_eq!(no_hav, with_hav, "{phase}: with vs without HAVING must match");
+
+        // Single-node AND 2-shard NULLIF(v, true) on spans must keep v non-NULL (v1.13.2 rule),
+        // while NULLIF(b, 1) on spans and NULLIF(max(n), true) / NULLIF(1, true) on custom tables
+        // compare Bool as 1/0.
+        assert_eq!(
+            db_s1.query(q_nullif_no_having).unwrap().rows,
+            expected_nullif,
+            "{phase}: single-node NULLIF(v, true) without HAVING"
+        );
+        assert_eq!(
+            db_s1.query(q_nullif_with_having).unwrap().rows,
+            expected_nullif,
+            "{phase}: single-node NULLIF(v, true) with HAVING"
+        );
+        assert_eq!(
+            http_coord_query(&coord_addr, q_nullif_no_having),
+            expected_nullif,
+            "{phase}: 2-shard NULLIF(v, true) without HAVING"
+        );
+        assert_eq!(
+            http_coord_query(&coord_addr, q_nullif_with_having),
+            expected_nullif,
+            "{phase}: 2-shard NULLIF(v, true) with HAVING"
+        );
+        assert_eq!(
+            db_s1.query(q_nullif_bool).unwrap().rows,
+            expected_nullif_bool,
+            "{phase}: single-node NULLIF(b, 1) on spans"
+        );
+        assert_eq!(
+            http_coord_query(&coord_addr, q_nullif_bool),
+            expected_nullif_bool,
+            "{phase}: 2-shard NULLIF(b, 1) on spans"
+        );
+        assert_eq!(
+            db_s0.query(q_ct_nullif).unwrap().rows,
+            vec![vec![Int(1), Null, Null]],
+            "{phase}: single-node custom table NULLIF(max(n), true) and NULLIF(1, true)"
+        );
+        assert_eq!(
+            http_coord_query(&coord_addr, q_ct_nullif),
+            expected_ct_nullif,
+            "{phase}: 2-shard custom table NULLIF(max(n), true) and NULLIF(1, true)"
+        );
+        assert_eq!(
+            http_coord_query(
+                &coord_addr,
+                "SELECT name, NULLIF(max(input_tokens), true) AS x FROM spans GROUP BY name",
+            ),
+            vec![vec![Str("step".into()), Int(1)]],
+            "{phase}: 2-shard coordinator NULLIF(max(input_tokens), true) on spans"
+        );
+
+        // Folded constants in HAVING and SELECT on 2 shards (`v = (1 = 1)`).
+        let q_hav_const = "SELECT attributes->'n' AS v, count(*) FROM spans \
+                           GROUP BY attributes->'n' HAVING v = (1 = 1)";
+        assert!(
+            db_s1.query(q_hav_const).unwrap().rows.is_empty(),
+            "{phase}: single-node HAVING v = (1 = 1) on spans"
+        );
+        assert!(
+            http_coord_query(&coord_addr, q_hav_const).is_empty(),
+            "{phase}: 2-shard HAVING v = (1 = 1) on spans"
+        );
+        let q_sel_const = "SELECT attributes->'n' AS v, if(v = (1 = 1), count(*), 0) AS x \
+                           FROM spans GROUP BY attributes->'n' ORDER BY v";
+        assert_eq!(
+            http_coord_query(&coord_addr, q_sel_const),
+            expected_if,
+            "{phase}: 2-shard SELECT if(v = (1 = 1), count(*), 0)"
+        );
+
+        // Derived tables over spans give 0 everywhere (with and without LIMIT) on 2 shards.
+        assert_eq!(
+            http_coord_query(
+                &coord_addr,
+                "SELECT count(*) FROM (SELECT attributes->'n' AS v FROM spans) d WHERE v = true",
+            ),
+            vec![vec![Int(0)]],
+            "{phase}: 2-shard plain derived table over spans keeps non-coercing comparison"
+        );
+        assert_eq!(
+            http_coord_query(
+                &coord_addr,
+                "SELECT count(*) FROM (SELECT attributes->'n' AS v FROM spans LIMIT 10) d WHERE v = true",
+            ),
+            vec![vec![Int(0)]],
+            "{phase}: 2-shard LIMIT derived table over spans keeps non-coercing comparison"
+        );
+
+        // Two-shard JOINs reading spans (WHERE, ON, HAVING, ORDER BY).
+        assert_eq!(
+            http_coord_query(
+                &coord_addr,
+                "SELECT count(*) FROM spans s INNER JOIN ct_nullif c ON s.name = 'step' WHERE c.n = true",
+            ),
+            vec![vec![Int(0)]],
+            "{phase}: 2-shard JOIN reading spans WHERE c.n = true"
+        );
+        assert_eq!(
+            http_coord_query(
+                &coord_addr,
+                "SELECT count(*) FROM spans s INNER JOIN ct_nullif c ON s.name = 'step' WHERE c.n != true",
+            ),
+            vec![vec![Int(6)]],
+            "{phase}: 2-shard JOIN reading spans WHERE c.n != true"
+        );
+        assert_eq!(
+            http_coord_query(
+                &coord_addr,
+                "SELECT count(*) FROM spans s INNER JOIN ct_nullif c ON s.name = 'step' AND c.n = true",
+            ),
+            vec![vec![Int(0)]],
+            "{phase}: 2-shard JOIN reading spans ON c.n = true"
+        );
+        assert!(
+            http_coord_query(
+                &coord_addr,
+                "SELECT c.id, max(c.n) FROM spans s INNER JOIN ct_nullif c ON s.name = 'step' \
+                 GROUP BY c.id HAVING max(c.n) = true",
+            )
+            .is_empty(),
+            "{phase}: 2-shard JOIN reading spans HAVING max(c.n) = true"
+        );
+        assert_eq!(
+            http_coord_query(
+                &coord_addr,
+                "SELECT c.n FROM spans s INNER JOIN ct_nullif c ON s.name = 'step' \
+                 GROUP BY c.n ORDER BY c.n = true DESC, c.n LIMIT 1",
+            ),
+            vec![vec![Int(0)]],
+            "{phase}: 2-shard JOIN reading spans ORDER BY c.n = true DESC, c.n LIMIT 1"
+        );
     }
     coord.stop();
     srv0.stop();
@@ -790,6 +969,91 @@ fn spans_bool_literal_order_by_alias_and_two_shard_parity() {
                 .rows,
             vec![vec![Int(1)]],
             "{phase}: standalone custom table compares number with true as 1"
+        );
+        assert_eq!(
+            db_join
+                .query("SELECT count(*) FROM spans s INNER JOIN ct_flags c ON s.name = c.name WHERE c.n != true")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: JOIN reading spans WHERE c.n != true must keep row"
+        );
+        assert_eq!(
+            db_join
+                .query("SELECT count(*) FROM ct_flags c INNER JOIN spans s ON c.name = s.name WHERE c.n != true")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: custom table LEFT joined to spans WHERE c.n != true must keep row"
+        );
+
+        // Quantified `= ANY(ARRAY[true])` / `!= ALL(ARRAY[true])` and `NULLIF(max(input_tokens), true)`
+        assert_eq!(
+            db_join
+                .query("SELECT count(*) FROM spans WHERE input_tokens = ANY(ARRAY[true])")
+                .unwrap()
+                .rows,
+            vec![vec![Int(0)]],
+            "{phase}: spans input_tokens = ANY(ARRAY[true])"
+        );
+        assert_eq!(
+            db_join
+                .query("SELECT count(*) FROM spans WHERE input_tokens != ALL(ARRAY[true])")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: spans input_tokens != ALL(ARRAY[true])"
+        );
+        assert_eq!(
+            db_join
+                .query("SELECT count(*) FROM ct_flags WHERE n = ANY(ARRAY[true])")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: custom table n = ANY(ARRAY[true])"
+        );
+        assert_eq!(
+            db_join
+                .query("SELECT count(*) FROM ct_flags WHERE n = ALL(ARRAY[true])")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: custom table n = ALL(ARRAY[true])"
+        );
+        assert_eq!(
+            db_join
+                .query("SELECT name, NULLIF(max(input_tokens), true) FROM spans GROUP BY name")
+                .unwrap()
+                .rows,
+            vec![vec![Str("step".into()), Int(1)]],
+            "{phase}: single-node NULLIF(max(input_tokens), true) on spans"
+        );
+    }
+
+    // Filter pushed to right side of a JOIN (`spans JOIN scores WHERE c.value_num != true`)
+    // must NOT drop the score row when the outer statement reads spans.
+    db_join
+        .query("INSERT INTO scores (trace_id, span_id, name, value_num) VALUES ('33333333333333333333333333333333', '0000000000000001', 'quality', 1.0)")
+        .unwrap();
+    for phase in ["hot", "cold"] {
+        if phase == "cold" {
+            db_join.flush().unwrap();
+        }
+        assert_eq!(
+            db_join
+                .query("SELECT count(*) FROM spans s INNER JOIN scores c ON s.span_id = c.span_id WHERE c.value_num != true")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: spans JOIN scores WHERE c.value_num != true must keep row"
+        );
+        assert_eq!(
+            db_join
+                .query("SELECT count(*) FROM spans s INNER JOIN scores c ON s.span_id = c.span_id WHERE c.value_num = true")
+                .unwrap()
+                .rows,
+            vec![vec![Int(0)]],
+            "{phase}: spans JOIN scores WHERE c.value_num = true must match 0 rows"
         );
     }
 }

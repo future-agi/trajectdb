@@ -9354,6 +9354,18 @@ mod tests {
             [None, None, None],
             "level 2: Float64 = true"
         );
+        assert_eq!(
+            eval_leaf_predicate_on_arrow_array_3vl(
+                &ExternalPredicate::eq("d", JsonValue::Bool(true)),
+                &decimals,
+                &mut bytes,
+                1024,
+                crate::cluster::apply_level::legacy_lake_reader_active(),
+            )
+            .unwrap(),
+            [None, None, None],
+            "level 2: Decimal128 = true"
+        );
     }
 
 }
