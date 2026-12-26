@@ -5223,13 +5223,21 @@ pub(crate) fn pre_check_local_http_write_branch_rollup_priority(
                 let req_tenant = parse_query_param(&req.query, "tenant_id")
                     .or_else(|| parse_query_param(&req.query, "tenant"));
                 let if_exists = parse_query_bool_flag(&req.query, "if_exists", false);
+                let tenant_scope = match resolve_v190_tenant_filter(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(t) => t,
+                    Err(crate::error::DbError::InvalidArgument(_)) => return Ok(true),
+                    Err(e) => return Err(e),
+                };
                 return pass_invalid(
-                    resolve_drop_rollup_view_target(
-                        db,
+                    db.resolve_rollup_view_drop_slot(
                         clean_name,
-                        req_tenant.as_deref(),
+                        tenant_scope.as_deref(),
                         if_exists,
-                        principal,
+                        !principal.is_admin,
                     )
                     .map(|_| ()),
                 );
@@ -31272,56 +31280,6 @@ fn exec_query_rollup_view_json(
     Ok(qr.to_json())
 }
 
-/// Resolve the owning tenant of a rollup view to drop without mutating state.
-/// Shared between the leader pre-check and `exec_drop_rollup_view_json` so refusal
-/// behavior (including `if_exists` and cross-tenant checks) stays identical.
-fn resolve_drop_rollup_view_target(
-    db: &TrajectDb,
-    clean_name: &str,
-    req_tenant: Option<&str>,
-    if_exists: bool,
-    principal: &AuthenticatedPrincipal,
-) -> crate::error::Result<Option<String>> {
-    let tenant_scope = resolve_v190_tenant_filter(db, principal, req_tenant)?;
-    let target = if let Some(tid) = tenant_scope {
-        if db.has_rollup_view(clean_name, &tid)? {
-            Some(tid)
-        } else {
-            if !principal.is_admin {
-                // Fail closed with 403 if a non-admin tries to drop a rollup view owned by another tenant.
-                match db.resolve_rollup_tenant_for_admin(clean_name) {
-                    Ok(owner) if owner != tid => {
-                        return Err(crate::error::DbError::PermissionDenied(format!(
-                            "cross-tenant access denied: cannot drop rollup view '{clean_name}'"
-                        )));
-                    }
-                    Err(crate::error::DbError::InvalidArgument(_)) => {
-                        return Err(crate::error::DbError::PermissionDenied(format!(
-                            "cross-tenant access denied: cannot drop rollup view '{clean_name}'"
-                        )));
-                    }
-                    _ => {}
-                }
-            }
-            None
-        }
-    } else if db.has_rollup_view(clean_name, "")? {
-        Some(String::new())
-    } else {
-        match db.resolve_rollup_tenant_for_admin(clean_name) {
-            Ok(owner_tid) => Some(owner_tid),
-            Err(crate::error::DbError::NotFound(_)) => None,
-            Err(e) => return Err(e),
-        }
-    };
-    if target.is_none() && !if_exists {
-        return Err(crate::error::DbError::NotFound(format!(
-            "rollup view '{clean_name}' not found"
-        )));
-    }
-    Ok(target)
-}
-
 fn exec_drop_rollup_view_json(
     db: &TrajectDb,
     name: &str,
@@ -31340,18 +31298,13 @@ fn exec_drop_rollup_view_json(
             "rollup view name cannot be empty".into(),
         ));
     }
-    db.ensure_writable()?;
-    let target =
-        resolve_drop_rollup_view_target(db, clean_name, req_tenant, if_exists, principal)?;
-    let dropped = match target {
-        Some(owner_tid) => db.drop_rollup_view(clean_name, &owner_tid)?,
-        None => false,
-    };
-    if !dropped && !if_exists {
-        return Err(crate::error::DbError::NotFound(format!(
-            "rollup view '{clean_name}' not found"
-        )));
-    }
+    let tenant_scope = resolve_v190_tenant_filter(db, principal, req_tenant)?;
+    let dropped = db.drop_rollup_view_resolved(
+        clean_name,
+        tenant_scope.as_deref(),
+        if_exists,
+        !principal.is_admin,
+    )?;
     let mut m = BTreeMap::new();
     m.insert("status".into(), JsonValue::String("ok".into()));
     m.insert("name".into(), JsonValue::String(clean_name.to_string()));

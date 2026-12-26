@@ -17,6 +17,7 @@ import {
   AmbiguousWriteError as DistAmbiguousWriteError,
   BatchSpanProcessor as DistBatchSpanProcessor,
   TrajectClient as DistTrajectClient,
+  TrajectHttpError as DistTrajectHttpError,
   normalizeQueryResponseRows as distNormalizeQueryResponseRows,
   parseJsonLossless as distParseJsonLossless,
   parseRetryAfterMs as distParseRetryAfterMs,
@@ -958,6 +959,315 @@ async function testUInt64AboveI64MaxAndSignedStringSerialization(): Promise<void
   }
 }
 
+async function testGuardedDeleteRetrySafety(): Promise<void> {
+  const variants: Array<{
+    label: string;
+    ClientCtor: typeof TrajectClient;
+    HttpErrorCtor: typeof TrajectHttpError;
+  }> = [
+    { label: "source", ClientCtor: TrajectClient, HttpErrorCtor: TrajectHttpError },
+    {
+      label: "dist",
+      ClientCtor: DistTrajectClient as unknown as typeof TrajectClient,
+      HttpErrorCtor: DistTrajectHttpError as unknown as typeof TrajectHttpError,
+    },
+  ];
+
+  for (const { label, ClientCtor, HttpErrorCtor } of variants) {
+    // 1. Connection closed after DELETE: exactly 1 request (no blind retry).
+    const closeCases: Array<{
+      name: string;
+      warmKeepAlive?: boolean;
+      invoke: (c: TrajectClient) => Promise<Record<string, unknown>>;
+    }> = [
+      { name: "rollup_no_tenant", warmKeepAlive: true, invoke: (c) => c.dropRollupView("r") },
+      { name: "rollup_snake_no_tenant", invoke: (c) => c.drop_rollup_view("r") },
+      { name: "rollup_blank_tenant", invoke: (c) => c.dropRollupView("r", { tenant_id: "   " }) },
+      { name: "external_no_tenant", invoke: (c) => c.dropExternalTable("e") },
+      { name: "external_snake_no_tenant", invoke: (c) => c.drop_external_table("e") },
+      { name: "external_with_tenant", invoke: (c) => c.dropExternalTable("e", { tenant_id: "acme" }) },
+    ];
+    for (const tc of closeCases) {
+      let calls = 0;
+      const mock = await startMockServer((req, res) => {
+        if (req.method === "GET" && req.url === "/health") {
+          const ok = Buffer.from('{"status":"ok"}');
+          res.writeHead(200, { "Content-Type": "application/json", "Content-Length": ok.length });
+          res.end(ok);
+          return;
+        }
+        calls += 1;
+        req.socket.destroy();
+      });
+      const client = new ClientCtor({
+        baseUrl: mock.url,
+        timeoutMs: 1_000,
+        maxRetries: 3,
+        backoffBaseMs: 10,
+      });
+      try {
+        if (tc.warmKeepAlive) {
+          const h = await client.health();
+          assert.equal(h.status, "ok");
+        }
+        await assert.rejects(() => tc.invoke(client));
+        assert.equal(
+          calls,
+          1,
+          `${label}/${tc.name}: connection closed after DELETE must send exactly 1 request`
+        );
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 2. Post-send timeout: exactly 1 request.
+    const timeoutCases: Array<{
+      name: string;
+      invoke: (c: TrajectClient) => Promise<Record<string, unknown>>;
+    }> = [
+      { name: "rollup_no_tenant", invoke: (c) => c.dropRollupView("r") },
+      { name: "external_table", invoke: (c) => c.dropExternalTable("e") },
+    ];
+    for (const tc of timeoutCases) {
+      let calls = 0;
+      const timers: Array<ReturnType<typeof setTimeout>> = [];
+      const mock = await startMockServer((_req, res) => {
+        calls += 1;
+        const t = setTimeout(() => {
+          if (!res.destroyed) {
+            const ok = Buffer.from('{"status":"ok","dropped":true}');
+            res.writeHead(200, { "Content-Type": "application/json", "Content-Length": ok.length });
+            res.end(ok);
+          }
+        }, 250);
+        timers.push(t);
+      });
+      const client = new ClientCtor({
+        baseUrl: mock.url,
+        timeoutMs: 50,
+        maxRetries: 3,
+        backoffBaseMs: 10,
+      });
+      try {
+        await assert.rejects(() => tc.invoke(client));
+        assert.equal(calls, 1, `${label}/${tc.name}: post-send timeout must not retry`);
+      } finally {
+        for (const t of timers) clearTimeout(t);
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 3. First answer 503 or 429 WITH Retry-After: retries (2 requests) and succeeds.
+    const retryCases: Array<{
+      name: string;
+      status: number;
+      invoke: (c: TrajectClient) => Promise<Record<string, unknown>>;
+    }> = [
+      { name: "rollup_503_retry_after", status: 503, invoke: (c) => c.dropRollupView("r") },
+      { name: "rollup_429_retry_after", status: 429, invoke: (c) => c.dropRollupView("r") },
+      { name: "external_503_retry_after", status: 503, invoke: (c) => c.dropExternalTable("e") },
+      {
+        name: "external_with_tenant_503_retry_after",
+        status: 503,
+        invoke: (c) => c.dropExternalTable("e", { tenant_id: "acme" }),
+      },
+      { name: "external_429_retry_after", status: 429, invoke: (c) => c.dropExternalTable("e") },
+    ];
+    for (const tc of retryCases) {
+      let calls = 0;
+      const mock = await startMockServer((_req, res) => {
+        calls += 1;
+        if (calls === 1) {
+          const busy = Buffer.from('{"error":"busy"}');
+          res.writeHead(tc.status, {
+            "Content-Type": "application/json",
+            "Retry-After": "0",
+            "Content-Length": busy.length,
+          });
+          res.end(busy);
+          return;
+        }
+        const ok = Buffer.from('{"status":"ok","dropped":true}');
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": ok.length });
+        res.end(ok);
+      });
+      const client = new ClientCtor({
+        baseUrl: mock.url,
+        timeoutMs: 1_000,
+        maxRetries: 3,
+        backoffBaseMs: 10,
+      });
+      try {
+        const res = await tc.invoke(client);
+        assert.equal(res.dropped, true, `${label}/${tc.name}: expected dropped=true`);
+        assert.equal(calls, 2, `${label}/${tc.name}: expected 2 requests`);
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 3b. 503 with Retry-After followed by connection close stops at 2 requests.
+    {
+      let calls = 0;
+      const mock = await startMockServer((req, res) => {
+        calls += 1;
+        if (calls === 1) {
+          const busy = Buffer.from('{"error":"busy"}');
+          res.writeHead(503, {
+            "Content-Type": "application/json",
+            "Retry-After": "0",
+            "Content-Length": busy.length,
+          });
+          res.end(busy);
+          return;
+        }
+        req.socket.destroy();
+      });
+      const client = new ClientCtor({
+        baseUrl: mock.url,
+        timeoutMs: 1_000,
+        maxRetries: 3,
+        backoffBaseMs: 10,
+      });
+      try {
+        await assert.rejects(() => client.dropRollupView("r"));
+        assert.equal(calls, 2, `${label}/503_then_close: expected exactly 2 requests`);
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 4. 503/429 without Retry-After, blank Retry-After, or 500/502/504 (even with Retry-After): 1 request.
+    const noRetryCases: Array<{
+      name: string;
+      status: number;
+      retryAfter?: string;
+      invoke: (c: TrajectClient) => Promise<Record<string, unknown>>;
+    }> = [
+      { name: "rollup_503_no_header", status: 503, invoke: (c) => c.dropRollupView("r") },
+      { name: "rollup_503_blank_header", status: 503, retryAfter: "   ", invoke: (c) => c.dropRollupView("r") },
+      { name: "rollup_429_no_header", status: 429, invoke: (c) => c.dropRollupView("r") },
+      { name: "rollup_500_with_header", status: 500, retryAfter: "0", invoke: (c) => c.dropRollupView("r") },
+      { name: "rollup_502_with_header", status: 502, retryAfter: "0", invoke: (c) => c.dropRollupView("r") },
+      { name: "rollup_504_with_header", status: 504, retryAfter: "0", invoke: (c) => c.dropRollupView("r") },
+      { name: "external_503_no_header", status: 503, invoke: (c) => c.dropExternalTable("e") },
+      { name: "external_429_no_header", status: 429, invoke: (c) => c.dropExternalTable("e") },
+      { name: "external_502_with_header", status: 502, retryAfter: "0", invoke: (c) => c.dropExternalTable("e") },
+      { name: "external_504_with_header", status: 504, retryAfter: "0", invoke: (c) => c.dropExternalTable("e") },
+    ];
+    for (const tc of noRetryCases) {
+      let calls = 0;
+      const mock = await startMockServer((_req, res) => {
+        calls += 1;
+        const body = Buffer.from('{"error":"temporary"}');
+        const hdrs: Record<string, string | number> = {
+          "Content-Type": "application/json",
+          "Content-Length": body.length,
+        };
+        if (tc.retryAfter !== undefined) {
+          hdrs["Retry-After"] = tc.retryAfter;
+        }
+        res.writeHead(tc.status, hdrs);
+        res.end(body);
+      });
+      const client = new ClientCtor({
+        baseUrl: mock.url,
+        timeoutMs: 1_000,
+        maxRetries: 3,
+        backoffBaseMs: 10,
+      });
+      try {
+        await assert.rejects(
+          () => tc.invoke(client),
+          (err: unknown) => {
+            assert.ok(err instanceof HttpErrorCtor, `${label}/${tc.name}: expected TrajectHttpError, got ${err}`);
+            assert.equal((err as TrajectHttpError).status, tc.status);
+            return true;
+          }
+        );
+        assert.equal(calls, 1, `${label}/${tc.name}: must not retry`);
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 5. Explicit-tenant rollup drop and ordinary GET / other DELETE keep existing retry behavior.
+    const controlCases: Array<{
+      name: string;
+      mode: "close" | "503_no_hdr";
+      invoke: (c: TrajectClient) => Promise<Record<string, unknown>>;
+    }> = [
+      {
+        name: "rollup_with_tenant_close",
+        mode: "close",
+        invoke: (c) => c.dropRollupView("r", { tenant_id: "acme" }),
+      },
+      {
+        name: "rollup_with_tenant_503",
+        mode: "503_no_hdr",
+        invoke: (c) => c.dropRollupView("r", { tenant_id: "acme" }),
+      },
+      {
+        name: "other_delete_close",
+        mode: "close",
+        invoke: (c) => c.dropStreamSource("src-1"),
+      },
+      {
+        name: "other_delete_503",
+        mode: "503_no_hdr",
+        invoke: (c) => c.dropStreamSource("src-1"),
+      },
+      {
+        name: "ordinary_get_503",
+        mode: "503_no_hdr",
+        invoke: (c) => c.health(),
+      },
+    ];
+    for (const tc of controlCases) {
+      let calls = 0;
+      const mock = await startMockServer((req, res) => {
+        calls += 1;
+        if (calls === 1) {
+          if (tc.mode === "close") {
+            req.socket.destroy();
+            return;
+          }
+          const body = Buffer.from('{"error":"temporary"}');
+          res.writeHead(503, {
+            "Content-Type": "application/json",
+            "Content-Length": body.length,
+          });
+          res.end(body);
+          return;
+        }
+        const ok = Buffer.from('{"status":"ok","dropped":true}');
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": ok.length });
+        res.end(ok);
+      });
+      const client = new ClientCtor({
+        baseUrl: mock.url,
+        timeoutMs: 1_000,
+        maxRetries: 3,
+        backoffBaseMs: 10,
+      });
+      try {
+        const res = await tc.invoke(client);
+        assert.equal(res.status, "ok", `${label}/${tc.name}: expected ok`);
+        assert.equal(calls, 2, `${label}/${tc.name}: expected 2 requests`);
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+  }
+}
+
 export async function runRetryAndBatchSafetyTests(): Promise<void> {
   await testSlowFirstAttemptThen409ThenReplayCommitsOnce();
   await testExhausted409RaisesAmbiguousWriteError();
@@ -970,6 +1280,7 @@ export async function runRetryAndBatchSafetyTests(): Promise<void> {
   await testTypedReadHelpersPreserveInt64BigInt();
   await testUInt64AboveI64MaxAndSignedStringSerialization();
   await testEmbeddedQueryRowShapeNormalization();
+  await testGuardedDeleteRetrySafety();
 }
 
 const isMain =

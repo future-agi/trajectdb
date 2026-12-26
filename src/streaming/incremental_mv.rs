@@ -4007,8 +4007,8 @@ impl IncrementalRollupEngine {
         Ok(removed)
     }
 
-    /// Return `true` when `(tenant_id, view_name)` is registered in the rollup view registry.
-    pub(crate) fn has_view(&self, view_name: &str, tenant_id: &str) -> Result<bool> {
+    /// Return `true` when `(tenant_id, view_name)` is registered in memory.
+    pub fn has_view(&self, view_name: &str, tenant_id: &str) -> Result<bool> {
         let reg = self
             .registry
             .read()
