@@ -170,27 +170,27 @@ fn paused_pass(action: &'static str, phase: &'static str) {
 }
 
 #[test]
-fn tra285_optimize_allows_concurrent_changes() {
+fn optimize_allows_concurrent_changes() {
     paused_pass("sql", "merge");
 }
 #[test]
-fn tra285_http_allows_concurrent_changes() {
+fn http_allows_concurrent_changes() {
     paused_pass("http", "merge");
 }
 #[test]
-fn tra285_vacuum_allows_concurrent_changes() {
+fn vacuum_allows_concurrent_changes() {
     paused_pass("vacuum", "merge");
 }
 #[test]
-fn tra285_vacuum_index_retries() {
+fn vacuum_index_retries() {
     paused_pass("vacuum", "index");
 }
 
 // VACUUM's Merkle reclaim scans every payload root. Hold it after its rows
 // are captured: ingest and reads must not wait, and the shared payload of a
-// surviving eval row must outlive the repack (`TRA-285`).
+// surviving eval row must outlive the repack.
 #[test]
-fn tra285_vacuum_reclaim_scan_allows_concurrent_changes() {
+fn vacuum_reclaim_scan_allows_concurrent_changes() {
     let dir = std::env::temp_dir().join(format!("tra285-reclaim-{}", TraceId::new_random().to_hex()));
     let mut cfg = DbConfig::new(&dir);
     cfg.auto_sketch_embeddings = false;
@@ -250,7 +250,7 @@ fn tra285_vacuum_reclaim_scan_allows_concurrent_changes() {
 }
 
 #[test]
-fn tra285_pins_and_partial_tombstones() {
+fn pins_and_partial_tombstones() {
     let (dir, db) = seed();
     let (entered, release) = hook(&db, "merge");
     let a = db.clone();
@@ -340,7 +340,7 @@ fn hold_every_attempt(
 }
 
 #[test]
-fn tra285_eval_snapshot_retries_new_flush() {
+fn eval_snapshot_retries_new_flush() {
     let (dir, db) = seed();
     for id in 1..=2 {
         db.put_score(score(id)).unwrap();
@@ -384,7 +384,7 @@ fn tra285_eval_snapshot_retries_new_flush() {
 // must give up after MAX_ATTEMPTS without publishing a merge, keep every
 // delete, discard the staged outputs and leave the store usable.
 #[test]
-fn tra285_hot_merge_retry_exhaustion_errors_and_keeps_deletes() {
+fn hot_merge_retry_exhaustion_errors_and_keeps_deletes() {
     let (dir, db) = seed();
     // Spans 3, 4, 5 and 6 sit in the first, second and third input segments.
     let err = hold_every_attempt(&db, "merge", |attempt| {
@@ -430,7 +430,7 @@ fn tra285_hot_merge_retry_exhaustion_errors_and_keeps_deletes() {
 // usable. No flush here passes the 4-table L0 auto-compaction trigger, so
 // every attempt has a plan to hold.
 #[test]
-fn tra285_eval_merge_retry_exhaustion_errors_and_keeps_scores() {
+fn eval_merge_retry_exhaustion_errors_and_keeps_scores() {
     let dir = std::env::temp_dir().join(format!("tra285-eval-{}", TraceId::new_random().to_hex()));
     let mut cfg = DbConfig::new(&dir);
     cfg.auto_sketch_embeddings = false;
@@ -602,22 +602,22 @@ fn rotate_during_rollup_flush(phase: &'static str) {
 }
 
 #[test]
-fn tra285_rollup_lock_hot_merge() {
+fn rollup_lock_hot_merge() {
     rotate_during_rollup_flush("merge");
 }
 
 #[test]
-fn tra285_rollup_lock_eval_merge() {
+fn rollup_lock_eval_merge() {
     rotate_during_rollup_flush("eval");
 }
 
 #[test]
-fn tra285_rollup_lock_auto_upgrade() {
+fn rollup_lock_auto_upgrade() {
     rotate_during_rollup_flush("auto_eval");
 }
 
 #[test]
-fn tra285_rollup_lock_no_views() {
+fn rollup_lock_no_views() {
     let dir = std::env::temp_dir().join(format!("tra285-empty-{}", SpanId::new_random().to_hex()));
     let db = TrajectDb::open_path(&dir).unwrap();
     db.ingest_spans(vec![span(1, 1, "control")]).unwrap();
@@ -721,9 +721,9 @@ fn online_backup_during_merge_captures_only_catalog_live_segments() {
 
 // The read-only latch can be set while VACUUM builds its Merkle repack off-lock (a failed tape
 // restore or TDE transition). The publish re-checks it under the write lock and never swaps
-// `chunks/` for a latched store (`TRA-19`).
+// `chunks/` for a latched store.
 #[test]
-fn tra19_vacuum_reclaim_refuses_publish_after_read_only_latch() {
+fn vacuum_reclaim_refuses_publish_after_read_only_latch() {
     let dir = std::env::temp_dir().join(format!(
         "tra19-reclaim-latch-{}",
         TraceId::new_random().to_hex()
@@ -797,7 +797,7 @@ fn tra19_vacuum_reclaim_refuses_publish_after_read_only_latch() {
 // scans until its encrypted index checks finish. A VACUUM reclaim during that
 // window must neither wait for the scrub nor swap the packs under it: it
 // defers with `deferred_busy` and keeps the purge journal. A retry after the
-// scrub reclaims (`TRA-204`).
+// scrub reclaims.
 #[test]
 fn local_scrub_keeps_one_merkle_generation_until_rechecks_finish() {
     let wait = Duration::from_secs(20);

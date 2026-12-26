@@ -43,7 +43,8 @@ use crate::model::ids::TraceId;
 use crate::query::ast::{BinOp, Expr, JoinClause, JoinKind, SelectItem, SelectStmt, TableRef};
 use crate::query::cbo::BloomJoinFilter;
 use crate::query::executor::{
-    eval_expr_bool_row_checked, execute_select_over_table_rows_with_ctx, finish_shuffled_select,
+    eval_context_for_dialect, eval_expr_bool_row_checked, execute_select_over_table_rows_with_ctx,
+    finish_shuffled_select,
     table_ref_canonical_name, QueryExecutionContext, QueryResult, ShuffleTableData,
     ShuffleTableMap,
 };
@@ -563,7 +564,7 @@ pub struct ShuffleExchange {
     pub read_timeout: Duration,
     pub fwd_headers: Vec<(String, String)>,
     /// Optional per-shard `X-TrajectDB-Exclude-Migrated-To` header keyed by shard ordinal
-    /// in `shard_endpoints` (`TRA-18`). It is sent with that shard's shuffle requests so an
+    /// in `shard_endpoints`. It is sent with that shard's shuffle requests so an
     /// unpruned source shard (during `PRUNING`, or after commit with `prune_source: false`)
     /// filters migrated traces out of its rows for cross-shard shuffle JOINs and
     /// `users`/`conversations` rollups, on the shard query paths that apply the filter.
@@ -575,10 +576,14 @@ pub struct ShuffleExchange {
     /// Broadcast-replicated dimension table names (lowercase bare names) that exist identically
     /// on every shard and MUST be scanned from 1 healthy shard ONLY during cross-shard JOINs!
     pub broadcast_dimension_tables: HashSet<String>,
-    /// Resolved `default`-database external lake table names (lowercase bare names) that exist
-    /// identically on every shard and are scanned from 1 healthy shard ONLY when the source
-    /// resolves to the `default` database.
+    /// Resolved `default`-database single-shard table names (exact-cased bare query spellings)
+    /// that answered `"single_shard"` on `/api/v1/internal/resolve-tables` and are scanned from 1
+    /// healthy shard ONLY when the source resolves to the `default` database.
     pub external_lake_tables: HashSet<String>,
+    /// Resolved `default`-database customer table/view/MV spellings (exact-cased bare query
+    /// spellings) that answered `"customer"` on `/api/v1/internal/resolve-tables`; shuffle sends
+    /// the written name for these instead of a canonical built-in alias.
+    pub customer_tables: HashSet<String>,
 }
 
 impl ShuffleExchange {
@@ -598,10 +603,11 @@ impl ShuffleExchange {
             join_partitions: DEFAULT_SHUFFLE_JOIN_PARTITIONS,
             broadcast_dimension_tables: HashSet::new(),
             external_lake_tables: HashSet::new(),
+            customer_tables: HashSet::new(),
         }
     }
 
-    /// Configure per-shard rebalance exclusion headers keyed by `shard_endpoints` index (`TRA-18`).
+    /// Configure per-shard rebalance exclusion headers keyed by `shard_endpoints` index.
     pub fn with_per_shard_exclude_headers(mut self, headers: HashMap<usize, String>) -> Self {
         self.per_shard_exclude_headers = headers;
         self
@@ -625,15 +631,34 @@ impl ShuffleExchange {
         self
     }
 
-    /// Configure resolved `default`-database registered external lake tables scanned from 1
-    /// healthy shard only during cross-shard JOINs when the source resolves to `default`.
+    /// Configure resolved `default`-database single-shard tables (exact-cased bare spellings
+    /// returned as `"single_shard"` by `/api/v1/internal/resolve-tables`) scanned from 1 healthy
+    /// shard only during cross-shard JOINs when the source resolves to `default`.
     pub fn with_external_lake_tables(mut self, tables: HashSet<String>) -> Self {
         self.external_lake_tables = tables
             .into_iter()
             .map(|t| {
-                t.trim_matches(|c| c == '`' || c == '"')
+                t.trim()
+                    .trim_matches(|c| c == '`' || c == '"')
                     .trim()
-                    .to_ascii_lowercase()
+                    .to_string()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        self
+    }
+
+    /// Configure resolved `default`-database customer table/view/MV spellings (exact-cased bare
+    /// spellings returned as `"customer"` by `/api/v1/internal/resolve-tables`) so shuffle sends
+    /// the written name for customer tables that shadow a built-in table name.
+    pub fn with_customer_tables(mut self, tables: HashSet<String>) -> Self {
+        self.customer_tables = tables
+            .into_iter()
+            .map(|t| {
+                t.trim()
+                    .trim_matches(|c| c == '`' || c == '"')
+                    .trim()
+                    .to_string()
             })
             .filter(|t| !t.is_empty())
             .collect();
@@ -663,20 +688,15 @@ impl ShuffleExchange {
             .trim()
             .trim_matches(|c| c == '`' || c == '"')
             .eq_ignore_ascii_case("default");
-        let bare = bare_raw
-            .trim()
-            .trim_matches(|c| c == '`' || c == '"')
-            .to_ascii_lowercase();
-        if is_default_db
-            && matches!(bare.as_str(), "experiments" | "generations" | "dataset_runs")
-        {
+        let bare_exact = bare_raw.trim().trim_matches(|c| c == '`' || c == '"');
+        let bare_low = bare_exact.to_ascii_lowercase();
+        if is_default_db && self.external_lake_tables.contains(bare_exact) {
             return true;
         }
-        if is_default_db && self.external_lake_tables.contains(&bare) {
-            return true;
-        }
-        self.broadcast_dimension_tables.contains(&bare)
+        self.broadcast_dimension_tables.contains(&bare_low)
     }
+
+
 
     pub fn with_mtls_client(mut self, tls: Option<TlsClientConfig>) -> Self {
         self.mtls_client = tls;
@@ -731,7 +751,12 @@ impl ShuffleExchange {
     }
 
     fn build_query_ctx(&self) -> QueryExecutionContext {
-        let mut qctx = QueryExecutionContext::new(None, self.max_fanin_bytes.saturating_mul(4), None);
+        let mut qctx = QueryExecutionContext::new(None, self.max_fanin_bytes.saturating_mul(4), None)
+            .with_active_database(self.active_database())
+            .with_clickhouse_dialect(
+                crate::cluster::coordinator::sql_dialect_from_headers(&self.fwd_headers)
+                    == crate::query::lexer::SqlDialect::ClickHouse,
+            );
         if let Some(ref dir) = self.spill_dir {
             qctx = qctx
                 .with_spill(dir.clone(), self.effective_spill_budget())
@@ -778,6 +803,7 @@ impl ShuffleExchange {
         start: Instant,
         fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<QueryResult, (u16, String)> {
+        refuse_shuffle_context_forms(sel)?;
         let entity = match sel.from {
             TableRef::Users => "users",
             TableRef::Conversations => "conversations",
@@ -829,6 +855,7 @@ impl ShuffleExchange {
         start: Instant,
         fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<QueryResult, (u16, String)> {
+        refuse_shuffle_context_forms(sel)?;
         let active = self.fwd_headers.iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("x-clickhouse-database"))
             .map_or("default", |(_, v)| v.as_str());
@@ -854,65 +881,117 @@ impl ShuffleExchange {
         collect_stmt_attr_keys(sel, &mut needed_attrs);
 
         let mut tables: ShuffleTableMap = HashMap::new();
-        for ShuffleSource { key: tbl, database, bare } in physical_tables {
+        for ShuffleSource {
+            key: tbl,
+            map_key,
+            database,
+            bare,
+            is_view,
+        } in physical_tables
+        {
             let is_default = database.eq_ignore_ascii_case("default");
-            let fetched = if is_default && (tbl == "users" || tbl == "conversations")
+            let bare_clean = bare
+                .map(|b| b.trim().trim_matches(|c| c == '`' || c == '"'))
+                .filter(|b| !b.is_empty());
+            let routing_probe_name = bare_clean.unwrap_or(&tbl);
+            let fetched = if is_default
+                && (tbl == "users" || tbl == "conversations")
                 && !self.is_broadcast_dimension_table_in_db(&tbl, "default")
             {
                 self.fetch_and_merge_entity_rows_with(&tbl, &needed_attrs, fetcher)?
             } else {
+                // Send the written name in `default` ONLY when `/api/v1/internal/resolve-tables`
+                // classified it as `"customer"` or when it parsed as a view/customer table already;
+                // built-in aliases (`annotations`, `observations`, `eval_results`, `dataset_runs`,
+                // etc.) send their canonical name so mixed-version clusters with v1.13.2 shards
+                // recognize them.
+                let send_written = is_default
+                    && (is_view
+                        || bare_clean.is_some_and(|b| self.customer_tables.contains(b)));
+                let dedup_canonical = if is_default && !send_written {
+                    Some(tbl.as_str())
+                } else {
+                    None
+                };
                 // Preserve primary-key deduplication columns alongside query-referenced columns
                 // so live-rebalance duplicate elimination stays 100% lossless!
                 let req_cols = needed_cols.as_ref().map(|cols| {
                     let mut c = cols.clone();
-                    match tbl.as_str() {
-                        "spans" => {
-                            if !c.iter().any(|x| x.eq_ignore_ascii_case("trace_id")) {
+                    if let Some(canon) = dedup_canonical {
+                        match canon {
+                            "spans" => {
+                                if !c.iter().any(|x| x.eq_ignore_ascii_case("trace_id")) {
+                                    c.push("trace_id".into());
+                                }
+                                if !c.iter().any(|x| x.eq_ignore_ascii_case("span_id")) {
+                                    c.push("span_id".into());
+                                }
+                            }
+                            t if (t == "traces" || t.starts_with("experiment:"))
+                                && !c.iter().any(|x| x.eq_ignore_ascii_case("trace_id")) =>
+                            {
                                 c.push("trace_id".into());
                             }
-                            if !c.iter().any(|x| x.eq_ignore_ascii_case("span_id")) {
-                                c.push("span_id".into());
+                            "scores"
+                                if !c.iter().any(|x| x.eq_ignore_ascii_case("score_id")) =>
+                            {
+                                c.push("score_id".into());
                             }
+                            "memories"
+                                if !c.iter().any(|x| x.eq_ignore_ascii_case("memory_id")) =>
+                            {
+                                c.push("memory_id".into());
+                            }
+                            "experiments"
+                                if !c.iter().any(|x| x.eq_ignore_ascii_case("experiment_id")) =>
+                            {
+                                c.push("experiment_id".into());
+                            }
+                            "generations"
+                                if !c.iter().any(|x| x.eq_ignore_ascii_case("generation_id")) =>
+                            {
+                                c.push("generation_id".into());
+                            }
+                            _ => {}
                         }
-                        t if (t == "traces" || t.starts_with("experiment:"))
-                            && !c.iter().any(|x| x.eq_ignore_ascii_case("trace_id")) =>
-                        {
-                            c.push("trace_id".into());
-                        }
-                        "scores"
-                            if !c.iter().any(|x| x.eq_ignore_ascii_case("score_id")) =>
-                        {
-                            c.push("score_id".into());
-                        }
-                        "memories"
-                            if !c.iter().any(|x| x.eq_ignore_ascii_case("memory_id")) =>
-                        {
-                            c.push("memory_id".into());
-                        }
-                        _ => {}
                     }
                     c
                 });
-                // The merge map uses canonical keys, but shards need the original
-                // physical target to bind a non-default source before scanning.
                 if is_default {
+                    let target = if send_written {
+                        bare_clean.unwrap_or(&tbl)
+                    } else {
+                        &tbl
+                    };
+                    // Use the written name for single-shard broadcast checks only when the written
+                    // customer table name is what is sent; built-in aliases check their canonical
+                    // name plus explicit `"single_shard"` probe answers.
+                    let single_shard = if send_written {
+                        self.is_broadcast_dimension_table_in_db(target, "default")
+                    } else {
+                        self.is_broadcast_dimension_table_in_db(&tbl, "default")
+                            || self.external_lake_tables.contains(routing_probe_name)
+                    };
                     self.fetch_table_from_shards_with_db(
-                        &tbl,
-                        "default",
+                        target,
+                        dedup_canonical,
+                        single_shard,
                         req_cols.as_deref(),
                         fetcher,
                     )?
                 } else {
-                    let target = format!("{database}.{}", bare.unwrap_or(&tbl));
+                    let target = format!("{database}.{}", bare_clean.unwrap_or(&tbl));
+                    let single_shard = self.is_broadcast_dimension_table_in_db(&target, database);
                     self.fetch_table_from_shards_with_db(
                         &target,
-                        database,
+                        None,
+                        single_shard,
                         req_cols.as_deref(),
                         fetcher,
                     )?
                 }
             };
-            tables.insert(tbl, fetched);
+            tables.insert(map_key, fetched);
         }
 
         let join_cfg = self.build_join_config();
@@ -928,13 +1007,22 @@ impl ShuffleExchange {
         table_name: &str,
         requested_cols: Option<&[String]>,
     ) -> std::result::Result<ShuffleTableData, (u16, String)> {
-        self.fetch_table_from_shards_with_db(table_name, self.active_database(), requested_cols, None)
+        let single_shard =
+            self.is_broadcast_dimension_table_in_db(table_name, self.active_database());
+        self.fetch_table_from_shards_with_db(
+            table_name,
+            Some(table_name),
+            single_shard,
+            requested_cols,
+            None,
+        )
     }
 
     fn fetch_table_from_shards_with_db(
         &self,
         table_name: &str,
-        default_db: &str,
+        dedup_canonical: Option<&str>,
+        single_shard: bool,
         requested_cols: Option<&[String]>,
         fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<ShuffleTableData, (u16, String)> {
@@ -953,7 +1041,7 @@ impl ShuffleExchange {
             .to_canonical_string()
             .into_bytes();
 
-        let shard_blobs = if self.is_broadcast_dimension_table_in_db(table_name, default_db) {
+        let shard_blobs = if single_shard {
             self.fetch_one_healthy_shard_ipc_with(&body, fetcher)?
         } else {
             self.fetch_all_shards_ipc_with(&body, fetcher)?
@@ -964,6 +1052,9 @@ impl ShuffleExchange {
         let mut seen_trace: HashSet<String> = HashSet::new();
         let mut seen_score: HashSet<String> = HashSet::new();
         let mut seen_mem: HashSet<String> = HashSet::new();
+        let mut seen_exp: HashSet<String> = HashSet::new();
+        let mut seen_gen: HashSet<String> = HashSet::new();
+        let dedup_key = dedup_canonical.unwrap_or("");
 
         for raw in shard_blobs {
             let (cols, rows) =
@@ -991,7 +1082,7 @@ impl ShuffleExchange {
                 for (c, v) in cols.iter().zip(row) {
                     map.insert(c.clone(), v);
                 }
-                let keep = match table_name {
+                let keep = match dedup_key {
                     "spans" => {
                         match (
                             map.get("trace_id").and_then(|v| v.as_str()),
@@ -1015,6 +1106,14 @@ impl ShuffleExchange {
                     },
                     "memories" => match map.get("memory_id").and_then(|v| v.as_str()) {
                         Some(id) if !id.is_empty() => seen_mem.insert(id.to_string()),
+                        _ => true,
+                    },
+                    "experiments" => match map.get("experiment_id").and_then(|v| v.as_str()) {
+                        Some(id) if !id.is_empty() => seen_exp.insert(id.to_string()),
+                        _ => true,
+                    },
+                    "generations" => match map.get("generation_id").and_then(|v| v.as_str()) {
+                        Some(id) if !id.is_empty() => seen_gen.insert(id.to_string()),
                         _ => true,
                     },
                     _ => true,
@@ -1938,10 +2037,13 @@ fn read_http_response_bounded(
     Ok((status_code, body))
 }
 
+#[derive(Debug)]
 struct ShuffleSource<'a> {
     key: String,
+    map_key: String,
     database: &'a str,
     bare: Option<&'a str>,
+    is_view: bool,
 }
 
 fn collect_stmt_table_names<'a>(
@@ -1968,20 +2070,23 @@ fn collect_stmt_table_names<'a>(
         {
             continue;
         }
-        let (database, bare) = match raw {
+        let (database, bare, map_key) = match raw {
             Some(name) if !name.starts_with("system.") => {
                 let (db, table) = crate::query::namespace::split_name(name, active);
-                (db, Some(table))
+                let mk = crate::query::namespace::shuffle_table_key(db, table);
+                (db, Some(table), mk)
             }
-            _ => ("default", None),
+            _ => ("default", None, key.clone()),
         };
-        if let Some(previous) = out.iter().find(|s| s.key == key) {
-            // Never merge two different namespaces under one canonical key.
-            if !previous.database.eq_ignore_ascii_case(database) {
-                return Err((404, format!("table '{key}' not found in both databases")));
-            }
-        } else {
-            out.push(ShuffleSource { key, database, bare });
+        let is_view = matches!(tref, TableRef::MaterializedView(_));
+        if !out.iter().any(|s| s.map_key == map_key) {
+            out.push(ShuffleSource {
+                key,
+                map_key,
+                database,
+                bare,
+                is_view,
+            });
         }
     }
     Ok(())
@@ -2525,6 +2630,19 @@ fn decode_ipc_blobs_into_rows(
     Ok((unified_cols, unified_rows))
 }
 
+/// Output of a repartitioned Arrow IPC join: `(columns, rows, metrics)`.
+pub type IpcJoinOutput = (
+    Vec<String>,
+    Vec<BTreeMap<String, JsonValue>>,
+    ShuffleJoinMetrics,
+);
+/// Output of a distributed shuffle/broadcast join: `(columns, rows, metrics)`.
+pub type DistributedShuffleResult = (Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics);
+/// Tabular rows hosted on a single shard: `(columns, rows)`.
+pub type ShardTableRows = (Vec<String>, Vec<Vec<JsonValue>>);
+type ShardIpcResponse = (Vec<u8>, u64, u64);
+type MergedShardIpcRows = (Vec<String>, Vec<Vec<JsonValue>>, u64, u64, u64);
+
 /// Join left and right tables streamed as Apache Arrow IPC blobs from `N` shards on arbitrary
 /// multi-column equi-join keys `key_pairs: &[(left_col, right_col)]`.
 ///
@@ -2537,7 +2655,6 @@ fn decode_ipc_blobs_into_rows(
 ///   when fitting within memory budget.
 /// - Supports `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, and `ANTI` equi-joins with exact
 ///   SQL NULL and duplicate semantics!
-#[allow(clippy::type_complexity)]
 pub fn execute_repartitioned_ipc_join(
     left_shard_ipc_streams: &[Vec<u8>],
     right_shard_ipc_streams: &[Vec<u8>],
@@ -2546,8 +2663,7 @@ pub fn execute_repartitioned_ipc_join(
     left_alias: Option<&str>,
     right_alias: Option<&str>,
     cfg: &ShuffleJoinConfig,
-) -> std::result::Result<(Vec<String>, Vec<BTreeMap<String, JsonValue>>, ShuffleJoinMetrics), (u16, String)>
-{
+) -> std::result::Result<IpcJoinOutput, (u16, String)> {
     if key_pairs.is_empty() || join_kind == ShuffleJoinKind::Cross {
         return Err((
             400,
@@ -2963,6 +3079,182 @@ struct ShuffleJoinNullPad<'a> {
     right_cols: &'a [String],
 }
 
+const MAX_SHUFFLE_CONTEXT_CHECK_DEPTH: usize = 256;
+
+/// Refuse query forms that require node-local engine context (dictionaries or secondary indexes)
+/// before a multi-shard coordinator executes a shuffle join or entity shuffle query.
+pub(crate) fn refuse_shuffle_context_forms(
+    sel: &SelectStmt,
+) -> std::result::Result<(), (u16, String)> {
+    refuse_shuffle_context_in_select(sel, 0)
+}
+
+fn refuse_shuffle_context_in_select(
+    sel: &SelectStmt,
+    depth: usize,
+) -> std::result::Result<(), (u16, String)> {
+    if depth >= MAX_SHUFFLE_CONTEXT_CHECK_DEPTH {
+        return Err((
+            400,
+            "multi-shard coordinator shuffle query exceeds maximum expression nesting depth".into(),
+        ));
+    }
+    let next = depth + 1;
+    for cte in &sel.ctes {
+        refuse_shuffle_context_in_select(&cte.query, next)?;
+    }
+    if let TableRef::Subquery(sub) = &sel.from {
+        refuse_shuffle_context_in_select(sub, next)?;
+    }
+    for jc in &sel.joins {
+        if let TableRef::Subquery(sub) = &jc.table {
+            refuse_shuffle_context_in_select(sub, next)?;
+        }
+        if let Some(on) = &jc.on {
+            refuse_shuffle_context_in_expr(on, next)?;
+        }
+    }
+    for aj in &sel.array_joins {
+        refuse_shuffle_context_in_expr(&aj.expr, next)?;
+    }
+    for p in &sel.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            refuse_shuffle_context_in_expr(expr, next)?;
+        }
+    }
+    if let Some(w) = &sel.where_clause {
+        refuse_shuffle_context_in_expr(w, next)?;
+    }
+    for g in &sel.group_by_exprs {
+        refuse_shuffle_context_in_expr(g, next)?;
+    }
+    if let Some(h) = &sel.having {
+        refuse_shuffle_context_in_expr(h, next)?;
+    }
+    for ob in &sel.order_by {
+        if let Some(e) = &ob.expr {
+            refuse_shuffle_context_in_expr(e, next)?;
+        }
+    }
+    if let Some((_, by_exprs)) = &sel.limit_by {
+        for e in by_exprs {
+            refuse_shuffle_context_in_expr(e, next)?;
+        }
+    }
+    for (_, right) in &sel.set_ops {
+        refuse_shuffle_context_in_select(right, next)?;
+    }
+    Ok(())
+}
+
+fn refuse_shuffle_context_in_expr(
+    e: &Expr,
+    depth: usize,
+) -> std::result::Result<(), (u16, String)> {
+    if depth >= MAX_SHUFFLE_CONTEXT_CHECK_DEPTH {
+        return Err((
+            400,
+            "multi-shard coordinator shuffle query exceeds maximum expression nesting depth".into(),
+        ));
+    }
+    let next = depth + 1;
+    match e {
+        Expr::Function { name, .. } if name.eq_ignore_ascii_case("INDEXHINT") => Ok(()),
+        Expr::Function { name, args } => {
+            if crate::query::executor::is_dict_lookup_function(name) {
+                return Err((
+                    400,
+                    format!(
+                        "multi-shard coordinator shuffle query cannot evaluate dictionary function {}",
+                        name.to_ascii_uppercase()
+                    ),
+                ));
+            }
+            for a in args {
+                refuse_shuffle_context_in_expr(a, next)?;
+            }
+            Ok(())
+        }
+        Expr::Matches(_) => Err((
+            400,
+            "multi-shard coordinator shuffle query cannot evaluate MATCHES full-text predicate"
+                .into(),
+        )),
+        Expr::SimilarTo { .. } => Err((
+            400,
+            "multi-shard coordinator shuffle query cannot evaluate SIMILAR_TO vector predicate"
+                .into(),
+        )),
+        Expr::Trajectory(_) | Expr::QualifiedTrajectory(_) => Err((
+            400,
+            "multi-shard coordinator shuffle query cannot evaluate TRAJECTORY sequence predicate"
+                .into(),
+        )),
+        Expr::Lambda { body, .. } => refuse_shuffle_context_in_expr(body, next),
+        Expr::CountDistinct(x)
+        | Expr::UnaryNeg(x)
+        | Expr::Not(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. }
+        | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. } => refuse_shuffle_context_in_expr(x, next),
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args
+                .iter()
+                .chain(partition_by_exprs.iter())
+                .chain(order_by.iter().filter_map(|ob| ob.expr.as_ref()))
+            {
+                refuse_shuffle_context_in_expr(a, next)?;
+            }
+            Ok(())
+        }
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            refuse_shuffle_context_in_expr(expr, next)?;
+            refuse_shuffle_context_in_select(subquery, next)
+        }
+        Expr::Exists(sub) | Expr::ScalarSubquery(sub) => {
+            refuse_shuffle_context_in_select(sub, next)
+        }
+        Expr::Binary { left, right, .. } => {
+            refuse_shuffle_context_in_expr(left, next)?;
+            refuse_shuffle_context_in_expr(right, next)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            refuse_shuffle_context_in_expr(expr, next)?;
+            refuse_shuffle_context_in_expr(low, next)?;
+            refuse_shuffle_context_in_expr(high, next)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(o) = operand {
+                refuse_shuffle_context_in_expr(o, next)?;
+            }
+            for (c, v) in branches {
+                refuse_shuffle_context_in_expr(c, next)?;
+                refuse_shuffle_context_in_expr(v, next)?;
+            }
+            if let Some(el) = else_expr {
+                refuse_shuffle_context_in_expr(el, next)?;
+            }
+            Ok(())
+        }
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. } => Ok(()),
+    }
+}
+
 fn execute_repartitioned_rowmap_join(
     left_rows: Vec<BTreeMap<String, JsonValue>>,
     right_rows: Vec<BTreeMap<String, JsonValue>>,
@@ -2971,6 +3263,7 @@ fn execute_repartitioned_rowmap_join(
     qctx: Option<&QueryExecutionContext>,
     pad: &ShuffleJoinNullPad<'_>,
 ) -> RowMapJoinResult {
+    let clickhouse_dialect = qctx.is_some_and(|q| q.clickhouse_dialect);
     let mut mem = ShuffleJoinMemTracker::new(qctx);
     mem.check()?;
     let join_kind = ShuffleJoinKind::from(jc.kind);
@@ -3050,6 +3343,7 @@ fn execute_repartitioned_rowmap_join(
 
         if !eq_pairs.is_empty() {
             let r_pfx_opt = r_alias.map(|al| format!("{}.", al.to_ascii_lowercase()));
+            let l_pfx_low = l_alias_pfx.as_ref().map(|al| al.to_ascii_lowercase());
             let strip_r_pfx = |c: &str| -> String {
                 if let Some(ref rp) = r_pfx_opt
                     && c.to_ascii_lowercase().starts_with(rp)
@@ -3058,8 +3352,45 @@ fn execute_repartitioned_rowmap_join(
                 }
                 c.to_string()
             };
-            let mut oriented: Vec<(String, String, String, bool)> =
-                Vec::with_capacity(eq_pairs.len());
+            fn lookup_left_cell<'a>(
+                lr: &'a BTreeMap<String, JsonValue>,
+                l_col: &str,
+                l_canon: Option<&str>,
+                l_bare: Option<&str>,
+            ) -> Option<&'a JsonValue> {
+                lr.get(l_col)
+                    .or_else(|| l_canon.and_then(|k| lr.get(k)))
+                    .or_else(|| l_bare.and_then(|k| lr.get(k)))
+                    .or_else(|| {
+                        lr.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(l_col))
+                            .map(|(_, v)| v)
+                    })
+            }
+            fn lookup_right_cell<'a>(
+                rr: &'a BTreeMap<String, JsonValue>,
+                r_col: &str,
+                r_bare: &str,
+            ) -> Option<&'a JsonValue> {
+                rr.get(r_bare)
+                    .or_else(|| rr.get(r_col))
+                    .or_else(|| {
+                        rr.iter()
+                            .find(|(k, _)| {
+                                k.eq_ignore_ascii_case(r_bare) || k.eq_ignore_ascii_case(r_col)
+                            })
+                            .map(|(_, v)| v)
+                    })
+            }
+            struct OrientedJoinKey {
+                l_col: String,
+                l_canon: Option<String>,
+                l_bare: Option<String>,
+                r_col: String,
+                r_bare: String,
+                is_tid: bool,
+            }
+            let mut oriented: Vec<OrientedJoinKey> = Vec::with_capacity(eq_pairs.len());
             for (c1, c2) in eq_pairs {
                 let right_uses_c2 = if let Some(ref rp) = r_pfx_opt {
                     if c2.to_ascii_lowercase().starts_with(rp)
@@ -3089,6 +3420,16 @@ fn execute_repartitioned_rowmap_join(
                         .unwrap_or(true)
                 };
                 let (l_col, r_col) = if right_uses_c2 { (c1, c2) } else { (c2, c1) };
+                let (l_canon, l_bare) = if let (Some(lp_low), Some(lp_exact)) =
+                    (l_pfx_low.as_ref(), l_alias_pfx.as_ref())
+                    && l_col.to_ascii_lowercase().starts_with(lp_low)
+                {
+                    let bare = l_col[lp_low.len()..].to_string();
+                    let canon = format!("{lp_exact}{bare}");
+                    (Some(canon), Some(bare))
+                } else {
+                    (None, None)
+                };
                 let r_bare = strip_r_pfx(&r_col);
                 let is_tid = l_col
                     .rsplit('.')
@@ -3096,7 +3437,14 @@ fn execute_repartitioned_rowmap_join(
                     .unwrap_or(&l_col)
                     .eq_ignore_ascii_case("trace_id")
                     || r_bare.eq_ignore_ascii_case("trace_id");
-                oriented.push((l_col, r_col, r_bare, is_tid));
+                oriented.push(OrientedJoinKey {
+                    l_col,
+                    l_canon,
+                    l_bare,
+                    r_col,
+                    r_bare,
+                    is_tid,
+                });
             }
 
             let est_right_bytes = if right_rows.is_empty() {
@@ -3154,11 +3502,9 @@ fn execute_repartitioned_rowmap_join(
                         mem.check()?;
                     }
                     let mut key = Vec::with_capacity(oriented.len());
-                    for (_, r_col, r_bare, is_tid) in &oriented {
-                        let cell = rr
-                            .get(r_bare)
-                            .or_else(|| rr.get(r_col))
-                            .map(|v| normalize_shuffle_key_cell(v, *is_tid))
+                    for ok in &oriented {
+                        let cell = lookup_right_cell(&rr, &ok.r_col, &ok.r_bare)
+                            .map(|v| normalize_shuffle_key_cell(v, ok.is_tid))
                             .unwrap_or(JsonValue::Null);
                         key.push(cell);
                     }
@@ -3173,11 +3519,15 @@ fn execute_repartitioned_rowmap_join(
                         mem.check()?;
                     }
                     let mut key = Vec::with_capacity(oriented.len());
-                    for (l_col, _, _, is_tid) in &oriented {
-                        let cell = lr
-                            .get(l_col)
-                            .map(|v| normalize_shuffle_key_cell(v, *is_tid))
-                            .unwrap_or(JsonValue::Null);
+                    for ok in &oriented {
+                        let cell = lookup_left_cell(
+                            &lr,
+                            &ok.l_col,
+                            ok.l_canon.as_deref(),
+                            ok.l_bare.as_deref(),
+                        )
+                        .map(|v| normalize_shuffle_key_cell(v, ok.is_tid))
+                        .unwrap_or(JsonValue::Null);
                         key.push(cell);
                     }
                     let vals = pack_sparse_rowmap(&mut lr, &left_col_idx, l_w);
@@ -3189,6 +3539,7 @@ fn execute_repartitioned_rowmap_join(
                 let mut out_rows = Vec::new();
                 let mut residual_err: Option<crate::error::DbError> = None;
                 let mut seen = 0usize;
+                let residual_ctx = eval_context_for_dialect(clickhouse_dialect);
                 let gm = grace
                     .finish_each_filtered(
                         |lv, rv| {
@@ -3202,7 +3553,7 @@ fn execute_repartitioned_rowmap_join(
                                 &left_cols, lv, None, &right_cols, rv, r_alias,
                             );
                             for p in &residuals {
-                                match eval_expr_bool_row_checked(p, &merged) {
+                                match eval_expr_bool_row_checked(p, &merged, &residual_ctx) {
                                     Ok(true) => {}
                                     Ok(false) => return false,
                                     Err(e) => {
@@ -3285,11 +3636,9 @@ fn execute_repartitioned_rowmap_join(
                     mem.check()?;
                 }
                 let mut raw_key = Vec::with_capacity(oriented.len());
-                for (_, r_col, r_bare, is_tid) in &oriented {
-                    let cell = rr
-                        .get(r_bare)
-                        .or_else(|| rr.get(r_col))
-                        .map(|v| normalize_shuffle_key_cell(v, *is_tid))
+                for ok in &oriented {
+                    let cell = lookup_right_cell(&rr, &ok.r_col, &ok.r_bare)
+                        .map(|v| normalize_shuffle_key_cell(v, ok.is_tid))
                         .unwrap_or(JsonValue::Null);
                     raw_key.push(cell);
                 }
@@ -3306,11 +3655,15 @@ fn execute_repartitioned_rowmap_join(
                     mem.check()?;
                 }
                 let mut raw_key = Vec::with_capacity(oriented.len());
-                for (l_col, _, _, is_tid) in &oriented {
-                    let cell = lr
-                        .get(l_col)
-                        .map(|v| normalize_shuffle_key_cell(v, *is_tid))
-                        .unwrap_or(JsonValue::Null);
+                for ok in &oriented {
+                    let cell = lookup_left_cell(
+                        &lr,
+                        &ok.l_col,
+                        ok.l_canon.as_deref(),
+                        ok.l_bare.as_deref(),
+                    )
+                    .map(|v| normalize_shuffle_key_cell(v, ok.is_tid))
+                    .unwrap_or(JsonValue::Null);
                     raw_key.push(cell);
                 }
                 if let Some(ck) = canonicalize_join_key(&raw_key) {
@@ -3325,6 +3678,7 @@ fn execute_repartitioned_rowmap_join(
             let join_part = |lp: &[(Vec<JoinKeyAtom>, BTreeMap<String, JsonValue>)],
                              rp: &[(Vec<JoinKeyAtom>, BTreeMap<String, JsonValue>)]|
              -> std::result::Result<Vec<BTreeMap<String, JsonValue>>, crate::error::DbError> {
+                let part_ctx = eval_context_for_dialect(clickhouse_dialect);
                 let mut pmem = ShuffleJoinMemTracker::new(qctx);
                 pmem.check_db()?;
                 let mut out = Vec::new();
@@ -3388,7 +3742,7 @@ fn execute_repartitioned_rowmap_join(
                             let merged = merge_rowmaps_with_right_alias(lrow, &rp[ri].1, r_alias);
                             let mut passed = true;
                             for p in residuals_ref {
-                                match eval_expr_bool_row_checked(p, &merged) {
+                                match eval_expr_bool_row_checked(p, &merged, &part_ctx) {
                                     Ok(true) => {}
                                     Ok(false) => {
                                         passed = false;
@@ -3529,6 +3883,7 @@ fn execute_repartitioned_rowmap_join(
     }
 
     // Fallback nested-loop join for `CROSS JOIN` or pure non-equi `ON` predicates.
+    let nl_ctx = eval_context_for_dialect(clickhouse_dialect);
     let mut out = Vec::new();
     let mut right_matched = vec![false; right_rows.len()];
     let mut pairs_tried = 0usize;
@@ -3544,7 +3899,7 @@ fn execute_repartitioned_rowmap_join(
             }
             let merged = merge_rowmaps_with_right_alias(l, r, r_alias);
             let ok = match &jc.on {
-                Some(cond) => eval_expr_bool_row_checked(cond, &merged)
+                Some(cond) => eval_expr_bool_row_checked(cond, &merged, &nl_ctx)
                     .map_err(|e| (e.http_status(), e.to_string()))?,
                 None => true,
             };
@@ -3638,7 +3993,8 @@ pub fn execute_multiway_shuffle_select(
         if key.eq_ignore_ascii_case("__dual__") {
             return Ok((Vec::new(), vec![BTreeMap::new()]));
         }
-        crate::query::executor::lookup_shuffle_source(tmap, &key, raw)
+        let active_db = qctx.and_then(|q| q.active_database.as_deref()).unwrap_or("default");
+        crate::query::executor::lookup_shuffle_source_in_db(tmap, &key, raw, active_db)
             .cloned()
             .ok_or_else(|| {
                 (
@@ -3648,18 +4004,33 @@ pub fn execute_multiway_shuffle_select(
             })
     };
 
+    let active_db = qctx.and_then(|q| q.active_database.as_deref()).unwrap_or("default");
     let (mut default_cols, mut source_rows) =
         resolve_tref(&sel.from, sel.from_raw_name.as_deref(), &local_tables)?;
+    let effective_implicit_alias = |tref: &TableRef, raw: Option<&str>| -> Option<String> {
+        if let Some(name) = raw
+            && !name.starts_with("system.")
+        {
+            let (db, bare) = crate::query::namespace::split_name(name, active_db);
+            let bare_clean = bare.trim().trim_matches(|c| c == '`' || c == '"');
+            if !bare_clean.is_empty()
+                && local_tables.contains_key(&crate::query::namespace::shuffle_table_key(db, bare_clean))
+            {
+                return Some(bare_clean.to_string());
+            }
+        }
+        let n = table_ref_canonical_name(tref);
+        if n.is_empty() || n.eq_ignore_ascii_case("__dual__") {
+            None
+        } else {
+            Some(n)
+        }
+    };
     let left_alias = sel.from_alias.clone().or_else(|| {
         if sel.joins.is_empty() {
             None
         } else {
-            let n = table_ref_canonical_name(&sel.from);
-            if n.is_empty() || n.eq_ignore_ascii_case("__dual__") {
-                None
-            } else {
-                Some(n)
-            }
+            effective_implicit_alias(&sel.from, sel.from_raw_name.as_deref())
         }
     });
     if let Some(ref alias) = left_alias {
@@ -3684,10 +4055,7 @@ pub fn execute_multiway_shuffle_select(
         }
         let mut eff_jc = jc.clone();
         if eff_jc.alias.is_none() {
-            let rn = table_ref_canonical_name(&jc.table);
-            if !rn.is_empty() && !rn.eq_ignore_ascii_case("__dual__") {
-                eff_jc.alias = Some(rn);
-            }
+            eff_jc.alias = effective_implicit_alias(&jc.table, jc.table_raw_name.as_deref());
         }
         if eff_jc.on.is_none() && !eff_jc.using_cols.is_empty() {
             let mut pred: Option<Expr> = None;
@@ -4459,11 +4827,10 @@ impl BroadcastJoinExecutor {
 
     /// Merge Arrow IPC responses from all shards with column-name schema unification/remapping
     /// and strict cumulative `max_rows` + `max_fanin_bytes` enforcement.
-    #[allow(clippy::type_complexity)]
     fn merge_shard_ipc_responses(
         &self,
-        shard_ipcs: Vec<(Vec<u8>, u64, u64)>,
-    ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, u64, u64, u64)> {
+        shard_ipcs: Vec<ShardIpcResponse>,
+    ) -> Result<MergedShardIpcRows> {
         let mut bytes_received = 0u64;
         let mut total_bytes_usize = 0usize;
         let mut total_pruned = 0u64;
@@ -4519,11 +4886,10 @@ impl BroadcastJoinExecutor {
 
     /// Execute the broadcast join in parallel across in-process simulated shards, simulating
     /// Arrow IPC dispatch (`N * broadcast_ipc.len()`) and Arrow IPC return of surviving rows only!
-    #[allow(clippy::type_complexity)]
     pub fn execute_parallel_shards(
         &self,
-        shard_tables: &[(Vec<String>, Vec<Vec<JsonValue>>)],
-    ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics)> {
+        shard_tables: &[ShardTableRows],
+    ) -> Result<DistributedShuffleResult> {
         validate_broadcast_join_params(self.join_kind, self.broadcast_side, &self.key_pairs)?;
         if shard_tables.is_empty() {
             return Ok((Vec::new(), Vec::new(), DistributedShuffleMetrics::default()));
@@ -4588,12 +4954,11 @@ impl BroadcastJoinExecutor {
 
     /// Dispatch `self.broadcast_ipc` in parallel over real TCP/HTTP Arrow IPC to all `shard_addrs`
     /// running [`ShuffleShardServer`], returning ONLY surviving joined rows!
-    #[allow(clippy::type_complexity)]
     pub fn execute_over_tcp_shards(
         &self,
         shard_addrs: &[String],
         local_table_name: &str,
-    ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics)> {
+    ) -> Result<DistributedShuffleResult> {
         validate_broadcast_join_params(self.join_kind, self.broadcast_side, &self.key_pairs)?;
         if shard_addrs.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -4752,14 +5117,13 @@ fn shuffle_join_kind_from_str(s: &str) -> Option<ShuffleJoinKind> {
 /// KMS-encrypted NVMe spill when exceeding `cfg.memory_limit_bytes`)!
 ///
 /// Supports `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, and `ANTI` with zero OOM.
-#[allow(clippy::type_complexity)]
 pub fn execute_repartitioned_grace_shuffle_join(
     left_shard_ipc_streams: &[Vec<u8>],
     right_shard_ipc_streams: &[Vec<u8>],
     key_pairs: &[(String, String)],
     join_kind: ShuffleJoinKind,
     cfg: &DistributedJoinPlannerConfig,
-) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics)> {
+) -> Result<DistributedShuffleResult> {
     if key_pairs.is_empty() {
         return Err(DbError::InvalidArgument(
             "RepartitionedGraceShuffleJoin requires at least one equi-join key pair".into(),
@@ -5888,14 +6252,13 @@ impl DistributedJoinExecutor {
 
     /// Plan via [`choose_distributed_join_strategy`] and execute the distributed join over real
     /// TCP/Arrow IPC shards!
-    #[allow(clippy::type_complexity)]
     pub fn execute_join(
         &self,
         left_table: &str,
         right_table: &str,
         key_pairs: &[(String, String)],
         join_kind: ShuffleJoinKind,
-    ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics)> {
+    ) -> Result<DistributedShuffleResult> {
         let left_stats = self.fetch_table_stats(left_table)?;
         let right_stats = self.fetch_table_stats(right_table)?;
         let strategy = choose_distributed_join_strategy(&left_stats, &right_stats, join_kind, &self.cfg);
@@ -5904,7 +6267,6 @@ impl DistributedJoinExecutor {
 
     /// Execute a distributed join over real TCP/Arrow IPC shards using an explicit
     /// [`DistributedJoinStrategy`] (useful for A/B benchmarking Broadcast vs Repartitioned).
-    #[allow(clippy::type_complexity)]
     pub fn execute_join_with_strategy(
         &self,
         left_table: &str,
@@ -5912,7 +6274,7 @@ impl DistributedJoinExecutor {
         key_pairs: &[(String, String)],
         join_kind: ShuffleJoinKind,
         strategy: DistributedJoinStrategy,
-    ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics)> {
+    ) -> Result<DistributedShuffleResult> {
         if key_pairs.is_empty() {
             return Err(DbError::InvalidArgument(
                 "DistributedJoinExecutor requires at least one equi-join key pair".into(),
@@ -6564,10 +6926,7 @@ impl DistributedSpillAggregator {
 
     /// Finalize cross-shard `GROUP BY` (+ optional `ORDER BY` / `LIMIT` / `OFFSET`) and collect
     /// output rows alongside [`DistributedShuffleMetrics`].
-    #[allow(clippy::type_complexity)]
-    pub fn finish(
-        self,
-    ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics)> {
+    pub fn finish(self) -> Result<DistributedShuffleResult> {
         let mut out_rows = Vec::new();
         let (cols, metrics) = self.finish_each(|r| {
             out_rows.push(r);
@@ -6608,6 +6967,16 @@ mod tests {
             assert_eq!(result.rows, expected);
             assert_eq!(execute_select_over_table_rows(sel, &tables, Instant::now()).unwrap().rows, expected);
         }
+
+        // Joining `app.dataset_runs` with `default.experiments` and `app.experiment` must keep
+        // distinct `(database, name)` keys instead of colliding on canonical `experiments`.
+        let join_sql = "SELECT d.id, e.id, x.id FROM app.dataset_runs d                         JOIN default.experiments e ON d.id = e.id                         JOIN app.experiment x ON d.id = x.id";
+        let Statement::Select(jsel) = parse_query(join_sql).unwrap() else { panic!("expected SELECT") };
+        let mut jscans = Vec::new();
+        collect_stmt_table_names(&jsel, &HashSet::new(), "default", &mut jscans).unwrap();
+        assert_eq!(jscans.len(), 3, "expected 3 distinct shuffle sources: {jscans:?}");
+        let keys: HashSet<&str> = jscans.iter().map(|s| s.map_key.as_str()).collect();
+        assert_eq!(keys.len(), 3);
     }
 
     #[test]
@@ -6700,44 +7069,44 @@ mod tests {
         assert_eq!(seen_owner.len(), 10);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    struct NaiveJoinSide<'a> {
+        cols: &'a [String],
+        rows: &'a [Vec<JsonValue>],
+        key_idx: usize,
+        alias: Option<&'a str>,
+    }
+
     fn naive_ipc_join_oracle(
-        left_cols: &[String],
-        left_rows: &[Vec<JsonValue>],
-        right_cols: &[String],
-        right_rows: &[Vec<JsonValue>],
-        l_key_i: usize,
-        r_key_i: usize,
+        left: NaiveJoinSide<'_>,
+        right: NaiveJoinSide<'_>,
         kind: ShuffleJoinKind,
-        left_alias: Option<&str>,
-        right_alias: Option<&str>,
     ) -> Vec<BTreeMap<String, JsonValue>> {
         let mut out = Vec::new();
-        let mut r_matched = vec![false; right_rows.len()];
-        for l in left_rows {
-            let lk = canonicalize_join_key(&[l[l_key_i].clone()]);
+        let mut r_matched = vec![false; right.rows.len()];
+        for l in left.rows {
+            let lk = canonicalize_join_key(&[l[left.key_idx].clone()]);
             let mut matched = false;
             if let Some(ref lkc) = lk {
-                for (ri, r) in right_rows.iter().enumerate() {
-                    if let Some(rkc) = canonicalize_join_key(&[r[r_key_i].clone()])
+                for (ri, r) in right.rows.iter().enumerate() {
+                    if let Some(rkc) = canonicalize_join_key(&[r[right.key_idx].clone()])
                         && *lkc == rkc
                     {
                         matched = true;
                         r_matched[ri] = true;
                         match kind {
                             ShuffleJoinKind::Semi => {
-                                out.push(qualify_row_with_alias(left_cols, l, left_alias));
+                                out.push(qualify_row_with_alias(left.cols, l, left.alias));
                                 break;
                             }
                             ShuffleJoinKind::Anti => break,
                             _ => {
                                 out.push(merge_qualified_pair(
-                                    left_cols,
+                                    left.cols,
                                     l,
-                                    left_alias,
-                                    right_cols,
+                                    left.alias,
+                                    right.cols,
                                     r,
-                                    right_alias,
+                                    right.alias,
                                 ));
                             }
                         }
@@ -6750,13 +7119,13 @@ mod tests {
                     ShuffleJoinKind::Left | ShuffleJoinKind::Full | ShuffleJoinKind::Anti
                 )
             {
-                out.push(qualify_row_with_alias(left_cols, l, left_alias));
+                out.push(qualify_row_with_alias(left.cols, l, left.alias));
             }
         }
         if matches!(kind, ShuffleJoinKind::Right | ShuffleJoinKind::Full) {
-            for (ri, r) in right_rows.iter().enumerate() {
+            for (ri, r) in right.rows.iter().enumerate() {
                 if !r_matched[ri] {
-                    out.push(qualify_row_with_alias(right_cols, r, right_alias));
+                    out.push(qualify_row_with_alias(right.cols, r, right.alias));
                 }
             }
         }
@@ -6855,15 +7224,19 @@ mod tests {
             ShuffleJoinKind::Anti,
         ] {
             let mut expected = naive_ipc_join_oracle(
-                &left_cols,
-                &all_left,
-                &right_cols,
-                &all_right,
-                1,
-                1,
+                NaiveJoinSide {
+                    cols: &left_cols,
+                    rows: &all_left,
+                    key_idx: 1,
+                    alias: Some("e"),
+                },
+                NaiveJoinSide {
+                    cols: &right_cols,
+                    rows: &all_right,
+                    key_idx: 1,
+                    alias: Some("p"),
+                },
                 kind,
-                Some("e"),
-                Some("p"),
             );
             canonical_sort_rowmaps(&mut expected);
 
@@ -7296,7 +7669,12 @@ mod tests {
     #[test]
     fn test_shuffle_broadcast_classification_respects_experiment_named_and_database() {
         let mut ex = ShuffleExchange::new(vec![vec!["http://127.0.0.1:1".into()]])
-            .with_external_lake_tables(HashSet::from(["events".into()]));
+            .with_external_lake_tables(HashSet::from([
+                "events".into(),
+                "experiments".into(),
+                "generations".into(),
+                "dataset_runs".into(),
+            ]));
 
         // experiment('<id>') is trace-sharded, never single-shard broadcast.
         assert!(!ex.is_broadcast_dimension_table_in_db("experiment:exp-1", "default"));
@@ -7306,7 +7684,7 @@ mod tests {
         assert!(ex.is_broadcast_dimension_table_in_db("external_parquet:file:///tmp/a.parquet", "default"));
         assert!(ex.is_broadcast_dimension_table_in_db("external_iceberg:file:///tmp/ice", "app"));
 
-        // Built-in experiments / generations / dataset_runs are broadcast ONLY in `default`.
+        // Single-shard tables are broadcast ONLY when explicitly resolved as `single_shard` in `default`.
         assert!(ex.is_broadcast_dimension_table_in_db("experiments", "default"));
         assert!(ex.is_broadcast_dimension_table_in_db("generations", "default"));
         assert!(ex.is_broadcast_dimension_table_in_db("dataset_runs", "default"));
@@ -7316,15 +7694,240 @@ mod tests {
         assert!(!ex.is_broadcast_dimension_table_in_db("generations", "app"));
         assert!(!ex.is_broadcast_dimension_table_in_db("dataset_runs", "app"));
 
-        // Resolved external lake tables are broadcast ONLY in `default`.
+        // Unprobed or `"not_found"` names NEVER default to single-shard (must read all shards).
+        let ex_empty = ShuffleExchange::new(vec![vec!["http://127.0.0.1:1".into()]]);
+        assert!(!ex_empty.is_broadcast_dimension_table_in_db("generations", "default"));
+        assert!(!ex_empty.is_broadcast_dimension_table_in_db("dataset_runs", "default"));
+        assert!(!ex_empty.is_broadcast_dimension_table_in_db("experiment", "default"));
+        assert!(!ex_empty.is_broadcast_dimension_table_in_db("experiments", "default"));
+
+        // Resolved external lake tables are broadcast ONLY in `default` with exact casing.
         assert!(ex.is_broadcast_dimension_table_in_db("events", "default"));
         assert!(ex.is_broadcast_dimension_table_in_db("default.events", "analytics"));
         assert!(!ex.is_broadcast_dimension_table_in_db("analytics.events", "default"));
         assert!(!ex.is_broadcast_dimension_table_in_db("events", "analytics"));
+        assert!(!ex.is_broadcast_dimension_table_in_db("Events", "default"));
+        assert!(!ex.is_broadcast_dimension_table_in_db("Generations", "default"));
+
+        // Verify wire targets: built-in aliases send canonical names unless resolved as `"customer"`.
+        let collect_wire_targets =
+            |sql: &str, single: HashSet<String>, customer: HashSet<String>| -> Vec<(usize, String)> {
+                let crate::query::ast::Statement::Select(jsel) =
+                    crate::query::parser::parse_query(sql).unwrap()
+                else {
+                    panic!("expected SELECT");
+                };
+                let seen_targets = std::sync::Mutex::new(Vec::<(usize, String)>::new());
+                let empty_ipc = encode_rows_to_arrow_ipc(&["trace_id".to_string()], &[]).unwrap();
+                let fetcher = |shard_idx: usize,
+                               req_body: &[u8],
+                               _exclude: Option<&str>,
+                               _fanin: &AtomicU64,
+                               _max_fanin: u64|
+                 -> std::result::Result<Vec<u8>, (u16, String)> {
+                    let v = json::parse(std::str::from_utf8(req_body).unwrap()).unwrap();
+                    if let Some(t) = v.get("table").and_then(|x| x.as_str()) {
+                        seen_targets.lock().unwrap().push((shard_idx, t.to_string()));
+                    }
+                    Ok(empty_ipc.clone())
+                };
+                let ex2 = ShuffleExchange::new(vec![
+                    vec!["http://127.0.0.1:1".into()],
+                    vec!["http://127.0.0.1:2".into()],
+                ])
+                .with_external_lake_tables(single)
+                .with_customer_tables(customer);
+                let _ = ex2.execute_join_shuffle_query_with_fetcher(&jsel, Instant::now(), &fetcher);
+                seen_targets.into_inner().unwrap()
+            };
+
+        // Built-in `dataset_runs` resolved as `single_shard`: sends canonical `"experiments"` to 1 shard only.
+        let t_builtin = collect_wire_targets(
+            "SELECT s.trace_id, d.experiment_id FROM spans s JOIN dataset_runs d ON 1 = 1",
+            HashSet::from(["dataset_runs".into()]),
+            HashSet::new(),
+        );
+        let exp_calls: Vec<_> = t_builtin.iter().filter(|(_, t)| t == "experiments").collect();
+        assert_eq!(
+            exp_calls.len(),
+            1,
+            "single_shard dataset_runs must send canonical `experiments` once: {t_builtin:?}"
+        );
+        assert!(!t_builtin.iter().any(|(_, t)| t == "dataset_runs"), "{t_builtin:?}");
+
+        // Built-in `dataset_runs` against legacy v1.13.2 (empty sets): sends canonical `"experiments"` to all shards.
+        let t_legacy = collect_wire_targets(
+            "SELECT s.trace_id, d.experiment_id FROM spans s JOIN dataset_runs d ON 1 = 1",
+            HashSet::new(),
+            HashSet::new(),
+        );
+        let legacy_exp_calls: Vec<_> = t_legacy.iter().filter(|(_, t)| t == "experiments").collect();
+        assert_eq!(
+            legacy_exp_calls.len(),
+            2,
+            "legacy dataset_runs must send canonical `experiments` to all shards: {t_legacy:?}"
+        );
+        assert!(!t_legacy.iter().any(|(_, t)| t == "dataset_runs"), "{t_legacy:?}");
+
+        // Customer-shadowed `dataset_runs`: sends written `"dataset_runs"` to all shards.
+        let t_cust = collect_wire_targets(
+            "SELECT s.trace_id, d.id FROM spans s JOIN dataset_runs d ON 1 = 1",
+            HashSet::new(),
+            HashSet::from(["dataset_runs".into()]),
+        );
+        let cust_calls: Vec<_> = t_cust.iter().filter(|(_, t)| t == "dataset_runs").collect();
+        assert_eq!(
+            cust_calls.len(),
+            2,
+            "customer dataset_runs must send written `dataset_runs` to all shards: {t_cust:?}"
+        );
+
+        // Built-in aliases `annotations` and `observations` always send canonical `"scores"` and `"spans"`.
+        let t_alias = collect_wire_targets(
+            "SELECT o.span_id, a.score_id FROM observations o JOIN annotations a ON o.span_id = a.span_id",
+            HashSet::new(),
+            HashSet::new(),
+        );
+        assert!(t_alias.iter().any(|(_, t)| t == "spans"), "{t_alias:?}");
+        assert!(t_alias.iter().any(|(_, t)| t == "scores"), "{t_alias:?}");
+
+        // `end_users` and `trace_sessions` in `--broadcast-dimension-tables` (without custom table):
+        // canonical name (`users`/`conversations`) is NOT in broadcast list, so entity accumulators
+        // are fetched from ALL 3 shards.
+        let collect_wire_targets_3 =
+            |sql: &str, single: HashSet<String>, customer: HashSet<String>, bcast: HashSet<String>| {
+                let crate::query::ast::Statement::Select(jsel) =
+                    crate::query::parser::parse_query(sql).unwrap()
+                else {
+                    panic!("expected SELECT");
+                };
+                let seen_targets: std::sync::Mutex<Vec<(usize, String, String)>> =
+                    std::sync::Mutex::new(Vec::new());
+                let fetcher = |shard_idx: usize,
+                               req_body: &[u8],
+                               _ex: Option<&str>,
+                               _fanin: &AtomicU64,
+                               _max: u64|
+                 -> std::result::Result<Vec<u8>, (u16, String)> {
+                    let v = crate::codec::json::parse(
+                        std::str::from_utf8(req_body).unwrap(),
+                    )
+                    .unwrap();
+                    let mode = v
+                        .get("mode")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let t = v
+                        .get("table")
+                        .or_else(|| v.get("entity"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    seen_targets.lock().unwrap().push((shard_idx, mode, t));
+                    encode_rows_to_arrow_ipc(&["id".to_string()], &[])
+                        .map_err(|e| (500, e.to_string()))
+                };
+                let ex2 = ShuffleExchange::new(vec![
+                    vec!["http://127.0.0.1:1".into()],
+                    vec!["http://127.0.0.1:2".into()],
+                    vec!["http://127.0.0.1:3".into()],
+                ])
+                .with_broadcast_dimension_tables(bcast)
+                .with_external_lake_tables(single)
+                .with_customer_tables(customer);
+                let _ = ex2.execute_join_shuffle_query_with_fetcher(&jsel, Instant::now(), &fetcher);
+                seen_targets.into_inner().unwrap()
+            };
+
+        let bcast = HashSet::from(["end_users".to_string(), "trace_sessions".to_string()]);
+        let t_end_users = collect_wire_targets_3(
+            "SELECT count(*) FROM spans s JOIN (SELECT user_id FROM end_users) u ON s.user_id = u.user_id",
+            HashSet::new(),
+            HashSet::new(),
+            bcast,
+        );
+        let ent_calls: Vec<_> = t_end_users
+            .iter()
+            .filter(|(_, m, t)| m == "entity_accumulators" && t == "users")
+            .collect();
+        assert_eq!(
+            ent_calls.len(),
+            3,
+            "unshadowed end_users must merge entity_accumulators across all 3 shards: {t_end_users:?}"
+        );
+        assert!(
+            !t_alias
+                .iter()
+                .any(|(_, t)| t == "observations" || t == "annotations"),
+            "{t_alias:?}"
+        );
 
         // Configured broadcast_dimension_tables still match.
         ex = ex.with_broadcast_dimension_tables(HashSet::from(["dim_models".into()]));
         assert!(ex.is_broadcast_dimension_table_in_db("dim_models", "default"));
+    }
+
+    #[test]
+    fn test_shuffle_join_case_insensitive_left_table_qualifier() {
+        let sql = "SELECT spans.span_id, m.content FROM Spans JOIN memories m ON spans.user_id = m.user_id ORDER BY spans.span_id";
+        let crate::query::ast::Statement::Select(sel) =
+            crate::query::parser::parse_query(sql).unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        let span_ipc = encode_rows_to_arrow_ipc(
+            &["trace_id".into(), "span_id".into(), "user_id".into()],
+            &[vec![
+                JsonValue::String("01010101010101010101010101010101".into()),
+                JsonValue::String("0101010101010101".into()),
+                JsonValue::String("u1".into()),
+            ]],
+        )
+        .unwrap();
+        let mem_ipc = encode_rows_to_arrow_ipc(
+            &["memory_id".into(), "user_id".into(), "content".into()],
+            &[vec![
+                JsonValue::String("mem-1".into()),
+                JsonValue::String("u1".into()),
+                JsonValue::String("likes coffee".into()),
+            ]],
+        )
+        .unwrap();
+        let fetcher = |shard_idx: usize,
+                       req_body: &[u8],
+                       _exclude: Option<&str>,
+                       _fanin: &AtomicU64,
+                       _max_fanin: u64|
+         -> std::result::Result<Vec<u8>, (u16, String)> {
+            let v = json::parse(std::str::from_utf8(req_body).unwrap()).unwrap();
+            let tbl = v.get("table").and_then(|x| x.as_str()).unwrap_or("");
+            match (shard_idx, tbl) {
+                (0, "spans") => Ok(span_ipc.clone()),
+                (1, "memories") => Ok(mem_ipc.clone()),
+                (_, "spans") => Ok(encode_rows_to_arrow_ipc(
+                    &["trace_id".into(), "span_id".into(), "user_id".into()],
+                    &[],
+                )
+                .unwrap()),
+                (_, "memories") => Ok(encode_rows_to_arrow_ipc(
+                    &["memory_id".into(), "user_id".into(), "content".into()],
+                    &[],
+                )
+                .unwrap()),
+                _ => Err((404, format!("unexpected shuffle table: {tbl}"))),
+            }
+        };
+        let ex = ShuffleExchange::new(vec![
+            vec!["http://127.0.0.1:1".into()],
+            vec!["http://127.0.0.1:2".into()],
+        ]);
+        let res = ex
+            .execute_join_shuffle_query_with_fetcher(&sel, Instant::now(), &fetcher)
+            .expect("FROM Spans JOIN memories m ON spans.user_id = m.user_id must match");
+        assert_eq!(res.rows.len(), 1, "expected 1 joined row: {:?}", res.rows);
+        assert_eq!(res.rows[0][0].as_str(), Some("0101010101010101"));
+        assert_eq!(res.rows[0][1].as_str(), Some("likes coffee"));
     }
 
     #[test]

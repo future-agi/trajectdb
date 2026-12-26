@@ -1,4 +1,4 @@
-//! Persistence and reopen-precedence tests for live OIDC settings (TRA-341).
+//! Persistence and reopen-precedence tests for live OIDC settings.
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
@@ -343,7 +343,7 @@ fn object_store_primary_persists_oidc_override_for_stateless_readers() {
 
 const ISSUER: &str = "https://sso.example";
 const AUDIENCE: &str = "trajectdb-prod";
-const ADMIN_KEY: &str = "tra341-admin-key";
+const ADMIN_KEY: &str = "tdb-admin-key";
 // The RSA-2048 test key pair also used by tests/e2e_v07_enterprise_security.rs.
 const RSA_N_B64U: &str = "mMkqDk5vh1w6LWlag4m30vf7ODHfxJjyOPnNI41JnNaDHZWac9A5abam2bE4g1lqhK4dcUTbE7EoZchf5ruv6EghPLL5lc4e5c7i08_DFAZmhW4A1hDtoI0lVVguqQOao6keM7xRApRUBP4uEKgGBPBvvAQzmcQzLkhWpk22N3zj1NJ_3UVKPiw07SZM9sShFKjLMpPI0re4BfSHbW75zoW3Ofr9dcA_reKf7IkN6lUyV5cOouEjqlHiFzOLm6LTtayfzZoBG-bgbTwVy56LtInrfncqREJoQdfIGwbFtUcAbf-suqgotyBiFV41P7Sdyae7SB7tGsUyjUi23208qw";
 const RSA_D_B64U: &str = "By7F3GBRm_J5BbODPtXVn4Rq-gxWMb7i_Ey6GSbGRCpNhbGHzlQGrvKYS3mqZ3pnqI8q8S1Eg1t7w7U01PsT3P6vGVRsqV9EUpd0UHLe_-0BGtq-DVJEaZzZGXcI0odJ2NHViqcaw91HSejNL5lGlyraheNIrbzsjwt1j2Ht5BPXYcEGwAzKrUc3kdZqxOn2mfI4S31XR2I_dK0XdTBeagJG1JKuCpSHib6KB_6ZbDiHpYKqjiPHJ_LyxDObZXmA_Zs7wGiH7vFPULGASfbNMiEjw35Bv3cTXa6RYbhP6grUCilexpKGFj3_5Ma_lpHXJOaeu5bMrjoQQqGDX7wg0Q";
@@ -594,7 +594,7 @@ fn rsa_rotation_reaches_a_reader_on_the_same_prefix_when_it_opens() {
         }
         cfg.cold_store = Some(Arc::clone(&store));
         cfg.object_store_primary = true;
-        cfg.object_store_prefix = "tra341-prefix".to_string();
+        cfg.object_store_prefix = "tdb-prefix".to_string();
         cfg.oidc_config = Some(rsa_settings(&[&k1], &["platform_admin", "ops"]));
         TrajectDb::open(cfg).unwrap()
     };
@@ -625,7 +625,7 @@ fn rsa_rotation_reaches_a_running_reader_without_restart() {
         }
         cfg.cold_store = Some(Arc::clone(&store));
         cfg.object_store_primary = true;
-        cfg.object_store_prefix = "tra341-live-prefix".to_string();
+        cfg.object_store_prefix = "tdb-live-prefix".to_string();
         cfg.oidc_config = Some(rsa_settings(&[&k1], &["platform_admin", "ops"]));
         TrajectDb::open(cfg).unwrap()
     };
@@ -642,7 +642,7 @@ fn rsa_rotation_reaches_a_running_reader_without_restart() {
     assert!(!reader.poll_saved_oidc_settings().unwrap(), "an unchanged record is not reapplied");
 
     // A corrupt record keeps the rotated settings and counts each failure.
-    let key = stateless_state_key("tra341-live-prefix", "oidc_settings.bin").unwrap();
+    let key = stateless_state_key("tdb-live-prefix", "oidc_settings.bin").unwrap();
     let good = store.get(&key).unwrap();
     store.put(&key, b"not a sealed OIDC record").unwrap();
     for _ in 0..3 {

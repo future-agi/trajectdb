@@ -451,7 +451,7 @@ fn test_01_three_shard_arrow_shuffle_joins_and_entity_rollups() {
         "expected 15 joined rows (6 for tid_s0 incl. cross-shard score + 9 for tid_s1), got {}",
         jrows.len()
     );
-    // Top rows must be the cross-shard score 1.00 from Shard 2 joined with Shard 0's claude-opus-4 spans!
+    // Top rows must be the cross-shard score 1.00 from Shard 2 joined with Shard 0's audit-opus-4 spans!
     assert_eq!(cell(&jrows[0], 0, &jcols).as_str(), Some(tid_s0.to_hex().as_str()));
     assert_eq!(cell(&jrows[0], 1, &jcols).as_str(), Some("claude-opus-4"));
     assert!((cell(&jrows[0], 2, &jcols).as_f64().unwrap() - 1.00).abs() < 1e-6);
@@ -1102,7 +1102,7 @@ fn test_04_real_world_hotspots_shredded_width_bucket_and_search_text_memory_rele
         assert_eq!(r1.rows[0][1].as_str(), Some("claude-4"));
         assert_eq!(r1.rows[1][1].as_str(), Some("gpt-5"));
 
-        // 2. Compound cheap + payload predicate (`model = 'claude-4' AND SEARCH_TEXT(...)`) with LIMIT
+        // 2. Compound cheap + payload predicate (`model = 'audit-4' AND SEARCH_TEXT(...)`) with LIMIT
         // Skips Merkle hydration completely for all 119 `gpt-5` spans!
         let r2 = db_tight
             .query("SELECT trace_id, model FROM spans WHERE model = 'claude-4' AND SEARCH_TEXT('needle_rare_v07_token_found_here') LIMIT 5")
@@ -1120,10 +1120,10 @@ fn test_04_real_world_hotspots_shredded_width_bucket_and_search_text_memory_rele
     let _ = fs::remove_dir_all(&dir_st);
 }
 
-// ── Test 5: Wave 3 Security & Perf Regressions ───────────────────────────────────────────────
+// ── Test 5: Security & Perf Regressions ───────────────────────────────────────────────
 
 #[test]
-fn test_05_wave3_oidc_requires_auth_wildcard_rls_kms_fail_closed_and_buffered_audit() {
+fn test_05_oidc_requires_auth_wildcard_rls_kms_fail_closed_and_buffered_audit() {
     let dir = make_temp_dir("t5_wave3_oidc_kms_audit");
     let mut cfg = DbConfig::new(&dir);
     cfg.auto_cost_estimation = false;
@@ -1287,10 +1287,10 @@ fn test_05_wave3_oidc_requires_auth_wildcard_rls_kms_fail_closed_and_buffered_au
     let _ = fs::remove_dir_all(&dir);
 }
 
-// ── Test 6: Wave 3 Distributed Shuffle Tenant RBAC/RLS & Orphan-Score Isolation ──────────────
+// ── Test 6: Distributed Shuffle Tenant RBAC/RLS & Orphan-Score Isolation ──────────────
 
 #[test]
-fn test_06_wave3_distributed_shuffle_tenant_rbac_rls_and_orphan_isolation() {
+fn test_06_distributed_shuffle_tenant_rbac_rls_and_orphan_isolation() {
     let base = make_temp_dir("t6_wave3_shuffle_rls");
     let base_ns = now_unix_nanos();
 
@@ -1530,7 +1530,7 @@ fn test_06_wave3_distributed_shuffle_tenant_rbac_rls_and_orphan_isolation() {
     assert_eq!(j_rows.len(), 1, "tenant_a JOIN must only return alice's score");
     assert_eq!(j_rows[0].get("user_id").and_then(|v| v.as_str()), Some("alice"));
 
-    // (b) Uncompilable `span_id` RLS policy falls back to exact row-level RLS (NO bypass!)
+    // (b) Uncompilable `span_id` RLS policy falls back to exact row-level RLS (NO circumvention!)
     let (s_cols, s_rows) =
         extract_entity_shuffle_accumulators(&dbs[0], "users", &[], Some("span_id_rls"))
             .expect("span_id RLS row-level fallback");
@@ -1601,10 +1601,10 @@ fn test_06_wave3_distributed_shuffle_tenant_rbac_rls_and_orphan_isolation() {
     let _ = fs::remove_dir_all(&base);
 }
 
-// ── Test 7: Wave 3 `.tdv` Export Pagination, Cold/Tape Archival & Catalog ────────────────────
+// ── Test 7: `.tdv` Export Pagination, Cold/Tape Archival & Catalog ────────────────────
 
 #[test]
-fn test_07_wave3_tdv_export_pagination_cold_tape_archival_and_catalog_masking() {
+fn test_07_tdv_export_pagination_cold_tape_archival_and_catalog_masking() {
     let base = make_temp_dir("t7_wave3_tdv_export_archival_catalog");
     let base_ns = now_unix_nanos();
 
@@ -1899,4 +1899,78 @@ fn test_07_wave3_tdv_export_pagination_cold_tape_archival_and_catalog_masking() 
     }
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn shuffle_join_refuses_search_and_trajectory_predicates() {
+    let dir = make_temp_dir("shuffle_refuse_search");
+    let mut shard_dbs = Vec::new();
+    let mut shard_srvs = Vec::new();
+    let mut ring_entries = Vec::new();
+    for sid in 0..2u32 {
+        let db = TrajectDb::open(DbConfig::new(dir.join(format!("shard_{sid}")))).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+        ring_entries.push((sid, srv.addr.clone()));
+        shard_dbs.push(db);
+        shard_srvs.push(srv);
+    }
+
+    let mut ring = ConsistentHashRing::new(16);
+    for (sid, addr) in &ring_entries {
+        ring.add_shard(*sid, vec![format!("http://{addr}")]);
+    }
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0"))
+        .expect("spawn coordinator");
+    let coord_addr = coord.addr.clone();
+
+    // Seed spans and scores on both shards.
+    for (sid, db) in shard_dbs.iter().enumerate() {
+        let tid = TraceId::new_random();
+        let sp = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: "refund_tool".into(),
+            kind: SpanKind::Tool,
+            model: "gpt-4o".into(),
+            output_text: "customer requested refund processed".into(),
+            start_ns: 1_731_844_800_000_000_000 + (sid as u64) * 1_000_000,
+            end_ns: 1_731_844_800_001_000_000 + (sid as u64) * 1_000_000,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        };
+        db.ingest_span(sp).unwrap();
+        db.put_scores(vec![trajectdb::model::eval::EvalScore {
+                score_id: format!("sc-search-{sid}"),
+                trace_id: tid,
+                span_id: None,
+                name: "helpfulness".into(),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: trajectdb::model::eval::ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                rationale: String::new(),
+                created_ns: 1_731_844_800_000_000_000,
+                version_ns: 0,
+            }])
+            .unwrap();
+    }
+
+    for sql in [
+        "SELECT count(*) FROM spans s JOIN scores c ON s.trace_id = c.trace_id WHERE MATCHES 'refund'",
+        "SELECT count(*) FROM spans s JOIN scores c ON s.trace_id = c.trace_id WHERE NOT MATCHES 'refund'",
+        "SELECT count(*) FROM spans s JOIN scores c ON s.trace_id = c.trace_id WHERE SIMILAR_TO 'refund' TOP 5",
+        "SELECT count(*) FROM spans s JOIN scores c ON s.trace_id = c.trace_id WHERE s.TRAJECTORY 'TOOL(refund_tool)'",
+    ] {
+        let (st, doc) = coord_query(&coord_addr, sql);
+        assert_eq!(st, 400, "expected 400 for shuffle search/trajectory `{sql}`, got {st}: {doc:?}");
+    }
+
+    coord.stop();
+    for srv in shard_srvs {
+        srv.stop();
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

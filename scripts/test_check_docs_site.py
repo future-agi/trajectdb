@@ -1,12 +1,12 @@
 """Unit tests for the benchmark table, README and ClickHouse multiplier checks in check_docs_site.py
-(TRA-178, TRA-412), for its significance-tested verdict-claim check and result provenance schema
-check, and for the README slogan, soak claim and reproduce block checks (TRA-2, TRA-137, TRA-110)
-and the neutral-voice exclamation check on documentation pages (TRA-177), and the check that no
-page or tool description calls rollup views O(1) (TRA-279).
+for its significance-tested verdict-claim check and result provenance schema
+check, and for the README slogan, soak claim and reproduce block checks
+and the neutral-voice exclamation check on documentation pages, and the check that no
+page or tool description calls rollup views O(1).
 
 They need only the standard library and the committed benchmark artifacts. The tables below are
 copies of pages as published at 8391143878dd, 4da7aedb6bca, 4be763b166c1 and b04a2744; each check
-must report them. tests/tra178_412_bench_table_checks.rs runs this file under cargo nextest.
+must report them. tests/bench_table_checks.rs runs this file under cargo nextest.
 """
 
 import copy
@@ -66,7 +66,7 @@ SUMMARY_ROUNDED = """\
 """
 
 
-# README.md:68-75 at 8391143878dd (TRA-2): "Undefeated" on the SearchBench and JSONBench rows and
+# README.md:68-75 at 8391143878dd: "Undefeated" on the SearchBench and JSONBench rows and
 # "#1" on the ClickBench row. The intro names the owner's "Grand Slam" section on a line that is
 # not in README_KEPT_LINES, so the name is reported there.
 README_8391143 = """\
@@ -80,12 +80,12 @@ Every result below was run live on identical **16-vCPU ARM64 GCP `c4a-standard-1
 | **[JSONBench 100M](benchmarks/jsonbench/SCORECARD_100M_GCP.md)** | `100,000,000` Bluesky JSON | **`0.716 s` Hot** · **`5.25 s` Cold** (`.ctseg` shredding) | ClickHouse / DuckDB | **`5 / 5` Wins (Undefeated)** |
 """
 
-# README.md:77 at 8391143878dd (TRA-137): the c4a soak row.
+# README.md:77 at 8391143878dd: the c4a soak row.
 README_SOAK_8391143 = """\
 | **64-Client Live Mixed Soak** | `64` readers + `2` writers + compactor | **`18,235` queries (`893.0 QPS`)** | `query_cache = OFF` | **`0` Errors · Exact Bit-Parity** |
 """
 
-# docs/benchmarks/results-summary.md:12 at 20102a3df564 (TRA-137): the soak row quoted the flag
+# docs/benchmarks/results-summary.md:12 at 20102a3df564: the soak row quoted the flag
 # with no word that the artifact records no code revision.
 SUMMARY_SOAK_20102A3 = """\
 | **[64-Client Soak](https://github.com/future-agi/trajectdb/blob/main/benchmarks/soak/gcp_soak_64_n2d_standard_32.json)** | 64 concurrent readers + 2 writers + live compactor (15.147 s, 480,000 final event rows) | Result cache off (`query_cache: false`; no hit count recorded) | `exact_consistency_verified = true`, `0` errors | 643.4 QPS (`9,745` queries), 34.69 ms P50 / 519.931 ms P99 | Standalone operational soak | 24 live compactions |
@@ -1490,7 +1490,7 @@ SLOGAN_ERROR = "review promotional language"
 
 
 class ReadmeSloganTests(unittest.TestCase):
-    # TRA-2: the README was exempt from the slogan check, so "Undefeated" and "#1" passed CI.
+    # The README was exempt from the slogan check, so "Undefeated" and "#1" passed CI.
     # Lines 5, 6 and 8 of the fixture are kept lines (README_KEPT_LINES), so their slogans are
     # reported there too. Line 1 is not a kept line, so its "Grand Slam" is reported.
     def test_8391143_readme_slogans_are_reported(self):
@@ -1568,7 +1568,7 @@ def report_200x(label, note, shard_count=None, storage_label=None):
 
 
 class ShardLabelTests(unittest.TestCase):
-    # TRA-2: gcp_1m_hot_n2d_standard_32.json at 20102a3df564 labelled its TrajectDB target
+    # gcp_1m_hot_n2d_standard_32.json at 20102a3df564 labelled its TrajectDB target
     # "8-Shard" and its 200x note "8-shard", while the run recorded no shard count.
     TAIL = "Multi-Agent + 20 Monster Traces (250k spans/trace) vs ClickHouse Hot & Cold"
 
@@ -1600,7 +1600,7 @@ class ShardLabelTests(unittest.TestCase):
 
 
 class SoakClaimTests(unittest.TestCase):
-    # TRA-137: the soak artifact records no code revision, and earlier soak versions accepted the
+    # The soak artifact records no code revision, and earlier soak versions accepted the
     # final SUM(val) within a tolerance and checked concurrent reads for shape only.
     def test_published_soak_claims_are_reported(self):
         self.assertEqual(len(list(site.soak_claim_errors(README, README_SOAK_8391143))), 1)
@@ -1642,7 +1642,7 @@ class SoakClaimTests(unittest.TestCase):
 
 
 class ReproduceBlockTests(unittest.TestCase):
-    # TRA-110: the 5-benchmark page built tpch_bench, ran only the soak and had no TPC-H link.
+    # The 5-benchmark page built tpch_bench, ran only the soak and had no TPC-H link.
     # The build-and-run rule applies to the README and every docs/benchmarks page; the TPC-H
     # link is required on the 5-benchmark page only.
     def test_b04a274_block_is_reported(self):
@@ -1684,7 +1684,7 @@ class ReproduceBlockTests(unittest.TestCase):
 
 
 class ExclamationTests(unittest.TestCase):
-    # TRA-177: exclamation marks remained in documentation prose and example comments, for
+    # Exclamation marks remained in documentation prose and example comments, for
     # example docs/DEPLOY_ANY_CLOUD.md:16 and docs/SEARCH_AND_INDEXING.md:77 at fd5f00cc.
     PAGE = Path("docs/page.md")
 
@@ -1781,9 +1781,9 @@ class ExclamationTests(unittest.TestCase):
 
 
 class RollupO1ClaimTests(unittest.TestCase):
-    # TRA-279: a rollup save rewrites the whole rollup state, so rollup views are not O(1).
+    # A rollup save rewrites the whole rollup state, so rollup views are not O(1).
     def test_published_wordings_are_reported(self):
-        # docs/sql/statements-ddl.md:346 and src/server/routes.rs:11514 before TRA-279.
+        # docs/sql/statements-ddl.md:346 and src/server/routes.rs:11514 prior to rollup doc cleanup.
         ddl = Path("docs/sql/statements-ddl.md")
         text = ("& O(1) Incremental Rollup Views (`src/streaming/incremental_mv.rs`):**\n"
                 "Dedicated O(1) `ROLLUP VIEW`s (`CREATE ROLLUP VIEW`, `SHOW ROLLUP VIEWS`)\n")
