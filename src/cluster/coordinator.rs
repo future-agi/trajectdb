@@ -20536,12 +20536,10 @@ fn broadcast_cluster_ddl(
                 .next()
                 .unwrap_or(table.as_str())
                 .trim_matches(|c| c == '"' || c == '`');
-            matches!(
-                bare.to_ascii_lowercase().as_str(),
-                "spans" | "observations" | "traces"
-            ) && actions.iter().any(|a| {
-                matches!(a, crate::query::ast::AlterTableAction::DeleteWhere { .. })
-            })
+            crate::query::executor::normalize_builtin_extensible_table(bare) == Some("spans")
+                && actions.iter().any(|a| {
+                    matches!(a, crate::query::ast::AlterTableAction::DeleteWhere { .. })
+                })
         }
         _ => false,
     });
@@ -58589,52 +58587,63 @@ mod erase_seq_backfill_tests {
         mig.phase = RebalancePhase::Backfilling;
         *coord.state().active_migration.write().unwrap() = Some(mig);
 
-        let mut s = TcpStream::connect(&coord.addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let body = r#"{"query":"DELETE USER 'u1'"}"#;
-        let raw = format!(
-            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            coord.addr,
-            body.len()
-        );
-        s.write_all(raw.as_bytes()).unwrap();
-        let mut resp_bytes = Vec::new();
-        s.read_to_end(&mut resp_bytes).unwrap();
-        let resp_text = String::from_utf8_lossy(&resp_bytes);
-        assert!(resp_text.starts_with("HTTP/1.1 200"), "{resp_text}");
-        let json_part = resp_text.split("\r\n\r\n").nth(1).unwrap_or("");
-        let parsed = json::parse(json_part).expect("valid JSON response");
-        assert_eq!(
-            parsed.get("shards_queried").and_then(|v| v.as_i64()),
-            Some(4),
-            "shards_queried must include the deferred new shard: {json_part}"
-        );
-        let status_cell = parsed
-            .get("rows")
-            .and_then(|v| v.as_array())
-            .and_then(|rows| rows.first())
-            .and_then(|row| row.get("status"))
-            .and_then(|v| v.as_str());
-        assert_eq!(
-            status_cell,
-            Some("OK (4/4 shards)"),
-            "status must report 4/4 shards: {json_part}"
-        );
-        let committed: Vec<i64> = parsed
-            .get("committed_shards")
-            .and_then(|v| v.as_array())
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_i64())
-            .collect();
-        assert_eq!(committed, vec![0, 1, 2, 3], "unexpected committed_shards: {json_part}");
+        for sql in [
+            "DELETE USER 'u1'",
+            "ALTER TABLE tracer_observation_span_v2 DELETE WHERE user_id = 'u1'",
+            "ALTER TABLE spans DELETE WHERE user_id = 'u1'",
+        ] {
+            order.lock().unwrap().clear();
+            let mut s = TcpStream::connect(&coord.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let body = JsonValue::Object(BTreeMap::from([(
+                "query".into(),
+                JsonValue::String(sql.into()),
+            )]))
+            .to_canonical_string();
+            let raw = format!(
+                "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                coord.addr,
+                body.len()
+            );
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut resp_bytes = Vec::new();
+            s.read_to_end(&mut resp_bytes).unwrap();
+            let resp_text = String::from_utf8_lossy(&resp_bytes);
+            assert!(resp_text.starts_with("HTTP/1.1 200"), "{sql}: {resp_text}");
+            let json_part = resp_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed = json::parse(json_part).expect("valid JSON response");
+            assert_eq!(
+                parsed.get("shards_queried").and_then(|v| v.as_i64()),
+                Some(4),
+                "{sql}: shards_queried must include the deferred new shard: {json_part}"
+            );
+            let status_cell = parsed
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .and_then(|rows| rows.first())
+                .and_then(|row| row.get("status"))
+                .and_then(|v| v.as_str());
+            assert_eq!(
+                status_cell,
+                Some("OK (4/4 shards)"),
+                "{sql}: status must report 4/4 shards: {json_part}"
+            );
+            let committed: Vec<i64> = parsed
+                .get("committed_shards")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_i64())
+                .collect();
+            assert_eq!(committed, vec![0, 1, 2, 3], "{sql}: unexpected committed_shards: {json_part}");
 
-        let observed = order.lock().unwrap().clone();
-        assert_eq!(observed.len(), 4, "all 4 shards must be contacted: {observed:?}");
-        assert_eq!(
-            observed[3], 3,
-            "active_migration.new_shard_id (3) must be contacted strictly last: {observed:?}"
-        );
+            let observed = order.lock().unwrap().clone();
+            assert_eq!(observed.len(), 4, "{sql}: all 4 shards must be contacted: {observed:?}");
+            assert_eq!(
+                observed[3], 3,
+                "{sql}: active_migration.new_shard_id (3) must be contacted strictly last: {observed:?}"
+            );
+        }
 
         stop.store(true, Ordering::Release);
         let _ = j0.join();
@@ -58700,28 +58709,38 @@ mod erase_seq_backfill_tests {
         mig.phase = RebalancePhase::Backfilling;
         *coord.state().active_migration.write().unwrap() = Some(mig);
 
-        let mut s = TcpStream::connect(&coord.addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let body = r#"{"query":"DELETE USER 'u_fail'"}"#;
-        let raw = format!(
-            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            coord.addr,
-            body.len()
-        );
-        s.write_all(raw.as_bytes()).unwrap();
-        let mut resp_bytes = Vec::new();
-        s.read_to_end(&mut resp_bytes).unwrap();
-        let resp_text = String::from_utf8_lossy(&resp_bytes);
-        assert!(resp_text.starts_with("HTTP/1.1 503"), "expected 503: {resp_text}");
-        assert!(
-            resp_text.contains("not sent"),
-            "failed response must report new shard as 'not sent': {resp_text}"
-        );
-        let observed = hits.lock().unwrap().clone();
-        assert!(
-            !observed.contains(&3),
-            "new shard 3 must NOT be contacted when old shard 1 returned 503: {observed:?}"
-        );
+        for sql in [
+            "DELETE USER 'u_fail'",
+            "ALTER TABLE tracer_observation_span_v2 DELETE WHERE user_id = 'u_fail'",
+        ] {
+            hits.lock().unwrap().clear();
+            let mut s = TcpStream::connect(&coord.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let body = JsonValue::Object(BTreeMap::from([(
+                "query".into(),
+                JsonValue::String(sql.into()),
+            )]))
+            .to_canonical_string();
+            let raw = format!(
+                "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                coord.addr,
+                body.len()
+            );
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut resp_bytes = Vec::new();
+            s.read_to_end(&mut resp_bytes).unwrap();
+            let resp_text = String::from_utf8_lossy(&resp_bytes);
+            assert!(resp_text.starts_with("HTTP/1.1 503"), "{sql}: expected 503: {resp_text}");
+            assert!(
+                resp_text.contains("not sent"),
+                "{sql}: failed response must report new shard as 'not sent': {resp_text}"
+            );
+            let observed = hits.lock().unwrap().clone();
+            assert!(
+                !observed.contains(&3),
+                "{sql}: new shard 3 must NOT be contacted when old shard 1 returned 503: {observed:?}"
+            );
+        }
         stop.store(true, Ordering::Release);
         let _ = j0.join();
         let _ = j1.join();

@@ -3937,12 +3937,16 @@ fn test_16_two_coordinators_old_shard_503_skips_new_shard_and_idempotent_retry_e
     );
     let proxy1 = cluster.proxy1.as_ref().expect("proxy1 enabled");
 
-    // Seed traces of u_idem on shard 1 that relocate to shard 3, plus keepers on shard 1.
+    // Seed traces of u_idem and u_idem_alter on shard 1 that relocate to shard 3, plus keepers.
     let moving_tids = collect_trace_ids_matching(0x6100_0000_0000_0000u128, 30, Some(1), Some(3));
+    let alter_tids = collect_trace_ids_matching(0x6150_0000_0000_0000u128, 30, Some(1), Some(3));
     let keeper_tids = collect_trace_ids_matching(0x6200_0000_0000_0000u128, 20, Some(1), Some(3));
     let mut batch: Vec<(String, String, Option<&str>)> = Vec::new();
     for tid in &moving_tids {
         batch.push((tid.clone(), "u_idem".into(), None));
+    }
+    for tid in &alter_tids {
+        batch.push((tid.clone(), "u_idem_alter".into(), None));
     }
     for tid in &keeper_tids {
         batch.push((tid.clone(), "u_keep_16".into(), None));
@@ -3957,9 +3961,19 @@ fn test_16_two_coordinators_old_shard_503_skips_new_shard_and_idempotent_retry_e
         .unwrap(),
         30
     );
+    assert_eq!(
+        sql_query_count(
+            &cluster.shard_addrs[1],
+            &[],
+            "SELECT count(*) FROM spans WHERE user_id = 'u_idem_alter'"
+        )
+        .unwrap(),
+        30
+    );
 
-    // Pause shard 1's first span export so u_idem has not copied yet during attempt #1,
-    // fail the first POST /api/v1/query to shard 1 with HTTP 503, and pause shard 1's
+    // Pause shard 1's first span export so rows have not copied yet during attempt #1,
+    // fail the first two POST /api/v1/query requests to shard 1 with HTTP 503 (one for DELETE USER,
+    // one for ALTER TABLE tracer_observation_span_v2 DELETE WHERE), and pause shard 1's
     // export_scores so the rebalance stays in Backfilling right after shard 1's spans land
     // on shard 3.
     proxy1.add_rule(
@@ -3971,10 +3985,10 @@ fn test_16_two_coordinators_old_shard_503_skips_new_shard_and_idempotent_retry_e
         Some(&[1]),
     );
     proxy1.add_synthetic_status_rule(
-        "fail_s1_query_once",
+        "fail_s1_query_twice",
         "POST",
         "/api/v1/query",
-        &[1],
+        &[1, 2],
         503,
         r#"{"error":"shard 1 temporarily unavailable"}"#,
     );
@@ -3991,8 +4005,9 @@ fn test_16_two_coordinators_old_shard_503_skips_new_shard_and_idempotent_retry_e
     cluster.wait_coord_b_status("\"dual_write_active\":true");
     let _ = proxy1.wait_for_held("hold_s1_export", Duration::from_secs(30));
 
-    // Attempt #1 with Idempotency-Key: shard 1 returns 503 -> coord B must NOT send to shard 3
-    // and must report shard 3 as "not sent".
+    // Attempt #1a (DELETE USER) & #1b (ALTER TABLE tracer_observation_span_v2 DELETE WHERE) with
+    // Idempotency-Key: shard 1 returns 503 -> coord B must NOT send to shard 3 and must report
+    // shard 3 as "not sent".
     let idem_hdrs = [("Idempotency-Key", "idem-delete-u-idem-503-retry")];
     let (st1, resp1) = sql_exec(&cluster.coord_b, &idem_hdrs, "DELETE USER 'u_idem'");
     assert_eq!(st1, 503, "expected 503 when shard 1 fails: {resp1}");
@@ -4000,13 +4015,21 @@ fn test_16_two_coordinators_old_shard_503_skips_new_shard_and_idempotent_retry_e
         resp1.contains("not sent"),
         "error response must report deferred new shard as 'not sent': {resp1}"
     );
+    let alter_sql = "ALTER TABLE tracer_observation_span_v2 DELETE WHERE user_id = 'u_idem_alter'";
+    let idem_alter_hdrs = [("Idempotency-Key", "idem-alter-u-idem-503-retry")];
+    let (st1_alt, resp1_alt) = sql_exec(&cluster.coord_b, &idem_alter_hdrs, alter_sql);
+    assert_eq!(st1_alt, 503, "expected 503 for ALTER DELETE when shard 1 fails: {resp1_alt}");
+    assert!(
+        resp1_alt.contains("not sent"),
+        "ALTER DELETE failure must report deferred new shard as 'not sent': {resp1_alt}"
+    );
     assert_eq!(
         cluster.proxy3.count_started("POST", "/api/v1/query"),
         0,
-        "shard 3 must NOT receive DELETE USER when old shard 1 failed with 503"
+        "shard 3 must NOT receive DELETE USER or ALTER TABLE DELETE WHERE when old shard 1 failed with 503"
     );
 
-    // Now let shard 1's span page copy into shard 3 before the SDK retries with the same key.
+    // Now let shard 1's span page copy into shard 3 before retrying with the same keys.
     proxy1.release_one("hold_s1_export");
     let _ = proxy1.wait_for_held("hold_s1_scores", Duration::from_secs(30));
     assert_eq!(
@@ -4019,14 +4042,30 @@ fn test_16_two_coordinators_old_shard_503_skips_new_shard_and_idempotent_retry_e
         30,
         "shard 1's u_idem rows must have been copied to shard 3 before retry"
     );
+    assert_eq!(
+        sql_query_count(
+            &cluster.shard_addrs[3],
+            &[],
+            "SELECT count(*) FROM spans WHERE user_id = 'u_idem_alter'"
+        )
+        .unwrap(),
+        30,
+        "shard 1's u_idem_alter rows must have been copied to shard 3 before retry"
+    );
 
-    // Attempt #2 with the exact same Idempotency-Key: shard 1 now erases and returns 200, then
-    // shard 3 runs the erasure for the first time (no stale receipt) and erases the copied rows.
+    // Attempt #2a & #2b with the exact same Idempotency-Keys: shard 1 now erases and returns 200,
+    // then shard 3 runs each erasure for the first time (no stale receipt) and erases the copied rows.
     let (st2, resp2) = sql_exec(&cluster.coord_b, &idem_hdrs, "DELETE USER 'u_idem'");
-    assert_eq!(st2, 200, "idempotent retry must succeed: {resp2}");
+    assert_eq!(st2, 200, "idempotent DELETE USER retry must succeed: {resp2}");
     assert!(
         resp2.contains("OK (4/4 shards)") && resp2.contains("\"shards_queried\":4"),
         "retried DELETE USER must report OK (4/4 shards): {resp2}"
+    );
+    let (st2_alt, resp2_alt) = sql_exec(&cluster.coord_b, &idem_alter_hdrs, alter_sql);
+    assert_eq!(st2_alt, 200, "idempotent ALTER DELETE retry must succeed: {resp2_alt}");
+    assert!(
+        resp2_alt.contains("OK (4/4 shards)") && resp2_alt.contains("\"shards_queried\":4"),
+        "retried ALTER DELETE must report OK (4/4 shards): {resp2_alt}"
     );
 
     proxy1.release_one("hold_s1_scores");
@@ -4034,15 +4073,19 @@ fn test_16_two_coordinators_old_shard_503_skips_new_shard_and_idempotent_retry_e
     assert_eq!(rc, 200, "rebalance must COMMIT, got {rc}: {rb}");
     assert!(rb.contains("COMMITTED"), "{rb}");
 
-    let q_erased = "SELECT count(*) FROM spans WHERE user_id = 'u_idem'";
-    assert_eq!(sql_query_count(&cluster.coord_a, &[], q_erased).unwrap(), 0);
-    assert_eq!(sql_query_count(&cluster.coord_b, &[], q_erased).unwrap(), 0);
-    for (sid, saddr) in cluster.shard_addrs.iter().enumerate() {
-        assert_eq!(
-            sql_query_count(saddr, &[], q_erased).unwrap(),
-            0,
-            "shard {sid} must have 0 rows for u_idem after COMMITTED"
-        );
+    for q_erased in [
+        "SELECT count(*) FROM spans WHERE user_id = 'u_idem'",
+        "SELECT count(*) FROM spans WHERE user_id = 'u_idem_alter'",
+    ] {
+        assert_eq!(sql_query_count(&cluster.coord_a, &[], q_erased).unwrap(), 0);
+        assert_eq!(sql_query_count(&cluster.coord_b, &[], q_erased).unwrap(), 0);
+        for (sid, saddr) in cluster.shard_addrs.iter().enumerate() {
+            assert_eq!(
+                sql_query_count(saddr, &[], q_erased).unwrap(),
+                0,
+                "shard {sid} must have 0 rows for {q_erased} after COMMITTED"
+            );
+        }
     }
     assert_eq!(
         sql_query_count(
