@@ -2796,7 +2796,6 @@ pub(crate) fn in_snapshot_install() -> bool {
     IN_SNAPSHOT_INSTALL.get()
 }
 
-#[allow(dead_code)]
 pub(crate) fn snapshot_install_apply_level() -> Option<u32> {
     SNAPSHOT_INSTALL_APPLY_LEVEL.get()
 }
@@ -43123,6 +43122,10 @@ impl TrajectDb {
                             }
                         }
                     } else {
+                        let client_pointer = sp
+                            .attributes
+                            .values()
+                            .any(attr_contains_forged_cdc_prefix);
                         // If the incoming span carries an incomplete partial mask, merge older
                         // candidates in strictly descending `(version, is_deleted, rank)` order
                         // stopping at any tombstone barrier before checking identical-retry
@@ -43147,7 +43150,7 @@ impl TrajectDb {
                             && ex.max_ver_live_count >= 1
                             && ex.max_ver_all_identical
                             && match ex.max_ver_span.as_ref() {
-                                Some(existing_sp) => spans_logically_equal(
+                                Some(existing_sp) => match spans_logically_equal(
                                     existing_sp,
                                     &sp,
                                     &merkle_handle,
@@ -43161,7 +43164,10 @@ impl TrajectDb {
                                     } else {
                                         CostCompareMode::Standalone
                                     },
-                                )?,
+                                ) {
+                                    Err(_) if client_pointer => false,
+                                    r => r?,
+                                },
                                 None => false,
                             };
                         if is_identical_retry {
@@ -43177,6 +43183,33 @@ impl TrajectDb {
                             sp.replaced_eqver_ambiguous_cost = true;
                         }
                         let kept_refs = crate::storage::merkle_dag::span_merkle_refs(&sp);
+                        if !client_pointer
+                            && sp.attributes.values().any(attr_contains_forged_cdc_prefix)
+                            && (in_snapshot_install()
+                                || crate::cluster::apply_level::apply_semantics_at_least(
+                                    crate::cluster::apply_level::LEVEL_SPAN_MERGE_LONG_VALUES,
+                                ))
+                        {
+                            let hydrate_res = {
+                                let _level = in_snapshot_install()
+                                    .then(snapshot_install_apply_level)
+                                    .flatten()
+                                    .map(crate::cluster::apply_level::ApplyLevelScope::enter);
+                                hydrate_span_with_handle(&mut sp, &merkle_handle)
+                            };
+                            hydrate_res.map_err(|e| {
+                                if !in_snapshot_install()
+                                    && !in_replicated_apply()
+                                    && crate::cluster::multi_raft::current_raft_apply_entry()
+                                        .is_none()
+                                    && is_node_local_hydration_error(&e)
+                                {
+                                    map_span_hydration_error(e)
+                                } else {
+                                    e
+                                }
+                            })?;
+                        }
                         applied_versions.push((key.clone(), in_ver));
                         live_to_insert.push(sp);
                         live_updates_to_prune.insert(key.clone(), in_ver);

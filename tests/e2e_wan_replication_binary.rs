@@ -2118,3 +2118,100 @@ fn test_wan_erasure_replicates_and_scrubs_offline_queue() {
     drop(restarted);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_wan_partial_span_merge_long_values_complete_in_both_regions() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::codec::json;
+    use trajectdb::{DbConfig, Span, TrajectDb};
+
+    let dir = make_temp_dir("wan_partial_long_values");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        _eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid = "00f067aa0ba902b7";
+    let long_a = "a".repeat(3_000);
+    let long_b = "b".repeat(3_000);
+    let long_c = "c".repeat(3_000);
+
+    let parse = |raw: &str| Span::from_json(&json::parse(raw).unwrap()).unwrap();
+    let part1 = parse(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"input":"{long_a}","attributes":{{"tenant_id":"global-saas","p":"{long_b}","doc":{{"body":"{long_c}"}}}}}}"#
+    ));
+    let part2 = parse(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000,"attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    let part3 = parse(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","cost_usd":0.1,"attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+
+    for (idx, part) in [part1, part2, part3].into_iter().enumerate() {
+        us_db
+            .ingest_spans_dedup_as_role(vec![part], None)
+            .unwrap_or_else(|e| panic!("ingest part {} failed: {e:?}", idx + 1));
+        us_mesh
+            .sync_peer(&eu)
+            .unwrap_or_else(|e| panic!("sync part {} to eu-west-1 failed: {e:?}", idx + 1));
+    }
+
+    for (region, db) in [("us-east-1", &us_db), ("eu-west-1", &eu_db)] {
+        let rows = db
+            .query(&format!(
+                "SELECT name, output_text, status, start_ns, end_ns, cost_usd, \
+                 attributes->'input', attributes->'p' \
+                 FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1, "{region}: expected 1 row");
+        assert_eq!(rows[0][0].as_str(), Some("chat"), "{region}: name");
+        assert_eq!(rows[0][1].as_str(), Some("4"), "{region}: output_text");
+        assert_eq!(rows[0][2].as_str(), Some("OK"), "{region}: status");
+        assert_eq!(rows[0][3].as_i64(), Some(1_760_000_000_000_000_000), "{region}: start_ns");
+        assert_eq!(rows[0][4].as_i64(), Some(1_760_000_001_000_000_000), "{region}: end_ns");
+        let cost = rows[0][5].as_f64().unwrap();
+        assert!((cost - 0.1).abs() < 1e-9, "{region}: cost_usd={cost}");
+        assert_eq!(rows[0][6].as_str(), Some(long_a.as_str()), "{region}: input");
+        assert_eq!(rows[0][7].as_str(), Some(long_b.as_str()), "{region}: p");
+
+        let hydrated = db.get_trace_spans_hydrated_by_str(tid).unwrap();
+        assert_eq!(hydrated.len(), 1, "{region}: hydrated count");
+        let sp = &hydrated[0];
+        assert_eq!(
+            sp.attributes.get("input").and_then(|v| v.as_str()),
+            Some(long_a.as_str()),
+            "{region}: hydrated input"
+        );
+        assert_eq!(
+            sp.attributes.get("p").and_then(|v| v.as_str()),
+            Some(long_b.as_str()),
+            "{region}: hydrated p"
+        );
+        assert_eq!(
+            sp.attributes
+                .get("doc")
+                .and_then(|v| v.get("body"))
+                .and_then(|v| v.as_str()),
+            Some(long_c.as_str()),
+            "{region}: hydrated doc.body"
+        );
+        assert!(
+            !sp.to_json().to_canonical_string().contains("__tdb_cdc__"),
+            "{region}: must contain no __tdb_cdc__ pointers"
+        );
+    }
+
+    drop(_eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
