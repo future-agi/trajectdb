@@ -323,6 +323,7 @@ pub(super) struct Snapshot {
     key_ring: Option<crate::crypto::aead::KeyRing>,
     eval_lsm_snap: Option<crate::storage::eval_lsm::EvalLsmLinkedSnapshot>,
     ivf: Option<Arc<IvfVectorIndex>>,
+    write_order: bool,
 }
 
 #[derive(Clone)]
@@ -954,6 +955,7 @@ impl Snapshot {
             key_ring,
             eval_lsm_snap,
             ivf,
+            write_order: guard.columnar.write_order(),
         })
     }
 
@@ -1035,13 +1037,17 @@ impl Snapshot {
         }
         Ok(scanned)
     }
-    fn rank(&self, pos: Position, sp: &Span) -> (u64, bool, u64, usize) {
+    fn rank(&self, pos: Position, sp: &Span) -> (u64, bool, (u8, u64, u64), usize) {
         (
             span_lww_version(sp),
             span_is_lww_deleted(sp),
-            self.segments
-                .get(pos.0)
-                .map_or(u64::MAX, |s| s.zonemap.segment_id),
+            self.segments.get(pos.0).map_or((1, 0, 0), |s| {
+                if self.write_order {
+                    (0, s.zonemap.max_lsn, s.zonemap.segment_id)
+                } else {
+                    (0, 0, s.zonemap.segment_id)
+                }
+            }),
             pos.1,
         )
     }
