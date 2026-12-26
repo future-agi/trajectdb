@@ -17200,16 +17200,16 @@ impl ShardRaftGroup {
                     // every replica. The SQL is read the way the replica's handler reads it (raw
                     // text bodies, a trailing ClickHouse `FORMAT`, leading comments, migration
                     // statements, and level-2+ prepared `EXECUTE` / rollback / REST retention).
-                    let trimmed_path = path.trim_end_matches('/');
                     if method.eq_ignore_ascii_case("POST")
-                        && (matches!(
-                            trimmed_path,
+                        && matches!(
+                            path.as_str(),
                             "/api/v1/admin/retention"
                                 | "/api/v1/admin/migrations/rollback"
                                 | "/api/v1/query"
-                        ) || path.as_str() == "/")
+                                | "/"
+                        )
                         && (matches!(
-                            trimmed_path,
+                            path.as_str(),
                             "/api/v1/admin/retention" | "/api/v1/admin/migrations/rollback"
                         ) || replicated_query_body_sql(&auth_req)
                             .is_some_and(|(s, _)| is_execute_sql_prefix(&s))
@@ -18198,7 +18198,7 @@ impl ShardRaftGroup {
     ) -> Result<bool> {
         let mut analyze_prechecked = false;
         let method = req.method.to_ascii_uppercase();
-        let path = req.path.trim_end_matches('/');
+        let path = req.path.as_str();
         if method == "POST"
             && matches!(
                 path,
@@ -63538,7 +63538,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_rollback_leader_precheck_tracked_names_ownership_alerts_branches_and_slash_all_levels() {
+    fn migration_rollback_leader_precheck_tracked_names_ownership_alerts_and_branches_all_levels() {
         let rollback_body = |version: &str, sqls: &[&str]| -> String {
             let mut body = BTreeMap::new();
             body.insert("version".into(), JsonValue::String(version.into()));
@@ -63756,24 +63756,6 @@ mod tests {
                     "migration 'v_br' inverse statement 1/1 (DROP BRANCH 'b1') failed:",
                     "lacks SELECT privilege on table 'spans'",
                 ),
-                (
-                    "trailing_slash_refuses_missing_master_key",
-                    "/api/v1/admin/migrations/rollback/",
-                    super_tok,
-                    "v_slash_k",
-                    vec![CREATE_N_IFNE_ENC],
-                    "migration 'v_slash_k' inverse statement 1/1",
-                    "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing",
-                ),
-                (
-                    "trailing_slash_refuses_non_superuser_alert",
-                    "/api/v1/admin/migrations/rollback/",
-                    ops_tok,
-                    "v_slash_al",
-                    vec![DROP_ALERT_WILD],
-                    "migration 'v_slash_al' inverse statement 1/1",
-                    "dropping wildcard tenant '*' continuous alert requires SUPERUSER privileges",
-                ),
             ];
             if level < crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD {
                 refused_cases.push((
@@ -63815,33 +63797,6 @@ mod tests {
             assert!(
                 db.custom_tables().sql_table_name("a").is_none(),
                 "level {level}: table `a` must not be created after refused list 1"
-            );
-
-            // Trailing-slash rollback also pins apply level in pre_authorize_local_http_write_at_level.
-            let slash_ok_req = HttpRequest {
-                method: "POST".into(),
-                path: "/api/v1/admin/migrations/rollback/".into(),
-                query: String::new(),
-                headers: HashMap::new(),
-                body: rollback_body("v_slash_pin", &["SELECT 1"]).into_bytes(),
-            };
-            let super_principal = crate::engine::AuthenticatedPrincipal {
-                actor: "rb_super".into(),
-                resolved_role: Some("rb_super".into()),
-                is_superuser: true,
-                is_admin: true,
-                can_write: true,
-                tenant_scopes: Vec::new(),
-                unscoped_single_tenant: false,
-                auth_method: "api_key",
-                forwarding_credential: None,
-            };
-            assert_eq!(
-                leader
-                    .pre_authorize_local_http_write_at_level(&slash_ok_req, &super_principal, level)
-                    .unwrap_or_else(|e| panic!("level {level} trailing-slash rollback failed: {e:?}")),
-                crate::query::executor::DdlPreCheckOutcome::ProceedPinned,
-                "level {level}: trailing-slash rollback must pin apply level"
             );
 
             // ALTER TABLE spans ADD COLUMN x String ENCRYPTED without master key reaches apply and
@@ -64055,6 +64010,618 @@ mod tests {
                 db_k.custom_tables().sql_table_name("a").is_some()
                     && db_k.custom_tables().sql_table_name("n").is_some(),
                 "level {level}: both tables `a` and `n` must exist after accepted list 1"
+            );
+
+            drop(leader_k);
+            drop(db_k);
+            let _ = fs::remove_dir_all(&dir_k);
+        }
+    }
+
+    #[test]
+    fn migration_rollback_leader_precheck_mv_rel_default_prefix_and_case_names_all_levels() {
+        let rollback_body = |version: &str, sqls: &[&str]| -> String {
+            let mut body = BTreeMap::new();
+            body.insert("version".into(), JsonValue::String(version.into()));
+            body.insert(
+                "inverse_sqls".into(),
+                JsonValue::Array(
+                    sqls.iter()
+                        .map(|s| JsonValue::String((*s).to_string()))
+                        .collect(),
+                ),
+            );
+            JsonValue::Object(body).to_canonical_string()
+        };
+        let record_body = |version: &str, sqls: &[&str]| -> String {
+            let mut body = BTreeMap::new();
+            body.insert("version".into(), JsonValue::String(version.into()));
+            body.insert(
+                "statements".into(),
+                JsonValue::Array(
+                    sqls.iter()
+                        .map(|s| JsonValue::String((*s).to_string()))
+                        .collect(),
+                ),
+            );
+            JsonValue::Object(body).to_canonical_string()
+        };
+        let log_len = |group: &ShardRaftGroup| -> u64 {
+            group.runtime.lock().unwrap().node.last_log_index()
+        };
+        let run_ok_200 = |leader: &ShardRaftGroup,
+                          tok: &str,
+                          path: &str,
+                          body: &str,
+                          label: &str| {
+            let before = log_len(leader);
+            let (idx, _, _) = leader
+                .propose_cmd_local(admin_http_post(tok, path, body), None)
+                .unwrap_or_else(|e| panic!("{label}: expected acceptance, got {e:?}"))
+                .unwrap();
+            assert!(idx > before, "{label}: log index must advance");
+            leader.apply_committed().unwrap();
+            assert!(
+                leader.apply_halted_index().is_none(),
+                "{label}: apply must not halt"
+            );
+            let (status, resp_body) = leader
+                .applied_http_response(idx)
+                .unwrap_or_else(|| panic!("{label}: missing applied HTTP response"));
+            assert_eq!(
+                status,
+                200,
+                "{label}: expected HTTP 200, got {status} {}",
+                String::from_utf8_lossy(&resp_body)
+            );
+        };
+
+        for level in [1u32, 2, 3] {
+            // --- Part A: No master key ---
+            let dir = temp_dir(&format!("mig_rb_precheck_r3_plain_l{level}"));
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            let super_tok = "tok_rb3_super";
+            let writer_tok = "tok_rb3_writer";
+            db.create_role(crate::security::RoleDef {
+                role_name: "rb_super".into(),
+                is_superuser: true,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some(super_tok.into()),
+                created_ns: 1,
+            })
+            .unwrap();
+            db.create_role(crate::security::RoleDef {
+                role_name: "writer".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some(writer_tok.into()),
+                created_ns: 1,
+            })
+            .unwrap();
+            db.query("CREATE TABLE d_src (id String, v String) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query_as_role(
+                "CREATE MATERIALIZED VIEW w_mv_rep AS SELECT 1 AS v",
+                Some("writer"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "CREATE MATERIALIZED VIEW w_src_mv TO tgt_mv AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+                Some("writer"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "CREATE TABLE w_rel_over_ct (id Int64) ENGINE = MergeTree ORDER BY id",
+                Some("writer"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "CREATE TABLE traces (id INT PRIMARY KEY, v TEXT)",
+                Some("writer"),
+            )
+            .unwrap();
+            db.query_as_role("CREATE VIEW w_v_def AS SELECT 1 AS v", Some("writer"))
+                .unwrap();
+            db.query_as_role("CREATE VIEW w_v_rep AS SELECT 1 AS v", Some("writer"))
+                .unwrap();
+            db.query_as_role(
+                "CREATE DICTIONARY w_dict_def (id String, v String DEFAULT '') PRIMARY KEY id                  SOURCE(CLICKHOUSE(TABLE 'd_src')) LAYOUT(HASHED()) LIFETIME(0)",
+                Some("writer"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "CREATE DICTIONARY w_dict_rep (id String, v String DEFAULT '') PRIMARY KEY id                  SOURCE(CLICKHOUSE(TABLE 'd_src')) LAYOUT(HASHED()) LIFETIME(0)",
+                Some("writer"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "CREATE MATERIALIZED VIEW w_mv_def AS SELECT 1 AS v",
+                Some("writer"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "CREATE MATERIALIZED VIEW w_mv_def2 AS SELECT 1 AS v",
+                Some("writer"),
+            )
+            .unwrap();
+            db.query("CREATE VIEW v_enc_def AS SELECT 1 AS v").unwrap();
+            db.query("CREATE MATERIALIZED VIEW mv_enc_def AS SELECT 1 AS v")
+                .unwrap();
+            db.query("CREATE VIEW v_rec_def AS SELECT 1 AS v").unwrap();
+            db.query("CREATE VIEW v_rec_exec AS SELECT 1 AS v").unwrap();
+            db.query_as_role(
+                "PREPARE p_drop_rec_v AS DROP VIEW default.v_rec_exec",
+                Some("rb_super"),
+            )
+            .unwrap();
+
+            let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap();
+            leader.trigger_election().unwrap();
+            leader
+                .propose_cmd_local(MultiRaftCmd::Noop, None)
+                .unwrap()
+                .unwrap();
+            leader.apply_committed().unwrap();
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.active_apply_level = level;
+                rt.last_catalog_change_index = rt.persisted_applied_index;
+            }
+
+            // 1a. Superuser replaces another role's materialized view.
+            run_ok_200(
+                &leader,
+                super_tok,
+                "/api/v1/admin/migrations/rollback",
+                &rollback_body(
+                    "v_su_mv",
+                    &["CREATE MATERIALIZED VIEW w_mv_rep AS SELECT 2 AS v"],
+                ),
+                &format!("level {level} superuser replace writer MV"),
+            );
+            assert_eq!(
+                db.query("SELECT v FROM w_mv_rep").unwrap().rows,
+                vec![vec![JsonValue::Int(2)]],
+                "level {level}: w_mv_rep must reflect replacement definition"
+            );
+
+            // 1b. View with ENGINE whose name is the target of another view.
+            run_ok_200(
+                &leader,
+                super_tok,
+                "/api/v1/admin/migrations/rollback",
+                &rollback_body(
+                    "v_ch_mv_tgt",
+                    &[
+                        "CREATE MATERIALIZED VIEW tgt_mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+                    ],
+                ),
+                &format!("level {level} ENGINE view over target name"),
+            );
+            assert!(
+                db.mv_catalog().has_mv_by_name("tgt_mv").unwrap(),
+                "level {level}: incremental MV `tgt_mv` must be created"
+            );
+
+            // 1c. Relational CREATE TABLE over another role's custom table.
+            run_ok_200(
+                &leader,
+                super_tok,
+                "/api/v1/admin/migrations/rollback",
+                &rollback_body(
+                    "v_rel_over_ct",
+                    &["CREATE TABLE w_rel_over_ct (id INT PRIMARY KEY, v TEXT)"],
+                ),
+                &format!("level {level} relational CREATE TABLE over writer custom table"),
+            );
+            assert!(
+                db.inner
+                    .read()
+                    .unwrap()
+                    .eval_lsm
+                    .user_table_exists("w_rel_over_ct")
+                    .unwrap(),
+                "level {level}: relational table `w_rel_over_ct` must exist"
+            );
+
+            // 1d. Still refused: CREATE TABLE traces (...) over another role's table.
+            let before_traces = log_len(&leader);
+            let err_traces = leader
+                .propose_cmd_local(
+                    admin_http_post(
+                        super_tok,
+                        "/api/v1/admin/migrations/rollback",
+                        &rollback_body(
+                            "v_traces_own",
+                            &["CREATE TABLE traces (id INT PRIMARY KEY, v TEXT)"],
+                        ),
+                    ),
+                    None,
+                )
+                .expect_err(&format!(
+                    "level {level}: CREATE TABLE traces over writer table must refuse"
+                ));
+            assert!(
+                matches!(err_traces, DbError::PermissionDenied(_)),
+                "level {level}: expected PermissionDenied for traces, got {err_traces:?}"
+            );
+            assert!(
+                err_traces
+                    .to_string()
+                    .contains("migration 'v_traces_own' inverse statement 1/1")
+                    && err_traces
+                        .to_string()
+                        .contains("unavailable in this ownership scope"),
+                "level {level}: unexpected traces refusal message: {err_traces}"
+            );
+            assert_eq!(log_len(&leader), before_traces);
+            assert_eq!(
+                db.custom_tables()
+                    .describe_table("traces")
+                    .unwrap()
+                    .owner_role
+                    .as_deref(),
+                Some("writer"),
+                "level {level}: writer's `traces` table must stay unchanged"
+            );
+
+            // 2a. default. names for views (DROP VIEW default.v and CREATE OR REPLACE VIEW default.v).
+            run_ok_200(
+                &leader,
+                super_tok,
+                "/api/v1/admin/migrations/rollback",
+                &rollback_body(
+                    "v_def_v_drop",
+                    &[
+                        "DROP VIEW default.w_v_def",
+                        "CREATE VIEW w_v_def AS SELECT 2 AS v",
+                    ],
+                ),
+                &format!("level {level} DROP VIEW default.w_v_def + CREATE VIEW w_v_def"),
+            );
+            assert_eq!(
+                db.query("SELECT v FROM w_v_def").unwrap().rows,
+                vec![vec![JsonValue::Int(2)]],
+                "level {level}: w_v_def must return 2 after default. drop + create"
+            );
+            assert_eq!(
+                db.inner
+                    .read()
+                    .unwrap()
+                    .eval_lsm
+                    .get_materialized_view("w_v_def")
+                    .unwrap()
+                    .unwrap()
+                    .owner_role,
+                None,
+                "level {level}: w_v_def must be admin-owned"
+            );
+
+            run_ok_200(
+                &leader,
+                super_tok,
+                "/api/v1/admin/migrations/rollback",
+                &rollback_body(
+                    "v_def_v_rep",
+                    &[
+                        "CREATE OR REPLACE VIEW default.w_v_rep AS SELECT 2 AS v",
+                        "CREATE VIEW IF NOT EXISTS w_v_rep AS SELECT 3 AS v",
+                    ],
+                ),
+                &format!("level {level} CREATE OR REPLACE VIEW default.w_v_rep + CREATE VIEW IF NOT EXISTS w_v_rep"),
+            );
+            assert_eq!(
+                db.query("SELECT v FROM w_v_rep").unwrap().rows,
+                vec![vec![JsonValue::Int(2)]],
+                "level {level}: w_v_rep must return 2 after default. replace"
+            );
+            assert_eq!(
+                db.inner
+                    .read()
+                    .unwrap()
+                    .eval_lsm
+                    .get_materialized_view("w_v_rep")
+                    .unwrap()
+                    .unwrap()
+                    .owner_role,
+                None,
+                "level {level}: w_v_rep must be admin-owned"
+            );
+
+            // 2b. default. names for dictionaries.
+            run_ok_200(
+                &leader,
+                super_tok,
+                "/api/v1/admin/migrations/rollback",
+                &rollback_body(
+                    "v_def_dict_drop",
+                    &[
+                        "DROP DICTIONARY default.w_dict_def",
+                        "CREATE DICTIONARY w_dict_def (id String, v String DEFAULT '') PRIMARY KEY id                          SOURCE(CLICKHOUSE(TABLE 'd_src')) LAYOUT(HASHED()) LIFETIME(0)",
+                    ],
+                ),
+                &format!("level {level} DROP DICTIONARY default.w_dict_def + CREATE DICTIONARY w_dict_def"),
+            );
+            assert_eq!(
+                db.dictionaries()
+                    .get_dictionary("w_dict_def")
+                    .unwrap()
+                    .expect("w_dict_def must exist")
+                    .owner_role,
+                None,
+                "level {level}: w_dict_def must be admin-owned"
+            );
+
+            run_ok_200(
+                &leader,
+                super_tok,
+                "/api/v1/admin/migrations/rollback",
+                &rollback_body(
+                    "v_def_dict_rep",
+                    &[
+                        "CREATE OR REPLACE DICTIONARY default.w_dict_rep (id String, v String DEFAULT '') PRIMARY KEY id                          SOURCE(CLICKHOUSE(TABLE 'd_src')) LAYOUT(HASHED()) LIFETIME(0)",
+                        "CREATE DICTIONARY IF NOT EXISTS w_dict_rep (id String, v String DEFAULT '') PRIMARY KEY id                          SOURCE(CLICKHOUSE(TABLE 'd_src')) LAYOUT(HASHED()) LIFETIME(0)",
+                    ],
+                ),
+                &format!("level {level} CREATE OR REPLACE DICTIONARY default.w_dict_rep + IF NOT EXISTS"),
+            );
+            assert_eq!(
+                db.dictionaries()
+                    .get_dictionary("w_dict_rep")
+                    .unwrap()
+                    .expect("w_dict_rep must exist")
+                    .owner_role,
+                None,
+                "level {level}: w_dict_rep must be admin-owned"
+            );
+
+            // 2c. default. names for materialized views + key check after DROP VIEW / DROP MV default.*
+            run_ok_200(
+                &leader,
+                super_tok,
+                "/api/v1/admin/migrations/rollback",
+                &rollback_body(
+                    "v_def_mv_to_v",
+                    &[
+                        "DROP MATERIALIZED VIEW default.w_mv_def",
+                        "CREATE VIEW w_mv_def AS SELECT 2 AS v",
+                    ],
+                ),
+                &format!("level {level} DROP MV default.w_mv_def + CREATE VIEW w_mv_def"),
+            );
+            assert_eq!(
+                db.query("SELECT v FROM w_mv_def").unwrap().rows,
+                vec![vec![JsonValue::Int(2)]],
+                "level {level}: w_mv_def must return 2"
+            );
+            assert_eq!(
+                db.inner
+                    .read()
+                    .unwrap()
+                    .eval_lsm
+                    .get_materialized_view("w_mv_def")
+                    .unwrap()
+                    .unwrap()
+                    .owner_role,
+                None,
+                "level {level}: w_mv_def must be admin-owned"
+            );
+
+            run_ok_200(
+                &leader,
+                super_tok,
+                "/api/v1/admin/migrations/rollback",
+                &rollback_body(
+                    "v_def_mv_recreate",
+                    &[
+                        "DROP MATERIALIZED VIEW default.w_mv_def2",
+                        "CREATE MATERIALIZED VIEW w_mv_def2 AS SELECT 2 AS v",
+                    ],
+                ),
+                &format!("level {level} DROP MV default.w_mv_def2 + CREATE MV w_mv_def2"),
+            );
+            assert_eq!(
+                db.query("SELECT v FROM w_mv_def2").unwrap().rows,
+                vec![vec![JsonValue::Int(2)]],
+                "level {level}: w_mv_def2 must return 2"
+            );
+
+            for (label, ver, sqls) in [
+                (
+                    "drop_default_view_then_ifne_encrypted",
+                    "v_drop_def_v_enc",
+                    vec![
+                        "DROP VIEW default.v_enc_def",
+                        "CREATE TABLE IF NOT EXISTS v_enc_def (id Int64, x String ENCRYPTED) ENGINE = MergeTree ORDER BY id",
+                    ],
+                ),
+                (
+                    "drop_default_mv_then_ifne_encrypted",
+                    "v_drop_def_mv_enc",
+                    vec![
+                        "DROP MATERIALIZED VIEW default.mv_enc_def",
+                        "CREATE TABLE IF NOT EXISTS mv_enc_def (id Int64, x String ENCRYPTED) ENGINE = MergeTree ORDER BY id",
+                    ],
+                ),
+            ] {
+                let before = log_len(&leader);
+                let err = leader
+                    .propose_cmd_local(
+                        admin_http_post(
+                            super_tok,
+                            "/api/v1/admin/migrations/rollback",
+                            &rollback_body(ver, &sqls),
+                        ),
+                        None,
+                    )
+                    .expect_err(&format!(
+                        "level {level} {label}: must still check master key after DROP default.*"
+                    ));
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "level {level} {label}: expected PermissionDenied, got {err:?}"
+                );
+                assert!(
+                    err.to_string().contains("inverse statement 2/2")
+                        && err
+                            .to_string()
+                            .contains("SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing"),
+                    "level {level} {label}: unexpected error: {err}"
+                );
+                assert_eq!(log_len(&leader), before);
+            }
+
+            // 2d. /migrations/record with DROP VIEW default.v (direct and via EXECUTE) at levels 1-3.
+            run_ok_200(
+                &leader,
+                super_tok,
+                "/api/v1/admin/migrations/record",
+                &record_body(
+                    "v_rec_def",
+                    &[
+                        "DROP VIEW default.v_rec_def",
+                        "CREATE TABLE v_rec_def (id Int64) ENGINE = MergeTree ORDER BY id",
+                    ],
+                ),
+                &format!("level {level} /migrations/record DROP VIEW default.v_rec_def + CREATE TABLE"),
+            );
+            assert!(
+                db.custom_tables().has_table_exact("v_rec_def").unwrap(),
+                "level {level}: custom table `v_rec_def` must exist after /migrations/record"
+            );
+
+            run_ok_200(
+                &leader,
+                super_tok,
+                "/api/v1/admin/migrations/record",
+                &record_body(
+                    "v_rec_exec",
+                    &[
+                        "EXECUTE p_drop_rec_v",
+                        "CREATE TABLE v_rec_exec (id Int64) ENGINE = MergeTree ORDER BY id",
+                    ],
+                ),
+                &format!("level {level} /migrations/record EXECUTE DROP VIEW default.v_rec_exec + CREATE TABLE"),
+            );
+            assert!(
+                db.custom_tables().has_table_exact("v_rec_exec").unwrap(),
+                "level {level}: custom table `v_rec_exec` must exist after EXECUTE /migrations/record"
+            );
+
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+
+            // --- Part B: Master key set, named key 'k' shredded; custom tables Ev and ev ---
+            let dir_k = temp_dir(&format!("mig_rb_precheck_r3_case_l{level}"));
+            let kr = crate::crypto::aead::KeyRing::new(1, [0x42u8; 32]);
+            let mut db_cfg = DbConfig::new(dir_k.join("db"));
+            db_cfg.key_ring = Some(kr);
+            let db_k = Arc::new(TrajectDb::open(db_cfg).unwrap());
+            db_k.create_role(crate::security::RoleDef {
+                role_name: "rb_super".into(),
+                is_superuser: true,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some(super_tok.into()),
+                created_ns: 1,
+            })
+            .unwrap();
+            db_k.create_named_encryption_key("k", [0x77u8; 32]).unwrap();
+            db_k.query("SHRED ENCRYPTION KEY k").unwrap();
+            db_k.query("CREATE TABLE ev (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db_k.query("CREATE TABLE Ev (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            assert!(
+                db_k.custom_tables().has_table_exact("ev").unwrap()
+                    && db_k.custom_tables().has_table_exact("Ev").unwrap(),
+                "level {level}: both `ev` and `Ev` must coexist"
+            );
+
+            let leader_k = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir_k.join("raft"),
+                db_k.clone(),
+            ))
+            .unwrap();
+            leader_k.trigger_election().unwrap();
+            leader_k
+                .propose_cmd_local(MultiRaftCmd::Noop, None)
+                .unwrap()
+                .unwrap();
+            leader_k.apply_committed().unwrap();
+            {
+                let mut rt = leader_k.runtime.lock().unwrap();
+                rt.active_apply_level = level;
+                rt.last_catalog_change_index = rt.persisted_applied_index;
+            }
+
+            // Dropping `ev` must NOT hide `Ev` from ALTER TABLE key validation.
+            let before_alt = log_len(&leader_k);
+            let err_alt = leader_k
+                .propose_cmd_local(
+                    admin_http_post(
+                        super_tok,
+                        "/api/v1/admin/migrations/rollback",
+                        &rollback_body(
+                            "v_drop_ev_alter_Ev",
+                            &[
+                                "DROP TABLE ev",
+                                "ALTER TABLE Ev ADD COLUMN x String ENCRYPTED WITH KEY 'k'",
+                            ],
+                        ),
+                    ),
+                    None,
+                )
+                .expect_err(&format!(
+                    "level {level}: DROP TABLE ev + ALTER TABLE Ev with shredded key must refuse"
+                ));
+            assert!(
+                matches!(err_alt, DbError::PermissionDenied(_))
+                    && err_alt.to_string().contains("requires encryption key 'k'"),
+                "level {level}: unexpected error for ALTER TABLE Ev: {err_alt:?}"
+            );
+            assert_eq!(log_len(&leader_k), before_alt);
+            assert!(db_k.custom_tables().has_table_exact("ev").unwrap());
+
+            // Dropping `ev` must NOT mark `Ev` dropped for CREATE TABLE IF NOT EXISTS Ev (... ENCRYPTED WITH KEY 'k').
+            run_ok_200(
+                &leader_k,
+                super_tok,
+                "/api/v1/admin/migrations/rollback",
+                &rollback_body(
+                    "v_drop_ev_ifne_Ev",
+                    &[
+                        "DROP TABLE ev",
+                        "CREATE TABLE IF NOT EXISTS Ev (id Int64, x String ENCRYPTED WITH KEY 'k') ENGINE = MergeTree ORDER BY id",
+                    ],
+                ),
+                &format!("level {level} DROP TABLE ev + CREATE TABLE IF NOT EXISTS Ev with shredded key"),
+            );
+            assert!(
+                !db_k.custom_tables().has_table_exact("ev").unwrap(),
+                "level {level}: `ev` must be dropped"
+            );
+            assert!(
+                db_k.custom_tables().has_table_exact("Ev").unwrap(),
+                "level {level}: `Ev` must remain intact"
             );
 
             drop(leader_k);

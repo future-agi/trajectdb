@@ -5249,9 +5249,15 @@ pub(crate) fn pre_check_migration_custom_table_collisions(
                 } else {
                     stored_dialect
                 };
-                if let Ok(inner_stmt) =
+                if let Ok(mut inner_stmt) =
                     crate::query::parser::parse_query_in_database(&bound_sql, dialect, None)
                 {
+                    let _ = crate::query::namespace::bind_statement_allow_missing(
+                        db,
+                        &mut inner_stmt,
+                        "default",
+                        false,
+                    );
                     visit_stmt(
                         db,
                         &inner_stmt,
@@ -5390,9 +5396,16 @@ pub(crate) fn pre_check_migration_custom_table_collisions(
     }
 
     for stmt in stmts {
+        let mut bound = stmt.clone();
+        let _ = crate::query::namespace::bind_statement_allow_missing(
+            db,
+            &mut bound,
+            "default",
+            false,
+        );
         visit_stmt(
             db,
-            stmt,
+            &bound,
             active_role,
             caller.is_superuser,
             apply_level,
@@ -5861,10 +5874,8 @@ fn check_rollback_encrypted_columns_keys<'a>(
 /// rollback's inverse statement list on the shard leader.
 #[derive(Default)]
 struct RollbackCatalogState {
-    created_custom_exact: HashSet<String>,
-    created_custom_default_exact: HashSet<String>,
-    created_custom_by_lower: HashMap<String, String>,
-    cleared_custom_lower: HashSet<String>,
+    created_custom: HashMap<String, String>,
+    cleared_custom_exact: HashSet<String>,
     created_rel_tables: HashSet<String>,
     cleared_rel_tables: HashSet<String>,
     created_views: HashSet<String>,
@@ -5873,16 +5884,31 @@ struct RollbackCatalogState {
 }
 
 impl RollbackCatalogState {
+    fn resolve_live_custom_name(&self, db: &TrajectDb, name: &str) -> Result<Option<String>> {
+        if self.created_custom.contains_key(name)
+            || (!self.cleared_custom_exact.contains(name)
+                && db.custom_tables().has_table_exact(name)?)
+        {
+            return Ok(Some(name.to_string()));
+        }
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            let low = name.to_ascii_lowercase();
+            if self.created_custom.contains_key(&low)
+                || (!self.cleared_custom_exact.contains(&low)
+                    && db.custom_tables().has_table_exact(&low)?)
+            {
+                return Ok(Some(low));
+            }
+        }
+        Ok(None)
+    }
+
     fn record_create_custom(&mut self, database: Option<&str>, name: &str) {
         let db_name = database.unwrap_or("default");
-        let low = name.to_ascii_lowercase();
-        self.touched_names.insert(low.clone());
-        self.cleared_custom_lower.remove(&low);
-        self.created_custom_exact.insert(name.to_string());
-        if db_name.eq_ignore_ascii_case("default") {
-            self.created_custom_default_exact.insert(name.to_string());
-        }
-        self.created_custom_by_lower.insert(low, db_name.to_string());
+        self.touched_names.insert(name.to_ascii_lowercase());
+        self.cleared_custom_exact.remove(name);
+        self.created_custom
+            .insert(name.to_string(), db_name.to_string());
     }
 
     fn record_create_rel(&mut self, name: &str) {
@@ -5920,19 +5946,17 @@ impl RollbackCatalogState {
             self.cleared_rel_tables.insert(low.clone());
             self.created_rel_tables.remove(&low);
         }
-        let created_matches = self
-            .created_custom_by_lower
-            .get(&low)
-            .is_some_and(|d| d.eq_ignore_ascii_case(drop_db));
-        let existing_matches = !self.cleared_custom_lower.contains(&low)
-            && db.custom_tables().table_exists_in_database(name, drop_db)?;
-        if created_matches || existing_matches {
-            self.cleared_custom_lower.insert(low.clone());
-            self.created_custom_by_lower.remove(&low);
-            self.created_custom_exact
-                .retain(|n| !n.eq_ignore_ascii_case(name));
-            self.created_custom_default_exact
-                .retain(|n| !n.eq_ignore_ascii_case(name));
+        if let Some(actual) = self.resolve_live_custom_name(db, name)? {
+            let matches_db = if let Some(created_db) = self.created_custom.get(&actual) {
+                created_db.eq_ignore_ascii_case(drop_db)
+            } else {
+                db.custom_tables()
+                    .table_exists_in_database_exact(&actual, drop_db)?
+            };
+            if matches_db {
+                self.cleared_custom_exact.insert(actual.clone());
+                self.created_custom.remove(&actual);
+            }
         }
         Ok(())
     }
@@ -5952,25 +5976,21 @@ impl RollbackCatalogState {
         if name.eq_ignore_ascii_case("default") || name.eq_ignore_ascii_case("system") {
             return Ok(());
         }
-        let mut dropped_lows: Vec<String> = self
-            .created_custom_by_lower
+        let mut dropped_exact: Vec<String> = self
+            .created_custom
             .iter()
             .filter(|(_, d)| d.eq_ignore_ascii_case(name))
             .map(|(k, _)| k.clone())
             .collect();
         for schema in db.custom_tables().list_tables()? {
             if schema.database.eq_ignore_ascii_case(name) {
-                dropped_lows.push(schema.name.to_ascii_lowercase());
+                dropped_exact.push(schema.name);
             }
         }
-        for low in dropped_lows {
-            self.touched_names.insert(low.clone());
-            self.cleared_custom_lower.insert(low.clone());
-            self.created_custom_by_lower.remove(&low);
-            self.created_custom_exact
-                .retain(|n| !n.eq_ignore_ascii_case(&low));
-            self.created_custom_default_exact
-                .retain(|n| !n.eq_ignore_ascii_case(&low));
+        for exact in dropped_exact {
+            self.touched_names.insert(exact.to_ascii_lowercase());
+            self.cleared_custom_exact.insert(exact.clone());
+            self.created_custom.remove(&exact);
         }
         Ok(())
     }
@@ -5983,36 +6003,25 @@ impl RollbackCatalogState {
         new_name: &str,
     ) -> Result<()> {
         let old_db = old_database.unwrap_or("default");
-        let old_low = old_name.to_ascii_lowercase();
-        let new_low = new_name.to_ascii_lowercase();
-        self.touched_names.insert(old_low.clone());
-        self.touched_names.insert(new_low.clone());
-        if old_name == new_name {
-            return Ok(());
-        }
-        let old_created_db = self.created_custom_by_lower.get(&old_low).cloned();
-        let old_is_custom = old_created_db
-            .as_deref()
-            .is_some_and(|d| d.eq_ignore_ascii_case(old_db))
-            || (!self.cleared_custom_lower.contains(&old_low)
-                && db.custom_tables().table_exists_in_database(old_name, old_db)?);
-        if old_is_custom {
-            self.created_custom_by_lower.remove(&old_low);
-            self.created_custom_exact
-                .retain(|n| !n.eq_ignore_ascii_case(old_name));
-            self.created_custom_default_exact
-                .retain(|n| !n.eq_ignore_ascii_case(old_name));
-            self.cleared_custom_lower.insert(old_low.clone());
-            if old_low != new_low {
-                self.cleared_custom_lower.remove(&new_low);
+        self.touched_names.insert(old_name.to_ascii_lowercase());
+        self.touched_names.insert(new_name.to_ascii_lowercase());
+        if let Some(actual_old) = self.resolve_live_custom_name(db, old_name)? {
+            if actual_old == new_name {
+                return Ok(());
             }
-            self.created_custom_exact.insert(new_name.to_string());
-            if old_db.eq_ignore_ascii_case("default") {
-                self.created_custom_default_exact
-                    .insert(new_name.to_string());
+            let matches_db = if let Some(created_db) = self.created_custom.get(&actual_old) {
+                created_db.eq_ignore_ascii_case(old_db)
+            } else {
+                db.custom_tables()
+                    .table_exists_in_database_exact(&actual_old, old_db)?
+            };
+            if matches_db {
+                self.created_custom.remove(&actual_old);
+                self.cleared_custom_exact.insert(actual_old);
+                self.cleared_custom_exact.remove(new_name);
+                self.created_custom
+                    .insert(new_name.to_string(), old_db.to_string());
             }
-            self.created_custom_by_lower
-                .insert(new_low, old_db.to_string());
         }
         Ok(())
     }
@@ -6047,8 +6056,8 @@ fn rollback_create_table_key_skip(
     }
     let db_name = database.unwrap_or("default");
     let low = name.to_ascii_lowercase();
-    let has_live_custom_exact = state.created_custom_exact.contains(name)
-        || (!state.cleared_custom_lower.contains(&low)
+    let has_live_custom_exact = state.created_custom.contains_key(name)
+        || (!state.cleared_custom_exact.contains(name)
             && db.custom_tables().has_table_exact(name)?);
     if db_name.eq_ignore_ascii_case("default")
         && crate::cluster::apply_level::apply_semantics_at_least(
@@ -6070,8 +6079,11 @@ fn rollback_create_table_key_skip(
         if has_rel {
             return Ok((true, true));
         }
-        let has_live_custom_default = state.created_custom_default_exact.contains(name)
-            || (!state.cleared_custom_lower.contains(&low)
+        let has_live_custom_default = state
+            .created_custom
+            .get(name)
+            .is_some_and(|d| d.eq_ignore_ascii_case("default"))
+            || (!state.cleared_custom_exact.contains(name)
                 && db
                     .custom_tables()
                     .table_exists_in_database_exact(name, "default")?);
@@ -6151,19 +6163,25 @@ pub(crate) fn pre_check_migration_rollback_rights_and_keys(
             }
             _ => {}
         }
-        let Some(resolved) =
+        let Some(mut resolved) =
             resolve_pre_check_statement(db, stmt, active_role, Some(&pending_prepared))
         else {
             break;
         };
         enforce_statement_privileges(db, &resolved, active_role).map_err(wrap)?;
+        let _ = crate::query::namespace::bind_statement_allow_missing(
+            db,
+            &mut resolved,
+            "default",
+            false,
+        );
         let create_ddl_name = match &resolved {
             Statement::CreateCustomTable { name, .. }
-            | Statement::CreateTable { name, .. }
             | Statement::CreateView { name, .. }
-            | Statement::CreateMaterializedView { name, .. }
-            | Statement::CreateClickHouseMv { name, .. }
             | Statement::CreateDictionary { name, .. } => Some(name.as_str()),
+            Statement::CreateTable { name, .. } if name.eq_ignore_ascii_case("traces") => {
+                Some(name.as_str())
+            }
             _ => None,
         };
         if let Some(ddl_name) = create_ddl_name
@@ -6258,10 +6276,10 @@ pub(crate) fn pre_check_migration_rollback_rights_and_keys(
                 }
             }
             Statement::AlterTable { table, actions, .. } => {
-                let low = table.to_ascii_lowercase();
-                let target_is_custom = state.created_custom_by_lower.contains_key(&low)
-                    || (!state.cleared_custom_lower.contains(&low)
-                        && resolve_custom_table_name(db, table).is_some());
+                let target_is_custom = state
+                    .resolve_live_custom_name(db, table)
+                    .map_err(wrap)?
+                    .is_some();
                 if target_is_custom {
                     check_rollback_encrypted_columns_keys(
                         db,
