@@ -30623,21 +30623,22 @@ impl TrajectDb {
                     let Some(user_id) = db.wal_purged_identity(&sp, entry.lsn, &mut purges)? else {
                         return Err(err);
                     };
-                    let partial_mask = sp
-                        .attributes
-                        .get(crate::model::ids::ATTR_PARTIAL_MASK)
-                        .cloned();
-                    sp = Span {
-                        trace_id: sp.trace_id,
-                        span_id: sp.span_id,
-                        user_id,
-                        start_ns: sp.start_ns,
-                        end_ns: sp.end_ns,
-                        ..Span::default()
-                    };
-                    if let Some(mask) = partial_mask {
-                        sp.attributes
-                            .insert(crate::model::ids::ATTR_PARTIAL_MASK.to_string(), mask);
+                    if span_is_deleted(&sp) {
+                        sp = crate::storage::stateless_ingest::erased_tombstone(&sp);
+                    } else {
+                        let partial_mask = sp.partial_mask().map(|mut mask| {
+                            mask.cleared_attrs.clear();
+                            mask
+                        });
+                        sp = Span {
+                            trace_id: sp.trace_id,
+                            span_id: sp.span_id,
+                            user_id,
+                            start_ns: sp.start_ns,
+                            end_ns: sp.end_ns,
+                            ..Span::default()
+                        };
+                        sp.set_partial_mask(partial_mask.as_ref());
                     }
                 }
                 let mut hydrated = sp.to_internal_json();
