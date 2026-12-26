@@ -981,10 +981,13 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 /// (zonemap/bloom equality and range hints, trigram bloom needles, and `trace_id` IN-list
 /// pruning) for dotted attribute names (`attributes.<key>`, `attrs_string.<key>`,
 /// `attrs_number.<key>`, `attrs_bool.<key>`), except `project_id`, `org_id`, and `workspace_id`
-/// string equality (whose segment index is built from those attributes). Below this level
-/// (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps the v1.13.2
-/// planner hint behaviour so entries committed under earlier builds produce identical results
-/// across mixed-version replicas.
+/// string equality (whose segment index is built from those attributes), and skips transparent
+/// materialized view auto-rewrite for dotted attribute column paths (such as `attrs_string.<key>`,
+/// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `spans.attributes.<key>`) so those
+/// queries scan spans instead of matching built-in column views. Below this level (levels 1 and 2,
+/// plus unstamped Multi-Raft entries), replicated apply keeps the v1.13.2 planner hint and
+/// materialized view rewrite behaviour so entries committed under earlier builds produce identical
+/// results across mixed-version replicas.
 pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
 
 /// First level at which Multi-Raft apply uses a per-backup `.copy-<16 hex>.restore.tmp` staging
@@ -1628,7 +1631,8 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
 
 /// Returns `true` when dotted span attribute names (`attributes.<key>`, `attrs_string.<key>`,
 /// `attrs_number.<key>`, `attrs_bool.<key>`) must preserve pre-level-3 (`v1.13.2`) planner hint
-/// behaviour on this thread or on a scoped worker executing on its behalf.
+/// and materialized view auto-rewrite behaviour on this thread or on a scoped worker executing on
+/// its behalf.
 ///
 /// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
 /// and Multi-Raft entries at or above [`LEVEL_DOTTED_ATTR_ROW_PATH`].
