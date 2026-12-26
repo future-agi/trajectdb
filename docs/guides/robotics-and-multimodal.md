@@ -310,7 +310,7 @@ Voice activity detection labels each chunk independently of storage. A chunk can
 | Nonzero audio made of complete little-endian samples | `PCM16_DELTA_DTX`. Only all-zero 20 ms frames use silence runs. |
 | Nonzero data with an incomplete final sample | `RAW_LZ4` keeps the trailing byte for raw reads. |
 
-The [round-trip tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra56_pcm16_lossless.rs) cover quiet chunks, quiet frames inside active audio, all-zero chunks and partial samples. Samples that an earlier writer replaced with zeros cannot be reconstructed from the stored track.
+The [round-trip tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_pcm16_lossless.rs) cover quiet chunks, quiet frames inside active audio, all-zero chunks and partial samples. Samples that an earlier writer replaced with zeros cannot be reconstructed from the stored track.
 
 ### Video track storage {#video-track-storage}
 

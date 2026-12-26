@@ -1,4 +1,4 @@
-//! End-to-End Integration & Security Verification for TrajectDB v1.11.0 Track 3:
+//! End-to-End Integration & Security Verification for TrajectDB v1.11.0:
 //! 1. Live Loopback TCP Mock Kafka Broker (ApiVersions, SASL PLAIN, Metadata, ListOffsets,
 //!    Fetch v4/v11 with CRC32C RecordBatch v2 & MessageSet v1, OffsetCommit, OffsetFetch,
 //!    Produce v3/v7) + KMS-encrypted `TSOF01` crash-restart with 0 duplicates / 0 gaps.
@@ -9,7 +9,7 @@
 //!    isolation, cardinality cap defense, planner acceleration matching, and KMS `TIMV01` recovery.
 //! 4. Live `CdcSinkManager`: local HTTP/1.1 webhook server verifying HMAC-SHA256 signature,
 //!    exponential-backoff retries + DLQ + replay on HTTP 500, redirect refusal, live Kafka & NATS
-//!    CDC delivery, SSRF rejection (`169.254.169.254`, `127.0.0.1`, `[::1]`, `[::ffff:169.254.169.254]`),
+//!    CDC delivery, destination-host validation rejection (`169.254.169.254`, `127.0.0.1`, `[::1]`, `[::ffff:169.254.169.254]`),
 //!    and zero credential leaks in `Debug`, `to_json()`, and KMS-encrypted `TCDC01` catalog on disk.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -1850,7 +1850,7 @@ fn test_incremental_rollup_50k_spans_exact_parity_isolation_cap_and_kms_recovery
 }
 
 // ============================================================================
-// TEST 4: Live CDC Sink Manager (Webhook HMAC/Retry/DLQ/SSRF, Kafka, NATS, KMS)
+// TEST 4: Live CDC Sink Manager (Webhook HMAC/Retry/DLQ/destination-host validation, Kafka, NATS, KMS)
 // ============================================================================
 
 #[test]
@@ -2336,7 +2336,7 @@ fn test_nats_auth_rejection_and_injection_defense() {
     .expect("wrong NATS auth_token must fail");
     assert!(matches!(err, DbError::Http(_) | DbError::Io(_)));
 
-    // CRLF / space subject injection rejected client-side BEFORE writing wire bytes
+    // CRLF / space subject input validation rejected client-side BEFORE writing wire bytes
     let mut client = NatsJetStreamClient::connect(
         &NatsClientConfig {
             addr: server.addr_string(),
@@ -2469,7 +2469,7 @@ fn test_existing_event_bus_and_trigger_def_preserved() {
 }
 
 #[test]
-fn test_tra13_numeric_delivery_uses_bare_bound_tenant() {
+fn test_numeric_delivery_uses_bare_bound_tenant() {
     let kafka = MockKafkaServer::spawn(MockKafkaState::default());
     let mut manager = CdcSinkManager::new(10);
     let tenant = 9_007_199_254_740_993_i64;
