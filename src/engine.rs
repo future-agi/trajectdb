@@ -31210,6 +31210,20 @@ impl TrajectDb {
         Ok(Some(entries))
     }
 
+    /// Mask a WAL-replicated span only when the legacy (v1.13.2) rules would change it, then
+    /// apply the current rules. Rows already masked by a leader on either the old or new rules
+    /// stay byte-identical to the leader so replicated predicate DELETEs still match them.
+    fn redact_replicated_wal_span_pii_helper(sp: &mut Span) -> u64 {
+        let mut legacy_probe = sp.clone();
+        let legacy_hits = crate::cluster::apply_level::with_legacy_chat_input(true, || {
+            redact_span_pii(&mut legacy_probe)
+        });
+        if legacy_hits == 0 {
+            return 0;
+        }
+        redact_span_pii(sp)
+    }
+
     /// Apply replicated WAL entries idempotently on a follower replica shard.
     pub fn apply_replicated_wal_entries(&self, entries: Vec<WalEntry>) -> Result<usize> {
         if self.read_only {
@@ -31293,7 +31307,7 @@ impl TrajectDb {
                             // follower's local Merkle-DAG store, flushing Merkle BEFORE WAL append!
                             let mut pii_redacted = false;
                             if self.ingest_flags.enable_pii_redaction {
-                                let n = redact_span_pii(&mut sp);
+                                let n = Self::redact_replicated_wal_span_pii_helper(&mut sp);
                                 if n > 0 {
                                     db.pii_redactions_total += n;
                                     pii_redacted = true;
@@ -31408,7 +31422,7 @@ impl TrajectDb {
                         }
                     } else if let Ok(mut sp) = Span::decode_bin(&entry.payload) {
                         let wal_bin = if self.ingest_flags.enable_pii_redaction {
-                            let n = redact_span_pii(&mut sp);
+                            let n = Self::redact_replicated_wal_span_pii_helper(&mut sp);
                             if n > 0 {
                                 db.pii_redactions_total += n;
                                 sp.encode_bin()
@@ -40645,24 +40659,14 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
-    /// Import materialized shard rows without re-estimating historical costs, running at the
-    /// caller's current apply level. Standalone, rebalancer, and level-2
-    /// `/api/v1/internal/shard/import` callers therefore consult and update the durable LWW
-    /// tombstone store normally, while the two Multi-Raft snapshot install call sites enter a
-    /// level-1 `ApplyLevelScope` so pre-adoption level-1 tombstone rows in a snapshot never seed
-    /// the durable store (durable tombstones are reconciled explicitly from snapshot metadata).
-    pub(crate) fn import_stored_spans(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
-        let (live_ids, _) =
-            self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow, None)?;
-        Ok(live_ids)
-    }
-
     /// Import rebalanced shard rows whose source-cleared columns and source write-epoch stamps
     /// were already normalized at export time (`export_rebalanced_spans_page_for_key`).
     /// When apply level 2+ write-epoch semantics are active and this target shard has a non-zero
     /// `spans` clear epoch, re-stamps non-deleted rows with the target shard's current epoch so
     /// surviving attributes stay visible under the target's existing clears while still being
-    /// masked by any future `CLEAR COLUMN` on the target.
+    /// masked by any future `CLEAR COLUMN` on the target. Always runs target-side PII redaction
+    /// under the active apply level (v1.13.2 rules at levels 1-2, current rules at level 3 and on
+    /// single nodes) so unmasked rows from an unmasked source or prior window are masked on move.
     pub fn import_rebalanced_spans(&self, mut spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
         let _no_wan_feed = crate::cluster::geo_replication::WanFeedSuppressGuard::new();
         if !crate::cluster::apply_level::legacy_spans_clear_epoch_active() {
@@ -40687,17 +40691,22 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
-    /// Streaming snapshot span import: when `bulk` is true, skips in-memory full-text and
-    /// auto-sketch HNSW population (marking `fulltext_complete = false` so BM25/MATCHES queries
-    /// transparently stream over all hydrated spans) while preserving explicit embeddings.
+    /// Streaming or single-payload snapshot span import: when `bulk` is true, skips in-memory
+    /// full-text and auto-sketch HNSW population (marking `fulltext_complete = false` so
+    /// BM25/MATCHES queries transparently stream over all hydrated spans) while preserving
+    /// explicit embeddings. Snapshots taken at or above `LEVEL_OPENAI_CHAT_INPUT` skip PII
+    /// re-redaction so already-stored rows stay bit-identical to the leader even while the
+    /// snapshot span import runs inside the level-1 tombstone scope.
     pub(crate) fn import_stored_spans_for_snapshot(
         &self,
         spans: Vec<Span>,
         bulk: bool,
+        snap_apply_level: u32,
     ) -> Result<Vec<(TraceId, SpanId)>> {
         if spans.is_empty() {
             return Ok(Vec::new());
         }
+        let skip_pii = snap_apply_level >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
         if bulk {
             if let Ok(db) = self.inner.read()
                 && let Ok(mut idx) = db.indexes.write()
@@ -40705,12 +40714,24 @@ impl TrajectDb {
                 idx.fulltext_complete = false;
                 idx.sketches_current = false;
             }
-            let (live_ids, _) =
-                self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::SnapshotBulk, None)?;
+            let (live_ids, _) = self.ingest_spans_lww_inner_with_options(
+                spans,
+                &[],
+                SpanWriteSource::SnapshotBulk,
+                None,
+                None,
+                skip_pii,
+            )?;
             return Ok(live_ids);
         }
-        let (live_ids, _) =
-            self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow, None)?;
+        let (live_ids, _) = self.ingest_spans_lww_inner_with_options(
+            spans,
+            &[],
+            SpanWriteSource::StoredRow,
+            None,
+            None,
+            skip_pii,
+        )?;
         Ok(live_ids)
     }
 
@@ -41807,6 +41828,7 @@ impl TrajectDb {
             Some(proven_winners),
             Some(wan_tenants),
             None,
+            false,
         )
     }
 
@@ -41834,6 +41856,25 @@ impl TrajectDb {
         wan_tenants: Option<&[String]>,
         allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
     ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
+        self.ingest_spans_lww_inner_with_options(
+            spans,
+            write_rls_policies,
+            source,
+            wan_tenants,
+            allow_equal_version_replace,
+            false,
+        )
+    }
+
+    fn ingest_spans_lww_inner_with_options(
+        &self,
+        spans: Vec<Span>,
+        write_rls_policies: &[RlsPolicy],
+        source: SpanWriteSource,
+        wan_tenants: Option<&[String]>,
+        allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
+        skip_pii_redaction: bool,
+    ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
         let guard = self.lock_dedup_import()?;
         let out = self.ingest_spans_lww_with_guard(
             &guard,
@@ -41843,6 +41884,7 @@ impl TrajectDb {
             None,
             wan_tenants,
             allow_equal_version_replace,
+            skip_pii_redaction,
         )?;
         drop(guard);
         out.finish_stateless_rollup_publish(self);
@@ -41859,6 +41901,7 @@ impl TrajectDb {
         wan_proven_winners: Option<&HashSet<SpanLwwKey>>,
         wan_tenants: Option<&[String]>,
         allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
+        skip_pii_redaction: bool,
     ) -> Result<LwwIngestOutcome> {
         use crate::storage::columnar_seg::ColMask;
 
@@ -41879,7 +41922,10 @@ impl TrajectDb {
         }
         // Single-point span PII redaction BEFORE LWW dedup, WAL, stateless S3, memtable,
         // tombstones, MVs, rollups, alerts, or secondary/FST indexing.
-        if self.ingest_flags.enable_pii_redaction {
+        // Already-stored rows from level-3+ snapshots skip re-redaction so followers stay
+        // bit-identical to their leader; rebalanced shard imports always pass
+        // `skip_pii_redaction = false` and re-run target-side redaction.
+        if self.ingest_flags.enable_pii_redaction && !skip_pii_redaction {
             let mut lww_pii = 0u64;
             for sp in &mut spans {
                 lww_pii += redact_span_pii(sp);
@@ -73689,7 +73735,7 @@ mod tests {
             .collect();
 
         // 2. Real snapshot install order (both single-payload and streamed snapshot installs now
-        //    install `builtin_schema_extensions_json` BEFORE `import_stored_spans`): receiver
+        //    install `builtin_schema_extensions_json` BEFORE `import_stored_spans_for_snapshot`): receiver
         //    starts at `span_clear_epoch == 0`, installs extensions -> epoch 1, then imports.
         {
             let db_snap = TrajectDb::open(DbConfig::new(&dir_snap)).unwrap();
@@ -73698,7 +73744,7 @@ mod tests {
                 .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())
                 .unwrap();
             assert_eq!(db_snap.span_clear_epoch.load(Ordering::Acquire), 1);
-            db_snap.import_stored_spans(imported.clone()).unwrap();
+            db_snap.import_stored_spans_for_snapshot(imported.clone(), false, 2).unwrap();
 
             assert_eq!(db_live.search_fulltext("1", 10).unwrap().len(), 0);
             assert_eq!(
@@ -73766,7 +73812,7 @@ mod tests {
             {
                 let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
                 db_l1
-                    .import_stored_spans(vec![imported[0].clone()])
+                    .import_stored_spans_for_snapshot(vec![imported[0].clone()], false, 1)
                     .unwrap();
             }
             assert_eq!(
@@ -73856,7 +73902,7 @@ mod tests {
             assert_eq!(db_legacy_snap.span_clear_epoch(), 0);
             {
                 let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
-                db_legacy_snap.import_stored_spans(legacy_stored).unwrap();
+                db_legacy_snap.import_stored_spans_for_snapshot(legacy_stored, false, 2).unwrap();
             }
             assert_eq!(
                 db_legacy_snap.search_fulltext("5", 10).unwrap().len(),
@@ -76112,7 +76158,7 @@ mod tests {
         // 1. Stored-row import (shard rebalance backfill & Multi-Raft snapshot install):
         // Flush a sole `'' = 'Y'` span with client `tenant_id = 'B'`, export hydrated rows from
         // storage (where the transient override is no longer in memory), and import them into a
-        // target DB with active B and Y rules via `import_stored_spans`. Neither B nor Y fires.
+        // target DB with active B and Y rules via `import_stored_spans_for_snapshot`. Neither B nor Y fires.
         let tid_rebal = TraceId::new_random();
         {
             let db_src = TrajectDb::open(DbConfig::new(&dir_src)).unwrap();
@@ -76163,7 +76209,7 @@ mod tests {
                     .create_rule(mk_rule(rname, tenant), true)
                     .unwrap();
             }
-            let imported = db_dst.import_stored_spans(wire).unwrap();
+            let imported = db_dst.import_rebalanced_spans(wire).unwrap();
             assert_eq!(imported.len(), 1);
             let stored_dst = db_dst.get_trace_spans(&tid_rebal).unwrap();
             assert_eq!(stored_dst.len(), 1);
@@ -76173,14 +76219,14 @@ mod tests {
                     .streaming_alerts
                     .alert_history(Some("B"), 0, 10)
                     .is_empty(),
-                "import_stored_spans must not fire alerts for tenant B"
+                "import_stored_spans_for_snapshot must not fire alerts for tenant B"
             );
             assert!(
                 db_dst
                     .streaming_alerts
                     .alert_history(Some("Y"), 0, 10)
                     .is_empty(),
-                "import_stored_spans must not re-fire historical alerts on target"
+                "import_stored_spans_for_snapshot must not re-fire historical alerts on target"
             );
         }
 
@@ -86156,5 +86202,130 @@ mod tests {
             .expect("OSP open must not count branch-only GdprPurgeTrace as needing remote upload coverage");
         drop(reopened_a);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replicate_from_leader_keeps_legacy_clean_rows_deletable_and_masks_unmasked_with_new_rules() {
+        use crate::cluster::apply_level::with_legacy_chat_input;
+        use crate::codec::json::JsonValue;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_wal_repl_pii_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+
+        // Part A: A v1.13.2-style leader with `--pii-redact` wrote a row containing `\n<api_key>`
+        // (old rules changed nothing on it), then deleted it with a predicate DELETE.
+        // The upgraded follower with `--pii-redact` must keep the row byte-identical to the leader
+        // so the replicated DELETE finds and removes it.
+        let mut leader_cfg = DbConfig::new(dir.join("leader_a"));
+        leader_cfg.enable_pii_redaction = true;
+        leader_cfg.auto_sketch_embeddings = false;
+        leader_cfg.async_secondary_indexing = false;
+        let leader_a = TrajectDb::open(leader_cfg).unwrap();
+
+        let tid_a = TraceId::new_random();
+        let mut sp_a = Span { trace_id: tid_a, span_id: SpanId::new_random(), name: "legacy-clean-row".into(), ..Span::default() };
+        sp_a.start_ns = 1_700_000_000_000_000_000;
+        sp_a.end_ns = 1_700_000_000_100_000_000;
+        sp_a.attributes.insert(
+            "input".into(),
+            JsonValue::String(format!(r#"{{"note":"line\n{api_key}"}}"#)),
+        );
+        with_legacy_chat_input(true, || {
+            leader_a.ingest_spans(vec![sp_a]).unwrap();
+        });
+        let leader_srv_a =
+            crate::server::http::spawn_server(leader_a.clone(), "127.0.0.1:0", 2).unwrap();
+
+        let mut fol_cfg_a = DbConfig::new(dir.join("follower_a"));
+        fol_cfg_a.enable_pii_redaction = true;
+        fol_cfg_a.auto_sketch_embeddings = false;
+        fol_cfg_a.async_secondary_indexing = false;
+        let follower_a = TrajectDb::open(fol_cfg_a).unwrap();
+
+        let applied1 = follower_a
+            .replicate_from_leader(&format!("http://{}", leader_srv_a.addr))
+            .unwrap();
+        assert!(applied1 >= 1);
+        assert_eq!(follower_a.get_trace_spans(&tid_a).unwrap().len(), 1);
+        // Stored bytes must match the leader because old rules changed nothing.
+        assert_eq!(
+            follower_a.get_trace_spans(&tid_a).unwrap()[0].attributes.get("input"),
+            leader_a.get_trace_spans(&tid_a).unwrap()[0].attributes.get("input"),
+            "follower must preserve legacy-clean row unchanged so bytes match leader"
+        );
+
+        // Now predicate-DELETE on leader and replicate the SpanDelete WAL record to follower.
+        leader_a
+            .query(&format!("DELETE FROM spans WHERE trace_id = '{}'", tid_a.to_hex()))
+            .unwrap();
+        assert!(leader_a.get_trace_spans(&tid_a).unwrap().is_empty());
+        let applied2 = follower_a
+            .replicate_from_leader(&format!("http://{}", leader_srv_a.addr))
+            .unwrap();
+        assert!(applied2 >= 1);
+        assert!(
+            follower_a.get_trace_spans(&tid_a).unwrap().is_empty(),
+            "replicated predicate DELETE must match and remove the row on the follower"
+        );
+        drop(leader_srv_a);
+
+        // Part B: A leader WITHOUT masking stored an unmasked row carrying an email, `\n<api_key>`,
+        // and `\n@app.route('/x')`. Old rules WOULD change it (email), so the follower masks it
+        // with the NEW rules: both email and `\n<api_key>` are masked, while `\n@app.route('/x')`
+        // stays intact!
+        let mut leader_cfg_b = DbConfig::new(dir.join("leader_b"));
+        leader_cfg_b.enable_pii_redaction = false;
+        leader_cfg_b.auto_sketch_embeddings = false;
+        leader_cfg_b.async_secondary_indexing = false;
+        let leader_b = TrajectDb::open(leader_cfg_b).unwrap();
+
+        let tid_b = TraceId::new_random();
+        let mut sp_b = Span { trace_id: tid_b, span_id: SpanId::new_random(), name: "unmasked-leader-row".into(), ..Span::default() };
+        sp_b.start_ns = 1_700_000_001_000_000_000;
+        sp_b.end_ns = 1_700_000_001_100_000_000;
+        sp_b.attributes.insert(
+            "input".into(),
+            JsonValue::String(format!(
+                r#"{{"email":"alice@example.com","key":"line\n{api_key}","code":"def f():\n@app.route('/x')"}}"#
+            )),
+        );
+        leader_b.ingest_spans(vec![sp_b]).unwrap();
+        let leader_srv_b =
+            crate::server::http::spawn_server(leader_b.clone(), "127.0.0.1:0", 2).unwrap();
+
+        let mut fol_cfg_b = DbConfig::new(dir.join("follower_b"));
+        fol_cfg_b.enable_pii_redaction = true;
+        fol_cfg_b.auto_sketch_embeddings = false;
+        fol_cfg_b.async_secondary_indexing = false;
+        let follower_b = TrajectDb::open(fol_cfg_b).unwrap();
+
+        let applied_b = follower_b
+            .replicate_from_leader(&format!("http://{}", leader_srv_b.addr))
+            .unwrap();
+        assert!(applied_b >= 1);
+        let stored_b = follower_b.get_trace_spans(&tid_b).unwrap();
+        assert_eq!(stored_b.len(), 1);
+        let inp_b = stored_b[0]
+            .attributes
+            .get("input")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(!inp_b.contains("alice@example.com"), "email must be masked: {inp_b}");
+        assert!(!inp_b.contains(api_key), "key after \\n must be masked with new rules: {inp_b}");
+        assert!(inp_b.contains("[REDACTED_EMAIL]"), "missing email marker: {inp_b}");
+        assert!(inp_b.contains("[REDACTED_API_KEY]"), "missing key marker: {inp_b}");
+        assert!(
+            inp_b.contains(r"\n@app.route('/x')"),
+            "code decorator must remain intact under new rules: {inp_b}"
+        );
+
+        drop((leader_srv_b, leader_a, follower_a, leader_b, follower_b));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

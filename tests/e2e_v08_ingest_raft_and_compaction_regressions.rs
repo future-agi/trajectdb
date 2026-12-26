@@ -1667,3 +1667,103 @@ fn test_07_multiraft_lww_updates_lz4_chunked_snapshot_and_delta_owned_traces() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_09_coordinator_3shard_ch_http_preserves_large_mixed_input_and_openai_tool_calls() {
+    let base_dir = make_temp_dir("t9_coord_ch_mixed_input");
+    let state_dir = base_dir.join("coord_state");
+
+    let mut shard_handles = Vec::new();
+    let mut shard_addrs = Vec::new();
+    for sid in 0..3usize {
+        let mut cfg = DbConfig::new(base_dir.join(format!("shard_{sid}")));
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("open shard db");
+        // Exercise both `can_move_native == true` (shards 0,1) and `can_move_native == false`
+        // (shard 2 with a renamed spans extension column, taking `Span::from_json` instead of
+        // `Span::from_json_owned_fast`).
+        if sid == 2 {
+            db.query("ALTER TABLE spans ADD COLUMN ch_ext_orig String")
+                .expect("add ext col");
+            db.query("ALTER TABLE spans RENAME COLUMN ch_ext_orig TO ch_ext_renamed")
+                .expect("rename ext col");
+        }
+        let h = spawn_server(db, "127.0.0.1:0", 4).expect("spawn shard http");
+        shard_addrs.push(h.addr.clone());
+        shard_handles.push(h);
+    }
+
+    let mut ring = ConsistentHashRing::new(128);
+    for (sid, addr) in shard_addrs.iter().enumerate() {
+        ring.add_shard(sid as u32, vec![format!("http://{addr}")]);
+    }
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_state_dir(&state_dir);
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coordinator");
+    let coord_addr = coord.addr.clone();
+
+    let pad_2100 = "z".repeat(2100);
+    let mixed_arr = format!(
+        r#"[{{"role":"user","content":"{pad_2100}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+    );
+    assert!(mixed_arr.len() >= 2048);
+
+    // Send 18 traces so rows scatter across all 3 shards (including shard 2 with renamed extension).
+    let mut tids = Vec::new();
+    let mut ndjson = String::new();
+    for i in 0..18usize {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        tids.push(tid.clone());
+        ndjson.push_str(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"coord_ch_{i}","input":{mixed_arr}}}"#
+        ));
+        ndjson.push('\n');
+    }
+
+    let (st, resp) = http_req(
+        &coord_addr,
+        "POST",
+        "/?query=INSERT+INTO+spans+FORMAT+JSONEachRow",
+        ndjson.as_bytes(),
+    );
+    assert_eq!(st, 200, "coordinator CH HTTP JSONEachRow failed: {resp}");
+
+    for tid in &tids {
+        let (st_t, body_t) = http_req(&coord_addr, "GET", &format!("/api/v1/traces/{tid}"), &[]);
+        assert_eq!(st_t, 200, "GET trace {tid} failed: {body_t}");
+        let tv = json::parse(&body_t).expect("parse trace json");
+        let sp = &tv.get("spans").and_then(JsonValue::as_array).expect("spans")[0];
+        let raw_in = sp
+            .get("attributes")
+            .and_then(|a| a.get("input"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or_else(|| panic!("trace {tid}: attributes.input missing via coordinator CH HTTP"));
+        assert!(
+            raw_in.contains("get_weather") && raw_in.contains("18C"),
+            "trace {tid}: attributes.input lost mixed items: {raw_in}"
+        );
+        let msgs = sp
+            .get("input_messages")
+            .and_then(JsonValue::as_array)
+            .expect("input_messages");
+        assert_eq!(msgs.len(), 2, "trace {tid}: expected 2 messages");
+        let tcs = msgs[1]
+            .get("tool_calls")
+            .and_then(JsonValue::as_array)
+            .unwrap_or_else(|| panic!("trace {tid}: nested OpenAI tool_calls missing"));
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].get("id").and_then(JsonValue::as_str), Some("call_1"));
+        assert_eq!(tcs[0].get("name").and_then(JsonValue::as_str), Some("get_weather"));
+        assert_eq!(
+            tcs[0].get("arguments").and_then(JsonValue::as_str),
+            Some(r#"{"city":"Paris"}"#)
+        );
+    }
+
+    coord.stop();
+    for h in shard_handles {
+        h.stop();
+    }
+    let _ = fs::remove_dir_all(&base_dir);
+}
