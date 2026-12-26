@@ -41081,7 +41081,7 @@ impl TrajectDb {
         let mut latest_existing: HashMap<SpanLwwKey, Span> = HashMap::new();
         let mut unresolved_keys: HashSet<SpanLwwKey> = last_slot_by_key.keys().cloned().collect();
 
-        // Brief read-lock snapshot of striped memtable + local segment Arcs.
+        // Brief read-lock snapshot of striped memtable + segment Arcs.
         let segments_snap: Vec<Arc<ColumnarSegment>> = loop {
             let needs_wait_flushing = {
                 let db = self
@@ -41125,13 +41125,8 @@ impl TrajectDb {
             let segs = if unresolved_keys.is_empty() {
                 Vec::new()
             } else {
-                let mut candidate_segs: Vec<Arc<ColumnarSegment>> = db
-                    .columnar
-                    .segments
-                    .iter()
-                    .filter(|s| !s.is_cold_remote())
-                    .cloned()
-                    .collect();
+                let mut candidate_segs: Vec<Arc<ColumnarSegment>> =
+                    db.columnar.segments.clone();
                 if db.columnar.write_order() {
                     candidate_segs.sort_unstable_by_key(|s| {
                         std::cmp::Reverse(crate::storage::columnar_seg::segment_write_order_key(s))
@@ -41144,11 +41139,25 @@ impl TrajectDb {
             break segs;
         };
 
-        // Off-lock newest-first probe of local segments only (zero object-store I/O).
+        // Off-lock newest-first probe with zero object-store I/O: local segments are read to match
+        // hashes, while any higher-key cold segment is checked via its in-memory zonemap only so a
+        // span that may live in a newer cold file is stored rather than dropped against an older
+        // local copy.
         if !unresolved_keys.is_empty() && !segments_snap.is_empty() {
             for seg in &segments_snap {
                 if unresolved_keys.is_empty() {
                     break;
+                }
+                if seg.is_cold_remote() {
+                    if seg.zonemap.row_count > 0 && seg.live_row_count() > 0 {
+                        let unverified_legacy = seg.legacy_crc_pending();
+                        unresolved_keys.retain(|key| {
+                            !(unverified_legacy
+                                || (seg.zonemap.may_match_trace(&key.trace_id)
+                                    && seg.zonemap.may_match_span(&key.span_id)))
+                        });
+                    }
+                    continue;
                 }
                 probe_segment_for_otlp_dedup(
                     seg,
@@ -68320,7 +68329,6 @@ where
     for seg in targets {
         let old_id = seg.zonemap.segment_id;
         let old_tier = db.tier_manager.records.get(&old_id).map(|r| r.tier);
-        let min_lsn = seg.zonemap.min_lsn;
         let max_lsn = seg.zonemap.max_lsn;
         let live_spans = seg.read_all_spans()?;
         // Drop our local Arc clone BEFORE replacing or removing `old_id` so `mark_unlink_on_drop()`
@@ -68330,7 +68338,6 @@ where
             let replaced = db.columnar.replace_segment(
                 old_id,
                 &live_spans,
-                min_lsn,
                 max_lsn,
                 Some(&db.merkle),
             )?;

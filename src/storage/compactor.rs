@@ -1923,9 +1923,9 @@ impl StatelessCompactor {
 
         // Resolve full segment set across Iceberg-style partition refs + inline delta
         let raw_base_segments = base.all_segments(self.store.as_ref())?;
-        // Plan strictly over contiguous write-order `(max_lsn, segment_id)` runs so compaction
-        // never merges across a skipped (large, pinned, zero-LSN, or non-equal overlapping-LSN)
-        // segment and never promotes an older batch past a same-`max_lsn` successor.
+        // Plan over contiguous write-order runs from manifest metadata first; once candidate
+        // segments are opened below, true write order is taken from each opened file's zonemap
+        // (`segment_write_order_key`, including `replaces_segment_id`).
         let (sorted_indices, raw_runs, run_issues) =
             crate::storage::columnar_seg::write_order_runs(
                 &raw_base_segments,
@@ -1947,87 +1947,146 @@ impl StatelessCompactor {
             .collect();
 
         // Pick the longest valid window within `(max_segments, max_rows)`; on a tie pick the
-        // lowest start. Every candidate end is validated by `may_end_write_order_batch`.
-        let best_bounded_slice = |all: &[ManifestSegmentEntry],
-                                  run_start: usize,
-                                  run_end: usize|
-         -> Option<(usize, usize)> {
-            if max_segments < 2 || run_end.saturating_sub(run_start) < 2 {
-                return None;
-            }
-            let mut best: Option<(usize, usize)> = None;
-            for start in run_start..run_end {
-                let first = (all[start].min_lsn, all[start].max_lsn);
-                let mut rows = 0usize;
-                let mut last_valid_end: Option<usize> = None;
-                let max_end = run_end.min(start.saturating_add(max_segments));
-                for end in (start + 1)..=max_end {
-                    rows = rows.saturating_add(all[end - 1].row_count as usize);
-                    if rows > max_rows {
-                        break;
+        // lowest start. Every candidate end is validated by `may_end_write_order_batch`, and any
+        // `max_lsn` in `blocked_interior_max_lsns` forbids starting strictly inside that
+        // equal-`max_lsn` group.
+        let choose_candidate = |blocked_interior_max_lsns: &HashSet<u64>| -> Option<(usize, usize)> {
+            let best_bounded_slice = |all: &[ManifestSegmentEntry],
+                                      run_start: usize,
+                                      run_end: usize|
+             -> Option<(usize, usize)> {
+                if max_segments < 2 || run_end.saturating_sub(run_start) < 2 {
+                    return None;
+                }
+                let mut best: Option<(usize, usize)> = None;
+                for start in run_start..run_end {
+                    if start > 0
+                        && all[start - 1].max_lsn == all[start].max_lsn
+                        && blocked_interior_max_lsns.contains(&all[start].max_lsn)
+                    {
+                        continue;
                     }
-                    let last = (all[end - 1].min_lsn, all[end - 1].max_lsn);
-                    let next = all.get(end).map(|s| (s.min_lsn, s.max_lsn));
-                    if crate::storage::columnar_seg::may_end_write_order_batch(first, last, next) {
-                        last_valid_end = Some(end);
+                    let first = (all[start].min_lsn, all[start].max_lsn);
+                    let mut rows = 0usize;
+                    let mut last_valid_end: Option<usize> = None;
+                    let max_end = run_end.min(start.saturating_add(max_segments));
+                    for end in (start + 1)..=max_end {
+                        rows = rows.saturating_add(all[end - 1].row_count as usize);
+                        if rows > max_rows {
+                            break;
+                        }
+                        let last = (all[end - 1].min_lsn, all[end - 1].max_lsn);
+                        let next = all.get(end).map(|s| (s.min_lsn, s.max_lsn));
+                        if crate::storage::columnar_seg::may_end_write_order_batch(first, last, next)
+                        {
+                            last_valid_end = Some(end);
+                        }
+                    }
+                    if let Some(end) = last_valid_end {
+                        let len = end - start;
+                        if len >= 2 && best.is_none_or(|(bs, be)| len > (be - bs)) {
+                            best = Some((start, end));
+                        }
                     }
                 }
-                if let Some(end) = last_valid_end {
-                    let len = end - start;
-                    if len >= 2 && best.is_none_or(|(bs, be)| len > (be - bs)) {
-                        best = Some((start, end));
+                best
+            };
+
+            let bucket_ns = self.time_bucket_ns.max(1);
+            let mut best_same_bucket: Option<(usize, usize)> = None;
+            for &(run_start, run_end) in &eligible_runs {
+                let mut sub_start = run_start;
+                while sub_start < run_end {
+                    let bkey = all_base_segments[sub_start].min_start_ns / bucket_ns;
+                    let mut sub_end = sub_start + 1;
+                    while sub_end < run_end
+                        && all_base_segments[sub_end].min_start_ns / bucket_ns == bkey
+                    {
+                        sub_end += 1;
                     }
+                    if let Some((cs, ce)) = best_bounded_slice(&all_base_segments, sub_start, sub_end)
+                        && best_same_bucket.is_none_or(|(bs, be)| (ce - cs) > (be - bs))
+                    {
+                        best_same_bucket = Some((cs, ce));
+                    }
+                    sub_start = sub_end;
                 }
             }
-            best
+
+            let mut best_any: Option<(usize, usize)> = None;
+            for &(run_start, run_end) in &eligible_runs {
+                if let Some((cs, ce)) = best_bounded_slice(&all_base_segments, run_start, run_end)
+                    && best_any.is_none_or(|(bs, be)| (ce - cs) > (be - bs))
+                {
+                    best_any = Some((cs, ce));
+                }
+            }
+
+            match (best_same_bucket, best_any) {
+                (Some((ss, se)), Some((as_, ae))) if (se - ss).saturating_mul(2) >= (ae - as_) => {
+                    Some((ss, se))
+                }
+                (Some(same), None) => Some(same),
+                (_, any) => any,
+            }
         };
 
-        let bucket_ns = self.time_bucket_ns.max(1);
-        let mut best_same_bucket: Option<(usize, usize)> = None;
-        for &(run_start, run_end) in &eligible_runs {
-            let mut sub_start = run_start;
-            while sub_start < run_end {
-                let bkey = all_base_segments[sub_start].min_start_ns / bucket_ns;
-                let mut sub_end = sub_start + 1;
-                while sub_end < run_end
-                    && all_base_segments[sub_end].min_start_ns / bucket_ns == bkey
-                {
-                    sub_end += 1;
+        // Open chosen candidate files to read `zonemap.replaces_segment_id` (manifest entries know
+        // only the new segment number). If the choice starts inside an equal-`max_lsn` group and
+        // contains a single-file rewrite, re-choose without starting inside that group so an older
+        // rewritten segment can never be merged ahead of an unselected earlier sibling (e.g. a
+        // pinned or larger segment in the same equal-`max_lsn` group).
+        let mut blocked_interior_max_lsns: HashSet<u64> = HashSet::new();
+        let mut opened_cache: std::collections::HashMap<usize, ColumnarSegment> =
+            std::collections::HashMap::new();
+        let chosen_range = loop {
+            let Some((cs, ce)) = choose_candidate(&blocked_interior_max_lsns) else {
+                break None;
+            };
+            for (idx, entry) in all_base_segments.iter().enumerate().take(ce).skip(cs) {
+                if let std::collections::hash_map::Entry::Vacant(slot) = opened_cache.entry(idx) {
+                    let remote_seg = ColumnarSegment::open_remote_with_keyring(
+                        self.scratch_dir.join(&entry.filename),
+                        entry.object_key.clone(),
+                        entry.file_size_bytes,
+                        self.store.clone(),
+                        self.key_ring.clone(),
+                    )?;
+                    slot.insert(remote_seg);
                 }
-                if let Some((cs, ce)) = best_bounded_slice(&all_base_segments, sub_start, sub_end)
-                    && best_same_bucket.is_none_or(|(bs, be)| (ce - cs) > (be - bs))
-                {
-                    best_same_bucket = Some((cs, ce));
-                }
-                sub_start = sub_end;
             }
-        }
-
-        let mut best_any: Option<(usize, usize)> = None;
-        for &(run_start, run_end) in &eligible_runs {
-            if let Some((cs, ce)) = best_bounded_slice(&all_base_segments, run_start, run_end)
-                && best_any.is_none_or(|(bs, be)| (ce - cs) > (be - bs))
-            {
-                best_any = Some((cs, ce));
+            let starts_inside_equal_max_lsn =
+                cs > 0 && all_base_segments[cs - 1].max_lsn == all_base_segments[cs].max_lsn;
+            let has_single_file_rewrite = (cs..ce)
+                .any(|idx| opened_cache[&idx].zonemap.replaces_segment_id.is_some());
+            if starts_inside_equal_max_lsn && has_single_file_rewrite {
+                blocked_interior_max_lsns.insert(all_base_segments[cs].max_lsn);
+                continue;
             }
-        }
-
-        let chosen_range = match (best_same_bucket, best_any) {
-            (Some((ss, se)), Some((as_, ae))) if (se - ss).saturating_mul(2) >= (ae - as_) => {
-                Some((ss, se))
-            }
-            (Some(same), None) => Some(same),
-            (_, any) => any,
+            break Some((cs, ce));
         };
 
-        let selected: Vec<ManifestSegmentEntry> = match chosen_range {
-            Some((cs, ce)) => all_base_segments[cs..ce].to_vec(),
+        let mut opened_selected: Vec<(
+            ManifestSegmentEntry,
+            ColumnarSegment,
+            crate::storage::columnar_seg::SegmentWriteOrderKey,
+        )> = match chosen_range {
+            Some((cs, ce)) => (cs..ce)
+                .map(|idx| {
+                    let entry = all_base_segments[idx].clone();
+                    let remote_seg = opened_cache
+                        .remove(&idx)
+                        .expect("chosen segment must have been opened");
+                    let mut seg_order_key =
+                        crate::storage::columnar_seg::segment_write_order_key(&remote_seg);
+                    seg_order_key.0 = seg_order_key.0.max(entry.max_lsn);
+                    (entry, remote_seg, seg_order_key)
+                })
+                .collect(),
             None => Vec::new(),
         };
-        let selected_rows: usize = selected
-            .iter()
-            .fold(0usize, |acc, s| acc.saturating_add(s.row_count as usize));
-        if selected.len() < 2 {
+        drop(opened_cache);
+        if opened_selected.len() < 2 {
             return Ok(CompactionReport {
                 committed: false,
                 cas_conflict: false,
@@ -2039,6 +2098,12 @@ impl StatelessCompactor {
                 retired_keys: Vec::new(),
             });
         }
+        // Order selected inputs strictly by opened-file write order
+        // `(max_lsn, replaces_segment_id.unwrap_or(segment_id), segment_id)`.
+        opened_selected.sort_by_key(|(_, _, key)| *key);
+        let selected_rows: usize = opened_selected
+            .iter()
+            .fold(0usize, |acc, (s, _, _)| acc.saturating_add(s.row_count as usize));
 
         // Bounded streaming K-way row-group min-heap merge across sorted input segments:
         // pulls at most ONE compressed row group per input segment at a time (never loads all
@@ -2164,8 +2229,7 @@ impl StatelessCompactor {
             raw_span_id: Option<String>,
             version: u64,
             is_deleted: bool,
-            seg_max_lsn: u64,
-            segment_id: u64,
+            seg_order_key: crate::storage::columnar_seg::SegmentWriteOrderKey,
             row_ord: usize,
             cursor_idx: usize,
         }
@@ -2175,7 +2239,7 @@ impl StatelessCompactor {
                 // `(trace_proj ASC, trace_id ASC, start_ns ASC, span_id ASC)`,
                 // partitioning distinct `SpanLwwKey`s (`tenant_scope`, `raw_span_id`) cleanly,
                 // and breaking duplicate `SpanLwwKey` ties by `lww_winner_replaces` order
-                // (`version DESC, is_deleted DESC, max_lsn DESC, segment_id DESC, row_ord DESC`)!
+                // (`version DESC, is_deleted DESC, write_order_key DESC, row_ord DESC`)!
                 other
                     .primary_project
                     .cmp(&self.primary_project)
@@ -2186,8 +2250,7 @@ impl StatelessCompactor {
                     .then_with(|| other.raw_span_id.cmp(&self.raw_span_id))
                     .then_with(|| self.version.cmp(&other.version))
                     .then_with(|| self.is_deleted.cmp(&other.is_deleted))
-                    .then_with(|| self.seg_max_lsn.cmp(&other.seg_max_lsn))
-                    .then_with(|| self.segment_id.cmp(&other.segment_id))
+                    .then_with(|| self.seg_order_key.cmp(&other.seg_order_key))
                     .then_with(|| self.row_ord.cmp(&other.row_ord))
                     .then_with(|| other.cursor_idx.cmp(&self.cursor_idx))
             }
@@ -2198,19 +2261,14 @@ impl StatelessCompactor {
             }
         }
 
-        let mut cursors: Vec<SegRgCursor> = Vec::with_capacity(selected.len());
-        let mut cursor_seg_order: Vec<(u64, u64)> = Vec::with_capacity(selected.len());
+        let mut selected: Vec<ManifestSegmentEntry> = Vec::with_capacity(opened_selected.len());
+        let mut cursors: Vec<SegRgCursor> = Vec::with_capacity(opened_selected.len());
+        let mut cursor_seg_order: Vec<crate::storage::columnar_seg::SegmentWriteOrderKey> =
+            Vec::with_capacity(opened_selected.len());
         let mut min_lsn = u64::MAX;
         let mut max_lsn = 0u64;
-        for entry in &selected {
-            let remote_seg = ColumnarSegment::open_remote_with_keyring(
-                self.scratch_dir.join(&entry.filename),
-                entry.object_key.clone(),
-                entry.file_size_bytes,
-                self.store.clone(),
-                self.key_ring.clone(),
-            )?;
-            let seg_max_lsn = entry.max_lsn.max(remote_seg.zonemap.max_lsn);
+        for (entry, remote_seg, seg_order_key) in opened_selected {
+            let seg_max_lsn = seg_order_key.0;
             min_lsn = min_lsn.min(remote_seg.zonemap.min_lsn);
             max_lsn = max_lsn.max(seg_max_lsn);
             let rg_indices: VecDeque<u32> = if remote_seg.has_row_groups() {
@@ -2224,6 +2282,7 @@ impl StatelessCompactor {
             } else {
                 VecDeque::new()
             };
+            selected.push(entry);
             cursors.push(SegRgCursor {
                 seg: remote_seg,
                 rg_indices,
@@ -2232,22 +2291,23 @@ impl StatelessCompactor {
                 last_trace: None,
                 buf: VecDeque::new(),
             });
-            cursor_seg_order.push((seg_max_lsn, entry.segment_id));
+            cursor_seg_order.push(seg_order_key);
         }
         if min_lsn == u64::MAX {
             min_lsn = 0;
         }
 
         // Global per-span winner index across the compaction batch ranked by
-        // `((max_lsn, segment_id), live_row_ord)`. Guarantees exact LWW deduplication, tombstone
+        // `(segment_write_order_key, live_row_ord)`. Guarantees exact LWW deduplication, tombstone
         // retention, intra-segment later-row precedence, and partial-span field merge regardless of
         // `start_ns` shifts across updates.
         let mut seg_base_rank = vec![0usize; cursors.len()];
-        let mut order: Vec<((u64, u64), usize)> = cursor_seg_order
-            .iter()
-            .enumerate()
-            .map(|(i, &ord)| (ord, i))
-            .collect();
+        let mut order: Vec<(crate::storage::columnar_seg::SegmentWriteOrderKey, usize)> =
+            cursor_seg_order
+                .iter()
+                .enumerate()
+                .map(|(i, &ord)| (ord, i))
+                .collect();
         order.sort_unstable();
         let mut next_rank = 0usize;
         for &(_, idx) in &order {
@@ -2515,7 +2575,7 @@ impl StatelessCompactor {
         let mut head_spans: Vec<Option<crate::model::span::Span>> = vec![None; cursors.len()];
         for (idx, slot) in head_spans.iter_mut().enumerate() {
             if let Some((proj, sp, row_ord)) = cursors[idx].next_span()? {
-                let (seg_max_lsn, segment_id) = cursor_seg_order[idx];
+                let seg_order_key = cursor_seg_order[idx];
                 heap.push(MergeHeapEntry {
                     primary_project: proj,
                     trace_id: sp.trace_id,
@@ -2525,8 +2585,7 @@ impl StatelessCompactor {
                     raw_span_id: sp.raw_span_id().map(|s| s.to_string()),
                     version: sp.lww_version(),
                     is_deleted: sp.is_lww_deleted(),
-                    seg_max_lsn,
-                    segment_id,
+                    seg_order_key,
                     row_ord,
                     cursor_idx: idx,
                 });
@@ -2645,7 +2704,7 @@ impl StatelessCompactor {
                 let row_ord = top.row_ord;
                 let sp = head_spans[idx].take().unwrap();
                 if let Some((next_proj, next_sp, next_ord)) = cursors[idx].next_span()? {
-                    let (next_max_lsn, next_seg_id) = cursor_seg_order[idx];
+                    let next_order_key = cursor_seg_order[idx];
                     heap.push(MergeHeapEntry {
                         primary_project: next_proj,
                         trace_id: next_sp.trace_id,
@@ -2655,8 +2714,7 @@ impl StatelessCompactor {
                         raw_span_id: next_sp.raw_span_id().map(|s| s.to_string()),
                         version: next_sp.lww_version(),
                         is_deleted: next_sp.is_lww_deleted(),
-                        seg_max_lsn: next_max_lsn,
-                        segment_id: next_seg_id,
+                        seg_order_key: next_order_key,
                         row_ord: next_ord,
                         cursor_idx: idx,
                     });
@@ -3690,6 +3748,7 @@ where
                         key_ring: key_ring.clone(),
                         merkle_handle,
                         profile: compression_profile,
+                        replaces_segment_id: None,
                     },
                     || Ok(Some(columnar.reserve_offlock_flush_slot())),
                 )?;
@@ -6317,5 +6376,304 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_segment_with_lsn_and_replaces(
+        store: &Arc<dyn ObjectStore>,
+        catalog: &ManifestCatalog,
+        tmp_dir: &Path,
+        seg_id: u64,
+        min_lsn: u64,
+        max_lsn: u64,
+        replaces_segment_id: Option<u64>,
+        spans: &[Span],
+    ) {
+        let built = ColumnarSegment::write_with_segment_options(
+            tmp_dir,
+            seg_id,
+            spans,
+            crate::storage::columnar_seg::SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring: None,
+                merkle_handle: None,
+                allow_mmap: false,
+                build_fst: true,
+                profile: crate::codec::compress::CompressionProfile::Balanced,
+                replaces_segment_id,
+            },
+        )
+        .unwrap();
+        let raw = fs::read(&built.path).unwrap();
+        let _ = fs::remove_file(&built.path);
+        let key = catalog.segment_key(seg_id);
+        store.put(&key, &raw).unwrap();
+        let entry = ManifestSegmentEntry {
+            segment_id: seg_id,
+            filename: format!("seg_{seg_id:08}.tseg"),
+            object_key: key,
+            file_size_bytes: raw.len() as u64,
+            row_count: built.zonemap.row_count as u64,
+            min_start_ns: built.zonemap.min_start_ns,
+            max_start_ns: built.zonemap.max_start_ns,
+            min_lsn,
+            max_lsn,
+        };
+        catalog
+            .append_segments_cas("test-writer", &[entry], max_lsn, 4)
+            .unwrap();
+    }
+
+    #[test]
+    fn compact_once_rechoose_crosses_time_bucket_into_full_equal_max_lsn_group() {
+        let hour_ns = 3_600_000_000_000u64;
+        let base_ns = 1_750_000_000_000_000_000u64 - (1_750_000_000_000_000_000u64 % hour_ns);
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_s3_sfr_bucket_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "sfr_bucket_rechoose";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let tid_x = TraceId::new_random();
+        let sid_x = SpanId::new_random();
+        let mut old_x = make_test_span(tid_x, sid_x, base_ns + hour_ns + 10, Some("p1"));
+        old_x.output_tokens = 111;
+        let mut new_x = make_test_span(tid_x, sid_x, base_ns + 20, Some("p1"));
+        new_x.output_tokens = 999;
+
+        // Hour 0: seg 1 [1,7], seg 3 [1,14] (new X).
+        // Hour 1: seg 4 [1,14], seg 5 [1,14], seg 6 [1,14] (replaces=2, old X), seg 7 [15,16].
+        // Initial same-bucket pick is hour 1 [seg 4, seg 5, seg 6, seg 7] (4*2 >= 6), starting
+        // inside equal-max_lsn=14 and holding seg 6 (replaces=2). Re-choosing without starting
+        // inside group 14 picks all 6 segments and orders seg 6 (origin 2) before seg 3 (origin 3).
+        publish_segment_with_lsn_and_replaces(
+            &store,
+            &catalog,
+            &seg_dir,
+            1,
+            1,
+            7,
+            None,
+            &[make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + 1,
+                Some("p1"),
+            )],
+        );
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 3, 1, 14, None, &[new_x],
+        );
+        publish_segment_with_lsn_and_replaces(
+            &store,
+            &catalog,
+            &seg_dir,
+            4,
+            1,
+            14,
+            None,
+            &[make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + hour_ns + 1,
+                Some("p1"),
+            )],
+        );
+        publish_segment_with_lsn_and_replaces(
+            &store,
+            &catalog,
+            &seg_dir,
+            5,
+            1,
+            14,
+            None,
+            &[make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + hour_ns + 2,
+                Some("p1"),
+            )],
+        );
+        publish_segment_with_lsn_and_replaces(
+            &store,
+            &catalog,
+            &seg_dir,
+            6,
+            1,
+            14,
+            Some(2),
+            &[old_x],
+        );
+        publish_segment_with_lsn_and_replaces(
+            &store,
+            &catalog,
+            &seg_dir,
+            7,
+            15,
+            16,
+            None,
+            &[make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + hour_ns + 3,
+                Some("p1"),
+            )],
+        );
+
+        let compactor =
+            StatelessCompactor::new("w-sfr-bucket", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+        let rep = compactor.compact_once(16, 250_000).unwrap();
+        assert!(rep.committed);
+        assert_eq!(
+            rep.input_segments, 6,
+            "re-choosing must avoid starting inside max_lsn=14 and merge all 6 segments together"
+        );
+        let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+        let winner = spans
+            .iter()
+            .find(|s| s.trace_id == tid_x && s.span_id == sid_x)
+            .expect("X survives");
+        assert_eq!(
+            winner.output_tokens, 999,
+            "new X in seg 3 must beat rewritten old X in seg 6 (replaces=2)"
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn compact_once_rechoose_skips_multiple_pinned_equal_max_lsn_groups() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_s3_sfr_multi_grp_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "sfr_multi_grp_rechoose";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let mk = |off: u64| {
+            vec![make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + off,
+                Some("p1"),
+            )]
+        };
+
+        // Group 1 (max_lsn=14): seg 3 pinned, seg 4, seg 8 (replaces=2).
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 3, 1, 14, None, &mk(1));
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 4, 1, 14, None, &mk(2));
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 8, 1, 14, Some(2), &mk(3),
+        );
+        // Group 2 (max_lsn=28): seg 6 pinned, seg 7, seg 9 (replaces=5).
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 6, 15, 28, None, &mk(4));
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 7, 15, 28, None, &mk(5));
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 9, 15, 28, Some(5), &mk(6),
+        );
+        // Clean trailing pair: seg 10 [29,30], seg 11 [31,32].
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 10, 29, 30, None, &mk(7),
+        );
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 11, 31, 32, None, &mk(8),
+        );
+
+        let compactor =
+            StatelessCompactor::new("w-sfr-multi", store.clone(), prefix, &scratch_dir, None)
+                .unwrap()
+                .with_segment_pin_checker(Arc::new(|sid| sid == 3 || sid == 6));
+
+        let rep = compactor.compact_once(16, 250_000).unwrap();
+        assert!(rep.committed);
+        assert_eq!(
+            rep.input_segments, 2,
+            "must skip interior starts in both equal-max_lsn groups (14 and 28) and merge [10, 11]"
+        );
+        let active = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(store.as_ref())
+            .unwrap();
+        assert_eq!(active.iter().filter(|s| s.max_lsn == 14).count(), 3);
+        assert_eq!(active.iter().filter(|s| s.max_lsn == 28).count(), 3);
+        assert_eq!(active.len(), 7);
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn compact_once_equal_max_lsn_rewrite_preserves_partial_span_merge_order() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_s3_sfr_partial_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "sfr_partial_order";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let p1 = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"chat","model":"gpt-old","user_id":"alice","start_ns":{base_ns}}}"#,
+                tid.to_hex(),
+                sid.to_hex()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let p2 = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{}","span_id":"{}","model":"gpt-new","status":"OK","output_tokens":42}}"#,
+                tid.to_hex(),
+                sid.to_hex()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Seg 5 replaces original seg 2 (part 1) inside max_lsn=14, while seg 3 holds part 2.
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 3, 1, 14, None, &[p2]);
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 5, 1, 14, Some(2), &[p1],
+        );
+
+        let compactor =
+            StatelessCompactor::new("w-sfr-partial", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+        let rep = compactor.compact_once(16, 250_000).unwrap();
+        assert!(rep.committed);
+        assert_eq!(rep.compacted_rows, 1);
+
+        let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "chat");
+        assert_eq!(spans[0].user_id, "alice");
+        assert_eq!(spans[0].model, "gpt-new");
+        assert_eq!(spans[0].status, crate::model::span::SpanStatus::Ok);
+        assert_eq!(spans[0].output_tokens, 42);
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }
