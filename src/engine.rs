@@ -6231,9 +6231,14 @@ impl TrajectDb {
         };
 
         let can_rebuild_vector = !read_only && !config.object_store_primary;
+        let allow_large_legacy_vector = read_only || config.object_store_primary;
         let thnsw_path = idx_dir.join("vectors.thnsw");
         let mut vector = if thnsw_path.exists() {
-            match load_secondary_vector_index_checked(&thnsw_path, active_master_kr) {
+            match load_secondary_vector_index_checked(
+                &thnsw_path,
+                active_master_kr,
+                allow_large_legacy_vector,
+            ) {
                 Ok(Ok(v)) if v.dim() != config.vector_dim && can_rebuild_vector => {
                     need_full_rebuild = true;
                     HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
@@ -6292,6 +6297,7 @@ impl TrajectDb {
                 config.vector_dim,
                 config.compression_profile,
                 active_master_kr,
+                allow_large_legacy_vector,
             ) {
                 Ok(Ok((parts, dims))) => {
                     vector_partitions = parts;
@@ -32085,6 +32091,7 @@ impl TrajectDb {
                 && let Ok(src_vec) = load_secondary_vector_index(
                     &src_thnsw,
                     key_ring.as_ref().filter(|kr| kr.has_master_key()),
+                    false,
                 )
             {
                 cfg.vector_dim = src_vec.dim();
@@ -44496,6 +44503,7 @@ fn save_secondary_vector_index(
 fn load_secondary_vector_index_checked(
     path: &Path,
     key_ring: Option<&KeyRing>,
+    allow_large_legacy: bool,
 ) -> Result<Result<HnswIndex>> {
     let raw = fs::read(path).map_err(|e| {
         DbError::Io(std::io::Error::new(
@@ -44503,6 +44511,13 @@ fn load_secondary_vector_index_checked(
             format!("{}: {e}", path.display()),
         ))
     })?;
+    let decode = |bytes: &[u8]| {
+        if allow_large_legacy {
+            HnswIndex::from_bytes_large(bytes)
+        } else {
+            HnswIndex::from_bytes(bytes)
+        }
+    };
     let is_env = crate::crypto::aead::is_aead_envelope(&raw);
     let active_kr = key_ring.filter(|kr| kr.has_master_key());
     if is_env {
@@ -44515,7 +44530,7 @@ fn load_secondary_vector_index_checked(
         let mut plain = kr
             .decrypt(SECONDARY_HNSW_AAD, &raw)
             .map_err(|e| DbError::Corruption(format!("{}: {e}", path.display())))?;
-        let res = HnswIndex::from_bytes(&plain);
+        let res = decode(&plain);
         crate::crypto::aead::zeroize_bytes(&mut plain);
         Ok(res)
     } else if active_kr.is_some() {
@@ -44524,12 +44539,16 @@ fn load_secondary_vector_index_checked(
             path.display()
         )))
     } else {
-        Ok(HnswIndex::from_bytes(&raw))
+        Ok(decode(&raw))
     }
 }
 
-fn load_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<HnswIndex> {
-    load_secondary_vector_index_checked(path, key_ring)?
+fn load_secondary_vector_index(
+    path: &Path,
+    key_ring: Option<&KeyRing>,
+    allow_large_legacy: bool,
+) -> Result<HnswIndex> {
+    load_secondary_vector_index_checked(path, key_ring, allow_large_legacy)?
 }
 
 fn verify_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<()> {
@@ -44689,6 +44708,7 @@ fn load_secondary_vector_partitions(
     primary_dim: usize,
     compression_profile: crate::codec::compress::CompressionProfile,
     key_ring: Option<&KeyRing>,
+    allow_large_legacy: bool,
 ) -> Result<LoadedVectorPartitionsInner> {
     let mut parts = BTreeMap::new();
     let mut dims = HashMap::new();
@@ -44705,7 +44725,8 @@ fn load_secondary_vector_partitions(
             continue;
         }
         let path = entry.path();
-        let mut hnsw = match load_secondary_vector_index_checked(&path, key_ring)? {
+        let mut hnsw =
+            match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy)? {
             Ok(hnsw) => hnsw,
             Err(err) => {
                 if first_inner_err.is_none() {

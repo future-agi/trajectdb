@@ -1011,6 +1011,16 @@ impl HnswIndex {
 
     /// Deserialize HNSW graph from `.thnsw` bytes in RAM (supports v3 `THN3` and legacy `THNS`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes_inner(bytes, false)
+    }
+
+    /// Deserialize HNSW graph from `.thnsw` bytes in RAM, allowing single-block LZ4 graphs
+    /// above 256 MiB (up to `u32::MAX`) on startup paths that do not run a rebuild.
+    pub fn from_bytes_large(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes_inner(bytes, true)
+    }
+
+    fn from_bytes_inner(bytes: &[u8], allow_large_legacy: bool) -> Result<Self> {
         if bytes.len() < 8 {
             return Err(DbError::Corruption("truncated .thnsw file".into()));
         }
@@ -1039,10 +1049,19 @@ impl HnswIndex {
             if comp_end >= body.len() {
                 return Err(DbError::Corruption("truncated THN3 graph payload".into()));
             }
-            let raw = lz4::decompress(&body[4..comp_end])?;
+            let raw = if allow_large_legacy {
+                lz4::decompress_vector_graph_legacy(&body[4..comp_end])?
+            } else {
+                lz4::decompress(&body[4..comp_end])?
+            };
             (raw, Some(&body[comp_end..]))
         } else {
-            (lz4::decompress(body)?, None)
+            let raw = if allow_large_legacy {
+                lz4::decompress_vector_graph_legacy(body)?
+            } else {
+                lz4::decompress(body)?
+            };
+            (raw, None)
         };
 
         let res = (|| -> Result<Self> {
@@ -1506,5 +1525,77 @@ mod tests {
         let crc = crc32c(&wrong_magic[..n - 4]);
         wrong_magic[n - 4..].copy_from_slice(&crc.to_le_bytes());
         assert!(!HnswIndex::graph_over_load_limit(&wrong_magic));
+    }
+
+    #[test]
+    fn test_from_bytes_large_loads_oversized_thn3_and_thns() {
+        let dim = 65_536usize;
+        let n = 4_100usize;
+        let t0 = TraceId::new_random();
+        let s0 = SpanId::new_random();
+
+        let mut raw = Vec::with_capacity(n * (dim + 36));
+        varint::encode_u64(dim as u64, &mut raw);
+        raw.push(0u8); // DistanceMetric::Cosine
+        varint::encode_u64(0, &mut raw); // max_level = 0
+        raw.push(1u8); // has_entry_point = true
+        varint::encode_u64(0, &mut raw); // entry_point = 0
+        varint::encode_u64(n as u64, &mut raw);
+
+        let mut codes0 = vec![0u8; dim];
+        codes0[..dim / 2].fill(255u8);
+        let codes_other = vec![128u8; dim];
+        for i in 0..n {
+            if i == 0 {
+                raw.extend_from_slice(&t0.0);
+                raw.extend_from_slice(&s0.0);
+                raw.extend_from_slice(&0.0f32.to_le_bytes());
+                raw.extend_from_slice(&(1.0f32 / 255.0).to_le_bytes());
+                raw.extend_from_slice(&codes0);
+            } else {
+                let mut tid = [0u8; 16];
+                tid[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let mut sid = [0u8; 8];
+                sid.copy_from_slice(&(i as u64).to_le_bytes());
+                raw.extend_from_slice(&tid);
+                raw.extend_from_slice(&sid);
+                raw.extend_from_slice(&0.0f32.to_le_bytes());
+                raw.extend_from_slice(&(1.0f32 / 255.0).to_le_bytes());
+                raw.extend_from_slice(&codes_other);
+            }
+            varint::encode_u64(1, &mut raw);
+            varint::encode_u64(0, &mut raw);
+        }
+        assert!(raw.len() > 256 * 1024 * 1024);
+        let comp = lz4::compress(&raw);
+        drop(raw);
+
+        // THN3 wrapper
+        let mut thn3 = Vec::with_capacity(4 + 4 + comp.len() + 1 + 4);
+        thn3.extend_from_slice(THNSW_V3_MAGIC);
+        thn3.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        thn3.extend_from_slice(&comp);
+        thn3.push(0u8);
+        let crc3 = crc32c(&thn3);
+        thn3.extend_from_slice(&crc3.to_le_bytes());
+
+        // Legacy THNS wrapper
+        let mut thns = Vec::with_capacity(4 + comp.len() + 4);
+        thns.extend_from_slice(THNSW_MAGIC);
+        thns.extend_from_slice(&comp);
+        let crc1 = crc32c(&thns);
+        thns.extend_from_slice(&crc1.to_le_bytes());
+
+        let mut q0 = vec![0.0f32; dim];
+        q0[..dim / 2].fill(1.0f32);
+
+        for bytes in [&thn3, &thns] {
+            assert!(HnswIndex::from_bytes(bytes).is_err());
+            let idx = HnswIndex::from_bytes_large(bytes).unwrap();
+            assert_eq!(idx.dim(), dim);
+            assert_eq!(idx.len(), n);
+            let hits = idx.search(&q0, 3);
+            assert!(hits.iter().any(|h| h.trace_id == t0 && h.span_id == s0));
+        }
     }
 }
