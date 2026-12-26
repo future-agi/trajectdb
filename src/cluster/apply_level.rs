@@ -43,6 +43,7 @@
 //! - [`LEVEL_DECIMAL_STRING_ROW_FALLBACK`]: row-path fallback for string-encoded `Decimal` column blocks.
 //! - [`LEVEL_DERIVED_JSON_NO_MERGE`]: refusing derived-subquery merges when outer clauses carry unrewritable JSON path or dotted derived references.
 //! - [`LEVEL_DML_SEARCH_PREDICATE_REFUSAL`]: refusing `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY` predicates directly in `DELETE`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE / UPDATE`.
+//! - [`LEVEL_EXPIRY_BY_FILE`]: choosing, logging, and removing expired span segments by file path during `APPLY RETENTION` (atomic mixed-segment replacement and replay of a logged `SpanDelete` match by file path at every apply level and so differ from `v1.13.2` when two mounted files share a numeric `segment_id`).
 //! - [`LEVEL_EXPR_TO_SQL_LIKE_REGEX`]: preserving `LIKE`/`ILIKE`/regex operators in `expr_to_sql` for stored view and column definitions.
 //! - [`LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`]: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}`.
 //! - [`LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE`]: trace-linked media byte and ACL erasure on `DELETE USER`.
@@ -936,6 +937,17 @@ pub const LEVEL_WIDE_INT_TOPK: u32 = 3;
 /// contains an unrewritable JSON path or dotted column reference rooted at a derived projection.
 /// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 merge planner behaviour.
 pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
+
+/// First level at which `APPLY RETENTION` chooses, logs, and removes or soft-deletes expired span
+/// segments by exact file path rather than numeric `segment_id`, updates a `segment_id` tier
+/// record to `Expired` only when every mounted file with that number expires, and logs Phase 0
+/// zero-live cold remote delete errors without aborting the run. Below this level (levels 1 and
+/// 2), replicated apply keeps the `v1.13.2` numeric `segment_id` expiry selection, row logging,
+/// removal, tier-record, and Phase 0 error rules. Two operations match by exact file path at
+/// **every** apply level and therefore differ from `v1.13.2` when two mounted files share a
+/// numeric `segment_id`: (1) atomic exchange of a mixed segment (`replace_segment_by_path`), and
+/// (2) replay of a logged `SpanDelete` (`SpanDelete::replay_segments`).
+pub const LEVEL_EXPIRY_BY_FILE: u32 = 3;
 
 /// First level at which Multi-Raft apply blocks custom-table extra-column predicate pushdown when
 /// a `WHERE` identifier matches an outer `SELECT` projection alias. Below this level (levels 1 and
@@ -4126,6 +4138,20 @@ mod tests {
         {
             let _level = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
             assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
+        }
+    }
+
+    #[test]
+    fn expiry_by_file_gate_uses_level_3() {
+        assert_eq!(LEVEL_EXPIRY_BY_FILE, 3);
+        assert!(apply_semantics_at_least(LEVEL_EXPIRY_BY_FILE));
+        for legacy_lvl in [1u32, LEVEL_EXPIRY_BY_FILE - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(LEVEL_EXPIRY_BY_FILE));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_EXPIRY_BY_FILE);
+            assert!(apply_semantics_at_least(LEVEL_EXPIRY_BY_FILE));
         }
     }
 }

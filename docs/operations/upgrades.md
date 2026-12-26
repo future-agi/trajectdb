@@ -83,6 +83,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_DECIMAL_STRING_ROW_FALLBACK`: row-path fallback for string-encoded `Decimal` `.ctseg` blocks.
 - `LEVEL_DERIVED_JSON_NO_MERGE`: derived-subquery merge refusal on unrewritable outer JSON/dotted paths.
 - `LEVEL_DML_SEARCH_PREDICATE_REFUSAL`: refusing `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY` predicates directly in `DELETE`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE / UPDATE`. Leaders and coordinators refuse new statements of this kind before the log at every level; only the refusal during apply starts at level 3.
+- `LEVEL_EXPIRY_BY_FILE`: choosing, logging, and removing expired span segments by file path during `APPLY RETENTION` (atomic exchange of a mixed segment and replay of a logged `SpanDelete` match by file path at every apply level and so differ from `v1.13.2` when two mounted files share a numeric `segment_id`).
 - `LEVEL_EXPR_TO_SQL_LIKE_REGEX`: preserving `LIKE`/`ILIKE`/regex operators in `expr_to_sql`.
 - `LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}` (keeping main-store and branch-overlay decisions separate).
 - `LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE`: trace-linked media byte and ACL erasure on `DELETE USER` (direct single-node statements and level-3 Multi-Raft entries; migrations on a single server keep `v1.13.2` live behaviour).

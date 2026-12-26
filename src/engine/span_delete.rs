@@ -285,15 +285,15 @@ impl<'a> SpanDelete<'a> {
                     Ok(())
                 })?;
                 if !rows.is_empty() {
-                    actions.push((seg.zonemap.segment_id, rows));
+                    actions.push((seg.zonemap.segment_id, seg.path.clone(), rows));
                 }
                 Ok((kept, dropped))
             },
             |ids| record_ivf_exclusions_durable(data_dir, ids, &HashSet::new(), key_ring),
         )?;
         // Even a fully deleted file can still be pinned by a CoW branch.
-        for (id, rows) in actions {
-            columnar.soft_delete_rows_in_segment(id, &rows)?;
+        for (id, path, rows) in actions {
+            columnar.soft_delete_rows_in_segment_by_path(id, &path, &rows)?;
         }
         Ok(())
     }
