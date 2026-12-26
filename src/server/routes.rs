@@ -5965,8 +5965,9 @@ fn handle_otlp_traces(
 ///
 /// Per the OTLP/HTTP specification, exporters retry ONLY `429`, `502`, `503`, and `504` (treating
 /// `400` and `500` as permanent drops). Client payload/argument errors stay `400`, authz errors
-/// stay `403`, payload-size errors stay `413`, and transient server/storage/upstream failures map
-/// to retryable status codes with `Retry-After` so OTLP exporters retry instead of dropping batches.
+/// stay `403`, payload-size errors stay `413`, fixed capacity limits keep `429` with `Retry-After`
+/// and attach `X-TrajectDB-Error-Class: limit_reached`, and transient server/storage/upstream
+/// failures map to retryable status codes with `Retry-After` without an error-class header.
 pub fn otlp_ingest_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
     use crate::error::DbError;
     match &e {
@@ -9012,8 +9013,9 @@ fn execute_audited_http_query_with_filter(
 
 /// Map SQL execution errors to accurate HTTP status codes AND attach a machine-readable
 /// `X-TrajectDB-Error-Class` header so callers and Multi-Raft `ApplyLocalHttpWrite` can
-/// distinguish node-local I/O/storage/resource failures (`5xx`/`429`) and missing-object
-/// divergence (`not_found`) from deterministic client SQL/schema errors (`400`).
+/// distinguish node-local I/O/storage/resource failures (`5xx`/`429`), fixed capacity limits
+/// (`limit_reached`, HTTP `429`), and missing-object divergence (`not_found`) from deterministic
+/// client SQL/schema errors (`400`).
 pub(crate) fn query_error_response(e: &crate::error::DbError) -> HttpResponse {
     let (status, err_class) = db_error_http_class(e);
     let resp = HttpResponse::error_json(status, &e.to_string())
@@ -10460,7 +10462,7 @@ fn clickhouse_http_error(
 /// raised after the rows became durable (MV feed, stateless sync) is retried on that replica,
 /// where the Raft step cursors skip the durable insert and feed each MV exactly once.
 /// - Node-local failures (I/O, storage, corruption, poisoned lock, upstream, timeout, resource
-///   exhaustion) use the ClickHouse 5xx mapping.
+///   exhaustion) and fixed capacity limits (`limit_reached`) use the ClickHouse 5xx mapping.
 /// - Permission failures keep the leg's unclassed legacy response, so the apply-time handling of
 ///   locked-KeyRing and read-only replica denials is unchanged.
 /// - Client errors keep the leg's `client_status` and `client_code`.
@@ -10476,7 +10478,7 @@ fn clickhouse_write_db_error(
     if cls == "permission_denied" {
         return clickhouse_http_error(client_status, client_code, &msg, query_id, format_name);
     }
-    if is_node_local_error_class(cls) {
+    if is_node_local_error_class(cls) || cls == "limit_reached" {
         let (status, code) = map_db_error_to_clickhouse_http(e);
         let resp = clickhouse_http_error(status, code, &msg, query_id, format_name);
         return with_unavailable_retry_after(resp, e)
@@ -10486,11 +10488,12 @@ fn clickhouse_write_db_error(
         .with_header("X-TrajectDB-Error-Class", cls)
 }
 
-/// `map_db_error_to_clickhouse_http` response for a failed write leg (`TRA-62`).
+/// `map_db_error_to_clickhouse_http` response for a failed write leg.
 /// - A 400 carries the variant's `X-TrajectDB-Error-Class`, so Multi-Raft apply never scans a
 ///   client error body that echoes caller text.
-/// - A 5xx carries a class only for node-local variants. A 5xx for any other variant (for
-///   example a `Json` error) stays unclassed, so apply still halts on it.
+/// - A 5xx carries a class only for node-local variants and fixed capacity limits
+///   (`limit_reached`). A 5xx for any other variant (for example a `Json` error) stays unclassed,
+///   so apply still halts on it.
 /// - Permission failures and other statuses keep their unclassed legacy shape.
 fn clickhouse_mapped_db_error(
     e: &crate::error::DbError,
@@ -19745,7 +19748,9 @@ fn is_node_local_query_exec_message(msg: &str) -> bool {
 /// would halt every follower on a user error. A `QueryExec` is tagged `node_local` only when its
 /// message is exactly a node-local one ([`is_node_local_query_exec_message`]): a message that
 /// merely contains such a phrase, for example by quoting a user identifier, fails the same way on
-/// every replica.
+/// every replica. Fixed branch and continuous-alert capacity limits are tagged `limit_reached`.
+/// Geo-residency `PermissionDenied` errors are tagged `geo_residency_violation` from
+/// `LEVEL_REFUSALS_SHARED` upward and keep `permission_denied` at lower apply levels.
 fn migration_error_class(e: &crate::error::DbError) -> &'static str {
     use crate::error::DbError;
     match e {
@@ -19768,7 +19773,12 @@ fn migration_error_class(e: &crate::error::DbError) -> &'static str {
         DbError::PayloadTooLarge(_) => "payload_too_large",
         DbError::ResourceExhausted(_) if e.is_fixed_limit() => "limit_reached",
         DbError::ResourceExhausted(_) => "resource_exhausted",
-        DbError::PermissionDenied(msg) if msg.starts_with("geo_residency_violation: ") => {
+        DbError::PermissionDenied(msg)
+            if msg.starts_with("geo_residency_violation: ")
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
+                ) =>
+        {
             "geo_residency_violation"
         }
         DbError::PermissionDenied(_) => "permission_denied",
@@ -19854,9 +19864,12 @@ pub(crate) fn migration_stmt_error_class(
 /// `stmt_err`. `inverse_local_class` is the class of the first inverse (an automatic `DROP` or a
 /// `down` statement) that failed on this replica for a reason other than `deterministic_client`,
 /// if any. A statement error tagged `deterministic_client`, at any HTTP status, lets Multi-Raft
-/// apply advance, which is only correct when this replica also ran every inverse it owed. When an
-/// inverse failed for a local reason the reply carries that class instead
-/// ([`migration_inverse_failure_class`]), so apply halts rather than recording a different state.
+/// apply advance, which is only correct when this replica also ran every inverse it owed.
+/// `limit_reached` keeps `limit_reached` when every inverse succeeded and reports the inverse's
+/// halting class otherwise, and `geo_residency_violation` follows the same inverse-override rule
+/// as `permission_denied`. When an inverse failed for a local reason the reply carries that class
+/// instead ([`migration_inverse_failure_class`]), so apply halts rather than recording a different
+/// state.
 fn migration_failure_reply_class(
     stmt_err: &crate::error::DbError,
     is_analyze_table_stmt: bool,
@@ -36232,12 +36245,41 @@ mod edge_sync_tests {
             migration_failure_reply_class(&fixed_limit, false, Some("geo_residency_violation")),
             "node_local"
         );
-        // A 403/409/413 (and geo_residency_violation) statement refusal whose inverse failed
-        // locally also reports the inverse's halting class so Multi-Raft does not advance with
-        // unrolled objects left behind.
+        // A 403/409/413 (and level-3+ geo_residency_violation) statement refusal whose inverse
+        // failed locally also reports the inverse's halting class so Multi-Raft does not advance
+        // with unrolled objects left behind. Below LEVEL_REFUSALS_SHARED (level 2), geo-residency
+        // migration errors keep `permission_denied` so upgraded followers match v1.13.2.
         let geo_err = DbError::PermissionDenied(
             "geo_residency_violation: empty tenant_id denied write to region 'us-east-1'".into(),
         );
+        {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+            );
+            assert_eq!(migration_error_class(&geo_err), "permission_denied");
+            assert_eq!(
+                migration_failure_reply_class(&geo_err, false, None),
+                "permission_denied"
+            );
+            assert_eq!(
+                migration_failure_reply_class(&geo_err, false, Some("storage_io")),
+                "storage_io"
+            );
+            assert_eq!(
+                migration_failure_reply_class(&geo_err, false, Some("permission_denied")),
+                "node_local"
+            );
+        }
+        {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
+            );
+            assert_eq!(migration_error_class(&geo_err), "geo_residency_violation");
+            assert_eq!(
+                migration_failure_reply_class(&geo_err, false, None),
+                "geo_residency_violation"
+            );
+        }
         assert_eq!(migration_error_class(&geo_err), "geo_residency_violation");
         assert_eq!(
             migration_failure_reply_class(&geo_err, false, None),
@@ -36270,6 +36312,19 @@ mod edge_sync_tests {
         assert_eq!(ch_lim.status, 500);
         assert_eq!(unavailable_header(&ch_lim, "X-TrajectDB-Error-Class"), Some("limit_reached"));
         assert!(String::from_utf8_lossy(&ch_lim.body).contains("Code: 241."));
+        let ch_write_lim = clickhouse_write_db_error(
+            &fixed_limit,
+            400,
+            crate::server::clickhouse_tcp::CH_ERR_BAD_ARGUMENTS,
+            "q_lim_w",
+            "TabSeparated",
+        );
+        assert_eq!(ch_write_lim.status, 500);
+        assert_eq!(
+            unavailable_header(&ch_write_lim, "X-TrajectDB-Error-Class"),
+            Some("limit_reached")
+        );
+        assert!(String::from_utf8_lossy(&ch_write_lim.body).contains("Code: 241."));
         let rest_lim = db_err_to_http_resp(DbError::ResourceExhausted(
             "branch limit reached (MAX_BRANCHES = 4096); drop unused branches first".into(),
         ));

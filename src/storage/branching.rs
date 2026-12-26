@@ -2531,6 +2531,10 @@ impl BranchCatalog {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
+        // At LEVEL_REFUSALS_SHARED and above (and on standalone servers), check for an existing
+        // branch name before global and per-tenant branch count caps so a replay after creating
+        // the last allowed branch reports "already exists" (400) rather than quota reached (429).
+        // Below that level, preserve the earlier check order.
         let key = (tenant_id.to_string(), name.to_string());
         let check_exists_first = crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
