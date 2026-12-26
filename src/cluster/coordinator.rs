@@ -9476,6 +9476,49 @@ fn check_edge_sync_resolution_support(
     }
 }
 
+/// Derive per-job shard headers for an edge-sync push sub-request.
+///
+/// When the client supplies a non-empty `Idempotency-Key`, append the BLAKE3 hex digest of this
+/// sub-request's `body` BEFORE calling [`derive_shard_headers`], so distinct sub-requests sent to
+/// the same shard (chunks, cross-shard copies, blob recipes, Merkle nodes, spans/memories, or
+/// rebalance copies) never collide in the shard's idempotency cache, retries of the same payload
+/// reuse the exact same key even if earlier already-present jobs are omitted, and
+/// [`derive_shard_headers`] keeps the final header within 256 bytes. When the caller did not send
+/// a non-empty `Idempotency-Key`, no key is invented.
+fn derive_edge_sync_job_headers(
+    fwd_hdrs: &[(String, String)],
+    shard_id: u32,
+    body: &[u8],
+) -> Vec<(String, String)> {
+    let has_idem = fwd_hdrs
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("idempotency-key") && !v.trim().is_empty());
+    if !has_idem {
+        return fwd_hdrs
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("idempotency-key"))
+            .cloned()
+            .collect();
+    }
+    let body_hex = crate::codec::base64::hex_encode(&blake3::hash(body));
+    let job_hdrs: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter_map(|(k, v)| {
+            if k.eq_ignore_ascii_case("idempotency-key") {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some((k.clone(), format!("{trimmed}:{body_hex}")))
+                }
+            } else {
+                Some((k.clone(), v.clone()))
+            }
+        })
+        .collect();
+    derive_shard_headers(&job_hdrs, shard_id)
+}
+
 fn route_edge_sync_push(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -9706,7 +9749,13 @@ fn route_edge_sync_push(
                 return Ok(present);
             };
             let read_eps = leader_first_read_endpoints(state, sid, eps);
-            let hdrs = derive_shard_headers(fwd_hdrs, sid);
+            // The manifest probe is a read; strip Idempotency-Key so the shard never caches
+            // its manifest response under the caller's push key.
+            let hdrs: Vec<(String, String)> = fwd_hdrs
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("idempotency-key"))
+                .cloned()
+                .collect();
             for chunk_batch in hashes.chunks(MAX_EDGE_SYNC_MANIFEST_HASHES) {
                 let mut req_obj = BTreeMap::new();
                 req_obj.insert("mode".into(), JsonValue::String("manifest".into()));
@@ -9942,7 +9991,11 @@ fn route_edge_sync_push(
                 .push(p);
         };
 
-    if let Some(meta) = coord_meta {
+    if let Some(mut meta) = coord_meta {
+        // Verification collects recipes and Merkle nodes from HashMaps; sort by hash so retried
+        // pushes produce byte-identical sub-request bodies and matching per-job Idempotency-Keys.
+        meta.verified_multi_recipes.sort_by_key(|(h, _)| *h);
+        meta.verified_nodes.sort_by_key(|(h, _, _, _)| *h);
         let make_recipe_json = |recipe_hash: Hash256, parts_list: &[Hash256]| -> JsonValue {
             let mut recipe_obj = BTreeMap::new();
             recipe_obj.insert("hash".into(), JsonValue::String(recipe_hash.to_hex()));
@@ -10607,7 +10660,7 @@ fn route_edge_sync_push(
                    committed: &mut Vec<u32>,
                    failed: &mut Vec<String>,
                    first_err_code: &mut Option<u16>| {
-        let mut hdrs = derive_shard_headers(fwd_hdrs, sid);
+        let mut hdrs = derive_edge_sync_job_headers(fwd_hdrs, sid, body);
         if resolve_blobs_on_coord {
             hdrs.push(("X-TrajectDB-Edge-Sync-Resolution".into(), "1".into()));
         }
@@ -61841,5 +61894,80 @@ Connection: close
                 "expected allowed for: {ok}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod edge_sync_idempotency_tests {
+    use super::*;
+
+    #[test]
+    fn derive_edge_sync_job_headers_per_body_and_bounded() {
+        let find_idem = |hdrs: &[(String, String)]| -> Option<String> {
+            hdrs.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+                .map(|(_, v)| v.clone())
+        };
+
+        // Without an Idempotency-Key, no key is invented and other headers pass through.
+        let no_key = vec![("authorization".to_string(), "Bearer tok".to_string())];
+        let out_no_key = derive_edge_sync_job_headers(&no_key, 0, br#"{"chunks":[]}"#);
+        assert_eq!(find_idem(&out_no_key), None);
+        assert_eq!(out_no_key, no_key);
+
+        // Whitespace-only Idempotency-Key is dropped instead of fabricating ":shard-0".
+        let blank_key = vec![
+            ("authorization".to_string(), "Bearer tok".to_string()),
+            ("Idempotency-Key".to_string(), "   ".to_string()),
+        ];
+        let out_blank = derive_edge_sync_job_headers(&blank_key, 0, br#"{"spans":[]}"#);
+        assert_eq!(find_idem(&out_blank), None);
+        assert_eq!(out_blank.len(), 1);
+
+        // Normal Idempotency-Key (case-insensitive): distinct sub-request bodies on the same
+        // shard get distinct derived keys, retries of the same body match, and distinct shards
+        // get distinct keys.
+        let keyed = vec![
+            ("authorization".to_string(), "Bearer tok".to_string()),
+            ("Idempotency-Key".to_string(), "client-push-key-1".to_string()),
+        ];
+        let chunks_body = br#"{"mode":"push","chunks":[{"hash":"aa"}]}"#;
+        let blobs_body = br#"{"mode":"push","blobs":[{"hash":"bb"}]}"#;
+        let spans_body = br#"{"mode":"push","spans":[{"span_id":"cc"}]}"#;
+
+        let k_chunks_s0 = find_idem(&derive_edge_sync_job_headers(&keyed, 0, chunks_body)).unwrap();
+        let k_blobs_s0 = find_idem(&derive_edge_sync_job_headers(&keyed, 0, blobs_body)).unwrap();
+        let k_spans_s0 = find_idem(&derive_edge_sync_job_headers(&keyed, 0, spans_body)).unwrap();
+        let k_spans_s0_retry =
+            find_idem(&derive_edge_sync_job_headers(&keyed, 0, spans_body)).unwrap();
+        let k_spans_s1 = find_idem(&derive_edge_sync_job_headers(&keyed, 1, spans_body)).unwrap();
+
+        assert_ne!(k_chunks_s0, k_blobs_s0);
+        assert_ne!(k_chunks_s0, k_spans_s0);
+        assert_ne!(k_blobs_s0, k_spans_s0);
+        assert_eq!(k_spans_s0, k_spans_s0_retry);
+        assert_ne!(k_spans_s0, k_spans_s1);
+        for k in [&k_chunks_s0, &k_blobs_s0, &k_spans_s0, &k_spans_s1] {
+            assert!(k.len() <= 256, "key exceeded 256 bytes: len={}", k.len());
+        }
+
+        // Maximum-length (256-byte) client Idempotency-Key stays <= 256 bytes via
+        // derive_shard_headers while remaining distinct per sub-request body and shard.
+        let max_key = "x".repeat(256);
+        let max_keyed = vec![("idempotency-key".to_string(), max_key)];
+        let k_max_chunks =
+            find_idem(&derive_edge_sync_job_headers(&max_keyed, 0, chunks_body)).unwrap();
+        let k_max_spans =
+            find_idem(&derive_edge_sync_job_headers(&max_keyed, 0, spans_body)).unwrap();
+        let k_max_spans_retry =
+            find_idem(&derive_edge_sync_job_headers(&max_keyed, 0, spans_body)).unwrap();
+        let k_max_spans_s1 =
+            find_idem(&derive_edge_sync_job_headers(&max_keyed, 1, spans_body)).unwrap();
+        assert!(k_max_chunks.len() <= 256);
+        assert!(k_max_spans.len() <= 256);
+        assert!(k_max_spans_s1.len() <= 256);
+        assert_ne!(k_max_chunks, k_max_spans);
+        assert_eq!(k_max_spans, k_max_spans_retry);
+        assert_ne!(k_max_spans, k_max_spans_s1);
     }
 }

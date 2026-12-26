@@ -4581,3 +4581,646 @@ fn edge_sync_coordinator_copy_budget_stateless_guard_and_high_volume_sdk_pages()
     drop(s3_db);
     let _ = std::fs::remove_dir_all(&s3_root);
 }
+
+fn http_post_json_headers(
+    addr: &str,
+    path: &str,
+    body: &str,
+    extra_headers: &[(&str, &str)],
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("http connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(120)))
+        .expect("write timeout");
+    let mut extra = String::new();
+    for (k, v) in extra_headers {
+        extra.push_str(&format!("{k}: {v}\r\n"));
+    }
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).expect("http write");
+    stream.flush().expect("http flush");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("http read");
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, body_part.to_string())
+}
+
+fn query_coord_span_count(coord_addr: &str) -> i64 {
+    let (st, body) = http_post_json(
+        coord_addr,
+        "/api/v1/query",
+        r#"{"query":"SELECT count() FROM spans"}"#,
+    );
+    assert_eq!(st, 200, "coordinator SELECT count() FROM spans failed: {body}");
+    let parsed = json::parse(&body).expect("valid SQL response JSON");
+    parsed
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .and_then(|rows| rows.first())
+        .and_then(|row| {
+            row.as_object()
+                .and_then(|obj| obj.values().next())
+                .or_else(|| row.as_array().and_then(|cols| cols.first()))
+        })
+        .and_then(|cell| cell.as_i64())
+        .unwrap_or_else(|| panic!("missing count row in SQL response: {body}"))
+}
+
+fn build_blob_push_two_spans(
+    trace_a: &str,
+    span_a: &str,
+    trace_b: &str,
+    span_b: &str,
+    payload_tag: &str,
+) -> (JsonValue, String, String) {
+    let mut edge = TrajectEdgeDb::new();
+    let big_output = (0..3_000)
+        .map(|i| format!("{payload_tag}-chunk-line-{i:04}-payload-value;"))
+        .collect::<String>();
+    for (tid, sid, name, ts) in [
+        (trace_a, span_a, "blob_span_1", 1_765_100_000_000u64),
+        (trace_b, span_b, "blob_span_2", 1_765_100_001_000u64),
+    ] {
+        edge.ingest_span(EdgeSpan {
+            span_id: sid.into(),
+            trace_id: tid.into(),
+            name: name.into(),
+            kind: "llm".into(),
+            model: Some("gpt-5-mini".into()),
+            status: "ok".into(),
+            timestamp_ms: ts,
+            latency_ms: 15.0,
+            output_text: Some(big_output.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    assert_eq!(
+        delta.blobs.len(),
+        1,
+        "expected exactly 1 multi-chunk blob recipe (1 derived chunk), got {}",
+        delta.blobs.len()
+    );
+    assert!(
+        delta.chunks.len() >= 2,
+        "expected >= 2 chunks for multi-chunk blob, got {}",
+        delta.chunks.len()
+    );
+    assert_eq!(delta.spans.len(), 2, "expected 2 spans in sync delta");
+    let blob_hex = delta.blobs[0].hash.clone();
+    let mut push = delta_to_push_json(&delta);
+    if let JsonValue::Object(ref mut m) = push {
+        m.insert("user_id".into(), JsonValue::String("pilot-idem".into()));
+    }
+    (push, big_output, blob_hex)
+}
+
+fn edge_blob_recipe_derived_hex(blob_hex: &str) -> String {
+    let mut bytes = [0u8; 32];
+    for i in 0..32 {
+        bytes[i] = u8::from_str_radix(&blob_hex[i * 2..i * 2 + 2], 16).expect("valid hex");
+    }
+    let digest = trajectdb::crypto::blake3::hmac_sha256(b"TEDG-BLOB-KEY\0", &bytes);
+    trajectdb::codec::base64::hex_encode(&digest)
+}
+
+#[derive(Debug, Clone)]
+struct ObservedEdgeSyncReq {
+    mode: String,
+    has_chunks: bool,
+    has_blobs: bool,
+    has_spans: bool,
+    idempotency_key: Option<String>,
+}
+
+struct FaultInjectShardProxy {
+    addr: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    observed: std::sync::Arc<std::sync::Mutex<Vec<ObservedEdgeSyncReq>>>,
+    injected_503s: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FaultInjectShardProxy {
+    fn spawn(upstream_addr: String, fail_first_spans_push: bool) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fault proxy");
+        let addr = listener.local_addr().expect("proxy local_addr").to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(Mutex::new(Vec::<ObservedEdgeSyncReq>::new()));
+        let injected_503s = Arc::new(AtomicUsize::new(0));
+        let should_fail = Arc::new(AtomicBool::new(fail_first_spans_push));
+
+        let stop_bg = Arc::clone(&stop);
+        let observed_bg = Arc::clone(&observed);
+        let injected_bg = Arc::clone(&injected_503s);
+        let fail_bg = Arc::clone(&should_fail);
+
+        let handle = std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut client) = incoming else {
+                    continue;
+                };
+                let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
+
+                // Read HTTP/1.1 request headers + exact Content-Length body.
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    match client.read(&mut tmp) {
+                        Ok(0) => break None,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        }
+                        Err(_) => break None,
+                    }
+                };
+                let Some(head_end) = header_end else {
+                    continue;
+                };
+                let head_str = String::from_utf8_lossy(&req_buf[..head_end]).into_owned();
+                let mut lines = head_str.split("\r\n");
+                let req_line = lines.next().unwrap_or("").to_string();
+                let req_path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+
+                let mut content_len: usize = 0;
+                let mut idemp_key: Option<String> = None;
+                let mut fwd_headers = Vec::new();
+                for line in lines {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Some((k, v)) = line.split_once(":") {
+                        let k_trim = k.trim();
+                        let v_trim = v.trim();
+                        if k_trim.eq_ignore_ascii_case("content-length") {
+                            content_len = v_trim.parse::<usize>().unwrap_or(0);
+                        } else if k_trim.eq_ignore_ascii_case("idempotency-key") {
+                            idemp_key = Some(v_trim.to_string());
+                        }
+                        if !k_trim.eq_ignore_ascii_case("connection") {
+                            fwd_headers.push(format!("{k_trim}: {v_trim}"));
+                        }
+                    }
+                }
+                while req_buf.len() < head_end + content_len {
+                    match client.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let body_bytes = &req_buf[head_end..req_buf.len().min(head_end + content_len)];
+
+                let mut inject_503 = false;
+                if req_path.starts_with("/api/v1/edge/sync")
+                    && let Ok(body_str) = std::str::from_utf8(body_bytes)
+                    && let Ok(val) = json::parse(body_str)
+                {
+                    let mode = val
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let has_chunks = val
+                        .get("chunks")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                    let has_blobs = val
+                        .get("blobs")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                    let has_spans = val
+                        .get("spans")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                    observed_bg.lock().unwrap().push(ObservedEdgeSyncReq {
+                        mode: mode.clone(),
+                        has_chunks,
+                        has_blobs,
+                        has_spans,
+                        idempotency_key: idemp_key,
+                    });
+                    if mode == "push"
+                        && has_spans
+                        && fail_bg.compare_exchange(
+                            true,
+                            false,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ).is_ok()
+                    {
+                        inject_503 = true;
+                        injected_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+
+                if inject_503 {
+                    let err_body = r#"{"error":"injected transient 503 on span sub-request"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    let _ = client.write_all(resp.as_bytes());
+                    let _ = client.flush();
+                    continue;
+                }
+
+                if let Ok(mut upstream) = TcpStream::connect(&upstream_addr) {
+                    let _ = upstream.set_read_timeout(Some(Duration::from_secs(60)));
+                    let _ = upstream.set_write_timeout(Some(Duration::from_secs(60)));
+                    let mut fwd = format!("{req_line}\r\n");
+                    for h in &fwd_headers {
+                        fwd.push_str(h);
+                        fwd.push_str("\r\n");
+                    }
+                    fwd.push_str("Connection: close\r\n\r\n");
+                    if upstream.write_all(fwd.as_bytes()).is_ok()
+                        && upstream.write_all(body_bytes).is_ok()
+                        && upstream.flush().is_ok()
+                    {
+                        let mut resp_bytes = Vec::new();
+                        let _ = upstream.read_to_end(&mut resp_bytes);
+                        let _ = client.write_all(&resp_bytes);
+                        let _ = client.flush();
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            stop,
+            observed,
+            injected_503s,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(&self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn edge_sync_coordinator_push_with_idempotency_key_and_blobs_single_shard() {
+    let s0 = TempDb::open("edge_idem_1s_s0");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coordinator");
+
+    let trace_a = "aa11223344556677889900aabbccdd01";
+    let trace_b = "aa11223344556677889900aabbccdd02";
+    let (push, big_output, blob_hex) = build_blob_push_two_spans(
+        trace_a,
+        "2000000000000001",
+        trace_b,
+        "2000000000000002",
+        "single-shard",
+    );
+    let body = push.to_canonical_string();
+    let idem_hdr = [("Idempotency-Key", "edge-push-single-shard-idem-1")];
+
+    let (st1, r1) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body, &idem_hdr);
+    assert_eq!(st1, 200, "first single-shard keyed push failed: {r1}");
+    assert_eq!(
+        s0.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(2),
+        "single shard must store both spans on first keyed push"
+    );
+    assert_eq!(
+        query_coord_span_count(&coord.addr),
+        2,
+        "coordinator SELECT count() FROM spans must be 2 after first keyed push"
+    );
+
+    // Confirm the derived blob recipe chunk is stored on the shard and both spans hydrate fully.
+    let derived_hex = edge_blob_recipe_derived_hex(&blob_hex);
+    let manifest_body = format!(r#"{{"mode":"manifest","chunk_hashes":["{derived_hex}"]}}"#);
+    let (mst, mresp) = http_post_json(&h0.addr, "/api/v1/edge/sync", &manifest_body);
+    assert_eq!(mst, 200, "manifest check failed: {mresp}");
+    let mjson = json::parse(&mresp).expect("manifest response JSON");
+    let present = mjson
+        .get("present_chunk_hashes")
+        .and_then(|v| v.as_array())
+        .expect("present_chunk_hashes array");
+    assert!(
+        present.iter().any(|v| v.as_str() == Some(derived_hex.as_str())),
+        "derived blob recipe chunk must be in present_chunk_hashes on shard 0: {mresp}"
+    );
+    for tid_str in [trace_a, trace_b] {
+        let hydrated = s0
+            .db
+            .get_trace_spans_hydrated(&TraceId::parse_flexible(tid_str).unwrap())
+            .unwrap();
+        assert_eq!(hydrated.len(), 1);
+        assert_eq!(hydrated[0].output_text, big_output);
+    }
+
+    // Re-send the exact same push with the exact same Idempotency-Key: still 200, still 2 spans.
+    let (st2, r2) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body, &idem_hdr);
+    assert_eq!(st2, 200, "replayed single-shard keyed push failed: {r2}");
+    assert_eq!(
+        s0.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(2),
+        "replayed single-shard keyed push must keep span count at 2"
+    );
+    assert_eq!(
+        query_coord_span_count(&coord.addr),
+        2,
+        "coordinator SELECT count() FROM spans must stay 2 after replay"
+    );
+
+    // Also verify a maximum-length (256-byte) client Idempotency-Key stays within shard limits.
+    let long_key = "k".repeat(256);
+    let long_hdr = [("Idempotency-Key", long_key.as_str())];
+    let (push2, _, _) = build_blob_push_two_spans(
+        "aa11223344556677889900aabbccdd03",
+        "2000000000000003",
+        "aa11223344556677889900aabbccdd04",
+        "2000000000000004",
+        "single-shard-long-key",
+    );
+    let body2 = push2.to_canonical_string();
+    let (st3, r3) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body2, &long_hdr);
+    assert_eq!(st3, 200, "256-byte Idempotency-Key push failed: {r3}");
+    assert_eq!(query_coord_span_count(&coord.addr), 4);
+    let (st4, r4) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body2, &long_hdr);
+    assert_eq!(st4, 200, "256-byte Idempotency-Key replay failed: {r4}");
+    assert_eq!(query_coord_span_count(&coord.addr), 4);
+
+    coord.stop();
+    h0.stop();
+}
+
+#[test]
+fn edge_sync_coordinator_push_with_idempotency_key_and_blobs_two_shards() {
+    let s0 = TempDb::open("edge_idem_2s_s0");
+    let s1 = TempDb::open("edge_idem_2s_s1");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+    let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+    let coord = spawn_coordinator(ring.clone(), "127.0.0.1:0").expect("spawn coordinator");
+
+    // Pick two trace IDs guaranteed to route to shard 0 and shard 1 respectively.
+    let mut tid_s0 = None;
+    let mut tid_s1 = None;
+    for i in 1u64..10_000 {
+        let cand = format!("{i:032x}");
+        match ring.route(&cand).map(|sg| sg.shard_id) {
+            Some(0) if tid_s0.is_none() => tid_s0 = Some(cand),
+            Some(1) if tid_s1.is_none() => tid_s1 = Some(cand),
+            _ => {}
+        }
+        if tid_s0.is_some() && tid_s1.is_some() {
+            break;
+        }
+    }
+    let tid_s0 = tid_s0.expect("trace routing to shard 0");
+    let tid_s1 = tid_s1.expect("trace routing to shard 1");
+
+    let (push, big_output, _) = build_blob_push_two_spans(
+        &tid_s0,
+        "3000000000000001",
+        &tid_s1,
+        "3000000000000002",
+        "two-shard",
+    );
+    let body = push.to_canonical_string();
+    let idem_hdr = [("Idempotency-Key", "edge-push-two-shard-idem-1")];
+
+    let (st1, r1) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body, &idem_hdr);
+    assert_eq!(st1, 200, "first two-shard keyed push failed: {r1}");
+    assert_eq!(
+        s0.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(1),
+        "shard 0 must store its span on first keyed push"
+    );
+    assert_eq!(
+        s1.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(1),
+        "shard 1 must store its span on first keyed push"
+    );
+    assert_eq!(
+        query_coord_span_count(&coord.addr),
+        2,
+        "coordinator SELECT count() FROM spans must be 2 across two shards"
+    );
+
+    let h0_spans = s0
+        .db
+        .get_trace_spans_hydrated(&TraceId::parse_flexible(&tid_s0).unwrap())
+        .unwrap();
+    let h1_spans = s1
+        .db
+        .get_trace_spans_hydrated(&TraceId::parse_flexible(&tid_s1).unwrap())
+        .unwrap();
+    assert_eq!(h0_spans.len(), 1);
+    assert_eq!(h1_spans.len(), 1);
+    assert_eq!(h0_spans[0].output_text, big_output);
+    assert_eq!(h1_spans[0].output_text, big_output);
+
+    // Re-send the exact same push with the exact same Idempotency-Key: still 200, still 2 spans.
+    let (st2, r2) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body, &idem_hdr);
+    assert_eq!(st2, 200, "replayed two-shard keyed push failed: {r2}");
+    assert_eq!(
+        s0.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(1)
+    );
+    assert_eq!(
+        s1.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(1)
+    );
+    assert_eq!(
+        query_coord_span_count(&coord.addr),
+        2,
+        "coordinator SELECT count() FROM spans must remain 2 after replay"
+    );
+
+    coord.stop();
+    h0.stop();
+    h1.stop();
+}
+
+#[test]
+fn edge_sync_coordinator_push_with_idempotency_key_retries_after_span_part_503() {
+    let s0 = TempDb::open("edge_idem_503_s0");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+    let proxy = FaultInjectShardProxy::spawn(h0.addr.clone(), true);
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, vec![format!("http://{}", proxy.addr)]);
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coordinator");
+
+    let trace_a = "cc11223344556677889900aabbccdd01";
+    let trace_b = "cc11223344556677889900aabbccdd02";
+    let (push, big_output, blob_hex) = build_blob_push_two_spans(
+        trace_a,
+        "4000000000000001",
+        trace_b,
+        "4000000000000002",
+        "retry-after-503",
+    );
+    let body = push.to_canonical_string();
+    let idem_hdr = [("Idempotency-Key", "edge-push-503-retry-idem-1")];
+
+    // Attempt 1: chunks + blob recipe succeed (200), then the proxy refuses the span sub-request
+    // once with 503.
+    let (st1, r1) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body, &idem_hdr);
+    assert_eq!(st1, 503, "expected 503 on injected span refusal, got {st1}: {r1}");
+    assert_eq!(
+        proxy.injected_503s.load(Ordering::SeqCst),
+        1,
+        "proxy must have refused the first span sub-request once"
+    );
+    assert_eq!(
+        s0.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0),
+        "no spans should be stored after the span sub-request returned 503"
+    );
+
+    // Confirm the blob recipe derived chunk succeeded on Attempt 1 (so Attempt 2 omits the blobs
+    // job and shifts job indices relative to Attempt 1).
+    let derived_hex = edge_blob_recipe_derived_hex(&blob_hex);
+    let manifest_body = format!(r#"{{"mode":"manifest","chunk_hashes":["{derived_hex}"]}}"#);
+    let (mst, mresp) = http_post_json(&h0.addr, "/api/v1/edge/sync", &manifest_body);
+    assert_eq!(mst, 200, "direct shard manifest probe failed: {mresp}");
+    let mjson = json::parse(&mresp).expect("manifest response JSON");
+    let present = mjson
+        .get("present_chunk_hashes")
+        .and_then(|v| v.as_array())
+        .expect("present_chunk_hashes array");
+    assert!(
+        present.iter().any(|v| v.as_str() == Some(derived_hex.as_str())),
+        "blob recipe derived chunk must be in present_chunk_hashes after Attempt 1: {mresp}"
+    );
+
+    // Attempt 2: retry exact same push with the exact same client Idempotency-Key -> 200 and
+    // both spans are stored!
+    let (st2, r2) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body, &idem_hdr);
+    assert_eq!(st2, 200, "retry with same Idempotency-Key after 503 failed: {r2}");
+    assert_eq!(
+        s0.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(2),
+        "both spans must be stored on retry with the same client Idempotency-Key"
+    );
+    assert_eq!(query_coord_span_count(&coord.addr), 2);
+    for tid_str in [trace_a, trace_b] {
+        let hydrated = s0
+            .db
+            .get_trace_spans_hydrated(&TraceId::parse_flexible(tid_str).unwrap())
+            .unwrap();
+        assert_eq!(hydrated.len(), 1);
+        assert_eq!(hydrated[0].output_text, big_output);
+    }
+
+    // Attempt 3: re-sending again with the same Idempotency-Key remains idempotent (still 2).
+    let (st3, r3) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body, &idem_hdr);
+    assert_eq!(st3, 200, "third send with same Idempotency-Key failed: {r3}");
+    assert_eq!(query_coord_span_count(&coord.addr), 2);
+
+    // Inspect recorded proxy traffic for the keyed attempts.
+    let keyed_reqs = proxy.observed.lock().unwrap().clone();
+    let manifest_reqs: Vec<&ObservedEdgeSyncReq> =
+        keyed_reqs.iter().filter(|r| r.mode == "manifest").collect();
+    assert!(
+        !manifest_reqs.is_empty(),
+        "expected at least one shard_manifest_present read probe"
+    );
+    for req in &manifest_reqs {
+        assert_eq!(
+            req.idempotency_key, None,
+            "manifest read probe must not carry Idempotency-Key: {req:?}"
+        );
+    }
+    let chunk_keys: HashSet<String> = keyed_reqs
+        .iter()
+        .filter(|r| r.mode == "push" && r.has_chunks)
+        .map(|r| r.idempotency_key.clone().expect("chunks job must carry Idempotency-Key"))
+        .collect();
+    let blob_keys: HashSet<String> = keyed_reqs
+        .iter()
+        .filter(|r| r.mode == "push" && r.has_blobs)
+        .map(|r| r.idempotency_key.clone().expect("blobs job must carry Idempotency-Key"))
+        .collect();
+    let span_keys: Vec<String> = keyed_reqs
+        .iter()
+        .filter(|r| r.mode == "push" && r.has_spans)
+        .map(|r| r.idempotency_key.clone().expect("spans job must carry Idempotency-Key"))
+        .collect();
+    assert_eq!(chunk_keys.len(), 1, "chunks body must hash deterministically across retries");
+    assert_eq!(blob_keys.len(), 1, "blobs body must carry a derived key");
+    assert!(
+        span_keys.len() >= 2,
+        "expected spans sub-request on initial attempt and retry"
+    );
+    let span_key = &span_keys[0];
+    assert!(
+        span_keys.iter().all(|k| k == span_key),
+        "retried spans sub-request must reuse the exact same body-derived key: {span_keys:?}"
+    );
+    assert!(
+        !chunk_keys.contains(span_key) && !blob_keys.contains(span_key) && chunk_keys != blob_keys,
+        "chunks, blobs, and spans sub-requests must have distinct derived Idempotency-Key headers"
+    );
+    for k in chunk_keys.iter().chain(blob_keys.iter()).chain(span_keys.iter()) {
+        assert!(k.len() <= 256, "derived shard Idempotency-Key must be <= 256 bytes: len={}", k.len());
+    }
+
+    // Control: a push WITHOUT an Idempotency-Key must not invent one on any sub-request.
+    let before_unkeyed = proxy.observed.lock().unwrap().len();
+    let (unkeyed_push, _, _) = build_blob_push_two_spans(
+        "cc11223344556677889900aabbccdd03",
+        "4000000000000003",
+        "cc11223344556677889900aabbccdd04",
+        "4000000000000004",
+        "unkeyed-control",
+    );
+    let (st_u, r_u) = http_post_json(
+        &coord.addr,
+        "/api/v1/edge/sync",
+        &unkeyed_push.to_canonical_string(),
+    );
+    assert_eq!(st_u, 200, "unkeyed control push failed: {r_u}");
+    assert_eq!(query_coord_span_count(&coord.addr), 4);
+    let unkeyed_reqs = proxy.observed.lock().unwrap()[before_unkeyed..].to_vec();
+    assert!(!unkeyed_reqs.is_empty());
+    for req in &unkeyed_reqs {
+        assert_eq!(
+            req.idempotency_key, None,
+            "unkeyed push must never invent an Idempotency-Key header: {req:?}"
+        );
+    }
+
+    coord.stop();
+    proxy.stop();
+    h0.stop();
+}
