@@ -5224,3 +5224,442 @@ fn edge_sync_coordinator_push_with_idempotency_key_retries_after_span_part_503()
     proxy.stop();
     h0.stop();
 }
+
+
+fn build_no_trace_plain_push(tag: &str) -> String {
+    format!(
+        r#"{{"mode":"push","user_id":"pilot-notrace","spans":[{{"name":"{tag}","kind":"llm","status":"ok","timestamp_ms":1765100000000,"output_text":"plain-ok-{tag}"}}]}}"#
+    )
+}
+
+fn build_no_trace_blob_push(tag: &str) -> (String, String) {
+    let c1 = format!("{tag}-chunk-one-payload-0001").into_bytes();
+    let c2 = format!("{tag}-chunk-two-payload-0002").into_bytes();
+    let mut combined = Vec::with_capacity(c1.len() + c2.len());
+    combined.extend_from_slice(&c1);
+    combined.extend_from_slice(&c2);
+    let h1 = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&c1)).to_hex();
+    let h2 = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&c2)).to_hex();
+    let recipe_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&combined)).to_hex();
+    let b1 = trajectdb::codec::base64::base64_encode(&c1);
+    let b2 = trajectdb::codec::base64::base64_encode(&c2);
+    let body = format!(
+        r#"{{"mode":"push","user_id":"pilot-notrace","chunks":[{{"hash":"{h1}","data_b64":"{b1}"}},{{"hash":"{h2}","data_b64":"{b2}"}}],"blobs":[{{"hash":"{recipe_hex}","chunk_hashes":["{h1}","{h2}"]}}],"spans":[{{"name":"{tag}","kind":"llm","status":"ok","timestamp_ms":1765100000000,"output_blob":"{recipe_hex}"}}]}}"#
+    );
+    (body, String::from_utf8(combined).expect("utf8 combined"))
+}
+
+fn shard_manifest_contains(addr: &str, hash_hex: &str) -> bool {
+    let manifest_body = format!(r#"{{"mode":"manifest","chunk_hashes":["{hash_hex}"]}}"#);
+    let (st, resp) = http_post_json(addr, "/api/v1/edge/sync", &manifest_body);
+    assert_eq!(st, 200, "manifest probe on {addr} failed: {resp}");
+    let parsed = json::parse(&resp).expect("manifest JSON");
+    parsed
+        .get("present_chunk_hashes")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(hash_hex)))
+}
+
+#[test]
+fn edge_sync_coordinator_span_only_push_keeps_legacy_shard_idempotency_key() {
+    let s0 = TempDb::open("edge_idem_span_only_s0");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+    let proxy = FaultInjectShardProxy::spawn(h0.addr.clone(), false);
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, vec![format!("http://{}", proxy.addr)]);
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coordinator");
+
+    let body = r#"{"mode":"push","user_id":"pilot-span-only","spans":[{"trace_id":"aa11223344556677889900aabbccdd99","span_id":"5000000000000001","name":"span_only","kind":"llm","status":"ok","timestamp_ms":1765100000000,"output_text":"hello"}]}"#;
+    let idem_hdr = [("Idempotency-Key", "k1")];
+
+    let (st1, r1) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", body, &idem_hdr);
+    assert_eq!(st1, 200, "first span-only keyed push failed: {r1}");
+    assert_eq!(query_coord_span_count(&coord.addr), 1);
+
+    let (st2, r2) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", body, &idem_hdr);
+    assert_eq!(st2, 200, "replayed span-only keyed push failed: {r2}");
+    assert_eq!(query_coord_span_count(&coord.addr), 1);
+
+    let reqs = proxy.observed.lock().unwrap().clone();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "expected exactly 2 shard push requests (initial + replay), got {reqs:?}"
+    );
+    for req in &reqs {
+        assert_eq!(req.mode, "push");
+        assert!(req.has_spans && !req.has_chunks && !req.has_blobs);
+        assert_eq!(
+            req.idempotency_key.as_deref(),
+            Some("k1:shard-0"),
+            "span-only push without blobs or rebalance copy must send exact legacy key k1:shard-0: {req:?}"
+        );
+    }
+
+    coord.stop();
+    proxy.stop();
+    h0.stop();
+}
+
+#[test]
+fn edge_sync_coordinator_keyed_push_span_without_trace_id_dedups_across_topologies() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::apply_level::{
+        APPLY_LEVEL_STATE_FILE, LEVEL_EDGE_SYNC_BLOB_RESOLUTION, encode_apply_level_state,
+    };
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardRaftConfig,
+        ShardReplicaEndpoint,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    // 1. Single shard (HTTP): span lacking trace_id and project_id, without and with a blob.
+    for with_blob in [false, true] {
+        let tag = if with_blob { "1s_blob" } else { "1s_plain" };
+        let s0 = TempDb::open(&format!("edge_idem_notrace_{tag}_s0"));
+        let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+        let mut ring = ConsistentHashRing::new(16);
+        ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+        let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coordinator");
+
+        let (body, expected_out) = if with_blob {
+            build_no_trace_blob_push(tag)
+        } else {
+            (build_no_trace_plain_push(tag), format!("plain-ok-{tag}"))
+        };
+        let key = format!("idem-notrace-{tag}");
+        let hdr = [("Idempotency-Key", key.as_str())];
+
+        let (st1, r1) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body, &hdr);
+        assert_eq!(st1, 200, "{tag} attempt 1 failed: {r1}");
+        assert_eq!(query_coord_span_count(&coord.addr), 1, "{tag} after attempt 1");
+
+        let (st2, r2) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body, &hdr);
+        assert_eq!(st2, 200, "{tag} attempt 2 failed: {r2}");
+        assert_eq!(
+            query_coord_span_count(&coord.addr),
+            1,
+            "{tag} keyed retry of span without trace_id must keep count == 1"
+        );
+        let q = s0.db.query("SELECT output_text FROM spans").unwrap();
+        assert_eq!(q.rows.len(), 1);
+        assert_eq!(q.rows[0][0].as_str(), Some(expected_out.as_str()));
+
+        coord.stop();
+        h0.stop();
+    }
+
+    // 2. Single shard with Multi-Raft (apply level 2): without and with a blob.
+    for with_blob in [false, true] {
+        let tag = if with_blob { "mr_blob" } else { "mr_plain" };
+        let mr_dir = make_temp_dir(&format!("notrace_{tag}"));
+        let raft_dir = mr_dir.join("mr");
+        let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+        std::fs::create_dir_all(&persist_dir).unwrap();
+        std::fs::write(
+            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_EDGE_SYNC_BLOB_RESOLUTION),
+        )
+        .unwrap();
+        let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", raft_dir.clone());
+        ncfg.heartbeat_ms = 25;
+        ncfg.election_timeout_ms = 140;
+        let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn raft node");
+        let mr_db =
+            Arc::new(TrajectDb::open(DbConfig::new(mr_dir.join("db"))).expect("open mr db"));
+        let mr_http = spawn_server((*mr_db).clone(), "127.0.0.1:0", 2).expect("spawn mr http");
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            1,
+            node.addr().to_string(),
+            HashMap::new(),
+            raft_dir,
+            mr_db.clone(),
+        );
+        scfg.heartbeat_ms = 25;
+        scfg.election_timeout_ms = 140;
+        scfg.apply_level_max_override = Some(LEVEL_EDGE_SYNC_BLOB_RESOLUTION);
+        node.manager()
+            .open_and_add_shard(scfg)
+            .expect("add level-2 shard 0");
+        wait_until(Duration::from_secs(10), "level-2 leader elected", || {
+            node.shard_status(0).is_ok_and(|s| {
+                s.role == RaftRole::Leader && s.apply_level >= LEVEL_EDGE_SYNC_BLOB_RESOLUTION
+            })
+        });
+        let mut topo = HashMap::new();
+        topo.insert(
+            0,
+            vec![ShardReplicaEndpoint {
+                node_id: 1,
+                shard_id: 0,
+                raft_addr: node.addr().to_string(),
+                http_addr: format!("http://{}", mr_http.addr),
+            }],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(topo, None, "localhost"));
+        let mut ring = ConsistentHashRing::new(128);
+        ring.add_shard(0, vec![format!("http://{}", mr_http.addr)]);
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .expect("spawn mr coord");
+
+        let (body, expected_out) = if with_blob {
+            build_no_trace_blob_push(tag)
+        } else {
+            (build_no_trace_plain_push(tag), format!("plain-ok-{tag}"))
+        };
+        let key = format!("idem-notrace-{tag}");
+        let hdr = [("Idempotency-Key", key.as_str())];
+
+        let (st1, r1) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body, &hdr);
+        assert_eq!(st1, 200, "{tag} attempt 1 failed: {r1}");
+        assert_eq!(
+            mr_db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(1),
+            "{tag} after attempt 1"
+        );
+
+        let (st2, r2) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body, &hdr);
+        assert_eq!(st2, 200, "{tag} attempt 2 failed: {r2}");
+        assert_eq!(
+            mr_db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(1),
+            "{tag} Multi-Raft keyed retry of span without trace_id must keep count == 1"
+        );
+        assert_eq!(query_coord_span_count(&coord.addr), 1);
+        let q = mr_db.query("SELECT output_text FROM spans").unwrap();
+        assert_eq!(q.rows.len(), 1);
+        assert_eq!(q.rows[0][0].as_str(), Some(expected_out.as_str()));
+
+        coord.stop();
+        mr_http.stop();
+        node.stop();
+        let _ = std::fs::remove_dir_all(&mr_dir);
+    }
+
+    // 3. Two shards (HTTP): span lacking trace_id and project_id, without and with a blob.
+    for with_blob in [false, true] {
+        let tag = if with_blob { "2s_blob" } else { "2s_plain" };
+        let s0 = TempDb::open(&format!("edge_idem_notrace_{tag}_s0"));
+        let s1 = TempDb::open(&format!("edge_idem_notrace_{tag}_s1"));
+        let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+        let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
+        let mut ring = ConsistentHashRing::new(16);
+        ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+        ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+        let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coordinator");
+
+        let (body, expected_out) = if with_blob {
+            build_no_trace_blob_push(tag)
+        } else {
+            (build_no_trace_plain_push(tag), format!("plain-ok-{tag}"))
+        };
+        let key = format!("idem-notrace-{tag}");
+        let hdr = [("Idempotency-Key", key.as_str())];
+
+        // Send initial push + 3 retries so non-deterministic shard routing cannot accidentally pass.
+        for attempt in 1..=4 {
+            let (st, resp) = http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &body, &hdr);
+            assert_eq!(st, 200, "{tag} attempt {attempt} failed: {resp}");
+            let c0 = s0.db.query("SELECT count() FROM spans").unwrap().rows[0][0]
+                .as_i64()
+                .unwrap();
+            let c1 = s1.db.query("SELECT count() FROM spans").unwrap().rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                c0 + c1,
+                1,
+                "{tag} attempt {attempt} must keep total span count == 1 across 2 shards (s0={c0}, s1={c1})"
+            );
+            assert_eq!(query_coord_span_count(&coord.addr), 1);
+        }
+        let q0 = s0.db.query("SELECT output_text FROM spans").unwrap();
+        let q1 = s1.db.query("SELECT output_text FROM spans").unwrap();
+        let stored_out = q0
+            .rows
+            .first()
+            .or_else(|| q1.rows.first())
+            .and_then(|r| r[0].as_str());
+        assert_eq!(stored_out, Some(expected_out.as_str()));
+
+        coord.stop();
+        h0.stop();
+        h1.stop();
+    }
+
+    // 4. Control: without an Idempotency-Key, pushing a span lacking trace_id twice keeps existing
+    // random routing/ID behavior (stores 2 distinct spans).
+    let su = TempDb::open("edge_idem_notrace_unkeyed_s0");
+    let hu = spawn_server(su.db.clone(), "127.0.0.1:0", 2).expect("spawn su");
+    let mut ring_u = ConsistentHashRing::new(16);
+    ring_u.add_shard(0, vec![format!("http://{}", hu.addr)]);
+    let coord_u = spawn_coordinator(ring_u, "127.0.0.1:0").expect("spawn coord_u");
+    let unkeyed_body = build_no_trace_plain_push("unkeyed_ctrl");
+    let (su1, ru1) = http_post_json(&coord_u.addr, "/api/v1/edge/sync", &unkeyed_body);
+    assert_eq!(su1, 200, "unkeyed attempt 1 failed: {ru1}");
+    let (su2, ru2) = http_post_json(&coord_u.addr, "/api/v1/edge/sync", &unkeyed_body);
+    assert_eq!(su2, 200, "unkeyed attempt 2 failed: {ru2}");
+    assert_eq!(
+        query_coord_span_count(&coord_u.addr),
+        2,
+        "without Idempotency-Key, unkeyed pushes of an ID-less span remain distinct"
+    );
+    coord_u.stop();
+    hu.stop();
+}
+
+#[test]
+fn edge_sync_coordinator_recipes_only_and_merkle_only_pages_retry_two_shards() {
+    let s0 = TempDb::open("edge_idem_recipe_only_2s_s0");
+    let s1 = TempDb::open("edge_idem_recipe_only_2s_s1");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+    let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+    let coord = spawn_coordinator(ring.clone(), "127.0.0.1:0").expect("spawn coordinator");
+
+    // Pick two chunks c1 (shard 0) and c2 (shard 1) whose combined recipe hash routes to shard 1,
+    // so shard 0 (the first shard) never holds c2 even after the recipe is stored on shard 1.
+    let find_split_recipe = |tag: &str| -> (Vec<u8>, String, Vec<u8>, String, String) {
+        let mut s0_chunks: Vec<(Vec<u8>, String)> = Vec::new();
+        let mut s1_chunks: Vec<(Vec<u8>, String)> = Vec::new();
+        for i in 0u64..1_000 {
+            let bytes = format!("{tag}-chunk-payload-{i:04}").into_bytes();
+            let hex =
+                trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&bytes)).to_hex();
+            match ring.route(&hex).map(|sg| sg.shard_id) {
+                Some(0) if s0_chunks.len() < 16 => s0_chunks.push((bytes, hex)),
+                Some(1) if s1_chunks.len() < 16 => s1_chunks.push((bytes, hex)),
+                _ => {}
+            }
+            if s0_chunks.len() >= 16 && s1_chunks.len() >= 16 {
+                break;
+            }
+        }
+        for (c1, h1) in &s0_chunks {
+            for (c2, h2) in &s1_chunks {
+                let mut combined = Vec::with_capacity(c1.len() + c2.len());
+                combined.extend_from_slice(c1);
+                combined.extend_from_slice(c2);
+                let r_hex =
+                    trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&combined))
+                        .to_hex();
+                if ring.route(&r_hex).map(|sg| sg.shard_id) == Some(1) {
+                    return (c1.clone(), h1.clone(), c2.clone(), h2.clone(), r_hex);
+                }
+            }
+        }
+        panic!("failed to find cross-shard recipe routing to shard 1 for {tag}");
+    };
+
+    // Case 1: Recipes-only page sent TWICE WITH an Idempotency-Key -> 200 both times.
+    let (c1_k, h1_k, c2_k, h2_k, r_k) = find_split_recipe("keyed-recipe");
+    let chunks_k_body = format!(
+        r#"{{"mode":"push","user_id":"u-rec","chunks":[{{"hash":"{h1_k}","data_b64":"{}"}},{{"hash":"{h2_k}","data_b64":"{}"}}]}}"#,
+        trajectdb::codec::base64::base64_encode(&c1_k),
+        trajectdb::codec::base64::base64_encode(&c2_k),
+    );
+    let (sc1, rc1) = http_post_json(&coord.addr, "/api/v1/edge/sync", &chunks_k_body);
+    assert_eq!(sc1, 200, "chunks push for keyed recipe failed: {rc1}");
+    assert!(shard_manifest_contains(&h0.addr, &h1_k));
+    assert!(!shard_manifest_contains(&h0.addr, &h2_k));
+    assert!(shard_manifest_contains(&h1.addr, &h2_k));
+
+    let recipe_k_page = format!(
+        r#"{{"mode":"push","user_id":"u-rec","blobs":[{{"hash":"{r_k}","chunk_hashes":["{h1_k}","{h2_k}"]}}]}}"#
+    );
+    let keyed_hdr = [("Idempotency-Key", "recipe-only-page-key-1")];
+    let (sr1, rr1) =
+        http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &recipe_k_page, &keyed_hdr);
+    assert_eq!(sr1, 200, "first keyed recipes-only page failed: {rr1}");
+    let derived_rk = edge_blob_recipe_derived_hex(&r_k);
+    assert!(
+        shard_manifest_contains(&h1.addr, &derived_rk),
+        "recipe must be stored on shard 1 after first keyed push"
+    );
+    assert!(
+        !shard_manifest_contains(&h0.addr, &h2_k),
+        "shard 0 must not hold chunk 2"
+    );
+    let (sr2, rr2) =
+        http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &recipe_k_page, &keyed_hdr);
+    assert_eq!(
+        sr2, 200,
+        "second keyed recipes-only page must return 200 instead of 400: {rr2}"
+    );
+
+    // Case 2: Recipes-only page sent TWICE WITHOUT an Idempotency-Key -> 200 both times.
+    let (c1_u, h1_u, c2_u, h2_u, r_u) = find_split_recipe("unkeyed-recipe");
+    let chunks_u_body = format!(
+        r#"{{"mode":"push","user_id":"u-rec","chunks":[{{"hash":"{h1_u}","data_b64":"{}"}},{{"hash":"{h2_u}","data_b64":"{}"}}]}}"#,
+        trajectdb::codec::base64::base64_encode(&c1_u),
+        trajectdb::codec::base64::base64_encode(&c2_u),
+    );
+    let (sc2, rc2) = http_post_json(&coord.addr, "/api/v1/edge/sync", &chunks_u_body);
+    assert_eq!(sc2, 200, "chunks push for unkeyed recipe failed: {rc2}");
+    assert!(shard_manifest_contains(&h0.addr, &h1_u));
+    assert!(!shard_manifest_contains(&h0.addr, &h2_u));
+    assert!(shard_manifest_contains(&h1.addr, &h2_u));
+
+    let recipe_u_page = format!(
+        r#"{{"mode":"push","user_id":"u-rec","blobs":[{{"hash":"{r_u}","chunk_hashes":["{h1_u}","{h2_u}"]}}]}}"#
+    );
+    let (su1, ru1) = http_post_json(&coord.addr, "/api/v1/edge/sync", &recipe_u_page);
+    assert_eq!(su1, 200, "first unkeyed recipes-only page failed: {ru1}");
+    let derived_ru = edge_blob_recipe_derived_hex(&r_u);
+    assert!(
+        shard_manifest_contains(&h1.addr, &derived_ru),
+        "recipe must be stored on shard 1 after first unkeyed push"
+    );
+    assert!(
+        !shard_manifest_contains(&h0.addr, &h2_u),
+        "shard 0 must not hold chunk 2 for unkeyed recipe"
+    );
+    let (su2, ru2) = http_post_json(&coord.addr, "/api/v1/edge/sync", &recipe_u_page);
+    assert_eq!(
+        su2, 200,
+        "second unkeyed recipes-only page must return 200 instead of 400: {ru2}"
+    );
+
+    // Case 3: Merkle-nodes-only page referencing chunk 2 (only on shard 1), sent twice with a key
+    // and twice without a key -> 200 every time.
+    let n1_hex = trajectdb::model::ids::Hash256(make_merkle_node_hash(None, "user", &c2_k)).to_hex();
+    let merkle_k_page = format!(
+        r#"{{"mode":"push","user_id":"u-rec","merkle_nodes":[{{"hash":"{n1_hex}","role":"user","content_blob":"{h2_k}"}}]}}"#
+    );
+    let merkle_hdr = [("Idempotency-Key", "merkle-only-page-key-1")];
+    let (sm1, rm1) =
+        http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &merkle_k_page, &merkle_hdr);
+    assert_eq!(sm1, 200, "first keyed merkle-only page failed: {rm1}");
+    let (sm2, rm2) =
+        http_post_json_headers(&coord.addr, "/api/v1/edge/sync", &merkle_k_page, &merkle_hdr);
+    assert_eq!(
+        sm2, 200,
+        "second keyed merkle-only page must return 200 instead of 400: {rm2}"
+    );
+
+    let n2_hex =
+        trajectdb::model::ids::Hash256(make_merkle_node_hash(None, "assistant", &c2_u)).to_hex();
+    let merkle_u_page = format!(
+        r#"{{"mode":"push","user_id":"u-rec","merkle_nodes":[{{"hash":"{n2_hex}","role":"assistant","content_blob":"{h2_u}"}}]}}"#
+    );
+    let (sm3, rm3) = http_post_json(&coord.addr, "/api/v1/edge/sync", &merkle_u_page);
+    assert_eq!(sm3, 200, "first unkeyed merkle-only page failed: {rm3}");
+    let (sm4, rm4) = http_post_json(&coord.addr, "/api/v1/edge/sync", &merkle_u_page);
+    assert_eq!(
+        sm4, 200,
+        "second unkeyed merkle-only page must return 200 instead of 400: {rm4}"
+    );
+
+    coord.stop();
+    h0.stop();
+    h1.stop();
+}

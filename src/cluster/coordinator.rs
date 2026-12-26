@@ -5036,7 +5036,7 @@ fn full_target_path(req: &HttpRequest) -> String {
     }
 }
 
-fn extract_span_json_partition_key(sp: &JsonValue) -> String {
+fn extract_span_json_explicit_partition_key(sp: &JsonValue) -> Option<String> {
     let tid = sp.get("trace_id").and_then(|v| v.as_str());
     let pid = sp
         .get("project_id")
@@ -5050,7 +5050,12 @@ fn extract_span_json_partition_key(sp: &JsonValue) -> String {
                 })
                 .and_then(|v| v.as_str())
         });
-    span_partition_key(tid, pid).unwrap_or_else(|| TraceId::new_random().to_hex())
+    span_partition_key(tid, pid)
+}
+
+fn extract_span_json_partition_key(sp: &JsonValue) -> String {
+    extract_span_json_explicit_partition_key(sp)
+        .unwrap_or_else(|| TraceId::new_random().to_hex())
 }
 
 pub(crate) fn extract_span_partition_key(sp: &Span) -> String {
@@ -9335,21 +9340,68 @@ fn edge_sync_span_id(content: &[u8; 32], occurrence: u64) -> SpanId {
     SpanId(id)
 }
 
+/// Synthetic routing trace ID for an `edge/sync` span that has neither `trace_id` nor
+/// `project_id` in a push carrying an `Idempotency-Key`: derived with BLAKE3 from the key, the
+/// span's original canonical JSON, and `occurrence` (its position among equal spans in the same
+/// request), so retries produce the same routing key, pinned IDs, shard placement, and sub-request
+/// body.
+fn edge_sync_span_trace_id_for(
+    idempotency_key: &str,
+    original_span_json: &str,
+    occurrence: u64,
+) -> TraceId {
+    let span_hash = blake3::hash(original_span_json.as_bytes());
+    let mut input = Vec::with_capacity(21 + idempotency_key.len() + 1 + 32 + 8);
+    input.extend_from_slice(b"edge-sync-span-trace\0");
+    input.extend_from_slice(idempotency_key.as_bytes());
+    input.push(0);
+    input.extend_from_slice(&span_hash);
+    input.extend_from_slice(&occurrence.to_le_bytes());
+    let digest = blake3::hash(&input);
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    if id == [0u8; 16] {
+        id[15] = 1;
+    }
+    TraceId(id)
+}
+
 /// Give each `edge/sync` span that has no `span_id` (or `id`) the ID of [`edge_sync_span_id`].
 /// With `pin_trace_ids`, a span without a `trace_id` also gets its routing key as trace ID, as span
-/// batches do with `--multi-raft-shards` and during a rebalance. Returns each span's routing key,
-/// computed before any field is added.
-fn pin_edge_sync_span_ids(spans: &mut [JsonValue], pin_trace_ids: bool) -> Vec<String> {
+/// batches do with `--multi-raft-shards` and during a rebalance. When `idempotency_key` is
+/// supplied, a span lacking both `trace_id` and `project_id` derives its routing key via
+/// [`edge_sync_span_trace_id_for`] instead of drawing a random trace ID; without a key, behavior
+/// is unchanged. Returns each span's routing key, computed before any field is added.
+fn pin_edge_sync_span_ids(
+    spans: &mut [JsonValue],
+    pin_trace_ids: bool,
+    idempotency_key: Option<&str>,
+) -> Vec<String> {
     fn has_text(fields: &BTreeMap<String, JsonValue>, name: &str) -> bool {
         fields
             .get(name)
             .and_then(|v| v.as_str())
             .is_some_and(|s| !s.trim().is_empty())
     }
+    let idem_key = idempotency_key.map(str::trim).filter(|s| !s.is_empty());
+    let mut routing_occurrences: HashMap<[u8; 32], u64> = HashMap::new();
     let mut occurrences: HashMap<[u8; 32], u64> = HashMap::new();
     let mut keys = Vec::with_capacity(spans.len());
     for sp in spans.iter_mut() {
-        let key = extract_span_json_partition_key(sp);
+        let key = match extract_span_json_explicit_partition_key(sp) {
+            Some(k) => k,
+            None => match idem_key {
+                Some(k) => {
+                    let orig_json = sp.to_canonical_string();
+                    let orig_hash = blake3::hash(orig_json.as_bytes());
+                    let seen = routing_occurrences.entry(orig_hash).or_insert(0);
+                    let occ = *seen;
+                    *seen += 1;
+                    edge_sync_span_trace_id_for(k, &orig_json, occ).to_hex()
+                }
+                None => TraceId::new_random().to_hex(),
+            },
+        };
         if let JsonValue::Object(fields) = &mut *sp {
             if pin_trace_ids && !has_text(fields, "trace_id") {
                 fields.insert("trace_id".into(), JsonValue::String(key.clone()));
@@ -9644,12 +9696,14 @@ fn route_edge_sync_push(
     // Pin span IDs (and, as span batches do, trace IDs with Multi-Raft or during a rebalance)
     // BEFORE blob resolution or legacy compat stripping so IDs derive from the original request
     // JSON, matching earlier coordinators.
+    let req_idem_key = extract_idempotency_key_header(req, fwd_hdrs);
+    let mut pinned_span_keys: Vec<String> = Vec::new();
     let mut dual_span_indices: Vec<usize> = Vec::new();
     let pin_trace_ids = state.multi_raft_router.is_some() || dual_write_target.is_some();
     if let JsonValue::Object(map) = &mut val
         && let Some(JsonValue::Array(spans)) = map.get_mut("spans")
     {
-        let keys = pin_edge_sync_span_ids(spans, pin_trace_ids);
+        let keys = pin_edge_sync_span_ids(spans, pin_trace_ids, req_idem_key.as_deref());
         for (idx, key) in keys.iter().enumerate() {
             if let Some((new_sid, _, ref t_ring)) = dual_write_target
                 && t_ring.route(key).map(|s| s.shard_id) == Some(new_sid)
@@ -9658,6 +9712,7 @@ fn route_edge_sync_push(
                 dual_span_indices.push(idx);
             }
         }
+        pinned_span_keys = keys;
     }
 
     // Build chunk_shard_map and pre-serialized Arc<String> representations for chunks included in
@@ -9877,9 +9932,19 @@ fn route_edge_sync_push(
     // every shard that needs them (both natural metadata shards for metadata-only pages and every
     // shard receiving spans or memories that reference them) so every shard verifies them
     // cryptographically and interns payloads directly in O(unique items) without JSON expansion.
-    let parts = match split_edge_sync_push(&val, extract_span_json_partition_key, |k| {
-        ring.route(k).map(|sg| sg.shard_id)
-    }) {
+    let span_key_idx = std::cell::Cell::new(0usize);
+    let parts = match split_edge_sync_push(
+        &val,
+        |sp| {
+            let idx = span_key_idx.get();
+            span_key_idx.set(idx + 1);
+            pinned_span_keys
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| extract_span_json_partition_key(sp))
+        },
+        |k| ring.route(k).map(|sg| sg.shard_id),
+    ) {
         Ok(p) => p,
         Err(msg) => return HttpResponse::error_json(400, &msg),
     };
@@ -10386,12 +10451,14 @@ fn route_edge_sync_push(
         && meta_nodes_by_shard.is_empty()
     {
         // Nothing to place: the first shard checks the caller's permissions and answers with
-        // zero counts, as a single node does. Forward the compat-stripped body when applicable so
-        // an upgraded shard never tries to resolve stripped metadata locally.
+        // zero counts, as a single node does. Whenever the push used blob features, forward
+        // `val` (which already had `blobs`, `merkle_nodes`, and `derived_chunks` removed during
+        // coordinator verification or legacy compat stripping) so the first shard never tries to
+        // resolve cross-shard metadata locally.
         let Some((sid, eps)) = endpoints_by_shard.first_key_value() else {
             return HttpResponse::error_json(503, "coordinator has no shards configured");
         };
-        let empty_body = if uses_blob_features && !resolve_blobs_on_coord {
+        let empty_body = if uses_blob_features {
             val.to_canonical_string().into_bytes()
         } else {
             req.body.clone()
@@ -10660,7 +10727,11 @@ fn route_edge_sync_push(
                    committed: &mut Vec<u32>,
                    failed: &mut Vec<String>,
                    first_err_code: &mut Option<u16>| {
-        let mut hdrs = derive_edge_sync_job_headers(fwd_hdrs, sid, body);
+        let mut hdrs = if resolve_blobs_on_coord || is_rebalance_copy {
+            derive_edge_sync_job_headers(fwd_hdrs, sid, body)
+        } else {
+            derive_shard_headers(fwd_hdrs, sid)
+        };
         if resolve_blobs_on_coord {
             hdrs.push(("X-TrajectDB-Edge-Sync-Resolution".into(), "1".into()));
         }
@@ -50386,7 +50457,7 @@ mod tests {
         ]"#;
         let pin = |pin_trace_ids: bool| {
             let mut spans = json::parse(body).unwrap().as_array().unwrap().to_vec();
-            let keys = pin_edge_sync_span_ids(&mut spans, pin_trace_ids);
+            let keys = pin_edge_sync_span_ids(&mut spans, pin_trace_ids, None);
             (spans, keys)
         };
         let (first, keys) = pin(false);
@@ -61969,5 +62040,53 @@ mod edge_sync_idempotency_tests {
         assert_ne!(k_max_chunks, k_max_spans);
         assert_eq!(k_max_spans, k_max_spans_retry);
         assert_ne!(k_max_spans, k_max_spans_s1);
+    }
+
+    #[test]
+    fn pin_edge_sync_span_ids_deterministic_when_keyed_and_random_without_key() {
+        let body = r#"[
+            {"name":"no-trace-dup"},
+            {"name":"no-trace-dup"},
+            {"name":"no-trace-other"},
+            {"project_id":"p1","name":"has-project"}
+        ]"#;
+        let run = |pin_trace_ids: bool, idem: Option<&str>| {
+            let mut spans = json::parse(body).unwrap().as_array().unwrap().to_vec();
+            let keys = pin_edge_sync_span_ids(&mut spans, pin_trace_ids, idem);
+            (spans, keys)
+        };
+
+        for pin_trace_ids in [false, true] {
+            let (s1, k1) = run(pin_trace_ids, Some("k1"));
+            let (s2, k2) = run(pin_trace_ids, Some("k1"));
+            let (s_other_key, k_other_key) = run(pin_trace_ids, Some("k2"));
+
+            // Same key + same payload produces byte-identical pinned spans and routing keys.
+            assert_eq!(k1, k2);
+            assert_eq!(s1, s2);
+            // Duplicate spans without trace_id/project_id in one push stay distinct.
+            assert_ne!(k1[0], k1[1]);
+            assert_ne!(k1[0], k1[2]);
+            assert_ne!(s1[0].get("span_id"), s1[1].get("span_id"));
+            // Different Idempotency-Key derives different routing keys for ID-less spans.
+            assert_ne!(k1[0], k_other_key[0]);
+            assert_ne!(s1[0].get("span_id"), s_other_key[0].get("span_id"));
+            // Explicit project_id keeps its partition key regardless of Idempotency-Key.
+            assert_eq!(k1[3], canonical_shard_key("p1"));
+            assert_eq!(k_other_key[3], k1[3]);
+            if pin_trace_ids {
+                assert_eq!(s1[0].get("trace_id").and_then(|v| v.as_str()), Some(k1[0].as_str()));
+                assert_eq!(s1[1].get("trace_id").and_then(|v| v.as_str()), Some(k1[1].as_str()));
+            } else {
+                assert!(s1[0].get("trace_id").is_none());
+            }
+        }
+
+        // Without an Idempotency-Key, spans lacking trace_id and project_id keep random routing IDs.
+        let (u1, ku1) = run(true, None);
+        let (u2, ku2) = run(true, None);
+        assert_ne!(ku1[0], ku2[0]);
+        assert_eq!(u1[0].get("trace_id").and_then(|v| v.as_str()), Some(ku1[0].as_str()));
+        assert_eq!(u2[0].get("trace_id").and_then(|v| v.as_str()), Some(ku2[0].as_str()));
     }
 }
