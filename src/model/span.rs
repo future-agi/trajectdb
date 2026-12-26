@@ -2695,27 +2695,53 @@ impl Span {
         }
     }
 
+    /// Clear local storage pointers for any text field whose inline text is loaded.
+    ///
+    /// A caller that reads a hydrated [`Span`] (with both inline text and storage pointers set),
+    /// edits a text field or assigns a new `span_id`, and writes it back still carries the old
+    /// pointer until local storage recomputes it. Calling this on caller-supplied spans before
+    /// merging or staging outbound WAN records ensures [`Self::unmark_unloaded_texts`] never strips
+    /// caller-supplied text. Never call this on a span merged with a stored row, where a loaded
+    /// text plus pointer came from merge hydration rather than caller input.
+    pub(crate) fn clear_loaded_text_pointers(&mut self) {
+        if !self.input_messages.is_empty() && self.context_dag_head.is_some() {
+            self.context_dag_head = None;
+        }
+        if !self.output_text.is_empty() && self.output_blob_ref.is_some() {
+            self.output_blob_ref = None;
+        }
+        if !self.tool_args.is_empty() && self.tool_args_ref.is_some() {
+            self.tool_args_ref = None;
+        }
+        if !self.tool_result.is_empty() && self.tool_result_ref.is_some() {
+            self.tool_result_ref = None;
+        }
+    }
+
     /// Clear in-memory text payloads and their [`PartialSpanMask`] bits for any text field backed
     /// by a local storage pointer (`context_dag_head`, `output_blob_ref`, `tool_args_ref`, or
-    /// `tool_result_ref`). Used before queueing outbound WAN replication records so a merged span
-    /// neither re-sends already-replicated texts nor marks unloaded texts as present empty values.
-    /// Leaves the span untouched when none of the four pointers change a mask bit.
+    /// `tool_result_ref`) whose mask bit is set. Used before queueing outbound WAN replication
+    /// records so a merged span neither re-sends already-replicated texts nor marks unloaded texts
+    /// as present empty values. Leaves the span untouched when none of the four pointers change a
+    /// mask bit.
     pub(crate) fn unmark_unloaded_texts(&mut self) {
         let mut mask = self.partial_mask().unwrap_or_else(PartialSpanMask::full);
         let orig_present = mask.present;
-        if self.context_dag_head.is_some() {
+        if self.context_dag_head.is_some() && (mask.present & PartialSpanMask::BIT_INPUT) != 0 {
             self.input_messages.clear();
             mask.present &= !PartialSpanMask::BIT_INPUT;
         }
-        if self.output_blob_ref.is_some() {
+        if self.output_blob_ref.is_some() && (mask.present & PartialSpanMask::BIT_OUTPUT_TEXT) != 0
+        {
             self.output_text.clear();
             mask.present &= !PartialSpanMask::BIT_OUTPUT_TEXT;
         }
-        if self.tool_args_ref.is_some() {
+        if self.tool_args_ref.is_some() && (mask.present & PartialSpanMask::BIT_TOOL_ARGS) != 0 {
             self.tool_args.clear();
             mask.present &= !PartialSpanMask::BIT_TOOL_ARGS;
         }
-        if self.tool_result_ref.is_some() {
+        if self.tool_result_ref.is_some() && (mask.present & PartialSpanMask::BIT_TOOL_RESULT) != 0
+        {
             self.tool_result.clear();
             mask.present &= !PartialSpanMask::BIT_TOOL_RESULT;
         }
@@ -4378,5 +4404,55 @@ mod cost_auto_tests {
         assert_eq!(updated, init_mask);
         assert!(updated.has(PartialSpanMask::BIT_OUTPUT_TEXT));
         assert!(updated.has(PartialSpanMask::BIT_TOOL_ARGS));
+
+        // 4. Partial span whose text bits are NOT set (e.g. an edge span with pointers set and
+        //    text bits unset): leaves all four texts and the mask completely untouched.
+        let mut edge_unset = Span {
+            context_dag_head: Some(h),
+            output_blob_ref: Some(h),
+            tool_args_ref: Some(h),
+            tool_result_ref: Some(h),
+            input_messages: vec![ChatMessage::new("user", "hi")],
+            output_text: "4".into(),
+            tool_args: "{}".into(),
+            tool_result: "ok".into(),
+            ..Span::default()
+        };
+        let edge_mask = PartialSpanMask {
+            present: PartialSpanMask::BIT_COST_USD,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::new(),
+        };
+        edge_unset.set_partial_mask(Some(&edge_mask));
+        edge_unset.unmark_unloaded_texts();
+        assert_eq!(edge_unset.input_messages.len(), 1);
+        assert_eq!(edge_unset.input_messages[0].content, "hi");
+        assert_eq!(edge_unset.output_text, "4");
+        assert_eq!(edge_unset.tool_args, "{}");
+        assert_eq!(edge_unset.tool_result, "ok");
+        assert_eq!(edge_unset.partial_mask().unwrap(), edge_mask);
+    }
+
+    #[test]
+    fn clear_loaded_text_pointers_clears_only_loaded_fields() {
+        let h = Hash256([0x22; 32]);
+        let mut sp = Span {
+            context_dag_head: Some(h),
+            output_blob_ref: Some(h),
+            tool_args_ref: Some(h),
+            tool_result_ref: Some(h),
+            input_messages: vec![ChatMessage::new("user", "hi")],
+            output_text: String::new(),
+            tool_args: "{}".into(),
+            tool_result: String::new(),
+            ..Span::default()
+        };
+        sp.clear_loaded_text_pointers();
+        assert!(sp.context_dag_head.is_none());
+        assert_eq!(sp.output_blob_ref, Some(h));
+        assert!(sp.tool_args_ref.is_none());
+        assert_eq!(sp.tool_result_ref, Some(h));
+        assert_eq!(sp.input_messages.len(), 1);
+        assert_eq!(sp.tool_args, "{}");
     }
 }

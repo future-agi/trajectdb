@@ -2824,3 +2824,149 @@ fn test_wan_repair_full_span_needs_higher_version_and_restores_second_region_tex
     drop(us_db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_wan_hydrated_span_edit_output_replicates_new_output() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_hydrated_edit_output");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid_str = "6bf92f3577b34da6a3ce929d0e0e4736";
+    let sid_str = "22f067aa0ba902b7";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+
+    send_three_parts_to_us(
+        &us_db, &us_mesh, &eu_db, &eu, tid_str, sid_str, None, false, false,
+    );
+
+    // Read the span hydrated (both inline texts and storage pointers are set),
+    // update output_text, raise _version, and write it back to region 1.
+    let mut hydrated = us_db.get_trace_spans_hydrated(&tid).unwrap().pop().unwrap();
+    assert!(hydrated.context_dag_head.is_some(), "hydrated span must carry context_dag_head");
+    assert!(hydrated.output_blob_ref.is_some(), "hydrated span must carry output_blob_ref");
+    assert!(hydrated.tool_args_ref.is_some(), "hydrated span must carry tool_args_ref");
+    assert!(hydrated.tool_result_ref.is_some(), "hydrated span must carry tool_result_ref");
+    assert_expected_three_part_texts(&hydrated, "hydrated before edit");
+
+    let eu_ver = eu_db.get_trace_spans_hydrated(&tid).unwrap()[0].lww_version() as i64;
+    let next_ver = now_unix_nanos_i64()
+        .max(eu_ver + 1)
+        .max(hydrated.lww_version() as i64 + 1);
+    hydrated.output_text = "updated-output-5".into();
+    hydrated
+        .attributes
+        .insert("_version".into(), JsonValue::Int(next_ver));
+
+    us_db
+        .ingest_spans_dedup_as_role(vec![hydrated], None)
+        .unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let (us_sp, eu_sp) = assert_hydrated_spans_equal(&us_db, &eu_db, &tid, "hydrated edit output");
+    assert_eq!(us_sp.output_text, "updated-output-5", "us-east-1 output_text");
+    assert_eq!(eu_sp.output_text, "updated-output-5", "eu-west-1 output_text");
+    assert_eq!(eu_sp.input_messages.len(), 1);
+    assert_eq!(eu_sp.input_messages[0].content, "What is 2+2?");
+    assert_eq!(eu_sp.tool_args, r#"{"expr":"2+2"}"#);
+    assert_eq!(eu_sp.tool_result, "4");
+
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_hydrated_span_new_span_id_replicates_all_four_texts() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_hydrated_new_span_id");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid_str = "7bf92f3577b34da6a3ce929d0e0e4736";
+    let sid_str = "33f067aa0ba902b7";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+
+    send_three_parts_to_us(
+        &us_db, &us_mesh, &eu_db, &eu, tid_str, sid_str, None, false, false,
+    );
+
+    let hydrated = us_db.get_trace_spans_hydrated(&tid).unwrap().pop().unwrap();
+    assert!(hydrated.context_dag_head.is_some());
+    assert!(hydrated.output_blob_ref.is_some());
+    assert!(hydrated.tool_args_ref.is_some());
+    assert!(hydrated.tool_result_ref.is_some());
+
+    // 1. Append path (ingest_spans) with a new trace_id and span_id.
+    let tid_append = TraceId::parse_flexible("7bf92f3577b34da6a3ce929d0e0e4737").unwrap();
+    let mut sp_append = hydrated.clone();
+    sp_append.trace_id = tid_append;
+    sp_append.span_id = SpanId::parse_flexible("33f067aa0ba902b8").unwrap();
+    us_db.ingest_spans(vec![sp_append]).unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    let (_, eu_append) =
+        assert_hydrated_spans_equal(&us_db, &eu_db, &tid_append, "hydrated append new span_id");
+    assert_expected_three_part_texts(&eu_append, "eu-west-1 append new span_id");
+
+    // 2. Versioned path (ingest_spans_dedup_as_role) with a new trace_id and span_id.
+    let tid_lww = TraceId::parse_flexible("7bf92f3577b34da6a3ce929d0e0e4738").unwrap();
+    let mut sp_lww = hydrated.clone();
+    sp_lww.trace_id = tid_lww;
+    sp_lww.span_id = SpanId::parse_flexible("33f067aa0ba902b9").unwrap();
+    us_db.ingest_spans_dedup_as_role(vec![sp_lww], None).unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    let (_, eu_lww) =
+        assert_hydrated_spans_equal(&us_db, &eu_db, &tid_lww, "hydrated versioned new span_id");
+    assert_expected_three_part_texts(&eu_lww, "eu-west-1 versioned new span_id");
+
+    // 3. Direct public enqueue_local_spans with a new trace_id and span_id.
+    let tid_direct = TraceId::parse_flexible("7bf92f3577b34da6a3ce929d0e0e4739").unwrap();
+    let mut sp_direct = hydrated;
+    sp_direct.trace_id = tid_direct;
+    sp_direct.span_id = SpanId::parse_flexible("33f067aa0ba902ba").unwrap();
+    assert_eq!(us_mesh.enqueue_local_spans(&[sp_direct]).unwrap(), 1);
+    us_mesh.sync_peer(&eu).unwrap();
+    let eu_direct_spans = eu_db.get_trace_spans_hydrated(&tid_direct).unwrap();
+    assert_eq!(
+        eu_direct_spans.len(),
+        1,
+        "eu-west-1 direct enqueue_local_spans count"
+    );
+    assert_expected_three_part_texts(&eu_direct_spans[0], "eu-west-1 direct enqueue_local_spans");
+
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}

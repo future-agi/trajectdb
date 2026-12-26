@@ -16608,6 +16608,11 @@ impl TrajectDb {
                 SpanWriteSource::Append | SpanWriteSource::Versioned
             ) && self.wan_feed_enabled();
             if stage_wan {
+                if source == SpanWriteSource::Append {
+                    for sp in &mut prepared_spans {
+                        sp.clear_loaded_text_pointers();
+                    }
+                }
                 self.stage_wan_lww_feed(prepared_spans);
             }
             drop(flush_read);
@@ -16635,6 +16640,13 @@ impl TrajectDb {
         // Capture a copy for outbound WAN replication AFTER Phase 1 preparation (ID/timestamp
         // assignment and PII redaction) so raw unredacted PII is never replicated over WAN. The
         // same gate as the stateless branch: never queued during replicated or Multi-Raft apply.
+        // For caller-supplied appends, clear stale pointers on fields with loaded inline text so
+        // outbound WAN unmarking preserves caller text while local storage recomputes the pointers.
+        if source == SpanWriteSource::Append && self.wan_feed_enabled() {
+            for sp in &mut prepared_spans {
+                sp.clear_loaded_text_pointers();
+            }
+        }
         let wan_outbound_spans = if matches!(
             source,
             SpanWriteSource::Append | SpanWriteSource::Versioned
@@ -41681,6 +41693,11 @@ impl TrajectDb {
                 && let Ok(mut db) = self.inner.write()
             {
                 db.pii_redactions_total += lww_pii;
+            }
+        }
+        if source == SpanWriteSource::Versioned && self.wan_feed_enabled() {
+            for sp in &mut spans {
+                sp.clear_loaded_text_pointers();
             }
         }
         let writer_rls_scope = if write_rls_policies.is_empty() {

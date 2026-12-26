@@ -5783,12 +5783,16 @@ impl WanReplicationStream {
     /// marker is queued as a tombstone, so the peer deletes the row instead of storing it.
     /// With a durable outbound log the records are synced to disk before this returns.
     pub fn enqueue_local_spans(&self, spans: &[Span]) -> Result<usize> {
+        let mut cleaned: Vec<Span> = spans.to_vec();
+        for sp in &mut cleaned {
+            sp.clear_loaded_text_pointers();
+        }
         let mut st = self
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         self.drain_staged_events_locked(&mut st)?;
-        self.enqueue_local_spans_locked(&mut st, spans)
+        self.enqueue_local_spans_locked(&mut st, &cleaned)
     }
 
     /// Hold committed local span changes (live versions and tombstones) for
