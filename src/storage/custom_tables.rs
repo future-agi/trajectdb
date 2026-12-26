@@ -9546,7 +9546,10 @@ pub(crate) fn validate_enum_value_for_type(
                             .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c))
                 }
                 _ => false,
-            };
+            } || matches!(
+                coerce_enum_i8(val, entries),
+                JsonValue::String(ref coerced) if entries.iter().any(|(k, _)| k == coerced)
+            );
             if !valid {
                 return Err(DbError::InvalidArgument(format!(
                     "column '{col_name}' Enum8 does not declare value '{}'",
@@ -9574,7 +9577,10 @@ pub(crate) fn validate_enum_value_for_type(
                             .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c))
                 }
                 _ => false,
-            };
+            } || matches!(
+                coerce_enum_i16(val, entries),
+                JsonValue::String(ref coerced) if entries.iter().any(|(k, _)| k == coerced)
+            );
             if !valid {
                 return Err(DbError::InvalidArgument(format!(
                     "column '{col_name}' Enum16 does not declare value '{}'",
@@ -15581,9 +15587,9 @@ impl CustomTableTtlPlan {
             }) {
                 let cond_ok = match rule.where_expr.as_ref() {
                     None => true,
-                    Some(e) => {
-                        crate::query::executor::eval_standalone_where_expr_checked(e, &row.data)?
-                    }
+                    Some(e) => crate::query::executor::with_stored_ttl_allow_non_utc_tz(|| {
+                        crate::query::executor::eval_standalone_where_expr_checked(e, &row.data)
+                    })?,
                 };
                 if cond_ok {
                     return Ok(true);
@@ -15888,7 +15894,20 @@ fn parse_ttl_where_expr(
     validate_ttl_where_expr_ast(&expr, schema, &[], &mut where_cols)?;
     crate::query::executor::validate_ttl_where_expr_functions(&expr)?;
     crate::query::executor::validate_constant_regexes_in_expr_pub(&expr)?;
+    crate::query::executor::validate_new_ttl_where_expr_tz(&expr)?;
     Ok((expr, where_cols))
+}
+
+/// Parse an already-persisted custom-table `TTL` rule from catalog metadata with the dedicated
+/// stored-TTL timezone compatibility flag enabled so rules saved by earlier releases keep working
+/// across compaction, VACUUM, catalog reload, and column DROP/RENAME checks.
+fn parse_stored_custom_table_ttl(
+    ttl_expr: &str,
+    schema: &CustomTableSchema,
+) -> Result<CustomTableTtlPlan> {
+    crate::query::executor::with_stored_ttl_allow_non_utc_tz(|| {
+        parse_and_validate_custom_table_ttl(ttl_expr, schema)
+    })
 }
 
 /// Strictly parse and validate a ClickHouse-style custom-table `TTL` clause into a
@@ -18503,12 +18522,11 @@ impl CustomTableStore {
         &self,
         table: &str,
         rows: &[CustomRow],
-        apply_level: u32,
+        _apply_level: u32,
     ) -> Result<()> {
         let Some(state) = self.tables.lookup(table, true)? else {
             return Ok(());
         };
-        let check_enum = apply_level >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES;
         for row in rows {
             for col in &state.schema.columns {
                 if let Some(value) = row.get(&col.name) {
@@ -18517,9 +18535,6 @@ impl CustomTableStore {
                         crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
                     ) {
                         col.reject_invalid_temporal_value(value)?;
-                    }
-                    if check_enum {
-                        validate_enum_value_for_type(&col.name, &col.col_type, value)?;
                     }
                 }
             }
@@ -35346,7 +35361,7 @@ impl CustomTableStore {
             _ => {}
         }
         if let Some(ref ttl_expr) = state.schema.ttl {
-            match parse_and_validate_custom_table_ttl(ttl_expr, &state.schema) {
+            match parse_stored_custom_table_ttl(ttl_expr, &state.schema) {
                 Ok(plan) if plan.references_column(col_name) => {
                     return Err(DbError::InvalidArgument(format!(
                         "cannot drop column '{col_name}' of table '{table}' because it is referenced by table TTL '{ttl_expr}' (alter or remove TTL first)"
@@ -35512,7 +35527,7 @@ impl CustomTableStore {
             )));
         }
         if let Some(ref ttl_expr) = state.schema.ttl {
-            match parse_and_validate_custom_table_ttl(ttl_expr, &state.schema) {
+            match parse_stored_custom_table_ttl(ttl_expr, &state.schema) {
                 Ok(plan) if plan.references_column(old_name) => {
                     return Err(DbError::InvalidArgument(format!(
                         "cannot rename column '{old_name}' of table '{table}' because it is referenced by table TTL '{ttl_expr}' (alter or remove TTL first)"
@@ -37058,7 +37073,7 @@ impl CustomTableStore {
         let ttl_skipped = opts.ttl_cutoff_ns.is_none() && state.schema.ttl.is_some();
         let ttl_spec = match (opts.ttl_cutoff_ns, state.schema.ttl.as_deref()) {
             (Some(_), Some(expr)) => {
-                let plan = parse_and_validate_custom_table_ttl(expr, &state.schema).map_err(|e| {
+                let plan = parse_stored_custom_table_ttl(expr, &state.schema).map_err(|e| {
                     DbError::InvalidArgument(format!(
                         "table '{}' has invalid persisted TTL '{}': {e} (fix via ALTER TABLE {} MODIFY TTL ... or REMOVE TTL)",
                         state.schema.name, expr, state.schema.name
@@ -44943,7 +44958,7 @@ fn load_catalog_entries(
         let schema = match CustomTableSchema::from_json(item) {
             Ok(s) => {
                 if let Some(ref ttl_expr) = s.ttl
-                    && let Err(ttl_err) = parse_and_validate_custom_table_ttl(ttl_expr, &s)
+                    && let Err(ttl_err) = parse_stored_custom_table_ttl(ttl_expr, &s)
                 {
                     eprintln!(
                         "[trajectdb] WARN: custom table '{}' has invalid persisted TTL '{}' in catalog (compaction will refuse to run until fixed with ALTER TABLE MODIFY/REMOVE TTL): {ttl_err}",
