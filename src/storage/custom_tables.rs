@@ -9452,24 +9452,57 @@ fn variant_non_enum_member_accepts(ty: &CustomColType, val: &JsonValue) -> bool 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ENUM_VALIDATE_INNER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_enum_validate_inner_calls() {
+    ENUM_VALIDATE_INNER_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn enum_validate_inner_calls() -> usize {
+    ENUM_VALIDATE_INNER_CALLS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn validate_enum_value_for_type(
     col_name: &str,
     ty: &CustomColType,
     val: &JsonValue,
 ) -> Result<()> {
+    if !col_type_contains_enum(ty) {
+        return Ok(());
+    }
+    validate_enum_value_for_type_inner(col_name, ty, val)
+}
+
+fn validate_enum_value_for_type_inner(
+    col_name: &str,
+    ty: &CustomColType,
+    val: &JsonValue,
+) -> Result<()> {
+    #[cfg(test)]
+    ENUM_VALIDATE_INNER_CALLS.with(|c| c.set(c.get() + 1));
+
     match ty {
         CustomColType::Nullable(inner) => {
             if matches!(val, JsonValue::Null) {
                 Ok(())
             } else {
-                validate_enum_value_for_type(col_name, inner, val)
+                validate_enum_value_for_type_inner(col_name, inner, val)
             }
         }
-        CustomColType::LowCardinality(inner) => validate_enum_value_for_type(col_name, inner, val),
+        CustomColType::LowCardinality(inner) => {
+            validate_enum_value_for_type_inner(col_name, inner, val)
+        }
         CustomColType::Array(inner) => {
-            if let JsonValue::Array(items) = val {
+            if let JsonValue::Array(items) = val
+                && col_type_contains_enum(inner)
+            {
                 for item in items {
-                    validate_enum_value_for_type(col_name, inner, item)?;
+                    validate_enum_value_for_type_inner(col_name, inner, item)?;
                 }
             }
             Ok(())
@@ -9477,22 +9510,36 @@ pub(crate) fn validate_enum_value_for_type(
         CustomColType::Tuple(elems) => {
             if let JsonValue::Array(items) = val {
                 for (et, item) in elems.iter().zip(items.iter()) {
-                    validate_enum_value_for_type(col_name, et, item)?;
+                    if col_type_contains_enum(et) {
+                        validate_enum_value_for_type_inner(col_name, et, item)?;
+                    }
                 }
             }
             Ok(())
         }
         CustomColType::Map(kty, vty) => {
             if let JsonValue::Object(map) = val {
-                for (k, item) in map {
-                    validate_enum_value_for_type(col_name, kty, &JsonValue::String(k.clone()))?;
-                    validate_enum_value_for_type(col_name, vty, item)?;
+                let check_key = col_type_contains_enum(kty);
+                let check_val = col_type_contains_enum(vty);
+                if check_key || check_val {
+                    for (k, item) in map {
+                        if check_key {
+                            validate_enum_value_for_type_inner(
+                                col_name,
+                                kty,
+                                &JsonValue::String(k.clone()),
+                            )?;
+                        }
+                        if check_val {
+                            validate_enum_value_for_type_inner(col_name, vty, item)?;
+                        }
+                    }
                 }
             }
             Ok(())
         }
         CustomColType::Variant(elems) => {
-            if matches!(val, JsonValue::Null) || !elems.iter().any(col_type_contains_enum) {
+            if matches!(val, JsonValue::Null) {
                 return Ok(());
             }
             if elems
@@ -9525,7 +9572,7 @@ pub(crate) fn validate_enum_value_for_type(
                 if !applicable {
                     continue;
                 }
-                match validate_enum_value_for_type(col_name, elem, val) {
+                match validate_enum_value_for_type_inner(col_name, elem, val) {
                     Ok(()) => return Ok(()),
                     Err(e) => {
                         if first_err.is_none() {
@@ -158514,6 +158561,394 @@ mod fdbp_storage_compact_tests {
         assert!(
             validate_enum_value_for_type("v", &v_map_enum_int, &JsonValue::Object(ok_map)).is_ok()
         );
+    }
+
+    #[test]
+    fn enum_validation_skips_non_enum_types_and_preserves_nested_checks() {
+        let dir = fdbp_tmp_dir("enum_validate_fastpath");
+        let store = CustomTableStore::open(&dir).unwrap();
+
+        let map_str_str = CustomColType::Map(
+            Box::new(CustomColType::String),
+            Box::new(CustomColType::String),
+        );
+        let e8_a = CustomColType::Enum8(vec![("a".into(), 1)]);
+        let e8_ab = CustomColType::Enum8(vec![("a".into(), 1), ("b".into(), 2)]);
+        let e16_xy = CustomColType::Enum16(vec![("x".into(), 10), ("y".into(), 20)]);
+        let map_str_enum = CustomColType::Map(
+            Box::new(CustomColType::String),
+            Box::new(e8_a.clone()),
+        );
+        let map_enum_str = CustomColType::Map(
+            Box::new(e8_a.clone()),
+            Box::new(CustomColType::String),
+        );
+        let arr_enum = CustomColType::Array(Box::new(e8_ab.clone()));
+        let tup_str_enum = CustomColType::Tuple(vec![CustomColType::String, e16_xy.clone()]);
+        let tup_map_enum = CustomColType::Tuple(vec![map_str_str.clone(), e16_xy.clone()]);
+        let nullable_enum = CustomColType::Nullable(Box::new(e8_a.clone()));
+        let lc_enum = CustomColType::LowCardinality(Box::new(e8_a.clone()));
+        let arr_map_enum = CustomColType::Array(Box::new(map_str_enum.clone()));
+
+        assert!(!col_type_contains_enum(&map_str_str));
+        assert!(!col_type_contains_enum(&CustomColType::Array(Box::new(
+            map_str_str.clone()
+        ))));
+        assert!(!col_type_contains_enum(&CustomColType::Tuple(vec![
+            CustomColType::String,
+            map_str_str.clone(),
+        ])));
+        assert!(!col_type_contains_enum(&CustomColType::Nullable(Box::new(
+            map_str_str.clone()
+        ))));
+        assert!(col_type_contains_enum(&map_str_enum));
+        assert!(col_type_contains_enum(&map_enum_str));
+        assert!(col_type_contains_enum(&arr_enum));
+        assert!(col_type_contains_enum(&tup_str_enum));
+        assert!(col_type_contains_enum(&nullable_enum));
+        assert!(col_type_contains_enum(&lc_enum));
+        assert!(col_type_contains_enum(&arr_map_enum));
+
+        // 1. Inserting JSON rows with 30 keys into Map(String, String) makes 0 inner calls.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t_map_str_str",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("attrs", map_str_str.clone()),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        let make_30_key_map = |val: &str| {
+            let mut m = BTreeMap::new();
+            for i in 0..30 {
+                m.insert(format!("k{i:02}"), JsonValue::String(val.into()));
+            }
+            JsonValue::Object(m)
+        };
+        let rows: Vec<CustomRow> = (1..=3)
+            .map(|id| {
+                CustomRow::from([
+                    ("id".into(), JsonValue::Int(id)),
+                    ("attrs".into(), make_30_key_map("v")),
+                ])
+            })
+            .collect();
+        reset_enum_validate_inner_calls();
+        assert_eq!(store.insert_rows("t_map_str_str", rows).unwrap(), 3);
+        assert_eq!(
+            enum_validate_inner_calls(),
+            0,
+            "Map(String, String) inserts must skip the recursive enum validator"
+        );
+
+        // Non-enum composites directly also make 0 inner calls.
+        let arr_str = CustomColType::Array(Box::new(CustomColType::String));
+        let tup_plain = CustomColType::Tuple(vec![CustomColType::String, CustomColType::Int64]);
+        reset_enum_validate_inner_calls();
+        validate_enum_value_for_type(
+            "a",
+            &arr_str,
+            &JsonValue::Array(vec![JsonValue::String("x".into()); 10]),
+        )
+        .unwrap();
+        validate_enum_value_for_type(
+            "t",
+            &tup_plain,
+            &JsonValue::Array(vec![JsonValue::String("x".into()), JsonValue::Int(1)]),
+        )
+        .unwrap();
+        assert_eq!(enum_validate_inner_calls(), 0);
+
+        // 2. Map(String, Enum8(a = 1)) checks values only (skips String keys) and rejects invalid values.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t_map_str_enum",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("m", map_str_enum.clone()),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        reset_enum_validate_inner_calls();
+        store
+            .insert_rows(
+                "t_map_str_enum",
+                vec![CustomRow::from([
+                    ("id".into(), JsonValue::Int(1)),
+                    ("m".into(), make_30_key_map("a")),
+                ])],
+            )
+            .unwrap();
+        assert_eq!(
+            enum_validate_inner_calls(),
+            31,
+            "Map(String, Enum8) with 30 entries must visit Map once + 30 values (not 30 String keys)"
+        );
+        let mut bad_val_map = BTreeMap::new();
+        bad_val_map.insert("k00".into(), JsonValue::String("a".into()));
+        bad_val_map.insert("k01".into(), JsonValue::String("not_declared".into()));
+        assert!(
+            store
+                .insert_rows(
+                    "t_map_str_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(2)),
+                        ("m".into(), JsonValue::Object(bad_val_map)),
+                    ])],
+                )
+                .is_err(),
+            "wrong enum value in Map(String, Enum8) must be refused"
+        );
+
+        // 3. Map(Enum8(a = 1), String) checks keys only (skips String values) and rejects invalid keys.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t_map_enum_str",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("m", map_enum_str.clone()),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        let mut ok_key_map = BTreeMap::new();
+        ok_key_map.insert("a".into(), JsonValue::String("arbitrary_string".into()));
+        reset_enum_validate_inner_calls();
+        store
+            .insert_rows(
+                "t_map_enum_str",
+                vec![CustomRow::from([
+                    ("id".into(), JsonValue::Int(1)),
+                    ("m".into(), JsonValue::Object(ok_key_map)),
+                ])],
+            )
+            .unwrap();
+        assert_eq!(
+            enum_validate_inner_calls(),
+            2,
+            "Map(Enum8, String) with 1 entry must visit Map once + 1 Enum8 key (not String value)"
+        );
+        let mut bad_key_map = BTreeMap::new();
+        bad_key_map.insert("not_declared".into(), JsonValue::String("ok".into()));
+        assert!(
+            store
+                .insert_rows(
+                    "t_map_enum_str",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(2)),
+                        ("m".into(), JsonValue::Object(bad_key_map)),
+                    ])],
+                )
+                .is_err(),
+            "wrong enum key in Map(Enum8, String) must be refused"
+        );
+
+        // 4. Array(Enum8(a = 1, b = 2)) accepts declared values and refuses wrong values.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t_arr_enum",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("arr", arr_enum.clone()),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        assert!(
+            store
+                .insert_rows(
+                    "t_arr_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        (
+                            "arr".into(),
+                            JsonValue::Array(vec![
+                                JsonValue::String("a".into()),
+                                JsonValue::String("b".into()),
+                            ]),
+                        ),
+                    ])],
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .insert_rows(
+                    "t_arr_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(2)),
+                        (
+                            "arr".into(),
+                            JsonValue::Array(vec![
+                                JsonValue::String("a".into()),
+                                JsonValue::String("wrong".into()),
+                            ]),
+                        ),
+                    ])],
+                )
+                .is_err(),
+            "wrong enum value in Array(Enum8) must be refused"
+        );
+
+        // 5. Tuple(String, Enum16(x = 10, y = 20)) skips non-enum elements and refuses wrong enum values.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t_tup_enum",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("tup", tup_str_enum.clone()),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        reset_enum_validate_inner_calls();
+        store
+            .insert_rows(
+                "t_tup_enum",
+                vec![CustomRow::from([
+                    ("id".into(), JsonValue::Int(1)),
+                    (
+                        "tup".into(),
+                        JsonValue::Array(vec![
+                            JsonValue::String("any_label".into()),
+                            JsonValue::String("x".into()),
+                        ]),
+                    ),
+                ])],
+            )
+            .unwrap();
+        assert_eq!(
+            enum_validate_inner_calls(),
+            2,
+            "Tuple(String, Enum16) must skip String element and only validate Enum16 element"
+        );
+        assert!(
+            store
+                .insert_rows(
+                    "t_tup_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(2)),
+                        (
+                            "tup".into(),
+                            JsonValue::Array(vec![
+                                JsonValue::String("any_label".into()),
+                                JsonValue::String("wrong".into()),
+                            ]),
+                        ),
+                    ])],
+                )
+                .is_err(),
+            "wrong enum value in Tuple(String, Enum16) must be refused"
+        );
+
+        // Tuple(Map(String, String), Enum16) skips the 30-key non-enum Map element completely.
+        reset_enum_validate_inner_calls();
+        validate_enum_value_for_type(
+            "tup",
+            &tup_map_enum,
+            &JsonValue::Array(vec![make_30_key_map("v"), JsonValue::String("y".into())]),
+        )
+        .unwrap();
+        assert_eq!(enum_validate_inner_calls(), 2);
+
+        // 6. Nullable(Enum8(a = 1)) and LowCardinality(Enum8(a = 1)) still validate non-null values.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t_nullable_enum",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("opt", nullable_enum.clone()),
+                        CustomColDef::new("lc", lc_enum.clone()),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        assert!(
+            store
+                .insert_rows(
+                    "t_nullable_enum",
+                    vec![
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(1)),
+                            ("opt".into(), JsonValue::Null),
+                            ("lc".into(), JsonValue::String("a".into())),
+                        ]),
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(2)),
+                            ("opt".into(), JsonValue::String("a".into())),
+                            ("lc".into(), JsonValue::String("a".into())),
+                        ]),
+                    ],
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .insert_rows(
+                    "t_nullable_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(3)),
+                        ("opt".into(), JsonValue::String("wrong".into())),
+                        ("lc".into(), JsonValue::String("a".into())),
+                    ])],
+                )
+                .is_err(),
+            "wrong enum value in Nullable(Enum8) must be refused"
+        );
+        assert!(
+            store
+                .insert_rows(
+                    "t_nullable_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(4)),
+                        ("opt".into(), JsonValue::Null),
+                        ("lc".into(), JsonValue::String("wrong".into())),
+                    ])],
+                )
+                .is_err(),
+            "wrong enum value in LowCardinality(Enum8) must be refused"
+        );
+
+        // 7. Deeply nested Array(Map(String, Enum8)) refuses invalid values while skipping String keys.
+        let mut nested_bad = BTreeMap::new();
+        nested_bad.insert("k00".into(), JsonValue::String("wrong".into()));
+        assert!(
+            validate_enum_value_for_type(
+                "nested",
+                &arr_map_enum,
+                &JsonValue::Array(vec![JsonValue::Object(nested_bad)]),
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
 }

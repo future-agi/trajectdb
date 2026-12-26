@@ -7735,6 +7735,14 @@ impl EvalLsmStore {
         (track, chunk)
     }
 
+    /// O(1) point lookup of a single `VoiceTurn` by its LSM key.
+    pub fn get_voice_turn(&self, lsm_key: &str) -> Result<Option<VoiceTurn>> {
+        match self.get_exact(LsmNamespace::VoiceTurn, lsm_key)? {
+            Some(b) => Ok(Some(VoiceTurn::decode_bin(&b)?)),
+            None => Ok(None),
+        }
+    }
+
     /// O(1) point lookup of `MediaTrack` metadata without loading all tracks or all chunks.
     pub fn get_media_track_meta(&self, track_id: &str) -> Result<Option<MediaTrack>> {
         match self.get_exact(LsmNamespace::MediaTrack, track_id)? {
@@ -14297,6 +14305,74 @@ mod tests {
             Some("after_delete".to_string()),
             "a write applied after a delete must be visible"
         );
+        drop(lsm);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn get_voice_turn_respects_tombstones_and_decode_errors() {
+        let dir = std::env::temp_dir()
+            .join(format!("voice-turn-point-get-{}", SpanId::new_random().to_hex()));
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        let tid = TraceId::new_random();
+        let turn = VoiceTurn {
+            turn_id: "vt_point_1".into(),
+            trace_id: tid,
+            span_id: None,
+            user_id: "alice".into(),
+            turn_index: 0,
+            speech_start_ns: 1_000,
+            speech_end_ns: 2_000,
+            spoken_text: "hello world".into(),
+            ..VoiceTurn::default()
+        };
+        let key = turn.lsm_key();
+
+        assert_eq!(lsm.get_voice_turn(&key).unwrap(), None);
+
+        let summary = |t: VoiceTurn| (t.turn_id, t.trace_id, t.user_id, t.spoken_text, t.speech_end_ns);
+
+        // Visible from memtable and after flush from SST.
+        lsm.put_voice_turn(&turn).unwrap();
+        assert_eq!(
+            lsm.get_voice_turn(&key).unwrap().map(summary),
+            Some(("vt_point_1".into(), tid, "alice".into(), "hello world".into(), 2_000))
+        );
+        lsm.flush().unwrap();
+        assert_eq!(
+            lsm.get_voice_turn(&key).unwrap().map(summary),
+            Some(("vt_point_1".into(), tid, "alice".into(), "hello world".into(), 2_000))
+        );
+
+        // Hidden by a newer tombstone, including after flushing the tombstone and replaying the
+        // older turn into the memtable.
+        lsm.delete_voice_turn(&key, 5_000).unwrap();
+        assert_eq!(lsm.get_voice_turn(&key).unwrap(), None);
+        lsm.flush().unwrap();
+        assert_eq!(lsm.get_voice_turn(&key).unwrap(), None);
+        lsm.put_voice_turn_raw(&turn, turn.encode_bin()).unwrap();
+        assert_eq!(
+            lsm.get_voice_turn(&key).unwrap(),
+            None,
+            "an older replayed voice turn must remain hidden behind a newer flushed tombstone"
+        );
+
+        // A strictly newer revision becomes visible again.
+        let mut newer = turn.clone();
+        newer.speech_end_ns = 9_000;
+        newer.spoken_text = "updated turn".into();
+        lsm.put_voice_turn(&newer).unwrap();
+        assert_eq!(
+            lsm.get_voice_turn(&key).unwrap().map(summary),
+            Some(("vt_point_1".into(), tid, "alice".into(), "updated turn".into(), 9_000))
+        );
+
+        // Corrupted payload bytes surface as an error rather than silently returning None.
+        let bad_key = format!("{}:000001:vt_corrupt", tid.to_hex());
+        lsm.put_raw(LsmNamespace::VoiceTurn, &bad_key, 10_000, vec![0xFF, 0x00, 0x01])
+            .unwrap();
+        assert!(lsm.get_voice_turn(&bad_key).is_err());
+
         drop(lsm);
         let _ = fs::remove_dir_all(dir);
     }
