@@ -163,7 +163,7 @@ impl ColumnarStore {
         } else {
             let (all_sorted, runs, run_issues) = write_order_runs(
                 &self.segments,
-                |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
+                |s| (s.zonemap.min_lsn, segment_write_order_key(s)),
                 |s| {
                     if !s.is_cold_remote()
                         && !pinned(s.zonemap.segment_id)
@@ -485,7 +485,7 @@ impl HotMergePlan {
                     .iter()
                     .map(|&idx| segment_write_order_key(&self.segments[idx]))
                     .min()
-                    .unwrap_or((0, 0)),
+                    .unwrap_or((0, 0, 0)),
                 HotMergeStep::Reclaim(idx) => segment_write_order_key(&self.segments[idx]),
             });
         }
