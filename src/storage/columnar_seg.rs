@@ -11259,6 +11259,7 @@ impl ColumnarStore {
     /// Apply LWW-superseded row masks to a local segment's `.tdv` sidecar without bumping
     /// its non-LWW delete revision, so concurrent off-lock compactions can carry forward
     /// those delta masks onto newly built output segments instead of aborting.
+    #[cfg(test)]
     pub(crate) fn soft_delete_lww_superseded_rows_in_segment(
         &mut self,
         segment_id: u64,
@@ -11268,6 +11269,25 @@ impl ColumnarStore {
             .segments
             .iter()
             .position(|s| s.zonemap.segment_id == segment_id)
+        else {
+            return Ok(0);
+        };
+        Arc::make_mut(&mut self.segments[pos]).mark_lww_superseded_rows(rows)
+    }
+
+    /// Apply LWW-superseded row masks to the exact mounted segment matching `(segment_id, path)`
+    /// without bumping its non-LWW delete revision, so concurrent off-lock compactions can carry
+    /// forward those delta masks onto newly built output segments instead of aborting.
+    pub(crate) fn soft_delete_lww_superseded_rows_in_segment_by_path(
+        &mut self,
+        segment_id: u64,
+        path: &Path,
+        rows: &[u32],
+    ) -> Result<u64> {
+        let Some(pos) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == segment_id && s.path == path)
         else {
             return Ok(0);
         };
@@ -11907,19 +11927,21 @@ impl ColumnarStore {
             drop(staged_refs);
             let old_segs = std::mem::take(&mut self.segments);
             let mut final_segs = Vec::with_capacity(final_cap);
+            let mut removed_ids: HashSet<u64> = HashSet::new();
+            let mut inserted_zms: Vec<SegmentZoneMap> = Vec::new();
             for (idx, seg) in old_segs.into_iter().enumerate() {
                 match replacements.remove(&idx) {
                     None => final_segs.push(seg),
                     Some(Some(new_seg)) => {
-                        self.record_catalog_remove(seg.zonemap.segment_id);
-                        self.record_catalog_insert(&new_seg.zonemap);
+                        removed_ids.insert(seg.zonemap.segment_id);
+                        inserted_zms.push(new_seg.zonemap.clone());
                         if !seg.is_cold_remote() {
                             seg.mark_unlink_on_drop();
                         }
                         final_segs.push(new_seg);
                     }
                     Some(None) => {
-                        self.record_catalog_remove(seg.zonemap.segment_id);
+                        removed_ids.insert(seg.zonemap.segment_id);
                         if !seg.is_cold_remote() {
                             seg.mark_unlink_on_drop();
                         }
@@ -11927,6 +11949,24 @@ impl ColumnarStore {
                 }
             }
             self.segments = final_segs;
+            let live_ids: HashSet<u64> = self
+                .segments
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect();
+            for &seg_id in &removed_ids {
+                if !live_ids.contains(&seg_id) {
+                    self.record_catalog_remove(seg_id);
+                }
+            }
+            for seg in &self.segments {
+                if removed_ids.contains(&seg.zonemap.segment_id) {
+                    self.record_catalog_insert(&seg.zonemap);
+                }
+            }
+            for zm in &inserted_zms {
+                self.record_catalog_insert(zm);
+            }
             self.next_segment_id = next_id;
             self.set_max_mmap_segments(self.max_mmap_segments);
             for local_p in local_temp_to_unlink {
@@ -11938,11 +11978,6 @@ impl ColumnarStore {
                 let _ = store.delete(&tidx_key_for_segment_key(&rkey));
             }
             if let Some(ref cat) = self.lazy_catalog {
-                let live_ids: HashSet<u64> = self
-                    .segments
-                    .iter()
-                    .map(|s| s.zonemap.segment_id)
-                    .collect();
                 let compact_res = if self.pending_cold.is_empty() {
                     cat.retain_segments(&live_ids)
                 } else {
@@ -15098,6 +15133,80 @@ mod tests {
             ("segment_id", "multi-raft shard".to_string()),
             "write_order_startup_description must report segment_id for multi-raft shard"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn soft_delete_lww_superseded_rows_by_path_targets_exact_segment_and_keeps_non_lww_rev() {
+        let dir = std::env::temp_dir().join(format!(
+            "cs-lww-by-path-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = ColumnarStore::open(&dir).unwrap();
+
+        let spans_first = vec![
+            mk_span(TraceId::new_random(), 1, Some(JsonValue::String("a1".into()))),
+            mk_span(TraceId::new_random(), 2, Some(JsonValue::String("a2".into()))),
+        ];
+        let seg_first = store.flush_spans(&spans_first, 1, 2).unwrap();
+        assert_eq!(seg_first.zonemap.segment_id, 1);
+
+        let stage = dir.join("stage_peer");
+        fs::create_dir_all(&stage).unwrap();
+        let spans_second = vec![
+            mk_span(TraceId::new_random(), 3, Some(JsonValue::String("b1".into()))),
+            mk_span(TraceId::new_random(), 4, Some(JsonValue::String("b2".into()))),
+        ];
+        let written = ColumnarSegment::write(&stage, 1, 3, 4, &spans_second).unwrap();
+        let peer_path = dir.join("seg_00000001_peer.tseg");
+        fs::copy(&written.path, &peer_path).unwrap();
+        drop(written);
+        let _ = fs::remove_dir_all(&stage);
+
+        let peer_seg = ColumnarSegment::open(&peer_path).unwrap();
+        store.swap_segments(vec![peer_seg], &[], 4).unwrap();
+        assert_eq!(store.segments.len(), 2);
+        assert_eq!(store.segments[0].zonemap.segment_id, 1);
+        assert_eq!(store.segments[1].zonemap.segment_id, 1);
+
+        let newly = store
+            .soft_delete_lww_superseded_rows_in_segment_by_path(1, &peer_path, &[0])
+            .unwrap();
+        assert_eq!(newly, 1);
+        assert_eq!(
+            store.segments[0].live_row_count(),
+            2,
+            "first segment sharing segment_id 1 must remain untouched"
+        );
+        assert_eq!(
+            store.segments[1].live_row_count(),
+            1,
+            "targeted peer segment must mark row 0 superseded"
+        );
+        assert!(store.segments[1].is_row_deleted(0));
+        assert!(!store.segments[1].is_row_deleted(1));
+        assert_eq!(
+            store.segments[0].non_lww_tdv_revision(),
+            0,
+            "LWW supersede must not bump non_lww_tdv_revision on untouched segment"
+        );
+        assert_eq!(
+            store.segments[1].non_lww_tdv_revision(),
+            0,
+            "LWW supersede must not bump non_lww_tdv_revision so running merges carry forward delta"
+        );
+
+        let missing = store
+            .soft_delete_lww_superseded_rows_in_segment_by_path(
+                1,
+                &dir.join("seg_00000001_missing.tseg"),
+                &[0],
+            )
+            .unwrap();
+        assert_eq!(missing, 0);
+
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 }

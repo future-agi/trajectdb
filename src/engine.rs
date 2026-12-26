@@ -42582,8 +42582,8 @@ impl TrajectDb {
             max_ver_live_count: usize,
             max_ver_all_identical: bool,
             max_ver_span: Option<Span>,
-            local_seg_rows: Vec<(u64, u32)>,
-            cold_seg_ids: HashSet<u64>,
+            local_seg_rows: Vec<(u64, PathBuf, u32)>,
+            cold_segs: HashSet<(u64, PathBuf)>,
             existing_refs: Vec<(u64, Vec<Hash256>)>,
             stored_stamp: Option<crate::cluster::geo_replication::LwwStamp>,
             /// Populated ONLY when the incoming winning span for this key carries an incomplete
@@ -42633,7 +42633,7 @@ impl TrajectDb {
         // Phase 2: Brief read-lock snapshot of striped memtable, LWW tombstones, and segment Arcs.
         // Uses O(1/16) per-stripe `id_set` probing (skips untouched stripes and non-matching stripes!).
         let mut existing_state: HashMap<SpanLwwKey, ExistingSpanState> = HashMap::new();
-        let (segments_snap, snap_seg_ids, has_pending_cold_snap, merkle_handle, use_write_order) = loop {
+        let (segments_snap, snap_segs, has_pending_cold_snap, merkle_handle, use_write_order) = loop {
             let needs_wait_flushing = {
                 let db = self
                     .inner
@@ -42683,7 +42683,7 @@ impl TrajectDb {
                             max_ver_all_identical: true,
                             max_ver_span: None,
                             local_seg_rows: Vec::new(),
-                            cold_seg_ids: HashSet::new(),
+                            cold_segs: HashSet::new(),
                             existing_refs: Vec::new(),
                             stored_stamp: None,
                             partial_candidates,
@@ -42709,7 +42709,7 @@ impl TrajectDb {
                                 max_ver_all_identical: true,
                                 max_ver_span: None,
                                 local_seg_rows: Vec::new(),
-                                cold_seg_ids: HashSet::new(),
+                                cold_segs: HashSet::new(),
                                 existing_refs: Vec::new(),
                                 stored_stamp: None,
                                 partial_candidates,
@@ -42814,7 +42814,7 @@ impl TrajectDb {
                                 max_ver_all_identical: true,
                                 max_ver_span: (!e_del).then(|| sp.as_ref().clone()),
                                 local_seg_rows: Vec::new(),
-                                cold_seg_ids: HashSet::new(),
+                                cold_segs: HashSet::new(),
                                 existing_refs,
                                 stored_stamp: e_stamp,
                                 partial_candidates,
@@ -42825,9 +42825,12 @@ impl TrajectDb {
             }
             let use_wo = db.columnar.write_order();
             let segs = db.columnar.in_write_order();
-            let ids: HashSet<u64> = segs.iter().map(|s| s.zonemap.segment_id).collect();
+            let snap_keys: HashSet<(u64, PathBuf, bool)> = segs
+                .iter()
+                .map(|s| (s.zonemap.segment_id, s.path.clone(), s.is_cold_remote()))
+                .collect();
             let has_pending = db.columnar.has_pending_cold();
-            break (segs, ids, has_pending, merkle, use_wo);
+            break (segs, snap_keys, has_pending, merkle, use_wo);
         };
 
         // Phase 3: Off-lock single-pass segment probe (zero DB lock held, ZERO O(N²) rescans!).
@@ -42988,7 +42991,7 @@ impl TrajectDb {
                             max_ver_all_identical: true,
                             max_ver_span: (!e_del).then_some(sp),
                             local_seg_rows: Vec::new(),
-                            cold_seg_ids: HashSet::new(),
+                            cold_segs: HashSet::new(),
                             existing_refs,
                             stored_stamp: e_stamp,
                             partial_candidates,
@@ -42996,9 +42999,9 @@ impl TrajectDb {
                     }
                 };
                 if is_cold {
-                    entry.cold_seg_ids.insert(seg_id);
+                    entry.cold_segs.insert((seg_id, seg.path.clone()));
                 } else {
-                    entry.local_seg_rows.push((seg_id, row_idx));
+                    entry.local_seg_rows.push((seg_id, seg.path.clone(), row_idx));
                 }
             }
         }
@@ -43008,8 +43011,8 @@ impl TrajectDb {
         let mut live_updates_to_prune: HashMap<SpanLwwKey, u64> = HashMap::new();
         let mut tombstones_to_apply: HashMap<SpanLwwKey, u64> = HashMap::new();
         let mut tombstone_spans_by_key: HashMap<SpanLwwKey, Span> = HashMap::new();
-        let mut local_tdv_deletes: HashMap<u64, Vec<u32>> = HashMap::new();
-        let mut cold_delete_keys: HashMap<u64, HashSet<SpanLwwKey>> = HashMap::new();
+        let mut local_tdv_deletes: HashMap<(u64, PathBuf), Vec<u32>> = HashMap::new();
+        let mut cold_delete_keys: HashMap<(u64, PathBuf), HashSet<SpanLwwKey>> = HashMap::new();
         let mut memtable_tombstone_keys: HashMap<SpanLwwKey, u64> = HashMap::new();
         let mut superseded_merkle_refs: Vec<Hash256> = Vec::new();
         let mut applied_tombstone_count = 0usize;
@@ -43103,7 +43106,7 @@ impl TrajectDb {
                             && in_ver == ex.max_ver
                             && !ex.in_memtable
                             && ex.local_seg_rows.is_empty()
-                            && ex.cold_seg_ids.is_empty()
+                            && ex.cold_segs.is_empty()
                             && !has_pending_cold_snap
                         {
                             // Idempotent duplicate tombstone with zero remaining physical copies
@@ -43121,11 +43124,17 @@ impl TrajectDb {
                         if ex.in_memtable {
                             memtable_tombstone_keys.insert(key.clone(), in_ver);
                         }
-                        for &(seg_id, row_idx) in &ex.local_seg_rows {
-                            local_tdv_deletes.entry(seg_id).or_default().push(row_idx);
+                        for (seg_id, seg_path, row_idx) in &ex.local_seg_rows {
+                            local_tdv_deletes
+                                .entry((*seg_id, seg_path.clone()))
+                                .or_default()
+                                .push(*row_idx);
                         }
-                        for &seg_id in &ex.cold_seg_ids {
-                            cold_delete_keys.entry(seg_id).or_default().insert(key.clone());
+                        for seg_key in &ex.cold_segs {
+                            cold_delete_keys
+                                .entry(seg_key.clone())
+                                .or_default()
+                                .insert(key.clone());
                         }
                         for (old_ver, refs) in &ex.existing_refs {
                             if *old_ver <= in_ver {
@@ -43190,11 +43199,17 @@ impl TrajectDb {
                         applied_versions.push((key.clone(), in_ver));
                         live_to_insert.push(sp);
                         live_updates_to_prune.insert(key.clone(), in_ver);
-                        for &(seg_id, row_idx) in &ex.local_seg_rows {
-                            local_tdv_deletes.entry(seg_id).or_default().push(row_idx);
+                        for (seg_id, seg_path, row_idx) in &ex.local_seg_rows {
+                            local_tdv_deletes
+                                .entry((*seg_id, seg_path.clone()))
+                                .or_default()
+                                .push(*row_idx);
                         }
-                        for &seg_id in &ex.cold_seg_ids {
-                            cold_delete_keys.entry(seg_id).or_default().insert(key.clone());
+                        for seg_key in &ex.cold_segs {
+                            cold_delete_keys
+                                .entry(seg_key.clone())
+                                .or_default()
+                                .insert(key.clone());
                         }
                         for (old_ver, refs) in &ex.existing_refs {
                             if *old_ver <= in_ver || force_override {
@@ -43318,7 +43333,7 @@ impl TrajectDb {
             }
 
             // Build unified `(threshold_ver, include_equal)` map for any newly flushed/compacted
-            // segments not present in `snap_seg_ids` (handles both Step 5b flush AND any
+            // segments not present in `snap_segs` (handles both Step 5b flush AND any
             // concurrent flush/compaction that occurred between Phase 2 and Phase 5b!).
             // Note: superseded memtable live-update copies were already pruned atomically inside
             // Phase 5a while `memtable_flush_gate.read()` was held.
@@ -43338,7 +43353,7 @@ impl TrajectDb {
                     .collect();
                 for seg in &db.columnar.segments {
                     let seg_id = seg.zonemap.segment_id;
-                    if snap_seg_ids.contains(&seg_id) {
+                    if snap_segs.contains(&(seg_id, seg.path.clone(), seg.is_cold_remote())) {
                         continue;
                     }
                     let n = seg.zonemap.row_count as usize;
@@ -43369,7 +43384,8 @@ impl TrajectDb {
                         continue;
                     }
                     let flushed_before_phase5a =
-                        phase5a_min_lsn.is_some_and(|min_lsn| seg.zonemap.max_lsn < min_lsn);
+                        phase5a_min_lsn.is_some_and(|min_lsn| seg.zonemap.max_lsn < min_lsn)
+                            || snap_segs.contains(&(seg_id, seg.path.clone(), false));
                     let spans_at = seg.read_spans_at_rows(&cand_rows)?;
                     if spans_at.len() == cand_rows.len() {
                         for (row_idx, sp) in cand_rows.into_iter().zip(spans_at) {
@@ -43390,7 +43406,7 @@ impl TrajectDb {
                                 if delete_row {
                                     if seg.is_cold_remote() {
                                         cold_delete_keys
-                                            .entry(seg_id)
+                                            .entry((seg_id, seg.path.clone()))
                                             .or_default()
                                             .insert(lww_k);
                                     } else {
@@ -43398,7 +43414,7 @@ impl TrajectDb {
                                             crate::storage::merkle_dag::span_merkle_refs(&sp),
                                         );
                                         local_tdv_deletes
-                                            .entry(seg_id)
+                                            .entry((seg_id, seg.path.clone()))
                                             .or_default()
                                             .push(row_idx);
                                     }
@@ -43425,7 +43441,7 @@ impl TrajectDb {
                                     if delete_row {
                                         if seg.is_cold_remote() {
                                             cold_delete_keys
-                                                .entry(seg_id)
+                                                .entry((seg_id, seg.path.clone()))
                                                 .or_default()
                                                 .insert(lww_k);
                                         } else {
@@ -43433,7 +43449,7 @@ impl TrajectDb {
                                                 crate::storage::merkle_dag::span_merkle_refs(&sp),
                                             );
                                             local_tdv_deletes
-                                                .entry(seg_id)
+                                                .entry((seg_id, seg.path.clone()))
                                                 .or_default()
                                                 .push(row_idx);
                                         }
@@ -43622,14 +43638,18 @@ impl TrajectDb {
             }
 
             // Apply the planned local row masks and retire eligible empty segments.
-            for (seg_id, mut rows) in local_tdv_deletes {
+            for ((seg_id, seg_path), mut rows) in local_tdv_deletes {
                 rows.sort_unstable();
                 rows.dedup();
                 let seg_info = db
                     .columnar
                     .segments
                     .iter()
-                    .find(|s| s.zonemap.segment_id == seg_id && !s.is_cold_remote())
+                    .find(|s| {
+                        s.zonemap.segment_id == seg_id
+                            && s.path == seg_path
+                            && !s.is_cold_remote()
+                    })
                     .map(|s| {
                         let live_hits = rows
                             .iter()
@@ -43648,14 +43668,28 @@ impl TrajectDb {
                 {
                     Err(e) => Err(e),
                     Ok(()) if live_hits >= live_before && !self.branches.is_segment_pinned(seg_id) => {
-                        db.columnar.remove_segment_by_id(seg_id).map(|_| {
-                            db.tier_manager.records.remove(&seg_id);
-                            true
-                        })
+                        db.columnar
+                            .remove_segment_by_id_and_path_returning_remote(seg_id, &seg_path)
+                            .map(|(removed, _remote_del)| {
+                                if removed
+                                    && !db
+                                        .columnar
+                                        .segments
+                                        .iter()
+                                        .any(|s| s.zonemap.segment_id == seg_id)
+                                {
+                                    db.tier_manager.records.remove(&seg_id);
+                                }
+                                removed
+                            })
                     }
                     Ok(()) => db
                         .columnar
-                        .soft_delete_lww_superseded_rows_in_segment(seg_id, &rows)
+                        .soft_delete_lww_superseded_rows_in_segment_by_path(
+                            seg_id,
+                            &seg_path,
+                            &rows,
+                        )
                         .map(|newly| newly > 0),
                 };
                 match tdv_res {
@@ -43705,25 +43739,48 @@ impl TrajectDb {
                 // `lww_cold_purge` lets child-process tests fail this purge once.
                 let purge_res = match crate::fault_hooks::fail_point("lww_cold_purge") {
                     Err(e) => Err(e),
-                    Ok(()) => db.columnar.purge_matching_pruned(
-                        |zm| cold_delete_keys.contains_key(&zm.segment_id),
-                        |sp| {
-                            let Some(k) = existing_span_lww_key_for_writer(
-                                sp,
-                                write_rls_policies,
-                                &writer_rls_scope,
-                            ) else {
-                                return false;
-                            };
-                            if let Some(&(thr, _inc_eq)) = prune_threshold.get(&k) {
-                                // Remote cold segments predate Phase 5a's local insert, so any
-                                // matching row at `rver <= thr` is superseded (including equal-
-                                // version live rewrites and tombstones).
-                                span_lww_version(sp) <= thr
-                            } else {
-                                false
+                    Ok(()) => db.columnar.purge_mounted_segments_with(
+                        &mut (),
+                        |_, seg| {
+                            if !seg.is_cold_remote() {
+                                return Ok((Vec::new(), 0));
                             }
+                            let seg_key = (seg.zonemap.segment_id, seg.path.clone());
+                            let Some(seg_keys) = cold_delete_keys.get(&seg_key) else {
+                                return Ok((Vec::new(), 0));
+                            };
+                            let pre_phase5a =
+                                snap_segs.contains(&(seg_key.0, seg_key.1.clone(), true))
+                                    || snap_segs.contains(&(seg_key.0, seg_key.1.clone(), false))
+                                    || phase5a_min_lsn
+                                        .is_some_and(|min_lsn| seg.zonemap.max_lsn < min_lsn);
+                            let spans = seg.read_all_spans()?;
+                            let orig_len = spans.len();
+                            let mut kept = Vec::with_capacity(orig_len);
+                            for sp in spans {
+                                let should_delete = existing_span_lww_key_for_writer(
+                                    &sp,
+                                    write_rls_policies,
+                                    &writer_rls_scope,
+                                )
+                                .is_some_and(|k| {
+                                    seg_keys.contains(&k)
+                                        && prune_threshold.get(&k).is_some_and(|&(thr, inc_eq)| {
+                                            if inc_eq || pre_phase5a {
+                                                span_lww_version(&sp) <= thr
+                                            } else {
+                                                span_lww_version(&sp) < thr
+                                            }
+                                        })
+                                });
+                                if !should_delete {
+                                    kept.push(sp);
+                                }
+                            }
+                            let dropped = orig_len - kept.len();
+                            Ok((kept, dropped))
                         },
+                        |_| Ok(()),
                     ),
                 };
                 match purge_res {
