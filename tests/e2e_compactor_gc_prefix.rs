@@ -380,15 +380,24 @@ fn run_drop_missing_segment_case(encrypted: bool, total_listed: usize) {
         })
         .collect();
 
-    let run_gc = |extra_args: &[&str], env_prefixes: Option<&str>, include_kms: bool| {
+    let run_gc_with_stateless = |extra_args: &[&str],
+                                 env_prefixes: Option<&str>,
+                                 stateless_prefix: Option<&str>,
+                                 include_kms: bool| {
         let mut cmd = Command::new(bin);
         cmd.env_remove("TRAJECTDB_OBJECT_STORE_PREFIXES");
         cmd.env_remove("TRAJECTDB_STATELESS_PREFIX");
         cmd.env_remove("TRAJECTDB_KMS_KEY_FILE");
         cmd.env_remove("TRAJECTDB_KMS_KEYS");
         cmd.env_remove("TRAJECTDB_KMS_KEY_HEX");
+        cmd.env_remove("TRAJECTDB_KMS_PROVIDER");
+        cmd.env_remove("TRAJECTDB_KMS_LOCAL_SECRET");
+        cmd.env_remove("TRAJECTDB_DATA_DIR");
         if let Some(ep) = env_prefixes {
             cmd.env("TRAJECTDB_OBJECT_STORE_PREFIXES", ep);
+        }
+        if let Some(sp) = stateless_prefix {
+            cmd.env("TRAJECTDB_STATELESS_PREFIX", sp);
         }
         cmd.args([
             "gc",
@@ -404,6 +413,9 @@ fn run_drop_missing_segment_case(encrypted: bool, total_listed: usize) {
         }
         cmd.args(extra_args);
         cmd.output().unwrap()
+    };
+    let run_gc = |extra_args: &[&str], env_prefixes: Option<&str>, include_kms: bool| {
+        run_gc_with_stateless(extra_args, env_prefixes, None, include_kms)
     };
 
     let target_first = all_before[0].clone();
@@ -541,9 +553,83 @@ fn run_drop_missing_segment_case(encrypted: bool, total_listed: usize) {
         assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, epoch_before);
     }
 
-    // 6. Drop ONLY target_first: prints every missing listed file (rows, first & last start),
-    //    drops only target_first, preserves owner & flushed_lsn, and cleans nothing else.
-    let out_drop_one = run_gc(
+    let expected_first_line = format!(
+        "key={} rows={} first_start_ns={} last_start_ns={}",
+        target_first.object_key,
+        target_first.row_count,
+        target_first.min_start_ns,
+        target_first.max_start_ns
+    );
+
+    // 5b. --list-missing-segments: prints key, rows, and both times, changes nothing, exits 0,
+    //     and ignores TRAJECTDB_STATELESS_PREFIX so an explicit single prefix works cleanly.
+    let out_list = run_gc_with_stateless(
+        &["--object-store-prefix", prefix, "--list-missing-segments"],
+        None,
+        Some("stateless_other"),
+        true,
+    );
+    assert!(
+        out_list.status.success(),
+        "list-missing-segments failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_list.stdout),
+        String::from_utf8_lossy(&out_list.stderr)
+    );
+    let list_stdout = String::from_utf8_lossy(&out_list.stdout);
+    assert!(
+        list_stdout.contains(&expected_first_line),
+        "list stdout missing first file details ({expected_first_line}):\n{list_stdout}"
+    );
+    for extra in &extra_missing {
+        let expected_extra_line = format!(
+            "key={} rows={} first_start_ns={} last_start_ns={}",
+            extra.object_key, extra.row_count, extra.min_start_ns, extra.max_start_ns
+        );
+        assert!(
+            list_stdout.contains(&expected_extra_line),
+            "list stdout missing extra file details ({expected_extra_line}):\n{list_stdout}"
+        );
+    }
+    assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, epoch_before);
+    for fname in &manifests_before {
+        assert!(
+            manifest_dir.join(fname).exists(),
+            "old manifest {fname} must not be pruned by --list-missing-segments"
+        );
+    }
+
+    // Combining --list-missing-segments with --drop-missing-segment or --finalize-stateless-manifest must fail.
+    let out_list_and_drop = run_gc(
+        &[
+            "--object-store-prefix",
+            prefix,
+            "--list-missing-segments",
+            "--drop-missing-segment",
+            &target_first.object_key,
+        ],
+        None,
+        true,
+    );
+    assert!(!out_list_and_drop.status.success());
+    assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, epoch_before);
+
+    let out_list_and_finalize = run_gc(
+        &[
+            "--object-store-prefix",
+            prefix,
+            "--list-missing-segments",
+            "--finalize-stateless-manifest",
+        ],
+        None,
+        true,
+    );
+    assert!(!out_list_and_finalize.status.success());
+    assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, epoch_before);
+
+    // 6. Drop ONLY target_first (also with TRAJECTDB_STATELESS_PREFIX set): prints every missing
+    //    listed file (rows, first & last start), prints the irreversibility warning, drops only
+    //    target_first, preserves owner & flushed_lsn, and cleans nothing else.
+    let out_drop_one = run_gc_with_stateless(
         &[
             "--object-store-prefix",
             prefix,
@@ -551,6 +637,7 @@ fn run_drop_missing_segment_case(encrypted: bool, total_listed: usize) {
             &target_first.object_key,
         ],
         None,
+        Some("stateless_other"),
         true,
     );
     assert!(
@@ -560,16 +647,15 @@ fn run_drop_missing_segment_case(encrypted: bool, total_listed: usize) {
         String::from_utf8_lossy(&out_drop_one.stderr)
     );
     let stdout = String::from_utf8_lossy(&out_drop_one.stdout);
-    let expected_first_line = format!(
-        "key={} rows={} first_start_ns={} last_start_ns={}",
-        target_first.object_key,
-        target_first.row_count,
-        target_first.min_start_ns,
-        target_first.max_start_ns
-    );
     assert!(
         stdout.contains(&expected_first_line),
         "stdout missing first file details ({expected_first_line}):\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "this cannot be undone; an object that is restored under this key later is deleted by the next gc"
+        ),
+        "stdout missing irreversibility notice:\n{stdout}"
     );
     for extra in &extra_missing {
         let expected_extra_line = format!(
@@ -663,4 +749,204 @@ fn gc_drop_missing_segment_plain_and_encrypted_single_and_partitioned() {
     run_drop_missing_segment_case(true, 1);
     run_drop_missing_segment_case(false, 300);
     run_drop_missing_segment_case(true, 300);
+}
+
+#[test]
+fn gc_missing_segments_kms_provider_local_end_to_end_and_missing_envelopes() {
+    use trajectdb::security::LocalKmsProvider;
+
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let tmp = DirGuard::new("gc_kms_provider_local");
+    let store_dir = tmp.path().join("objs");
+    let data_dir = tmp.path().join("data");
+    let empty_data_dir = tmp.path().join("no_envelopes_data");
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::create_dir_all(&empty_data_dir).unwrap();
+
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let prefix = "p";
+    let secret = "test-local-kms-provider-secret";
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = "kms-provider-node-1".to_string();
+    cfg.kms_provider = Some(Arc::new(LocalKmsProvider::from_secret(secret)));
+    cfg.kms_key_id = Some("trajectdb-master".to_string());
+
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    db.ingest_spans(vec![make_span(0)]).unwrap();
+    db.flush().unwrap();
+    db.ingest_spans(vec![make_span(1)]).unwrap();
+    db.flush().unwrap();
+    drop(db);
+
+    assert!(
+        data_dir.join("kms").join("envelopes.json").is_file(),
+        "server open with --kms-provider local must persist kms/envelopes.json"
+    );
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let manifest_before = catalog.load_latest().unwrap().unwrap();
+    let segs_before = manifest_before.all_segments(store.as_ref()).unwrap();
+    assert_eq!(segs_before.len(), 2);
+    let epoch_before = manifest_before.epoch;
+    let missing_entry = segs_before[0].clone();
+    store.delete(&missing_entry.object_key).unwrap();
+
+    let run_gc = |extra_args: &[&str]| {
+        let mut cmd = Command::new(bin);
+        cmd.env_remove("TRAJECTDB_OBJECT_STORE_PREFIXES");
+        cmd.env_remove("TRAJECTDB_STATELESS_PREFIX");
+        cmd.env_remove("TRAJECTDB_KMS_KEY_FILE");
+        cmd.env_remove("TRAJECTDB_KMS_KEYS");
+        cmd.env_remove("TRAJECTDB_KMS_KEY_HEX");
+        cmd.env_remove("TRAJECTDB_KMS_PROVIDER");
+        cmd.env_remove("TRAJECTDB_KMS_KEY_ID");
+        cmd.env_remove("TRAJECTDB_KMS_LOCAL_SECRET");
+        cmd.env_remove("TRAJECTDB_DATA_DIR");
+        cmd.args([
+            "gc",
+            "--object-store-dir",
+            store_dir.to_str().unwrap(),
+            "--object-store-prefix",
+            prefix,
+        ]);
+        cmd.args(extra_args);
+        cmd.output().unwrap()
+    };
+
+    // 1. Without envelopes.json: error, and NEVER create kms/ or envelopes.json (both list & drop).
+    let out_missing_env_list = run_gc(&[
+        "--kms-provider",
+        "local",
+        "--kms-local-secret",
+        secret,
+        "--data",
+        empty_data_dir.to_str().unwrap(),
+        "--list-missing-segments",
+    ]);
+    assert!(
+        !out_missing_env_list.status.success(),
+        "list with missing envelopes.json must fail"
+    );
+    assert!(
+        !empty_data_dir.join("kms").exists(),
+        "missing envelopes.json must never create kms/ dir or envelopes.json"
+    );
+
+    let out_missing_env_drop = run_gc(&[
+        "--kms-provider",
+        "local",
+        "--kms-local-secret",
+        secret,
+        "--data",
+        empty_data_dir.to_str().unwrap(),
+        "--drop-missing-segment",
+        &missing_entry.object_key,
+    ]);
+    assert!(
+        !out_missing_env_drop.status.success(),
+        "drop with missing envelopes.json must fail"
+    );
+    assert!(
+        !empty_data_dir.join("kms").exists(),
+        "missing envelopes.json must never create kms/ dir or envelopes.json"
+    );
+    assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, epoch_before);
+
+    // 2. Without --kms-provider or --kms-key-file: drop fails with KeyRing required and leaves epoch unchanged.
+    let out_no_key = run_gc(&["--drop-missing-segment", &missing_entry.object_key]);
+    assert!(!out_no_key.status.success());
+    assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, epoch_before);
+
+    // 3. Regular gc (without --list-missing-segments / --drop-missing-segment) refuses --kms-provider.
+    let out_regular_gc = run_gc(&[
+        "--kms-provider",
+        "local",
+        "--kms-local-secret",
+        secret,
+        "--data",
+        data_dir.to_str().unwrap(),
+    ]);
+    assert!(!out_regular_gc.status.success());
+    assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, epoch_before);
+
+    // 4. End-to-end --list-missing-segments with --kms-provider local --data DIR.
+    let out_list = run_gc(&[
+        "--kms-provider",
+        "local",
+        "--kms-local-secret",
+        secret,
+        "--data",
+        data_dir.to_str().unwrap(),
+        "--list-missing-segments",
+    ]);
+    assert!(
+        out_list.status.success(),
+        "list with --kms-provider local failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_list.stdout),
+        String::from_utf8_lossy(&out_list.stderr)
+    );
+    let list_stdout = String::from_utf8_lossy(&out_list.stdout);
+    let expected_line = format!(
+        "key={} rows={} first_start_ns={} last_start_ns={}",
+        missing_entry.object_key,
+        missing_entry.row_count,
+        missing_entry.min_start_ns,
+        missing_entry.max_start_ns
+    );
+    assert!(
+        list_stdout.contains(&expected_line),
+        "list stdout missing expected segment line ({expected_line}):\n{list_stdout}"
+    );
+    assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, epoch_before);
+
+    // 5. End-to-end --drop-missing-segment with --kms-provider local --data DIR.
+    let out_drop = run_gc(&[
+        "--kms-provider",
+        "local",
+        "--kms-local-secret",
+        secret,
+        "--data",
+        data_dir.to_str().unwrap(),
+        "--drop-missing-segment",
+        &missing_entry.object_key,
+    ]);
+    assert!(
+        out_drop.status.success(),
+        "drop with --kms-provider local failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_drop.stdout),
+        String::from_utf8_lossy(&out_drop.stderr)
+    );
+    let drop_stdout = String::from_utf8_lossy(&out_drop.stdout);
+    assert!(
+        drop_stdout.contains(
+            "this cannot be undone; an object that is restored under this key later is deleted by the next gc"
+        ),
+        "drop stdout missing irreversibility notice:\n{drop_stdout}"
+    );
+
+    let manifest_after = catalog.load_latest().unwrap().unwrap();
+    assert_eq!(manifest_after.epoch, epoch_before + 1);
+    assert_eq!(
+        manifest_after.storage_owner(),
+        manifest_before.storage_owner()
+    );
+    assert_eq!(manifest_after.flushed_lsn, manifest_before.flushed_lsn);
+    let segs_after = manifest_after.all_segments(store.as_ref()).unwrap();
+    assert_eq!(segs_after.len(), 1);
+    assert_eq!(segs_after[0].object_key, segs_before[1].object_key);
+
+    // 6. Server reopens cleanly with --kms-provider local and serves the surviving row.
+    let reopened = TrajectDb::open(cfg).unwrap();
+    let count = reopened
+        .query("SELECT COUNT(*) FROM spans")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(count, 1);
+    drop(reopened);
 }

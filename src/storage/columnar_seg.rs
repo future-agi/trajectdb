@@ -7528,6 +7528,30 @@ pub struct HotCompactionReport {
     pub fully_reconciled: bool,
 }
 
+/// Enrich `DbError::NotFound` when opening a remote segment listed in an object-store manifest
+/// with the missing object key, manifest prefix, and recovery documentation anchor while
+/// preserving `DbError::NotFound`.
+pub(crate) fn enrich_missing_manifest_segment_err(
+    err: DbError,
+    object_key: &str,
+    prefix: &str,
+) -> DbError {
+    match err {
+        DbError::NotFound(msg) => {
+            let clean_prefix = prefix.trim_matches('/');
+            let clean_prefix = if clean_prefix.is_empty() {
+                "trajectdb"
+            } else {
+                clean_prefix
+            };
+            DbError::NotFound(format!(
+                "missing remote segment '{object_key}' listed in manifest for prefix '{clean_prefix}' ({msg}); see docs/operations/troubleshooting.md#missing-manifest-segment"
+            ))
+        }
+        other => other,
+    }
+}
+
 /// Manages active local & cold ObjectStore `.tseg` files via an atomic `MANIFEST`,
 /// bounded `max_mmap_segments` cap, disk-backed `LazySegmentCatalog` (`catalog.zidx`),
 /// and performs size-tiered compaction.
@@ -8579,6 +8603,17 @@ impl ColumnarStore {
     /// - Keeps the durable deferred GDPR purge ledger intact until `self.pending_cold` is empty
     ///   and all pending segments have been cleanly processed.
     pub fn attach_cold_store(&mut self, store: Arc<dyn ObjectStore>) -> Result<usize> {
+        self.attach_cold_store_with_prefix(store, None)
+    }
+
+    /// Attach a remote `ObjectStore`, enriching missing-segment `NotFound` errors with manifest
+    /// recovery context for pending keys under `manifest_prefix` (or the already-attached
+    /// `remote_manifest_prefix`).
+    pub(crate) fn attach_cold_store_with_prefix(
+        &mut self,
+        store: Arc<dyn ObjectStore>,
+        manifest_prefix: Option<&str>,
+    ) -> Result<usize> {
         self.cold_store = Some(store.clone());
         if let Some(ref mh) = self.merkle_handle
             && mh.has_remote_store()
@@ -8599,6 +8634,19 @@ impl ColumnarStore {
             }
         }
 
+        let effective_prefix: Option<String> = manifest_prefix
+            .or(self.remote_manifest_prefix.as_deref())
+            .map(|p| {
+                let clean = p.trim_matches('/');
+                if clean.is_empty() {
+                    "trajectdb".to_string()
+                } else {
+                    clean.to_string()
+                }
+            });
+        let prefix_namespace: Option<String> =
+            effective_prefix.as_deref().map(|p| format!("{p}/segments/"));
+
         let pending = std::mem::take(&mut self.pending_cold);
         let original_pending_snapshot = pending.clone();
         let mut opened_entries: Vec<((String, String, u64), ColumnarSegment)> = Vec::new();
@@ -8616,6 +8664,12 @@ impl ColumnarStore {
                 ) {
                     Ok(seg) => opened_entries.push((entry, seg)),
                     Err(e) => {
+                        let e = match (effective_prefix.as_deref(), prefix_namespace.as_deref()) {
+                            (Some(prefix), Some(ns)) if entry.1.starts_with(ns) => {
+                                enrich_missing_manifest_segment_err(e, &entry.1, prefix)
+                            }
+                            _ => e,
+                        };
                         remaining_pending.push(entry);
                         first_err = Some(e);
                     }
@@ -8632,6 +8686,8 @@ impl ColumnarStore {
             let store_ref = &store;
             let kr_ref = &self.key_ring;
             let pending_ref = &pending;
+            let prefix_ref = effective_prefix.as_deref();
+            let ns_ref = prefix_namespace.as_deref();
 
             std::thread::scope(|s| {
                 for _ in 0..workers {
@@ -8662,6 +8718,12 @@ impl ColumnarStore {
                                     }
                                 }
                                 Err(e) => {
+                                    let e = match (prefix_ref, ns_ref) {
+                                        (Some(prefix), Some(ns)) if rkey.starts_with(ns) => {
+                                            enrich_missing_manifest_segment_err(e, rkey, prefix)
+                                        }
+                                        _ => e,
+                                    };
                                     cancel_ref.store(true, Ordering::Release);
                                     if let Ok(mut eg) = err_ref.lock()
                                         && eg.is_none()
@@ -9251,13 +9313,11 @@ impl ColumnarStore {
                                     }
                                 }
                                 Err(e) => {
-                                    let e = match e {
-                                        DbError::NotFound(msg) => DbError::NotFound(format!(
-                                            "missing remote segment '{}' listed in manifest for prefix '{}' ({msg}); see docs/operations/troubleshooting.md#missing-manifest-segment",
-                                            entry.object_key, prefix_ref
-                                        )),
-                                        other => other,
-                                    };
+                                    let e = enrich_missing_manifest_segment_err(
+                                        e,
+                                        &entry.object_key,
+                                        prefix_ref,
+                                    );
                                     cancel_ref.store(true, Ordering::Release);
                                     if let Ok(mut eg) = err_ref.lock()
                                         && eg.is_none()

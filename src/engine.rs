@@ -4857,6 +4857,7 @@ type OpenedManifestRemoteWithSkipped = (
 
 fn open_manifest_remote_segments_and_catalog(
     store: &Arc<dyn ObjectStore>,
+    prefix: &str,
     manifest: &crate::storage::compactor::ObjectStoreManifest,
     seg_dir: &Path,
     key_ring: &Option<KeyRing>,
@@ -4864,6 +4865,7 @@ fn open_manifest_remote_segments_and_catalog(
 ) -> Result<OpenedManifestRemote> {
     let (cat, segs, _) = open_manifest_remote_segments_and_catalog_excluding(
         store,
+        prefix,
         manifest,
         seg_dir,
         key_ring,
@@ -4875,6 +4877,7 @@ fn open_manifest_remote_segments_and_catalog(
 
 fn open_manifest_remote_segments_and_catalog_excluding(
     store: &Arc<dyn ObjectStore>,
+    prefix: &str,
     manifest: &crate::storage::compactor::ObjectStoreManifest,
     seg_dir: &Path,
     key_ring: &Option<KeyRing>,
@@ -4923,7 +4926,14 @@ fn open_manifest_remote_segments_and_catalog_excluding(
                     entry.file_size_bytes,
                     store.clone(),
                     key_ring.clone(),
-                )?;
+                )
+                .map_err(|e| {
+                    crate::storage::columnar_seg::enrich_missing_manifest_segment_err(
+                        e,
+                        &entry.object_key,
+                        prefix,
+                    )
+                })?;
                 Ok((idx, Arc::new(seg)))
             });
         for item in opened {
@@ -5052,6 +5062,7 @@ fn refresh_primary_manifest_if_newer(
         }
         let (new_catalog_v3, swap_plan) = open_manifest_remote_segments_and_catalog(
             &store,
+            &prefix,
             &manifest,
             &seg_dir,
             &key_ring,
@@ -5946,7 +5957,9 @@ impl TrajectDb {
                 .iter()
                 .map(|s| (s.zonemap.segment_id, s.path.clone()))
                 .collect();
-            match columnar.attach_cold_store(cs.clone()) {
+            let attach_prefix = (config.object_store_primary || read_only)
+                .then_some(config.object_store_prefix.as_str());
+            match columnar.attach_cold_store_with_prefix(cs.clone(), attach_prefix) {
                 Ok(n) => cold_segments_mounted_at_open = n,
                 Err(e) => {
                     // A partial attach may have rewritten/mounted a cold segment before failing on
@@ -13238,7 +13251,11 @@ impl TrajectDb {
                 self.begin_span_view_rebuild(&db)?;
             }
         }
-        let attach_res = db.columnar.attach_cold_store(effective.clone());
+        let attach_prefix = (db.config.object_store_primary || self.read_only)
+            .then(|| db.config.object_store_prefix.clone());
+        let attach_res = db
+            .columnar
+            .attach_cold_store_with_prefix(effective.clone(), attach_prefix.as_deref());
         // Pending cold segments mounted now were never seen by the open-time derive, and an
         // `ingest_spans_lww` that ran while they were pending could not reconcile against them.
         // A mounted segment may therefore hold an older copy of a key whose newer LWW version is
@@ -15127,6 +15144,7 @@ impl TrajectDb {
                 //        `.tidx` handles off-lock in parallel via `ScopedWorkerPool`.
                 let (new_catalog_v3, swap_plan) = open_manifest_remote_segments_and_catalog(
                     &store,
+                    &prefix,
                     &manifest,
                     &seg_dir,
                     &key_ring,
@@ -37991,6 +38009,7 @@ impl TrajectDb {
                     .collect();
                 match open_manifest_remote_segments_and_catalog_excluding(
                     &ctx.store,
+                    &ctx.prefix,
                     manifest,
                     &seg_dir,
                     &key_ring,

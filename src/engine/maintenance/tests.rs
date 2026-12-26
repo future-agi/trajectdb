@@ -1777,7 +1777,10 @@ fn object_store_primary_missing_manifest_segment_mixed_retention_recovery() {
     match &err {
         DbError::NotFound(msg) => {
             assert!(msg.contains(&missing_key), "missing key absent: {msg}");
-            assert!(msg.contains(prefix), "prefix absent: {msg}");
+            assert!(
+                msg.contains(&format!("for prefix '{prefix}'")),
+                "prefix absent: {msg}"
+            );
             assert!(
                 msg.contains("docs/operations/troubleshooting.md#missing-manifest-segment"),
                 "docs section absent: {msg}"
@@ -1892,7 +1895,10 @@ fn object_store_primary_missing_manifest_segment_after_compaction_recovery() {
     match &err {
         DbError::NotFound(msg) => {
             assert!(msg.contains(&missing_key), "missing key absent: {msg}");
-            assert!(msg.contains(prefix), "prefix absent: {msg}");
+            assert!(
+                msg.contains(&format!("for prefix '{prefix}'")),
+                "prefix absent: {msg}"
+            );
             assert!(
                 msg.contains("docs/operations/troubleshooting.md#missing-manifest-segment"),
                 "docs section absent: {msg}"
@@ -2081,5 +2087,161 @@ fn object_store_primary_drop_missing_segments_guards() {
         .unwrap();
     assert_eq!(total, 0);
     drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn object_store_primary_missing_segment_diagnostic_in_attach_cold_store_and_refresh() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "missing-seg-attach-refresh-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let reader_dir = root.join("reader");
+    let store_dir = root.join("store");
+    fs::create_dir_all(&store_dir).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let prefix = "p";
+    let base_start = now_unix_nanos().saturating_sub(3600 * 1_000_000_000);
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = "node-attach-refresh-1".to_string();
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+
+    // Part A1: Case 1 (segments/MANIFEST still names key) with pending.len() == 1 -> attach_cold_store enriches NotFound.
+    let (key1, bytes1) = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(vec![make_aged_span(1, "s1", base_start)])
+            .unwrap();
+        db.flush().unwrap();
+        let inner = db.inner.read().unwrap();
+        let key = inner.columnar.segments[0]
+            .remote_key
+            .clone()
+            .expect("flushed primary segment must have remote_key");
+        let raw = store.get(&key).unwrap();
+        (key, raw)
+    };
+    store.delete(&key1).unwrap();
+    match TrajectDb::open(cfg.clone()) {
+        Ok(_) => panic!("reopen must fail when Case-1 segment is missing (1 pending)"),
+        Err(DbError::NotFound(msg)) => {
+            assert!(msg.contains(&key1), "missing key absent: {msg}");
+            assert!(
+                msg.contains(&format!("for prefix '{prefix}'")),
+                "prefix absent: {msg}"
+            );
+            assert!(
+                msg.contains("docs/operations/troubleshooting.md#missing-manifest-segment"),
+                "docs section absent: {msg}"
+            );
+        }
+        Err(other) => panic!("expected DbError::NotFound, got {other:?}"),
+    }
+
+    // Restore key1, flush a 2nd segment so pending.len() == 2 exercises the parallel worker path in attach_cold_store.
+    store.put(&key1, &bytes1).unwrap();
+    let (key2, bytes2) = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(vec![make_aged_span(2, "s2", base_start + 1_000)])
+            .unwrap();
+        db.flush().unwrap();
+        let inner = db.inner.read().unwrap();
+        let key = inner
+            .columnar
+            .segments
+            .iter()
+            .filter_map(|s| s.remote_key.clone())
+            .find(|k| k != &key1)
+            .expect("second flushed primary segment must have remote_key");
+        let raw = store.get(&key).unwrap();
+        (key, raw)
+    };
+    store.delete(&key2).unwrap();
+    match TrajectDb::open(cfg.clone()) {
+        Ok(_) => panic!("reopen must fail when Case-1 segment is missing (2 pending)"),
+        Err(DbError::NotFound(msg)) => {
+            assert!(msg.contains(&key2), "missing key absent: {msg}");
+            assert!(
+                msg.contains(&format!("for prefix '{prefix}'")),
+                "prefix absent: {msg}"
+            );
+            assert!(
+                msg.contains("docs/operations/troubleshooting.md#missing-manifest-segment"),
+                "docs section absent: {msg}"
+            );
+        }
+        Err(other) => panic!("expected DbError::NotFound, got {other:?}"),
+    }
+
+    // Part B: Manifest refresh path (open_manifest_remote_segments_and_catalog_excluding) enriches NotFound.
+    store.put(&key2, &bytes2).unwrap();
+    let mut reader_cfg = DbConfig::new(&reader_dir);
+    reader_cfg.cold_store = Some(Arc::clone(&store));
+    reader_cfg.read_only = true;
+    reader_cfg.object_store_prefix = prefix.to_string();
+    reader_cfg.auto_sketch_embeddings = false;
+    reader_cfg.auto_tenant_compaction.enabled = false;
+    let reader = TrajectDb::open(reader_cfg).unwrap();
+    assert_eq!(
+        reader.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0]
+            .as_i64()
+            .unwrap(),
+        2
+    );
+
+    let key3 = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(vec![make_aged_span(3, "s3", base_start + 2_000)])
+            .unwrap();
+        db.flush().unwrap();
+        let inner = db.inner.read().unwrap();
+        inner
+            .columnar
+            .segments
+            .iter()
+            .filter_map(|s| s.remote_key.clone())
+            .find(|k| k != &key1 && k != &key2)
+            .expect("third flushed primary segment must have remote_key")
+    };
+    store.delete(&key3).unwrap();
+    match reader.refresh_object_store_manifest() {
+        Ok(_) => panic!("manifest refresh must fail when newly listed segment is missing"),
+        Err(DbError::NotFound(msg)) => {
+            assert!(msg.contains(&key3), "missing key absent: {msg}");
+            assert!(
+                msg.contains(&format!("for prefix '{prefix}'")),
+                "prefix absent: {msg}"
+            );
+            assert!(
+                msg.contains("docs/operations/troubleshooting.md#missing-manifest-segment"),
+                "docs section absent: {msg}"
+            );
+        }
+        Err(other) => panic!("expected DbError::NotFound on refresh, got {other:?}"),
+    }
+    drop(reader);
+
+    // Case 1 last-way-out: dropping key3 from remote manifest reconciles local segments/MANIFEST on reopen.
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let dropped = catalog
+        .drop_missing_segments(std::slice::from_ref(&key3))
+        .unwrap();
+    assert_eq!(dropped.len(), 1);
+    let reopened = TrajectDb::open(cfg).unwrap();
+    assert_eq!(
+        reopened.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0]
+            .as_i64()
+            .unwrap(),
+        2
+    );
+    drop(reopened);
     fs::remove_dir_all(root).unwrap();
 }

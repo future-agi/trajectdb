@@ -321,10 +321,30 @@ On `v1.13.2`, running `APPLY RETENTION` on an `--object-store-primary` server co
 
 **First, keep the local data directory intact.** Do not wipe or replace the node's volume: spans kept by retention rules (such as `never_expire` or longer rule TTLs) can exist only in the local data directory until they are published.
 
-Determine which case applies to each missing key before changing the remote manifest:
+**Use the same store flags, environment, and credentials as the server** when running the `trajectdb gc` commands below — including `--s3-endpoint`, `--s3-region`, `--s3-ca-cert`, `--s3-creds-file`, or a `gs://` address (with its `--gcs-*` flags). When the prefix is encrypted, pass the server's key flags: either `--kms-key-file` / `--kms-key-env`, or the server's `--kms-provider` flags (such as `--kms-provider`, `--kms-key-id`, `--kms-endpoint`, `--kms-ca-cert`, `--kms-client-cert`, `--kms-client-key`, `--kms-local-secret`) together with `--data <dir>` pointing to the server's data directory containing `kms/envelopes.json`.
 
-1. **`segments/MANIFEST` still names the key:** The object was not deleted by retention. Restore the deleted object from bucket versioning or backup before restarting; do not drop it from the manifest.
-2. **`segments/MANIFEST` does not name the key, the segment's last start timestamp (`last_start_ns`) is past the retention expiry, and bucket access logs or delete markers show the object was deleted during `APPLY RETENTION`:** Remove the stale entry from the remote manifest with `trajectdb gc --drop-missing-segment` (pass `--kms-key-file` or `--kms-key-env` when the prefix is encrypted):
+**On a cluster:** Each server has its own object-store prefix, its own encryption key (and `kms/envelopes.json` when using `--kms-provider`), and its own local `segments/MANIFEST`.
+- After a `v1.13.2` retention run that damaged multiple servers, inspect and repair each affected server against its own prefix and data directory.
+- For any other object loss on **one** server in a replicated cluster, **do not** use `trajectdb gc --drop-missing-segment`: refill that server from its peers (as described for a diverged replica in [Downgrade and rollback](upgrades.md#rollback)), otherwise that server misses those rows permanently and nothing shows the gap.
+
+#### Step 1: List missing segments without changing the manifest
+
+Inspect every missing listed segment (object key, row count, `first_start_ns`, and `last_start_ns`) first with `--list-missing-segments`. This changes nothing and exits `0`:
+
+<!-- illustrative -->
+```bash
+trajectdb gc \
+  --object-store s3://<bucket>/<prefix> \
+  --object-store-prefix <prefix> \
+  --list-missing-segments
+```
+
+#### Step 2: Classify each missing key before changing the manifest
+
+Determine which case applies to each missing key before running `--drop-missing-segment`:
+
+1. **`segments/MANIFEST` still names the key:** The object was not deleted by retention. Restore the deleted object from bucket versioning or backup before restarting; do not drop it from the manifest while a copy can be recovered. When no bucket version and no backup exists, `trajectdb gc --drop-missing-segment` is the last way out here too, and gives those rows up.
+2. **`segments/MANIFEST` does not name the key, the segment's last start timestamp (`last_start_ns` from Step 1) is past the retention expiry, and bucket access logs or delete markers show the object was deleted during `APPLY RETENTION`:** Remove the stale entry from the remote manifest with `trajectdb gc --drop-missing-segment`:
    <!-- illustrative -->
    ```bash
    trajectdb gc \
@@ -332,7 +352,7 @@ Determine which case applies to each missing key before changing the remote mani
      --object-store-prefix <prefix> \
      --drop-missing-segment <object_key>
    ```
-   Pass a comma-separated list (`KEY1,KEY2`) or repeat `--drop-missing-segment` to drop multiple confirmed-missing keys in one manifest commit. The command accepts exactly one prefix, prints every missing listed segment with its row count and first/last start timestamps (`first_start_ns`, `last_start_ns`), drops only the named missing keys, and performs no other garbage collection or manifest pruning.
+   Pass a comma-separated list (`KEY1,KEY2`) or repeat `--drop-missing-segment` to drop multiple confirmed-missing keys in one manifest commit. The command accepts exactly one prefix, prints every missing listed segment with its row count and first/last start timestamps (`first_start_ns`, `last_start_ns`), drops only the named missing keys, and performs no other garbage collection or manifest pruning. Dropping an entry cannot be undone: any object restored under that key later is deleted by the next `gc`.
 3. **Otherwise:** Restore the object from bucket versioning or backup if you can. Running `trajectdb gc --drop-missing-segment` removes the entry from the remote manifest and gives up the rows stored in that segment.
 
 ---

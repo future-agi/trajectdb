@@ -40,8 +40,8 @@ use trajectdb::query::executor::QueryResult;
 use trajectdb::robotics::{PlanGraph, PlanStep, SensorFrame};
 use trajectdb::security::compliance::{verify_compliance_bundle_strict, ComplianceEvidenceBundle};
 use trajectdb::security::{
-    AwsKmsProvider, GcpKmsProvider, JwkKey, KmsProvider, LocalKmsProvider, OidcConfig,
-    OidcVerifier, VaultTransitKmsProvider,
+    AwsKmsProvider, GcpKmsProvider, JwkKey, KmsEnvelopeManager, KmsProvider, LocalKmsProvider,
+    OidcConfig, OidcVerifier, VaultTransitKmsProvider,
 };
 use trajectdb::server::clickhouse_tcp::{
     spawn_clickhouse_tcp_server_with_config, spawn_clickhouse_tcp_server_with_handler, ChType,
@@ -283,7 +283,8 @@ fn usage_text() -> String {
                                  --slot NAME --publication NAME [--tables CSV]\n\
                                  [--target-url URL | --data DIR] [--compat-columns peerdb|native]\n\
                                  [--checkpoint PATH] [--metrics-bind ADDR] [--verify-parity]\n\
-           trajectdb gc          --object-store URI [--object-store-prefix P] [--kms-key-file PATH] [--gc-grace-secs N] [--keep-manifests N] [--finalize-stateless-manifest] [--drop-missing-segment KEY[,KEY]]\n\
+           trajectdb gc          --object-store URI [--object-store-prefix P] [--kms-key-file PATH] [--gc-grace-secs N] [--keep-manifests N] [--finalize-stateless-manifest]\n\
+                                 [--list-missing-segments | --drop-missing-segment KEY[,KEY]] [--data DIR --kms-provider local|vault|aws|gcp --kms-key-id ID [--kms-endpoint URL]]\n\
            trajectdb healthcheck --url URL [--ca-cert PEM] [--client-cert PEM --client-key PEM] [--timeout-secs N]\n\
            trajectdb flush       --url URL [--ca-cert PEM] [--client-cert PEM --client-key PEM] [--api-key-file PATH] [--timeout-secs N]\n\
            trajectdb migrate     <plan|up|status|validate> --dir DIR [--url URL | --data-dir DIR] [--api-key KEY]\n\
@@ -7025,13 +7026,27 @@ fn cmd_gc(args: &[String]) -> Result<()> {
             "--gcs-endpoint",
             "--gcs-ca-cert",
             "--gcs-access-token",
+            "--data",
+            "--data-dir",
             "--kms-key-file",
             "--kms-key-env",
+            "--kms-provider",
+            "--kms-key-id",
+            "--kms-endpoint",
+            "--kms-local-secret",
+            "--kms-ca-cert",
+            "--kms-client-cert",
+            "--kms-client-key",
+            "--kms-cache-ttl-secs",
             "--gc-grace-secs",
             "--keep-manifests",
             "--drop-missing-segment",
         ],
-        &["--gcs-use-gcloud-auth", "--finalize-stateless-manifest"],
+        &[
+            "--gcs-use-gcloud-auth",
+            "--finalize-stateless-manifest",
+            "--list-missing-segments",
+        ],
     )?;
     if !parsed.positionals.is_empty() {
         return Err(DbError::InvalidArgument(format!(
@@ -7044,11 +7059,6 @@ fn cmd_gc(args: &[String]) -> Result<()> {
             "gc requires --object-store (gs://..., s3://..., or file:///...) or --s3-bucket".into(),
         )
     })?;
-    let prefixes =
-        with_stateless_env_prefix(resolve_object_store_prefixes(&parsed, default_prefix)?)?;
-    // Wire KMS KeyRing into both StatelessCompactor and ManifestCatalog so GC can
-    // decrypt KMS-encrypted CATV3 roots and reclaim obsolete CATL3 leaves!
-    let keyring = load_keyring(&parsed)?;
     let gc_grace_secs = parsed
         .val_or_env("--gc-grace-secs", "TRAJECTDB_GC_GRACE_SECS")
         .and_then(|s| s.parse::<u64>().ok())
@@ -7060,13 +7070,53 @@ fn cmd_gc(args: &[String]) -> Result<()> {
     // One-way switch of each stateless manifest to the format with the retired-segment queue.
     // Releases that predate the format cannot read the prefix afterwards.
     let finalize_stateless = parsed.bools.contains("--finalize-stateless-manifest");
+    let list_missing = parsed.bools.contains("--list-missing-segments");
     let drop_missing_raw = parsed.vals("--drop-missing-segment");
-    if !drop_missing_raw.is_empty() {
-        if finalize_stateless {
+    let missing_segment_mode = list_missing || !drop_missing_raw.is_empty();
+    let prefixes = resolve_object_store_prefixes(&parsed, default_prefix)?;
+    let prefixes = if missing_segment_mode {
+        prefixes
+    } else {
+        with_stateless_env_prefix(prefixes)?
+    };
+    if !missing_segment_mode {
+        for flag in [
+            "--data",
+            "--data-dir",
+            "--kms-provider",
+            "--kms-key-id",
+            "--kms-endpoint",
+            "--kms-local-secret",
+            "--kms-ca-cert",
+            "--kms-client-cert",
+            "--kms-client-key",
+            "--kms-cache-ttl-secs",
+        ] {
+            if parsed.val(flag).is_some() {
+                return Err(DbError::InvalidArgument(format!(
+                    "{flag} is only supported with --list-missing-segments or --drop-missing-segment"
+                )));
+            }
+        }
+    }
+    // Wire KMS KeyRing into both StatelessCompactor and ManifestCatalog so GC can
+    // decrypt KMS-encrypted CATV3 roots and reclaim obsolete CATL3 leaves!
+    let mut keyring = load_keyring(&parsed)?;
+    if missing_segment_mode {
+        if list_missing && !drop_missing_raw.is_empty() {
             return Err(DbError::InvalidArgument(
-                "--drop-missing-segment cannot be combined with --finalize-stateless-manifest"
-                    .into(),
+                "--list-missing-segments cannot be combined with --drop-missing-segment".into(),
             ));
+        }
+        let mode_flag = if list_missing {
+            "--list-missing-segments"
+        } else {
+            "--drop-missing-segment"
+        };
+        if finalize_stateless {
+            return Err(DbError::InvalidArgument(format!(
+                "{mode_flag} cannot be combined with --finalize-stateless-manifest"
+            )));
         }
         let mut drop_keys: Vec<String> = Vec::new();
         for raw in &drop_missing_raw {
@@ -7084,9 +7134,39 @@ fn cmd_gc(args: &[String]) -> Result<()> {
         }
         if prefixes.len() != 1 {
             return Err(DbError::InvalidArgument(format!(
-                "--drop-missing-segment requires exactly one object-store prefix, got {} ({prefixes:?})",
+                "{mode_flag} requires exactly one object-store prefix, got {} ({prefixes:?})",
                 prefixes.len()
             )));
+        }
+        if let Some((provider, key_id)) = load_kms_provider(&parsed)? {
+            let data_dir = resolve_cli_data_dir(&parsed)
+                .or_else(|| {
+                    env::var("TRAJECTDB_DATA_DIR")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                })
+                .ok_or_else(|| {
+                    DbError::InvalidArgument(
+                        "--kms-provider requires --data <DIR> (or --data-dir / TRAJECTDB_DATA_DIR)"
+                            .into(),
+                    )
+                })?;
+            let cache_ttl_secs = parsed
+                .val_or_env("--kms-cache-ttl-secs", "TRAJECTDB_KMS_CACHE_TTL_SECS")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(300)
+                .max(1);
+            let env_path = data_dir.join("kms").join("envelopes.json");
+            let mgr = KmsEnvelopeManager::open_existing(
+                provider,
+                key_id,
+                &env_path,
+                Duration::from_secs(cache_ttl_secs),
+            )?;
+            if keyring.is_none() {
+                keyring = Some(mgr.bootstrap_keyring()?);
+            }
         }
         let prefix = &prefixes[0];
         let catalog = ManifestCatalog::new(store.clone(), prefix.clone()).with_key_ring(keyring);
@@ -7183,6 +7263,9 @@ fn cmd_gc(args: &[String]) -> Result<()> {
                 );
             }
         }
+        if list_missing {
+            return Ok(());
+        }
         for key in &drop_keys {
             if !listed_keys.contains(key.as_str()) {
                 return Err(DbError::InvalidArgument(format!(
@@ -7206,6 +7289,9 @@ fn cmd_gc(args: &[String]) -> Result<()> {
         println!(
             "TrajectDB GC prefix='{prefix}': dropped {} missing segment(s) from manifest",
             dropped.len()
+        );
+        println!(
+            "this cannot be undone; an object that is restored under this key later is deleted by the next gc"
         );
         return Ok(());
     }

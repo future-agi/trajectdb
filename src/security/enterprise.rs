@@ -9213,6 +9213,17 @@ impl KmsEnvelopeManager {
         Self::open_with_cache_capacity(provider, key_id, envelope_path, cache_ttl, 1024)
     }
 
+    /// Open an existing `KmsEnvelopeManager` without creating directories, creating
+    /// `envelopes.json`, or generating a new key when the file is missing or uninitialized.
+    pub fn open_existing(
+        provider: Arc<dyn KmsProvider>,
+        key_id: impl Into<String>,
+        envelope_path: impl AsRef<Path>,
+        cache_ttl: Duration,
+    ) -> Result<Self> {
+        Self::open_internal(provider, key_id, envelope_path, cache_ttl, 1024, false)
+    }
+
     /// Open a `KmsEnvelopeManager` with an explicit [`KmsDekCache`] maximum entry capacity.
     pub fn open_with_cache_capacity(
         provider: Arc<dyn KmsProvider>,
@@ -9221,12 +9232,49 @@ impl KmsEnvelopeManager {
         cache_ttl: Duration,
         max_cache_entries: usize,
     ) -> Result<Self> {
+        Self::open_internal(
+            provider,
+            key_id,
+            envelope_path,
+            cache_ttl,
+            max_cache_entries,
+            true,
+        )
+    }
+
+    fn open_internal(
+        provider: Arc<dyn KmsProvider>,
+        key_id: impl Into<String>,
+        envelope_path: impl AsRef<Path>,
+        cache_ttl: Duration,
+        max_cache_entries: usize,
+        allow_create: bool,
+    ) -> Result<Self> {
         let envelope_path = envelope_path.as_ref().to_path_buf();
-        if let Some(parent) = envelope_path.parent() {
+        if allow_create
+            && let Some(parent) = envelope_path.parent()
+        {
             fs::create_dir_all(parent)?;
         }
-        let (active_kid, envelopes, stored_kdf) = if envelope_path.exists() {
-            let text = fs::read_to_string(&envelope_path)?;
+        let text_opt = if allow_create {
+            if envelope_path.exists() {
+                Some(fs::read_to_string(&envelope_path)?)
+            } else {
+                None
+            }
+        } else {
+            match fs::read_to_string(&envelope_path) {
+                Ok(t) => Some(t),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(DbError::NotFound(format!(
+                        "KMS envelope file '{}' does not exist",
+                        envelope_path.display()
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let (active_kid, envelopes, stored_kdf) = if let Some(text) = text_opt {
             let parsed = json::parse(&text)?;
             let active = parsed
                 .get("active_kid")
@@ -9250,6 +9298,12 @@ impl KmsEnvelopeManager {
         } else {
             (0, BTreeMap::new(), None)
         };
+        if !allow_create && (active_kid == 0 || envelopes.is_empty()) {
+            return Err(DbError::Corruption(format!(
+                "KMS envelope file '{}' has no wrapped DEK versions",
+                envelope_path.display()
+            )));
+        }
         let has_legacy_envelopes = envelopes.values().any(|e| e.legacy_kdf);
         provider.bind_envelope_kdf(stored_kdf.as_ref(), has_legacy_envelopes)?;
 

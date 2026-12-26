@@ -820,7 +820,12 @@ impl ObjectStore for LocalFsObjectStore {
     }
 
     fn exists(&self, key: &str) -> Result<bool> {
-        Ok(self.resolve(key)?.exists())
+        let path = self.resolve(key)?;
+        match fs::metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn delete(&self, key: &str) -> Result<()> {
@@ -5017,5 +5022,35 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn local_fs_exists_propagates_non_not_found_errors() {
+        let root = std::env::temp_dir().join(format!(
+            "local-fs-exists-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let store = LocalFsObjectStore::new(&root).unwrap();
+
+        store.put("a", b"payload").unwrap();
+        assert!(store.exists("a").unwrap());
+        assert!(!store.exists("missing").unwrap());
+        assert!(!store.exists("no_such_dir/missing").unwrap());
+
+        // Traversing through a regular file fails with a non-NotFound metadata error (ENOTDIR)
+        // and must propagate as an error rather than looking like a missing file.
+        let err = store
+            .exists("a/child")
+            .expect_err("non-NotFound metadata error must not be reported as Ok(false)");
+        assert!(
+            matches!(err, DbError::Io(_)),
+            "expected DbError::Io on non-NotFound metadata failure, got {err:?}"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }
