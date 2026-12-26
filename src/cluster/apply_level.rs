@@ -61,6 +61,7 @@
 //! - [`LEVEL_PRE_PROJECTION_LIMIT`]: pre-projection `LIMIT`/`OFFSET` slicing, schema-qualified `db.table.col` prefix resolution, and single-table case-variant pruning/top-k guards.
 //! - [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`]: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
 //! - [`LEVEL_ROLLUP_BUDGET_AND_VALIDATION`]: rollup duplicate/empty `GROUP BY` validation and per-tenant view quotas.
+//! - [`LEVEL_SECOND_NAME_POLICIES`]: matching row-level security policies stored under built-in table second names during reads, recording replicated row-policy read refusals on `datasets`, `generations`, `query_log`, `table_stats`, or materialized views (including for policies on a table's own name; `INSERT`/`UPDATE` row denials stay HTTP 403) as a fixed `InvalidArgument` (HTTP 400) message instead of `PermissionDenied` (HTTP 403), and propagating storage read errors during materialized-view policy resolution.
 //! - [`LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`]: blocking custom-table extra-column predicate pushdown for `SELECT` projection aliases.
 //! - [`LEVEL_SPAN_PATH_TOP_N`]: dotted-path span top-N ordering.
 //! - [`LEVEL_SPAN_POLICY_BEFORE_PREFILTER`]: evaluating span row policies before caller `WHERE` pre-filter conjuncts.
@@ -954,6 +955,20 @@ pub const LEVEL_EXPR_TO_SQL_LIKE_REGEX: u32 = 3;
 /// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 65,536-byte cap so
 /// entries committed by a level-2 leader apply identically on every replica.
 pub const LEVEL_COMPACTION_ID_CAP_512: u32 = 3;
+
+/// First level at which Multi-Raft apply matches row-level security policies stored under a
+/// built-in table's second name (such as `observations` for `spans` or `annotations` for `scores`)
+/// when reading the built-in table or a linked table, records replicated row-policy read refusals
+/// (on `datasets`/`generations` without an explicit `SELECT` grant, on unfiltered `query_log`/
+/// `table_stats`, and on materialized views that omit a policy column, including for policies
+/// written on the table's own name; `INSERT`/`UPDATE` row denials remain HTTP 403) as a
+/// deterministic `InvalidArgument` (HTTP 400) with the fixed text `"a row policy does not allow
+/// this statement to read one of its tables"` instead of `PermissionDenied` (HTTP 403), and
+/// propagates storage read errors (mapping `Codec`/`NotFound` to `Corruption`) encountered while
+/// resolving nested views for snapshot materialized-view policy checks. Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 exact-name
+/// policy lookup and pre-level-3 refusal behavior so committed entries replay identically across
+/// rolling upgrades.
+pub const LEVEL_SECOND_NAME_POLICIES: u32 = 3;
 
 /// First level at which Multi-Raft apply skips `Float64` `NaN` values consistently across
 /// `MIN`/`MAX`/`argMin`/`argMax` (including `*If`, `*State`, `*Merge`, window, spill, and

@@ -628,7 +628,7 @@ impl FactorizedMerkleDag {
                             rdef.role_name
                         )));
                     }
-                    for p in inner.eval_lsm.all_policies()? {
+                    for p in crate::engine::with_own_names(inner.eval_lsm.all_policies()?) {
                         if p.role_name.eq_ignore_ascii_case(rn)
                             && (p.table_name == "spans" || p.table_name == "*")
                         {
