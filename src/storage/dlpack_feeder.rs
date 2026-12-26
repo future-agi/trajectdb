@@ -1736,13 +1736,9 @@ impl ShmRingRegion {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            let fname = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("ring.shm");
             let seq = SHM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_path = parent.join(format!(
-                ".{fname}.{}.{}.tmp",
+                ".ring.{}.{}.tmp",
                 std::process::id(),
                 seq
             ));

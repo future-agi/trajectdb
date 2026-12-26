@@ -192,8 +192,21 @@ impl ThreeNodeCluster {
     }
 
     fn ingest_span_and_verify_all_three(&self, name: &str, seq: u64) {
+        self.ingest_span_with_tenant_and_verify_all_three(name, None, seq);
+    }
+
+    fn ingest_span_with_tenant_and_verify_all_three(
+        &self,
+        name: &str,
+        tenant_id: Option<&str>,
+        seq: u64,
+    ) {
+        let attrs = match tenant_id {
+            Some(t) => format!(r#","attributes":{{"tenant_id":"{t}","project_id":"{t}"}}"#),
+            None => String::new(),
+        };
         let body = format!(
-            r#"{{"spans":[{{"trace_id":"{:032x}","span_id":"{:016x}","name":"{name}","kind":"llm","start_ns":{},"end_ns":{}}}]}}"#,
+            r#"{{"spans":[{{"trace_id":"{:032x}","span_id":"{:016x}","name":"{name}","kind":"llm","start_ns":{},"end_ns":{}{attrs}}}]}}"#,
             u128::from(seq) * 0x0101_0101_0101_0101_u128,
             seq,
             1_700_000_000_000_000_000u64 + seq * 10,
@@ -363,9 +376,50 @@ fn admin_backup_overlong_name_returns_400_without_halting_and_255_char_works() {
         }
     }
 
+    // A path whose parent below the backup root is a regular file must also return 400 without halting.
+    let (st_snap, resp_snap) = cluster.coord_admin("POST", "/api/v1/admin/backup", r#"{"out":"snap-01"}"#);
+    assert_eq!(st_snap, 200, "expected 200 for snap-01 backup, got {st_snap}: {resp_snap}");
+    let snap_deadline = Instant::now() + Duration::from_secs(15);
+    for idx in 0..3 {
+        let manifest = cluster
+            .replica_data_dir(idx)
+            .join("backups")
+            .join("snap-01")
+            .join("BACKUP_MANIFEST.json");
+        while !manifest.is_file() {
+            assert!(
+                Instant::now() < snap_deadline,
+                "snap-01 manifest missing on replica {} at {}",
+                idx + 1,
+                manifest.display()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let (st_file_parent, resp_file_parent) = cluster.coord_admin(
+        "POST",
+        "/api/v1/admin/backup",
+        r#"{"out":"snap-01/BACKUP_MANIFEST.json/x"}"#,
+    );
+    assert_eq!(
+        st_file_parent, 400,
+        "expected 400 for backup path below regular file, got {st_file_parent}: {resp_file_parent}"
+    );
+    assert!(
+        resp_file_parent.contains("the parent of this path is not a directory"),
+        "expected non-directory parent error in body, got: {resp_file_parent}"
+    );
+    assert!(
+        !resp_file_parent.to_ascii_lowercase().contains("i/o error:"),
+        "response must not surface an I/O error prefix: {resp_file_parent}"
+    );
+    cluster.assert_all_readyz_now();
+    cluster.ingest_span_and_verify_all_three("after_file_parent_backup", 3);
+
     cluster.restart_all_three();
     cluster.assert_all_readyz_now();
-    cluster.ingest_span_and_verify_all_three("after_restart_backup", 3);
+    cluster.ingest_span_and_verify_all_three("after_restart_backup", 4);
 }
 
 #[test]
@@ -423,4 +477,77 @@ fn iceberg_export_overlong_name_returns_400_without_halting_and_255_char_works()
     cluster.restart_all_three();
     cluster.assert_all_readyz_now();
     cluster.ingest_span_and_verify_all_three("after_restart_iceberg_export", 3);
+}
+
+#[test]
+fn dlpack_export_overlong_name_returns_400_without_halting_and_255_char_works() {
+    let mut cluster = ThreeNodeCluster::spawn("mr_dlpack_export_long_name");
+    cluster.ingest_span_with_tenant_and_verify_all_three("dlpack_seed", Some("dlpack_tenant"), 2);
+
+    let overlong = "a".repeat(300);
+    let bad_body = format!(
+        r#"{{"ring_path":"{overlong}","tenant_id":"dlpack_tenant","rank":0,"world_size":1,"batch_size":1}}"#
+    );
+    let (st, resp) = cluster.coord_admin("POST", "/api/v1/training/dlpack/export", &bad_body);
+    assert_eq!(
+        st, 400,
+        "expected 400 for 300-char DLPack ring path, got {st}: {resp}"
+    );
+    assert!(
+        resp.contains("file name is too long"),
+        "expected 'file name is too long' in body, got: {resp}"
+    );
+    assert!(
+        !resp.to_ascii_lowercase().contains("i/o error:"),
+        "response must not surface an I/O error prefix: {resp}"
+    );
+
+    cluster.assert_all_readyz_now();
+    cluster.ingest_span_with_tenant_and_verify_all_three(
+        "after_overlong_dlpack",
+        Some("dlpack_tenant"),
+        3,
+    );
+
+    // An exact 255-character ring name still succeeds across all three servers because the
+    // temporary file uses a short fixed prefix rather than embedding the ring name.
+    let valid_255 = "a".repeat(255);
+    let ok_body = format!(
+        r#"{{"ring_path":"{valid_255}","tenant_id":"dlpack_tenant","rank":0,"world_size":1,"batch_size":1}}"#
+    );
+    let (st_ok, resp_ok) = cluster.coord_admin("POST", "/api/v1/training/dlpack/export", &ok_body);
+    assert_eq!(
+        st_ok, 200,
+        "expected 200 for 255-char DLPack ring path, got {st_ok}: {resp_ok}"
+    );
+    let parsed = json::parse(&resp_ok).expect("dlpack export json");
+    assert_eq!(
+        parsed.get("shards_ok").and_then(|v| v.as_u64()),
+        Some(1),
+        "expected shards_ok=1: {resp_ok}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    for idx in 0..3 {
+        let ring_file = cluster
+            .replica_data_dir(idx)
+            .join("dlpack")
+            .join(&valid_255);
+        while !ring_file.is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "dlpack ring file missing on replica {} at {}",
+                idx + 1,
+                ring_file.display()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    cluster.restart_all_three();
+    cluster.assert_all_readyz_now();
+    cluster.ingest_span_with_tenant_and_verify_all_three(
+        "after_restart_dlpack",
+        Some("dlpack_tenant"),
+        4,
+    );
 }

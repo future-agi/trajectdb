@@ -1047,6 +1047,11 @@ pub fn validate_copy_path(path: &Path, allowed_dir: &Path) -> Result<std::path::
             canon_allowed.display()
         )));
     }
+    if canon_parent != canon_allowed && !fs::metadata(&canon_parent)?.is_dir() {
+        return Err(DbError::InvalidArgument(
+            "the parent of this path is not a directory".into(),
+        ));
+    }
     let fname = resolved
         .file_name()
         .ok_or_else(|| DbError::InvalidArgument("COPY path missing filename".into()))?;
@@ -2034,16 +2039,15 @@ mod tests {
             "expected DbError::Io for non-directory allowed_dir, got {io_err:?}"
         );
 
-        #[cfg(unix)]
-        {
-            let file_parent = allowed_dir.join("regular_parent");
-            std::fs::write(&file_parent, b"file").unwrap();
-            let notdir_err = validate_copy_path(Path::new("regular_parent/child"), &allowed_dir)
-                .expect_err("regular file parent must fail with I/O error");
-            assert!(
-                matches!(notdir_err, DbError::Io(_)),
-                "expected DbError::Io for non-directory parent, got {notdir_err:?}"
-            );
+        let file_parent = allowed_dir.join("regular_parent");
+        std::fs::write(&file_parent, b"file").unwrap();
+        let notdir_err = validate_copy_path(Path::new("regular_parent/child"), &allowed_dir)
+            .expect_err("regular file parent must be rejected");
+        match notdir_err {
+            DbError::InvalidArgument(msg) => {
+                assert_eq!(msg, "the parent of this path is not a directory");
+            }
+            other => panic!("expected InvalidArgument for non-directory parent, got {other:?}"),
         }
 
         let _ = std::fs::remove_dir_all(&dir);
