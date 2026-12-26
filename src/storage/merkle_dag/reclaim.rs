@@ -1376,10 +1376,11 @@ impl MerkleDagStore {
     /// erasure never drops records written after it. Durable before returning.
     ///
     /// A chunk already recorded for `owner` appends nothing, so repeated pushes do
-    /// not grow the journal. The kept record was written after the owner's last
-    /// completed erasure (a crash during an erasure is finished by the WAL replay at
-    /// open, before any push), so it protects the chunk until the owner's next
-    /// erasure, as a new record would.
+    /// not grow the journal. Callers release `owner`'s edge records before a failed
+    /// stateless-S3 erasure returns (and a crash during an erasure is finished by
+    /// WAL replay at open, before any push), so a kept record was written after the
+    /// owner's last erasure and protects the chunk until the next one, as a new
+    /// record would.
     pub(crate) fn pin_edge_owned(
         &mut self,
         hashes: impl IntoIterator<Item = Hash256>,

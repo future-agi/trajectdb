@@ -1963,6 +1963,7 @@ struct PendingStatelessPurge {
     record_type: WalRecordType,
     dataset_payloads: Vec<Vec<u8>>,
     wal_payload: Vec<u8>,
+    purge_lsn: u64,
 }
 
 pub(crate) struct DbInner {
@@ -23866,12 +23867,14 @@ impl TrajectDb {
                                 planned_media_keys: Some(&planned_media_keys),
                             },
                         );
-                        self.purge_payloads(
+                        self.purge_payloads_except(
                             db,
                             MerklePurgeTarget::User(uid),
                             ver,
+                            PurgeKeyFilter::All,
                             include_trace_linked,
                             extra_links,
+                            Some(item.purge_lsn),
                         )?;
                         if !branch_overlay_markers.is_empty()
                             && !uid.is_empty()
@@ -24195,11 +24198,18 @@ impl TrajectDb {
                     record_type: WalRecordType::GdprPurgeUser,
                     dataset_payloads: Vec::new(),
                     wal_payload,
+                    purge_lsn,
                 });
             }
             db.columnar.record_tape_user_purge(user_id, purge_lsn)?;
             let remote_removed = if self.is_stateless_s3() {
-                self.begin_user_erasure(&mut db, user_id, wan_feed_on.then_some(&mut wan_targets))?
+                let remote = self.begin_user_erasure(
+                    &mut db,
+                    user_id,
+                    wan_feed_on.then_some(&mut wan_targets),
+                );
+                merkle_purge::erase_edge_owner_chunks(&mut db.merkle, user_id)?;
+                remote?
             } else {
                 0
             };
@@ -24405,11 +24415,18 @@ impl TrajectDb {
                     record_type: WalRecordType::GdprPurgeUser,
                     dataset_payloads: dataset_payloads.clone(),
                     wal_payload,
+                    purge_lsn,
                 });
             }
             db.columnar.record_tape_user_purge(user_id, purge_lsn)?;
             let remote_removed = if self.is_stateless_s3() {
-                self.begin_user_erasure(&mut db, user_id, wan_feed_on.then_some(&mut wan_targets))?
+                let remote = self.begin_user_erasure(
+                    &mut db,
+                    user_id,
+                    wan_feed_on.then_some(&mut wan_targets),
+                );
+                merkle_purge::erase_edge_owner_chunks(&mut db.merkle, user_id)?;
+                remote?
             } else {
                 0
             };
@@ -25795,6 +25812,7 @@ impl TrajectDb {
                 record_type: WalRecordType::GdprPurgeTrace,
                 dataset_payloads: dataset_payloads.clone(),
                 wal_payload,
+                purge_lsn,
             });
         }
         db.columnar.record_tape_trace_purge(*trace_id, purge_lsn)?;
@@ -25845,6 +25863,7 @@ impl TrajectDb {
             ver,
             key_filter,
             include_trace_linked,
+            None,
             None,
         )?;
         let (branch_spans_removed, branch_evals_removed) =
@@ -68616,6 +68635,400 @@ mod tests {
             assert_eq!(db.get_trace_spans(&bob_tid)?.len(), 1);
             drop(db);
             let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    struct ToggleTsegWriteStore {
+        inner: Arc<crate::storage::object_store::InMemoryObjectStore>,
+        refuse_tseg: Arc<AtomicBool>,
+    }
+
+    impl ToggleTsegWriteStore {
+        fn new() -> (Arc<Self>, Arc<AtomicBool>) {
+            let refuse_tseg = Arc::new(AtomicBool::new(false));
+            let store = Arc::new(Self {
+                inner: Arc::new(crate::storage::object_store::InMemoryObjectStore::new()),
+                refuse_tseg: Arc::clone(&refuse_tseg),
+            });
+            (store, refuse_tseg)
+        }
+    }
+
+    impl crate::storage::object_store::ObjectStore for ToggleTsegWriteStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            if self.refuse_tseg.load(Ordering::Acquire) && key.ends_with(".tseg") {
+                return Err(DbError::Storage(format!(
+                    "refused .tseg write for {key}"
+                )));
+            }
+            self.inner.put(key, data)
+        }
+
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            if self.refuse_tseg.load(Ordering::Acquire) && key.ends_with(".tseg") {
+                return Err(DbError::Storage(format!(
+                    "refused .tseg conditional write for {key}"
+                )));
+            }
+            self.inner.put_if_none_match(key, data)
+        }
+
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    fn setup_stateless_edge_chunk_fixture(
+        tag: &str,
+        with_plan: bool,
+    ) -> Result<(
+        PathBuf,
+        TrajectDb,
+        Arc<AtomicBool>,
+        TraceId,
+        TraceId,
+    )> {
+        use crate::robotics::PlanStep;
+        use crate::storage::object_store::ObjectStore;
+        use crate::storage::stateless_ingest::StatelessS3Config;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stateless_edge_chunks_{tag}_{with_plan}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let (store, refuse_tseg) = ToggleTsegWriteStore::new();
+        let store_dyn: Arc<dyn ObjectStore> = store;
+        let db = TrajectDb::open(
+            DbConfig::new(&dir).with_stateless_s3(store_dyn, StatelessS3Config::default()),
+        )?;
+        let alice_tid = TraceId::new_random();
+        let alice_sid = SpanId::new_random();
+        let bob_tid = TraceId::new_random();
+        let bob_sid = SpanId::new_random();
+
+        // Ingest both spans in one call so they share one remote segment and erasing
+        // Alice requires uploading a rewritten `.tseg` for Bob.
+        db.ingest_spans(vec![
+            Span {
+                trace_id: alice_tid,
+                span_id: alice_sid,
+                user_id: "alice".into(),
+                name: "alice-shared-seg".into(),
+                ..Span::default()
+            },
+            Span {
+                trace_id: bob_tid,
+                span_id: bob_sid,
+                user_id: "bob".into(),
+                name: "bob-shared-seg".into(),
+                ..Span::default()
+            },
+        ])?;
+
+        if with_plan {
+            db.put_plan(PlanGraph {
+                plan_id: "plan-alice-edge".into(),
+                trace_id: alice_tid,
+                agent_name: "a".into(),
+                version: 1,
+                goal: "g".into(),
+                steps: vec![PlanStep {
+                    node_id: "n1".into(),
+                    parent_id: None,
+                    description: "d".into(),
+                    status: "DONE".into(),
+                    predicted_outcome: "ok".into(),
+                    actual_outcome: "ok".into(),
+                    prediction_error: 0.0,
+                }],
+                created_ns: now_unix_nanos(),
+            })?;
+        }
+        assert_eq!(
+            db.inner
+                .read()
+                .unwrap()
+                .eval_lsm
+                .has_trace_linked_purge_candidates()?,
+            with_plan
+        );
+        Ok((dir, db, refuse_tseg, alice_tid, bob_tid))
+    }
+
+    fn push_edge_chunk_for_user(
+        db: &TrajectDb,
+        user_id: &str,
+        payload: &[u8],
+    ) -> Result<Hash256> {
+        let mut inner = db.inner.write().unwrap();
+        let hash = inner.merkle.intern_blob(payload)?;
+        let owner = MerkleDagStore::edge_owner_digest(user_id);
+        let push_lsn = inner.wal.last_lsn();
+        inner.merkle.pin_edge_owned([hash], &owner, push_lsn)?;
+        Ok(hash)
+    }
+
+    #[test]
+    fn stateless_s3_failed_erasure_preserves_later_edge_chunks() -> Result<()> {
+        for with_plan in [false, true] {
+            let (dir, db, refuse_tseg, _alice_tid, _bob_tid) =
+                setup_stateless_edge_chunk_fixture("preserve_h2", with_plan)?;
+            let storage_root = db.storage_root.clone();
+
+            let h1 = push_edge_chunk_for_user(&db, "alice", b"alice-edge-h1")?;
+
+            refuse_tseg.store(true, Ordering::Release);
+            assert!(
+                db.delete_user_data("alice").is_err(),
+                "DELETE USER must fail when bucket refuses rewritten .tseg (with_plan={with_plan})"
+            );
+
+            let h2 = push_edge_chunk_for_user(&db, "alice", b"alice-edge-h2")?;
+            assert_eq!(db.read_multimodal_blob(h2)?, b"alice-edge-h2");
+
+            refuse_tseg.store(false, Ordering::Release);
+            db.delete_user_data("bob")?;
+
+            assert_eq!(
+                db.read_multimodal_blob(h2)?,
+                b"alice-edge-h2",
+                "H2 pushed after failed erasure must stay readable (with_plan={with_plan})"
+            );
+            assert!(
+                matches!(db.read_multimodal_blob(h1), Err(DbError::NotFound(_))),
+                "H1 pushed before failed erasure must be gone (with_plan={with_plan})"
+            );
+
+            db.vacuum()?;
+            assert_eq!(
+                db.read_multimodal_blob(h2)?,
+                b"alice-edge-h2",
+                "H2 must survive VACUUM (with_plan={with_plan})"
+            );
+            assert!(
+                matches!(db.read_multimodal_blob(h1), Err(DbError::NotFound(_))),
+                "H1 must stay gone after VACUUM (with_plan={with_plan})"
+            );
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&storage_root);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stateless_s3_failed_erasure_repushing_same_edge_chunk_stays_readable() -> Result<()> {
+        for with_plan in [false, true] {
+            let (dir, db, refuse_tseg, _alice_tid, _bob_tid) =
+                setup_stateless_edge_chunk_fixture("repush_h1", with_plan)?;
+            let storage_root = db.storage_root.clone();
+
+            let h1 = push_edge_chunk_for_user(&db, "alice", b"alice-edge-repush-h1")?;
+
+            refuse_tseg.store(true, Ordering::Release);
+            assert!(db.delete_user_data("alice").is_err());
+
+            let h1_again = push_edge_chunk_for_user(&db, "alice", b"alice-edge-repush-h1")?;
+            assert_eq!(h1_again, h1);
+            assert_eq!(db.read_multimodal_blob(h1)?, b"alice-edge-repush-h1");
+
+            refuse_tseg.store(false, Ordering::Release);
+            db.delete_user_data("bob")?;
+
+            assert_eq!(
+                db.read_multimodal_blob(h1)?,
+                b"alice-edge-repush-h1",
+                "re-pushed H1 must stay readable after pending purge finishes (with_plan={with_plan})"
+            );
+            db.vacuum()?;
+            assert_eq!(
+                db.read_multimodal_blob(h1)?,
+                b"alice-edge-repush-h1",
+                "re-pushed H1 must survive VACUUM (with_plan={with_plan})"
+            );
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&storage_root);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stateless_s3_pending_purge_still_erases_pre_purge_edge_chunks() -> Result<()> {
+        for with_plan in [false, true] {
+            let (dir, db, refuse_tseg, _alice_tid, _bob_tid) =
+                setup_stateless_edge_chunk_fixture("pre_purge_h0", with_plan)?;
+            let storage_root = db.storage_root.clone();
+
+            let _h1 = push_edge_chunk_for_user(&db, "alice", b"alice-edge-h1")?;
+
+            refuse_tseg.store(true, Ordering::Release);
+            assert!(db.delete_user_data("alice").is_err());
+
+            // Pin a stored chunk H0 at `wal_last_lsn() - 1` (pre-purge) and push H2 at
+            // `wal_last_lsn()` (post-purge); finishing the pending erasure must drop H0
+            // while keeping H2.
+            let pre_purge_lsn = db.wal_last_lsn() - 1;
+            let h0 = {
+                let mut inner = db.inner.write().unwrap();
+                let h = inner.merkle.intern_blob(b"alice-edge-h0-pre-purge")?;
+                let owner = MerkleDagStore::edge_owner_digest("alice");
+                inner.merkle.pin_edge_owned([h], &owner, pre_purge_lsn)?;
+                h
+            };
+            let h2 = push_edge_chunk_for_user(&db, "alice", b"alice-edge-h2-post-purge")?;
+
+            refuse_tseg.store(false, Ordering::Release);
+            db.delete_user_data("bob")?;
+
+            assert!(
+                matches!(db.read_multimodal_blob(h0), Err(DbError::NotFound(_))),
+                "pre-purge H0 must be erased when pending purge finishes (with_plan={with_plan})"
+            );
+            assert_eq!(
+                db.read_multimodal_blob(h2)?,
+                b"alice-edge-h2-post-purge",
+                "post-purge H2 must stay readable (with_plan={with_plan})"
+            );
+
+            db.vacuum()?;
+            assert!(matches!(db.read_multimodal_blob(h0), Err(DbError::NotFound(_))));
+            assert_eq!(db.read_multimodal_blob(h2)?, b"alice-edge-h2-post-purge");
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&storage_root);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stateless_s3_edge_owner_journal_failure_still_erases_remote_spans() -> Result<()> {
+        for with_plan in [false, true] {
+            let (dir, db, _refuse_tseg, alice_tid, bob_tid) =
+                setup_stateless_edge_chunk_fixture("journal_dir_err", with_plan)?;
+            let storage_root = db.storage_root.clone();
+
+            let _h1 = push_edge_chunk_for_user(&db, "alice", b"alice-edge-journal-err")?;
+            let edge_refs = storage_root.join("edge_chunk_owners.refs");
+            assert!(edge_refs.is_file());
+            fs::remove_file(&edge_refs)?;
+            fs::create_dir(&edge_refs)?;
+
+            assert!(
+                db.delete_user_data("alice").is_err(),
+                "DELETE USER must fail when edge_chunk_owners.refs cannot be replaced (with_plan={with_plan})"
+            );
+            assert!(
+                db.get_trace_spans(&alice_tid)?.is_empty(),
+                "Alice's remote spans must already be erased before edge-owner journal update fails (with_plan={with_plan})"
+            );
+            assert_eq!(db.get_trace_spans(&bob_tid)?.len(), 1);
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&storage_root);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stateless_s3_failed_erasure_redrive_via_purge_trace_and_delete_alice() -> Result<()> {
+        for with_plan in [false, true] {
+            // Case A: Step 4 as `PURGE TRACE` of Bob's trace preserves H2 and drops H1.
+            {
+                let (dir, db, refuse_tseg, _alice_tid, bob_tid) =
+                    setup_stateless_edge_chunk_fixture("purge_trace_bob", with_plan)?;
+                let storage_root = db.storage_root.clone();
+
+                let h1 = push_edge_chunk_for_user(&db, "alice", b"alice-edge-pt-h1")?;
+
+                refuse_tseg.store(true, Ordering::Release);
+                assert!(db.delete_user_data("alice").is_err());
+
+                let h2 = push_edge_chunk_for_user(&db, "alice", b"alice-edge-pt-h2")?;
+                assert_eq!(db.read_multimodal_blob(h2)?, b"alice-edge-pt-h2");
+
+                refuse_tseg.store(false, Ordering::Release);
+                db.purge_trace(&bob_tid)?;
+
+                assert_eq!(
+                    db.read_multimodal_blob(h2)?,
+                    b"alice-edge-pt-h2",
+                    "H2 must remain readable after PURGE TRACE redrive (with_plan={with_plan})"
+                );
+                assert!(
+                    matches!(db.read_multimodal_blob(h1), Err(DbError::NotFound(_))),
+                    "H1 must be gone after PURGE TRACE redrive (with_plan={with_plan})"
+                );
+                db.vacuum()?;
+                assert_eq!(db.read_multimodal_blob(h2)?, b"alice-edge-pt-h2");
+                assert!(matches!(db.read_multimodal_blob(h1), Err(DbError::NotFound(_))));
+
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+                let _ = fs::remove_dir_all(&storage_root);
+            }
+
+            // Case B: Step 4 as `DELETE USER 'alice'` erases both H1 and H2.
+            {
+                let (dir, db, refuse_tseg, alice_tid, bob_tid) =
+                    setup_stateless_edge_chunk_fixture("retry_alice", with_plan)?;
+                let storage_root = db.storage_root.clone();
+
+                let h1 = push_edge_chunk_for_user(&db, "alice", b"alice-edge-da-h1")?;
+
+                refuse_tseg.store(true, Ordering::Release);
+                assert!(db.delete_user_data("alice").is_err());
+
+                let h2 = push_edge_chunk_for_user(&db, "alice", b"alice-edge-da-h2")?;
+                assert_eq!(db.read_multimodal_blob(h2)?, b"alice-edge-da-h2");
+
+                refuse_tseg.store(false, Ordering::Release);
+                db.delete_user_data("alice")?;
+
+                assert!(
+                    matches!(db.read_multimodal_blob(h1), Err(DbError::NotFound(_))),
+                    "H1 must be gone after retry DELETE USER alice (with_plan={with_plan})"
+                );
+                assert!(
+                    matches!(db.read_multimodal_blob(h2), Err(DbError::NotFound(_))),
+                    "H2 must also be gone after retry DELETE USER alice (with_plan={with_plan})"
+                );
+                assert!(db.get_trace_spans(&alice_tid)?.is_empty());
+                assert_eq!(db.get_trace_spans(&bob_tid)?.len(), 1);
+
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+                let _ = fs::remove_dir_all(&storage_root);
+            }
         }
         Ok(())
     }
