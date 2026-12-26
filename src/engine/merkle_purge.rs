@@ -603,10 +603,16 @@ impl DbInner {
                         }
                     }
                     WalRecordType::GdprPurgeTrace => {
-                        if let Some(purge) = decode_gdpr_wal_payload(&entry.payload)?
-                            && !purge.branch_only
-                        {
-                            p.traces.insert(TraceId::parse_lossless(purge.target).0, entry.lsn);
+                        if let Some(purge) = decode_gdpr_wal_payload(&entry.payload)? {
+                            if purge.trace_linked_media_erase {
+                                return Err(DbError::Corruption(
+                                    "trace-linked media erase marker is invalid on GdprPurgeTrace WAL record"
+                                        .into(),
+                                ));
+                            }
+                            if !purge.branch_only {
+                                p.traces.insert(TraceId::parse_lossless(purge.target).0, entry.lsn);
+                            }
                         }
                     }
                     _ => {}
@@ -738,7 +744,7 @@ impl MerklePurgeTarget<'_> {
         self,
         user: &str,
         trace: TraceId,
-        include_trace_linked: bool,
+        include_trace_linked_media: bool,
         candidate_traces: &HashSet<TraceId>,
         exclusive_traces: &mut LazyExclusiveTraces<'_>,
     ) -> Result<bool> {
@@ -746,7 +752,7 @@ impl MerklePurgeTarget<'_> {
             Self::User(id) => {
                 if !user.is_empty() {
                     Ok(user == id)
-                } else if include_trace_linked {
+                } else if include_trace_linked_media {
                     exclusive_traces.contains(&trace, candidate_traces)
                 } else {
                     Ok(false)
@@ -857,6 +863,7 @@ impl MerklePurgeTarget<'_> {
         recovery: Option<MerkleReplayPositions<'_>>,
         key_filter: PurgeKeyFilter<'_>,
         include_trace_linked: bool,
+        include_trace_linked_media: bool,
         extra_links: Option<MerkleExtraLinks<'_>>,
     ) -> Result<usize> {
         let mut purge = match spans {
@@ -869,7 +876,9 @@ impl MerklePurgeTarget<'_> {
             }
             purge.spans.extend(extra.erased_spans.iter().copied());
         }
-        let planned_media_keys = extra_links.and_then(|e| e.planned_media_keys);
+        let planned_media_keys = include_trace_linked_media
+            .then(|| extra_links.and_then(|e| e.planned_media_keys))
+            .flatten();
         let mut exclusive_traces = LazyExclusiveTraces::new(
             self,
             spans,
@@ -901,7 +910,7 @@ impl MerklePurgeTarget<'_> {
                 self.matches_media(
                     &a.user_id,
                     a.trace_id,
-                    include_trace_linked,
+                    include_trace_linked_media,
                     &purge.traces,
                     &mut exclusive_traces,
                 )?
@@ -931,7 +940,7 @@ impl MerklePurgeTarget<'_> {
                 || self.matches_media(
                     &t.user_id,
                     t.trace_id,
-                    include_trace_linked,
+                    include_trace_linked_media,
                     &purge.traces,
                     &mut exclusive_traces,
                 )?
@@ -1280,6 +1289,7 @@ impl TrajectDb {
         target: MerklePurgeTarget<'_>,
         ver: u64,
         include_trace_linked: bool,
+        include_trace_linked_media: bool,
         extra_links: Option<MerkleExtraLinks<'_>>,
     ) -> Result<usize> {
         self.purge_payloads_except(
@@ -1288,10 +1298,12 @@ impl TrajectDb {
             ver,
             PurgeKeyFilter::All,
             include_trace_linked,
+            include_trace_linked_media,
             extra_links,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn purge_payloads_except(
         &self,
         db: &mut DbInner,
@@ -1299,6 +1311,7 @@ impl TrajectDb {
         ver: u64,
         key_filter: PurgeKeyFilter<'_>,
         include_trace_linked: bool,
+        include_trace_linked_media: bool,
         extra_links: Option<MerkleExtraLinks<'_>>,
     ) -> Result<usize> {
         db.wal.sync()?;
@@ -1315,6 +1328,7 @@ impl TrajectDb {
             None,
             key_filter,
             include_trace_linked,
+            include_trace_linked_media,
             extra_links,
         )?;
         self.dag_node_owners.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?.clear();
@@ -2720,6 +2734,7 @@ mod tests {
                     None,
                     PurgeKeyFilter::All,
                     true,
+                    true,
                     None,
                 )
                 .unwrap();
@@ -2753,6 +2768,7 @@ mod tests {
                     None,
                     PurgeKeyFilter::All,
                     true,
+                    true,
                     None,
                 )
                 .unwrap();
@@ -2765,6 +2781,110 @@ mod tests {
         assert!(!db.media_acl.has_entry(&carol_asset.blob_hash.to_hex()));
         assert!(db.media_acl.has_entry(&shared_asset.blob_hash.to_hex()));
         assert!(db.media_acl.has_entry(&bob_asset.blob_hash.to_hex()));
+
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replay_separates_trace_linked_media_gate_from_lsm_gate() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_merkle_media_level_gate_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let now = now_unix_nanos();
+        let alice_tid = TraceId::new_random();
+        db.ingest_spans(vec![Span {
+            trace_id: alice_tid,
+            span_id: SpanId::new_random(),
+            name: "alice_span".into(),
+            user_id: "alice".into(),
+            start_ns: now,
+            end_ns: now + 100,
+            ..Span::default()
+        }])
+        .unwrap();
+
+        let mk_asset = |id: &str, uid: &str| MediaAsset {
+            asset_id: id.into(),
+            trace_id: alice_tid,
+            span_id: None,
+            user_id: uid.into(),
+            step_index: 0,
+            timestamp_ns: now,
+            modality: crate::MediaModality::Screenshot,
+            mime_type: "image/png".into(),
+            blob_hash: Hash256::ZERO,
+            byte_len: 0,
+            width: Some(1),
+            height: Some(1),
+            duration_ms: None,
+            sample_rate_hz: None,
+            fps: None,
+            codec: String::new(),
+            transcript: String::new(),
+            caption: String::new(),
+            storage_tier: "hot".into(),
+            attributes: BTreeMap::new(),
+        };
+        let unattr_asset = db
+            .put_media_blob_scoped(
+                b"unattributed-trace-linked-image",
+                mk_asset("asset_unattr_l2", ""),
+                &["team_a".into()],
+            )
+            .unwrap();
+        let attr_asset = db
+            .put_media_blob_scoped(
+                b"attributed-alice-image",
+                mk_asset("asset_attr_l2", "alice"),
+                &["team_a".into()],
+            )
+            .unwrap();
+
+        let planned = HashSet::from([
+            format!("10:{}", unattr_asset.lsm_key()),
+            format!("10:{}", attr_asset.lsm_key()),
+        ]);
+        let empty_spans = HashSet::new();
+        {
+            let mut inner = db.inner.write().unwrap();
+            let mem = inner.snapshot_all_memtable();
+            let DbInner {
+                columnar,
+                eval_lsm,
+                merkle,
+                ..
+            } = &mut *inner;
+            MerklePurgeTarget::User("alice")
+                .replay(
+                    Some((columnar, mem.as_slice())),
+                    eval_lsm,
+                    merkle,
+                    &db.media_acl,
+                    now + 50,
+                    None,
+                    PurgeKeyFilter::All,
+                    true,
+                    false,
+                    Some(MerkleExtraLinks {
+                        exclusive_traces: None,
+                        erased_spans: &empty_spans,
+                        planned_media_keys: Some(&planned),
+                    }),
+                )
+                .unwrap();
+        }
+        assert!(
+            db.media_acl.has_entry(&unattr_asset.blob_hash.to_hex()),
+            "include_trace_linked_media=false must keep unattributed media ACL even if planned_media_keys contains it"
+        );
+        assert!(
+            !db.media_acl.has_entry(&attr_asset.blob_hash.to_hex()),
+            "include_trace_linked_media=false must still revoke explicit user_id==alice media ACL"
+        );
 
         drop(db);
         fs::remove_dir_all(dir).unwrap();
