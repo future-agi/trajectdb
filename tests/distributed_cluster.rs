@@ -1555,12 +1555,12 @@ fn rebalance_from_stateless_shards_is_refused() {
             payload.as_bytes(),
         );
         assert_eq!(
-            st, 502,
-            "rebalance (prune_source={prune_source}) must be refused with HTTP 502, got {st}: {body}"
+            st, 400,
+            "rebalance (prune_source={prune_source}) must be refused with HTTP 400, got {st}: {body}"
         );
         assert!(
-            body.contains("--stateless-s3"),
-            "refusal message must mention --stateless-s3: {body}"
+            body.contains("--stateless-s3") && body.contains("shard 0"),
+            "refusal message must mention --stateless-s3 and source shard 0: {body}"
         );
 
         let (st_stat, body_stat) =
@@ -1587,6 +1587,155 @@ fn rebalance_from_stateless_shards_is_refused() {
             sql_count(&srv2.addr),
             1,
             "target shard 2 must keep its pre-existing span (prune_source={prune_source})"
+        );
+    }
+
+    coord.stop();
+    srv0.stop();
+    srv1.stop();
+    srv2.stop();
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn rebalance_from_second_stateless_source_is_refused() {
+    use std::sync::Arc;
+    use trajectdb::cluster::coordinator::{
+        CoordinatorConfig, parse_shard_spec, spawn_coordinator_with_config,
+    };
+    use trajectdb::storage::object_store::InMemoryObjectStore;
+    use trajectdb::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "trajectdb_second_stateless_rebalance_refused_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+    fs::create_dir_all(&base_dir).unwrap();
+
+    // Shard 0 is local; only the second source (shard 1) runs --stateless-s3.
+    let db0 = TrajectDb::open(DbConfig::new(base_dir.join("local-s0"))).expect("open local s0");
+    let mut db1 = TrajectDb::open(DbConfig::new(base_dir.join("stateless-s1"))).expect("open s1");
+    let store1 = Arc::new(InMemoryObjectStore::new());
+    let cfg1 = StatelessS3Config::new("stateless-s1", base_dir.join("stateless-s1_cache"));
+    let eng1 = Arc::new(StatelessS3ServerEngine::new(store1, cfg1, None).expect("s3 engine s1"));
+    db1.attach_stateless_s3(eng1);
+
+    let db2 = TrajectDb::open(DbConfig::new(base_dir.join("local-s2"))).expect("open target s2");
+    // Pre-populate the new shard with 1 span so the test verifies it is never wiped.
+    db2.ingest_spans(vec![Span {
+        trace_id: TraceId([0xdd; 16]),
+        span_id: SpanId([0, 0, 0, 0, 0, 0, 0, 1]),
+        name: "existing-on-target-shard".into(),
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_000_001_000,
+        ..Span::default()
+    }])
+    .expect("ingest existing span on shard 2");
+
+    let srv0 = spawn_server(db0, "127.0.0.1:0", 2).expect("spawn s0");
+    let srv1 = spawn_server(db1, "127.0.0.1:0", 2).expect("spawn s1");
+    let srv2 = spawn_server(db2, "127.0.0.1:0", 2).expect("spawn s2");
+
+    let ring = parse_shard_spec(&format!("0=http://{},1=http://{}", srv0.addr, srv1.addr))
+        .expect("parse ring");
+    let state_dir = base_dir.join("coord_state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let cfg = CoordinatorConfig::new("127.0.0.1:0").with_state_dir(state_dir);
+    let coord = spawn_coordinator_with_config(ring, cfg).expect("spawn coordinator");
+
+    let mut trace_ids = Vec::with_capacity(100);
+    let mut span_items = Vec::with_capacity(100);
+    for i in 0u64..100 {
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&(i + 1).to_be_bytes());
+        bytes[8..16].copy_from_slice(&0x6b6b_0000_0000_0001u64.to_be_bytes());
+        let tid = TraceId(bytes).to_hex();
+        span_items.push(format!(
+            r#"{{"trace_id":"{tid}","span_id":"{:016x}","name":"mix-op-{i}","kind":"INTERNAL","start_ns":{},"end_ns":{}}}"#,
+            i + 1,
+            1_760_000_000_000_000_000i64 + (i as i64) * 1000,
+            1_760_000_000_000_000_500i64 + (i as i64) * 1000,
+        ));
+        trace_ids.push(tid);
+    }
+    for chunk in span_items.chunks(50) {
+        let body = format!("[{}]", chunk.join(","));
+        let (st, resp) = http_req(&coord.addr, "POST", "/api/v1/spans/batch", body.as_bytes());
+        assert!((200..300).contains(&st), "span batch failed {st}: {resp}");
+    }
+    for (i, tid) in trace_ids.iter().take(50).enumerate() {
+        let body = format!(
+            r#"{{"score_id":"mix-sc-{i}","trace_id":"{tid}","name":"quality","value_num":0.9,"source":"HUMAN"}}"#
+        );
+        let (st, resp) = http_req(&coord.addr, "POST", "/api/v1/scores", body.as_bytes());
+        assert!((200..300).contains(&st), "score ingest failed {st}: {resp}");
+    }
+
+    let sql_count = |addr: &str| -> u64 {
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/query",
+            br#"{"query":"SELECT COUNT(*) FROM spans"}"#,
+        );
+        assert_eq!(st, 200, "count query failed {st}: {body}");
+        let v = json::parse(&body).expect("parse count");
+        let rows = v.get("rows").and_then(|r| r.as_array()).expect("rows");
+        let cell = if let Some(arr) = rows[0].as_array() {
+            arr[0].clone()
+        } else if let Some(obj) = rows[0].as_object() {
+            obj.values().next().expect("count col").clone()
+        } else {
+            panic!("unexpected row shape: {:?}", rows[0]);
+        };
+        match cell {
+            JsonValue::Int(n) => n as u64,
+            JsonValue::UInt(n) => n,
+            JsonValue::String(s) => s.parse().unwrap(),
+            other => panic!("unexpected count cell: {other:?}"),
+        }
+    };
+
+    for prune_source in [true, false] {
+        let payload = format!(
+            r#"{{"shard_id":2,"endpoints":["http://{}"],"prune_source":{prune_source}}}"#,
+            srv2.addr
+        );
+        let (st, body) = http_req(
+            &coord.addr,
+            "POST",
+            "/api/v1/cluster/rebalance",
+            payload.as_bytes(),
+        );
+        assert_eq!(
+            st, 400,
+            "rebalance with stateless second source (prune_source={prune_source}) must be refused with HTTP 400, got {st}: {body}"
+        );
+        assert!(
+            body.contains("--stateless-s3") && body.contains("shard 1"),
+            "refusal message must name shard 1 and --stateless-s3: {body}"
+        );
+
+        let (st_stat, body_stat) =
+            http_req(&coord.addr, "GET", "/api/v1/cluster/rebalance/status", &[]);
+        assert_eq!(st_stat, 200);
+        assert!(
+            body_stat.contains(r#""phase":"IDLE""#),
+            "rebalance status must stay IDLE: {body_stat}"
+        );
+        assert_eq!(sql_count(&coord.addr), 100);
+        for tid in &trace_ids {
+            let (st_t, body_t) = http_req(&coord.addr, "GET", &format!("/api/v1/traces/{tid}"), &[]);
+            assert_eq!(
+                st_t, 200,
+                "trace {tid} must remain readable after refusal: {body_t}"
+            );
+        }
+        assert_eq!(
+            sql_count(&srv2.addr),
+            1,
+            "new shard 2 must keep its pre-existing span (prune_source={prune_source})"
         );
     }
 

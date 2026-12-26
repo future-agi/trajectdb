@@ -347,3 +347,131 @@ fn test_tra27_shipped_binary_split_recovers_after_coordinator_kill() {
         out.status.code()
     );
 }
+
+#[test]
+fn automatic_split_refuses_stateless_shards() {
+    use std::sync::Arc;
+    use trajectdb::storage::object_store::InMemoryObjectStore;
+    use trajectdb::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
+
+    let open_stateless = |dir: &Path, label: &str| -> TrajectDb {
+        let mut db = TrajectDb::open(DbConfig::new(dir.join(label))).expect("open db");
+        let store = Arc::new(InMemoryObjectStore::new());
+        let cfg = StatelessS3Config::new(label, dir.join(format!("{label}_cache")));
+        let eng = Arc::new(StatelessS3ServerEngine::new(store, cfg, None).expect("s3 engine"));
+        db.attach_stateless_s3(eng);
+        db
+    };
+
+    let run_scenario =
+        |tag: &str, stateless_source: bool, stateless_spare: bool, expected_shard: u32| {
+            let tmp = temp_dir(tag);
+            let db0 = if stateless_source {
+                open_stateless(&tmp.0, "src0_stateless")
+            } else {
+                TrajectDb::open(DbConfig::new(tmp.0.join("src0_local"))).expect("open src0")
+            };
+            let db1 = TrajectDb::open(DbConfig::new(tmp.0.join("src1_local"))).expect("open src1");
+            let db2 = if stateless_spare {
+                open_stateless(&tmp.0, "spare_stateless")
+            } else {
+                TrajectDb::open(DbConfig::new(tmp.0.join("spare_local"))).expect("open spare")
+            };
+
+            let srv0 = spawn_server(db0, "127.0.0.1:0", 2).expect("spawn src0");
+            let srv1 = spawn_server(db1, "127.0.0.1:0", 2).expect("spawn src1");
+            let srv2 = spawn_server(db2, "127.0.0.1:0", 2).expect("spawn spare");
+
+            let seed = parse_shard_spec(&format!("0=http://{},1=http://{}", srv0.addr, srv1.addr))
+                .expect("seed ring");
+            let spare = format!("http://{}", srv2.addr);
+            let state = tmp.0.join("coord_state");
+            // Set a low max_spans limit so background skew evaluation runs immediately and would
+            // pause/split if the stateless check did not refuse before pausing traffic.
+            let (cfg, ring) = configured(&state, &seed, &spare, Some(5));
+            let coord = spawn_coordinator_with_config(ring, cfg).expect("spawn coordinator");
+
+            let mut trace_ids = Vec::with_capacity(40);
+            let mut items = Vec::with_capacity(40);
+            for i in 0u64..40 {
+                let tid = TraceId::new_random().to_hex();
+                let sid = SpanId::new_random().to_hex();
+                items.push(format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"as-stateless-{i}","start_ns":{},"end_ns":{}}}"#,
+                    1_785_000_000_000_000_000u64 + i,
+                    1_785_000_000_000_000_100u64 + i,
+                ));
+                trace_ids.push(tid);
+            }
+            let batch_body = format!(r#"{{"spans":[{}]}}"#, items.join(","));
+            let (ingest_st, ingest_resp) =
+                http(&coord.addr, "POST", "/api/v1/spans/batch", &batch_body);
+            assert!(
+                (200..300).contains(&ingest_st),
+                "{tag}: batch ingest failed {ingest_st}: {ingest_resp}"
+            );
+
+            // Wait across multiple background probe intervals (200 ms each) and confirm the worker
+            // neither pauses traffic nor executes a split.
+            for _ in 0..4 {
+                thread::sleep(Duration::from_millis(150));
+                assert_eq!(
+                    coordinator_count(&coord.addr),
+                    Some(40),
+                    "{tag}: reads must stay served without pausing for a refused split"
+                );
+                assert_eq!(
+                    topology_shards(&coord.addr),
+                    2,
+                    "{tag}: topology must not expand"
+                );
+            }
+
+            let manual_body = format!(
+                r#"{{"shard_id":2,"endpoints":["{spare}"],"prune_source":true}}"#
+            );
+            let (st, body) = http(&coord.addr, "POST", "/api/v1/cluster/rebalance", &manual_body);
+            assert_eq!(
+                st, 400,
+                "{tag}: manual split must be refused with HTTP 400, got {st}: {body}"
+            );
+            assert!(
+                body.contains("--stateless-s3")
+                    && body.contains(&format!("shard {expected_shard}")),
+                "{tag}: refusal must mention --stateless-s3 and shard {expected_shard}: {body}"
+            );
+
+            let status = get_json(&coord.addr, "/api/v1/cluster/rebalance/status");
+            assert_eq!(
+                status.get("phase").and_then(|p| p.as_str()),
+                Some("IDLE"),
+                "{tag}: split status must remain IDLE: {status:?}"
+            );
+            assert_eq!(
+                topology_shards(&coord.addr),
+                2,
+                "{tag}: ring must stay at 2 shards"
+            );
+            assert_eq!(
+                coordinator_count(&coord.addr),
+                Some(40),
+                "{tag}: span count intact"
+            );
+            for tid in &trace_ids {
+                let (t_st, t_body) =
+                    http(&coord.addr, "GET", &format!("/api/v1/traces/{tid}"), "");
+                assert_eq!(
+                    t_st, 200,
+                    "{tag}: trace {tid} must remain readable: {t_body}"
+                );
+            }
+
+            coord.stop();
+            srv0.stop();
+            srv1.stop();
+            srv2.stop();
+        };
+
+    run_scenario("stateless_source", true, false, 0);
+    run_scenario("stateless_spare", false, true, 2);
+}
