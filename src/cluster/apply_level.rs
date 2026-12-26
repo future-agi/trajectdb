@@ -55,6 +55,7 @@
 //! - [`LEVEL_MINMAX_SKIP_NAN`]: skipping `Float64` `NaN` in `MIN`/`MAX`/`argMin`/`argMax` accumulators.
 //! - [`LEVEL_MV_FILTER_OPERAND_CHECKS`]: incremental materialized view `WHERE` and aggregate `-If` filter operand checks during apply.
 //! - [`LEVEL_MV_MAP_CUSTOM_ROW_ACCESS`]: custom-row `Map` column subscript access and case-insensitive custom-row field lookup in incremental materialized views.
+//! - [`LEVEL_OIDC_ROLE_IN_ENTRY`]: carrying referenced OIDC-scoped role and optional row-policy values in the Multi-Raft log envelope so replicas ensure missing OIDC pairs exist before applying the entry (skipping re-creation when resuming a checkpointed migration from `migration_entry.state`).
 //! - [`LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ`]: treating omitted or `null` `ee_pose` and `control_hz` on robotics `SensorFrame` payloads as absent with 7-element validation and `"optional_pose_hz": true` storage tagging.
 //! - [`LEVEL_OTLP_OPENLLMETRY_CACHE_ALIASES`]: recognizing OpenLLMetry underscore prompt-cache token aliases (`gen_ai.usage.cache_read_input_tokens` and `gen_ai.usage.cache_creation_input_tokens`) in OTLP span decoding and automatic span cost estimation.
 //! - [`LEVEL_POSITION_NEEDLE_DEPTH`]: counting nested `POSITION(<needle> IN <haystack>)` needle expressions toward the parser recursion depth limit (the outermost needle still adds zero depth).
@@ -918,6 +919,13 @@ pub const LEVEL_MIGRATION_STATEMENT_ERRORS: u32 = APPLY_LEVEL_MIN;
 /// `empty`/`notEmpty`. Below this level (levels 1 and 2), replicated apply keeps the v1.13.2
 /// materialized-view evaluator behaviour.
 pub const LEVEL_MV_MAP_CUSTOM_ROW_ACCESS: u32 = 3;
+
+/// First level at which a Multi-Raft leader stamps referenced OIDC-scoped role and optional
+/// row-policy values into the log envelope and replicas ensure those pairs exist before applying
+/// the entry (skipping re-creation while resuming a checkpointed migration from
+/// `migration_entry.state`). Below this level (levels 1 and 2), no envelope key is written and
+/// apply keeps `v1.13.2` behavior.
+pub const LEVEL_OIDC_ROLE_IN_ENTRY: u32 = 3;
 
 /// First level at which Multi-Raft apply runs incremental materialized view `WHERE` and aggregate
 /// `-If` filter operand evaluation checks during apply (leaders validate pre-proposal at every

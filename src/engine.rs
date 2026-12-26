@@ -3057,11 +3057,42 @@ impl Drop for ThreadRoleRestoreGuard {
     }
 }
 
+/// Five defining values for an OIDC-scoped role and its optional row-level security policy,
+/// carried in Multi-Raft log envelopes from [`crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY`]
+/// onward and shared by both sign-in and replicated apply through [`TrajectDb::store_oidc_pair`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OidcRoleValues {
+    pub role_name: String,
+    pub can_write: bool,
+    pub policy: Option<OidcPolicyValues>,
+}
+
+/// Optional row-level security policy values paired with an [`OidcRoleValues`] entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OidcPolicyValues {
+    pub policy_name: String,
+    pub filter_column: String,
+    pub filter_value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OidcStoreMode {
+    /// Sign-in path (`resolve_oidc_principal`): replaces an existing superuser/admin role, matches
+    /// policy `filter_column` trimmed and case-insensitively, and keeps wall-clock timestamps for
+    /// the role so a newer `DROP ROLE` delete mark still supersedes sign-in.
+    SignIn,
+    /// Multi-Raft apply path: never changes an existing role, matches policy `filter_column`
+    /// exactly (case- and whitespace-sensitive), and advances role version past any earlier delete
+    /// mark so a log entry ordered after `DROP ROLE` deterministically restores a missing role.
+    ReplicatedApply,
+}
+
 /// Role and tenant metadata shared by the name and key indexes. Cached
 /// lookups take the independent cache read lock.
 #[derive(Debug, Clone)]
 struct CachedRoleInfo {
     role_name: String,
+    origin: RoleOrigin,
     is_superuser: bool,
     can_write: bool,
     can_admin: bool,
@@ -3089,13 +3120,19 @@ const SCORE_WRITE_ALIASES: &[&str] = &[
 ];
 
 impl CachedRoleInfo {
-    fn from_role(role: &GrantedRole, policies: Vec<RlsPolicy>, has_policies: bool) -> Self {
+    fn from_role(
+        role: &GrantedRole,
+        origin: RoleOrigin,
+        policies: Vec<RlsPolicy>,
+        has_policies: bool,
+    ) -> Self {
         role.warn_if_legacy_writer();
         let admin = role.is_superuser || role.can_admin;
         let (tenant_scopes, unscoped_single_tenant) =
             derive_role_tenant_scopes(&role.role_name, admin, &policies, has_policies);
         Self {
             role_name: role.role_name.clone(),
+            origin,
             is_superuser: role.is_superuser,
             can_write: role.has_any_write(),
             can_admin: role.can_admin,
@@ -3176,7 +3213,7 @@ mod wan_erasure_race_tests;
 impl AuthLookupCache {
     fn build(
         static_api_keys: &[String],
-        roles: &[GrantedRole],
+        roles: &[(GrantedRole, RoleOrigin)],
         policies: &[RlsPolicy],
         oidc_configured: bool,
         auth_required: bool,
@@ -3196,10 +3233,10 @@ impl AuthLookupCache {
         let mut key_to_role = HashMap::with_capacity(roles.len());
         let mut roles_by_name = HashMap::with_capacity(roles.len());
 
-        for r in roles {
+        for (r, origin) in roles {
             let name = r.role_name.to_ascii_lowercase();
             let own = policies_by_role.remove(&name).unwrap_or_default();
-            let info = CachedRoleInfo::from_role(r, own, !policies.is_empty());
+            let info = CachedRoleInfo::from_role(r, *origin, own, !policies.is_empty());
             if let Some(hash) = info.api_key_hash {
                 key_to_role.insert(hash, info.clone());
             }
@@ -3263,13 +3300,13 @@ impl AuthLookupCache {
         own.push(policy);
         self.policy_names.insert(policy_name);
         self.roles_by_name
-            .insert(name, CachedRoleInfo::from_role(role, own, true));
+            .insert(name, CachedRoleInfo::from_role(role, RoleOrigin::OidcScoped, own, true));
         true
     }
 
     /// Incrementally update a single role's cached policy list when a policy is created,
     /// avoiding an O(roles + policies) full auth cache rebuild on SQL `CREATE POLICY`.
-    fn upsert_policy_incremental(&mut self, policy: &RlsPolicy, role_def: Option<&GrantedRole>, role_policies: Vec<RlsPolicy>) -> bool {
+    fn upsert_policy_incremental(&mut self, policy: &RlsPolicy, role_def: Option<&(GrantedRole, RoleOrigin)>, role_policies: Vec<RlsPolicy>) -> bool {
         if !self.valid {
             return false;
         }
@@ -3293,8 +3330,8 @@ impl AuthLookupCache {
                 }
             }
         }
-        if let Some(r) = role_def {
-            let info = CachedRoleInfo::from_role(r, role_policies, true);
+        if let Some((r, origin)) = role_def {
+            let info = CachedRoleInfo::from_role(r, *origin, role_policies, true);
             if let Some(hash) = info.api_key_hash {
                 self.key_to_role.insert(hash, info.clone());
             }
@@ -9402,7 +9439,7 @@ impl TrajectDb {
         if storage_root.join("cli_auth_latched").exists() {
             config.auth_required = true;
         }
-        let initial_auth_cache = match (eval_lsm.all_roles(), eval_lsm.all_policies()) {
+        let initial_auth_cache = match (eval_lsm.all_roles_with_origin(), eval_lsm.all_policies()) {
             (Ok(roles), Ok(policies)) => AuthLookupCache::build(
                 &config.api_keys,
                 &roles,
@@ -26396,7 +26433,7 @@ impl TrajectDb {
     /// Rebuild `self.auth_cache` atomically while already holding `self.inner` (read or write),
     /// respecting strict lock ordering (`self.inner` -> `self.auth_cache`) so deadlocks are impossible!
     fn rebuild_auth_cache_locked(&self, db: &DbInner) {
-        let fresh = match (db.all_roles_effective(), db.all_policies_effective()) {
+        let fresh = match (db.all_roles_with_origin_effective(), db.all_policies_effective()) {
             (Ok(roles), Ok(policies)) => AuthLookupCache::build(
                 &db.config.api_keys,
                 &roles,
@@ -26498,7 +26535,7 @@ impl TrajectDb {
                 return Ok(f(&guard));
             }
         }
-        let roles = db.all_roles_effective()?;
+        let roles = db.all_roles_with_origin_effective()?;
         let policies = db.all_policies_effective()?;
         let fresh = AuthLookupCache::build(
             &db.config.api_keys,
@@ -27070,14 +27107,25 @@ impl TrajectDb {
         &self,
         supplied: Option<&str>,
     ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
-        let mut result = (|| -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
+        self.authenticate_http_bearer_with_oidc(supplied)
+            .map(|(principal, _)| principal)
+    }
+
+    /// Same as [`Self::authenticate_http_bearer`], also returning the caller's OIDC role/policy
+    /// values captured from the same auth-cache read that ended OIDC sign-in (when applicable).
+    pub(crate) fn authenticate_http_bearer_with_oidc(
+        &self,
+        supplied: Option<&str>,
+    ) -> std::result::Result<(AuthenticatedPrincipal, Option<OidcRoleValues>), HttpAuthFailure> {
+        let (mut result, oidc_values) = (|| -> std::result::Result<(AuthenticatedPrincipal, Option<OidcRoleValues>), HttpAuthFailure> {
             if let Some(tok) = supplied
                 && self.oidc.is_configured()
                 && OidcVerifier::looks_like_jwt(tok)
             {
                 match self.oidc.verify_jwt_for_auth(tok) {
                     Ok(claims) => {
-                        let principal = self.resolve_oidc_principal(&claims)?;
+                        let (principal, oidc_values) =
+                            self.resolve_oidc_principal_with_values(&claims)?;
                         let _ = self.audit_logger.log_event(
                             &principal.actor,
                             principal.resolved_role.as_deref().unwrap_or("admin"),
@@ -27086,7 +27134,7 @@ impl TrajectDb {
                             format!("alg={},iss={}", claims.alg, claims.iss),
                             "allow",
                         );
-                        return Ok(principal);
+                        return Ok((principal, oidc_values));
                     }
                     Err(err) => {
                         let invalid_scope = matches!(err, JwtVerificationError::InvalidTenant(_));
@@ -27163,18 +27211,21 @@ impl TrajectDb {
                 .map_err(|e| HttpAuthFailure::Unavailable(format!("auth store unavailable: {e}")))?;
 
             match decision {
-                CacheAuthDecision::MatchedRole(principal) => Ok(principal),
-                CacheAuthDecision::MatchedStaticAdmin => Ok(AuthenticatedPrincipal {
-                    actor: "admin".into(),
-                    resolved_role: None,
-                    is_admin: true,
-                    is_superuser: true,
-                    can_write: !self.read_only,
-                    tenant_scopes: vec!["scope:admin".into()],
-                    unscoped_single_tenant: false,
-                    auth_method: "api_key",
-                    forwarding_credential: None,
-                }),
+                CacheAuthDecision::MatchedRole(principal) => Ok((principal, None)),
+                CacheAuthDecision::MatchedStaticAdmin => Ok((
+                    AuthenticatedPrincipal {
+                        actor: "admin".into(),
+                        resolved_role: None,
+                        is_admin: true,
+                        is_superuser: true,
+                        can_write: !self.read_only,
+                        tenant_scopes: vec!["scope:admin".into()],
+                        unscoped_single_tenant: false,
+                        auth_method: "api_key",
+                        forwarding_credential: None,
+                    },
+                    None,
+                )),
                 CacheAuthDecision::Denied { actor, reason } => {
                     let _ = self.audit_logger.log_event(
                         actor,
@@ -27188,23 +27239,26 @@ impl TrajectDb {
                         "unauthorized: valid API key or OIDC JWT required".into(),
                     ))
                 }
-                CacheAuthDecision::OpenAnonymous => Ok(AuthenticatedPrincipal {
-                    actor: "anonymous".into(),
-                    resolved_role: None,
-                    is_admin: true,
-                    is_superuser: true,
-                    can_write: !self.read_only,
-                    tenant_scopes: vec!["*".into()],
-                    unscoped_single_tenant: true,
-                    auth_method: "anonymous",
-                    forwarding_credential: None,
-                }),
+                CacheAuthDecision::OpenAnonymous => Ok((
+                    AuthenticatedPrincipal {
+                        actor: "anonymous".into(),
+                        resolved_role: None,
+                        is_admin: true,
+                        is_superuser: true,
+                        can_write: !self.read_only,
+                        tenant_scopes: vec!["*".into()],
+                        unscoped_single_tenant: true,
+                        auth_method: "anonymous",
+                        forwarding_credential: None,
+                    },
+                    None,
+                )),
             }
         })()?;
         if self.read_only {
             result.can_write = false;
         }
-        Ok(result)
+        Ok((result, oidc_values))
     }
 
     /// Lightweight, strictly read-only bearer check for non-blocking pre-auth accept gates
@@ -27247,23 +27301,365 @@ impl TrajectDb {
         .unwrap_or(false)
     }
 
+    /// Shared helper building and storing an OIDC role and optional row-level security policy
+    /// from the five defining values (`OidcRoleValues`), used by BOTH OIDC sign-in and Multi-Raft
+    /// level-3 apply.
+    ///
+    /// - Writes only what is missing and, during apply (`OidcStoreMode::ReplicatedApply`), NEVER
+    ///   modifies a role that already exists.
+    /// - Compares `filter_column` exactly (case- and whitespace-sensitive) during apply, while
+    ///   sign-in keeps trimmed case-insensitive matching.
+    /// - Returns `(role.can_write, captured_values)` from the exact auth-cache read that verified
+    ///   or completed provisioning (for sign-in, this provides the caller's five values with zero
+    ///   extra cache reads).
+    pub(crate) fn store_oidc_pair(
+        &self,
+        values: &OidcRoleValues,
+        mode: OidcStoreMode,
+    ) -> Result<Option<(bool, OidcRoleValues)>> {
+        let role_low = values.role_name.to_ascii_lowercase();
+        let col_norm_opt = values
+            .policy
+            .as_ref()
+            .map(|p| p.filter_column.trim().to_ascii_lowercase());
+
+        let policy_matches = |p: &RlsPolicy, pol: &OidcPolicyValues| -> bool {
+            if p.table_name != "*" || p.filter_value != pol.filter_value {
+                return false;
+            }
+            match mode {
+                OidcStoreMode::SignIn => {
+                    let col_norm = col_norm_opt.as_deref().unwrap_or("");
+                    p.filter_column.trim().eq_ignore_ascii_case(col_norm)
+                }
+                OidcStoreMode::ReplicatedApply => p.filter_column == pol.filter_column,
+            }
+        };
+
+        let find_matching_policy = |policies: &[RlsPolicy], pol: &OidcPolicyValues| -> Option<OidcPolicyValues> {
+            let matched = policies
+                .iter()
+                .find(|p| policy_matches(p, pol) && p.policy_name.eq_ignore_ascii_case(&pol.policy_name))
+                .or_else(|| policies.iter().find(|p| policy_matches(p, pol)))?;
+            Some(OidcPolicyValues {
+                policy_name: matched.policy_name.clone(),
+                filter_column: matched.filter_column.clone(),
+                filter_value: matched.filter_value.clone(),
+            })
+        };
+
+        let has_matching_policy = |policies: &[RlsPolicy], pol: &OidcPolicyValues| -> bool {
+            policies.iter().any(|p| policy_matches(p, pol))
+        };
+
+        let provisioned = |cache: &AuthLookupCache| -> Option<(bool, OidcRoleValues)> {
+            let role = cache.roles_by_name.get(&role_low)?;
+            if mode == OidcStoreMode::SignIn && (role.is_superuser || role.can_admin) {
+                return None;
+            }
+            let matched_policy = match values.policy.as_ref() {
+                Some(pol) => Some(find_matching_policy(&role.rls_policies, pol)?),
+                None => None,
+            };
+            Some((
+                role.can_write,
+                OidcRoleValues {
+                    role_name: role.role_name.clone(),
+                    can_write: role.grants.definition.can_write,
+                    policy: matched_policy,
+                },
+            ))
+        };
+
+        let mut outcome = self.with_auth_cache(provisioned)?;
+        while outcome.is_none() {
+            let mut db = self
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let (need_role, need_policy) = {
+                // Another first use can have committed while we waited.
+                // Never call with_auth_cache while holding inner.write().
+                let cache = self
+                    .auth_cache
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if !cache.valid {
+                    drop(cache);
+                    drop(db);
+                    outcome = self.with_auth_cache(provisioned)?;
+                    continue;
+                }
+                if let Some(found) = provisioned(&cache) {
+                    outcome = Some(found);
+                    break;
+                }
+                match cache.roles_by_name.get(&role_low) {
+                    Some(existing) => (
+                        mode == OidcStoreMode::SignIn && (existing.is_superuser || existing.can_admin),
+                        values
+                            .policy
+                            .as_ref()
+                            .is_some_and(|pol| !has_matching_policy(&existing.rls_policies, pol)),
+                    ),
+                    None => (
+                        true,
+                        values.policy.as_ref().is_some_and(|pol| {
+                            !cache
+                                .pending_policies
+                                .get(&role_low)
+                                .is_some_and(|ps| has_matching_policy(ps, pol))
+                        }),
+                    ),
+                }
+            };
+
+            let role_opt = if need_role {
+                let created_ns = match mode {
+                    OidcStoreMode::SignIn => now_unix_nanos(),
+                    OidcStoreMode::ReplicatedApply => {
+                        let stored_ver = db.eval_lsm.role_exact_revision_ns(&role_low)?;
+                        let eph_ver = db.ephemeral_roles.get(&role_low).map(|(r, _)| r.created_ns);
+                        let prev_ver = match (stored_ver, eph_ver) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
+                        match prev_ver {
+                            Some(v) => now_unix_nanos().max(v.saturating_add(1)),
+                            None => now_unix_nanos(),
+                        }
+                    }
+                };
+                Some(GrantedRole::from(RoleDef {
+                    role_name: values.role_name.clone(),
+                    is_superuser: false,
+                    can_write: values.can_write,
+                    can_admin: false,
+                    allowed_tables: HashSet::from(["*".to_string()]),
+                    api_key: None,
+                    created_ns,
+                }))
+            } else {
+                None
+            };
+
+            let policy_opt = if let Some(pol) = values.policy.as_ref().filter(|_| need_policy) {
+                let pol_low = pol.policy_name.to_ascii_lowercase();
+                let stored_ver = db.eval_lsm.policy_exact_revision_ns(&pol_low)?;
+                let eph_ver = db.ephemeral_policies.get(&pol_low).map(|p| p.created_ns);
+                let prev_ver = match (stored_ver, eph_ver) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let created_ns = match prev_ver {
+                    Some(v) => now_unix_nanos().max(v.saturating_add(1)),
+                    None => now_unix_nanos(),
+                };
+                Some(RlsPolicy {
+                    policy_name: pol.policy_name.clone(),
+                    table_name: "*".into(),
+                    role_name: values.role_name.clone(),
+                    filter_column: pol.filter_column.clone(),
+                    filter_value: pol.filter_value.clone(),
+                    created_ns,
+                })
+            } else {
+                None
+            };
+
+            let effective: Result<bool> = if self.read_only {
+                (|| -> Result<bool> {
+                    let role_superseded = if mode == OidcStoreMode::SignIn
+                        && let Some(ref role) = role_opt
+                    {
+                        db.eval_lsm
+                            .role_exact_revision_ns(&role_low)?
+                            .is_some_and(|v| v > role.created_ns)
+                    } else {
+                        false
+                    };
+                    if role_superseded {
+                        Ok(false)
+                    } else {
+                        if let Some(ref role) = role_opt {
+                            db.ephemeral_revoked_roles.remove(&role_low);
+                            db.ephemeral_roles.insert(
+                                role_low.clone(),
+                                (role.clone(), RoleOrigin::OidcScoped),
+                            );
+                        }
+                        if let Some(ref policy) = policy_opt {
+                            db.ephemeral_policies
+                                .insert(policy.policy_name.to_ascii_lowercase(), policy.clone());
+                        }
+                        Ok(role_opt.is_some() && policy_opt.is_some())
+                    }
+                })()
+            } else {
+                (|| -> Result<bool> {
+                    if let Some(ref role) = role_opt {
+                        if mode == OidcStoreMode::SignIn
+                            && db
+                                .eval_lsm
+                                .role_exact_revision_ns(&role_low)?
+                                .is_some_and(|v| v > role.created_ns)
+                        {
+                            return Ok(false);
+                        }
+                        db.wal.append(
+                            WalRecordType::RolePut,
+                            &role.encode_bin_with_origin(RoleOrigin::OidcScoped),
+                        )?;
+                        db.eval_lsm
+                            .put_role_with_origin(role, RoleOrigin::OidcScoped)?;
+                        if !db.eval_lsm.role_is_current(role)? {
+                            db.data_generation.fetch_add(1, Ordering::Relaxed);
+                            return Ok(false);
+                        }
+                    }
+                    if let Some(ref policy) = policy_opt {
+                        db.wal
+                            .append(WalRecordType::PolicyPut, &policy.encode_bin())?;
+                        db.eval_lsm.put_policy(policy)?;
+                    }
+                    db.data_generation.fetch_add(1, Ordering::Relaxed);
+                    match (&role_opt, &policy_opt) {
+                        (Some(role), Some(policy)) => {
+                            Ok(!db.ephemeral_revoked_roles.contains(&role_low)
+                                && db.eval_lsm.scoped_pair_is_current(role, policy)?)
+                        }
+                        _ => Ok(false),
+                    }
+                })()
+            };
+
+            // Reserve publication order before releasing the database. Cache
+            // growth and any one-time scope transition run outside its lock.
+            let mut cache = self
+                .auth_cache
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            drop(db);
+            match effective {
+                Err(e) => {
+                    cache.valid = false;
+                    return Err(e);
+                }
+                Ok(true) => {
+                    if let (Some(role), Some(policy)) = (&role_opt, policy_opt)
+                        && cache.insert_scoped_pair(role, policy)
+                    {
+                        outcome = provisioned(&cache);
+                    } else {
+                        cache.valid = false;
+                        drop(cache);
+                        outcome = self.with_auth_cache(provisioned)?;
+                    }
+                }
+                Ok(false) => {
+                    cache.valid = false;
+                    drop(cache);
+                    outcome = self.with_auth_cache(provisioned)?;
+                }
+            }
+            break;
+        }
+        Ok(outcome)
+    }
+
+    /// Ensure the OIDC role and optional row-level security policy carried by a level-3 Multi-Raft
+    /// log entry exist locally before the entry applies.
+    pub(crate) fn store_oidc_pair_for_apply(&self, values: &OidcRoleValues) -> Result<()> {
+        let _ = self.store_oidc_pair(values, OidcStoreMode::ReplicatedApply)?;
+        Ok(())
+    }
+
+    /// Return the five OIDC envelope values for `role_name` ONLY when `role_name` is stored with
+    /// [`RoleOrigin::OidcScoped`]. When no `*` policy is stored for the role, carries the role
+    /// alone (`policy: None`).
+    pub(crate) fn oidc_role_values_if_oidc_scoped(
+        &self,
+        role_name: &str,
+    ) -> Result<Option<OidcRoleValues>> {
+        let low = role_name.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return Ok(None);
+        }
+        self.with_auth_cache(|cache| {
+            let info = cache.roles_by_name.get(&low)?;
+            if info.origin != RoleOrigin::OidcScoped {
+                return None;
+            }
+            let expected_policy = info
+                .role_name
+                .to_ascii_lowercase()
+                .strip_prefix("oidc_")
+                .and_then(|rest| rest.rsplit_once('_'))
+                .filter(|(ident, short)| {
+                    !ident.is_empty()
+                        && short.len() == 12
+                        && short.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .map(|(_, short)| format!("oidc_rls_{short}"));
+            let policy = expected_policy
+                .as_deref()
+                .and_then(|exp| {
+                    info.rls_policies
+                        .iter()
+                        .find(|p| p.table_name == "*" && p.policy_name.eq_ignore_ascii_case(exp))
+                })
+                .or_else(|| info.rls_policies.iter().find(|p| p.table_name == "*"))
+                .map(|p| OidcPolicyValues {
+                    policy_name: p.policy_name.clone(),
+                    filter_column: p.filter_column.clone(),
+                    filter_value: p.filter_value.clone(),
+                });
+            Some(OidcRoleValues {
+                role_name: info.role_name.clone(),
+                can_write: info.grants.definition.can_write,
+                policy,
+            })
+        })
+    }
+
+    /// Check whether `role_name` is stored in the durable RBAC role table (`eval_lsm`), matching
+    /// [`Self::grant_role_table_as_actor`] and [`Self::revoke_role_privileges_as_actor`].
+    pub(crate) fn role_stored_for_grant(&self, role_name: &str) -> Result<bool> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.eval_lsm.get_role_with_origin(role_name)?.is_some())
+    }
+
     fn resolve_oidc_principal(
         &self,
         claims: &VerifiedJwtClaims,
     ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
+        self.resolve_oidc_principal_with_values(claims)
+            .map(|(principal, _)| principal)
+    }
+
+    fn resolve_oidc_principal_with_values(
+        &self,
+        claims: &VerifiedJwtClaims,
+    ) -> std::result::Result<(AuthenticatedPrincipal, Option<OidcRoleValues>), HttpAuthFailure> {
         // Admin JWT with no tenant restriction -> full admin access (still read-only on replicas!)
         if claims.is_admin && claims.tenant_id.is_none() {
-            return Ok(AuthenticatedPrincipal {
-                actor: claims.sub.clone(),
-                resolved_role: None,
-                is_admin: true,
-                is_superuser: true,
-                can_write: !self.read_only,
-                tenant_scopes: vec!["scope:admin".into()],
-                unscoped_single_tenant: false,
-                auth_method: "oidc_jwt",
-                forwarding_credential: None,
-            });
+            return Ok((
+                AuthenticatedPrincipal {
+                    actor: claims.sub.clone(),
+                    resolved_role: None,
+                    is_admin: true,
+                    is_superuser: true,
+                    can_write: !self.read_only,
+                    tenant_scopes: vec!["scope:admin".into()],
+                    unscoped_single_tenant: false,
+                    auth_method: "oidc_jwt",
+                    forwarding_credential: None,
+                },
+                None,
+            ));
         }
 
         // Tenant-scoped JWT -> bind deterministically to a least-privilege RBAC RoleDef + RLS Policy!
@@ -27284,207 +27680,20 @@ impl TrajectDb {
             let scoped_role = format!("oidc_{role_ident}_{short}");
             let policy_name = format!("oidc_rls_{short}");
 
-            let has_matching_policy = |policies: &[RlsPolicy]| {
-                policies.iter().any(|p| {
-                    p.table_name == "*"
-                        && p.filter_column.trim().eq_ignore_ascii_case(&col_norm)
-                        && p.filter_value == *tenant
-                })
+            let desired = OidcRoleValues {
+                role_name: scoped_role.clone(),
+                can_write: effective_can_write,
+                policy: Some(OidcPolicyValues {
+                    policy_name,
+                    filter_column: claims.tenant_rls_column.clone(),
+                    filter_value: tenant.clone(),
+                }),
             };
-            let provisioned = |cache: &AuthLookupCache| -> Option<bool> {
-                cache.roles_by_name.get(&scoped_role).and_then(|role| {
-                    (!role.is_superuser
-                        && !role.can_admin
-                        && has_matching_policy(&role.rls_policies))
-                    .then_some(role.can_write)
-                })
-            };
-
-            let mut stored_can_write = self
-                .with_auth_cache(provisioned)
+            let outcome = self
+                .store_oidc_pair(&desired, OidcStoreMode::SignIn)
                 .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
-            while stored_can_write.is_none() {
-                let mut db = self
-                    .inner
-                    .write()
-                    .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
-                let (need_role, need_policy) = {
-                    // Another first use can have committed while we waited.
-                    // Never call with_auth_cache while holding inner.write().
-                    let cache = self
-                        .auth_cache
-                        .read()
-                        .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
-                    if !cache.valid {
-                        drop(cache);
-                        drop(db);
-                        stored_can_write = self
-                            .with_auth_cache(provisioned)
-                            .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
-                        continue;
-                    }
-                    if let Some(can_write) = provisioned(&cache) {
-                        stored_can_write = Some(can_write);
-                        break;
-                    }
-                    match cache.roles_by_name.get(&scoped_role) {
-                        Some(existing) => (
-                            existing.is_superuser || existing.can_admin,
-                            !has_matching_policy(&existing.rls_policies),
-                        ),
-                        None => (
-                            true,
-                            !cache
-                                .pending_policies
-                                .get(&scoped_role)
-                                .is_some_and(|ps| has_matching_policy(ps)),
-                        ),
-                    }
-                };
 
-                let role_opt = need_role.then(|| {
-                    GrantedRole::from(RoleDef {
-                        role_name: scoped_role.clone(),
-                        is_superuser: false,
-                        can_write: effective_can_write,
-                        can_admin: false,
-                        allowed_tables: HashSet::from(["*".to_string()]),
-                        api_key: None,
-                        created_ns: now_unix_nanos(),
-                    })
-                });
-                let policy_opt = if need_policy {
-                    let stored_ver = db
-                        .eval_lsm
-                        .policy_exact_revision_ns(&policy_name)
-                        .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
-                    let eph_ver = db
-                        .ephemeral_policies
-                        .get(&policy_name)
-                        .map(|p| p.created_ns);
-                    let prev_ver = match (stored_ver, eph_ver) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (a, b) => a.or(b),
-                    };
-                    let created_ns = match prev_ver {
-                        Some(v) => now_unix_nanos().max(v.saturating_add(1)),
-                        None => now_unix_nanos(),
-                    };
-                    Some(RlsPolicy {
-                        policy_name: policy_name.clone(),
-                        table_name: "*".into(),
-                        role_name: scoped_role.clone(),
-                        filter_column: claims.tenant_rls_column.clone(),
-                        filter_value: tenant.clone(),
-                        created_ns,
-                    })
-                } else {
-                    None
-                };
-
-                let effective: Result<bool> = if self.read_only {
-                    (|| -> Result<bool> {
-                        let role_superseded = if let Some(ref role) = role_opt {
-                            db.eval_lsm
-                                .role_exact_revision_ns(&scoped_role)?
-                                .is_some_and(|v| v > role.created_ns)
-                        } else {
-                            false
-                        };
-                        if role_superseded {
-                            Ok(false)
-                        } else {
-                            if let Some(ref role) = role_opt {
-                                db.ephemeral_revoked_roles.remove(&scoped_role);
-                                db.ephemeral_roles.insert(
-                                    scoped_role.clone(),
-                                    (role.clone(), RoleOrigin::OidcScoped),
-                                );
-                            }
-                            if let Some(ref policy) = policy_opt {
-                                db.ephemeral_policies
-                                    .insert(policy_name.clone(), policy.clone());
-                            }
-                            Ok(role_opt.is_some() && policy_opt.is_some())
-                        }
-                    })()
-                } else {
-                    (|| -> Result<bool> {
-                        if let Some(ref role) = role_opt {
-                            // Keep the wall clock for the role so a newer DROP ROLE delete mark
-                            // continues to supersede sign-in.
-                            if db
-                                .eval_lsm
-                                .role_exact_revision_ns(&scoped_role)?
-                                .is_some_and(|v| v > role.created_ns)
-                            {
-                                return Ok(false);
-                            }
-                            db.wal.append(
-                                WalRecordType::RolePut,
-                                &role.encode_bin_with_origin(RoleOrigin::OidcScoped),
-                            )?;
-                            db.eval_lsm
-                                .put_role_with_origin(role, RoleOrigin::OidcScoped)?;
-                            if !db.eval_lsm.role_is_current(role)? {
-                                db.data_generation.fetch_add(1, Ordering::Relaxed);
-                                return Ok(false);
-                            }
-                        }
-                        if let Some(ref policy) = policy_opt {
-                            db.wal
-                                .append(WalRecordType::PolicyPut, &policy.encode_bin())?;
-                            db.eval_lsm.put_policy(policy)?;
-                        }
-                        db.data_generation.fetch_add(1, Ordering::Relaxed);
-                        // A newer tombstone can beat a put in either namespace.
-                        match (&role_opt, &policy_opt) {
-                            (Some(role), Some(policy)) => {
-                                Ok(!db.ephemeral_revoked_roles.contains(&scoped_role)
-                                    && db.eval_lsm.scoped_pair_is_current(role, policy)?)
-                            }
-                            _ => Ok(false),
-                        }
-                    })()
-                };
-
-                // Reserve publication order before releasing the database. Cache
-                // growth and any one-time scope transition run outside its lock.
-                let mut cache = self
-                    .auth_cache
-                    .write()
-                    .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
-                drop(db);
-                match effective {
-                    Err(e) => {
-                        cache.valid = false;
-                        return Err(HttpAuthFailure::Unavailable(e.to_string()));
-                    }
-                    Ok(true) => {
-                        if let (Some(role), Some(policy)) = (&role_opt, policy_opt)
-                            && cache.insert_scoped_pair(role, policy)
-                        {
-                            stored_can_write = provisioned(&cache);
-                        } else {
-                            cache.valid = false;
-                            drop(cache);
-                            stored_can_write = self
-                                .with_auth_cache(provisioned)
-                                .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
-                        }
-                    }
-                    Ok(false) => {
-                        cache.valid = false;
-                        drop(cache);
-                        stored_can_write = self
-                            .with_auth_cache(provisioned)
-                            .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
-                    }
-                }
-                break;
-            }
-
-            let Some(stored_can_write) = stored_can_write else {
+            let Some((stored_can_write, captured)) = outcome else {
                 let _ = self.audit_logger.log_event(
                     &claims.sub,
                     &scoped_role,
@@ -27499,17 +27708,20 @@ impl TrajectDb {
             };
 
             let scope = format!("rls:{col_norm}={tenant}");
-            return Ok(AuthenticatedPrincipal {
-                actor: claims.sub.clone(),
-                resolved_role: Some(scoped_role),
-                is_admin: false,
-                is_superuser: false,
-                can_write: effective_can_write && stored_can_write,
-                tenant_scopes: vec![scope],
-                unscoped_single_tenant: false,
-                auth_method: "oidc_jwt",
-                forwarding_credential: None,
-            });
+            return Ok((
+                AuthenticatedPrincipal {
+                    actor: claims.sub.clone(),
+                    resolved_role: Some(scoped_role),
+                    is_admin: false,
+                    is_superuser: false,
+                    can_write: effective_can_write && stored_can_write,
+                    tenant_scopes: vec![scope],
+                    unscoped_single_tenant: false,
+                    auth_method: "oidc_jwt",
+                    forwarding_credential: None,
+                },
+                Some(captured),
+            ));
         }
 
         // Non-admin JWT without tenant_id -> NEVER inherit a local RBAC role by name!
@@ -30598,7 +30810,7 @@ impl TrajectDb {
         db.wal.append(WalRecordType::PolicyPut, &policy.encode_bin())?;
         db.eval_lsm.put_policy(&policy)?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
-        let role_def = db.eval_lsm.get_role(&policy.role_name)?;
+        let role_def = db.eval_lsm.get_role_with_origin(&policy.role_name)?;
         let role_pols = db.policies_for_role_effective(&policy.role_name)?;
         let updated = self
             .auth_cache

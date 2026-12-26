@@ -348,6 +348,18 @@ pub fn authenticate_http_request(
     )
 }
 
+pub(crate) fn authenticate_http_request_with_oidc(
+    db: &TrajectDb,
+    req: &HttpRequest,
+) -> std::result::Result<(AuthenticatedPrincipal, Option<crate::engine::OidcRoleValues>), HttpResponse>
+{
+    authenticate_http_request_with_policy_and_oidc(
+        db,
+        req,
+        &crate::server::http::HttpSecurityPolicy::default(),
+    )
+}
+
 /// Classify the public routes that [`authenticate_http_request_with_policy`] serves as the
 /// unprivileged anonymous principal: `(health_or_metrics_probe, static_ui)`. All of them are
 /// `GET` routes whose handlers never read the request body.
@@ -381,6 +393,15 @@ pub(crate) fn authenticate_http_request_with_policy(
     req: &HttpRequest,
     policy: &crate::server::http::HttpSecurityPolicy,
 ) -> std::result::Result<AuthenticatedPrincipal, HttpResponse> {
+    authenticate_http_request_with_policy_and_oidc(db, req, policy).map(|(p, _)| p)
+}
+
+fn authenticate_http_request_with_policy_and_oidc(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    policy: &crate::server::http::HttpSecurityPolicy,
+) -> std::result::Result<(AuthenticatedPrincipal, Option<crate::engine::OidcRoleValues>), HttpResponse>
+{
     let is_clickhouse_sql = req.path == "/"
         && (req.method == "POST"
             || (req.method == "GET" && parse_query_param(&req.query, "query").is_some()));
@@ -447,8 +468,8 @@ pub(crate) fn authenticate_http_request_with_policy(
     };
 
     if is_protected {
-        match db.authenticate_http_bearer(supplied_key.as_deref()) {
-            Ok(p) => {
+        match db.authenticate_http_bearer_with_oidc(supplied_key.as_deref()) {
+            Ok((p, oidc_values)) => {
                 if needs_read_only_browser_sql_check
                     && let Err(msg) = crate::server::http::check_read_only_browser_sql(req)
                 {
@@ -526,7 +547,7 @@ pub(crate) fn authenticate_http_request_with_policy(
                         }
                     }
                 }
-                Ok(p)
+                Ok((p, oidc_values))
             }
             Err(HttpAuthFailure::Unauthorized(msg)) => {
                 if is_clickhouse_sql {
@@ -574,17 +595,20 @@ pub(crate) fn authenticate_http_request_with_policy(
         }
     } else {
         // Unprivileged principal for public health/UI probes — NEVER grant admin/write!
-        Ok(AuthenticatedPrincipal {
-            actor: "anonymous".into(),
-            resolved_role: None,
-            is_admin: false,
-            is_superuser: false,
-            can_write: false,
-            tenant_scopes: Vec::new(),
-            unscoped_single_tenant: false,
-            auth_method: "anonymous",
-            forwarding_credential: None,
-        })
+        Ok((
+            AuthenticatedPrincipal {
+                actor: "anonymous".into(),
+                resolved_role: None,
+                is_admin: false,
+                is_superuser: false,
+                can_write: false,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: false,
+                auth_method: "anonymous",
+                forwarding_credential: None,
+            },
+            None,
+        ))
     }
 }
 

@@ -96,7 +96,7 @@ fn policy(i: usize) -> RlsPolicy {
 
 #[test]
 fn indexed_build_visits_each_policy_once() {
-    let roles: Vec<GrantedRole> = (0..2000).map(|i| GrantedRole::from(role(i))).collect();
+    let roles: Vec<(GrantedRole, RoleOrigin)> = (0..2000).map(|i| (GrantedRole::from(role(i)), RoleOrigin::OidcScoped)).collect();
     let policies: Vec<_> = (0..2000).map(policy).collect();
     reset_counts();
     let cache = AuthLookupCache::build(&[], &roles, &policies, true, false);
