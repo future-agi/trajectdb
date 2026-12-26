@@ -436,3 +436,192 @@ fn two_names_for_one_external_archive_share_one_captured_file() {
         Some(2)
     );
 }
+
+fn assert_no_tmp_files(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.ends_with(".tmp"),
+            "unexpected temporary file left behind: {}",
+            path.display()
+        );
+        if entry.file_type().unwrap().is_dir() {
+            assert_no_tmp_files(&path);
+        }
+    }
+}
+
+#[test]
+fn long_copy_exports_backup_verify_and_restore() {
+    let s = Scratch::new();
+    let data = s.0.join("data");
+    let snap = s.0.join("snapshot");
+    let dest = s.0.join("restored");
+    let name_244 = "a".repeat(244);
+    let name_255 = "b".repeat(255);
+
+    // Default settings (no copy_allowed_dir): COPY TO writes into <data_dir>/exports.
+    let db = TrajectDb::open(DbConfig::new(&data)).unwrap();
+    insert(&db, "exported");
+    db.query(&format!("COPY spans TO '{name_244}'")).unwrap();
+    db.query(&format!("COPY spans TO '{name_255}'")).unwrap();
+
+    let expected_244 = fs::read(data.join("exports").join(&name_244)).unwrap();
+    let expected_255 = fs::read(data.join("exports").join(&name_255)).unwrap();
+    assert!(!expected_244.is_empty());
+    assert!(!expected_255.is_empty());
+
+    db.backup_to(&snap).unwrap();
+    drop(db);
+
+    verify_backup(&snap).unwrap();
+    restore_backup(&snap, &dest).unwrap();
+
+    assert_eq!(
+        fs::read(dest.join("exports").join(&name_244)).unwrap(),
+        expected_244
+    );
+    assert_eq!(
+        fs::read(dest.join("exports").join(&name_255)).unwrap(),
+        expected_255
+    );
+    assert_no_tmp_files(&s.0);
+}
+
+#[test]
+fn long_offloaded_tapes_backup_verify_and_restore() {
+    let s = Scratch::new();
+    let data = s.0.join("data");
+    let snap = s.0.join("snapshot");
+    let dest = s.0.join("restored");
+    let inside_name = "a".repeat(244);
+    let outside_name = "b".repeat(242);
+    let inside_tape = data.join("backups").join(&inside_name);
+    let outside_tape = s.0.join(&outside_name);
+
+    let db = s.open(&data);
+    fs::create_dir_all(data.join("backups")).unwrap();
+
+    insert(&db, "inside-244");
+    db.query(&format!(
+        "ARCHIVE TO TAPE '{}' OFFLOAD",
+        inside_tape.display()
+    ))
+    .unwrap();
+
+    insert(&db, "outside-242");
+    db.query(&format!(
+        "ARCHIVE TO TAPE '{}' OFFLOAD",
+        outside_tape.display()
+    ))
+    .unwrap();
+
+    assert_eq!(db.tier_records().unwrap().len(), 2);
+    db.backup_to(&snap).unwrap();
+    drop(db);
+
+    let manifest = read_json(&snap.join("BACKUP_MANIFEST.json"));
+    let mapped = manifest.get("archived_tapes").unwrap();
+    assert_eq!(
+        mapped
+            .get(inside_tape.to_str().unwrap())
+            .and_then(JsonValue::as_str),
+        Some(format!("backups/{inside_name}").as_str())
+    );
+    assert_eq!(
+        mapped
+            .get(outside_tape.to_str().unwrap())
+            .and_then(JsonValue::as_str),
+        Some("backups/archived_tapes/0_archive.ttape")
+    );
+
+    fs::remove_file(&outside_tape).unwrap();
+    verify_backup(&snap).unwrap();
+    restore_backup(&snap, &dest).unwrap();
+    assert_no_tmp_files(&s.0);
+
+    let restored = s.open(&dest);
+    assert_eq!(
+        restored
+            .query("SELECT count(*) FROM spans")
+            .unwrap()
+            .rows[0][0]
+            .as_u64(),
+        Some(0)
+    );
+    let records = restored.tier_records().unwrap();
+    assert_eq!(records.len(), 2);
+    for rec in records {
+        let tape = rec.tape_path.expect("archived tape path recorded");
+        assert!(
+            Path::new(&tape).starts_with(&dest),
+            "tape must resolve under restored dir: {tape}"
+        );
+        restored.restore_from_tape(&tape).unwrap();
+    }
+    let rows = restored
+        .query("SELECT name FROM spans ORDER BY name")
+        .unwrap()
+        .rows;
+    let names: Vec<Option<&str>> = rows.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(names, vec![Some("inside-244"), Some("outside-242")]);
+    drop(restored);
+    assert_no_tmp_files(&s.0);
+}
+
+#[test]
+fn outside_tape_241_letters_keeps_indexed_name() {
+    let s = Scratch::new();
+    let data = s.0.join("data");
+    let snap = s.0.join("snapshot");
+    let dest = s.0.join("restored");
+    let name = "c".repeat(241);
+    let outside_tape = s.0.join(&name);
+
+    let db = s.open(&data);
+    insert(&db, "outside-241");
+    db.query(&format!(
+        "ARCHIVE TO TAPE '{}' OFFLOAD",
+        outside_tape.display()
+    ))
+    .unwrap();
+    db.backup_to(&snap).unwrap();
+    drop(db);
+
+    let expected_rel = format!("backups/archived_tapes/0_{name}");
+    let manifest = read_json(&snap.join("BACKUP_MANIFEST.json"));
+    let mapped = manifest.get("archived_tapes").unwrap();
+    assert_eq!(
+        mapped
+            .get(outside_tape.to_str().unwrap())
+            .and_then(JsonValue::as_str),
+        Some(expected_rel.as_str())
+    );
+    assert!(snap.join(&expected_rel).is_file());
+
+    fs::remove_file(&outside_tape).unwrap();
+    verify_backup(&snap).unwrap();
+    restore_backup(&snap, &dest).unwrap();
+    assert!(dest.join(&expected_rel).is_file());
+
+    let restored = s.open(&dest);
+    let restored_tape = restored.tier_records().unwrap()[0]
+        .tape_path
+        .clone()
+        .unwrap();
+    assert_eq!(Path::new(&restored_tape), dest.join(&expected_rel));
+    restored.restore_from_tape(&restored_tape).unwrap();
+    assert_eq!(
+        restored
+            .query("SELECT name FROM spans")
+            .unwrap()
+            .rows[0][0]
+            .as_str(),
+        Some("outside-241")
+    );
+    drop(restored);
+    assert_no_tmp_files(&s.0);
+}

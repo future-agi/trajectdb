@@ -4,7 +4,6 @@
 //! - ClickHouse `system.query_log` / Postgres `pg_stat_statements` Query Audit Log.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -659,7 +658,11 @@ fn capture_tapes(
         .collect();
     let mut next = 0usize;
     for (path, aliases) in external {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("archive.ttape");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| n.len() <= 241)
+            .unwrap_or("archive.ttape");
         let rel = loop {
             let candidate = format!("backups/archived_tapes/{next}_{name}");
             next += 1;
@@ -690,9 +693,7 @@ fn validate_safe_rel_path(rel: &str) -> Result<()> {
 }
 
 fn temp_restore_path(dst_file: &Path) -> PathBuf {
-    let mut os: OsString = dst_file.as_os_str().to_os_string();
-    os.push(".restore.tmp");
-    PathBuf::from(os)
+    dst_file.with_file_name(".copy.restore.tmp")
 }
 
 fn sync_directory_tree(dir: &Path) -> Result<()> {

@@ -160,7 +160,7 @@ fn tra242_failed_copy_releases_pins() {
         "the copy must run from one pin directory"
     );
     assert!(blocker.is_dir(), "the failure must come from the blocked file");
-    assert!(!backup.join("zzz.tseg.restore.tmp").exists());
+    assert!(!backup.join(".copy.restore.tmp").exists());
 
     // Nothing is published and the pins are released.
     assert!(!backup.join("BACKUP_MANIFEST.json").exists());
