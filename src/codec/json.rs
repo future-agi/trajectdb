@@ -98,6 +98,31 @@ impl JsonValue {
     }
 }
 
+/// If one value is `JsonValue::Bool` and the other is a numeric scalar, return the pair with the
+/// `Bool` converted to `JsonValue::Int(1)` / `JsonValue::Int(0)`. Otherwise return `None`.
+#[inline]
+pub fn bool_as_number(a: &JsonValue, b: &JsonValue) -> Option<(JsonValue, JsonValue)> {
+    let is_num = |v: &JsonValue| {
+        #[cfg(feature = "full")]
+        {
+            matches!(v, JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_))
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            matches!(v, JsonValue::Int(_) | JsonValue::Float(_))
+        }
+    };
+    match (a, b) {
+        (JsonValue::Bool(v), other) if is_num(other) => {
+            Some((JsonValue::Int(i64::from(*v)), other.clone()))
+        }
+        (other, JsonValue::Bool(v)) if is_num(other) => {
+            Some((other.clone(), JsonValue::Int(i64::from(*v))))
+        }
+        _ => None,
+    }
+}
+
 impl Clone for JsonValue {
     fn clone(&self) -> Self {
         match self {

@@ -627,15 +627,33 @@ fn match_agg_for_mv(
     }
 }
 
-fn json_eq_loose(a: &JsonValue, b: &JsonValue) -> bool {
-    if matches!(a, JsonValue::Null) || matches!(b, JsonValue::Null) {
+fn json_eq_loose(actual: &JsonValue, lit: &JsonValue) -> bool {
+    if matches!(actual, JsonValue::Null) || matches!(lit, JsonValue::Null) {
         return false;
     }
-    match (a, b) {
+    if crate::cluster::apply_level::bool_number_compare_active() {
+        // Transparent MV rewrite runs only for `FROM spans`, where a number compared with a
+        // `true`/`false` literal keeps the v1.13.2 non-coercing comparison.
+        let num_vs_bool = matches!(
+            actual,
+            JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_)
+        ) && matches!(lit, JsonValue::Bool(_));
+        if !num_vs_bool
+            && let Some((a, b)) = crate::codec::json::bool_as_number(actual, lit)
+        {
+            if matches!(a, JsonValue::Float(f) if f.is_nan())
+                || matches!(b, JsonValue::Float(f) if f.is_nan())
+            {
+                return false;
+            }
+            return crate::query::spill::cmp_json_total(&a, &b) == Ordering::Equal;
+        }
+    }
+    match (actual, lit) {
         (JsonValue::Int(x), JsonValue::Float(y)) => (*x as f64 - *y).abs() <= f64::EPSILON,
         (JsonValue::Float(x), JsonValue::Int(y)) => (*x - *y as f64).abs() <= f64::EPSILON,
         (JsonValue::String(x), JsonValue::String(y)) => x == y,
-        _ => a == b,
+        _ => actual == lit,
     }
 }
 
