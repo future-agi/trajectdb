@@ -18890,7 +18890,6 @@ fn handle_admin_record_migration(
                         .and_then(|down| down.get(i))
                         .map(String::as_str);
                     if let Some(inv) = migration_inverse_from_stmt_text(
-                        db,
                         parsed_stmt,
                         down_sql,
                         auto_alter_inverses,
@@ -18984,7 +18983,6 @@ fn handle_admin_record_migration(
                         .and_then(|down| down.get(i))
                         .map(String::as_str);
                     if let Some(inv) = migration_inverse_from_stmt_text(
-                        db,
                         parsed_stmt,
                         down_sql,
                         auto_alter_inverses,
@@ -19010,7 +19008,6 @@ fn handle_admin_record_migration(
                         .map(String::as_str);
                     let inv = if saved_letter == b'N' {
                         migration_inverse_from_stmt_text(
-                            db,
                             parsed_stmt,
                             down_sql,
                             auto_alter_inverses,
@@ -20029,13 +20026,36 @@ fn completed_prefix_in_memory_action(
     }
 }
 
-fn stmt_may_end_transaction(stmt: &crate::query::ast::Statement) -> bool {
+fn stmt_may_end_transaction(db: &TrajectDb, stmt: &crate::query::ast::Statement) -> bool {
+    stmt_may_end_transaction_depth(db, stmt, 0)
+}
+
+fn stmt_may_end_transaction_depth(
+    db: &TrajectDb,
+    stmt: &crate::query::ast::Statement,
+    depth: usize,
+) -> bool {
     use crate::query::ast::Statement;
+    if depth >= 8 {
+        return true;
+    }
     match stmt {
-        Statement::CommitTx { .. }
-        | Statement::RollbackTx { .. }
-        | Statement::ExecutePrepared { .. } => true,
-        Statement::ExplainAnalyze(inner) => stmt_may_end_transaction(inner),
+        Statement::CommitTx { .. } | Statement::RollbackTx { .. } => true,
+        Statement::ExecutePrepared { name, params } => {
+            let Some((template, dialect)) = db.find_unique_prepared_statement_by_name(name) else {
+                return true;
+            };
+            let Ok(bound) = crate::security::bind_prepared_params(&template, params) else {
+                return true;
+            };
+            let Ok(inner) = crate::query::parser::parse_query_with_dialect(bound.trim(), dialect)
+                .or_else(|_| crate::query::parser::parse_query(bound.trim()))
+            else {
+                return true;
+            };
+            stmt_may_end_transaction_depth(db, &inner, depth + 1)
+        }
+        Statement::ExplainAnalyze(inner) => stmt_may_end_transaction_depth(db, inner, depth + 1),
         _ => false,
     }
 }
@@ -20052,7 +20072,6 @@ fn stmt_may_run_alter_table(stmt: &crate::query::ast::Statement) -> bool {
 /// Build the inverse SQL from the parsed statement text (and optional `down` entry when enabled)
 /// when rebuilding `created_inverses` from saved `'N'` letters in `migration_entry.state`.
 fn migration_inverse_from_stmt_text(
-    db: &TrajectDb,
     stmt: &crate::query::ast::Statement,
     down_sql: Option<&str>,
     auto_alter_inverses: bool,
@@ -20124,17 +20143,11 @@ fn migration_inverse_from_stmt_text(
             old_name,
             new_database: None,
             new_name,
-        } if auto_alter_inverses => {
-            let canonical_old = db
-                .custom_tables()
-                .sql_table_name(old_name)
-                .unwrap_or_else(|| old_name.clone());
-            Some(format!(
-                "RENAME TABLE {} TO {}",
-                quote_migration_ident(new_name),
-                quote_migration_ident(&canonical_old)
-            ))
-        }
+        } if auto_alter_inverses => Some(format!(
+            "RENAME TABLE {} TO {}",
+            quote_migration_ident(new_name),
+            quote_migration_ident(old_name)
+        )),
         _ => None,
     }
 }
@@ -20150,7 +20163,7 @@ struct PreparedCheckpointStmt {
 
 /// Shared Multi-Raft migration checkpoint driver (`migration_entry.state`) used by both the
 /// record and rollback handlers. Inactive when no handle is attached (outside Multi-Raft apply
-/// or on a shared store), leaving single-node and shared-store behaviour completely unchanged.
+/// or on a shared store), so no checkpoint file is read or written in those modes.
 struct MigrationCheckpointSession {
     handle: Option<crate::cluster::multi_raft::MigrationApplyHandle>,
     state: crate::cluster::multi_raft::MigrationEntryState,
@@ -20320,7 +20333,7 @@ impl MigrationCheckpointSession {
         // Inside an explicit `BEGIN ... COMMIT` transaction, collect letters in memory and write
         // `migration_entry.state` once right before a statement that can end the transaction,
         // avoiding two fsyncs on every transactional INSERT/UPDATE/DELETE.
-        if in_tx && !stmt_may_end_transaction(parsed_stmt) {
+        if in_tx && !stmt_may_end_transaction(db, parsed_stmt) {
             self.state.catalog_hash = None;
             return Ok(PreparedCheckpointStmt {
                 catalog_changed: false,
@@ -36055,6 +36068,22 @@ mod edge_sync_tests {
                 migration_failure_reply_class(&parse, false, Some(cls)),
                 "node_local",
                 "inverse class '{cls}' must map to a class that halts below HTTP 500"
+            );
+        }
+        // A 403/409/413 statement refusal whose inverse failed locally also reports the inverse's
+        // halting class so Multi-Raft does not advance with unrolled objects left behind.
+        for stmt_err in [
+            DbError::PermissionDenied("denied".into()),
+            DbError::Conflict("conflict".into()),
+            DbError::PayloadTooLarge("too large".into()),
+        ] {
+            assert_eq!(
+                migration_failure_reply_class(&stmt_err, false, Some("storage_io")),
+                "storage_io"
+            );
+            assert_eq!(
+                migration_failure_reply_class(&stmt_err, false, Some("permission_denied")),
+                "node_local"
             );
         }
         let io = DbError::Storage("disk".into());

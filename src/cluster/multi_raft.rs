@@ -1564,6 +1564,10 @@ pub(crate) enum MigrationTestHookPoint {
     AfterFailureSaved {
         stmt_idx: usize,
     },
+    AfterOrReplaceMvDrop,
+    AfterDropDatabaseTable {
+        dropped_count: usize,
+    },
 }
 
 #[cfg(test)]
@@ -13161,26 +13165,14 @@ impl ShardRaftGroup {
     ///   position within multi-action `ALTER TABLE`) so branch-dependent early returns never shift
     ///   ordinals across crash-recovery replay.
     pub fn apply_committed(&self) -> Result<usize> {
-        let mut total_spans_applied = 0usize;
-        loop {
-            let (applied, cut) = self.apply_committed_pass()?;
-            total_spans_applied += applied;
-            if !cut {
-                return Ok(total_spans_applied);
-            }
-        }
-    }
-
-    /// Execute a single apply pass up to `commit_index`, ending right before or right after the
-    /// first entry that must run in its own pass with `applied_index.state` persisted on both
-    /// sides, returning `(applied_spans, cut)`.
-    fn apply_committed_pass(&self) -> Result<(usize, bool)> {
         let apply_guard = self
             .apply_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
-        let (mut entries, cur_term, leader_id, locally_proposed) = {
+        // Collect all committed entries waiting to apply once, then run them in pass-bounded
+        // slices without re-cloning the remaining tail on every pass cut.
+        let (pending, locally_proposed) = {
             let rt = self
                 .runtime
                 .lock()
@@ -13207,28 +13199,133 @@ impl ShardRaftGroup {
                     }
                 }
             }
-            (
-                pending,
-                rt.node.current_term,
-                rt.node.leader_id.unwrap_or(self.node_id),
-                local_props,
-            )
+            (pending, local_props)
         };
 
-        if entries.is_empty() {
+        if pending.is_empty() {
+            self.note_caught_up_if_current();
+            return Ok(0);
+        }
+
+        let mut total_spans_applied = 0usize;
+        let mut offset = 0usize;
+        while offset < pending.len() {
+            let rest = &pending[offset..];
+            // End the pass right in front of the first entry that requires its own pass (a
+            // migration record/rollback or an entry that may change the catalog, roles, or
+            // policies) when it is not already at index 0, and right behind it when it is at
+            // index 0. Cutting before `apply_results.begin_pass` ensures the next pass hashes
+            // its own entries instead of treating them as a rerun.
+            let (slice_len, pass_is_migration) = {
+                let _supported_levels = self.supported_apply_level_scope();
+                let mut first_is_migration = false;
+                let pos = rest.iter().position(|e| {
+                    if ends_apply_pass(&e.command) {
+                        first_is_migration = true;
+                        true
+                    } else {
+                        self.entry_may_change_catalog(&e.command)
+                    }
+                });
+                match pos {
+                    Some(0) => (1, first_is_migration),
+                    Some(p) => (p, false),
+                    None => (rest.len(), false),
+                }
+            };
+            let slice = &rest[..slice_len];
+            offset += slice_len;
+            total_spans_applied +=
+                self.apply_committed_slice(slice, &locally_proposed, pass_is_migration)?;
+        }
+
+        self.note_caught_up_if_current();
+
+        // Release `apply_lock` BEFORE launching background snapshot compaction so Multi-Raft
+        // writes NEVER block while hydrating/Zstd-compressing snapshot chunks on disk!
+        drop(apply_guard);
+
+        // Auto-compact into a point-in-time snapshot in the background if log exceeds entry OR byte cap!
+        // A stored snapshot in a format upgraded followers refuse is also replaced as soon as an
+        // entry past it has applied (a new leader's no-op is enough), even with auto-compaction
+        // off: otherwise a follower that needs a snapshot could never catch up.
+        const SNAPSHOT_LOG_BYTES_CAP: usize = 128 * 1024 * 1024;
+        let should_compact = !self.shutdown.load(Ordering::Relaxed)
+            && self
+                .runtime
+                .lock()
+                .map(|rt| {
+                    if rt.snapshot_install_pending()
+                        || rt.persisted_applied_index <= rt.node.snapshot_index
+                    {
+                        return false;
+                    }
+                    let over_threshold = self.snapshot_threshold > 0 && {
+                        let log_bytes: usize =
+                            rt.node.log.iter().map(|e| e.command.len()).sum();
+                        rt.node.log.len() >= self.snapshot_threshold
+                            || log_bytes >= SNAPSHOT_LOG_BYTES_CAP
+                    };
+                    over_threshold
+                        || stored_snapshot_hold_reason(
+                            rt.node.snapshot_index,
+                            &rt.node.snapshot_data,
+                        )
+                        .is_some()
+                })
+                .unwrap_or(false);
+        if should_compact {
+            self.spawn_background_compaction();
+        }
+
+        Ok(total_spans_applied)
+    }
+
+    /// Test-only helper: execute a single pass-bounded slice from the head of committed entries,
+    /// returning `(applied_spans, cut)` so unit tests can inspect intermediate pass boundaries.
+    #[cfg(test)]
+    fn apply_committed_pass(&self) -> Result<(usize, bool)> {
+        let apply_guard = self
+            .apply_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let (pending, locally_proposed) = {
+            let rt = self
+                .runtime
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if rt.snapshot_install_pending() {
+                return Err(DbError::Storage(
+                    rt.last_apply_error.clone().unwrap_or_else(|| {
+                        "snapshot install incomplete; awaiting full snapshot reinstall".into()
+                    }),
+                ));
+            }
+            let start = rt.persisted_applied_index.max(rt.node.snapshot_index);
+            let target = rt.node.commit_index;
+            let mut pending = Vec::new();
+            let mut local_props = HashSet::new();
+            if target > start {
+                for idx in (start + 1)..=target {
+                    let pos = (idx - rt.node.snapshot_index - 1) as usize;
+                    if let Some(entry) = rt.node.log.get(pos) {
+                        if rt.locally_proposed_entries.get(&entry.index) == Some(&entry.term) {
+                            local_props.insert((entry.index, entry.term));
+                        }
+                        pending.push(entry.clone());
+                    }
+                }
+            }
+            (pending, local_props)
+        };
+        if pending.is_empty() {
             self.note_caught_up_if_current();
             return Ok((0, false));
         }
-
-        // End the pass right in front of the first entry that requires its own pass (a migration
-        // record/rollback or an entry that may change the catalog, roles, or policies) when it is
-        // not already at index 0, and right behind it when it is at index 0. Cutting before
-        // `apply_results.begin_pass` ensures the next pass hashes its own entries instead of
-        // treating them as a rerun.
-        let (cut, pass_is_migration) = {
+        let (slice_len, pass_is_migration) = {
             let _supported_levels = self.supported_apply_level_scope();
             let mut first_is_migration = false;
-            let pos = entries.iter().position(|e| {
+            let pos = pending.iter().position(|e| {
                 if ends_apply_pass(&e.command) {
                     first_is_migration = true;
                     true
@@ -13236,32 +13333,50 @@ impl ShardRaftGroup {
                     self.entry_may_change_catalog(&e.command)
                 }
             });
-            if let Some(pos) = pos {
-                if pos > 0 {
-                    entries.truncate(pos);
-                    (true, false)
-                } else if entries.len() > 1 {
-                    entries.truncate(1);
-                    (true, first_is_migration)
-                } else {
-                    (false, first_is_migration)
-                }
-            } else {
-                (false, false)
+            match pos {
+                Some(0) => (1, first_is_migration),
+                Some(p) => (p, false),
+                None => (pending.len(), false),
             }
         };
+        let cut = slice_len < pending.len();
+        let applied = self.apply_committed_slice(
+            &pending[..slice_len],
+            &locally_proposed,
+            pass_is_migration,
+        )?;
+        if !cut {
+            self.note_caught_up_if_current();
+        }
+        drop(apply_guard);
+        Ok((applied, cut))
+    }
 
+    /// Execute one pass-bounded slice of committed entries with `applied_index.state` persisted
+    /// at the end of the slice.
+    fn apply_committed_slice(
+        &self,
+        entries: &[RaftLogEntry],
+        locally_proposed: &HashSet<(u64, u64)>,
+        pass_is_migration: bool,
+    ) -> Result<usize> {
         // The apply results check does not hash an entry that an earlier pass may already have
         // applied (a retried pass after a halt or a failed watermark write): applying it again
         // can end differently without any divergence.
-        let apply_results_rerun_through = self
+        let (apply_results_rerun_through, cur_term, leader_id) = self
             .runtime
             .lock()
             .map(|mut rt| {
-                rt.apply_results
-                    .begin_pass(entries.last().map_or(0, |e| e.index))
+                let rerun = rt
+                    .apply_results
+                    .begin_pass(entries.last().map_or(0, |e| e.index));
+                (
+                    rerun,
+                    rt.node.current_term,
+                    rt.node.leader_id.unwrap_or(self.node_id),
+                )
             })
-            .unwrap_or(u64::MAX);
+            .unwrap_or((u64::MAX, 0, self.node_id));
         let mut applied_results_batch: Vec<(u64, u64, ApplyResultClass)> =
             Vec::with_capacity(entries.len());
 
@@ -13293,7 +13408,7 @@ impl ShardRaftGroup {
                 .fetch_max(entry.index, Ordering::Release);
         }
 
-        for entry in &entries {
+        for entry in entries {
             #[cfg(test)]
             self.fire_before_apply_entry_hook(entry.index);
             let is_locally_proposed = locally_proposed.contains(&(entry.index, entry.term));
@@ -13617,50 +13732,7 @@ impl ShardRaftGroup {
         if cleared_halt {
             set_db_shard_apply_halted(&self.db, self.shard_id, false);
         }
-        if !cut {
-            self.note_caught_up_if_current();
-        }
-
-        // Release `apply_lock` BEFORE launching background snapshot compaction so Multi-Raft
-        // writes NEVER block while hydrating/Zstd-compressing snapshot chunks on disk!
-        drop(apply_guard);
-
-        if !cut {
-            // Auto-compact into a point-in-time snapshot in the background if log exceeds entry OR byte cap!
-            // A stored snapshot in a format upgraded followers refuse is also replaced as soon as an
-            // entry past it has applied (a new leader's no-op is enough), even with auto-compaction
-            // off: otherwise a follower that needs a snapshot could never catch up.
-            const SNAPSHOT_LOG_BYTES_CAP: usize = 128 * 1024 * 1024;
-            let should_compact = !self.shutdown.load(Ordering::Relaxed)
-                && self
-                    .runtime
-                    .lock()
-                    .map(|rt| {
-                        if rt.snapshot_install_pending()
-                            || rt.persisted_applied_index <= rt.node.snapshot_index
-                        {
-                            return false;
-                        }
-                        let over_threshold = self.snapshot_threshold > 0 && {
-                            let log_bytes: usize =
-                                rt.node.log.iter().map(|e| e.command.len()).sum();
-                            rt.node.log.len() >= self.snapshot_threshold
-                                || log_bytes >= SNAPSHOT_LOG_BYTES_CAP
-                        };
-                        over_threshold
-                            || stored_snapshot_hold_reason(
-                                rt.node.snapshot_index,
-                                &rt.node.snapshot_data,
-                            )
-                            .is_some()
-                    })
-                    .unwrap_or(false);
-            if should_compact {
-                self.spawn_background_compaction();
-            }
-        }
-
-        Ok((total_spans_applied, cut))
+        Ok(total_spans_applied)
     }
 
     /// Start a background snapshot compaction unless one is already running or waiting on a
@@ -59671,6 +59743,19 @@ mod tests {
             !ref_group.persist_dir.join(MIGRATION_ENTRY_STATE_FILE).exists(),
             "{tag} ref level={level}: migration_entry.state must be deleted after apply"
         );
+        let mig_version = json::parse(body)
+            .ok()
+            .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(str::to_string));
+        let ref_applied_flag = mig_version
+            .as_deref()
+            .map(|v| ref_db.migrations().is_applied(v).unwrap());
+        let (ref_status, ref_err) = {
+            let rt = ref_group.runtime.lock().unwrap();
+            (
+                rt.applied_http_responses.get(&1).map(|r| r.0),
+                rt.applied_errors.get(&1).map(|e| format!("{e:?}")),
+            )
+        };
         let ref_obs = observe(&ref_db);
         drop(ref_group);
         drop(ref_db);
@@ -59727,6 +59812,28 @@ mod tests {
         assert!(
             !group2.persist_dir.join(MIGRATION_ENTRY_STATE_FILE).exists(),
             "{tag} stop2 level={level}: migration_entry.state must be deleted after recovery"
+        );
+        let resumed_applied_flag = mig_version
+            .as_deref()
+            .map(|v| db2.migrations().is_applied(v).unwrap());
+        let (resumed_status, resumed_err) = {
+            let rt = group2.runtime.lock().unwrap();
+            (
+                rt.applied_http_responses.get(&1).map(|r| r.0),
+                rt.applied_errors.get(&1).map(|e| format!("{e:?}")),
+            )
+        };
+        assert_eq!(
+            resumed_applied_flag, ref_applied_flag,
+            "{tag} level={level}: migration recorded flag mismatch (resumed vs uninterrupted)"
+        );
+        assert_eq!(
+            resumed_status, ref_status,
+            "{tag} level={level}: recorded HTTP status mismatch (resumed vs uninterrupted)"
+        );
+        assert_eq!(
+            resumed_err, ref_err,
+            "{tag} level={level}: recorded apply error mismatch (resumed vs uninterrupted)"
         );
         let resumed_obs = observe(&db2);
         drop(group2);
@@ -60949,9 +61056,8 @@ mod tests {
     #[test]
     fn migration_checkpoint_review_followups_p0_p1_and_streaming_snapshot() {
         for level in [1u32, 2, 3] {
-            // (a) P0-1a: qualified `CREATE VIEW default.v_qual` interrupted at AfterStateWrite and
-            // AfterEffect must emit valid ``DROP VIEW IF EXISTS `default`.`v_qual` `` on Step 5.1
-            // reset rather than `` `default.v_qual` ``.
+            // (a) Qualified `CREATE VIEW default.v_qual` interrupted at AfterStateWrite and
+            // AfterEffect must resume cleanly via catalog-hash Step 5 and match an uninterrupted server.
             let qual_stmts = [
                 "CREATE VIEW default.v_qual AS SELECT 42 AS n",
                 "INSERT INTO rel VALUES (1)",
@@ -60981,9 +61087,10 @@ mod tests {
                 assert_eq!(got.0, vec![vec![JsonValue::Int(42)]]);
             }
 
-            // (b) P0-1b: RBAC-restricted role (`CREATE ROLE r_lim WRITE; REVOKE WRITE ON t_lim FROM r_lim;`)
+            // (b) RBAC-restricted role (`CREATE ROLE r_lim WRITE; REVOKE WRITE ON t_lim FROM r_lim;`)
             // where `CREATE TABLE t_lim` succeeds while `DROP TABLE` as `r_lim` would fail RBAC:
-            // Step 5.1 internal cleanup must reset `t_lim` cleanly and re-run `CREATE TABLE` as `r_lim`.
+            // catalog-hash Step 5 re-runs `CREATE TABLE` as `r_lim` without issuing a `DROP` and
+            // treats the recorded duplicate-table error as finished.
             {
                 let dir = temp_dir(&format!("mig_p01_rbac_reset_l{level}"));
                 let stmts = [
@@ -61213,8 +61320,8 @@ mod tests {
                 let _ = fs::remove_dir_all(&dir);
             }
 
-            // (d) P1-1: User-supplied `down` SQL without `IF EXISTS` on a `CREATE TABLE` stopped
-            // at `AfterStateWrite` (before table exists) must NOT run `down[0]` in Step 5.1.
+            // (d) User-supplied `down` SQL without `IF EXISTS` on a `CREATE TABLE` stopped
+            // at `AfterStateWrite` (before table exists) must not run `down[0]` on resume.
             {
                 let dir = temp_dir(&format!("mig_p11_down_no_if_exists_l{level}"));
                 let mut obj = BTreeMap::new();
@@ -61572,22 +61679,25 @@ mod tests {
                 assert!(got.2);
             }
 
-            // 4. `SYSTEM STOP MERGES ct_m; DROP TABLE ct_m; INSERT INTO rel VALUES (1)` stopped
-            //    before INSERT: prefix replay sets merges paused directly without failing on dropped `ct_m`.
+            // 4. `SYSTEM STOP MERGES mydb.ct; DROP TABLE mydb.ct; INSERT INTO rel VALUES (1)` stopped
+            //    before INSERT: prefix replay sets merges paused directly without failing on dropped
+            //    `mydb.ct` and leaves `merges_paused()` true matching an uninterrupted server.
             {
                 let pause_stmts = [
-                    "SYSTEM STOP MERGES ct_m",
-                    "DROP TABLE ct_m",
+                    "SYSTEM STOP MERGES mydb.ct",
+                    "DROP TABLE mydb.ct",
                     "INSERT INTO rel VALUES (1)",
-                    "SYSTEM START MERGES",
                 ];
                 let body = migration_json_body("v_stop_merges_drop", "statements", &pause_stmts);
                 let (want, got) = run_migration_checkpoint_stop_case(
                     "stop_merges_drop",
                     level,
                     |db| {
-                        db.query("CREATE TABLE ct_m (id Int64) ENGINE = MergeTree ORDER BY id")
-                            .unwrap();
+                        db.query("CREATE DATABASE mydb").unwrap();
+                        db.query(
+                            "CREATE TABLE mydb.ct (id Int64) ENGINE = MergeTree ORDER BY id",
+                        )
+                        .unwrap();
                         db.query("CREATE TABLE rel (id INT PRIMARY KEY)").unwrap();
                     },
                     "/api/v1/admin/migrations/record",
@@ -61598,14 +61708,16 @@ mod tests {
                     },
                     |db| {
                         (
-                            db.custom_tables().sql_table_name("ct_m").is_some(),
+                            db.custom_tables().sql_table_name("ct").is_some(),
                             db.query("SELECT id FROM rel").unwrap().rows,
+                            db.merges_paused(),
                         )
                     },
                 );
                 assert_eq!(got, want, "stop_merges_drop level={level}");
                 assert!(!got.0);
                 assert_eq!(got.1, vec![vec![JsonValue::Int(1)]]);
+                assert!(got.2, "level={level}: merges_paused() must stay true after prefix replay");
             }
 
             // 5. Follower halting on a non-deterministic RBAC 403 preserves `DbError::PermissionDenied`
@@ -61895,99 +62007,421 @@ mod tests {
                 assert_eq!(got, (false, false, false));
             }
 
-            // 1b. `DROP DATABASE mydb` with two tables, local I/O fault on second table (`mydb.t2`),
-            // then retry finishes dropping both tables and `mydb`.
+            // 1b. `DROP DATABASE mydb` with two tables, full disk right after first table (`t1`)
+            // drops (before `t2` is touched), restart from disk, replay, and compare against an
+            // uninterrupted server.
             {
-                let dir = temp_dir(&format!("mig_drop_db_fault_l{level}"));
-                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
-                db.query("CREATE DATABASE mydb").unwrap();
-                db.query("CREATE TABLE mydb.t1 (id Int64) ENGINE = MergeTree ORDER BY id")
-                    .unwrap();
-                db.query("CREATE TABLE mydb.t2 (id Int64) ENGINE = MergeTree ORDER BY id")
-                    .unwrap();
-                db.query("INSERT INTO mydb.t2 VALUES (1)").unwrap();
-                let mut peers = HashMap::new();
-                peers.insert(1u64, "127.0.0.1:19950".to_string());
-                let mut cfg = ShardRaftConfig::new(
-                    0,
-                    2,
-                    "127.0.0.1:0",
-                    peers,
-                    dir.join("raft"),
-                    db.clone(),
-                );
-                cfg.snapshot_threshold = 0;
-                let g = ShardRaftGroup::open(cfg).unwrap();
-                g.runtime.lock().unwrap().active_apply_level = level;
-                let body = migration_json_body("v_drop_db_fault", "statements", &["DROP DATABASE mydb"]);
+                let body =
+                    migration_json_body("v_drop_db_fault", "statements", &["DROP DATABASE mydb"]);
                 let cmd =
                     det_migration_admin_write("/api/v1/admin/migrations/record", body.as_bytes());
-                let ae = AppendEntriesReq {
-                    term: 1,
-                    leader_id: 1,
-                    prev_log_index: 0,
-                    prev_log_term: 0,
-                    entries: vec![RaftLogEntry {
-                        index: 1,
-                        term: 1,
-                        command: cmd.to_log_bytes_issued(level, None, LogEnvelopeFlags::default()),
-                    }],
-                    leader_commit: 1,
+                let run_drop_db = |inject_fault: bool| -> (Vec<String>, bool, bool) {
+                    let tag = if inject_fault {
+                        "mig_drop_db_fault_stop"
+                    } else {
+                        "mig_drop_db_fault_unint"
+                    };
+                    let dir = temp_dir(&format!("{tag}_l{level}"));
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:19950".to_string());
+                    {
+                        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                        db.query("CREATE DATABASE mydb").unwrap();
+                        db.query(
+                            "CREATE TABLE mydb.t1 (id Int64) ENGINE = MergeTree ORDER BY id",
+                        )
+                        .unwrap();
+                        db.query(
+                            "CREATE TABLE mydb.t2 (id Int64) ENGINE = MergeTree ORDER BY id",
+                        )
+                        .unwrap();
+                        db.query("INSERT INTO mydb.t2 VALUES (1)").unwrap();
+                        let mut cfg = ShardRaftConfig::new(
+                            0,
+                            2,
+                            "127.0.0.1:0",
+                            peers.clone(),
+                            dir.join("raft"),
+                            db.clone(),
+                        );
+                        cfg.snapshot_threshold = 0;
+                        let g = ShardRaftGroup::open(cfg).unwrap();
+                        g.runtime.lock().unwrap().active_apply_level = level;
+                        let ae = AppendEntriesReq {
+                            term: 1,
+                            leader_id: 1,
+                            prev_log_index: 0,
+                            prev_log_term: 0,
+                            entries: vec![RaftLogEntry {
+                                index: 1,
+                                term: 1,
+                                command: cmd.to_log_bytes_issued(
+                                    level,
+                                    None,
+                                    LogEnvelopeFlags::default(),
+                                ),
+                            }],
+                            leader_commit: 1,
+                        };
+                        g.handle_append_entries_deferred(&ae).unwrap();
+                        if !inject_fault {
+                            g.apply_committed().unwrap();
+                            assert_eq!(g.last_applied_index(), 1);
+                            let mut dbs = db.list_databases();
+                            dbs.sort();
+                            let out = (
+                                dbs,
+                                db.custom_tables().sql_table_name("t1").is_some(),
+                                db.custom_tables().sql_table_name("t2").is_some(),
+                            );
+                            drop(g);
+                            drop(db);
+                            let _ = fs::remove_dir_all(&dir);
+                            return out;
+                        }
+                        let fired = Arc::new(AtomicBool::new(false));
+                        let fired_h = Arc::clone(&fired);
+                        let res = with_migration_test_hook(
+                            move |pt| {
+                                if pt
+                                    == (MigrationTestHookPoint::AfterDropDatabaseTable {
+                                        dropped_count: 1,
+                                    })
+                                    && !fired_h.swap(true, Ordering::AcqRel)
+                                {
+                                    return Err(DbError::Io(std::io::Error::new(
+                                        std::io::ErrorKind::StorageFull,
+                                        "simulated disk full before second table drop",
+                                    )));
+                                }
+                                Ok(())
+                            },
+                            || g.apply_committed(),
+                        );
+                        assert!(
+                            fired.load(Ordering::Acquire),
+                            "level={level}: fault hook must fire"
+                        );
+                        assert!(
+                            res.is_err(),
+                            "level={level}: disk full before second table drop must halt apply"
+                        );
+                        assert_eq!(g.last_applied_index(), 0);
+                        // Verify true partial state before restart: t1 dropped, t2 & mydb intact.
+                        assert!(db.custom_tables().sql_table_name("t1").is_none());
+                        assert!(db.custom_tables().sql_table_name("t2").is_some());
+                        assert!(db.list_databases().into_iter().any(|d| d == "mydb"));
+                    }
+                    // Restart cleanly from disk, verify partial state survived, then replay.
+                    let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                    assert!(
+                        db2.custom_tables().sql_table_name("t1").is_none(),
+                        "level={level}: t1 stayed dropped across restart"
+                    );
+                    assert!(
+                        db2.custom_tables().sql_table_name("t2").is_some(),
+                        "level={level}: t2 still present before replay"
+                    );
+                    assert!(
+                        db2.list_databases().into_iter().any(|d| d == "mydb"),
+                        "level={level}: mydb still registered before replay"
+                    );
+                    let mut cfg2 = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("raft"),
+                        db2.clone(),
+                    );
+                    cfg2.snapshot_threshold = 0;
+                    let g2 = ShardRaftGroup::open(cfg2).unwrap();
+                    g2.runtime.lock().unwrap().active_apply_level = level;
+                    g2.runtime.lock().unwrap().node.commit_index = 1;
+                    g2.apply_committed().unwrap();
+                    assert_eq!(g2.last_applied_index(), 1);
+                    let mut dbs = db2.list_databases();
+                    dbs.sort();
+                    let out = (
+                        dbs,
+                        db2.custom_tables().sql_table_name("t1").is_some(),
+                        db2.custom_tables().sql_table_name("t2").is_some(),
+                    );
+                    drop(g2);
+                    drop(db2);
+                    let _ = fs::remove_dir_all(&dir);
+                    out
                 };
-                g.handle_append_entries_deferred(&ae).unwrap();
-                let ct_dir = dir.join("db").join("custom_tables");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&ct_dir, fs::Permissions::from_mode(0o500)).unwrap();
-                }
-                let res = g.apply_committed();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&ct_dir, fs::Permissions::from_mode(0o700)).unwrap();
-                }
-                assert!(
-                    res.is_err(),
-                    "level={level}: read-only custom_tables must halt DROP DATABASE on second table"
-                );
-                assert_eq!(g.last_applied_index(), 0);
-                // Retry once writable: finishes dropping remaining table & database.
-                g.apply_committed().unwrap();
-                assert_eq!(g.last_applied_index(), 1);
-                assert!(!db.list_databases().into_iter().any(|d| d == "mydb"));
-                assert!(db.custom_tables().sql_table_name("t1").is_none());
-                assert!(db.custom_tables().sql_table_name("t2").is_none());
-                drop(g);
-                drop(db);
-                let _ = fs::remove_dir_all(&dir);
+                let want = run_drop_db(false);
+                let got = run_drop_db(true);
+                assert_eq!(got, want, "drop_db fault + restart level={level}");
+                assert!(!got.0.iter().any(|d| d == "mydb"));
+                assert!(!got.1);
+                assert!(!got.2);
             }
 
-            // 2. `CREATE OR REPLACE MATERIALIZED VIEW ... ENGINE` with fault / stop after drop.
+            // 2. `CREATE OR REPLACE MATERIALIZED VIEW ... ENGINE` with a real StorageFull fault
+            // right AFTER `drop_mv_checked` (so the old MV is gone on disk), restart from disk,
+            // replay, and verify final MV definition matches an uninterrupted server.
             {
                 let stmts = [
-                    "CREATE OR REPLACE MATERIALIZED VIEW mv_rep ENGINE = AggregatingMergeTree ORDER BY model AS SELECT model, countState() AS c FROM spans GROUP BY model",
+                    "CREATE OR REPLACE MATERIALIZED VIEW mv_rep ENGINE = AggregatingMergeTree ORDER BY model AS SELECT model, countState() AS c, sumState(cost_usd) AS s FROM spans GROUP BY model",
                 ];
                 let body = migration_json_body("v_mv_rep", "statements", &stmts);
-                let (want, got) = run_migration_checkpoint_stop_case(
-                    "mig_mv_rep",
-                    level,
-                    |db| {
+                let cmd =
+                    det_migration_admin_write("/api/v1/admin/migrations/record", body.as_bytes());
+                let run_or_replace = |inject_fault: bool| -> (bool, String) {
+                    let tag = if inject_fault {
+                        "mig_mv_rep_fault"
+                    } else {
+                        "mig_mv_rep_unint"
+                    };
+                    let dir = temp_dir(&format!("{tag}_l{level}"));
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:19955".to_string());
+                    let mv_sig = |db: &TrajectDb| -> (bool, String) {
+                        let def = db.mv_catalog().get_mv_by_name("mv_rep").unwrap();
+                        let present = def.is_some();
+                        let sig = def
+                            .map(|d| {
+                                let mut j = d.to_json();
+                                if let JsonValue::Object(ref mut m) = j {
+                                    m.remove("created_ns");
+                                }
+                                j.to_canonical_string()
+                            })
+                            .unwrap_or_default();
+                        (present, sig)
+                    };
+                    {
+                        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
                         db.query(
                             "CREATE MATERIALIZED VIEW mv_rep ENGINE = AggregatingMergeTree ORDER BY model AS SELECT model, countState() AS c FROM spans GROUP BY model",
                         )
                         .unwrap();
-                    },
-                    "/api/v1/admin/migrations/record",
-                    &body,
-                    MigrationTestHookPoint::AfterEffect {
-                        stmt_idx: 0,
-                        action_idx: None,
-                    },
-                    |db| db.mv_catalog().has_mv_by_name("mv_rep").unwrap(),
+                        let mut cfg = ShardRaftConfig::new(
+                            0,
+                            2,
+                            "127.0.0.1:0",
+                            peers.clone(),
+                            dir.join("raft"),
+                            db.clone(),
+                        );
+                        cfg.snapshot_threshold = 0;
+                        let g = ShardRaftGroup::open(cfg).unwrap();
+                        g.runtime.lock().unwrap().active_apply_level = level;
+                        let ae = AppendEntriesReq {
+                            term: 1,
+                            leader_id: 1,
+                            prev_log_index: 0,
+                            prev_log_term: 0,
+                            entries: vec![RaftLogEntry {
+                                index: 1,
+                                term: 1,
+                                command: cmd.to_log_bytes_issued(
+                                    level,
+                                    None,
+                                    LogEnvelopeFlags::default(),
+                                ),
+                            }],
+                            leader_commit: 1,
+                        };
+                        g.handle_append_entries_deferred(&ae).unwrap();
+                        if !inject_fault {
+                            g.apply_committed().unwrap();
+                            assert_eq!(g.last_applied_index(), 1);
+                            let out = mv_sig(&db);
+                            drop(g);
+                            drop(db);
+                            let _ = fs::remove_dir_all(&dir);
+                            return out;
+                        }
+                        let fired = Arc::new(AtomicBool::new(false));
+                        let fired_h = Arc::clone(&fired);
+                        let res = with_migration_test_hook(
+                            move |pt| {
+                                if pt == MigrationTestHookPoint::AfterOrReplaceMvDrop
+                                    && !fired_h.swap(true, Ordering::AcqRel)
+                                {
+                                    return Err(DbError::Io(std::io::Error::new(
+                                        std::io::ErrorKind::StorageFull,
+                                        "simulated disk full after OR REPLACE mv drop",
+                                    )));
+                                }
+                                Ok(())
+                            },
+                            || g.apply_committed(),
+                        );
+                        assert!(
+                            fired.load(Ordering::Acquire),
+                            "level={level}: drop hook must fire"
+                        );
+                        assert!(
+                            res.is_err(),
+                            "level={level}: disk full after MV drop must halt apply"
+                        );
+                        assert_eq!(g.last_applied_index(), 0);
+                        assert!(
+                            !db.mv_catalog().has_mv_by_name("mv_rep").unwrap(),
+                            "level={level}: mv_rep must be absent after drop before recovery"
+                        );
+                    }
+                    // Restart cleanly from disk, verify mv_rep is absent before replay, then replay.
+                    let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                    assert!(
+                        !db2.mv_catalog().has_mv_by_name("mv_rep").unwrap(),
+                        "level={level}: mv_rep stayed dropped across restart before replay"
+                    );
+                    let mut cfg2 = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("raft"),
+                        db2.clone(),
+                    );
+                    cfg2.snapshot_threshold = 0;
+                    let g2 = ShardRaftGroup::open(cfg2).unwrap();
+                    g2.runtime.lock().unwrap().active_apply_level = level;
+                    g2.runtime.lock().unwrap().node.commit_index = 1;
+                    g2.apply_committed().unwrap();
+                    assert_eq!(g2.last_applied_index(), 1);
+                    let out = mv_sig(&db2);
+                    drop(g2);
+                    drop(db2);
+                    let _ = fs::remove_dir_all(&dir);
+                    out
+                };
+                let want = run_or_replace(false);
+                let got = run_or_replace(true);
+                assert_eq!(got, want, "or_replace_mv fault + restart level={level}");
+                assert!(got.0);
+                assert!(
+                    got.1.contains("cost_usd"),
+                    "level={level}: replaced MV must have the new definition"
                 );
-                assert_eq!(got, want, "or_replace_mv level={level}");
-                assert!(got);
+            }
+
+            // 3. `RENAME TABLE Events TO events_v2; CREATE TABLE events (...); <400>`:
+            // saved-failure replay must rebuild `RENAME TABLE events_v2 TO Events` strictly from
+            // statement text (never querying the live catalog, which now holds lowercase `events`),
+            // matching an uninterrupted replica exactly.
+            if level >= 3 {
+                let stmts = [
+                    "RENAME TABLE Events TO events_v2",
+                    "CREATE TABLE events (id Int64) ENGINE = MergeTree ORDER BY id",
+                    "INSERT INTO no_such_tbl_for_rename_inv VALUES (1)",
+                ];
+                let body = migration_json_body("v_rename_case_inv", "statements", &stmts);
+                let cmd =
+                    det_migration_admin_write("/api/v1/admin/migrations/record", body.as_bytes());
+                let stamped_bytes = {
+                    let raw = cmd.to_log_bytes_issued(level, None, LogEnvelopeFlags::default());
+                    let mut val = json::parse(std::str::from_utf8(&raw).unwrap()).unwrap();
+                    if let JsonValue::Object(ref mut map) = val {
+                        map.insert(SEMANTICS_LEVEL_ENVELOPE_KEY.into(), JsonValue::Int(1));
+                    }
+                    val.to_canonical_string().into_bytes()
+                };
+                let run_one = |tag: &str, inject_stop: bool| {
+                    let dir = temp_dir(&format!("{tag}_l{level}"));
+                    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                    db.query("CREATE TABLE Events (id Int64) ENGINE = MergeTree ORDER BY id")
+                        .unwrap();
+                    let raft_dir = dir.join("raft");
+                    let open_g = |d: Arc<TrajectDb>| {
+                        let mut peers = HashMap::new();
+                        peers.insert(1u64, "127.0.0.1:0".to_string());
+                        let mut cfg = ShardRaftConfig::new(
+                            0,
+                            2,
+                            "127.0.0.1:0",
+                            peers,
+                            raft_dir.clone(),
+                            d,
+                        );
+                        cfg.snapshot_threshold = 0;
+                        let g = ShardRaftGroup::open(cfg).unwrap();
+                        g.runtime.lock().unwrap().active_apply_level = level;
+                        g
+                    };
+                    let g = open_g(db.clone());
+                    let entry = RaftLogEntry {
+                        term: 1,
+                        index: 1,
+                        command: stamped_bytes.clone(),
+                    };
+                    let (resp, _) = g
+                        .handle_append_entries_deferred(&AppendEntriesReq {
+                            term: 1,
+                            leader_id: 1,
+                            prev_log_index: 0,
+                            prev_log_term: 0,
+                            entries: vec![entry],
+                            leader_commit: 1,
+                        })
+                        .unwrap();
+                    assert!(resp.success);
+                    if inject_stop {
+                        let fired = Arc::new(AtomicBool::new(false));
+                        let fh = Arc::clone(&fired);
+                        let res = with_migration_test_hook(
+                            move |pt| {
+                                if pt == (MigrationTestHookPoint::AfterFailureSaved { stmt_idx: 2 })
+                                    && !fh.swap(true, Ordering::AcqRel)
+                                {
+                                    return Err(DbError::Storage("stop after failure saved".into()));
+                                }
+                                Ok(())
+                            },
+                            || g.apply_committed(),
+                        );
+                        assert!(fired.load(Ordering::Acquire));
+                        assert!(res.is_err());
+                        drop(g);
+                        drop(db);
+                        let db2 =
+                            Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                        let g2 = open_g(db2.clone());
+                        g2.runtime.lock().unwrap().node.commit_index = 1;
+                        g2.apply_committed().unwrap();
+                        assert_eq!(g2.last_applied_index(), 1);
+                        let names = db2
+                            .custom_tables()
+                            .table_name_uuids()
+                            .unwrap()
+                            .into_iter()
+                            .map(|(n, _)| n)
+                            .collect::<Vec<_>>();
+                        let applied = db2.migrations().is_applied("v_rename_case_inv").unwrap();
+                        drop(g2);
+                        drop(db2);
+                        let _ = fs::remove_dir_all(&dir);
+                        (names, applied)
+                    } else {
+                        g.apply_committed().unwrap();
+                        assert_eq!(g.last_applied_index(), 1);
+                        let names = db
+                            .custom_tables()
+                            .table_name_uuids()
+                            .unwrap()
+                            .into_iter()
+                            .map(|(n, _)| n)
+                            .collect::<Vec<_>>();
+                        let applied = db.migrations().is_applied("v_rename_case_inv").unwrap();
+                        drop(g);
+                        drop(db);
+                        let _ = fs::remove_dir_all(&dir);
+                        (names, applied)
+                    }
+                };
+                let want = run_one("mig_rename_case_inv_want", false);
+                let got = run_one("mig_rename_case_inv_got", true);
+                assert_eq!(
+                    got, want,
+                    "level={level}: RENAME TABLE inverse casing on replay must match uninterrupted server"
+                );
+                assert_eq!(got, (vec!["Events".to_string()], false));
             }
         }
     }
@@ -62057,8 +62491,8 @@ mod tests {
                 assert!(got);
             }
 
-            // 4. `BEGIN; CREATE VIEW v_tx; COMMIT` stopped at BEGIN state write/effect: records 400
-            // (0A000), does not wedge server, matches uninterrupted server.
+            // 4. `BEGIN; CREATE VIEW v_tx; COMMIT` stopped at CREATE VIEW (`AfterFailureSaved { stmt_idx: 1 }`):
+            // records 400 (0A000), does not wedge server, matches uninterrupted server.
             {
                 let stmts = ["BEGIN", "CREATE VIEW v_tx AS SELECT 1 AS x", "COMMIT"];
                 let body = migration_json_body("v_view_in_tx", "statements", &stmts);
@@ -62068,10 +62502,7 @@ mod tests {
                     |_| {},
                     "/api/v1/admin/migrations/record",
                     &body,
-                    MigrationTestHookPoint::AfterEffect {
-                        stmt_idx: 0,
-                        action_idx: None,
-                    },
+                    MigrationTestHookPoint::AfterFailureSaved { stmt_idx: 1 },
                     |db| db.migration_catalog_stored_view("v_tx").unwrap().is_some(),
                 );
                 assert_eq!(got, want, "view_in_tx level={level}");
@@ -62306,21 +62737,18 @@ mod tests {
                         leader_commit: 1,
                     };
                     g.handle_append_entries_deferred(&ae).unwrap();
-                    let ss_dir = dir.join("db");
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        fs::set_permissions(&ss_dir, fs::Permissions::from_mode(0o500)).unwrap();
-                    }
+                    // Replace `builtin_schema_extensions.json` with a directory so atomic rename
+                    // fails with an I/O error on both Unix and Windows (and even under root).
+                    let ext_path = dir.join("db").join("builtin_schema_extensions.json");
+                    let orig_ext = fs::read(&ext_path).unwrap();
+                    fs::remove_file(&ext_path).unwrap();
+                    fs::create_dir(&ext_path).unwrap();
                     let res = g.apply_committed();
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        fs::set_permissions(&ss_dir, fs::Permissions::from_mode(0o700)).unwrap();
-                    }
+                    fs::remove_dir(&ext_path).unwrap();
+                    fs::write(&ext_path, &orig_ext).unwrap();
                     assert!(
                         res.is_err(),
-                        "level={level}: read-only stateless_state must halt ALTER TABLE spans MODIFY COLUMN"
+                        "level={level}: blocked builtin_schema_extensions.json must halt ALTER TABLE spans MODIFY COLUMN"
                     );
                     assert_eq!(g.last_applied_index(), 0);
                 }
@@ -62354,14 +62782,14 @@ mod tests {
             // recorded failure (never falsely treated as finished!).
             if level == 1 {
                 let stmts = [
-                    "CREATE DICTIONARY bad_d (id UInt64, v String) PRIMARY KEY id SOURCE(TABLE(NAME 'bad_src')) LAYOUT(HASHED()) LIFETIME(0)",
+                    "CREATE DICTIONARY bad_d (id UInt64, v String) PRIMARY KEY id SOURCE(TABLE('bad_src')) LAYOUT(HASHED()) LIFETIME(0)",
                 ];
                 let body = migration_json_body("v_bad_dict_l1", "statements", &stmts);
                 let dir = temp_dir("mig_bad_dict_l1");
                 let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
-                db.query("CREATE TABLE Bad_Src (id UInt64, v String) ENGINE = MergeTree ORDER BY id")
+                db.query("CREATE TABLE bad_src (wrong_col String) ENGINE = MergeTree ORDER BY wrong_col")
                     .unwrap();
-                db.query("INSERT INTO Bad_Src VALUES (1, 'x')").unwrap();
+                db.query("INSERT INTO bad_src VALUES ('x')").unwrap();
                 let raft_dir = dir.join("raft");
                 let mut cfg = ShardRaftConfig::new(
                     0,
@@ -62390,8 +62818,16 @@ mod tests {
                 };
                 // Let `CREATE DICTIONARY bad_d` run at level 1 (installs empty def then fails load),
                 // and block `save_recorded_failure` from writing `raft/migration_entry.state`!
-                let persist_dir = raft_dir.join("multi_raft").join("shard_0");
-                let persist_dir_hook = persist_dir.clone();
+                // Cross-platform fault: swap `migration_entry.state` for a directory right after
+                // `AfterStateWrite` so `save_recorded_failure`'s atomic rename fails on Unix & Windows,
+                // then restore the exact pre-failure bytes before retry.
+                let state_path = raft_dir
+                    .join("multi_raft")
+                    .join("shard_0")
+                    .join(MIGRATION_ENTRY_STATE_FILE);
+                let state_path_hook = state_path.clone();
+                let saved_bytes: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+                let saved_bytes_hook = Arc::clone(&saved_bytes);
                 let armed = Arc::new(AtomicBool::new(false));
                 let armed_h = Arc::clone(&armed);
                 let r = with_migration_test_hook(
@@ -62403,25 +62839,17 @@ mod tests {
                             })
                             && !armed_h.swap(true, Ordering::AcqRel)
                         {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                fs::set_permissions(
-                                    &persist_dir_hook,
-                                    fs::Permissions::from_mode(0o500),
-                                )
-                                .unwrap();
-                            }
+                            let raw = fs::read(&state_path_hook).unwrap();
+                            *saved_bytes_hook.lock().unwrap() = Some(raw);
+                            fs::remove_file(&state_path_hook).unwrap();
+                            fs::create_dir(&state_path_hook).unwrap();
                         }
                         Ok(())
                     },
                     || g.apply_committed(),
                 );
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&persist_dir, fs::Permissions::from_mode(0o700)).unwrap();
-                }
+                fs::remove_dir(&state_path).unwrap();
+                fs::write(&state_path, saved_bytes.lock().unwrap().as_ref().unwrap()).unwrap();
                 assert!(armed.load(Ordering::Acquire));
                 assert!(
                     r.is_err(),
@@ -62431,8 +62859,9 @@ mod tests {
                     db.dictionaries().get_dictionary("bad_d").unwrap().is_some(),
                     "level=1: empty dict definition was installed before load failed"
                 );
-                // Retry: `bad_d` already exists on disk, but catalog_hash is None below level 2,
-                // so replay MUST record failure (>= 400), NOT falsely treat as succeeded!
+                // Retry: `bad_d` already exists on disk as an unloaded definition, so at level 1
+                // `migration_dict_present(..., require_loaded=true)` is still `false` and replay
+                // MUST record failure (>= 400), NOT falsely treat as succeeded!
                 g.apply_committed().unwrap();
                 assert_eq!(g.last_applied_index(), idx);
                 let resp = g
@@ -62537,33 +62966,20 @@ mod tests {
                         leader_commit: 1,
                     };
                     g.handle_append_entries_deferred(&ae).unwrap();
-                    // Fault the custom table dir (level >= 2 flush, after key removal) or
-                    // block `kms/shredded_keys.tae2` rename with a directory (level 1, since
-                    // `atomic_write_kms_file` resets `kms/` permissions to 0700).
-                    let blocker_dir = dir.join("db").join("kms").join("shredded_keys.tae2");
-                    let ct_enc_dir = dir.join("db").join("custom_tables").join("enc_fl");
-                    if level >= 2 {
-                        fs::create_dir_all(&ct_enc_dir).unwrap();
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            fs::set_permissions(&ct_enc_dir, fs::Permissions::from_mode(0o500))
-                                .unwrap();
-                        }
+                    // Cross-platform fault (works on Unix & Windows without chmod): block
+                    // `custom_tables/enc_fl/manifest.json` (level >= 2 flush, after key removal)
+                    // or `kms/shredded_keys.tae2` (level 1) with a directory so atomic rename fails.
+                    let blocker_dir = if level >= 2 {
+                        dir.join("db")
+                            .join("custom_tables")
+                            .join("enc_fl")
+                            .join("manifest.json")
                     } else {
-                        fs::create_dir_all(&blocker_dir).unwrap();
-                    }
+                        dir.join("db").join("kms").join("shredded_keys.tae2")
+                    };
+                    fs::create_dir_all(&blocker_dir).unwrap();
                     let res = g.apply_committed();
-                    if level >= 2 {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            fs::set_permissions(&ct_enc_dir, fs::Permissions::from_mode(0o700))
-                                .unwrap();
-                        }
-                    } else {
-                        fs::remove_dir(&blocker_dir).unwrap();
-                    }
+                    fs::remove_dir(&blocker_dir).unwrap();
                     assert!(
                         res.is_err(),
                         "level={level}: fault during SHRED flush/receipt must halt apply"
@@ -62721,6 +63137,472 @@ mod tests {
                 }));
                 assert_eq!(got, want, "shred_drop_rename level={level}");
                 assert_eq!(got, (true, vec![vec![JsonValue::Int(99)]]));
+            }
+        }
+    }
+
+    #[test]
+    fn migration_checkpoint_step5_dicts_aliases_traces_mem_rollback_and_oidc_failure() {
+        for level in [1u32, 2, 3] {
+            // 1. `CREATE DICTIONARY` from `INLINE` and from `TABLE` (non-empty AND 0-row), each
+            // preceded by `CREATE TABLE pre_keep` + `INSERT INTO pre_keep VALUES (77)`, stopped at
+            // `AfterEffect`: must finish cleanly and keep `pre_keep` + row `77` at ALL levels 1/2/3!
+            for (tag, dict_sql, setup_table) in [
+                (
+                    "dict_inline",
+                    "CREATE DICTIONARY d_inl (id UInt64, v String) PRIMARY KEY id SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)",
+                    false,
+                ),
+                (
+                    "dict_table_rows",
+                    "CREATE DICTIONARY d_tbl (id UInt64, v String) PRIMARY KEY id SOURCE(TABLE('dict_src')) LAYOUT(HASHED()) LIFETIME(0)",
+                    true,
+                ),
+            ] {
+                let stmts = [
+                    "CREATE TABLE pre_keep (id Int64) ENGINE = MergeTree ORDER BY id",
+                    "INSERT INTO pre_keep VALUES (77)",
+                    dict_sql,
+                ];
+                let body = migration_json_body(&format!("v_{tag}"), "statements", &stmts);
+                let (want, got) = run_migration_checkpoint_stop_case(
+                    &format!("mig_{tag}"),
+                    level,
+                    |db| {
+                        if setup_table {
+                            db.query("CREATE TABLE dict_src (id UInt64, v String) ENGINE = MergeTree ORDER BY id")
+                                .unwrap();
+                            db.query("INSERT INTO dict_src VALUES (1, 'ok')").unwrap();
+                        }
+                    },
+                    "/api/v1/admin/migrations/record",
+                    &body,
+                    MigrationTestHookPoint::AfterEffect {
+                        stmt_idx: 2,
+                        action_idx: None,
+                    },
+                    |db| {
+                        let dname = if setup_table { "d_tbl" } else { "d_inl" };
+                        (
+                            db.dictionaries().get_dictionary(dname).unwrap().is_some(),
+                            db.dictionaries().entry_count(dname).unwrap(),
+                            db.query("SELECT id FROM pre_keep ORDER BY id").unwrap().rows,
+                        )
+                    },
+                );
+                assert_eq!(got, want, "{tag} level={level}");
+                let expected_entries = usize::from(setup_table);
+                assert_eq!(
+                    got,
+                    (true, expected_entries, vec![vec![JsonValue::Int(77)]])
+                );
+            }
+
+            // 1b. Level 1/2/3: `CREATE DICTIONARY` from a 0-row `TABLE` stopped at `AfterEffect`.
+            {
+                let stmts = [
+                    "CREATE TABLE pre_keep (id Int64) ENGINE = MergeTree ORDER BY id",
+                    "INSERT INTO pre_keep VALUES (77)",
+                    "CREATE DICTIONARY d_tbl_empty (id UInt64, v String) PRIMARY KEY id SOURCE(TABLE('dict_src_empty')) LAYOUT(HASHED()) LIFETIME(0)",
+                ];
+                let body = migration_json_body("v_dict_tbl_empty", "statements", &stmts);
+                let (want, got) = run_migration_checkpoint_stop_case(
+                    "mig_dict_tbl_empty",
+                    level,
+                    |db| {
+                        db.query("CREATE TABLE dict_src_empty (id UInt64, v String) ENGINE = MergeTree ORDER BY id")
+                            .unwrap();
+                    },
+                    "/api/v1/admin/migrations/record",
+                    &body,
+                    MigrationTestHookPoint::AfterEffect {
+                        stmt_idx: 2,
+                        action_idx: None,
+                    },
+                    |db| {
+                        (
+                            db.dictionaries()
+                                .get_dictionary("d_tbl_empty")
+                                .unwrap()
+                                .is_some(),
+                            db.query("SELECT id FROM pre_keep ORDER BY id").unwrap().rows,
+                        )
+                    },
+                );
+                assert_eq!(got, want, "dict_tbl_empty level={level}");
+                assert_eq!(got, (true, vec![vec![JsonValue::Int(77)]]));
+            }
+
+            // 2. `ALTER TABLE observations ADD COLUMN` (alias of `spans`) and
+            //    `ALTER TABLE annotations ADD COLUMN`, each preceded by `pre_keep` + row `77`.
+            for (tag, alter_sql, canonical, col_name) in [
+                (
+                    "alter_observations",
+                    "ALTER TABLE observations ADD COLUMN obs_ext String",
+                    "spans",
+                    "obs_ext",
+                ),
+                (
+                    "alter_annotations",
+                    "ALTER TABLE annotations ADD COLUMN ann_ext String",
+                    "scores",
+                    "ann_ext",
+                ),
+            ] {
+                let stmts = [
+                    "CREATE TABLE pre_keep (id Int64) ENGINE = MergeTree ORDER BY id",
+                    "INSERT INTO pre_keep VALUES (77)",
+                    alter_sql,
+                ];
+                let body = migration_json_body(&format!("v_{tag}"), "statements", &stmts);
+                let (want, got) = run_migration_checkpoint_stop_case(
+                    &format!("mig_{tag}"),
+                    level,
+                    |_| {},
+                    "/api/v1/admin/migrations/record",
+                    &body,
+                    MigrationTestHookPoint::AfterEffect {
+                        stmt_idx: 2,
+                        action_idx: Some(0),
+                    },
+                    |db| {
+                        (
+                            db.builtin_table_extensions(canonical)
+                                .iter()
+                                .any(|c| c.name == col_name),
+                            db.query("SELECT id FROM pre_keep ORDER BY id").unwrap().rows,
+                        )
+                    },
+                );
+                assert_eq!(got, want, "{tag} level={level}");
+                assert_eq!(got, (true, vec![vec![JsonValue::Int(77)]]));
+            }
+
+            // 3. Legacy `CREATE TABLE traces (id TEXT, v TEXT)` preceded by `pre_keep` + row `77`.
+            {
+                let stmts = [
+                    "CREATE TABLE pre_keep (id Int64) ENGINE = MergeTree ORDER BY id",
+                    "INSERT INTO pre_keep VALUES (77)",
+                    "CREATE TABLE traces (id TEXT, v TEXT)",
+                ];
+                let body = migration_json_body("v_create_traces", "statements", &stmts);
+                let (want, got) = run_migration_checkpoint_stop_case(
+                    "mig_create_traces",
+                    level,
+                    |_| {},
+                    "/api/v1/admin/migrations/record",
+                    &body,
+                    MigrationTestHookPoint::AfterEffect {
+                        stmt_idx: 2,
+                        action_idx: None,
+                    },
+                    |db| {
+                        (
+                            db.custom_tables().sql_table_name("traces").is_some(),
+                            db.query("SELECT id FROM pre_keep ORDER BY id").unwrap().rows,
+                        )
+                    },
+                );
+                assert_eq!(got, want, "create_traces level={level}");
+                assert_eq!(got, (true, vec![vec![JsonValue::Int(77)]]));
+            }
+
+            // 4. Write of `migration_entry.state` fails right behind `CREATE DICTIONARY` (before
+            //    the next statement starts), then the SAME process retries and finishes cleanly
+            //    without dropping `pre_keep`.
+            {
+                let stmts = [
+                    "CREATE TABLE pre_keep (id Int64) ENGINE = MergeTree ORDER BY id",
+                    "INSERT INTO pre_keep VALUES (77)",
+                    "CREATE DICTIONARY d_same_proc (id UInt64, v String) PRIMARY KEY id SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)",
+                    "INSERT INTO pre_keep VALUES (88)",
+                ];
+                let body = migration_json_body("v_dict_state_fail", "statements", &stmts);
+                let dir = temp_dir(&format!("mig_dict_state_fail_l{level}"));
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                let raft_dir = dir.join("raft");
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:19956".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    raft_dir.clone(),
+                    db.clone(),
+                );
+                cfg.snapshot_threshold = 0;
+                let g = ShardRaftGroup::open(cfg).unwrap();
+                g.runtime.lock().unwrap().active_apply_level = level;
+                let cmd =
+                    det_migration_admin_write("/api/v1/admin/migrations/record", body.as_bytes());
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: cmd.to_log_bytes_issued(level, None, LogEnvelopeFlags::default()),
+                    }],
+                    leader_commit: 1,
+                };
+                g.handle_append_entries_deferred(&ae).unwrap();
+                let state_path = raft_dir
+                    .join("multi_raft")
+                    .join("shard_0")
+                    .join(MIGRATION_ENTRY_STATE_FILE);
+                let state_path_hook = state_path.clone();
+                let saved_bytes: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+                let saved_bytes_hook = Arc::clone(&saved_bytes);
+                let armed = Arc::new(AtomicBool::new(false));
+                let armed_h = Arc::clone(&armed);
+                let res = with_migration_test_hook(
+                    move |pt| {
+                        if pt
+                            == (MigrationTestHookPoint::AfterEffect {
+                                stmt_idx: 2,
+                                action_idx: None,
+                            })
+                            && !armed_h.swap(true, Ordering::AcqRel)
+                        {
+                            let raw = fs::read(&state_path_hook).unwrap();
+                            *saved_bytes_hook.lock().unwrap() = Some(raw);
+                            fs::remove_file(&state_path_hook).unwrap();
+                            fs::create_dir(&state_path_hook).unwrap();
+                        }
+                        Ok(())
+                    },
+                    || g.apply_committed(),
+                );
+                fs::remove_dir(&state_path).unwrap();
+                fs::write(&state_path, saved_bytes.lock().unwrap().as_ref().unwrap()).unwrap();
+                assert!(armed.load(Ordering::Acquire));
+                assert!(
+                    res.is_err(),
+                    "level={level}: blocked state write behind CREATE DICTIONARY must halt"
+                );
+                assert_eq!(g.last_applied_index(), 0);
+                // Same process retries once state path is writable again.
+                g.apply_committed().unwrap();
+                assert_eq!(g.last_applied_index(), 1);
+                assert!(db.migrations().is_applied("v_dict_state_fail").unwrap());
+                assert!(
+                    db.dictionaries()
+                        .get_dictionary("d_same_proc")
+                        .unwrap()
+                        .is_some()
+                );
+                assert_eq!(
+                    db.query("SELECT id FROM pre_keep ORDER BY id").unwrap().rows,
+                    vec![vec![JsonValue::Int(77)], vec![JsonValue::Int(88)]]
+                );
+                drop(g);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // 5. `ALTER TABLE spans ADD COLUMN ext_rb String` with failing disk write:
+            //    in-memory rollback ensures retry in the SAME process does NOT falsely see the
+            //    column as already added; once writable, retry succeeds AND survives restart!
+            {
+                let stmts = [
+                    "CREATE TABLE pre_keep (id Int64) ENGINE = MergeTree ORDER BY id",
+                    "INSERT INTO pre_keep VALUES (77)",
+                    "ALTER TABLE spans ADD COLUMN ext_rb String",
+                ];
+                let body = migration_json_body("v_spans_add_rb", "statements", &stmts);
+                let dir = temp_dir(&format!("mig_spans_add_rb_l{level}"));
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:19957".to_string());
+                {
+                    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers.clone(),
+                        dir.join("raft"),
+                        db.clone(),
+                    );
+                    cfg.snapshot_threshold = 0;
+                    let g = ShardRaftGroup::open(cfg).unwrap();
+                    g.runtime.lock().unwrap().active_apply_level = level;
+                    let cmd = det_migration_admin_write(
+                        "/api/v1/admin/migrations/record",
+                        body.as_bytes(),
+                    );
+                    let ae = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 0,
+                        prev_log_term: 0,
+                        entries: vec![RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: cmd.to_log_bytes_issued(
+                                level,
+                                None,
+                                LogEnvelopeFlags::default(),
+                            ),
+                        }],
+                        leader_commit: 1,
+                    };
+                    g.handle_append_entries_deferred(&ae).unwrap();
+                    // Block `builtin_schema_extensions.json` with a directory so disk write fails.
+                    let ext_path = dir.join("db").join("builtin_schema_extensions.json");
+                    fs::create_dir_all(&ext_path).unwrap();
+                    let r1 = g.apply_committed();
+                    assert!(
+                        r1.is_err(),
+                        "level={level}: blocked builtin_schema_extensions.json must halt ADD COLUMN"
+                    );
+                    assert_eq!(g.last_applied_index(), 0);
+                    assert!(
+                        !db.builtin_table_extensions("spans")
+                            .iter()
+                            .any(|c| c.name == "ext_rb"),
+                        "level={level}: failed disk write must roll back ext_rb from memory"
+                    );
+                    // Retry in SAME process while STILL blocked: must STILL halt (never falsely
+                    // treat as finished from stale in-memory state!).
+                    let r2 = g.apply_committed();
+                    assert!(
+                        r2.is_err(),
+                        "level={level}: second attempt while still blocked must keep halting"
+                    );
+                    assert_eq!(g.last_applied_index(), 0);
+                    // Unblock disk and retry in SAME process: succeeds and records migration!
+                    fs::remove_dir(&ext_path).unwrap();
+                    g.apply_committed().unwrap();
+                    assert_eq!(g.last_applied_index(), 1);
+                    assert!(db.migrations().is_applied("v_spans_add_rb").unwrap());
+                    assert!(
+                        db.builtin_table_extensions("spans")
+                            .iter()
+                            .any(|c| c.name == "ext_rb")
+                    );
+                    assert_eq!(
+                        db.query("SELECT id FROM pre_keep ORDER BY id").unwrap().rows,
+                        vec![vec![JsonValue::Int(77)]]
+                    );
+                }
+                // Restart from disk: `ext_rb` MUST still be present on disk!
+                let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                assert!(
+                    db2.builtin_table_extensions("spans")
+                        .iter()
+                        .any(|c| c.name == "ext_rb"),
+                    "level={level}: ext_rb must survive restart after same-process recovery"
+                );
+                assert_eq!(
+                    db2.query("SELECT id FROM pre_keep ORDER BY id").unwrap().rows,
+                    vec![vec![JsonValue::Int(77)]]
+                );
+                drop(db2);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // 6. OIDC-role filter test: `CREATE ROLE` that genuinely fails (duplicate role),
+            //    stopped at `AfterStateWrite`, an OIDC role is written before replay -> replay
+            //    MUST STILL record failure (OIDC role does not change `sql_roles` hash!).
+            {
+                let stmts = [
+                    "CREATE TABLE pre_keep (id Int64) ENGINE = MergeTree ORDER BY id",
+                    "CREATE ROLE dup_sql_role",
+                ];
+                let body = migration_json_body("v_oidc_role_filter", "statements", &stmts);
+                let dir = temp_dir(&format!("mig_oidc_role_filter_l{level}"));
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                db.query("CREATE ROLE dup_sql_role").unwrap();
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dir.join("raft"),
+                    db.clone(),
+                );
+                cfg.snapshot_threshold = 0;
+                let g = ShardRaftGroup::open(cfg).unwrap();
+                g.runtime.lock().unwrap().active_apply_level = level;
+                g.trigger_election().unwrap();
+                let cmd =
+                    det_migration_admin_write("/api/v1/admin/migrations/record", body.as_bytes());
+                let idx = {
+                    let mut rt = g.runtime.lock().unwrap();
+                    let i = rt
+                        .node
+                        .propose(cmd.to_log_bytes_issued(level, None, LogEnvelopeFlags::default()))
+                        .unwrap();
+                    let t = rt.node.current_term;
+                    rt.locally_proposed_entries.insert(i, t);
+                    rt.node.commit_index = i;
+                    i
+                };
+                let db_hook = db.clone();
+                let stopped = Arc::new(AtomicBool::new(false));
+                let stopped_h = Arc::clone(&stopped);
+                let r = with_migration_test_hook(
+                    move |pt| {
+                        if pt
+                            == (MigrationTestHookPoint::AfterStateWrite {
+                                stmt_idx: 1,
+                                action_idx: None,
+                            })
+                            && !stopped_h.swap(true, Ordering::AcqRel)
+                        {
+                            let mut inner = db_hook.inner.write().unwrap();
+                            let oidc_role = crate::security::GrantedRole::from(
+                                crate::security::RoleDef {
+                                    role_name: "oidc_concurrent_login".into(),
+                                    is_superuser: false,
+                                    can_write: false,
+                                    can_admin: false,
+                                    allowed_tables: HashSet::new(),
+                                    api_key: None,
+                                    created_ns: 1,
+                                },
+                            );
+                            inner
+                                .eval_lsm
+                                .put_role_with_origin(
+                                    &oidc_role,
+                                    crate::security::RoleOrigin::OidcScoped,
+                                )
+                                .unwrap();
+                            return Err(DbError::Storage("stop before failing CREATE ROLE".into()));
+                        }
+                        Ok(())
+                    },
+                    || g.apply_committed(),
+                );
+                assert!(stopped.load(Ordering::Acquire));
+                assert!(r.is_err());
+                // Replay: OIDC role must NOT change sql_roles hash, so duplicate CREATE ROLE
+                // MUST record failure (>= 400) and roll back `pre_keep`!
+                g.apply_committed().unwrap();
+                assert_eq!(g.last_applied_index(), idx);
+                let status = g
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .applied_http_responses
+                    .get(&idx)
+                    .map(|r| r.0);
+                assert!(
+                    status.is_some_and(|s| s >= 400),
+                    "level={level}: duplicate CREATE ROLE must still record failure, got {status:?}"
+                );
+                assert!(!db.migrations().is_applied("v_oidc_role_filter").unwrap());
+                assert!(
+                    db.custom_tables().sql_table_name("pre_keep").is_none(),
+                    "level={level}: pre_keep must be rolled back on recorded CREATE ROLE failure"
+                );
+                drop(g);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
             }
         }
     }
@@ -69234,10 +70116,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: a committed fence is durable before its applied watermark. A failed fence write
-    /// leaves the term, the watermark and `last_applied` unchanged, names the fence and a later
-    /// halted entry in `last_apply_error`, and is counted once across retries. Once storage is
-    /// writable again, the next pass writes the fenced term and then the watermark.
+    /// A committed fence is durable before its applied watermark. A failed fence write leaves
+    /// the term, the watermark and `last_applied` unchanged, names the fence and a later halted
+    /// entry in `last_apply_error`, and is counted once across retries. Once storage is writable
+    /// again, `apply_committed` writes the fenced term and watermark in the fence pass and then
+    /// halts on the undecodable entry in the next pass.
     #[test]
     fn tra65_fence_write_failure_keeps_batch_pending_and_visible() -> Result<()> {
         let dir = temp_dir("tra65_fence_write");

@@ -10507,8 +10507,14 @@ impl TrajectDb {
                     "database '{clean}' already exists"
                 )));
             }
-            guard.insert(clean);
-            persist_databases_file(&self.storage_root, &guard)?
+            guard.insert(clean.clone());
+            match persist_databases_file(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    guard.remove(&clean);
+                    return Err(err);
+                }
+            }
         };
         if let Some(s3_eng) = self.stateless_s3() {
             s3_eng.put_state_object(DATABASES_FILE, &persisted_bytes)?;
@@ -10562,6 +10568,8 @@ impl TrajectDb {
             };
             // Keep the database registered locally and on S3 until cleanup succeeds.
             // A partial table drop is not transactional, but DROP DATABASE can be retried.
+            #[cfg(test)]
+            let mut dropped_count = 0usize;
             for schema in self.custom_tables.list_tables()? {
                 if schema.database.eq_ignore_ascii_case(&clean) {
                     let dropped = self.custom_tables.drop_table_checked_in(
@@ -10572,6 +10580,15 @@ impl TrajectDb {
                     if dropped? {
                         self.dictionaries.invalidate_table_source(&schema.name);
                         let _ = self.mv_catalog.reset_custom_source_seq(&schema.name);
+                        #[cfg(test)]
+                        {
+                            dropped_count += 1;
+                            crate::cluster::multi_raft::fire_migration_test_hook(
+                                crate::cluster::multi_raft::MigrationTestHookPoint::AfterDropDatabaseTable {
+                                    dropped_count,
+                                },
+                            )?;
+                        }
                     }
                 }
             }
@@ -11477,7 +11494,15 @@ impl TrajectDb {
                 }
             }
             cols.push(col);
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            match persist_builtin_schema_extensions(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(cols) = guard.tables.get_mut(canonical) {
+                        cols.pop();
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
@@ -11522,8 +11547,16 @@ impl TrajectDb {
                     "extension column '{target}' not found on table '{canonical}'"
                 )));
             };
-            cols.remove(pos);
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            let removed = cols.remove(pos);
+            match persist_builtin_schema_extensions(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(cols) = guard.tables.get_mut(canonical) {
+                        cols.insert(pos, removed);
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
@@ -11561,9 +11594,9 @@ impl TrajectDb {
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let cols = guard.tables.entry(canonical.to_string()).or_default();
-            let Some(ext) = cols
-                .iter_mut()
-                .find(|existing| existing.name.eq_ignore_ascii_case(target))
+            let Some(pos) = cols
+                .iter()
+                .position(|existing| existing.name.eq_ignore_ascii_case(target))
             else {
                 if if_exists {
                     return Ok(());
@@ -11572,13 +11605,24 @@ impl TrajectDb {
                     "extension column '{target}' not found on table '{canonical}'"
                 )));
             };
-            ext.nullable = matches!(new_type, CustomColType::Nullable(_));
-            ext.col_type = new_type;
+            let prev = cols[pos].clone();
+            cols[pos].nullable = matches!(new_type, CustomColType::Nullable(_));
+            cols[pos].col_type = new_type;
             if new_default.is_some() || new_default_expr.is_some() {
-                ext.default_value = new_default;
-                ext.default_expr = new_default_expr;
+                cols[pos].default_value = new_default;
+                cols[pos].default_expr = new_default_expr;
             }
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            match persist_builtin_schema_extensions(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(cols) = guard.tables.get_mut(canonical)
+                        && let Some(slot) = cols.get_mut(pos)
+                    {
+                        *slot = prev;
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
@@ -11643,8 +11687,18 @@ impl TrajectDb {
                     "extension column '{new_trimmed}' already exists on table '{canonical}'"
                 )));
             }
-            cols[pos].name = new_trimmed.to_string();
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            let prev_name = std::mem::replace(&mut cols[pos].name, new_trimmed.to_string());
+            match persist_builtin_schema_extensions(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(cols) = guard.tables.get_mut(canonical)
+                        && let Some(slot) = cols.get_mut(pos)
+                    {
+                        slot.name = prev_name;
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
@@ -30439,21 +30493,19 @@ impl TrajectDb {
         Ok(out)
     }
 
-    /// Fallible read of built-in table extension columns for migration checkpoint hashing.
-    pub(crate) fn migration_catalog_builtin_extensions(
+    /// Fallible read of built-in table extension columns for an already-normalized canonical
+    /// built-in table name (`"spans"`, `"scores"`, or `"annotations"`).
+    pub(crate) fn migration_catalog_builtin_extensions_exact(
         &self,
-        table: &str,
-    ) -> Result<Option<Vec<BuiltinColumnExtension>>> {
-        let Some(canonical) = normalize_builtin_ext_table(table) else {
-            return Ok(None);
-        };
+        canonical: &str,
+    ) -> Result<Vec<BuiltinColumnExtension>> {
         let g = self
             .builtin_extensions
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut cols = g.tables.get(canonical).cloned().unwrap_or_default();
         cols.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Some(cols))
+        Ok(cols)
     }
 
     /// Fallible sorted listing of `(tenant_id, view_name)` from `rollup_view_index` (never calls
@@ -63658,22 +63710,38 @@ impl TrajectDb {
     /// Drop an O(1) incremental rollup materialized view belonging to `tenant_id`.
     pub fn drop_rollup_view(&self, name: &str, tenant_id: &str) -> Result<bool> {
         self.ensure_writable()?;
-        let removed = self.rollup_engine.drop_view(name, tenant_id)?;
-        if removed {
+        let Some(dropped_view) = self.rollup_engine.take_view(name, tenant_id)? else {
+            return Ok(false);
+        };
+        let key = (tenant_id.to_string(), name.to_string());
+        let had_index = {
+            let mut idx = self
+                .rollup_view_index
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let existed = idx.remove(&key);
+            self.has_rollup_views.store(!idx.is_empty(), Ordering::Release);
+            self.has_global_rollup_views
+                .store(idx.iter().any(|(t, _)| t.is_empty()), Ordering::Release);
+            existed
+        };
+        if let Err(err) = self.persist_rollup_state() {
+            self.rollup_engine.restore_view(dropped_view);
+            if had_index
+                && let Ok(mut idx) = self.rollup_view_index.write()
             {
-                let mut idx = self
-                    .rollup_view_index
-                    .write()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                idx.remove(&(tenant_id.to_string(), name.to_string()));
+                idx.insert(key);
                 self.has_rollup_views.store(!idx.is_empty(), Ordering::Release);
                 self.has_global_rollup_views
                     .store(idx.iter().any(|(t, _)| t.is_empty()), Ordering::Release);
             }
-            self.persist_rollup_state()?;
-            self.bump_data_generation();
+            return Err(err);
         }
-        Ok(removed)
+        crate::streaming::incremental_mv::IncrementalRollupEngine::finish_dropped_view(
+            dropped_view,
+        );
+        self.bump_data_generation();
+        Ok(true)
     }
 
     /// List incremental rollup materialized views (optionally scoped to `tenant_id`) with live stats.

@@ -7457,9 +7457,10 @@ impl MaterializedViewCatalog {
         if let Some(def) = idx.by_name.get(name) {
             return Ok(Some((**def).clone()));
         }
-        let low = name.to_ascii_lowercase();
-        if low != name
-            && let Some(def) = idx.by_name.get(&low)
+        if let Some((_, def)) = idx
+            .by_name
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
         {
             return Ok(Some((**def).clone()));
         }

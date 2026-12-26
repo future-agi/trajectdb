@@ -18372,27 +18372,19 @@ impl CustomTableStore {
         Ok(out)
     }
 
-    /// Return `(table_uuid, schema_version)` for one custom table (exact match, then ASCII
-    /// case-insensitive fallback), or `Ok(None)` if not registered.
-    pub(crate) fn table_uuid_and_schema_version(
+    /// Return `(table_uuid, schema_version)` for the already-resolved exact custom table name,
+    /// or `Ok(None)` if not registered.
+    pub(crate) fn table_uuid_and_schema_version_exact(
         &self,
-        table: &str,
+        actual_name: &str,
     ) -> Result<Option<(String, u64)>> {
         let guard = self
             .tables
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if let Some(st) = guard.get(table) {
-            return Ok(Some((
-                st.schema.table_uuid.clone(),
-                st.schema.schema_version,
-            )));
-        }
-        let found = guard
-            .values()
-            .find(|s| s.schema.name.eq_ignore_ascii_case(table))
-            .map(|st| (st.schema.table_uuid.clone(), st.schema.schema_version));
-        Ok(found)
+        Ok(guard
+            .get(actual_name)
+            .map(|st| (st.schema.table_uuid.clone(), st.schema.schema_version)))
     }
 
     /// Snapshot ownership and column metadata for every custom table, keyed by lowercased table
@@ -35301,7 +35293,10 @@ impl CustomTableStore {
         state.schema.columns.insert(insert_idx, col);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -35423,7 +35418,10 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
         self.block_cache.invalidate_table(table);
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -35501,7 +35499,10 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
         self.block_cache.invalidate_table(table);
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -35627,7 +35628,10 @@ impl CustomTableStore {
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -35703,7 +35707,10 @@ impl CustomTableStore {
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.block_cache.invalidate_table(table);
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         if let Some((shard_id, raft_index, step)) = raft_step {
             let table_dir = self.table_dir(&state.schema.name);
             fs::create_dir_all(&table_dir)?;
@@ -38928,7 +38935,10 @@ impl CustomTableStore {
         }
         state.schema.indexes.push(index);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -38981,7 +38991,10 @@ impl CustomTableStore {
             }
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -39045,7 +39058,10 @@ impl CustomTableStore {
                 }
             }
         }
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -39113,7 +39129,10 @@ impl CustomTableStore {
         }
         state.schema.projections.push(projection);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -39151,7 +39170,10 @@ impl CustomTableStore {
         };
         state.schema.projections.remove(pos);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -39192,7 +39214,10 @@ impl CustomTableStore {
             )));
         }
         self.flush_state_locked(table, state, false)?;
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -39266,7 +39291,10 @@ impl CustomTableStore {
         let _ = parse_ttl_for_dialect(trimmed, &state.schema, clickhouse)?;
         state.schema.ttl = Some(trimmed.to_string());
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -39289,7 +39317,10 @@ impl CustomTableStore {
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
         state.schema.ttl = None;
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -39328,7 +39359,10 @@ impl CustomTableStore {
             .settings
             .insert(key_trimmed.to_string(), val_trimmed);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
@@ -39355,7 +39389,10 @@ impl CustomTableStore {
             Some(comment.to_string())
         };
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        if let Err(err) = self.persist_entry(state, None) {
+            guard.discard();
+            return Err(err);
+        }
         drop(guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
