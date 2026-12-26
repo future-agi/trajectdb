@@ -109,6 +109,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_VOICE_SESSION_ALL_MATCH_AUTH`: all-match tenant scope checks on existing voice sessions.
 - `LEVEL_VOICE_TELEMETRY_NULLS`: nullable/unknown voice telemetry defaults.
 - `LEVEL_WIDE_INT_TOPK`: wide-integer numeric Top-K and `OPTIMIZE` ordering.
+- `LEVEL_WORKER_FULLTEXT_APPLY`: aligning scoped worker-thread `MATCHES` operand validation and `BM25_SCORE` evaluation with the replicated apply thread.
 
 Builds earlier than `1.13` (`1.12.0` and earlier) do not read `apply_level.state`, ignore the `apply_level` key and apply any entry they decode under their own rules. Do not run them against a shard directory that has adopted apply level 2 or 3, and do not roll a replica back in place to `1.12.0` (after level 2/3 adoption) or to `1.13.2` (after level 3 adoption). Restoring every replica of the shard together from the pre-upgrade backup is the only supported rollback once a higher apply level is adopted; see [rollback](#rollback).
 

@@ -76,6 +76,7 @@
 //! - [`LEVEL_VOICE_SESSION_ALL_MATCH_AUTH`]: all-match tenant scope checks on existing voice sessions.
 //! - [`LEVEL_VOICE_TELEMETRY_NULLS`]: nullable/unknown voice telemetry defaults.
 //! - [`LEVEL_WIDE_INT_TOPK`]: wide-integer (`UInt64`/`Int128`/`UInt128`) numeric Top-K ordering in custom-table queries.
+//! - [`LEVEL_WORKER_FULLTEXT_APPLY`]: aligning scoped worker-thread `MATCHES` operand validation and `BM25_SCORE` evaluation with the replicated apply thread.
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -1024,6 +1025,13 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 /// filename and uncapped outside archived-tape basename so a replicated migration containing
 /// `BACKUP TO` produces identical outcomes across mixed-version replicas.
 pub const LEVEL_BACKUP_STAGING_NAME: u32 = 3;
+
+/// First level at which scoped worker pool threads executing on behalf of a replicated Multi-Raft
+/// apply entry (`skip_eval_budget_active()`) match the main apply thread's lenient `MATCHES`
+/// operand parsing and `BM25_SCORE` evaluation rules. Below this level (levels 1 and 2), worker
+/// threads keep the `v1.13.2` uncapped fulltext operand check and `BM25_SCORE` behavior so
+/// committed entries apply identically across rolling upgrades.
+pub const LEVEL_WORKER_FULLTEXT_APPLY: u32 = 3;
 
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";

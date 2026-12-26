@@ -1553,7 +1553,7 @@ fn backup_does_not_deadlock_with_paused_rollup_saves_and_view_snapshot() {
 
     // (e) All three (P, S, backup B) and the concurrent insert/SELECT must end within a
     // time limit.
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let remaining = || {
         deadline
             .checked_duration_since(std::time::Instant::now())

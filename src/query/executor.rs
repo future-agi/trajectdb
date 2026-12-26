@@ -43959,7 +43959,9 @@ fn execute_select_leaf_inner(
     // syntax only with the default k1/b. Not while applying a replicated Multi-Raft entry: an
     // entry an older version accepted must apply the same way.
     let worker_l3_apply = crate::cluster::apply_level::skip_eval_budget_active()
-        && crate::cluster::apply_level::apply_semantics_at_least_forwarded(3);
+        && crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_WORKER_FULLTEXT_APPLY,
+        );
     if matches!(stmt.from, TableRef::Spans)
         && !(crate::engine::in_replicated_apply() || worker_l3_apply)
     {
@@ -44347,7 +44349,9 @@ fn execute_select_leaf_inner(
         && !(crate::engine::in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
             || (crate::cluster::apply_level::skip_eval_budget_active()
-                && crate::cluster::apply_level::apply_semantics_at_least_forwarded(3)));
+                && crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                    crate::cluster::apply_level::LEVEL_WORKER_FULLTEXT_APPLY,
+                )));
     if stmt_uses_bm25 && is_span_table {
         let eval_lsm_snap = guard_opt
             .as_ref()
@@ -130282,10 +130286,11 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
     let is_admin = caller.is_admin;
     let caller_tenant = caller.tenant_scope.as_deref();
     let has_span_rls_policy = match (&role_opt, active_role) {
-        (Some(role), Some(role_name)) if !role.is_superuser => guard
-            .policies_for_role_effective(role_name)?
-            .iter()
-            .any(|p| p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*"),
+        (Some(role), Some(role_name)) if !role.is_superuser => {
+            crate::engine::with_own_names(guard.policies_for_role_effective(role_name)?)
+                .iter()
+                .any(|p| p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*")
+        }
         _ => false,
     };
 
@@ -130376,6 +130381,7 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
         //    When the caller has a row policy on `spans` or `*`, each shard filters `experiments`
         //    against its local visible spans, so `experiments`/`experiment`/`dataset_runs` must
         //    be read from all shards and deduplicated by `experiment_id` instead of `single_shard`.
+        //    A policy on a second name of `spans` (such as `observations`) counts too.
         if is_default_db
             && matches!(
                 bare_low.as_str(),
@@ -135371,7 +135377,9 @@ pub(crate) fn validate_fulltext_query_operands(kind: &str, query: &str) -> Resul
         return Ok(());
     }
     if crate::cluster::apply_level::skip_eval_budget_active() {
-        if crate::cluster::apply_level::apply_semantics_at_least_forwarded(3) {
+        if crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_WORKER_FULLTEXT_APPLY,
+        ) {
             return Ok(());
         }
         return crate::storage::fulltext::ParsedBm25Query::validate_operands_uncapped(query)
@@ -155800,6 +155808,85 @@ mod tests {
             Some("single_shard"),
             "role without spans/`*` policy must route unshadowed `experiments` to single_shard: {no_rls_exp:?}"
         );
+
+        // Drop the shadowing custom tables so all three built-in experiment table names are
+        // unshadowed, then verify a role whose ONLY row policy is `ON observations` (a second name
+        // of `spans`) receives `"not_found"` for all three while a policy-free role gets
+        // `"single_shard"`.
+        db.query("DROP TABLE dataset_runs").unwrap();
+        db.query("DROP TABLE experiment").unwrap();
+        db.create_role(RoleDef {
+            role_name: "role_no_rls_all_exp".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from([
+                "experiments".into(),
+                "experiment".into(),
+                "dataset_runs".into(),
+            ]),
+            api_key: Some("k_no_rls_all_exp".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_role(RoleDef {
+            role_name: "role_obs_rls".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("k_obs_rls".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_obs_only".into(),
+            table_name: "observations".into(),
+            role_name: "role_obs_rls".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        let all_exp_names = vec![
+            "experiments".to_string(),
+            "experiment".to_string(),
+            "dataset_runs".to_string(),
+        ];
+        let no_rls_all_p =
+            mk_principal("role_no_rls_all_exp", Some("role_no_rls_all_exp"), false, vec![]);
+        let no_rls_all_res = resolve_table_routing_kinds_for_principal(
+            &db,
+            &no_rls_all_p,
+            "default",
+            &all_exp_names,
+        )
+        .unwrap();
+        let obs_rls_p = mk_principal(
+            "role_obs_rls",
+            Some("role_obs_rls"),
+            false,
+            vec!["tenant_a".into()],
+        );
+        let obs_rls_res = resolve_table_routing_kinds_for_principal(
+            &db,
+            &obs_rls_p,
+            "default",
+            &all_exp_names,
+        )
+        .unwrap();
+        for name in &all_exp_names {
+            assert_eq!(
+                no_rls_all_res.get(name).copied(),
+                Some("single_shard"),
+                "role without span policy must route unshadowed `{name}` to single_shard: {no_rls_all_res:?}"
+            );
+            assert_eq!(
+                obs_rls_res.get(name).copied(),
+                Some("not_found"),
+                "role with policy `ON observations` must not route `{name}` to single_shard: {obs_rls_res:?}"
+            );
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

@@ -2793,7 +2793,7 @@ fn failed_policy_broadcast_aborts() {
     });
 
     // While a rebalance is in flight, POST /api/v1/admin/migrations/record must refuse unrecorded migrations with 409.
-    let mig_body = br#"{"id":"0001_rls","sql":"CREATE POLICY p_mig ON spans FOR acme_reader USING (project_id = acme)"}"#;
+    let mig_body = br#"{"version":"0001_rls","sql":"CREATE POLICY p_mig ON spans FOR acme_reader USING (project_id = acme)"}"#;
     let (mst, _mhdrs, mbody) = http_req_with_status_and_headers(
         &coord_addr,
         "POST",
