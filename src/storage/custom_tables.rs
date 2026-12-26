@@ -4938,7 +4938,7 @@ fn ct_heavy_scan_min_rows() -> u64 {
 }
 
 /// Detect total host physical RAM in bytes (best-effort; falls back to 4 GiB).
-pub(crate) fn detect_host_ram_bytes() -> usize {
+pub fn detect_host_ram_bytes() -> usize {
     static HOST_RAM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *HOST_RAM.get_or_init(|| {
         #[cfg(target_os = "linux")]
@@ -4987,14 +4987,148 @@ pub(crate) fn configure_ct_heavy_scan_memory_budget(
     // Keep concurrent heavy-scan scratch strictly within half of remaining RAM after the block
     // cache (further capped by `2 * max_query_memory_bytes` when configured smaller), preventing
     // concurrent high-cardinality aggregations from driving Linux anon-RSS into OOM.
-    let half_avail = avail_after_cache / 2;
+    let third_avail = avail_after_cache / 3;
     let soft_budget = if max_query_memory_bytes > 0 {
-        half_avail.min(max_query_memory_bytes.saturating_mul(2))
+        third_avail.min(max_query_memory_bytes.saturating_mul(3) / 2)
     } else {
-        half_avail
+        third_avail
     }
     .max(512 * 1024 * 1024);
     global_ct_heavy_scan_gate().set_memory_budget_bytes(soft_budget);
+    // Keep the process-wide concurrent query memory cap aligned with block cache size.
+    let global_cap = (host_ram.saturating_mul(55) / 100)
+        .saturating_sub(block_cache_bytes)
+        .max(512 * 1024 * 1024);
+    GLOBAL_QUERY_MEMORY_LIMIT.store(global_cap, AtomicOrdering::Relaxed);
+}
+
+/// Default per-query memory limit for `trajectdb serve` when `--max-query-memory-mb` /
+/// `TRAJECTDB_MAX_QUERY_MEMORY_MB` is not explicitly configured: 25% of host RAM, clamped to
+/// `[256 MiB, 16 GiB]`.
+pub fn default_serve_max_query_memory_bytes() -> usize {
+    default_serve_max_query_memory_bytes_for_ram(detect_host_ram_bytes())
+}
+
+/// Pure helper computing the untuned `trajectdb serve` per-query memory budget for a given host RAM.
+pub fn default_serve_max_query_memory_bytes_for_ram(host_ram_bytes: usize) -> usize {
+    (host_ram_bytes / 4).clamp(256 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
+}
+
+static GLOBAL_QUERY_MEMORY_USED: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_QUERY_MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(0);
+static LAST_RSS_CHECK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CACHED_RSS_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub fn global_query_memory_limit_bytes() -> usize {
+    let configured = GLOBAL_QUERY_MEMORY_LIMIT.load(AtomicOrdering::Relaxed);
+    if configured > 0 {
+        return configured;
+    }
+    (detect_host_ram_bytes().saturating_mul(55) / 100).max(512 * 1024 * 1024)
+}
+
+#[inline]
+pub fn current_global_query_memory_used_bytes() -> usize {
+    GLOBAL_QUERY_MEMORY_USED.load(AtomicOrdering::Relaxed)
+}
+
+#[inline]
+fn read_process_rss_bytes_cached() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+        let prev = LAST_RSS_CHECK_MS.load(AtomicOrdering::Relaxed);
+        if now_ms.saturating_sub(prev) >= 10
+            && LAST_RSS_CHECK_MS
+                .compare_exchange(prev, now_ms, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+                .is_ok()
+        {
+            if let Ok(statm) = fs::read_to_string("/proc/self/statm") {
+                if let Some(pages_str) = statm.split_whitespace().nth(1) {
+                    if let Ok(pages) = pages_str.parse::<usize>() {
+                        let rss = pages.saturating_mul(4096);
+                        CACHED_RSS_BYTES.store(rss, AtomicOrdering::Relaxed);
+                        return rss;
+                    }
+                }
+            }
+        }
+        CACHED_RSS_BYTES.load(AtomicOrdering::Relaxed)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Fail closed with `ResourceExhausted` if live process RSS exceeds `rss_ratio_pct` of host RAM.
+#[inline]
+pub fn check_process_rss_guard_with(rss_bytes: usize, host_ram_bytes: usize) -> Result<()> {
+    let rss_limit = (host_ram_bytes.saturating_mul(60) / 100).max(512 * 1024 * 1024);
+    if rss_bytes > rss_limit {
+        return Err(DbError::ResourceExhausted(format!(
+            "query exceeded max_query_memory_bytes budget (process RSS {rss_bytes} > {rss_limit} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn check_process_rss_guard() -> Result<()> {
+    let rss = read_process_rss_bytes_cached();
+    if rss > 0 {
+        check_process_rss_guard_with(rss, detect_host_ram_bytes())?;
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn charge_global_query_memory(bytes: usize) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    check_process_rss_guard()?;
+    let limit = global_query_memory_limit_bytes();
+    let mut cur = GLOBAL_QUERY_MEMORY_USED.load(AtomicOrdering::Relaxed);
+    loop {
+        let next = cur.saturating_add(bytes);
+        if next > limit {
+            return Err(DbError::ResourceExhausted(format!(
+                "query exceeded max_query_memory_bytes budget (global active {next} > {limit} bytes)"
+            )));
+        }
+        match GLOBAL_QUERY_MEMORY_USED.compare_exchange_weak(
+            cur,
+            next,
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn release_global_query_memory(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let mut cur = GLOBAL_QUERY_MEMORY_USED.load(AtomicOrdering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(bytes);
+        match GLOBAL_QUERY_MEMORY_USED.compare_exchange_weak(
+            cur,
+            next,
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -76311,6 +76445,9 @@ impl CtQueryBudget {
                 "query exceeded max_query_ms deadline during execution".into(),
             ));
         }
+        if self.max_memory_bytes > 0 {
+            check_process_rss_guard()?;
+        }
         Ok(())
     }
 
@@ -76318,10 +76455,12 @@ impl CtQueryBudget {
     pub(crate) fn reserve_memory(&self, bytes: usize) -> Result<()> {
         self.check()?;
         if self.max_memory_bytes > 0 && bytes > 0 {
+            charge_global_query_memory(bytes)?;
             let mut current = self.used_bytes.load(AtomicOrdering::Relaxed);
             loop {
                 let total = current.saturating_add(bytes);
                 if total > self.max_memory_bytes {
+                    release_global_query_memory(bytes);
                     return Err(DbError::ResourceExhausted(format!(
                         "query exceeded max_query_memory_bytes budget ({total} > {} bytes)",
                         self.max_memory_bytes
@@ -76345,8 +76484,10 @@ impl CtQueryBudget {
     pub(crate) fn release_memory(&self, bytes: usize) {
         if self.max_memory_bytes > 0 && bytes > 0 {
             let mut cur = self.used_bytes.load(AtomicOrdering::Relaxed);
+            let mut released;
             loop {
                 let next = cur.saturating_sub(bytes);
+                released = cur.saturating_sub(next);
                 match self.used_bytes.compare_exchange_weak(
                     cur,
                     next,
@@ -76357,6 +76498,7 @@ impl CtQueryBudget {
                     Err(actual) => cur = actual,
                 }
             }
+            release_global_query_memory(released);
         }
     }
 }
@@ -155997,4 +156139,53 @@ mod fdbp_storage_compact_tests {
         });
     }
 
+}
+
+#[cfg(test)]
+mod untuned_memory_guard_tests {
+    use super::*;
+    use crate::query::executor::QueryExecutionContext;
+
+    #[test]
+    fn test_serve_default_max_query_memory_scales_with_ram() {
+        assert_eq!(
+            default_serve_max_query_memory_bytes_for_ram(512 * 1024 * 1024),
+            256 * 1024 * 1024
+        );
+        assert_eq!(
+            default_serve_max_query_memory_bytes_for_ram(32 * 1024 * 1024 * 1024),
+            8 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            default_serve_max_query_memory_bytes_for_ram(256 * 1024 * 1024 * 1024),
+            16 * 1024 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn test_process_rss_guard_fails_closed() {
+        let host_ram = 32 * 1024 * 1024 * 1024usize;
+        assert!(check_process_rss_guard_with(16 * 1024 * 1024 * 1024, host_ram).is_ok());
+        let err = check_process_rss_guard_with(21 * 1024 * 1024 * 1024, host_ram).unwrap_err();
+        assert!(matches!(err, DbError::ResourceExhausted(_)));
+    }
+
+    #[test]
+    fn test_query_execution_context_global_ledger_and_drop_release() {
+        let before = current_global_query_memory_used_bytes();
+        {
+            let qctx = QueryExecutionContext::new(None, 16 * 1024 * 1024, None);
+            qctx.reserve_memory(4 * 1024 * 1024).unwrap();
+            assert!(current_global_query_memory_used_bytes() >= before + 4 * 1024 * 1024);
+
+            let err = qctx.reserve_memory(16 * 1024 * 1024).unwrap_err();
+            assert!(matches!(err, DbError::ResourceExhausted(_)));
+
+            qctx.release_memory(1024 * 1024);
+            assert!(current_global_query_memory_used_bytes() >= before + 3 * 1024 * 1024);
+
+            let _clone = Arc::new(qctx);
+        }
+        assert_eq!(current_global_query_memory_used_bytes(), before);
+    }
 }

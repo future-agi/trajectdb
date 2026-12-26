@@ -665,7 +665,7 @@ impl QueryExecutionContext {
         Ok(())
     }
 
-    /// Check cancellation and deadline mid-query (called between every segment and every row group!).
+    /// Check cancellation, deadline, and process RSS guard mid-query (called between every segment and every row group!).
     #[inline]
     pub fn check(&self) -> Result<()> {
         self.check_shutdown_or_cancel()?;
@@ -675,6 +675,9 @@ impl QueryExecutionContext {
             return Err(DbError::Timeout(
                 "query exceeded max_query_ms deadline during execution".into(),
             ));
+        }
+        if self.max_memory_bytes > 0 {
+            crate::storage::custom_tables::check_process_rss_guard()?;
         }
         Ok(())
     }
@@ -702,15 +705,17 @@ impl QueryExecutionContext {
         }
     }
 
-    /// Account working memory and abort immediately if the per-query memory budget is exceeded!
+    /// Account working memory and abort immediately if the per-query or global memory budget is exceeded!
     #[inline]
     pub fn reserve_memory(&self, bytes: usize) -> Result<()> {
         self.check()?;
         if self.max_memory_bytes > 0 && bytes > 0 {
+            crate::storage::custom_tables::charge_global_query_memory(bytes)?;
             let mut current = self.used_bytes.load(AtomicOrdering::Relaxed);
             loop {
                 let total = current.saturating_add(bytes);
                 if total > self.max_memory_bytes {
+                    crate::storage::custom_tables::release_global_query_memory(bytes);
                     return Err(DbError::ResourceExhausted(format!(
                         "query exceeded max_query_memory_bytes budget ({total} > {} bytes)",
                         self.max_memory_bytes
@@ -735,8 +740,10 @@ impl QueryExecutionContext {
     pub fn release_memory(&self, bytes: usize) {
         if bytes > 0 {
             let mut cur = self.used_bytes.load(AtomicOrdering::Relaxed);
+            let mut released;
             loop {
                 let next = cur.saturating_sub(bytes);
+                released = cur.saturating_sub(next);
                 match self.used_bytes.compare_exchange_weak(
                     cur,
                     next,
@@ -746,6 +753,20 @@ impl QueryExecutionContext {
                     Ok(_) => break,
                     Err(actual) => cur = actual,
                 }
+            }
+            if self.max_memory_bytes > 0 {
+                crate::storage::custom_tables::release_global_query_memory(released);
+            }
+        }
+    }
+}
+
+impl Drop for QueryExecutionContext {
+    fn drop(&mut self) {
+        if self.max_memory_bytes > 0 && Arc::strong_count(&self.used_bytes) == 1 {
+            let remaining = self.used_bytes.swap(0, AtomicOrdering::Relaxed);
+            if remaining > 0 {
+                crate::storage::custom_tables::release_global_query_memory(remaining);
             }
         }
     }
