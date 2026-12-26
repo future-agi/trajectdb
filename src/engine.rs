@@ -22227,7 +22227,7 @@ impl TrajectDb {
             }
         }
         for sid in archived_seg_ids {
-            if db.columnar.segment_id_mounted_once(sid)
+            if (!offload_local || db.columnar.segment_id_mounted_once(sid))
                 && let Some(rec) = db.tier_manager.records.get_mut(&sid)
             {
                 rec.tape_path = Some(tp_str.clone());
@@ -22850,6 +22850,12 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut phase1_sid_counts: HashMap<u64, u32> =
+                HashMap::with_capacity(db.columnar.segments.len());
+            for s in &db.columnar.segments {
+                let count = phase1_sid_counts.entry(s.zonemap.segment_id).or_insert(0);
+                *count = count.saturating_add(1);
+            }
             let meta: Vec<(u64, PathBuf, String, u64, bool, u64, bool)> = db
                 .columnar
                 .segments
@@ -22870,7 +22876,7 @@ impl TrajectDb {
                         s.zonemap.max_start_ns,
                         s.is_cold_remote(),
                         s.deleted_row_count(),
-                        db.columnar.segment_id_mounted_once(sid),
+                        phase1_sid_counts.get(&sid) == Some(&1),
                     )
                 })
                 .collect();
@@ -22966,6 +22972,8 @@ impl TrajectDb {
         // Phase 3: Atomically commit metadata & manifests under publish + engine WRITE locks
         // (strict lock order: `s3_publish_lock` -> `self.inner`; TierManager persisted BEFORE
         // unlinking any non-manifest local hot segment!).
+        #[cfg(test)]
+        self.pause_maintenance("retention_before_phase3");
         let _publish_guard = self
             .s3_publish_lock
             .lock()
@@ -22974,6 +22982,13 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        let mut phase3_sid_counts: HashMap<u64, u32> =
+            HashMap::with_capacity(db.columnar.segments.len());
+        for s in &db.columnar.segments {
+            let count = phase3_sid_counts.entry(s.zonemap.segment_id).or_insert(0);
+            *count = count.saturating_add(1);
+        }
 
         let mut moved_warm = 0usize;
         let mut moved_cold = 0usize;
@@ -22988,7 +23003,7 @@ impl TrajectDb {
         for (sid, cold_key, use_attached) in cold_uploaded {
             let pinned_unattached = !use_attached && self.branches.is_segment_pinned(sid);
             let still_present = !pinned_unattached
-                && db.columnar.segment_id_mounted_once(sid)
+                && phase3_sid_counts.get(&sid) == Some(&1)
                 && db.columnar.segments.iter().any(|s| {
                     s.zonemap.segment_id == sid
                         && !s.is_cold_remote()
@@ -23000,11 +23015,11 @@ impl TrajectDb {
                 stale_cold_keys.push((cold_key, use_attached));
             }
         }
-        cold_meta_only.retain(|&sid| db.columnar.segment_id_mounted_once(sid));
+        cold_meta_only.retain(|&sid| phase3_sid_counts.get(&sid) == Some(&1));
         let tape_all_clean = tape_path_written.is_some()
             && tape_sids.iter().all(|&sid| {
                 !self.branches.is_segment_pinned(sid)
-                    && db.columnar.segment_id_mounted_once(sid)
+                    && phase3_sid_counts.get(&sid) == Some(&1)
                     && db.columnar.segments.iter().any(|s| {
                         s.zonemap.segment_id == sid
                             && !s.is_cold_remote()
@@ -23526,10 +23541,15 @@ impl TrajectDb {
                 rec.updated_ns = now;
             }
         }
-        let all_expire_by_path: HashSet<(u64, &Path)> = if expiry_by_file {
+        let retiring_by_path: HashSet<(u64, &Path)> = if expiry_by_file {
             all_expire_sids
                 .iter()
                 .map(|(sid, path)| (*sid, path.as_path()))
+                .chain(
+                    local_mixed_rewrites
+                        .iter()
+                        .map(|mr| (mr.old_sid, mr.old_path.as_path())),
+                )
                 .collect()
         } else {
             HashSet::new()
@@ -23541,7 +23561,10 @@ impl TrajectDb {
                     .segments
                     .iter()
                     .filter(|s| s.zonemap.segment_id == *sid)
-                    .all(|s| all_expire_by_path.contains(&(*sid, s.path.as_path())))
+                    .all(|s| {
+                        s.live_row_count() == 0
+                            || retiring_by_path.contains(&(*sid, s.path.as_path()))
+                    })
             {
                 continue;
             }
