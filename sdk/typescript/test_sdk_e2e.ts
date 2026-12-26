@@ -29,7 +29,7 @@ function getFreePort(): Promise<number> {
 
 type Upstream = { status: number; headers: http.IncomingHttpHeaders; data: Buffer };
 
-// TRA-302: after a lost reply the SDK retries with the same Idempotency-Key, and the
+// After a lost reply the SDK retries with the same Idempotency-Key, and the
 // server replays the first result instead of inserting again.
 async function checkLostReplyRetry(upstreamPort: number, direct: TrajectClient): Promise<void> {
   const forward = (target: string, body: Buffer, key?: string): Promise<Upstream> =>
@@ -172,7 +172,7 @@ async function main(): Promise<void> {
     assert.equal(qr.rows[0].model, "claude-4-sonnet");
     assert.equal(qr.rows[0].cnt, 1);
 
-    // TRA-212: a repeated label arrives as positional array rows that keep both values.
+    // A repeated label arrives as positional array rows that keep both values.
     await client.query("CREATE TABLE p01 (id Int64, x Int64, y Int64) ENGINE = MergeTree ORDER BY id");
     await client.query("INSERT INTO p01 VALUES (1,100,200),(2,300,400)");
     const dup = await client.query<unknown[]>("SELECT x AS dup, y AS dup FROM p01 ORDER BY id");

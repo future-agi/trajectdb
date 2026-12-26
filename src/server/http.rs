@@ -1784,7 +1784,7 @@ struct AllowedHostEntry {
 }
 
 /// Server-side `Origin` (CSRF / cross-origin) and `Host` (DNS-rebinding) enforcement policy.
-/// Applied to every request in every auth mode before `OPTIONS` and before route dispatch (`TRA-52`).
+/// Applied to every request in every auth mode before `OPTIONS` and before route dispatch.
 #[derive(Clone, Debug)]
 pub(crate) struct HttpOriginPolicy {
     scheme: &'static str,
@@ -1964,7 +1964,7 @@ impl HttpOriginPolicy {
         };
 
         let Some(raw_origin) = req.headers.get("origin") else {
-            // Defense-in-depth (`TRA-52`): browsers omit `Origin` on no-cors `GET` requests
+            // Defense-in-depth: browsers omit `Origin` on no-cors `GET` requests
             // (such as `<img src=".../?query=...">`) and some cross-site/same-site navigations,
             // while sending `Sec-Fetch-Site`. Reject Origin-less cross-site/same-site mutating
             // requests and SQL GET query requests with HTTP 403!
@@ -3271,6 +3271,8 @@ fn run_health_probe_listener(
     let _ = h_listener.set_nonblocking(true);
     // Raise kernel listen backlog above Rust std's default 128 so sudden 300+ idle-connection
     // bursts on Linux never drop SYNs before the health reactor drains accept().
+    // SAFETY: `h_listener` owns a live bound socket fd; calling POSIX `listen` with backlog 1024
+    // only adjusts the kernel listen queue depth and ignores any non-fatal OS error.
     unsafe {
         let _ = poll_sys::listen(h_listener.as_raw_fd(), 1024);
     }
@@ -3589,7 +3591,7 @@ fn run_health_probe_listener(
     }
 }
 
-/// Non-blocking concurrent health/readiness/metrics probe reactor (`TRA-111`) for auxiliary
+/// Non-blocking concurrent health/readiness/metrics probe reactor for auxiliary
 /// listeners (Coordinator, Stateless Reader). Handles up to `HEALTH_MAX_TOTAL_CONNS` concurrent
 /// connections with strict non-resetting first-byte (750ms) and total-header (1500ms) deadlines,
 /// offloading `/metrics` scrapes to dedicated workers so slow scrapes or slowloris clients never
@@ -4766,7 +4768,7 @@ fn handle_request_auth_then_decompress(
     }
     if crate::server::routes::is_public_probe_or_ui_request(req) {
         // Public probe/UI GETs run as the anonymous principal and never read the body, so an
-        // unauthenticated caller must not make the server inflate one (`TRA-100`). Drop it.
+        // unauthenticated caller must not make the server inflate one. Drop it.
         discard_unread_req_body(req);
     } else if let Some(err_resp) = decompress_req_body_in_place(req, policy) {
         return err_resp;
@@ -5167,7 +5169,7 @@ fn serve_single_http_request(
         && conn.requests_served < MAX_KEEPALIVE_REQUESTS;
 
     // Enforce Origin (CSRF / cross-origin) and loopback Host (DNS-rebinding) validation in
-    // EVERY auth mode BEFORE `OPTIONS` and BEFORE route dispatch (`TRA-52`).
+    // EVERY auth mode BEFORE `OPTIONS` and BEFORE route dispatch.
     let (mut resp, origin_validated, cors_allow_origin) = match origin_policy.validate_request(&req) {
         Err(err_resp) => (err_resp, false, None),
         Ok(allowed_origin) => {
@@ -5242,7 +5244,7 @@ fn serve_single_http_request(
                 } else {
                     // Authenticate BEFORE any `Content-Encoding` decompression on every protected
                     // path (including `POST /health` and regardless of rate-limiter settings), then
-                    // decompress `req.body` by value to avoid a 96 MiB peak clone (`TRA-100`).
+                    // decompress `req.body` by value to avoid a 96 MiB peak clone.
                     dispatch_reader_request_auth_then_decompress(
                         db,
                         shard_dbs,
@@ -5599,6 +5601,11 @@ fn has_non_simple_browser_write_proof(req: &HttpRequest) -> bool {
 /// non-simple write proof, and DNS-rebinding `Host` validation) across all non-probe HTTP routes
 /// and SQL endpoints.
 ///
+/// Returns `Ok(true)` when header checks pass only subject to the deferred same-origin read-only
+/// `POST /` browser SQL body check (which the caller must enforce via
+/// [`check_read_only_browser_sql`] after authentication and before body decompression), and
+/// `Ok(false)` otherwise.
+///
 /// In unauthenticated loopback mode (`requires_auth == false`), arbitrary loopback origins on
 /// other ports (e.g. `http://localhost:8000` or `http://127.0.0.1:8000`) are REJECTED alongside
 /// private-LAN and external origins: ONLY the exact serving origin and explicit
@@ -5610,7 +5617,7 @@ pub(crate) fn check_cross_site_request_with_policy(
     is_health_or_metrics_probe: bool,
     is_public_ui: bool,
     policy: &HttpSecurityPolicy,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<bool, String> {
     let host_opt = req.headers.get("host").map(String::as_str);
 
     // 1. Host header validation in unauthenticated mode: reject non-loopback `Host` headers
@@ -5634,7 +5641,7 @@ pub(crate) fn check_cross_site_request_with_policy(
 
     // Read-only health/metrics probes and top-level static UI navigation do not leak/mutate DB data.
     if is_health_or_metrics_probe || is_public_ui {
-        return Ok(());
+        return Ok(false);
     }
 
     let origin_opt = req.headers.get("origin").map(String::as_str);
@@ -5679,21 +5686,25 @@ pub(crate) fn check_cross_site_request_with_policy(
     check_browser_write_proof(req, explicitly_allowed)
 }
 
-/// Defense-in-depth on state-changing browser writes, shared by standalone nodes and the
-/// coordinator. Call it only after the `Origin` header, when present, has been accepted.
+const BROWSER_WRITE_PROOF_ERR: &str = "forbidden: browser-Origin write requires non-simple Content-Type (e.g. application/json) or custom header (e.g. X-Requested-With)";
+
+/// Defense-in-depth header check on state-changing browser writes, shared by standalone nodes and
+/// the coordinator. Call it only after the `Origin` header, when present, has been accepted.
 ///
 /// A request whose method is not `GET`, `HEAD` or `OPTIONS` is refused when it carries
 /// `Sec-Fetch-Mode: no-cors`, or when it carries `Origin` without a non-simple `Content-Type`
-/// (e.g. `application/json`) or custom header. A same-origin `POST /` with no query string whose
-/// body parses as a read-only SQL statement passes. `explicitly_allowed` is true when `Origin`
-/// matched the operator allow-list; the read-only exception then does not apply.
+/// (e.g. `application/json`) or custom header. Never reads or parses `req.body`: when only the
+/// same-origin `POST /` (empty query string) read-only SQL exception could admit the request,
+/// returns `Ok(true)` so the caller runs [`check_read_only_browser_sql`] after authentication.
+/// `explicitly_allowed` is true when `Origin` matched the operator allow-list; the read-only
+/// exception then does not apply.
 pub(crate) fn check_browser_write_proof(
     req: &HttpRequest,
     explicitly_allowed: bool,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<bool, String> {
     let is_state_changing = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
     if !is_state_changing {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(sfm) = req.headers.get("sec-fetch-mode").map(String::as_str)
         && sfm.trim().eq_ignore_ascii_case("no-cors")
@@ -5701,22 +5712,32 @@ pub(crate) fn check_browser_write_proof(
         return Err("forbidden: no-cors state-changing browser request rejected".to_string());
     }
     if req.headers.contains_key("origin") && !has_non_simple_browser_write_proof(req) {
-        let is_same_origin_readonly_sql = !explicitly_allowed
+        if !explicitly_allowed
             && req.method == "POST"
             && req.path == "/"
             && req.query.trim().is_empty()
-            && std::str::from_utf8(&req.body)
-                .ok()
-                .and_then(|s| crate::query::parser::parse_query(s).ok())
-                .is_some_and(|stmt| crate::query::executor::is_read_only_sql_stmt(&stmt));
-        if !is_same_origin_readonly_sql {
-            return Err(
-                "forbidden: browser-Origin write requires non-simple Content-Type (e.g. application/json) or custom header (e.g. X-Requested-With)"
-                    .to_string(),
-            );
+        {
+            return Ok(true);
         }
+        return Err(BROWSER_WRITE_PROOF_ERR.to_string());
     }
-    Ok(())
+    Ok(false)
+}
+
+/// Deferred body check for a same-origin `POST /` browser request carrying a simple
+/// `Content-Type` and no custom header. Run only after authentication succeeds and before body
+/// decompression: admits the request only when the raw wire body parses as a read-only SQL
+/// statement, otherwise returns the same `403` refusal message as [`check_browser_write_proof`].
+pub(crate) fn check_read_only_browser_sql(req: &HttpRequest) -> std::result::Result<(), String> {
+    let is_same_origin_readonly_sql = std::str::from_utf8(&req.body)
+        .ok()
+        .and_then(|s| crate::query::parser::parse_query(s).ok())
+        .is_some_and(|stmt| crate::query::executor::is_read_only_sql_stmt(&stmt));
+    if is_same_origin_readonly_sql {
+        Ok(())
+    } else {
+        Err(BROWSER_WRITE_PROOF_ERR.to_string())
+    }
 }
 
 /// Resolve the `Access-Control-Allow-Origin` value to echo for a request.
@@ -5902,21 +5923,6 @@ impl AsRef<MaybeTlsStream> for MaybeTlsStream {
     fn as_ref(&self) -> &MaybeTlsStream {
         self
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn read_http_request_from_reader(
-    reader: &mut BufReader<MaybeTlsStream>,
-    first_line_timeout: Duration,
-    is_keepalive_idle: bool,
-) -> std::result::Result<Option<ParsedHttpRequest>, (u16, String)> {
-    let Some(mut parsed) =
-        read_http_request_from_reader_raw(reader, first_line_timeout, is_keepalive_idle)?
-    else {
-        return Ok(None);
-    };
-    parsed.req.decode_content_encoding()?;
-    Ok(Some(parsed))
 }
 
 pub(crate) const MAX_HTTP_REQUEST_LINE_BYTES: usize = 8192;
@@ -7088,7 +7094,7 @@ mod p1_security_hardening_tests {
     }
 }
 
-/// TRA-364: the HTTP layer matches the ClickHouse `query` parameter by its decoded name, as the
+/// the HTTP layer matches the ClickHouse `query` parameter by its decoded name, as the
 /// handler does, so `GET /?%71uery=...` is ClickHouse SQL everywhere.
 #[cfg(test)]
 mod tra364_decoded_query_name_tests {
@@ -7252,7 +7258,7 @@ mod http_admission_limit_tests {
         );
     }
 
-    /// TRA-394 A-4: a 1 GiB cgroup limit on a 64 GiB host sizes the defaults from a quarter of
+    /// A-4: a 1 GiB cgroup limit on a 64 GiB host sizes the defaults from a quarter of
     /// the limit, not from host memory.
     #[test]
     fn admission_limits_follow_a_lower_cgroup_memory_limit() {
@@ -7318,7 +7324,7 @@ mod http_admission_limit_tests {
         assert!(queue <= (before.saturating_mul(3) / 4).max(16));
     }
 
-    /// TRA-394 A-8: `/metrics` carries the HTTP admission families once, and the counters move.
+    /// A-8: `/metrics` carries the HTTP admission families once, and the counters move.
     #[test]
     fn admission_metrics_render_and_count() {
         let value = |body: &str, name: &str| -> u64 {
@@ -7349,7 +7355,7 @@ mod http_admission_limit_tests {
         );
     }
 
-    /// TRA-394 A-3: closing the queue for shutdown closes waiting new connections at once and
+    /// A-3: closing the queue for shutdown closes waiting new connections at once and
     /// keeps the keep-alive requests that are already readable.
     #[cfg(unix)]
     #[test]

@@ -655,7 +655,7 @@ mod avx2 {
 // =============================================================================
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn lut64_u8_16_scalar(table: &[u8; 64], idx: [u8; 16]) -> [u8; 16] {
     let mut out = [0u8; 16];
     let mut i = 0usize;
@@ -668,7 +668,7 @@ fn lut64_u8_16_scalar(table: &[u8; 64], idx: [u8; 16]) -> [u8; 16] {
 }
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn lut64_u8_slice_scalar(table: &[u8; 64], idx: &[u8], out: &mut [u8]) {
     let n = idx.len().min(out.len());
     let mut i = 0usize;
@@ -687,7 +687,7 @@ fn lut64_u8_slice_scalar(table: &[u8; 64], idx: &[u8], out: &mut [u8]) {
 }
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn filter_u8_range_128_scalar(vals: &[u8; 128], lo: u8, hi: u8) -> [u64; 2] {
     let mut w0 = 0u64;
     let mut w1 = 0u64;
@@ -703,7 +703,7 @@ fn filter_u8_range_128_scalar(vals: &[u8; 128], lo: u8, hi: u8) -> [u64; 2] {
 }
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn filter_u8_eq_128_scalar(vals: &[u8; 128], target: u8) -> [u64; 2] {
     let mut w0 = 0u64;
     let mut w1 = 0u64;
@@ -717,7 +717,7 @@ fn filter_u8_eq_128_scalar(vals: &[u8; 128], target: u8) -> [u64; 2] {
 }
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
     const LO_BITS: u64 = 0x0101_0101_0101_0101;
     const HI_BITS: u64 = 0x8080_8080_8080_8080;
@@ -753,7 +753,7 @@ fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
 }
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn sum_i64_128_scalar(vals: &[i64; 128]) -> i64 {
     let mut s0 = 0i64;
     let mut s1 = 0i64;
@@ -771,7 +771,7 @@ fn sum_i64_128_scalar(vals: &[i64; 128]) -> i64 {
 }
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn dot_u4_i8_scalar(codes_packed: &[u8], q_i8: &[i8]) -> i32 {
     let pairs = codes_packed.len().min(q_i8.len() / 2);
     let mut total = 0i32;
@@ -801,8 +801,8 @@ fn dot_u4_i8_scalar(codes_packed: &[u8], q_i8: &[i8]) -> i32 {
 #[inline]
 pub fn lut64_u8_16(table: &[u8; 64], idx: [u8; 16]) -> [u8; 16] {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on all AArch64 targets.
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { neon::lut64_u8_16(table, idx) }
     }
 
@@ -827,8 +827,8 @@ pub fn lut64_u8_16(table: &[u8; 64], idx: [u8; 16]) -> [u8; 16] {
 #[inline]
 pub fn lut64_u8_slice(table: &[u8; 64], idx: &[u8], out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on all AArch64 targets.
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { neon::lut64_u8_slice(table, idx, out) }
     }
 
@@ -857,8 +857,8 @@ pub fn lut64_u8_slice(table: &[u8; 64], idx: &[u8], out: &mut [u8]) {
 #[inline]
 pub fn filter_u8_range_128(vals: &[u8; 128], lo: u8, hi: u8) -> [u64; 2] {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on all AArch64 targets.
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { neon::filter_u8_range_128(vals, lo, hi) }
     }
 
@@ -882,8 +882,8 @@ pub fn filter_u8_range_128(vals: &[u8; 128], lo: u8, hi: u8) -> [u64; 2] {
 #[inline]
 pub fn filter_u8_eq_128(vals: &[u8; 128], target: u8) -> [u64; 2] {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on all AArch64 targets.
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { neon::filter_u8_eq_128(vals, target) }
     }
 
@@ -910,8 +910,8 @@ pub fn filter_u8_eq_128(vals: &[u8; 128], target: u8) -> [u64; 2] {
 #[inline]
 pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on all AArch64 targets.
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { neon::find_byte(haystack, needle) }
     }
 
@@ -938,8 +938,8 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
 #[inline]
 pub fn sum_i64_128(vals: &[i64; 128]) -> i64 {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on all AArch64 targets.
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { neon::sum_i64_128(vals) }
     }
 
@@ -1278,6 +1278,7 @@ mod tests {
             #[cfg(target_arch = "aarch64")]
             {
                 // Verify baseline NEON path explicitly even on dotprod-capable CPUs.
+                // SAFETY: NEON is mandatory on all AArch64 targets.
                 let base_got = unsafe { neon::dot_u4_i8_baseline(&codes_packed, &q_i8) };
                 assert_eq!(base_got, want, "neon baseline dot_u4_i8 mismatch for dim={dim}");
             }
@@ -1292,6 +1293,7 @@ mod tests {
             assert_eq!(dot_u4_i8_scalar(&codes, &q), want);
             #[cfg(target_arch = "aarch64")]
             {
+                // SAFETY: NEON is mandatory on all AArch64 targets.
                 assert_eq!(unsafe { neon::dot_u4_i8_baseline(&codes, &q) }, want);
             }
         }

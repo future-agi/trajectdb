@@ -84,6 +84,11 @@ use crate::streaming::{
     NetworkEndpointPolicy, SecretString, MAX_STREAMING_STATE_FILE_BYTES,
 };
 
+type LivePgColumnAttribute = (String, u32, Option<i32>, Option<i16>);
+#[cfg(test)]
+type RelationSchemaOutcome = (bool, Vec<(String, String)>, PgRelation, Vec<String>);
+type RelationSchemaInnerOutcome = (bool, Vec<(String, String)>, PgRelation, Vec<String>, bool);
+
 /// Hard cap on any single PostgreSQL wire message body (64 MiB) enforced before allocation.
 pub const MAX_PG_WIRE_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Hard cap on a single PostgreSQL `COPY ... TO STDOUT` row line (64 MiB).
@@ -575,7 +580,7 @@ pub struct PgMirrorConfig {
     /// never overlap (the destination has no per-source column). A `TRUNCATE` of one source of a
     /// shared destination tombstones only rows absent from every sibling source, and supersedes
     /// the changes the same transaction made to that source before it, and any re-copy
-    /// of a source that already wrote to a shared destination fails closed (`TRA-6`/`TRA-154`).
+    /// of a source that already wrote to a shared destination fails closed.
     pub table_route_overrides: BTreeMap<String, String>,
     /// Number of concurrent `EXPORT_SNAPSHOT` `CTID`-range `COPY` workers (default `1`).
     pub snapshot_parallelism: usize,
@@ -983,7 +988,7 @@ impl PgMirrorMetrics {
         }
     }
 
-    /// Refresh lag when no fresh `pg_current_wal_lsn()` reading is available (`TRA-373`). The WAL
+    /// Refresh lag when no fresh `pg_current_wal_lsn` reading is available. The WAL
     /// end used is the highest one already known: the last recorded `server_wal_end_lsn` (for
     /// example the COPY-phase sampler's last reading), `floor_wal_end` (a server position read
     /// earlier in this session, such as `IDENTIFY_SYSTEM`'s `xlogpos`) or `confirmed_flush`. The
@@ -3812,7 +3817,7 @@ impl PgMirroredTableMeta {
 
 /// MVCC transaction visibility snapshot captured inside a late-table `REPEATABLE READ` backfill
 /// (`txid_current_snapshot()` + current WAL LSN) so WAL replay skips pre-snapshot operations on
-/// that table that are already reflected in the COPY snapshot (`TRA-6`).
+/// that table that are already reflected in the COPY snapshot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PgBackfillSnapshot {
     pub xmin: u32,
@@ -4051,7 +4056,7 @@ fn is_binary_coercible_pg_type_change(
 
 /// Prefix of the `PgMirrorCheckpoint::pub_membership_ids` token kept for a source pruned on a
 /// warm restart while another tracked source shared its destination; the rest of the token is
-/// that destination table (`TRA-6`).
+/// that destination table.
 const PG_PRUNED_SHARED_TARGET_PREFIX: &str = "__pruned_shared__:";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -4065,7 +4070,7 @@ pub struct PgMirrorCheckpoint {
     pub confirmed_flush_lsn: u64,
     /// Highest `end_lsn` of ordinary commits durably applied to the sink (may exceed
     /// `confirmed_flush_lsn` while a 2PC `PREPARE` pins `confirmed_flush_lsn`), used on restart
-    /// to skip already-applied non-streamed commits during 2PC replay (`TRA-5`).
+    /// to skip already-applied non-streamed commits during 2PC replay.
     pub applied_end_lsn: u64,
     pub last_commit_ts_ms: i64,
     pub tx_committed_total: u64,
@@ -4075,10 +4080,10 @@ pub struct PgMirrorCheckpoint {
     /// Per-table MVCC visibility snapshots for late-added tables backfilled after initial bootstrap.
     pub backfill_snapshots: BTreeMap<String, PgBackfillSnapshot>,
     /// Per-table PostgreSQL publication membership tokens (`pub_oid:rel_oid:entry_oid`) keyed by
-    /// `"schema.table"`, used to detect table removal + re-addition (`TRA-248`). A source pruned
+    /// `"schema.table"`, used to detect table removal + re-addition. A source pruned
     /// from `tables` on a warm restart while it shared its destination with another tracked source
     /// keeps a `__pruned_shared__:<target_table>` token here instead, so a later re-copy into that
-    /// destination fails closed (`TRA-6`).
+    /// destination fails closed.
     pub pub_membership_ids: BTreeMap<String, String>,
     /// Per-table column DDL identity state (`type_mods`, `attnums`, `retired_columns`).
     pub table_column_ddl: BTreeMap<String, PgTableColumnDdlState>,
@@ -4554,7 +4559,7 @@ pub trait PgCdcSink: Send + Sync {
 }
 
 /// Parse the `COUNT(*)` cell of a local [`LocalTrajectDbSink`] `count_live_rows` query
-/// (`TRA-154`): a missing, non-integer or negative cell is an error, never a silent `0`.
+/// : a missing, non-integer or negative cell is an error, never a silent `0`.
 fn local_live_row_count_from_cell(target_table: &str, cell: Option<&JsonValue>) -> Result<u64> {
     let cell = cell.ok_or_else(|| {
         DbError::Storage(format!(
@@ -4575,7 +4580,7 @@ fn local_live_row_count_from_cell(target_table: &str, cell: Option<&JsonValue>) 
 }
 
 /// Parse the PostgreSQL `COUNT(*)` text cell read by [`PgMirrorRunner::verify_parity`]
-/// (`TRA-154`): a missing or unparseable count is an error, never a silent `0`.
+/// : a missing or unparseable count is an error, never a silent `0`.
 fn parse_pg_count_cell(schema: &str, pg_table: &str, raw: Option<&str>) -> Result<u64> {
     let raw_cnt = raw.ok_or_else(|| {
         DbError::Storage(format!(
@@ -4595,7 +4600,6 @@ pub struct LocalTrajectDbSink {
 }
 
 impl LocalTrajectDbSink {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(db: Arc<TrajectDb>) -> Self {
         Self { db }
     }
@@ -6220,7 +6224,7 @@ struct InFlightTx {
     /// Earliest WAL/prepare LSN for a prepared (2PC) transaction; `confirmed_flush_lsn` and all
     /// `StandbyStatusUpdate` acks stay at or below `prepare_hold_lsn` (monotonically, respecting
     /// `last_acked_lsn`) while pending so crash/reconnect replay re-decodes `PREPARE` before
-    /// `COMMIT PREPARED` (`TRA-5`).
+    /// `COMMIT PREPARED`.
     prepare_hold_lsn: u64,
     /// True when a non-streamed ordinary `Begin` transaction has `final_lsn < ck.applied_end_lsn`
     /// and was already durably applied to the sink before a 2PC replay restart.
@@ -6240,7 +6244,7 @@ struct InFlightTx {
     spill_writer_dirty: bool,
     spill_bytes: u64,
     spill_frames: u64,
-    /// Per-file unique identifier bound into every frame's CRC32C and AEAD AAD (`TRA-154`).
+    /// Per-file unique identifier bound into every frame's CRC32C and AEAD AAD.
     spill_file_id: u64,
     /// True if any `BufferedTxOp::Delete` has been written to the spill file (enables
     /// in-memory deleted-PK tracking during Pass-1 streaming commit flush).
@@ -6377,7 +6381,7 @@ impl InFlightTx {
         for (key, entry) in all_entries {
             // A dirty key lost the versions between its RAM stack and its top, so its aborted
             // entries are kept: the disk walk must see that it skipped an aborted (newer) version
-            // and fall back to the exact full scan instead of returning an older one (`TRA-34`).
+            // and fall back to the exact full scan instead of returning an older one.
             if self.aborted_subxids.contains(&entry.subxid)
                 && !self.spill_dirty_keys.contains(&key)
             {
@@ -6561,7 +6565,7 @@ impl InFlightTx {
     /// Conservative check: `true` when this transaction's spill file may hold ops for
     /// `target_table` (the spill index is only ever cleared wholesale, and an overflowed or
     /// disk-promoted index answers `true` because its keys are no longer enumerable in RAM).
-    /// Used to fail closed on an in-place `RENAME COLUMN` (`TRA-94`).
+    /// Used to fail closed on an in-place `RENAME COLUMN`.
     fn spill_may_hold_target(&self, target_table: &str) -> bool {
         self.is_spilled()
             && (self.spill_index_overflowed
@@ -6789,7 +6793,6 @@ impl InFlightTx {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn push_op(
         &mut self,
         subxid: u32,
@@ -6894,7 +6897,7 @@ impl InFlightTx {
         }
     }
 
-    /// `TRA-248`/`TRA-252`: after a truncate-and-recopy of `target_table` whose MVCC snapshot
+    /// after a truncate-and-recopy of `target_table` whose MVCC snapshot
     /// already reflects this transaction, drop the ops it buffered for that table before the
     /// re-copy so they cannot overwrite the copied rows at a higher commit version.
     ///
@@ -7118,7 +7121,7 @@ impl InFlightTx {
     }
 
     /// Look up the latest non-aborted op for `(target_table, pk_filters)` in this in-flight
-    /// transaction, whether buffered in RAM or spilled to disk (`TRA-34`).
+    /// transaction, whether buffered in RAM or spilled to disk.
     /// - `Ok(Some(Some(row)))`: latest op in this TX is an `Upsert` with `row`.
     /// - `Ok(Some(None))`: latest op in this TX is a `Delete` or `Truncate` (row absent in TX).
     /// - `Ok(None)`: no non-aborted op in this TX touches `(target_table, pk_filters)`.
@@ -7198,7 +7201,7 @@ impl InFlightTx {
                     if is_dirty_key && saw_aborted {
                         // A dirty key's chain lacks the versions dropped from its full RAM stack,
                         // so after skipping an aborted (newer) version this surviving node may be
-                        // older than a dropped one: only the full scan below is exact (`TRA-34`).
+                        // older than a dropped one: only the full scan below is exact.
                         break;
                     }
                     if last_trunc_off.is_some_and(|t_off| t_off > entry.offset)
@@ -8057,7 +8060,7 @@ pub struct PgMirrorRunner {
     /// attnum recorded for them (`"schema.table" -> {col -> attnum}`). The live `pg_attribute`
     /// lookup can be ahead of the decoded WAL, so the `DROP` of the old column can still follow
     /// in the stream while that recorded attnum is live under the same name; that `DROP` is
-    /// applied, not refused as a live attnum (`TRA-252`).
+    /// applied, not refused as a live attnum.
     attnum_resets_ahead: Mutex<HashMap<String, HashMap<String, i16>>>,
     /// Per-table column DDL identity (`atttypmod`, `attnum`) captured during `introspect_and_create_table`.
     introspected_ddl_cache: Mutex<BTreeMap<String, PgTableColumnDdlState>>,
@@ -8097,7 +8100,7 @@ pub struct PgMirrorRunner {
     halt_remote_absent: AtomicBool,
 }
 
-/// Points inside the mid-snapshot crash reset (`TRA-93`) where a test can inject a stop through
+/// Points inside the mid-snapshot crash reset where a test can inject a stop through
 /// `PgMirrorRunner::arm_reset_fault_for_test`. Every TRUNCATE of the reset already goes through
 /// `PgCdcSink::execute_ddl`, so a wrapping test sink covers failures during each TRUNCATE.
 #[doc(hidden)]
@@ -8126,7 +8129,7 @@ impl PgResetFaultPoint {
 }
 
 impl PgMirrorRunner {
-    /// Test-only seam (`TRA-93`): arm a ONE-SHOT injected stop at `point` inside the mid-snapshot
+    /// Test-only seam: arm a ONE-SHOT injected stop at `point` inside the mid-snapshot
     /// crash reset. When the reset next reaches `point`, the session returns a transient
     /// `DbError::Http` without persisting anything (the state a crash at that point leaves behind),
     /// and `run_until_shutdown` reconnects and retries from the durable checkpoint.
@@ -8164,7 +8167,6 @@ const MIN_REMOTE_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 const REMOTE_CHECKPOINT_RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 impl PgMirrorRunner {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(cfg: PgMirrorConfig, sink: Arc<dyn PgCdcSink>) -> Result<Self> {
         cfg.validate()?;
         sweep_orphan_spill_files(&cfg.checkpoint_path);
@@ -8860,7 +8862,7 @@ impl PgMirrorRunner {
             let fresh_replacement = self.cfg.rebootstrap && !has_owned_checkpoint && !slot_exists;
             // Decide reset from persisted checkpoint (`!ck.tables.is_empty()`) OR stale slot
             // (`slot_exists`) — never skip target truncation if the slot was already dropped
-            // before an earlier crash or failed TRUNCATE (`TRA-93`).
+            // before an earlier crash or failed TRUNCATE.
             let needs_reset = slot_exists || !ck.tables.is_empty();
             // Capture pre-crash column lists for non-shared targets into
             // `ck.pending_drop_reconcile` before `ck.tables.clear()` and persist them atomically
@@ -9044,12 +9046,12 @@ impl PgMirrorRunner {
             // 1. Reconcile active mirrored table membership (`--tables` and `pg_publication_tables`).
             //    Any table removed from `--tables` or dropped from the publication is pruned from
             //    `ck.tables` (and persisted immediately) so a subsequent re-add triggers a full
-            //    truncate-and-recopy reconciliation instead of silently missing gap changes (`TRA-248`).
+            //    truncate-and-recopy reconciliation instead of silently missing gap changes.
             //    A pruned source whose destination another tracked source shares cannot be
             //    truncated on re-add, so it keeps a `PG_PRUNED_SHARED_TARGET_PREFIX` token naming
-            //    that destination and its re-copy fails closed (`TRA-6`).
+            //    that destination and its re-copy fails closed.
             // 2. Backfill ANY active table that is newly added, re-added (membership token changed),
-            //    or whose prior backfill was interrupted (`snapshot_completed == false`) (`TRA-6`).
+            //    or whose prior backfill was interrupted (`snapshot_completed == false`).
             let active_keys: BTreeSet<String> = table_specs
                 .iter()
                 .map(|(s, t)| format!("{s}.{t}"))
@@ -9291,7 +9293,7 @@ impl PgMirrorRunner {
     }
 
     /// Refresh WAL lag after a blocking COPY or backfill phase, before `START_REPLICATION`
-    /// (`TRA-373`). The rules match the COPY-phase sampler:
+    /// . The rules match the COPY-phase sampler:
     /// - a fresh `pg_current_wal_lsn()` reading updates the gauges and feeds the hard breaker;
     /// - a fatal error, including the `max_slot_lag_hard_abort_bytes` abort, stops the session;
     /// - a transient failure or an empty result is logged and the gauges keep the highest WAL end
@@ -9364,7 +9366,7 @@ impl PgMirrorRunner {
                                 break;
                             }
                             Err(e) => {
-                                // TRA-373: a transient failure keeps the last reading (the gauges
+                                // a transient failure keeps the last reading (the gauges
                                 // are not reset) and is logged, once per distinct message per
                                 // minute, so a blind lag gauge is visible to the operator.
                                 let msg = redact_error_secrets(&e.to_string());
@@ -10230,7 +10232,7 @@ impl PgMirrorRunner {
 
         // Fail closed on accidental cross-schema destination table name collisions (e.g.
         // `app.users` vs `auth.users`). Explicit `table_route_overrides` entries are permitted to
-        // map multiple compatible source partitions to one destination table (`TRA-154`); their
+        // map multiple compatible source partitions to one destination table; their
         // column and PK schemas are checked at introspection time.
         let mut dest_seen: HashMap<String, String> = HashMap::new();
         for (s, t) in &out {
@@ -10254,7 +10256,7 @@ impl PgMirrorRunner {
             && self.cfg.table_route_overrides.contains_key(src_b)
     }
 
-    /// Fail closed before re-copying `key` into a shared destination it already wrote to (`TRA-6`).
+    /// Fail closed before re-copying `key` into a shared destination it already wrote to.
     ///
     /// A prior checkpoint entry for `key` routed to `target_table`, or the pruned-source token a
     /// warm restart left in `pub_membership_ids` when it removed such an entry, means an earlier
@@ -10642,7 +10644,6 @@ impl PgMirrorRunner {
         Ok((meta, meta_cols))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_initial_snapshot(
         &self,
         sql_conn: &mut PgWireClient,
@@ -11130,7 +11131,7 @@ impl PgMirrorRunner {
         let key = format!("{schema}.{pg_table}");
         // A re-copy into a shared destination that this source already wrote to cannot clear its
         // stale rows safely: fail closed (non-retryable, names the table) BEFORE touching the sink or
-        // overwriting the prior checkpoint entry (`TRA-6`).
+        // overwriting the prior checkpoint entry.
         self.refuse_shared_target_rebackfill(
             ck,
             &key,
@@ -11251,7 +11252,7 @@ impl PgMirrorRunner {
         );
 
         // Capture the table's current publication membership token BEFORE starting the REPEATABLE READ
-        // copy so that a subsequent DROP+ADD even during the copy is detected (`TRA-248`).
+        // copy so that a subsequent DROP+ADD even during the copy is detected.
         let pre_copy_membership = self.fetch_table_pub_membership(sql_conn, schema, pg_table)?;
 
         sql_conn.simple_query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
@@ -11934,7 +11935,7 @@ impl PgMirrorRunner {
                             // Do NOT pin `prepare_hold_lsn` to `StreamStart`'s `wal_start`: an
                             // interleaved ordinary commit can validly flush past `wal_start`
                             // before `StreamPrepare` arrives; PostgreSQL replays a prepared tx
-                            // based on its `prepare_lsn` (`TRA-5`).
+                            // based on its `prepare_lsn`.
                             if first_segment {
                                 streaming_txs.insert(xid, InFlightTx::new_active(xid));
                             } else {
@@ -11956,7 +11957,7 @@ impl PgMirrorRunner {
                             ..
                         } => {
                             // Fail closed when STREAM PREPARE arrives without a preceding
-                            // STREAM START transaction buffer (`TRA-5`): never commit 0 rows!
+                            // STREAM START transaction buffer: never commit 0 rows!
                             let Some(mut prep) = streaming_txs.remove(&xid) else {
                                 return Err(DbError::Corruption(format!(
                                     "received pgoutput STREAM PREPARE for unknown streaming xid {xid} (gid '{gid}') at LSN {} (no matching STREAM START in session; failing closed to prevent silent data loss)",
@@ -12105,7 +12106,7 @@ impl PgMirrorRunner {
                                 let target_tbl = self
                                     .cfg
                                     .destination_table_name(&rel.namespace, &rel.name);
-                                // TRA-94: spilled in-flight ops for this target carry the old column
+                                // spilled in-flight ops for this target carry the old column
                                 // names and cannot be rewritten, so a rename must fail closed.
                                 let inflight_spill_holds_target = (cur_tx.active
                                     && cur_tx.spill_may_hold_target(&target_tbl))
@@ -12129,7 +12130,7 @@ impl PgMirrorRunner {
                                 rel = effective_rel;
                                 if backfilled {
                                     toast_cache.invalidate_table(&target_tbl);
-                                    // TRA-248/TRA-252: ops that in-flight transactions buffered for
+                                    // ops that in-flight transactions buffered for
                                     // this table before the re-copy must not be applied on top of a
                                     // copy whose snapshot already reflects those transactions.
                                     drop_inflight_ops_covered_by_recopy(
@@ -12149,7 +12150,7 @@ impl PgMirrorRunner {
                                     }
                                 }
                                 if !renamed.is_empty() {
-                                    // TRA-94: in-RAM ops buffered before this Relation (same-transaction
+                                    // in-RAM ops buffered before this Relation (same-transaction
                                     // DML before the ALTER, or other in-flight transactions) were decoded
                                     // under the old column names; rewrite them to the renamed columns.
                                     rename_buffered_op_columns(&mut cur_tx.ops, &target_tbl, &renamed);
@@ -12161,7 +12162,7 @@ impl PgMirrorRunner {
                                     }
                                 }
                                 if !cleared.is_empty() {
-                                    // TRA-252: in-RAM ops buffered before this Relation (same-transaction
+                                    // in-RAM ops buffered before this Relation (same-transaction
                                     // DML before a DROP COLUMN or a DROP + re-ADD) still carry the value
                                     // the column held before the DROP. PostgreSQL no longer has it, so
                                     // strip it; the column then reads NULL, as in PostgreSQL.
@@ -13246,7 +13247,7 @@ impl PgMirrorRunner {
                             .fetch_add(1, Ordering::Relaxed);
                         last_status_sent = Instant::now();
                     }
-                    // Periodic idle publication-membership reconciliation (`TRA-248`): detect tables
+                    // Periodic idle publication-membership reconciliation: detect tables
                     // dropped from or re-added to the publication even if no post-ADD DML has arrived yet.
                     let pub_check_iv = self.cfg.status_interval.max(Duration::from_secs(1));
                     let is_idle_for_pub = pending_batches.is_empty()
@@ -13446,7 +13447,7 @@ impl PgMirrorRunner {
     /// 2. Atomically fsync `PGCD01` checkpoint with the new `confirmed_flush_lsn` (held at or
     ///    below `prepare_hold_lsn` whenever any 2PC prepared tx is pending, without regressing
     ///    below an already-acknowledged LSN, so crash/reconnect replays `PREPARE` before
-    ///    `COMMIT PREPARED` — `TRA-5`).
+    ///    `COMMIT PREPARED`).
     /// 3. ONLY THEN send monotonic `StandbyStatusUpdate(ack_lsn)` to PostgreSQL.
     #[allow(clippy::too_many_arguments)]
     fn flush_committed_batches(
@@ -14269,13 +14270,12 @@ impl PgMirrorRunner {
     /// Query live non-generated column metadata `(attname, atttypid, atttypmod, attnum)` from
     /// PostgreSQL `pg_attribute` on an existing SQL connection. Reading system catalogs does not
     /// take any lock on the user table.
-    #[allow(clippy::type_complexity)]
     fn fetch_live_pg_table_attributes_on_conn(
         &self,
         sql_conn: &mut PgWireClient,
         schema: &str,
         pg_table: &str,
-    ) -> Result<Vec<(String, u32, Option<i32>, Option<i16>)>> {
+    ) -> Result<Vec<LivePgColumnAttribute>> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
         let publishes_stored_generated = self.ensure_publishes_stored_generated_on_conn(sql_conn);
@@ -14868,7 +14868,7 @@ impl PgMirrorRunner {
     /// Ensure destination TrajectDB table exists and apply live schema evolution (`ADD COLUMN`,
     /// `DROP COLUMN`, `RENAME COLUMN` detected via `pg_attribute.attnum`, and re-snapshot on
     /// non-binary-coercible retypes) whenever PostgreSQL emits a `Relation ('R')` message.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn ensure_relation_schema(
         &self,
         rel: &PgRelation,
@@ -14886,12 +14886,12 @@ impl PgMirrorRunner {
     /// carries any historical pre-rename column names rewritten to their current target names
     /// during crash/replay, and `cleared_columns` lists the columns dropped on the target by this
     /// call (`DROP COLUMN`, or a `DROP` + re-`ADD` that resets the column empty), whose pre-DROP
-    /// values the caller strips from in-RAM buffered ops (`TRA-252`).
+    /// values the caller strips from in-RAM buffered ops.
     ///
     /// `inflight_spill_holds_target` must be `true` when any in-flight (uncommitted, streamed or
     /// prepared) transaction may hold spilled ops for this relation's target table: those rows
     /// carry pre-rename column names or pre-DROP column values and cannot be rewritten, so a
-    /// verified rename (`TRA-94`), a `DROP COLUMN` or a `DROP` + re-`ADD` (`TRA-252`) fails closed
+    /// verified rename, a `DROP COLUMN` or a `DROP` + re-`ADD` fails closed
     /// before that change's target DDL runs. In-RAM buffered ops are rewritten by the caller.
     ///
     /// A `DROP` + re-`ADD` detected from a changed attnum in the live catalog re-copies the table
@@ -14899,8 +14899,7 @@ impl PgMirrorRunner {
     /// columns: the copy holds the final state of every transaction its snapshot sees, so no
     /// buffered value needs stripping, and spilled ops of those transactions are filtered when
     /// they are decoded again.
-    #[allow(clippy::type_complexity)]
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn ensure_relation_schema_with_shutdown(
         &self,
         rel: &PgRelation,
@@ -14908,7 +14907,7 @@ impl PgMirrorRunner {
         shutdown: &AtomicBool,
         repl_keepalive: Option<(&mut PgWireClient, u64)>,
         inflight_spill_holds_target: bool,
-    ) -> Result<(bool, Vec<(String, String)>, PgRelation, Vec<String>)> {
+    ) -> Result<RelationSchemaOutcome> {
         let (backfilled, renamed, eff_rel, cleared, _meta_relocated) = self
             .ensure_relation_schema_inner(
                 rel,
@@ -14920,7 +14919,6 @@ impl PgMirrorRunner {
         Ok((backfilled, renamed, eff_rel, cleared))
     }
 
-    #[allow(clippy::type_complexity)]
     fn ensure_relation_schema_inner(
         &self,
         rel: &PgRelation,
@@ -14928,7 +14926,7 @@ impl PgMirrorRunner {
         shutdown: &AtomicBool,
         mut repl_keepalive: Option<(&mut PgWireClient, u64)>,
         inflight_spill_holds_target: bool,
-    ) -> Result<(bool, Vec<(String, String)>, PgRelation, Vec<String>, bool)> {
+    ) -> Result<RelationSchemaInnerOutcome> {
         validate_pg_ident(&rel.namespace, "schema")?;
         validate_pg_ident(&rel.name, "table")?;
         let key = format!("{}.{}", rel.namespace, rel.name);
@@ -14940,7 +14938,7 @@ impl PgMirrorRunner {
             .is_none_or(|meta| !meta.snapshot_completed);
         let mut reused_sql_conn: Option<PgWireClient> = None;
 
-        // Live streaming continuity check (`TRA-248`): if we track a publication membership token
+        // Live streaming continuity check: if we track a publication membership token
         // for `key`, verify on every `Relation ('R')` message (which pgoutput emits on session start
         // and after every publication/DDL invalidation) that the table was NOT dropped and re-added.
         if !needs_backfill
@@ -14998,7 +14996,7 @@ impl PgMirrorRunner {
                 )));
             }
             // Brand-new or re-added table (or resuming an incomplete backfill):
-            // NEVER silently create an empty mirror table with `snapshot_completed = true` (`TRA-6`/`TRA-248`)!
+            // NEVER silently create an empty mirror table with `snapshot_completed = true`!
             // Open (or reuse) a control SQL connection to introspect PKs, truncate stale rows, and copy
             // existing rows from a consistent `REPEATABLE READ` snapshot before applying WAL changes!
             // Keep transient network/IO failures retryable (do NOT rewrap as fatal InvalidArgument).
@@ -15192,7 +15190,7 @@ impl PgMirrorRunner {
             // 0a. Detect RENAME COLUMN (`ALTER TABLE ... RENAME COLUMN old TO new`) via matching `attnum`.
             //     The whole rename plan is validated BEFORE any target DDL runs, and a rename that
             //     arrives while an in-flight transaction has spilled rows for the target under the
-            //     old column names fails closed before the target is touched (`TRA-94`).
+            //     old column names fails closed before the target is touched.
             if has_potential_rename && let Some(ref live_an) = live_attnums {
                 let missing_cols: Vec<(String, u32)> = existing
                     .columns
@@ -15437,7 +15435,7 @@ impl PgMirrorRunner {
                         // Step 0 of an earlier `Relation` reset this column from a live catalog
                         // that was already past its re-ADD, so the attnum it recorded is live
                         // under the same name. This `Relation` is the DROP of the old column that
-                        // the stream still carried (`TRA-252`), not a replay of a live column.
+                        // the stream still carried, not a replay of a live column.
                         let reset_an = self
                             .attnum_resets_ahead
                             .lock()
@@ -15456,7 +15454,7 @@ impl PgMirrorRunner {
                 if inflight_spill_holds_target {
                     // The destination keeps undeclared keys, and a later re-ADD of the name
                     // promotes them, so spilled pre-DROP values must never be applied after the
-                    // DROP (`TRA-252`).
+                    // DROP.
                     let names: Vec<&str> = dropped.iter().map(|(c, _)| c.as_str()).collect();
                     return Err(DbError::InvalidArgument(format!(
                         "DROP COLUMN {names:?} on '{key}' arrived while an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk; spilled rows still carry the dropped column values and cannot be rewritten, so the column(s) were NOT dropped on the target. Re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint)"
@@ -16942,7 +16940,7 @@ fn update_toast_cache_from_ops(
 }
 
 /// Rewrite row keys of in-RAM buffered `Upsert`/`Delete` ops for `target_table` after an in-place
-/// `RENAME COLUMN` (`TRA-94`). Every buffered op was decoded under the previous `Relation`
+/// `RENAME COLUMN`. Every buffered op was decoded under the previous `Relation`
 /// message, so without this rewrite it would reach the sink under a column name the target no
 /// longer has (and the renamed column would read `NULL`).
 fn rename_buffered_op_columns(
@@ -16981,7 +16979,7 @@ fn rename_buffered_op_columns(
 }
 
 /// Remove `columns` from the rows of in-RAM buffered `Upsert`/`Delete` ops for `target_table`
-/// after the target dropped them, or dropped and re-added them empty (`TRA-252`). Those ops were
+/// after the target dropped them, or dropped and re-added them empty. Those ops were
 /// decoded under the previous `Relation` message and still carry the value the column held
 /// before the `DROP COLUMN`, which PostgreSQL no longer has. Applied unchanged, a re-added
 /// column would read that stale value instead of `NULL`, and a dropped column would keep it as
@@ -17404,7 +17402,7 @@ fn is_covered_by_backfill_snapshot(
     snap.sees_xid(top_xid)
 }
 
-/// `TRA-248`/`TRA-252`: after a truncate-and-recopy of source `full_key` into `target_table`
+/// after a truncate-and-recopy of source `full_key` into `target_table`
 /// (re-added table or non-coercible retype), drop the ops that in-flight transactions buffered for
 /// that table BEFORE the re-copy whenever the copy's MVCC snapshot already sees the transaction.
 /// Otherwise those pre-copy ops (for example a same-transaction UPDATE decoded before the
@@ -17413,7 +17411,7 @@ fn is_covered_by_backfill_snapshot(
 /// does not see keep their ops (the copy does not contain their effects).
 ///
 /// Shared destinations are skipped: the copy only covers `full_key`, and a re-copy into a shared
-/// destination is refused unless the source is new (`TRA-154`), so no in-flight ops for it exist.
+/// destination is refused unless the source is new, so no in-flight ops for it exist.
 ///
 /// When a covered transaction has spilled ops for `target_table` to disk they cannot be removed in
 /// place; return a retryable error so the session reconnects and re-decodes the transaction from
@@ -20005,7 +20003,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `TRA-252`: DML buffered in the same transaction BEFORE a `DROP COLUMN` (and a later re-`ADD`
+    /// DML buffered in the same transaction BEFORE a `DROP COLUMN` (and a later re-`ADD`
     /// of the same name) must not bring the dropped value back, and a spilled in-flight
     /// transaction that may hold such values must fail closed before the target is touched.
     #[test]
@@ -20451,7 +20449,7 @@ mod tests {
         assert!(redacted.contains("***"));
     }
 
-    /// TRA-251 acceptance check 4 (positive controls for the slot-state gate): a healthy slot
+    /// acceptance check 4 (positive controls for the slot-state gate): a healthy slot
     /// (`reserved`, `extended`, or no `wal_status` column before PG 13) passes with no alert;
     /// `unreserved` passes but raises the lag alert; a dropped slot keeps the existing
     /// "no longer exists" fatal Corruption.
@@ -20615,12 +20613,12 @@ mod tests {
         }
         assert_eq!(
             tx.spill_full_scans, 0,
-            "TRA-34: 5,200 spilled TOAST lookups must NOT perform full scans"
+            "5,200 spilled TOAST lookups must NOT perform full scans"
         );
         assert_eq!(tx.spill_offset_reads, 5_200);
         assert!(
             t0.elapsed() < Duration::from_secs(15),
-            "TRA-34: 5,200 spilled TOAST lookups took too long: {:?}",
+            "5,200 spilled TOAST lookups took too long: {:?}",
             t0.elapsed()
         );
 
@@ -20871,7 +20869,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `TRA-34`: a key written from more than `MAX_SPILL_PK_PREV_DEPTH + 1` distinct savepoint
+    /// a key written from more than `MAX_SPILL_PK_PREV_DEPTH + 1` distinct savepoint
     /// subxids is marked dirty and loses the versions between its RAM stack and its top. When
     /// its newest version is aborted (before or after promotion to the on-disk index), the lookup
     /// must take the exact full scan (with its per-frame keepalive hook) instead of returning an
@@ -21037,7 +21035,7 @@ mod tests {
         assert_eq!(
             m.wal_lag_bytes.load(Ordering::Acquire),
             100 * MIB,
-            "TRA-373: a failed post-COPY reading must not overwrite the measured backlog with 0"
+            "a failed post-COPY reading must not overwrite the measured backlog with 0"
         );
         assert!(m.lag_alert_active.load(Ordering::Acquire));
         assert_eq!(
@@ -21188,7 +21186,7 @@ mod tests {
         assert_ne!(e2, 0);
         assert_ne!(
             e1, e2,
-            "TRA-33: next_truncate_epoch must use OS CSPRNG entropy across fresh process restarts"
+            "next_truncate_epoch must use OS CSPRNG entropy across fresh process restarts"
         );
         let k_proc1 = build_cdc_chunk_idempotency_key("wal", &long_slot, &long_tbl, e1, &[make_row(20, 400)]);
         let k_proc2 = build_cdc_chunk_idempotency_key("wal", &long_slot, &long_tbl, e2, &[make_row(20, 400)]);
