@@ -3733,7 +3733,7 @@ fn principal_can_write_globally(db: &TrajectDb, principal: &AuthenticatedPrincip
 /// the leader's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RestWriteGrant {
-    /// WRITE on `spans` (`TrajectDb::check_span_write_rbac` and `check_span_write_rls_scope`).
+    /// WRITE on `spans` or its alias `observations` (`TrajectDb::check_span_write_rbac`).
     Spans,
     /// WRITE on `scores` or one of its aliases (`TrajectDb::check_score_write_rbac`).
     Scores,
@@ -3829,7 +3829,7 @@ pub(crate) fn check_rest_write_grant(
     let role = principal.resolved_role.as_deref();
     let refusal = |e: crate::error::DbError| (e.http_status(), e.to_string());
     match grant {
-        RestWriteGrant::Spans => check_span_write_grant(db, principal),
+        RestWriteGrant::Spans => db.check_span_write_rbac(role).map_err(refusal),
         RestWriteGrant::Scores => db.check_score_write_rbac(role).map_err(refusal),
         RestWriteGrant::Table(table) => check_ingest_table_write_grant(db, principal, table),
         RestWriteGrant::AllTables(tables) => {
@@ -12034,14 +12034,122 @@ fn validate_dictionary_write_scope(
         .map_err(|e| e.to_string())
 }
 
-fn check_span_write_grant(
+/// Fast path predicate for plain span HTTP write routes whose span write-scope check runs on
+/// ready Multi-Raft leaders after proposer idempotency lookup.
+pub(crate) fn is_plain_span_http_write(req: &HttpRequest) -> bool {
+    req.method == "POST"
+        && matches!(
+            req.path.as_str(),
+            "/api/v1/spans" | "/api/v1/spans/batch" | "/v1/traces"
+        )
+}
+
+/// Returns `true` when `check_span_write_rls_scope` would refuse `principal` on an empty span
+/// list (for example, a role with `GRANT WRITE ON *` and `REVOKE WRITE ON tracer_observation_span`).
+/// Ordinary span writes return `false` without waiting on catalog readiness or parsing the body.
+pub(crate) fn plain_span_write_rls_scope_would_refuse(
     db: &TrajectDb,
     principal: &AuthenticatedPrincipal,
-) -> std::result::Result<(), (u16, String)> {
-    let role = principal.resolved_role.as_deref();
-    db.check_span_write_rbac(role)
-        .map_err(|e| (e.http_status(), e.to_string()))?;
-    check_span_write_rls_scope(db, principal, &mut []).map_err(|msg| (403, msg))
+) -> bool {
+    check_span_write_rls_scope(db, principal, &mut []).is_err()
+}
+
+/// Body-only validation for `/api/v1/spans`, `/api/v1/spans/batch`, and `/v1/traces` matching the
+/// route handlers' parsers and limits prior to `check_span_write_rls_scope`. Returns `true` when
+/// the handler would answer `400` or `413` from the request body alone.
+fn plain_span_body_fails_with_400_or_413(req: &HttpRequest) -> bool {
+    const PLAIN_SPAN_MAX_BATCH: usize = 10_000;
+    if req.path == "/v1/traces" {
+        let body_cow: std::borrow::Cow<'_, [u8]> =
+            if let Some(ce) = req.headers.get("content-encoding") {
+                match crate::server::http::decompress_http_request_body(
+                    &req.body,
+                    ce,
+                    crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+                ) {
+                    Ok(decompressed) => std::borrow::Cow::Owned(decompressed),
+                    Err((status, _)) => return matches!(status, 400 | 413),
+                }
+            } else {
+                std::borrow::Cow::Borrowed(&req.body)
+            };
+        let body_bytes: &[u8] = body_cow.as_ref();
+        let parsed = if req.is_otlp_protobuf() {
+            crate::ingest::otlp::parse_otlp_protobuf(body_bytes)
+        } else {
+            let Ok(s) = std::str::from_utf8(body_bytes) else {
+                return true;
+            };
+            if s.contains("__trajectdb_raw_") {
+                let Ok(mut val) = json::parse(s) else {
+                    return true;
+                };
+                strip_spoofed_otlp_json_value(&mut val);
+                crate::ingest::otlp::parse_otlp_json(&val.to_canonical_string())
+            } else {
+                crate::ingest::otlp::parse_otlp_json(s)
+            }
+        };
+        return parsed
+            .err()
+            .is_some_and(|e| matches!(e.http_status(), 400 | 413));
+    }
+
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return true;
+    };
+    let Ok(mut val) = json::parse(body_str) else {
+        return true;
+    };
+    if let JsonValue::Array(ref mut arr) = val {
+        if arr.len() > PLAIN_SPAN_MAX_BATCH {
+            return true;
+        }
+        for item in arr.iter_mut() {
+            strip_spoofed_internal_raw_id_attrs(item);
+            if Span::from_json(item).is_err() {
+                return true;
+            }
+        }
+    } else if let JsonValue::Object(ref mut obj) = val
+        && let Some(JsonValue::Array(arr)) = obj.get_mut("spans")
+    {
+        if arr.len() > PLAIN_SPAN_MAX_BATCH {
+            return true;
+        }
+        for item in arr.iter_mut() {
+            strip_spoofed_internal_raw_id_attrs(item);
+            if Span::from_json(item).is_err() {
+                return true;
+            }
+        }
+    } else {
+        strip_spoofed_internal_raw_id_attrs(&mut val);
+        if Span::from_json(&val).is_err() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pre-check `check_span_write_rls_scope` on a ready Multi-Raft leader for `/api/v1/spans`,
+/// `/api/v1/spans/batch`, and `/v1/traces`. Only parses the body when the scope check refuses,
+/// letting requests that the handler would answer `400` or `413` from the body alone pass through.
+pub(crate) fn precheck_plain_span_write_scope(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    if !is_plain_span_http_write(req) {
+        return Ok(());
+    }
+    let Err(msg) = check_span_write_rls_scope(db, principal, &mut []) else {
+        return Ok(());
+    };
+    if plain_span_body_fails_with_400_or_413(req) {
+        return Ok(());
+    }
+    Err(crate::error::DbError::PermissionDenied(msg))
 }
 
 fn dictionary_rows_path_name(path: &str) -> Option<String> {
@@ -12234,10 +12342,17 @@ pub(crate) fn precheck_rest_write_objects(
         }
 
         if resolve_blobs {
+            // At this point `spans_rls_err` is certain to refuse, so this push must not enter the
+            // Raft log. Return the blob-reference refusal (or a retryable error on store/lock
+            // failure) directly from the leader so an unapplied earlier chunk push cannot allow
+            // this entry into the log where apply would refuse it with 403.
             let Ok(merkle_handle) = db.inner.read().map(|guard| guard.merkle.read_handle()) else {
-                return Ok(());
+                return Err(crate::error::DbError::ResourceExhausted(
+                    "database lock poisoned".into(),
+                ));
             };
             let standalone_stateless_s3 = db.stateless_s3().is_some();
+            let store_err = std::cell::Cell::new(false);
             let read_stored = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
                 let hex = h.to_hex();
                 if !principal.is_admin && !db.can_read_media_for_principal(&hex, principal) {
@@ -12246,7 +12361,10 @@ pub(crate) fn precheck_rest_write_objects(
                 match merkle_handle.read_blob_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES) {
                     Ok(bytes) => Ok(Some(bytes)),
                     Err(crate::error::DbError::NotFound(_)) => Ok(None),
-                    Err(e) => Err((e.http_status(), e.to_string())),
+                    Err(e) => {
+                        store_err.set(true);
+                        Err((503, e.to_string()))
+                    }
                 }
             };
             let probe_stored_len = |h: &Hash256| -> EdgeSyncResult<Option<usize>> {
@@ -12257,12 +12375,15 @@ pub(crate) fn precheck_rest_write_objects(
                 match merkle_handle.blob_raw_len(*h) {
                     Ok(Some(len)) => Ok(Some(len as usize)),
                     Ok(None) => Ok(None),
-                    Err(e) => Err((e.http_status(), e.to_string())),
+                    Err(e) => {
+                        store_err.set(true);
+                        Err((503, e.to_string()))
+                    }
                 }
             };
             let stored_ref: EdgeSyncStoredChunk<'_> = &read_stored;
             let stored_len_ref: EdgeSyncStoredBlobLen<'_> = &probe_stored_len;
-            if verify_edge_sync_blob_refs(
+            if let Err((status, msg)) = verify_edge_sync_blob_refs(
                 &val,
                 &verified_chunks,
                 Some(stored_ref),
@@ -12270,10 +12391,16 @@ pub(crate) fn precheck_rest_write_objects(
                 true,
                 standalone_stateless_s3,
                 &[],
-            )
-            .is_err()
-            {
-                return Ok(());
+            ) {
+                return Err(if store_err.get() {
+                    crate::error::DbError::ResourceExhausted(msg)
+                } else {
+                    match status {
+                        400 => crate::error::DbError::InvalidArgument(msg),
+                        413 => crate::error::DbError::PayloadTooLarge(msg),
+                        _ => crate::error::DbError::ResourceExhausted(msg),
+                    }
+                });
             }
         }
 

@@ -16750,6 +16750,22 @@ impl ShardRaftGroup {
                     if auth_req.path == "/api/v1/edge/sync" {
                         pre_check_apply_level.get_or_insert(effective_level);
                     }
+                } else if crate::server::routes::is_plain_span_http_write(&auth_req)
+                    && crate::server::routes::plain_span_write_rls_scope_would_refuse(
+                        &self.db,
+                        &verified,
+                    )
+                    && self.leader_ready_for_catalog_check()?
+                {
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                    if let Err(err) = crate::server::routes::precheck_plain_span_write_scope(
+                        &self.db,
+                        &auth_req,
+                        &verified,
+                    ) {
+                        rest_object_refusal = Some(err);
+                    }
                 }
                 if method == "POST"
                     && path == "/api/v1/annotations"
@@ -61315,6 +61331,7 @@ mod tests {
         let admin_token = "rest-obj-400-admin-secret".to_string();
         let dev_token = "k_dev".to_string();
         let blobs_only_token = "k_blobs".to_string();
+        let star_no_tos_token = "k_star_no_tos".to_string();
 
         let make_post = |path: &str, token: &str, body: &str| {
             let mut headers = BTreeMap::new();
@@ -61347,6 +61364,9 @@ mod tests {
             "GRANT WRITE ON spans TO dev",
             "CREATE ROLE blobs_only API_KEY 'k_blobs'",
             "GRANT WRITE ON blobs TO blobs_only",
+            "CREATE ROLE star_no_tos API_KEY 'k_star_no_tos'",
+            "GRANT WRITE ON * TO star_no_tos",
+            "REVOKE WRITE ON tracer_observation_span FROM star_no_tos",
         ];
 
         for level in [1u32, 2, 3] {
@@ -61382,15 +61402,46 @@ mod tests {
                 r#"{{"mode":"push","derived_chunks":[{{"hash":"0000000000000000000000000000000000000000000000000000000000000000","data_b64":"AA=="}}],"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"s1"}}]}}"#
             );
 
-            let mut cases: Vec<(&str, &str, &str, &str)> = vec![
-                ("empty_body_unknown_dict_role", "/api/v1/dictionaries/no_such/rows", &dev_token, ""),
-                ("empty_body_unknown_dict_admin", "/api/v1/dictionaries/no_such/rows", &admin_token, ""),
+            let mut too_many_spans = String::with_capacity(10_001 * 3 + 2);
+            too_many_spans.push('[');
+            for i in 0..10_001 {
+                if i > 0 {
+                    too_many_spans.push(',');
+                }
+                too_many_spans.push_str("{}");
+            }
+            too_many_spans.push(']');
+
+            let mut otlp_too_many_attrs = String::with_capacity(4_097 * 44 + 160);
+            otlp_too_many_attrs.push_str(&format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid}","spanId":"{sid}","name":"big","startTimeUnixNano":1,"endTimeUnixNano":2,"attributes":["#
+            ));
+            for i in 0..4_097 {
+                if i > 0 {
+                    otlp_too_many_attrs.push(',');
+                }
+                otlp_too_many_attrs.push_str(&format!(
+                    r#"{{"key":"k{i}","value":{{"stringValue":"v"}}}}"#
+                ));
+            }
+            otlp_too_many_attrs.push_str("]}]}]}]}");
+
+            let mut cases: Vec<(&str, &str, &str, &str, u16)> = vec![
+                ("empty_body_unknown_dict_role", "/api/v1/dictionaries/no_such/rows", &dev_token, "", 400),
+                ("empty_body_unknown_dict_admin", "/api/v1/dictionaries/no_such/rows", &admin_token, "", 400),
                 (
                     "bad_chunk_hash_with_unauth_spans",
                     "/api/v1/edge/sync",
                     &blobs_only_token,
                     &bad_chunk_and_unauth_spans,
+                    400,
                 ),
+                ("plain_spans_broken_json", "/api/v1/spans", &star_no_tos_token, "{not json", 400),
+                ("plain_spans_too_many", "/api/v1/spans", &star_no_tos_token, &too_many_spans, 413),
+                ("plain_spans_batch_broken_json", "/api/v1/spans/batch", &star_no_tos_token, "{not json", 400),
+                ("plain_spans_batch_too_many", "/api/v1/spans/batch", &star_no_tos_token, &too_many_spans, 413),
+                ("plain_otlp_traces_broken_json", "/v1/traces", &star_no_tos_token, "{not json", 400),
+                ("plain_otlp_traces_too_large", "/v1/traces", &star_no_tos_token, &otlp_too_many_attrs, 413),
             ];
             if level >= 2 {
                 cases.push((
@@ -61398,17 +61449,18 @@ mod tests {
                     "/api/v1/edge/sync",
                     &blobs_only_token,
                     &derived_chunks_and_unauth_spans,
+                    400,
                 ));
             }
 
-            for (label, path, token, body) in cases {
+            for (label, path, token, body, expected_status) in cases {
                 let direct_resp = {
                     let _scope = ApplyLevelScope::enter(level);
                     handle_request(&plain, &make_direct(path, token, body))
                 };
                 assert_eq!(
-                    direct_resp.status, 400,
-                    "level {level} {label}: direct handler must return 400, got {}: {}",
+                    direct_resp.status, expected_status,
+                    "level {level} {label}: direct handler must return {expected_status}, got {}: {}",
                     direct_resp.status,
                     String::from_utf8_lossy(&direct_resp.body)
                 );
@@ -61416,7 +61468,7 @@ mod tests {
                 let (idx, term, spans) = g1
                     .propose_cmd_local(make_post(path, token, body), None)
                     .unwrap_or_else(|e| {
-                        panic!("level {level} {label}: 400 request must pass precheck, got {e:?}")
+                        panic!("level {level} {label}: {expected_status} request must pass precheck, got {e:?}")
                     })
                     .unwrap();
                 sync_three_replicas(&g1, &g2, &g3);
@@ -61425,14 +61477,14 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     receipt.http_status,
-                    Some(400),
-                    "level {level} {label}: committed entry must return HTTP 400"
+                    Some(expected_status),
+                    "level {level} {label}: committed entry must return HTTP {expected_status}"
                 );
                 let applied_body = base64_decode(receipt.http_body_b64.as_deref().unwrap()).unwrap();
                 assert_eq!(
                     String::from_utf8_lossy(&applied_body),
                     String::from_utf8_lossy(&direct_resp.body),
-                    "level {level} {label}: applied 400 body must match direct handler body"
+                    "level {level} {label}: applied {expected_status} body must match direct handler body"
                 );
                 assert!(!db1.is_multi_raft_apply_halted());
                 assert!(!db2.is_multi_raft_apply_halted());
@@ -61472,6 +61524,203 @@ mod tests {
             assert!(matches!(err, DbError::NotFound(_)), "got {err:?}");
             assert_eq!(g1.status().unwrap().log_len, log_before);
 
+            drop(g1);
+            drop(g2);
+            drop(g3);
+            drop(db1);
+            drop(db2);
+            drop(db3);
+            drop(plain);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// At apply levels 2 and 3, when an unauthorized span push references a chunk in `output_blob`
+    /// that was just appended to the leader's log but has not yet been applied to local storage,
+    /// the leader refuses the span push directly with the blob-reference error instead of letting
+    /// it enter the log (where apply after the chunk commits would hit 403 and halt followers).
+    #[test]
+    fn edge_push_unapplied_chunk_ref_refused_before_log_at_levels_2_and_3() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::server::routes::handle_request;
+
+        let admin_token = "edge-unapplied-blob-admin-secret".to_string();
+        let star_no_tos_token = "k_star_no_tos".to_string();
+
+        let make_post = |path: &str, token: &str, body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(token.to_string()),
+                principal: None,
+            }
+        };
+        let make_propose_http = |cmd: &MultiRaftCmd| {
+            let mut obj = BTreeMap::new();
+            obj.insert("cmd".to_string(), cmd.to_json());
+            obj.insert("timeout_ms".to_string(), JsonValue::Int(500));
+            HttpRequest {
+                method: "POST".into(),
+                path: "/raft/group/0/propose".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: JsonValue::Object(obj).to_canonical_string().into_bytes(),
+            }
+        };
+        let make_direct = |path: &str, token: &str, body: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            }
+        };
+
+        let setup_sqls = [
+            "CREATE ROLE star_no_tos API_KEY 'k_star_no_tos'",
+            "GRANT WRITE ON * TO star_no_tos",
+            "REVOKE WRITE ON tracer_observation_span FROM star_no_tos",
+        ];
+
+        let chunk_payload = b"pending-chunk-for-output-blob";
+        let chunk_hash = crate::model::ids::Hash256(crate::crypto::blake3::hash(chunk_payload));
+        let chunk_hash_hex = chunk_hash.to_hex();
+        let chunk_b64 = base64_encode(chunk_payload);
+        let chunk_push = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{chunk_hash_hex}","data_b64":"{chunk_b64}"}}]}}"#
+        );
+
+        for level in [2u32, 3] {
+            let dir = temp_dir(&format!("edge_unapplied_chunk_ref_l{level}"));
+            let plain = Arc::new(TrajectDb::open(DbConfig::new(dir.join("plain"))).unwrap());
+            plain.set_api_key(vec![admin_token.clone()]).unwrap();
+            for sql in setup_sqls {
+                plain.query(sql).unwrap();
+            }
+
+            let ([db1, db2, db3], [g1, g2, g3]) =
+                open_three_replica_group_at_level(&dir, level, &admin_token);
+            let mgr1 = MultiRaftManager::new(1, dir.join("n1"), "127.0.0.1:19961");
+            mgr1.add_shard_group(g1.clone()).unwrap();
+            for sql in setup_sqls {
+                g1.propose_cmd_local(
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: sql.into(),
+                        caller_role: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                sync_three_replicas(&g1, &g2, &g3);
+            }
+
+            // 1. Append the chunk push to the leader's log WITHOUT replicating or applying it yet.
+            let (chunk_idx, chunk_term, chunk_spans) = g1
+                .propose_cmd_local(
+                    make_post("/api/v1/edge/sync", &star_no_tos_token, &chunk_push),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(
+                g1.last_applied_index() < chunk_idx,
+                "level {level}: chunk push must stay unapplied while second push is proposed"
+            );
+            let log_len_after_chunk = g1.status().unwrap().log_len;
+
+            // 2. Propose a span push referencing that unapplied chunk in `output_blob`.
+            let tid = TraceId::new_random().to_hex();
+            let sid = SpanId::new_random().to_hex();
+            let span_ref_push = format!(
+                r#"{{"mode":"push","spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"s_blob","output_blob":"{chunk_hash_hex}"}}]}}"#
+            );
+            let direct_missing = {
+                let _scope = ApplyLevelScope::enter(level);
+                handle_request(
+                    &plain,
+                    &make_direct("/api/v1/edge/sync", &star_no_tos_token, &span_ref_push),
+                )
+            };
+            assert_eq!(direct_missing.status, 400);
+
+            let cmd = make_post("/api/v1/edge/sync", &star_no_tos_token, &span_ref_push);
+            let propose_resp =
+                MultiRaftTransport::dispatch_http_request(&mgr1, &make_propose_http(&cmd));
+            assert_eq!(
+                propose_resp.status, 400,
+                "level {level}: unapplied chunk ref must be refused on leader with 400, got {}: {}",
+                propose_resp.status,
+                String::from_utf8_lossy(&propose_resp.body)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&propose_resp.body),
+                String::from_utf8_lossy(&direct_missing.body),
+                "level {level}: leader refusal body must match direct handler body"
+            );
+            assert_eq!(
+                g1.status().unwrap().log_len,
+                log_len_after_chunk,
+                "level {level}: refused span push must not enter the Raft log"
+            );
+
+            // 3. Let all three servers catch up and apply the chunk push: no server halts.
+            sync_three_replicas(&g1, &g2, &g3);
+            let chunk_receipt = g1
+                .wait_for_commit(chunk_idx, chunk_term, chunk_spans, Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(chunk_receipt.http_status, Some(200));
+            for (node_label, node_db) in [("node1", &db1), ("node2", &db2), ("node3", &db3)] {
+                assert!(
+                    !node_db.is_multi_raft_apply_halted(),
+                    "level {level} {node_label}: replica must stay unhalted"
+                );
+                let stored = node_db
+                    .inner
+                    .read()
+                    .unwrap()
+                    .merkle
+                    .read_blob(chunk_hash)
+                    .unwrap();
+                assert_eq!(stored.as_slice(), chunk_payload);
+            }
+
+            // 4. Once the chunk is stored, retrying the same span push is refused with 403 before log.
+            let _ = {
+                let _scope = ApplyLevelScope::enter(level);
+                handle_request(
+                    &plain,
+                    &make_direct("/api/v1/edge/sync", &star_no_tos_token, &chunk_push),
+                )
+            };
+            let direct_403 = {
+                let _scope = ApplyLevelScope::enter(level);
+                handle_request(
+                    &plain,
+                    &make_direct("/api/v1/edge/sync", &star_no_tos_token, &span_ref_push),
+                )
+            };
+            assert_eq!(direct_403.status, 403);
+            let retry_resp =
+                MultiRaftTransport::dispatch_http_request(&mgr1, &make_propose_http(&cmd));
+            assert_eq!(retry_resp.status, 403);
+            assert_eq!(
+                String::from_utf8_lossy(&retry_resp.body),
+                String::from_utf8_lossy(&direct_403.body)
+            );
+            assert_eq!(g1.status().unwrap().log_len, log_len_after_chunk);
+
+            drop(mgr1);
             drop(g1);
             drop(g2);
             drop(g3);
@@ -61884,6 +62133,98 @@ mod tests {
                     "level {level} key={fresh_key:?}: expected 403 PermissionDenied, got {err:?}"
                 );
                 assert_eq!(group.status().unwrap().log_len, log_len_after_revoke);
+            }
+
+            // Plain span write (`POST /api/v1/spans`) with `Idempotency-Key` also replays its
+            // stored receipt after `REVOKE WRITE ON tracer_observation_span`, while a fresh
+            // request without the stored key is refused with 403 before the Raft log.
+            let star_token = "k_star_span_idemp".to_string();
+            for sql in [
+                "CREATE ROLE star_span_idemp API_KEY 'k_star_span_idemp'",
+                "GRANT WRITE ON * TO star_span_idemp",
+            ] {
+                let out = mgr
+                    .propose_cmd_quorum(
+                        0,
+                        MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 0,
+                            sql: sql.into(),
+                            caller_role: None,
+                        },
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .unwrap();
+                assert!(matches!(out, ProposeOutcome::Committed(_)));
+            }
+            let tid = TraceId::new_random().to_hex();
+            let sid = SpanId::new_random().to_hex();
+            let span_body = format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"s_idemp"}}"#);
+            let first_span = match mgr
+                .propose_cmd_quorum(
+                    0,
+                    make_post("/api/v1/spans", &star_token, &span_body, Some("span-k1")),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .unwrap()
+            {
+                ProposeOutcome::Committed(r) => r,
+                other => panic!("level {level}: expected Committed span write, got {other:?}"),
+            };
+            assert!(
+                first_span.http_status.is_some_and(|st| (200..300).contains(&st)),
+                "level {level}: initial span write must succeed, got {:?}",
+                first_span.http_status
+            );
+            assert!(!first_span.idempotency_replayed);
+
+            let rev_span_out = mgr
+                .propose_cmd_quorum(
+                    0,
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: "REVOKE WRITE ON tracer_observation_span FROM star_span_idemp".into(),
+                        caller_role: None,
+                    },
+                    None,
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            assert!(matches!(rev_span_out, ProposeOutcome::Committed(_)));
+            let log_len_after_span_revoke = group.status().unwrap().log_len;
+
+            let replay_span = match mgr
+                .propose_cmd_quorum(
+                    0,
+                    make_post("/api/v1/spans", &star_token, &span_body, Some("span-k1")),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .unwrap()
+            {
+                ProposeOutcome::Committed(r) => r,
+                other => panic!("level {level}: expected replayed Committed span, got {other:?}"),
+            };
+            assert_eq!(replay_span.http_status, first_span.http_status);
+            assert!(replay_span.idempotency_replayed);
+            assert_eq!(replay_span.index, first_span.index);
+            assert_eq!(group.status().unwrap().log_len, log_len_after_span_revoke);
+
+            for fresh_key in [None, Some("span-k-fresh")] {
+                let err = mgr
+                    .propose_cmd_quorum(
+                        0,
+                        make_post("/api/v1/spans", &star_token, &span_body, fresh_key),
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .expect_err("fresh span write after alias REVOKE must be refused");
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "level {level} span key={fresh_key:?}: expected 403 PermissionDenied, got {err:?}"
+                );
+                assert_eq!(group.status().unwrap().log_len, log_len_after_span_revoke);
             }
             assert!(!db.is_multi_raft_apply_halted());
 
