@@ -2885,13 +2885,11 @@ fn oidc_role_values_from_json(v: &JsonValue) -> Result<crate::engine::OidcRoleVa
             Some(JsonValue::String(pn)),
             Some(JsonValue::String(fc)),
             Some(JsonValue::String(fv)),
-        ) if !pn.trim().is_empty() && !fc.trim().is_empty() => {
-            Some(crate::engine::OidcPolicyValues {
-                policy_name: pn.clone(),
-                filter_column: fc.clone(),
-                filter_value: fv.clone(),
-            })
-        }
+        ) => Some(crate::engine::OidcPolicyValues {
+            policy_name: pn.clone(),
+            filter_column: fc.clone(),
+            filter_value: fv.clone(),
+        }),
         _ => {
             return Err(DbError::InvalidArgument(format!(
                 "Multi-Raft entry '{OIDC_ROLES_ENVELOPE_KEY}' item has malformed policy fields"
@@ -2905,10 +2903,31 @@ fn oidc_role_values_from_json(v: &JsonValue) -> Result<crate::engine::OidcRoleVa
     })
 }
 
+fn parse_oidc_roles_envelope_value(
+    v: &JsonValue,
+) -> Result<Vec<crate::engine::OidcRoleValues>> {
+    match v {
+        JsonValue::Null => Ok(Vec::new()),
+        JsonValue::Array(arr) => {
+            let mut roles = Vec::with_capacity(arr.len());
+            for item in arr {
+                push_oidc_role_values(&mut roles, oidc_role_values_from_json(item)?);
+            }
+            Ok(roles)
+        }
+        _ => Err(DbError::InvalidArgument(format!(
+            "Multi-Raft entry has a malformed '{OIDC_ROLES_ENVELOPE_KEY}' value"
+        ))),
+    }
+}
+
 fn push_oidc_role_values(
     out: &mut Vec<crate::engine::OidcRoleValues>,
     item: crate::engine::OidcRoleValues,
 ) {
+    if item.role_name.trim().is_empty() {
+        return;
+    }
     let low = item.role_name.to_ascii_lowercase();
     if let Some(existing) = out
         .iter_mut()
@@ -2920,6 +2939,20 @@ fn push_oidc_role_values(
         return;
     }
     out.push(item);
+}
+
+fn merge_oidc_role_values(
+    caller: Option<&crate::engine::OidcRoleValues>,
+    sql_roles: &[crate::engine::OidcRoleValues],
+) -> Vec<crate::engine::OidcRoleValues> {
+    let mut combined = Vec::with_capacity(usize::from(caller.is_some()) + sql_roles.len());
+    if let Some(c) = caller {
+        push_oidc_role_values(&mut combined, c.clone());
+    }
+    for r in sql_roles {
+        push_oidc_role_values(&mut combined, r.clone());
+    }
+    combined
 }
 
 /// Complete set of `MultiRaftCmd` ops supported by this build, plus the capabilities
@@ -3809,6 +3842,8 @@ struct LogCommandHead<'a> {
     post_1_12_0_envelope: bool,
     /// Apply level stamped at the top level, or `APPLY_LEVEL_UNSTAMPED` when absent.
     apply_level: u32,
+    /// Raw JSON slice of the top-level [`OIDC_ROLES_ENVELOPE_KEY`] value, when present.
+    oidc_roles_json: Option<&'a [u8]>,
 }
 
 /// Top-level `op` of a Raft log command, read without decoding the command.
@@ -3835,6 +3870,7 @@ fn log_command_head(bytes: &[u8]) -> Option<LogCommandHead<'_>> {
     let mut op: Option<&str> = None;
     let mut post_1_12_0_envelope = false;
     let mut apply_level = crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED;
+    let mut oidc_roles_json: Option<&[u8]> = None;
     loop {
         let key_end = skip_json_string(bytes, i)?;
         let key = &bytes[i + 1..key_end - 1];
@@ -3861,6 +3897,12 @@ fn log_command_head(bytes: &[u8]) -> Option<LogCommandHead<'_>> {
             let raw = std::str::from_utf8(&bytes[i..value_end]).ok()?;
             apply_level = raw.parse::<u32>().ok()?;
         }
+        if key == OIDC_ROLES_ENVELOPE_KEY.as_bytes() {
+            if oidc_roles_json.is_some() {
+                return None;
+            }
+            oidc_roles_json = Some(&bytes[i..value_end]);
+        }
         if POST_1_12_0_ENVELOPE_KEYS.iter().any(|k| key == k.as_bytes()) {
             post_1_12_0_envelope = true;
         }
@@ -3872,6 +3914,7 @@ fn log_command_head(bytes: &[u8]) -> Option<LogCommandHead<'_>> {
                     op,
                     post_1_12_0_envelope,
                     apply_level,
+                    oidc_roles_json,
                 });
             }
             _ => return None,
@@ -4996,19 +5039,19 @@ impl MultiRaftCmd {
                     JsonValue::Object(m),
                 );
             }
-            if apply_level >= crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY
-                && !flags.oidc_roles.is_empty()
-            {
-                fields.insert(
-                    OIDC_ROLES_ENVELOPE_KEY.into(),
-                    JsonValue::Array(
-                        flags
-                            .oidc_roles
-                            .iter()
-                            .map(oidc_role_values_to_json)
-                            .collect(),
-                    ),
-                );
+            if apply_level >= crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY {
+                let encoded_roles: Vec<JsonValue> = flags
+                    .oidc_roles
+                    .iter()
+                    .filter(|r| !r.role_name.trim().is_empty())
+                    .map(oidc_role_values_to_json)
+                    .collect();
+                if !encoded_roles.is_empty() {
+                    fields.insert(
+                        OIDC_ROLES_ENVELOPE_KEY.into(),
+                        JsonValue::Array(encoded_roles),
+                    );
+                }
             }
         }
         value.to_canonical_string().into_bytes()
@@ -5168,19 +5211,8 @@ impl MultiRaftCmd {
                 iceberg_table_uuid,
                 resolved_trace_tenants,
                 oidc_roles: match v.get(OIDC_ROLES_ENVELOPE_KEY) {
-                    None | Some(JsonValue::Null) => Vec::new(),
-                    Some(JsonValue::Array(arr)) => {
-                        let mut roles = Vec::with_capacity(arr.len());
-                        for item in arr {
-                            push_oidc_role_values(&mut roles, oidc_role_values_from_json(item)?);
-                        }
-                        roles
-                    }
-                    Some(_) => {
-                        return Err(DbError::InvalidArgument(format!(
-                            "Multi-Raft entry has a malformed '{OIDC_ROLES_ENVELOPE_KEY}' value"
-                        )));
-                    }
+                    None => Vec::new(),
+                    Some(raw) => parse_oidc_roles_envelope_value(raw)?,
                 },
             },
         ))
@@ -13237,7 +13269,12 @@ impl ShardRaftGroup {
     /// `applied_index.state` before it runs and before any subsequent log entry runs so a crash
     /// never replays an earlier entry against catalog, role, or policy state changed by this entry
     /// (nor replays this entry against state changed by a later entry).
-    fn entry_may_change_catalog(&self, raw_command: &[u8]) -> bool {
+    fn oidc_roles_missing_locally(&self, roles: &[crate::engine::OidcRoleValues]) -> bool {
+        !roles.is_empty() && self.db.any_oidc_pair_missing_for_apply(roles).unwrap_or(true)
+    }
+
+    fn entry_needs_isolated_pass(&self, raw_command: &[u8], check_oidc_roles: bool) -> bool {
+        let _supported_levels = self.supported_apply_level_scope();
         if let Some(head) = log_command_head(raw_command) {
             match head.op {
                 "ingest_span_batch"
@@ -13249,7 +13286,29 @@ impl ShardRaftGroup {
                 | "noop"
                 | "activate_feature"
                 | ADOPT_APPLY_LEVEL_OP
-                | ROUTED_REPLICATION_BARRIER_OP => return false,
+                | ROUTED_REPLICATION_BARRIER_OP => {
+                    if !check_oidc_roles
+                        || head.apply_level < crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY
+                    {
+                        return false;
+                    }
+                    if head.apply_level > self.apply_level_max() {
+                        return true;
+                    }
+                    let Some(oidc_bytes) = head.oidc_roles_json else {
+                        return false;
+                    };
+                    let Ok(oidc_str) = std::str::from_utf8(oidc_bytes) else {
+                        return true;
+                    };
+                    let Ok(oidc_val) = json::parse(oidc_str) else {
+                        return true;
+                    };
+                    let Ok(roles) = parse_oidc_roles_envelope_value(&oidc_val) else {
+                        return true;
+                    };
+                    return self.oidc_roles_missing_locally(&roles);
+                }
                 "execute_ddl"
                 | EXECUTE_DDL_AT_OP
                 | EXECUTE_DDL_EXT_SCORES_OP
@@ -13261,11 +13320,23 @@ impl ShardRaftGroup {
         }
         #[cfg(test)]
         ENTRY_CATALOG_CHECK_FULL_DECODES.with(|c| c.set(c.get() + 1));
-        let _supported_levels = self.supported_apply_level_scope();
         match MultiRaftCmd::decode_log_entry(raw_command) {
-            Ok((cmd, _)) => catalog_effect(&cmd) == CatalogEffect::Changes,
+            Ok((cmd, env)) => {
+                if catalog_effect(&cmd) == CatalogEffect::Changes {
+                    return true;
+                }
+                check_oidc_roles
+                    && env.apply_level >= crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY
+                    && !env.oidc_roles.is_empty()
+                    && self.oidc_roles_missing_locally(&env.oidc_roles)
+            }
             Err(_) => true,
         }
+    }
+
+    #[cfg(test)]
+    fn entry_may_change_catalog(&self, raw_command: &[u8]) -> bool {
+        self.entry_needs_isolated_pass(raw_command, false)
     }
 
     #[cfg(test)]
@@ -13396,7 +13467,8 @@ impl ShardRaftGroup {
 
     /// Choose the next pass-bounded slice from `rest`, returning `(slice_len, pass_is_migration)`.
     /// Ends the pass right in front of the first entry that requires its own pass (a migration
-    /// record/rollback or an entry that may change the catalog, roles, or policies) when it is not
+    /// record/rollback, an entry that may change the catalog, roles, or policies, or a level-3+
+    /// entry carrying an OIDC role or policy that is not yet stored locally) when it is not
     /// already at index 0, and right behind it when it is at index 0. Cutting before
     /// `apply_results.begin_pass` ensures the next pass hashes its own entries instead of treating
     /// them as a rerun.
@@ -13408,7 +13480,7 @@ impl ShardRaftGroup {
                 first_is_migration = true;
                 true
             } else {
-                self.entry_may_change_catalog(&e.command)
+                self.entry_needs_isolated_pass(&e.command, true)
             }
         });
         match pos {
@@ -17661,23 +17733,21 @@ impl ShardRaftGroup {
                 if verified.auth_method == "oidc_jwt" {
                     caller_oidc_role = http_caller_oidc;
                 }
-                if self.leader_ready_for_catalog_check()? {
-                    let texts = replicated_http_write_sql_texts_with_dialect(
+                let texts = replicated_http_write_sql_texts_with_dialect(
+                    &self.db,
+                    &auth_req,
+                    effective_level,
+                )?;
+                if !texts.is_empty() && self.leader_ready_for_catalog_check()? {
+                    collect_sql_oidc_roles_and_precheck_grants(
                         &self.db,
-                        &auth_req,
+                        &texts,
+                        verified.resolved_role.as_deref(),
+                        verified.is_superuser,
                         effective_level,
+                        is_migration_path(&auth_req.path),
+                        &mut sql_oidc_roles,
                     )?;
-                    if !texts.is_empty() {
-                        collect_sql_oidc_roles_and_precheck_grants(
-                            &self.db,
-                            &texts,
-                            verified.resolved_role.as_deref(),
-                            verified.is_superuser,
-                            effective_level,
-                            is_migration_path(&auth_req.path),
-                            &mut sql_oidc_roles,
-                        )?;
-                    }
                 }
                 if enable_http_idemp {
                     http_idemp_key = crate::server::routes::proposer_http_idempotency_key(
@@ -18393,6 +18463,8 @@ impl ShardRaftGroup {
 
         run_before_append_test_hook();
 
+        let mut merged_oidc_roles =
+            merge_oidc_role_values(caller_oidc_role.as_ref(), &sql_oidc_roles);
         let mut idemp_guard: Option<ProposerHttpIdempGuard<'_>> = None;
         let (idx, term, is_single_node, span_count) = loop {
             // a no-version dataset POST is numbered from the stored latest version plus
@@ -18547,24 +18619,24 @@ impl ShardRaftGroup {
                     pre_check_apply_level = Some(stamp_level);
                 }
                 sql_oidc_roles.clear();
-                if self.leader_ready_for_catalog_check()? {
-                    let texts = replicated_http_write_sql_texts_with_dialect(
+                let texts = replicated_http_write_sql_texts_with_dialect(
+                    &self.db,
+                    &req_copy,
+                    stamp_level,
+                )?;
+                if !texts.is_empty() && self.leader_ready_for_catalog_check()? {
+                    collect_sql_oidc_roles_and_precheck_grants(
                         &self.db,
-                        &req_copy,
+                        &texts,
+                        role_copy.as_deref(),
+                        is_admin,
                         stamp_level,
+                        is_migration_path(&req_copy.path),
+                        &mut sql_oidc_roles,
                     )?;
-                    if !texts.is_empty() {
-                        collect_sql_oidc_roles_and_precheck_grants(
-                            &self.db,
-                            &texts,
-                            role_copy.as_deref(),
-                            is_admin,
-                            stamp_level,
-                            is_migration_path(&req_copy.path),
-                            &mut sql_oidc_roles,
-                        )?;
-                    }
                 }
+                merged_oidc_roles =
+                    merge_oidc_role_values(caller_oidc_role.as_ref(), &sql_oidc_roles);
                 erasure = new_erasure;
                 unverified_vector = new_unverified;
                 compaction_stmt = new_compaction;
@@ -18963,14 +19035,7 @@ impl ShardRaftGroup {
                 None
             };
             let oidc_roles = if stamp_level >= crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY {
-                let mut combined = Vec::new();
-                if let Some(ref c) = caller_oidc_role {
-                    push_oidc_role_values(&mut combined, c.clone());
-                }
-                for r in &sql_oidc_roles {
-                    push_oidc_role_values(&mut combined, r.clone());
-                }
-                combined
+                std::mem::take(&mut merged_oidc_roles)
             } else {
                 Vec::new()
             };
@@ -29809,12 +29874,8 @@ fn replicated_http_write_sql_texts_with_dialect(
             crate::server::routes::clickhouse_http_substituted_sql(req, legacy_param_binding)
         {
             out.push((prepared, SqlDialect::ClickHouse));
-        } else {
-            let (http_texts, http_dialect) = replicated_http_write_sql_texts(db, req, apply_level)?;
-            for t in http_texts {
-                out.push((t, http_dialect));
-            }
         }
+        return Ok(out);
     } else {
         let (http_texts, http_dialect) = replicated_http_write_sql_texts(db, req, apply_level)?;
         for t in http_texts {
@@ -29994,7 +30055,29 @@ fn collect_sql_oidc_roles_and_precheck_grants(
         Ok(())
     };
 
+    let may_touch_role_or_grant = |t: &str| {
+        let b = t.as_bytes();
+        const KEYWORDS: &[&[u8]] = &[
+            b"grant",
+            b"revoke",
+            b"role",
+            b"policy",
+            b"refresh",
+            b"dictionar",
+            b"prepare",
+            b"deallocate",
+            b"execute",
+        ];
+        KEYWORDS.iter().any(|kw| {
+            b.windows(kw.len())
+                .any(|w| w.eq_ignore_ascii_case(kw))
+        })
+    };
+
     for (text, dialect) in texts_with_dialect {
+        if !may_touch_role_or_grant(text) {
+            continue;
+        }
         let stmts: Vec<Statement> = match parse_stmt_for_exec(text, *dialect) {
             Ok(stmt) => vec![stmt],
             Err(_) => {
@@ -30002,18 +30085,22 @@ fn collect_sql_oidc_roles_and_precheck_grants(
                     .unwrap_or_else(|_| crate::storage::migrations::split_sql_statements(text));
                 pieces
                     .into_iter()
-                    .filter_map(|piece| parse_stmt_for_exec(&piece, *dialect).ok())
+                    .filter_map(|piece| {
+                        may_touch_role_or_grant(&piece)
+                            .then(|| parse_stmt_for_exec(&piece, *dialect).ok())
+                            .flatten()
+                    })
                     .collect()
             }
         };
 
-        for stmt in &stmts {
+        for stmt in stmts {
             let (mut cur_stmt, executes) = match stmt {
                 Statement::Explain(inner) | Statement::ExplainEstimate(inner) => {
-                    (unwrap_explain_stmt(inner).clone(), false)
+                    (unwrap_explain_stmt(&inner).clone(), false)
                 }
-                Statement::ExplainAnalyze(inner) => (unwrap_explain_stmt(inner).clone(), true),
-                other => (other.clone(), true),
+                Statement::ExplainAnalyze(inner) => (unwrap_explain_stmt(&inner).clone(), true),
+                other => (other, true),
             };
             let mut cur_dialect = *dialect;
             let mut depth: usize = 0;
@@ -61975,6 +62062,529 @@ mod tests {
                 "resumed rollback server must not recreate dropped OIDC role or policy ({stop_pt:?})"
             );
         }
+    }
+
+    #[test]
+    fn oidc_roles_envelope_accepts_empty_policy_fields_and_skips_blank_role_names() -> Result<()> {
+        let level = crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY;
+
+        // 1. Writer and reader must agree on policies with an empty column, a blank column, or an
+        //    empty policy name.
+        let cases = [
+            (
+                "empty_column",
+                crate::engine::OidcRoleValues {
+                    role_name: "oidc_writer_111111111111".into(),
+                    can_write: true,
+                    policy: Some(crate::engine::OidcPolicyValues {
+                        policy_name: "oidc_rls_111111111111".into(),
+                        filter_column: String::new(),
+                        filter_value: "acme".into(),
+                    }),
+                },
+            ),
+            (
+                "blank_column",
+                crate::engine::OidcRoleValues {
+                    role_name: "oidc_writer_222222222222".into(),
+                    can_write: true,
+                    policy: Some(crate::engine::OidcPolicyValues {
+                        policy_name: "oidc_rls_222222222222".into(),
+                        filter_column: "  ".into(),
+                        filter_value: "acme".into(),
+                    }),
+                },
+            ),
+            (
+                "empty_policy_name",
+                crate::engine::OidcRoleValues {
+                    role_name: "oidc_writer_333333333333".into(),
+                    can_write: false,
+                    policy: Some(crate::engine::OidcPolicyValues {
+                        policy_name: String::new(),
+                        filter_column: "tenant_id".into(),
+                        filter_value: "acme".into(),
+                    }),
+                },
+            ),
+        ];
+
+        for (label, expected) in &cases {
+            let bytes = MultiRaftCmd::Noop.to_log_bytes_issued(
+                level,
+                None,
+                LogEnvelopeFlags {
+                    oidc_roles: vec![expected.clone()],
+                    ..LogEnvelopeFlags::default()
+                },
+            );
+            let (_, env) = MultiRaftCmd::decode_log_entry(&bytes)
+                .unwrap_or_else(|e| panic!("{label}: reader must accept written policy: {e:?}"));
+            assert_eq!(env.oidc_roles, vec![expected.clone()], "{label}");
+        }
+
+        // 2. Writer omits roles with empty or blank role_name; reader still rejects them if
+        //    present in raw JSON.
+        let blank_only_bytes = MultiRaftCmd::Noop.to_log_bytes_issued(
+            level,
+            None,
+            LogEnvelopeFlags {
+                oidc_roles: vec![
+                    crate::engine::OidcRoleValues {
+                        role_name: String::new(),
+                        can_write: true,
+                        policy: None,
+                    },
+                    crate::engine::OidcRoleValues {
+                        role_name: "   ".into(),
+                        can_write: false,
+                        policy: None,
+                    },
+                ],
+                ..LogEnvelopeFlags::default()
+            },
+        );
+        let blank_only_json = json::parse(std::str::from_utf8(&blank_only_bytes).unwrap())?;
+        assert!(
+            blank_only_json.get(OIDC_ROLES_ENVELOPE_KEY).is_none(),
+            "writer must omit '{OIDC_ROLES_ENVELOPE_KEY}' when only blank role names are supplied"
+        );
+        let (_, blank_only_env) = MultiRaftCmd::decode_log_entry(&blank_only_bytes)?;
+        assert!(blank_only_env.oidc_roles.is_empty());
+
+        let valid = crate::engine::OidcRoleValues {
+            role_name: "oidc_writer_444444444444".into(),
+            can_write: true,
+            policy: None,
+        };
+        let mixed_bytes = MultiRaftCmd::Noop.to_log_bytes_issued(
+            level,
+            None,
+            LogEnvelopeFlags {
+                oidc_roles: vec![
+                    crate::engine::OidcRoleValues {
+                        role_name: String::new(),
+                        can_write: true,
+                        policy: None,
+                    },
+                    valid.clone(),
+                ],
+                ..LogEnvelopeFlags::default()
+            },
+        );
+        let (_, mixed_env) = MultiRaftCmd::decode_log_entry(&mixed_bytes)?;
+        assert_eq!(mixed_env.oidc_roles, vec![valid]);
+
+        for bad_role in ["", "  "] {
+            let mut m = BTreeMap::new();
+            m.insert("role_name".into(), JsonValue::String(bad_role.into()));
+            m.insert("can_write".into(), JsonValue::Bool(true));
+            let err = oidc_role_values_from_json(&JsonValue::Object(m))
+                .expect_err("reader must keep non-empty role_name check");
+            assert!(matches!(err, DbError::InvalidArgument(_)));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn non_sql_http_write_does_not_wait_for_unapplied_catalog_change() -> Result<()> {
+        let dir = temp_dir("non_sql_http_write_no_catalog_wait");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        );
+        let group = ShardRaftGroup::open(cfg)?;
+        group.trigger_election()?;
+        group.apply_committed()?;
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.active_apply_level = crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY;
+            rt.last_catalog_change_index = rt.persisted_applied_index + 1;
+        }
+
+        let ds = crate::model::eval::DatasetSnapshot {
+            name: "ds_while_ddl_pending".into(),
+            version: 1,
+            parent_version: None,
+            description: "written while a catalog change is pending".into(),
+            created_ns: 1_700_000_000_000_000_000,
+            items: Vec::new(),
+        };
+        let ds_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/datasets".into(),
+            query: String::new(),
+            body_b64: base64_encode(ds.to_json().to_canonical_string().as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: None,
+        };
+        let Ok((idx, _, _)) = group.propose_cmd_local(ds_cmd, None)? else {
+            panic!("expected leader propose Ok for POST /api/v1/datasets");
+        };
+        assert!(idx > 0);
+        let stored = db
+            .get_dataset("ds_while_ddl_pending", Some(1))?
+            .expect("dataset must be written even while last_catalog_change_index is ahead");
+        assert_eq!(stored.name, "ds_while_ddl_pending");
+        assert_eq!(stored.version, 1);
+
+        // ClickHouse FORMAT Native and JSONEachRow inserts produce no SQL texts and exit early.
+        let native_req = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20spans%20FORMAT%20Native".into(),
+            headers: HashMap::new(),
+            body: vec![0u8, 1, 2, 3],
+        };
+        assert!(
+            replicated_http_write_sql_texts_with_dialect(
+                &db,
+                &native_req,
+                crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY,
+            )?
+            .is_empty(),
+            "FORMAT Native insert must return no SQL texts"
+        );
+        let ndjson_req = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow".into(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"00000000000000000000000000000001","span_id":"0000000000000001","name":"s"}"#.to_vec(),
+        };
+        assert!(
+            replicated_http_write_sql_texts_with_dialect(
+                &db,
+                &ndjson_req,
+                crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY,
+            )?
+            .is_empty(),
+            "FORMAT JSONEachRow insert must return no SQL texts"
+        );
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn new_oidc_role_entry_ends_apply_pass_and_survives_crash_replay() -> Result<()> {
+        let dir = temp_dir("oidc_new_role_ends_pass");
+        let level = crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY;
+        let oidc_secret = "unit-oidc-pass-hs256-secret-32-bytes!";
+        let mut oidc_cfg = crate::security::OidcConfig::new("https://idp.unit.local", "tdb-unit");
+        oidc_cfg.hs256_secret = Some(oidc_secret.into());
+        oidc_cfg.write_roles = vec!["writer".into()];
+        oidc_cfg.admin_roles = vec!["platform_admin".into()];
+        oidc_cfg.tenant_rls_column = "tenant_id".into();
+
+        let sign_jwt = |sub: &str, role: &str, tenant: &str| -> String {
+            let hdr = r#"{"alg":"HS256","typ":"JWT"}"#;
+            let now_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let mut m = BTreeMap::new();
+            m.insert("iss".into(), JsonValue::String("https://idp.unit.local".into()));
+            m.insert("aud".into(), JsonValue::String("tdb-unit".into()));
+            m.insert("sub".into(), JsonValue::String(sub.into()));
+            m.insert("iat".into(), JsonValue::Int(now_s - 5));
+            m.insert("exp".into(), JsonValue::Int(now_s + 3600));
+            m.insert("role".into(), JsonValue::String(role.into()));
+            m.insert("tenant_id".into(), JsonValue::String(tenant.into()));
+            let b64u = |b: &[u8]| {
+                base64_encode(b)
+                    .replace('+', "-")
+                    .replace('/', "_")
+                    .trim_end_matches('=')
+                    .to_string()
+            };
+            let input = format!(
+                "{}.{}",
+                b64u(hdr.as_bytes()),
+                b64u(JsonValue::Object(m).to_canonical_string().as_bytes())
+            );
+            let sig = crate::crypto::blake3::hmac_sha256(oidc_secret.as_bytes(), input.as_bytes());
+            format!("{input}.{}", b64u(&sig))
+        };
+
+        let make_span_cmd = |jwt: &str, tenant: &str, trace_hex: &str, span_hex: &str| {
+            let body = format!(
+                r#"{{"trace_id":"{trace_hex}","span_id":"{span_hex}","name":"s_oidc","attributes":{{"tenant_id":"{tenant}"}}}}"#
+            );
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: Some(jwt.to_string()),
+                principal: None,
+            }
+        };
+
+        // Use a leader group to produce authentic level-3 log bytes for a new customer's first
+        // span write (carrying its OIDC role and policy) and two steady-state follow-up spans.
+        let l_dir = dir.join("leader");
+        let leader_db = Arc::new(TrajectDb::open(DbConfig::new(l_dir.join("db")))?);
+        leader_db.configure_oidc(oidc_cfg.clone())?;
+        let leader_group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            l_dir.join("raft"),
+            leader_db.clone(),
+        ))?;
+        leader_group.trigger_election()?;
+        leader_group.apply_committed()?;
+        leader_group.runtime.lock().unwrap().active_apply_level = level;
+
+        let plain_key = "tdb_plain_no_policy_key_0001";
+        let seed_tid = TraceId::from_hex("0000000000000000000000000000bb01")?;
+        let seed_db = |db: &TrajectDb| -> Result<()> {
+            db.create_role(crate::security::RoleDef {
+                role_name: "plain_writer".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some(plain_key.into()),
+                created_ns: now_unix_nanos(),
+            })?;
+            db.query("CREATE TABLE t (id TEXT PRIMARY KEY)")?;
+            db.query(&format!("INSERT INTO t VALUES ('{}')", seed_tid.to_hex()))?;
+            let seed_span = Span {
+                trace_id: seed_tid,
+                span_id: SpanId::from_hex("000000000000bb01")?,
+                name: "seed".into(),
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_000_000_010,
+                ..Default::default()
+            };
+            db.ingest_span(seed_span)?;
+            db.query("CREATE BRANCH b1")?;
+            assert!(db.list_policies()?.is_empty());
+            Ok(())
+        };
+
+        seed_db(&leader_db)?;
+        let delete_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"query":"DELETE FROM t WHERE id IN (SELECT trace_id FROM spans)"}"#,
+            ),
+            headers: BTreeMap::from([
+                ("content-type".into(), "application/json".into()),
+                ("x-trajectdb-branch".into(), "b1".into()),
+            ]),
+            auth_token: Some(plain_key.into()),
+            principal: None,
+        };
+        let Ok((del_idx, _, _)) = leader_group.propose_cmd_local(delete_cmd, None)? else {
+            panic!("expected leader propose Ok for DELETE");
+        };
+        let delete_bytes = leader_group
+            .runtime
+            .lock()
+            .unwrap()
+            .node
+            .log
+            .iter()
+            .find(|e| e.index == del_idx)
+            .unwrap()
+            .command
+            .clone();
+
+        let tok = sign_jwt("newcust@unit.local", "writer", "acme");
+        let mut span_bytes = Vec::new();
+        for (trace_hex, span_hex) in [
+            ("0000000000000000000000000000aa01", "000000000000aa01"),
+            ("0000000000000000000000000000aa02", "000000000000aa02"),
+            ("0000000000000000000000000000aa03", "000000000000aa03"),
+        ] {
+            let Ok((idx, _, _)) = leader_group.propose_cmd_local(
+                make_span_cmd(&tok, "acme", trace_hex, span_hex),
+                None,
+            )?
+            else {
+                panic!("expected leader propose Ok");
+            };
+            let raw = leader_group
+                .runtime
+                .lock()
+                .unwrap()
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == idx)
+                .unwrap()
+                .command
+                .clone();
+            span_bytes.push(raw);
+        }
+
+        // Follower DB starts with table `t`, one matching span, branch `b1`, and a role without a
+        // policy (no policies exist in the store yet).
+        let f_dir = dir.join("follower");
+        let open_db = || -> Result<Arc<TrajectDb>> {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(f_dir.join("db")))?);
+            db.configure_oidc(oidc_cfg.clone())?;
+            Ok(db)
+        };
+        let open_raft = |db: Arc<TrajectDb>| -> Result<Arc<ShardRaftGroup>> {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19983".to_string())]),
+                f_dir.join("raft"),
+                db,
+            );
+            cfg.snapshot_threshold = 0;
+            let g = ShardRaftGroup::open(cfg)?;
+            g.runtime.lock().unwrap().active_apply_level = level;
+            Ok(g)
+        };
+
+        {
+            let db = open_db()?;
+            seed_db(&db)?;
+        }
+
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: delete_bytes,
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: span_bytes[0].clone(),
+                },
+            ],
+            leader_commit: 2,
+        };
+
+        let saved_before_n_plus_1: Arc<Mutex<Option<Option<Vec<u8>>>>> =
+            Arc::new(Mutex::new(None));
+        let watermark = {
+            let db = open_db()?;
+            let group = open_raft(db.clone())?;
+            let wm = group.persist_dir.join("applied_index.state");
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae)?;
+            assert!(resp.success && should_apply);
+            let saved_clone = Arc::clone(&saved_before_n_plus_1);
+            with_before_apply_entry_hook(
+                move |idx, persist_dir| {
+                    if idx == 2 {
+                        *saved_clone.lock().unwrap() =
+                            Some(fs::read(persist_dir.join("applied_index.state")).ok());
+                    }
+                },
+                || group.apply_committed().unwrap(),
+            );
+            wm
+        };
+
+        // Simulate a crash right after entry N+1 applied to the DB (before N+1's pass persisted
+        // applied_index.state) by restoring the watermark observed right before N+1 began.
+        let before_n_plus_1 = saved_before_n_plus_1
+            .lock()
+            .unwrap()
+            .take()
+            .expect("hook must observe entry N+1 at index 2");
+        match before_n_plus_1 {
+            Some(bytes) => fs::write(&watermark, bytes)?,
+            None => {
+                let _ = fs::remove_file(&watermark);
+            }
+        }
+        assert_eq!(
+            load_applied_index(&watermark)?,
+            1,
+            "pass must end and persist applied_index=1 before entry N+1 brings a missing OIDC role"
+        );
+
+        // Reopen: both entries must be applied cleanly and apply must NOT halt.
+        let reopened_db = open_db()?;
+        let reopened = open_raft(reopened_db.clone())?;
+        let (resp, _) = reopened.handle_append_entries_deferred(&ae)?;
+        assert!(resp.success);
+        reopened.apply_committed()?;
+        assert!(
+            !reopened.runtime.lock().unwrap().apply_halted,
+            "reopened follower must not halt after crash following new OIDC role entry"
+        );
+        assert_eq!(
+            reopened_db.query("SELECT COUNT(*) FROM t")?.rows,
+            vec![vec![JsonValue::Int(0)]],
+            "entry N (DELETE FROM t) must have applied"
+        );
+        assert_eq!(
+            reopened_db
+                .query("SELECT COUNT(*) FROM spans WHERE name = 's_oidc'")?
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "entry N+1 (new customer span) must have applied"
+        );
+        assert_eq!(reopened_db.list_policies()?.len(), 1);
+
+        // Steady-state follow-up writes carrying an already-stored OIDC role & policy must NOT
+        // cut the pass (both apply in a single pass with no extra watermark write).
+        let ae2 = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 2,
+            prev_log_term: 1,
+            entries: vec![
+                RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: span_bytes[1].clone(),
+                },
+                RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: span_bytes[2].clone(),
+                },
+            ],
+            leader_commit: 4,
+        };
+        let (resp2, should_apply2) = reopened.handle_append_entries_deferred(&ae2)?;
+        assert!(resp2.success && should_apply2);
+        let (_, cut) = reopened.apply_committed_pass()?;
+        assert!(
+            !cut,
+            "steady-state writes whose OIDC role and policy are already stored must not cut the pass"
+        );
+        assert_eq!(reopened.runtime.lock().unwrap().persisted_applied_index, 4);
+
+        drop(reopened);
+        drop(reopened_db);
+        drop(leader_group);
+        drop(leader_db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
 

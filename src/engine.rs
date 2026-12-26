@@ -27305,8 +27305,9 @@ impl TrajectDb {
     /// from the five defining values (`OidcRoleValues`), used by BOTH OIDC sign-in and Multi-Raft
     /// level-3 apply.
     ///
-    /// - Writes only what is missing and, during apply (`OidcStoreMode::ReplicatedApply`), NEVER
-    ///   modifies a role that already exists.
+    /// - Writes only what is missing and, during apply (`OidcStoreMode::ReplicatedApply`), leaves
+    ///   an existing non-admin, non-superuser role untouched while replacing an existing superuser
+    ///   or admin role just as sign-in does.
     /// - Compares `filter_column` exactly (case- and whitespace-sensitive) during apply, while
     ///   sign-in keeps trimmed case-insensitive matching.
     /// - Returns `(role.can_write, captured_values)` from the exact auth-cache read that verified
@@ -27354,7 +27355,7 @@ impl TrajectDb {
 
         let provisioned = |cache: &AuthLookupCache| -> Option<(bool, OidcRoleValues)> {
             let role = cache.roles_by_name.get(&role_low)?;
-            if mode == OidcStoreMode::SignIn && (role.is_superuser || role.can_admin) {
+            if role.is_superuser || role.can_admin {
                 return None;
             }
             let matched_policy = match values.policy.as_ref() {
@@ -27396,7 +27397,7 @@ impl TrajectDb {
                 }
                 match cache.roles_by_name.get(&role_low) {
                     Some(existing) => (
-                        mode == OidcStoreMode::SignIn && (existing.is_superuser || existing.can_admin),
+                        existing.is_superuser || existing.can_admin,
                         values
                             .policy
                             .as_ref()
@@ -27574,9 +27575,37 @@ impl TrajectDb {
         Ok(())
     }
 
+    /// Return `true` when at least one OIDC role or policy carried by a level-3 Multi-Raft entry
+    /// is missing from the local store (or currently exists as a superuser or admin role that
+    /// [`Self::store_oidc_pair_for_apply`] will replace).
+    pub(crate) fn any_oidc_pair_missing_for_apply(&self, roles: &[OidcRoleValues]) -> Result<bool> {
+        if roles.is_empty() {
+            return Ok(false);
+        }
+        self.with_auth_cache(|cache| {
+            roles.iter().any(|values| {
+                let role_low = values.role_name.to_ascii_lowercase();
+                let Some(role) = cache.roles_by_name.get(&role_low) else {
+                    return true;
+                };
+                if role.is_superuser || role.can_admin {
+                    return true;
+                }
+                match values.policy.as_ref() {
+                    Some(pol) => !role.rls_policies.iter().any(|p| {
+                        p.table_name == "*"
+                            && p.filter_value == pol.filter_value
+                            && p.filter_column == pol.filter_column
+                    }),
+                    None => false,
+                }
+            })
+        })
+    }
+
     /// Return the five OIDC envelope values for `role_name` ONLY when `role_name` is stored with
-    /// [`RoleOrigin::OidcScoped`]. When no `*` policy is stored for the role, carries the role
-    /// alone (`policy: None`).
+    /// [`RoleOrigin::OidcScoped`] and is neither a superuser nor an admin role. When no `*` policy
+    /// is stored for the role, carries the role alone (`policy: None`).
     pub(crate) fn oidc_role_values_if_oidc_scoped(
         &self,
         role_name: &str,
@@ -27587,7 +27616,7 @@ impl TrajectDb {
         }
         self.with_auth_cache(|cache| {
             let info = cache.roles_by_name.get(&low)?;
-            if info.origin != RoleOrigin::OidcScoped {
+            if info.origin != RoleOrigin::OidcScoped || info.is_superuser || info.can_admin {
                 return None;
             }
             let expected_policy = info
