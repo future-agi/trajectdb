@@ -7595,9 +7595,9 @@ fn collect_mv_stmt_base_tables(
     visited_views: &mut HashSet<String>,
     depth: usize,
     out: &mut BTreeSet<String>,
-) -> std::result::Result<(), ()> {
+) -> std::result::Result<(), Option<DbError>> {
     if depth > MAX_LIVE_VIEW_DEPTH {
-        return Err(());
+        return Err(None);
     }
     match stmt {
         Statement::Select(sel) => collect_mv_select_base_tables(
@@ -7613,7 +7613,7 @@ fn collect_mv_stmt_base_tables(
             collect_mv_stmt_base_tables(left, db, guard, visited_views, depth, out)?;
             collect_mv_stmt_base_tables(right, db, guard, visited_views, depth, out)
         }
-        _ => Err(()),
+        _ => Err(None),
     }
 }
 
@@ -7625,7 +7625,7 @@ fn collect_mv_expr_base_tables(
     visited_views: &mut HashSet<String>,
     depth: usize,
     out: &mut BTreeSet<String>,
-) -> std::result::Result<(), ()> {
+) -> std::result::Result<(), Option<DbError>> {
     match expr {
         Expr::ScalarSubquery(sub) | Expr::Exists(sub) => {
             collect_mv_select_base_tables(sub, ctes, db, guard, visited_views, depth, out)
@@ -7716,7 +7716,7 @@ fn collect_mv_tref_base_tables(
     visited_views: &mut HashSet<String>,
     depth: usize,
     out: &mut BTreeSet<String>,
-) -> std::result::Result<(), ()> {
+) -> std::result::Result<(), Option<DbError>> {
     let (tref, raw_name) = tref_pair;
     match tref {
         TableRef::Subquery(sub) => {
@@ -7743,16 +7743,16 @@ fn collect_mv_tref_base_tables(
                 && let Some(nested_mv) = guard
                     .eval_lsm
                     .get_materialized_view(bare_low)
-                    .map_err(|_| ())?
+                    .map_err(Some)?
             {
                 if depth >= MAX_LIVE_VIEW_DEPTH || !visited_views.insert(bare_low.to_string()) {
-                    return Err(());
+                    return Err(None);
                 }
                 let raw_sql = nested_mv
                     .query_sql
                     .strip_prefix(LIVE_VIEW_PREFIX)
                     .unwrap_or(&nested_mv.query_sql);
-                let (parsed_nested, _) = parse_view_sql_with_dialect(raw_sql).map_err(|_| ())?;
+                let (parsed_nested, _) = parse_view_sql_with_dialect(raw_sql).map_err(|_| None)?;
                 let res = collect_mv_stmt_base_tables(
                     &parsed_nested,
                     db,
@@ -7764,12 +7764,12 @@ fn collect_mv_tref_base_tables(
                 visited_views.remove(bare_low);
                 return res;
             }
-            if let Some(inc_mv) = db
-                .mv_catalog()
-                .get_mv(name)
-                .map_err(|_| ())?
-                .or_else(|| db.mv_catalog().get_mv(bare_low).ok().flatten())
-            {
+            let inc_mv = match db.mv_catalog().get_mv(name).map_err(Some)? {
+                Some(mv) => Some(mv),
+                None if bare_low != name => db.mv_catalog().get_mv(bare_low).map_err(Some)?,
+                None => None,
+            };
+            if let Some(inc_mv) = inc_mv {
                 out.insert(inc_mv.source_table.as_str().to_ascii_lowercase());
                 out.insert(bare_low.to_string());
                 return Ok(());
@@ -7798,7 +7798,7 @@ fn collect_mv_select_base_tables(
     visited_views: &mut HashSet<String>,
     depth: usize,
     out: &mut BTreeSet<String>,
-) -> std::result::Result<(), ()> {
+) -> std::result::Result<(), Option<DbError>> {
     let mut ctes = outer_ctes.clone();
     for cte in &sel.ctes {
         collect_mv_select_base_tables(&cte.query, &ctes, db, guard, visited_views, depth, out)?;
@@ -7924,19 +7924,20 @@ fn direct_source_col_of_expr(
 const REPLICATED_POLICY_REFUSAL_MSG: &str =
     "a row policy does not allow this statement to read one of its tables";
 
-/// Return `outside` outside a Multi-Raft entry or at apply levels 1 and 2; inside a Multi-Raft
-/// apply entry at [`LEVEL_SECOND_NAME_POLICIES`] or higher, return a deterministic
-/// `InvalidArgument` with a fixed message (without table/role names or `"permission denied"`) so
-/// every replica records the same refusal and advances without halting.
-fn policy_refusal(outside: DbError) -> DbError {
-    let in_entry = crate::cluster::multi_raft::current_raft_apply_entry().is_some()
-        || (crate::engine::in_replicated_apply()
-            && crate::cluster::apply_level::in_scoped_apply_level());
-    if in_entry
-        && crate::cluster::apply_level::apply_semantics_at_least(
+fn is_replicated_level3_policy_apply() -> bool {
+    crate::cluster::apply_level::dict_in_replicated_apply()
+        && !crate::cluster::apply_level::dict_replicated_apply_below(
             crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES,
         )
-    {
+}
+
+/// Return `outside` outside a Multi-Raft entry, in a standalone migration, or at apply levels 1
+/// and 2; inside a Multi-Raft apply entry at [`LEVEL_SECOND_NAME_POLICIES`] or higher (including
+/// on scoped worker pool threads), return a deterministic `InvalidArgument` with a fixed message
+/// (without table/role names or `"permission denied"`) so every replica records the same refusal
+/// and advances without halting.
+fn policy_refusal(outside: DbError) -> DbError {
+    if is_replicated_level3_policy_apply() {
         DbError::InvalidArgument(REPLICATED_POLICY_REFUSAL_MSG.to_string())
     } else {
         outside
@@ -7979,16 +7980,20 @@ fn enforce_snapshot_mv_rls(
     let mut referenced_tables: BTreeSet<String> = BTreeSet::new();
     let mut visited_views: HashSet<String> = HashSet::new();
     visited_views.insert(mv_name.to_ascii_lowercase());
-    if collect_mv_stmt_base_tables(
+    if let Err(err) = collect_mv_stmt_base_tables(
         &parsed_stmt,
         db,
         guard,
         &mut visited_views,
         0,
         &mut referenced_tables,
-    )
-    .is_err()
-    {
+    ) {
+        if let Some(read_err) = err
+            && (is_replicated_level3_policy_apply()
+                || !crate::cluster::apply_level::dict_in_replicated_apply())
+        {
+            return Err(read_err);
+        }
         if let Some(pol) = fallback_policy {
             return Err(deny(&pol.table_name, &pol.filter_column));
         }
