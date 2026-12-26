@@ -3158,8 +3158,9 @@ fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
     };
 
     // Case 1: Alice has a 3-wide vector on object_store_primary. After flush and close,
-    // cut `vectors.thnsw` in half (so the multimodal stamp mismatches and width partitions
-    // are not loaded on open), open, `DELETE USER 'alice'`, flush, reopen -> Alice not found.
+    // cut `vectors.thnsw` in half (width partitions still load on open and intact
+    // `fulltext.tidx` still matches the stamp), open, `DELETE USER 'alice'`, flush, reopen ->
+    // Alice not found.
     {
         let case_root = dir.0.join("cut_thnsw_d3");
         let obj_dir = case_root.join("obj_store");
@@ -3211,9 +3212,9 @@ fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
         }
     }
 
-    // Case 2: Same flow with an oversized width file (`vectors_d65536.thnsw`) dropped by
-    // the open with the truncated `vectors.thnsw`: after `DELETE USER 'alice'`, flush, and
-    // reopen, neither width resurrects Alice's span even though the large reader is active.
+    // Case 2: Same flow with an oversized width file (`vectors_d65536.thnsw`) loaded alongside
+    // the truncated `vectors.thnsw`: after `DELETE USER 'alice'`, flush, and reopen, neither
+    // width resurrects Alice's span even though the large reader is active.
     {
         let case_root = dir.0.join("cut_thnsw_oversized");
         let obj_dir = case_root.join("obj_store");
@@ -3246,19 +3247,22 @@ fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
 
         {
             let db = open_primary(&data_dir);
-            // Cut `vectors.thnsw` caused open to drop the width partitions.
-            assert!(db.search_vector_raw(&q_big, 5).unwrap().is_empty());
+            // `vectors.thnsw` still exists on disk, so open loads the valid width partitions
+            // and intact `fulltext.tidx` matches the stamp; `DELETE USER 'alice'` removes
+            // Alice's vectors from every loaded width partition while keeping other nodes in
+            // `vectors_d65536.thnsw` intact.
+            assert_vector_hit_found(&db, &q_big, t_alice, s_alice, "cut_thnsw_oversized/before_delete");
             db.query("DELETE USER 'alice'").unwrap();
             db.flush().unwrap();
         }
 
         assert!(
             !d3_path.exists(),
-            "DELETE USER rebuild must prune stale vectors_d3.thnsw"
+            "DELETE USER must prune now-empty vectors_d3.thnsw"
         );
         assert!(
-            !big_path.exists(),
-            "DELETE USER rebuild must prune stale oversized vectors_d65536.thnsw"
+            big_path.exists(),
+            "DELETE USER targeted prune must keep vectors_d65536.thnsw for its remaining non-Alice nodes"
         );
         {
             let db = open_primary(&data_dir);
@@ -3323,6 +3327,1032 @@ fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
             let db = open_primary(&data_dir);
             assert!(db.search_vector_raw(&emb_alice, 5).unwrap().is_empty());
             assert!(db.search_vector_raw(&q_big, 5).unwrap().is_empty());
+        }
+    }
+
+    // Case 4: Both `fulltext.tidx` missing AND `vectors.thnsw` cut in half (neither file loaded):
+    // stamp must not match, so `DELETE USER 'nobody'` runs the fallback rebuild and clears
+    // `vectors_d3.thnsw`.
+    {
+        let case_root = dir.0.join("neither_loaded_d3");
+        let obj_dir = case_root.join("obj_store");
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let open_primary = |d: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = "del_user_neither_loaded".into();
+            cfg.object_store_primary = true;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        {
+            let db = open_primary(&data_dir);
+            db.ingest_span(mk_alice_span(1_700_000_000_060_000_000))
+                .unwrap();
+            db.flush().unwrap();
+        }
+
+        let idx_dir = data_dir.join("indexes");
+        let thnsw_path = idx_dir.join("vectors.thnsw");
+        let d3_path = idx_dir.join("vectors_d3.thnsw");
+        fs::remove_file(idx_dir.join("fulltext.tidx")).unwrap();
+        let raw_thnsw = fs::read(&thnsw_path).unwrap();
+        assert!(raw_thnsw.len() >= 2);
+        fs::write(&thnsw_path, &raw_thnsw[..raw_thnsw.len() / 2]).unwrap();
+
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(&db, &emb_alice, t_alice, s_alice, "neither_loaded/before_delete");
+            db.query("DELETE USER 'nobody'").unwrap();
+            db.flush().unwrap();
+        }
+
+        assert!(
+            !d3_path.exists(),
+            "when neither fulltext.tidx nor vectors.thnsw loaded, DELETE USER must run fallback rebuild"
+        );
+    }
+}
+
+fn flip_middle_byte(path: &std::path::Path) {
+    let mut bytes = fs::read(path).expect("read target index file");
+    assert!(!bytes.is_empty(), "{} must be non-empty", path.display());
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    fs::write(path, &bytes).expect("write damaged index file");
+}
+
+fn unit_vec_128(hot_idx: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; 128];
+    v[hot_idx] = 1.0;
+    v
+}
+
+#[test]
+fn damaged_vector_partition_preserves_good_widths_on_object_store_primary_and_read_only() {
+    use std::path::Path;
+    use trajectdb::crypto::aead::derive_key_from_secret;
+
+    let dir = TempDirGuard::new("damaged_part_keep_good");
+    let emb_d3 = vec![0.8f32, 0.6f32, 0.0f32];
+    let emb_d3_new = vec![0.0f32, 0.6f32, 0.8f32];
+    let emb_d4 = vec![0.0f32, 0.8f32, 0.6f32, 0.0f32];
+    let emb_d4_new = vec![0.6f32, 0.0f32, 0.0f32, 0.8f32];
+
+    for (label, damaged_file, damaged_dim) in [
+        ("damage_d3", "vectors_d3.thnsw", 3usize),
+        ("damage_d4", "vectors_d4.thnsw", 4usize),
+    ] {
+        let case_root = dir.0.join(label);
+        let obj_dir = case_root.join("obj_store");
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let open_primary = |d: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = format!("step3_{label}");
+            cfg.object_store_primary = true;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let t_d3 = TraceId::new_random();
+        let s_d3 = SpanId::new_random();
+        let t_d4 = TraceId::new_random();
+        let s_d4 = SpanId::new_random();
+        let t_new = TraceId::new_random();
+        let s_new = SpanId::new_random();
+
+        {
+            let db = open_primary(&data_dir);
+            db.ingest_span(mk_large_vec_test_span(
+                t_d3,
+                s_d3,
+                "seed_d3",
+                emb_d3.clone(),
+                1_700_000_000_100_000_000,
+            ))
+            .unwrap();
+            db.ingest_span(mk_large_vec_test_span(
+                t_d4,
+                s_d4,
+                "seed_d4",
+                emb_d4.clone(),
+                1_700_000_000_101_000_000,
+            ))
+            .unwrap();
+            db.flush().unwrap();
+        }
+
+        let idx_dir = data_dir.join("indexes");
+        assert!(idx_dir.join("vectors_d3.thnsw").exists());
+        assert!(idx_dir.join("vectors_d4.thnsw").exists());
+        flip_middle_byte(&idx_dir.join(damaged_file));
+
+        let (good_q, good_t, good_s, bad_old_q, new_emb) = if damaged_dim == 3 {
+            (&emb_d4, t_d4, s_d4, &emb_d3, &emb_d3_new)
+        } else {
+            (&emb_d3, t_d3, s_d3, &emb_d4, &emb_d4_new)
+        };
+
+        // Read-only also skips the damaged partition and keeps the good sibling width.
+        {
+            let mut cfg = DbConfig::new(&data_dir);
+            cfg.read_only = true;
+            cfg.async_secondary_indexing = false;
+            let db_ro = TrajectDb::open(cfg).unwrap();
+            assert_vector_hit_found(&db_ro, good_q, good_t, good_s, &format!("{label}/ro_good"));
+            assert!(
+                db_ro.search_vector_raw(bad_old_q, 5).unwrap().is_empty(),
+                "{label}: read_only damaged width must stay empty (not error)"
+            );
+        }
+
+        // Open object_store_primary: good width found at once, clean flush + reopen preserves it.
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(&db, good_q, good_t, good_s, &format!("{label}/open_good"));
+            assert!(
+                db.search_vector_raw(bad_old_q, 5).unwrap().is_empty(),
+                "{label}: damaged width must return empty hits, not error"
+            );
+            db.flush().unwrap();
+        }
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(
+                &db,
+                good_q,
+                good_t,
+                good_s,
+                &format!("{label}/after_clean_flush_good"),
+            );
+            db.ingest_span(mk_large_vec_test_span(
+                t_new,
+                s_new,
+                "new_span_on_damaged_width",
+                new_emb.clone(),
+                1_700_000_000_105_000_000,
+            ))
+            .unwrap();
+            assert_vector_hit_found(
+                &db,
+                good_q,
+                good_t,
+                good_s,
+                &format!("{label}/after_write_good"),
+            );
+            assert_vector_hit_found(
+                &db,
+                new_emb,
+                t_new,
+                s_new,
+                &format!("{label}/after_write_new_bad_width"),
+            );
+            db.flush().unwrap();
+        }
+
+        // Reopen after dirty flush: both the preserved good width and new span on the damaged width remain found.
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(
+                &db,
+                good_q,
+                good_t,
+                good_s,
+                &format!("{label}/reopen_good"),
+            );
+            assert_vector_hit_found(
+                &db,
+                new_emb,
+                t_new,
+                s_new,
+                &format!("{label}/reopen_new_bad_width"),
+            );
+        }
+    }
+
+    // With a key and intact fulltext.tidx (need_full_rebuild == false), a damaged width file still
+    // refuses startup on both object_store_primary and read_only and names the file.
+    {
+        let case_root = dir.0.join("keyed_refuses_when_fulltext_intact");
+        let obj_dir = case_root.join("obj_store");
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let key = derive_key_from_secret("step3-keyed-refusal-key");
+
+        {
+            let mut cfg = DbConfig::new(&data_dir);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = "step3_keyed_refusal".into();
+            cfg.object_store_primary = true;
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.ingest_span(mk_large_vec_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "k_d3",
+                emb_d3.clone(),
+                1_700_000_000_110_000_000,
+            ))
+            .unwrap();
+            db.ingest_span(mk_large_vec_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "k_d4",
+                emb_d4.clone(),
+                1_700_000_000_111_000_000,
+            ))
+            .unwrap();
+            db.flush().unwrap();
+        }
+
+        flip_middle_byte(&data_dir.join("indexes").join("vectors_d3.thnsw"));
+
+        {
+            let mut cfg = DbConfig::new(&data_dir);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = "step3_keyed_refusal".into();
+            cfg.object_store_primary = true;
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.async_secondary_indexing = false;
+            let err = TrajectDb::open(cfg)
+                .err()
+                .expect("keyed object_store_primary must refuse damaged partition when fulltext is intact");
+            assert!(
+                err.to_string().contains("vectors_d3.thnsw"),
+                "expected error naming vectors_d3.thnsw, got: {err}"
+            );
+        }
+        {
+            let mut cfg = DbConfig::new(&data_dir);
+            cfg.read_only = true;
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.async_secondary_indexing = false;
+            let err = TrajectDb::open(cfg)
+                .err()
+                .expect("keyed read_only must refuse damaged partition when fulltext is intact");
+            assert!(
+                err.to_string().contains("vectors_d3.thnsw"),
+                "expected error naming vectors_d3.thnsw, got: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn damaged_primary_or_fulltext_preserves_vector_partitions_on_object_store_primary() {
+    use std::path::Path;
+    use trajectdb::crypto::aead::{derive_key_from_secret, is_aead_envelope};
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        FlipVectorsThnsw,
+        FlipFulltextTidx,
+        DeleteFulltextTidx,
+    }
+
+    let dir = TempDirGuard::new("damaged_primary_ft_keep_parts");
+    let key = derive_key_from_secret("step3-damaged-primary-ft-key");
+    let emb_d3 = vec![0.8f32, 0.6f32, 0.0f32];
+    let emb_d4 = vec![0.0f32, 0.8f32, 0.6f32, 0.0f32];
+    let emb_128_seed = unit_vec_128(1);
+    let emb_128_new = unit_vec_128(42);
+
+    for (label, fault, use_key) in [
+        ("flip_vectors_plain", Fault::FlipVectorsThnsw, false),
+        ("flip_fulltext_plain", Fault::FlipFulltextTidx, false),
+        ("delete_fulltext_plain", Fault::DeleteFulltextTidx, false),
+        ("delete_fulltext_keyed", Fault::DeleteFulltextTidx, true),
+    ] {
+        let case_root = dir.0.join(label);
+        let obj_dir = case_root.join("obj_store");
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let open_primary = |d: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = format!("step3_{label}");
+            cfg.object_store_primary = true;
+            cfg.async_secondary_indexing = false;
+            if use_key {
+                cfg.key_ring = Some(KeyRing::new(1, key));
+            }
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let t_128_seed = TraceId::new_random();
+        let s_128_seed = SpanId::new_random();
+        let t_d3 = TraceId::new_random();
+        let s_d3 = SpanId::new_random();
+        let t_d4 = TraceId::new_random();
+        let s_d4 = SpanId::new_random();
+        let t_128_new = TraceId::new_random();
+        let s_128_new = SpanId::new_random();
+
+        {
+            let db = open_primary(&data_dir);
+            db.ingest_span(mk_large_vec_test_span(
+                t_128_seed,
+                s_128_seed,
+                "seed_128",
+                emb_128_seed.clone(),
+                1_700_000_000_200_000_000,
+            ))
+            .unwrap();
+            db.ingest_span(mk_large_vec_test_span(
+                t_d3,
+                s_d3,
+                "seed_d3",
+                emb_d3.clone(),
+                1_700_000_000_201_000_000,
+            ))
+            .unwrap();
+            db.ingest_span(mk_large_vec_test_span(
+                t_d4,
+                s_d4,
+                "seed_d4",
+                emb_d4.clone(),
+                1_700_000_000_202_000_000,
+            ))
+            .unwrap();
+            db.flush().unwrap();
+        }
+
+        let idx_dir = data_dir.join("indexes");
+        match fault {
+            Fault::FlipVectorsThnsw => flip_middle_byte(&idx_dir.join("vectors.thnsw")),
+            Fault::FlipFulltextTidx => flip_middle_byte(&idx_dir.join("fulltext.tidx")),
+            Fault::DeleteFulltextTidx => fs::remove_file(idx_dir.join("fulltext.tidx")).unwrap(),
+        }
+
+        // Local read-only also loads widths 3 and 4 when vectors.thnsw still exists.
+        {
+            let mut cfg = DbConfig::new(&data_dir);
+            cfg.read_only = true;
+            cfg.async_secondary_indexing = false;
+            if use_key {
+                cfg.key_ring = Some(KeyRing::new(1, key));
+            }
+            let db_ro = TrajectDb::open(cfg).unwrap();
+            assert_vector_hit_found(&db_ro, &emb_d3, t_d3, s_d3, &format!("{label}/ro_d3"));
+            assert_vector_hit_found(&db_ro, &emb_d4, t_d4, s_d4, &format!("{label}/ro_d4"));
+        }
+
+        // Open object_store_primary: widths 3 and 4 found at once; new 128-wide span found at once and across flush+reopen.
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(&db, &emb_d3, t_d3, s_d3, &format!("{label}/open_d3"));
+            assert_vector_hit_found(&db, &emb_d4, t_d4, s_d4, &format!("{label}/open_d4"));
+            db.ingest_span(mk_large_vec_test_span(
+                t_128_new,
+                s_128_new,
+                "new_128",
+                emb_128_new.clone(),
+                1_700_000_000_210_000_000,
+            ))
+            .unwrap();
+            assert_vector_hit_found(
+                &db,
+                &emb_128_new,
+                t_128_new,
+                s_128_new,
+                &format!("{label}/open_new_128"),
+            );
+            db.flush().unwrap();
+        }
+
+        if use_key {
+            for fname in ["vectors.thnsw", "vectors_d3.thnsw", "vectors_d4.thnsw"] {
+                let p = idx_dir.join(fname);
+                assert!(
+                    is_aead_envelope(&fs::read(&p).unwrap()),
+                    "{label}: {fname} must stay AEAD-encrypted after flush"
+                );
+            }
+        }
+
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(&db, &emb_d3, t_d3, s_d3, &format!("{label}/reopen_d3"));
+            assert_vector_hit_found(&db, &emb_d4, t_d4, s_d4, &format!("{label}/reopen_d4"));
+            assert_vector_hit_found(
+                &db,
+                &emb_128_new,
+                t_128_new,
+                s_128_new,
+                &format!("{label}/reopen_new_128"),
+            );
+        }
+    }
+}
+
+#[test]
+fn keyed_missing_fulltext_damaged_partition_starts_missing_thnsw_skips_and_ordinary_rebuilds() {
+    use std::path::Path;
+    use trajectdb::crypto::aead::derive_key_from_secret;
+
+    let dir = TempDirGuard::new("step3_keyed_missing_thnsw_ordinary");
+    let key = derive_key_from_secret("step3-keyed-missing-fulltext-key");
+    let kr = KeyRing::new(1, key);
+    let emb_d3 = vec![0.8f32, 0.6f32, 0.0f32];
+    let emb_d3_new = vec![0.0f32, 0.6f32, 0.8f32];
+    let emb_d4 = vec![0.0f32, 0.8f32, 0.6f32, 0.0f32];
+    let emb_128 = unit_vec_128(7);
+
+    // 1. With a key, without `fulltext.tidx`, and with a damaged `vectors_d3.thnsw` (both an
+    //    AEAD-corrupted file and an encrypted truncated graph payload): the server starts, keeps
+    //    good sibling width 4, and stays healthy across flush + reopen.
+    for damage_kind in ["flip_ciphertext", "encrypted_corrupt_payload"] {
+        let case_root = dir.0.join(format!("keyed_no_ft_{damage_kind}"));
+        let obj_dir = case_root.join("obj_store");
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let open_primary = |d: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = format!("step3_no_ft_{damage_kind}");
+            cfg.object_store_primary = true;
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let t_d3 = TraceId::new_random();
+        let s_d3 = SpanId::new_random();
+        let t_d4 = TraceId::new_random();
+        let s_d4 = SpanId::new_random();
+        let t_d3_new = TraceId::new_random();
+        let s_d3_new = SpanId::new_random();
+
+        {
+            let db = open_primary(&data_dir);
+            db.ingest_span(mk_large_vec_test_span(
+                t_d3,
+                s_d3,
+                "k_seed_d3",
+                emb_d3.clone(),
+                1_700_000_000_300_000_000,
+            ))
+            .unwrap();
+            db.ingest_span(mk_large_vec_test_span(
+                t_d4,
+                s_d4,
+                "k_seed_d4",
+                emb_d4.clone(),
+                1_700_000_000_301_000_000,
+            ))
+            .unwrap();
+            db.flush().unwrap();
+        }
+
+        let idx_dir = data_dir.join("indexes");
+        fs::remove_file(idx_dir.join("fulltext.tidx")).unwrap();
+        if damage_kind == "flip_ciphertext" {
+            flip_middle_byte(&idx_dir.join("vectors_d3.thnsw"));
+        } else {
+            let sealed_bad = kr
+                .encrypt(b"trajectdb:idx:hnsw", b"THN3bad")
+                .expect("seal bad payload");
+            fs::write(idx_dir.join("vectors_d3.thnsw"), &sealed_bad).unwrap();
+        }
+
+        // object_store_primary starts, finds width 4 at once, accepts a new width-3 span, and
+        // survives flush + reopen cleanly (now with fulltext.tidx recreated).
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(
+                &db,
+                &emb_d4,
+                t_d4,
+                s_d4,
+                &format!("{damage_kind}/open_d4"),
+            );
+            assert!(db.search_vector_raw(&emb_d3, 5).unwrap().is_empty());
+            db.ingest_span(mk_large_vec_test_span(
+                t_d3_new,
+                s_d3_new,
+                "k_new_d3",
+                emb_d3_new.clone(),
+                1_700_000_000_305_000_000,
+            ))
+            .unwrap();
+            assert_vector_hit_found(
+                &db,
+                &emb_d3_new,
+                t_d3_new,
+                s_d3_new,
+                &format!("{damage_kind}/open_new_d3"),
+            );
+            db.flush().unwrap();
+        }
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(
+                &db,
+                &emb_d4,
+                t_d4,
+                s_d4,
+                &format!("{damage_kind}/reopen_d4"),
+            );
+            assert_vector_hit_found(
+                &db,
+                &emb_d3_new,
+                t_d3_new,
+                s_d3_new,
+                &format!("{damage_kind}/reopen_new_d3"),
+            );
+        }
+    }
+
+    // 1b. Pure local read_only=true (object_store_primary=false) with key, local segments,
+    //     missing fulltext.tidx, and damaged vectors_d3.thnsw (both damage kinds) also starts and keeps width 4.
+    for damage_kind in ["flip_ciphertext", "encrypted_corrupt_payload"] {
+        let local_dir = dir.0.join(format!("local_ro_keyed_no_ft_{damage_kind}"));
+        fs::create_dir_all(&local_dir).unwrap();
+        let t_d3 = TraceId::new_random();
+        let s_d3 = SpanId::new_random();
+        let t_d4 = TraceId::new_random();
+        let s_d4 = SpanId::new_random();
+        {
+            let mut cfg = DbConfig::new(&local_dir);
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.ingest_span(mk_large_vec_test_span(
+                t_d3,
+                s_d3,
+                "local_ro_d3",
+                emb_d3.clone(),
+                1_700_000_000_310_000_000,
+            ))
+            .unwrap();
+            db.ingest_span(mk_large_vec_test_span(
+                t_d4,
+                s_d4,
+                "local_ro_d4",
+                emb_d4.clone(),
+                1_700_000_000_311_000_000,
+            ))
+            .unwrap();
+            db.flush().unwrap();
+        }
+        let idx_dir = local_dir.join("indexes");
+        fs::remove_file(idx_dir.join("fulltext.tidx")).unwrap();
+        if damage_kind == "flip_ciphertext" {
+            flip_middle_byte(&idx_dir.join("vectors_d3.thnsw"));
+        } else {
+            let sealed_bad = kr
+                .encrypt(b"trajectdb:idx:hnsw", b"THN3bad")
+                .expect("seal bad payload");
+            fs::write(idx_dir.join("vectors_d3.thnsw"), &sealed_bad).unwrap();
+        }
+        {
+            let mut cfg = DbConfig::new(&local_dir);
+            cfg.read_only = true;
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.async_secondary_indexing = false;
+            let db_ro = TrajectDb::open(cfg).unwrap();
+            assert_vector_hit_found(
+                &db_ro,
+                &emb_d4,
+                t_d4,
+                s_d4,
+                &format!("local_ro_keyed_no_ft_{damage_kind}/d4"),
+            );
+            assert!(db_ro.search_vector_raw(&emb_d3, 5).unwrap().is_empty());
+        }
+    }
+
+    // 2. Without `vectors.thnsw`, NO width file is loaded on read_only or object_store_primary
+    //    (with or without a key), even if valid `vectors_d*.thnsw` files remain on disk.
+    for (label, use_key) in [("missing_thnsw_plain", false), ("missing_thnsw_keyed", true)] {
+        let case_root = dir.0.join(label);
+        let obj_dir = case_root.join("obj_store");
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let open_primary = |d: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = format!("step3_{label}");
+            cfg.object_store_primary = true;
+            cfg.async_secondary_indexing = false;
+            if use_key {
+                cfg.key_ring = Some(KeyRing::new(1, key));
+            }
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        {
+            let db = open_primary(&data_dir);
+            db.ingest_span(mk_large_vec_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "no_thnsw_d3",
+                emb_d3.clone(),
+                1_700_000_000_320_000_000,
+            ))
+            .unwrap();
+            db.ingest_span(mk_large_vec_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "no_thnsw_d4",
+                emb_d4.clone(),
+                1_700_000_000_321_000_000,
+            ))
+            .unwrap();
+            db.flush().unwrap();
+        }
+
+        let idx_dir = data_dir.join("indexes");
+        assert!(idx_dir.join("vectors_d3.thnsw").exists());
+        assert!(idx_dir.join("vectors_d4.thnsw").exists());
+        fs::remove_file(idx_dir.join("vectors.thnsw")).unwrap();
+
+        {
+            let mut cfg = DbConfig::new(&data_dir);
+            cfg.read_only = true;
+            cfg.async_secondary_indexing = false;
+            if use_key {
+                cfg.key_ring = Some(KeyRing::new(1, key));
+            }
+            let db_ro = TrajectDb::open(cfg).unwrap();
+            assert!(
+                db_ro.search_vector_raw(&emb_d3, 5).unwrap().is_empty(),
+                "{label}/ro: width 3 must not load without vectors.thnsw"
+            );
+            assert!(
+                db_ro.search_vector_raw(&emb_d4, 5).unwrap().is_empty(),
+                "{label}/ro: width 4 must not load without vectors.thnsw"
+            );
+        }
+        {
+            let db = open_primary(&data_dir);
+            assert!(
+                db.search_vector_raw(&emb_d3, 5).unwrap().is_empty(),
+                "{label}/osp: width 3 must not load without vectors.thnsw"
+            );
+            assert!(
+                db.search_vector_raw(&emb_d4, 5).unwrap().is_empty(),
+                "{label}/osp: width 4 must not load without vectors.thnsw"
+            );
+        }
+    }
+
+    // 2b. Even with zero flushed span segments, a leftover `vectors_d3.thnsw` without
+    //     `vectors.thnsw` must not be loaded on read_only or object_store_primary.
+    {
+        let case_root = dir.0.join("missing_thnsw_empty_segments");
+        let seed_dir = case_root.join("seed");
+        let empty_dir = case_root.join("empty_store");
+        let obj_dir = case_root.join("obj_store");
+        fs::create_dir_all(&seed_dir).unwrap();
+        fs::create_dir_all(&empty_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        {
+            let mut cfg = DbConfig::new(&seed_dir);
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.ingest_span(mk_large_vec_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "seed_leftover_d3",
+                emb_d3.clone(),
+                1_700_000_000_330_000_000,
+            ))
+            .unwrap();
+            db.flush().unwrap();
+        }
+        let d3_bytes = fs::read(seed_dir.join("indexes").join("vectors_d3.thnsw")).unwrap();
+        {
+            let mut cfg = DbConfig::new(&empty_dir);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = "step3_empty_segs".into();
+            cfg.object_store_primary = true;
+            cfg.async_secondary_indexing = false;
+            let _db = TrajectDb::open(cfg).unwrap();
+        }
+        let empty_idx = empty_dir.join("indexes");
+        fs::create_dir_all(&empty_idx).unwrap();
+        let _ = fs::remove_file(empty_idx.join("vectors.thnsw"));
+        fs::write(empty_idx.join("vectors_d3.thnsw"), &d3_bytes).unwrap();
+        {
+            let mut cfg = DbConfig::new(&empty_dir);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = "step3_empty_segs".into();
+            cfg.object_store_primary = true;
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            assert!(
+                db.search_vector_raw(&emb_d3, 5).unwrap().is_empty(),
+                "empty_segments/osp: leftover width 3 must not load without vectors.thnsw"
+            );
+        }
+        {
+            let mut cfg = DbConfig::new(&empty_dir);
+            cfg.read_only = true;
+            cfg.async_secondary_indexing = false;
+            let db_ro = TrajectDb::open(cfg).unwrap();
+            assert!(
+                db_ro.search_vector_raw(&emb_d3, 5).unwrap().is_empty(),
+                "empty_segments/ro: leftover width 3 must not load without vectors.thnsw"
+            );
+        }
+    }
+
+    // 3. An ordinary writable server without a key rebuilds from segments when a partition file is
+    //    damaged (recovering the damaged width too) across open, flush, and reopen.
+    {
+        let data_dir = dir.0.join("ordinary_plain_rebuilds");
+        fs::create_dir_all(&data_dir).unwrap();
+        let open_local = |d: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let t_128 = TraceId::new_random();
+        let s_128 = SpanId::new_random();
+        let t_d3 = TraceId::new_random();
+        let s_d3 = SpanId::new_random();
+        let t_d4 = TraceId::new_random();
+        let s_d4 = SpanId::new_random();
+
+        {
+            let db = open_local(&data_dir);
+            db.ingest_span(mk_large_vec_test_span(
+                t_128,
+                s_128,
+                "ord_128",
+                emb_128.clone(),
+                1_700_000_000_340_000_000,
+            ))
+            .unwrap();
+            db.ingest_span(mk_large_vec_test_span(
+                t_d3,
+                s_d3,
+                "ord_d3",
+                emb_d3.clone(),
+                1_700_000_000_341_000_000,
+            ))
+            .unwrap();
+            db.ingest_span(mk_large_vec_test_span(
+                t_d4,
+                s_d4,
+                "ord_d4",
+                emb_d4.clone(),
+                1_700_000_000_342_000_000,
+            ))
+            .unwrap();
+            db.flush().unwrap();
+        }
+
+        flip_middle_byte(&data_dir.join("indexes").join("vectors_d3.thnsw"));
+
+        {
+            let db = open_local(&data_dir);
+            assert_vector_hit_found(&db, &emb_128, t_128, s_128, "ordinary/open_128");
+            assert_vector_hit_found(&db, &emb_d3, t_d3, s_d3, "ordinary/open_d3");
+            assert_vector_hit_found(&db, &emb_d4, t_d4, s_d4, "ordinary/open_d4");
+            db.flush().unwrap();
+        }
+        {
+            let db = open_local(&data_dir);
+            assert_vector_hit_found(&db, &emb_128, t_128, s_128, "ordinary/reopen_128");
+            assert_vector_hit_found(&db, &emb_d3, t_d3, s_d3, "ordinary/reopen_d3");
+            assert_vector_hit_found(&db, &emb_d4, t_d4, s_d4, "ordinary/reopen_d4");
+        }
+    }
+}
+
+fn run_delete_user_nobody_preserves_width_case(case_label: &str, cut_vectors_instead: bool) {
+    use std::path::Path;
+    use trajectdb::model::span::{SpanKind, SpanStatus};
+
+    let dir = TempDirGuard::new(&format!("del_nobody_{case_label}"));
+    let obj_dir = dir.0.join("obj_store");
+    let data_dir = dir.0.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let prefix = format!("del_nobody_{case_label}");
+    let open_primary = |d: &Path| {
+        let mut cfg = DbConfig::new(d);
+        cfg.cold_store = Some(store.clone());
+        cfg.object_store_prefix = prefix.clone();
+        cfg.object_store_primary = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let mk_user_span = |user_id: &str, tid: TraceId, sid: SpanId, name: &str, emb: Vec<f32>, ts: u64| Span {
+        trace_id: tid,
+        span_id: sid,
+        user_id: user_id.into(),
+        name: name.into(),
+        kind: SpanKind::Llm,
+        status: SpanStatus::Ok,
+        start_ns: ts,
+        end_ns: ts + 1_000_000,
+        embedding: Some(emb),
+        ..Span::default()
+    };
+
+    let t_a = TraceId::new_random();
+    let s_a = SpanId::new_random();
+    let emb_a = vec![1.0f32, 0.0f32, 0.0f32];
+    let t_b = TraceId::new_random();
+    let s_b = SpanId::new_random();
+    let emb_b = vec![0.0f32, 1.0f32, 0.0f32];
+    let q_128 = vec![1.0f32; 128];
+
+    {
+        let db = open_primary(&data_dir);
+        db.ingest_span(mk_user_span("alice", t_a, s_a, "alice_a", emb_a.clone(), 1_700_000_000_400_000_000))
+            .unwrap();
+        db.flush().unwrap();
+        assert!(
+            db.search_vector_raw(&q_128, 5).unwrap().is_empty(),
+            "{case_label}: primary 128-wide index must stay empty"
+        );
+    }
+
+    let idx_dir = data_dir.join("indexes");
+    let d3_path = idx_dir.join("vectors_d3.thnsw");
+    assert!(d3_path.exists(), "{case_label}: vectors_d3.thnsw must exist after first flush");
+
+    if cut_vectors_instead {
+        let thnsw_path = idx_dir.join("vectors.thnsw");
+        let raw = fs::read(&thnsw_path).unwrap();
+        assert!(raw.len() >= 2);
+        fs::write(&thnsw_path, &raw[..raw.len() / 2]).unwrap();
+    } else {
+        fs::remove_file(idx_dir.join("fulltext.tidx")).unwrap();
+    }
+
+    {
+        let db = open_primary(&data_dir);
+        assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/open_a"));
+
+        db.ingest_span(mk_user_span("alice", t_b, s_b, "alice_b", emb_b.clone(), 1_700_000_000_401_000_000))
+            .unwrap();
+        db.flush().unwrap();
+
+        db.query("DELETE USER 'nobody'").unwrap();
+        db.flush().unwrap();
+
+        assert!(
+            d3_path.exists(),
+            "{case_label}: vectors_d3.thnsw must survive DELETE USER 'nobody' and flush"
+        );
+        assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/after_delete_a"));
+        assert_vector_hit_found(&db, &emb_b, t_b, s_b, &format!("{case_label}/after_delete_b"));
+    }
+
+    {
+        let db = open_primary(&data_dir);
+        assert!(
+            d3_path.exists(),
+            "{case_label}: vectors_d3.thnsw must still exist on reopen"
+        );
+        assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/reopen_a"));
+        assert_vector_hit_found(&db, &emb_b, t_b, s_b, &format!("{case_label}/reopen_b"));
+
+        // Re-running DELETE USER after reopen confirms the flushed stamp matches both files.
+        db.query("DELETE USER 'nobody'").unwrap();
+        db.flush().unwrap();
+        assert!(d3_path.exists(), "{case_label}: vectors_d3.thnsw must survive second DELETE USER");
+        assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/reopen_after_delete_a"));
+        assert_vector_hit_found(&db, &emb_b, t_b, s_b, &format!("{case_label}/reopen_after_delete_b"));
+    }
+}
+
+#[test]
+fn delete_user_nobody_preserves_width_after_missing_fulltext() {
+    run_delete_user_nobody_preserves_width_case("missing_fulltext", false);
+}
+
+#[test]
+fn delete_user_nobody_preserves_width_after_truncated_vectors() {
+    run_delete_user_nobody_preserves_width_case("truncated_vectors", true);
+}
+
+#[test]
+fn delete_user_bob_preserves_alice_after_partial_primary_index_failure() {
+    use std::path::Path;
+    use trajectdb::model::span::{SpanKind, SpanStatus};
+
+    let dir = TempDirGuard::new("del_bob_keep_alice");
+    let mk_user_span = |user_id: &str, tid: TraceId, sid: SpanId, name: &str, emb: Vec<f32>, ts: u64| Span {
+        trace_id: tid,
+        span_id: sid,
+        user_id: user_id.into(),
+        name: name.into(),
+        kind: SpanKind::Llm,
+        status: SpanStatus::Ok,
+        start_ns: ts,
+        end_ns: ts + 1_000_000,
+        embedding: Some(emb),
+        ..Span::default()
+    };
+
+    for (case_label, cut_vectors_instead) in [
+        ("missing_fulltext", false),
+        ("truncated_vectors", true),
+    ] {
+        let case_root = dir.0.join(case_label);
+        let obj_dir = case_root.join("obj_store");
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = format!("del_bob_{case_label}");
+        let open_primary = |d: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = prefix.clone();
+            cfg.object_store_primary = true;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let t_a = TraceId::new_random();
+        let s_a = SpanId::new_random();
+        let emb_a = vec![1.0f32, 0.0f32, 0.0f32];
+        let t_b = TraceId::new_random();
+        let s_b = SpanId::new_random();
+        let emb_b = vec![0.0f32, 1.0f32, 0.0f32];
+        let t_bob = TraceId::new_random();
+        let s_bob = SpanId::new_random();
+        let emb_bob = vec![0.0f32, 0.0f32, 1.0f32];
+        let q_128 = vec![1.0f32; 128];
+
+        {
+            let db = open_primary(&data_dir);
+            db.ingest_span(mk_user_span("alice", t_a, s_a, "alice_a", emb_a.clone(), 1_700_000_000_410_000_000))
+                .unwrap();
+            db.flush().unwrap();
+            db.ingest_span(mk_user_span("bob", t_bob, s_bob, "bob_span", emb_bob.clone(), 1_700_000_000_411_000_000))
+                .unwrap();
+            db.flush().unwrap();
+            assert!(
+                db.search_vector_raw(&q_128, 5).unwrap().is_empty(),
+                "{case_label}: primary 128-wide index must stay empty"
+            );
+        }
+
+        let idx_dir = data_dir.join("indexes");
+        let d3_path = idx_dir.join("vectors_d3.thnsw");
+        assert!(d3_path.exists());
+
+        if cut_vectors_instead {
+            let thnsw_path = idx_dir.join("vectors.thnsw");
+            let raw = fs::read(&thnsw_path).unwrap();
+            assert!(raw.len() >= 2);
+            fs::write(&thnsw_path, &raw[..raw.len() / 2]).unwrap();
+        } else {
+            fs::remove_file(idx_dir.join("fulltext.tidx")).unwrap();
+        }
+
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/open_alice_a"));
+            assert_vector_hit_found(&db, &emb_bob, t_bob, s_bob, &format!("{case_label}/open_bob"));
+
+            db.ingest_span(mk_user_span("alice", t_b, s_b, "alice_b", emb_b.clone(), 1_700_000_000_412_000_000))
+                .unwrap();
+            db.flush().unwrap();
+
+            db.query("DELETE USER 'bob'").unwrap();
+            db.flush().unwrap();
+
+            assert!(d3_path.exists(), "{case_label}: vectors_d3.thnsw must survive DELETE USER 'bob'");
+            let bob_hits = db.search_vector_raw(&emb_bob, 5).unwrap();
+            assert!(
+                !bob_hits.iter().any(|h| h.trace_id == t_bob && h.span_id == s_bob),
+                "{case_label}: bob must not be found after DELETE USER 'bob', got {bob_hits:?}"
+            );
+            assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/after_del_bob_alice_a"));
+            assert_vector_hit_found(&db, &emb_b, t_b, s_b, &format!("{case_label}/after_del_bob_alice_b"));
+        }
+
+        {
+            let db = open_primary(&data_dir);
+            assert!(d3_path.exists(), "{case_label}: vectors_d3.thnsw must exist on reopen");
+            let bob_hits = db.search_vector_raw(&emb_bob, 5).unwrap();
+            assert!(
+                !bob_hits.iter().any(|h| h.trace_id == t_bob && h.span_id == s_bob),
+                "{case_label}: bob must stay absent after reopen, got {bob_hits:?}"
+            );
+            assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/reopen_alice_a"));
+            assert_vector_hit_found(&db, &emb_b, t_b, s_b, &format!("{case_label}/reopen_alice_b"));
         }
     }
 }
