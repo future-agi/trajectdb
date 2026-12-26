@@ -4886,6 +4886,311 @@ fn apply_retention_osp_crash_after_remote_manifest_keeps_five_and_zero() {
     assert_apply_retention_osp_crash_recovery("purge_mounted_after_remote_manifest_commit");
 }
 
+fn assert_apply_retention_osp_crash_recovery_with_branch(point: &str) {
+    use crate::storage::tiering::{RetentionPolicy, RetentionRule};
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("ret-osp-br-crash-{point}-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("ret-osp-br-store-{point}-{nonce}"));
+    let reader_dir = std::env::temp_dir().join(format!("ret-osp-br-reader-{point}-{nonce}"));
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    {
+        let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+        let mut spans = Vec::with_capacity(10);
+        for i in 0..5u64 {
+            spans.push(unversioned_span_at(
+                old_ns + i * 1_000,
+                "keep",
+                &format!("keep_{i}"),
+            ));
+        }
+        for i in 0..5u64 {
+            spans.push(unversioned_span_at(
+                old_ns + (5 + i) * 1_000,
+                "alice",
+                &format!("alice_{i}"),
+            ));
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "default_retention".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![RetentionRule {
+                rule_id: "keep_user".into(),
+                match_field: "user_id".into(),
+                match_value: Some("keep".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: None,
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .unwrap();
+        db.query("CREATE BRANCH b").unwrap();
+    }
+
+    run_apply_retention_osp_crash_child(&dir, &store_dir, point);
+
+    let reopened = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir))
+        .unwrap_or_else(|e| panic!("reopen with branch after crash at {point} failed: {e}"));
+    let keep_count = reopened
+        .query("SELECT count() FROM spans WHERE user_id = 'keep'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let alice_count = reopened
+        .query("SELECT count() FROM spans WHERE user_id = 'alice'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(keep_count, 5, "reopen with branch after {point} must keep 5 spans");
+    assert_eq!(alice_count, 0, "reopen with branch after {point} must remove 5 alice spans");
+    let branch_keep = reopened
+        .query_as_role_on_branch(
+            "SELECT count() FROM spans WHERE user_id = 'keep'",
+            Some("b"),
+            None,
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(branch_keep, 5, "branch after {point} must keep 5 spans");
+
+    let mut rcfg = osp_retention_crash_config(&reader_dir, &store_dir);
+    rcfg.read_only = true;
+    rcfg.object_store_primary = false;
+    let reader = TrajectDb::open(rcfg)
+        .unwrap_or_else(|e| panic!("reader open with branch after {point} failed: {e}"));
+    let r_keep = reader
+        .query("SELECT count() FROM spans WHERE user_id = 'keep'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let r_alice = reader
+        .query("SELECT count() FROM spans WHERE user_id = 'alice'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(r_keep, 5, "reader with branch after {point} must see 5 kept spans");
+    assert_eq!(r_alice, 0, "reader with branch after {point} must see 0 expired spans");
+    drop(reader);
+
+    reopened.query("APPLY RETENTION").unwrap();
+    assert_eq!(count(&reopened), 5);
+    drop(reopened);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&reader_dir);
+}
+
+#[test]
+fn apply_retention_osp_crash_before_remote_manifest_with_branch_keeps_five_and_zero() {
+    assert_apply_retention_osp_crash_recovery_with_branch(
+        "purge_mounted_before_remote_manifest_commit",
+    );
+}
+
+#[test]
+fn apply_retention_osp_crash_after_remote_manifest_with_branch_keeps_five_and_zero() {
+    assert_apply_retention_osp_crash_recovery_with_branch(
+        "purge_mounted_after_remote_manifest_commit",
+    );
+}
+
+#[test]
+fn apply_retention_osp_crash_before_remote_manifest_after_old_run_waits_for_next_run() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::storage::tiering::{RetentionPolicy, RetentionRule};
+
+    let point = "purge_mounted_before_remote_manifest_commit";
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("ret-osp-oldrun-crash-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("ret-osp-oldrun-store-{nonce}"));
+    let reader_dir_before = std::env::temp_dir().join(format!("ret-osp-oldrun-r1-{nonce}"));
+    let reader_dir_after = std::env::temp_dir().join(format!("ret-osp-oldrun-r2-{nonce}"));
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    {
+        let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+        let mut spans = Vec::with_capacity(10);
+        for i in 0..5u64 {
+            spans.push(unversioned_span_at(
+                old_ns + i * 1_000,
+                "keep",
+                &format!("keep_{i}"),
+            ));
+        }
+        for i in 0..5u64 {
+            spans.push(unversioned_span_at(
+                old_ns + (5 + i) * 1_000,
+                "alice",
+                &format!("alice_{i}"),
+            ));
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "default_retention".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![RetentionRule {
+                rule_id: "keep_user".into(),
+                match_field: "user_id".into(),
+                match_value: Some("keep".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: None,
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .unwrap();
+        db.query("CREATE BRANCH b").unwrap();
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            db.apply_retention(None, None, Some(now)).unwrap();
+        }
+        db.flush().unwrap();
+    }
+
+    run_apply_retention_osp_crash_child(&dir, &store_dir, point);
+
+    // Phase 0 writes no SpanDelete WAL record, so crashing before the remote manifest commit
+    // leaves the reader at 5 and 5 until the next APPLY RETENTION run.
+    let mut rcfg1 = osp_retention_crash_config(&reader_dir_before, &store_dir);
+    rcfg1.read_only = true;
+    rcfg1.object_store_primary = false;
+    let reader_before = TrajectDb::open(rcfg1).unwrap();
+    let r1_keep = reader_before
+        .query("SELECT count() FROM spans WHERE user_id = 'keep'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let r1_alice = reader_before
+        .query("SELECT count() FROM spans WHERE user_id = 'alice'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(r1_keep, 5, "reader before next run must see 5 keep");
+    assert_eq!(r1_alice, 5, "reader before next run must still see 5 alice");
+    drop(reader_before);
+
+    let reopened = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+    assert_eq!(
+        reopened
+            .query("SELECT count() FROM spans WHERE user_id = 'keep'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        reopened
+            .query("SELECT count() FROM spans WHERE user_id = 'alice'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap(),
+        0
+    );
+
+    reopened.query("APPLY RETENTION").unwrap();
+    assert_eq!(
+        reopened
+            .query("SELECT count() FROM spans WHERE user_id = 'keep'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        reopened
+            .query("SELECT count() FROM spans WHERE user_id = 'alice'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap(),
+        0
+    );
+    drop(reopened);
+
+    let reopened2 = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+    assert_eq!(
+        reopened2
+            .query("SELECT count() FROM spans WHERE user_id = 'keep'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        reopened2
+            .query("SELECT count() FROM spans WHERE user_id = 'alice'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap(),
+        0
+    );
+    drop(reopened2);
+
+    let mut rcfg2 = osp_retention_crash_config(&reader_dir_after, &store_dir);
+    rcfg2.read_only = true;
+    rcfg2.object_store_primary = false;
+    let reader_after = TrajectDb::open(rcfg2).unwrap();
+    assert_eq!(
+        reader_after
+            .query("SELECT count() FROM spans WHERE user_id = 'keep'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap(),
+        5,
+        "reader after next run must see 5 keep"
+    );
+    assert_eq!(
+        reader_after
+            .query("SELECT count() FROM spans WHERE user_id = 'alice'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap(),
+        0,
+        "reader after next run must see 0 alice"
+    );
+    drop(reader_after);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&reader_dir_before);
+    let _ = fs::remove_dir_all(&reader_dir_after);
+}
+
 #[test]
 fn apply_retention_tier_record_expired_next_to_mixed_and_pinned_across_runs() {
     use crate::cluster::apply_level::ApplyLevelScope;

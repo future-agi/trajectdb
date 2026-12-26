@@ -4402,7 +4402,11 @@ impl BranchCatalog {
     /// Critical GC / Compactor safety guard: returns `true` if ANY active branch (across any
     /// tenant) currently pins immutable `.tseg`/`.ctseg` segment `seg_id`.
     ///
-    /// Compaction and retention MUST NOT delete `seg_id` while `is_segment_pinned(seg_id)` is `true`!
+    /// Local compaction, non-manifest retention, and tape archival MUST NOT delete local segment
+    /// `seg_id` while `is_segment_pinned(seg_id)` is `true`. For segments listed on a shared
+    /// object-store manifest, `APPLY RETENTION` (outside replicated apply and at apply level 3+)
+    /// replaces or retires the segment through the shared manifest even when pinned, because
+    /// branches read `main`'s live rows rather than pinned manifest objects.
     #[inline]
     pub fn is_segment_pinned(&self, seg_id: u64) -> bool {
         self.inner

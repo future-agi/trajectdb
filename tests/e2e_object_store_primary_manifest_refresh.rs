@@ -1923,9 +1923,15 @@ fn apply_retention_object_store_primary_branch_pinned_then_dropped_removes_all_a
         })
         .expect("set retention policy");
 
+    {
+        let _scope = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("old-run retention while branch pinned");
+    }
     writer
-        .apply_retention(None, None, Some(now))
-        .expect("first retention while branch pinned");
+        .flush()
+        .expect("flush after old-run retention while branch pinned");
     assert!(
         tdv_path.exists(),
         "branch-pinned retention must create .tdv at {}",
@@ -2988,7 +2994,7 @@ fn apply_retention_phase0_empty_manifest_sibling_across_apply_levels_and_tape() 
         );
         let b_entry = segs[1].clone();
 
-        // Pin segment_id with a branch and empty E via a direct retention run (3-day expiry).
+        // Pin segment_id with a branch and empty E via an apply-level-2 run + flush (3-day expiry).
         writer
             .query("CREATE BRANCH pin_empty_e")
             .expect("create branch pinning E and B");
@@ -3004,14 +3010,20 @@ fn apply_retention_phase0_empty_manifest_sibling_across_apply_levels_and_tape() 
                 created_ns: now,
             })
             .expect("set 3d policy");
-        let direct_rep = writer
-            .apply_retention(None, None, Some(now))
-            .expect("direct retention run to empty E under branch");
+        let old_rep = {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("old-run retention to empty E under branch")
+        };
         assert_eq!(
-            direct_rep.get("expired").and_then(JsonValue::as_i64),
+            old_rep.get("expired").and_then(JsonValue::as_i64),
             Some(1),
-            "{label}: expected E soft-deleted in direct run: {direct_rep:?}"
+            "{label}: expected E soft-deleted in old run: {old_rep:?}"
         );
+        writer
+            .flush()
+            .expect("flush after old-run retention to prune level-2 WAL SpanDelete");
         assert_eq!(
             count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = 'e_old'"),
             0,
@@ -3637,4 +3649,531 @@ fn apply_retention_list_changed_cleans_attempt_cold_and_tape_and_caps_retries() 
         !cap_tdir.path().join(format!("retention_{now}.ttape")).exists(),
         "tape file written by aborted ListChanged attempts must be deleted"
     );
+}
+
+
+fn count_rows_on_branch(db: &TrajectDb, branch: &str, sql: &str) -> i64 {
+    let res = db
+        .query_as_role_on_branch(sql, Some(branch), None)
+        .expect("branch query failed");
+    match res.rows.first().and_then(|row| row.first()) {
+        Some(JsonValue::Int(n)) => *n,
+        Some(JsonValue::Float(f)) => *f as i64,
+        other => panic!("unexpected COUNT(*) cell on branch '{branch}' for '{sql}': {other:?}"),
+    }
+}
+
+fn assert_keep_and_alice_counts(
+    db: &TrajectDb,
+    expected_keep: i64,
+    expected_alice: i64,
+    label: &str,
+) {
+    assert_eq!(
+        count_rows(db, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+        expected_keep,
+        "{label}: keep count mismatch"
+    );
+    assert_eq!(
+        count_rows(db, "SELECT COUNT(*) FROM spans WHERE user_id = 'alice'"),
+        expected_alice,
+        "{label}: alice count mismatch"
+    );
+}
+
+fn seed_pinned_mixed_segment(
+    writer_dir: &Path,
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    now: u64,
+    old_ns: u64,
+    include_keep: bool,
+) -> (TrajectDb, String) {
+    let writer = open_primary_writer(writer_dir, store, prefix, true);
+    let mut spans = Vec::new();
+    if include_keep {
+        spans.extend(make_user_spans(1, 5, old_ns, "keep"));
+    }
+    spans.extend(make_user_spans(2, 5, old_ns + 10_000, "alice"));
+    writer.ingest_spans(spans).expect("ingest initial spans");
+    writer.flush().expect("flush initial spans into one segment");
+
+    let catalog = ManifestCatalog::new(Arc::clone(store), prefix);
+    let initial_segs = catalog
+        .load_latest()
+        .expect("load initial manifest")
+        .expect("initial manifest exists")
+        .all_segments(store.as_ref())
+        .expect("all_segments");
+    assert_eq!(
+        initial_segs.len(),
+        1,
+        "initial flush must produce exactly one shared-manifest segment"
+    );
+    let old_key = initial_segs[0].object_key.clone();
+
+    writer
+        .set_retention_policy(retention_keep_policy_1d(now))
+        .expect("set 1d keep retention policy");
+    writer.query("CREATE BRANCH b").expect("create branch b");
+    (writer, old_key)
+}
+
+#[test]
+fn apply_retention_pinned_manifest_case1_branch_direct_run_replaces_shared_segment() {
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "ret-pinned-mixed/case1";
+    let writer_dir = TempDir::new("ret-pm-c1-writer");
+    let reader_dir = TempDir::new("ret-pm-c1-reader");
+
+    let (writer, old_key) =
+        seed_pinned_mixed_segment(writer_dir.path(), &store, prefix, now, old_ns, true);
+
+    writer
+        .apply_retention(None, None, Some(now))
+        .expect("direct apply_retention with branch pinned");
+
+    assert_keep_and_alice_counts(&writer, 5, 0, "case1 server");
+    assert_eq!(
+        count_rows_on_branch(
+            &writer,
+            "b",
+            "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"
+        ),
+        5,
+        "case1 branch must show 5 keep spans"
+    );
+    assert_eq!(
+        count_rows_on_branch(
+            &writer,
+            "b",
+            "SELECT COUNT(*) FROM spans WHERE user_id = 'alice'"
+        ),
+        0,
+        "case1 branch must show 0 expired alice spans"
+    );
+    assert!(
+        !store.exists(&old_key).expect("check old object deleted"),
+        "case1 old shared-manifest object must be gone"
+    );
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_keep_and_alice_counts(&reader, 5, 0, "case1 reader");
+    drop(reader);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_keep_and_alice_counts(&reopened, 5, 0, "case1 reopen");
+    assert_eq!(
+        count_rows_on_branch(
+            &reopened,
+            "b",
+            "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"
+        ),
+        5,
+        "case1 reopened branch must show 5 keep spans"
+    );
+}
+
+#[test]
+fn apply_retention_pinned_manifest_case2_old_run_delete_user_then_direct_run_reclaims_phase0() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    for drop_branch_first in [false, true] {
+        let label = if drop_branch_first {
+            "branch-dropped"
+        } else {
+            "branch-kept"
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("ret-pinned-mixed/case2-{label}");
+        let writer_dir = TempDir::new(&format!("ret-pm-c2-w-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-pm-c2-r-{label}"));
+
+        let (writer, old_key) =
+            seed_pinned_mixed_segment(writer_dir.path(), &store, &prefix, now, old_ns, true);
+
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("old run at level 2");
+        }
+        writer.flush().expect("flush after old run");
+
+        writer
+            .query("DELETE USER 'alice'")
+            .expect("DELETE USER alice");
+
+        if drop_branch_first {
+            writer.query("DROP BRANCH b").expect("drop branch b");
+        }
+
+        let rep = writer
+            .apply_retention(None, None, Some(now))
+            .expect("direct retention after old run");
+        assert_eq!(
+            rep.get("expired").and_then(JsonValue::as_i64),
+            Some(0),
+            "case2 {label}: Phase 0 cleanup must report expired=0: {rep:?}"
+        );
+        assert_eq!(
+            rep.get("expired_spans").and_then(JsonValue::as_i64),
+            Some(0),
+            "case2 {label}: Phase 0 cleanup must report expired_spans=0: {rep:?}"
+        );
+        assert!(
+            !store.exists(&old_key).expect("check old object gone"),
+            "case2 {label}: old shared-manifest object must be gone"
+        );
+
+        assert_keep_and_alice_counts(&writer, 5, 0, &format!("case2 {label} server"));
+        if !drop_branch_first {
+            assert_eq!(
+                count_rows_on_branch(
+                    &writer,
+                    "b",
+                    "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"
+                ),
+                5,
+                "case2 {label}: branch must still show 5 keep spans"
+            );
+        }
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(&reader, 5, 0, &format!("case2 {label} reader"));
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_keep_and_alice_counts(&reopened, 5, 0, &format!("case2 {label} reopen"));
+    }
+}
+
+#[test]
+fn apply_retention_pinned_manifest_case3_only_alice_old_run_branch_kept_direct_run_removes_object() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "ret-pinned-mixed/case3";
+    let writer_dir = TempDir::new("ret-pm-c3-writer");
+    let reader_dir = TempDir::new("ret-pm-c3-reader");
+
+    let (writer, old_key) =
+        seed_pinned_mixed_segment(writer_dir.path(), &store, prefix, now, old_ns, false);
+
+    {
+        let _scope = ApplyLevelScope::enter(2);
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("old run on alice-only segment");
+    }
+    writer.flush().expect("flush after old run");
+
+    let rep = writer
+        .apply_retention(None, None, Some(now))
+        .expect("direct run with branch kept");
+    assert_eq!(
+        rep.get("expired").and_then(JsonValue::as_i64),
+        Some(0),
+        "case3: Phase 0 zero-live cleanup must report expired=0: {rep:?}"
+    );
+    assert_eq!(
+        rep.get("expired_spans").and_then(JsonValue::as_i64),
+        Some(0),
+        "case3: Phase 0 zero-live cleanup must report expired_spans=0: {rep:?}"
+    );
+    assert!(
+        !store.exists(&old_key).expect("check old object deleted"),
+        "case3: alice-only shared-manifest object must be gone"
+    );
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let segs_after = catalog
+        .load_latest()
+        .expect("load manifest")
+        .expect("manifest exists")
+        .all_segments(store.as_ref())
+        .expect("all_segments");
+    assert!(
+        segs_after.is_empty(),
+        "case3: manifest must have 0 segments after removing alice-only object: {segs_after:?}"
+    );
+
+    assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans"), 0);
+    assert_eq!(
+        count_rows_on_branch(&writer, "b", "SELECT COUNT(*) FROM spans"),
+        0,
+        "case3: branch must see 0 rows"
+    );
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans"), 0);
+    drop(reader);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans"), 0);
+}
+
+#[test]
+fn apply_retention_pinned_manifest_case4_apply_level_scopes_1_2_3() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    // Scope 1: 5 and 5 everywhere.
+    {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = "ret-pinned-mixed/case4-l1";
+        let writer_dir = TempDir::new("ret-pm-c4-l1-w");
+        let reader_dir = TempDir::new("ret-pm-c4-l1-r");
+        let (writer, old_key) =
+            seed_pinned_mixed_segment(writer_dir.path(), &store, prefix, now, old_ns, true);
+
+        {
+            let _scope = ApplyLevelScope::enter(1);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("scope 1 retention");
+        }
+        assert!(store.exists(&old_key).expect("scope 1 keeps old object"));
+        assert_keep_and_alice_counts(&writer, 5, 5, "case4 scope1 server");
+        let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_keep_and_alice_counts(&reader, 5, 5, "case4 scope1 reader");
+        drop(reader);
+        drop(writer);
+        let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        assert_keep_and_alice_counts(&reopened, 5, 5, "case4 scope1 reopen");
+    }
+
+    // Scope 2: server 5 and 0, reader 5 and 5.
+    {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = "ret-pinned-mixed/case4-l2";
+        let writer_dir = TempDir::new("ret-pm-c4-l2-w");
+        let reader_dir = TempDir::new("ret-pm-c4-l2-r");
+        let (writer, old_key) =
+            seed_pinned_mixed_segment(writer_dir.path(), &store, prefix, now, old_ns, true);
+
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("scope 2 retention");
+        }
+        writer.flush().expect("flush after scope 2");
+        assert!(store.exists(&old_key).expect("scope 2 keeps old object"));
+        assert_keep_and_alice_counts(&writer, 5, 0, "case4 scope2 server");
+        let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_keep_and_alice_counts(&reader, 5, 5, "case4 scope2 reader");
+        drop(reader);
+        drop(writer);
+        let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        assert_keep_and_alice_counts(&reopened, 5, 0, "case4 scope2 reopen");
+    }
+
+    // Scope 3: same as Case 1 (5 and 0 everywhere, old object gone, branch shows 5 keep).
+    {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = "ret-pinned-mixed/case4-l3";
+        let writer_dir = TempDir::new("ret-pm-c4-l3-w");
+        let reader_dir = TempDir::new("ret-pm-c4-l3-r");
+        let (writer, old_key) =
+            seed_pinned_mixed_segment(writer_dir.path(), &store, prefix, now, old_ns, true);
+
+        {
+            let _scope = ApplyLevelScope::enter(3);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("scope 3 retention");
+        }
+        assert!(
+            !store.exists(&old_key).expect("scope 3 deletes old object"),
+            "case4 scope3: old object must be gone"
+        );
+        assert_keep_and_alice_counts(&writer, 5, 0, "case4 scope3 server");
+        assert_eq!(
+            count_rows_on_branch(
+                &writer,
+                "b",
+                "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"
+            ),
+            5,
+            "case4 scope3: branch must show 5 keep spans"
+        );
+        let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_keep_and_alice_counts(&reader, 5, 0, "case4 scope3 reader");
+        drop(reader);
+        drop(writer);
+        let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        assert_keep_and_alice_counts(&reopened, 5, 0, "case4 scope3 reopen");
+    }
+}
+
+#[test]
+fn apply_retention_pinned_manifest_case5_compaction_and_refresh_keep_five_and_zero() {
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "ret-pinned-mixed/case5";
+    let writer_dir = TempDir::new("ret-pm-c5-writer");
+    let reader_dir = TempDir::new("ret-pm-c5-reader");
+    let comp_dir = TempDir::new("ret-pm-c5-compactor");
+
+    let (writer, old_key) =
+        seed_pinned_mixed_segment(writer_dir.path(), &store, prefix, now, old_ns, true);
+
+    writer
+        .apply_retention(None, None, Some(now))
+        .expect("case5 direct retention with branch");
+    assert!(
+        !store.exists(&old_key).expect("check old object deleted"),
+        "case5: old object must be gone before compaction"
+    );
+
+    // Flush a second file in the same hour bucket so compact_once merges both files.
+    writer
+        .ingest_spans(make_user_spans(3, 2, old_ns + 20_000, "other"))
+        .expect("ingest second file");
+    writer.flush().expect("flush second file");
+
+    let compactor = StatelessCompactor::new(
+        "comp-ret-pm-c5".to_string(),
+        Arc::clone(&store),
+        prefix,
+        comp_dir.path(),
+        None,
+    )
+    .expect("create compactor");
+    let comp_rep = compactor
+        .compact_once(2, 100_000)
+        .expect("compact_once merges both segments");
+    assert!(
+        comp_rep.committed,
+        "case5: compactor must commit merged segment: {comp_rep:?}"
+    );
+
+    writer
+        .refresh_object_store_manifest()
+        .expect("refresh writer manifest after compaction");
+
+    assert_keep_and_alice_counts(&writer, 5, 0, "case5 server after compact+refresh");
+    assert_eq!(
+        count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = 'other'"),
+        2,
+        "case5 server must keep second file spans"
+    );
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_keep_and_alice_counts(&reader, 5, 0, "case5 reader after compact");
+    drop(reader);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_keep_and_alice_counts(&reopened, 5, 0, "case5 reopen after compact");
+}
+
+#[test]
+fn apply_retention_pinned_manifest_case6_fail_puts_with_and_without_old_run() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::error::DbError;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    for with_old_run in [false, true] {
+        let label = if with_old_run {
+            "after-old-run"
+        } else {
+            "direct"
+        };
+        let toggle = Arc::new(TogglePutFailStore::new());
+        let store: Arc<dyn ObjectStore> = toggle.clone();
+        let prefix = format!("ret-pinned-mixed/case6-{label}");
+        let writer_dir = TempDir::new(&format!("ret-pm-c6-w-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-pm-c6-r-{label}"));
+
+        let (writer, old_key) =
+            seed_pinned_mixed_segment(writer_dir.path(), &store, &prefix, now, old_ns, true);
+
+        if with_old_run {
+            {
+                let _scope = ApplyLevelScope::enter(2);
+                writer
+                    .apply_retention(None, None, Some(now))
+                    .expect("old run before fail_puts");
+            }
+            writer.flush().expect("flush after old run");
+        }
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), &prefix);
+        let before_manifest = catalog
+            .load_latest()
+            .expect("load manifest before fail")
+            .expect("manifest exists");
+        let before_keys: Vec<String> = before_manifest
+            .all_segments(store.as_ref())
+            .expect("all_segments before fail")
+            .into_iter()
+            .map(|s| s.object_key)
+            .collect();
+
+        toggle.set_fail_puts(true);
+        let err = writer
+            .apply_retention(None, None, Some(now))
+            .expect_err("retention must fail when object-store PUTs fail");
+        assert!(
+            matches!(err, DbError::Storage(_)),
+            "case6 {label}: expected DbError::Storage, got {err:?}"
+        );
+
+        let after_fail_manifest = catalog
+            .load_latest()
+            .expect("load manifest after fail")
+            .expect("manifest exists");
+        assert_eq!(
+            after_fail_manifest.epoch, before_manifest.epoch,
+            "case6 {label}: shared manifest epoch must stay unchanged on PUT error"
+        );
+        let after_fail_keys: Vec<String> = after_fail_manifest
+            .all_segments(store.as_ref())
+            .expect("all_segments after fail")
+            .into_iter()
+            .map(|s| s.object_key)
+            .collect();
+        assert_eq!(
+            after_fail_keys, before_keys,
+            "case6 {label}: shared manifest segment list must stay unchanged on PUT error"
+        );
+        assert!(
+            store.exists(&old_key).expect("old object still present"),
+            "case6 {label}: old object must remain on PUT error"
+        );
+
+        toggle.set_fail_puts(false);
+        writer
+            .apply_retention(None, None, Some(now))
+            .unwrap_or_else(|e| panic!("case6 {label}: repeat after restoring PUTs failed: {e}"));
+        assert!(
+            !store.exists(&old_key).expect("old object gone after repeat"),
+            "case6 {label}: old object must be gone after repeat"
+        );
+
+        assert_keep_and_alice_counts(&writer, 5, 0, &format!("case6 {label} server"));
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(&reader, 5, 0, &format!("case6 {label} reader"));
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_keep_and_alice_counts(&reopened, 5, 0, &format!("case6 {label} reopen"));
+    }
 }

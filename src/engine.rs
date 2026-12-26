@@ -22597,8 +22597,11 @@ impl TrajectDb {
     /// `cold/{node_id}/segments/{fname}` keys, and keeping attached cold segments transparently queryable.
     /// For segments listed on a shared `ObjectStoreManifest`, replacement uploads and the manifest CAS
     /// commit run under both `s3_publish_lock` and the engine write lock, so reads and writes wait
-    /// until that commit finishes; Phase 0 retires unpinned empty shared-manifest segments through
-    /// the shared manifest and leaves partially deleted shared-manifest segments alone.
+    /// until that commit finishes. Outside replicated apply and at apply level 3+, shared-manifest
+    /// segments replace or retire through the shared manifest even when branch-pinned (while single-
+    /// server migrations still skip pinned segments as in v1.13.2), and Phase 0 rewrites or retires
+    /// every shared-manifest segment with local `.tdv` deletions (pinned or unpinned) through the
+    /// shared manifest without logging new deletions or incrementing expiry counts.
     pub fn apply_retention(
         &self,
         cold_store: Option<&dyn ObjectStore>,
@@ -22657,12 +22660,14 @@ impl TrajectDb {
         );
         // Phase 0 (Audit #8b): Reclaim `.tdv` soft-deleted rows BEFORE Cold S3 offload or
         // `.ttape` archival so GDPR/TTL-deleted rows can NEVER resurrect in Cold/ArchiveTape!
-        // Zero-live local and plain-cold segments are dropped directly; unpinned zero-live
-        // shared-manifest segments are retired through the shared manifest under both
-        // `s3_publish_lock` and the engine write lock (so reads and writes wait during that
-        // commit). Partially deleted local Cold/Tape segments are materialized into fresh
-        // live-only `.tseg` files (preserving tier metadata), while partially deleted
-        // shared-manifest segments are left alone in Phase 0.
+        // Zero-live local and plain-cold segments are dropped directly. Under `expiry_by_file`
+        // (direct calls and apply level 3+), every shared-manifest segment with local `.tdv`
+        // deletions (pinned or unpinned, empty or partially deleted) is rewritten or retired
+        // through the shared manifest under both `s3_publish_lock` and the engine write lock
+        // (preserving tier metadata, cold_key, and IVF coverage, with no WAL delete record and
+        // no increment to `expired` / `expired_spans`); below level 3 only unpinned empty
+        // shared-manifest segments (with a local copy at level 1) are retired here. Partially
+        // deleted local Cold/Tape segments are materialized into fresh live-only `.tseg` files.
         let mut phase0_deferred_remotes = Vec::new();
         let phase0_res: Result<bool> = (|| {
             let _publish_guard = self
@@ -22702,20 +22707,30 @@ impl TrajectDb {
                 },
                 &mut phase0_deferred_remotes,
             )?;
-            let phase0_manifest_zero_live: HashSet<(u64, PathBuf)> = db
+            let phase0_manifest_targets: HashSet<(u64, PathBuf)> = db
                 .columnar
                 .segments
                 .iter()
                 .filter(|s| {
                     is_manifest_backed_segment(s, &phase0_manifest_seg_prefix)
-                        && s.live_row_count() == 0
-                        && !self.branches.is_segment_pinned(s.zonemap.segment_id)
-                        && (!legacy_branch_pinned_retention
-                            || (!s.is_cold_remote() && s.deleted_row_count() > 0))
+                        && ((expiry_by_file && s.deleted_row_count() > 0)
+                            || (s.live_row_count() == 0
+                                && !self.branches.is_segment_pinned(s.zonemap.segment_id)
+                                && (!legacy_branch_pinned_retention
+                                    || (!s.is_cold_remote() && s.deleted_row_count() > 0))))
                 })
                 .map(|s| (s.zonemap.segment_id, s.path.clone()))
                 .collect();
-            if !phase0_manifest_zero_live.is_empty() {
+            if !phase0_manifest_targets.is_empty() {
+                let phase0_old_tiers: HashMap<u64, StorageTier> = phase0_manifest_targets
+                    .iter()
+                    .filter_map(|(sid, _)| {
+                        db.tier_manager
+                            .records
+                            .get(sid)
+                            .map(|rec| (*sid, rec.tier))
+                    })
+                    .collect();
                 let mut phase0_remote_committed = false;
                 let purge_res = db
                     .columnar
@@ -22723,11 +22738,16 @@ impl TrajectDb {
                         &mut (),
                         |_, seg| {
                             let key = (seg.zonemap.segment_id, seg.path.clone());
-                            if phase0_manifest_zero_live.contains(&key) {
-                                Ok((Vec::new(), 1))
-                            } else {
-                                Ok((Vec::new(), 0))
+                            if !phase0_manifest_targets.contains(&key) {
+                                return Ok((Vec::new(), 0));
                             }
+                            let live_spans = if seg.live_row_count() > 0 {
+                                seg.read_all_spans()?
+                            } else {
+                                Vec::new()
+                            };
+                            let dropped = (seg.deleted_row_count() as usize).max(1);
+                            Ok((live_spans, dropped))
                         },
                         |_| Ok(()),
                         &mut phase0_remote_committed,
@@ -22738,7 +22758,29 @@ impl TrajectDb {
                         phase0_deferred_remotes.extend(outcome.old_remotes);
                         for pair in outcome.pairs {
                             let sid = pair.old_segment_id;
-                            if expiry_by_file {
+                            if let Some(new_seg) = pair.new_segment {
+                                let new_sid = new_seg.zonemap.segment_id;
+                                let fname = new_seg
+                                    .path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("seg.tseg")
+                                    .to_string();
+                                db.tier_manager.register_hot_segment(
+                                    new_sid,
+                                    fname,
+                                    new_seg.zonemap.min_start_ns,
+                                    new_seg.zonemap.max_start_ns,
+                                    new_seg.file_size_bytes,
+                                    new_seg.zonemap.row_count,
+                                );
+                                if let Some(rec) = db.tier_manager.records.get_mut(&new_sid) {
+                                    if let Some(&prev_tier) = phase0_old_tiers.get(&sid) {
+                                        rec.tier = prev_tier;
+                                    }
+                                    rec.cold_key = new_seg.remote_key.clone();
+                                    rec.updated_ns = now;
+                                }
                                 if !db
                                     .columnar
                                     .segments
@@ -22747,8 +22789,21 @@ impl TrajectDb {
                                 {
                                     db.tier_manager.records.remove(&sid);
                                 }
+                                propagate_ivf_coverage_across_compaction(&db, &[sid], &[new_sid]);
                             } else {
-                                db.tier_manager.records.remove(&sid);
+                                if expiry_by_file {
+                                    if !db
+                                        .columnar
+                                        .segments
+                                        .iter()
+                                        .any(|s| s.zonemap.segment_id == sid)
+                                    {
+                                        db.tier_manager.records.remove(&sid);
+                                    }
+                                } else {
+                                    db.tier_manager.records.remove(&sid);
+                                }
+                                propagate_ivf_coverage_across_compaction(&db, &[sid], &[]);
                             }
                             reclaimed += 1;
                         }
@@ -23106,6 +23161,7 @@ impl TrajectDb {
             }
         }
 
+        let manifest_seg_prefix = manifest_segments_prefix_for(&db.config.object_store_prefix);
         for (sid, seg_path) in rule_eval_expire_sids {
             let is_pinned = self.branches.is_segment_pinned(sid);
             if legacy_branch_pinned_retention && is_pinned {
@@ -23122,6 +23178,8 @@ impl TrajectDb {
             else {
                 continue;
             };
+            let pin_applies = is_pinned
+                && !(expiry_by_file && is_manifest_backed_segment(&seg, &manifest_seg_prefix));
             let matched_path = seg.path.clone();
             let max_start_seg = seg.zonemap.max_start_ns;
             let min_lsn = seg.zonemap.min_lsn;
@@ -23176,7 +23234,7 @@ impl TrajectDb {
             } else if drop_ids.is_empty() {
                 protected_spans_count += keep_spans.len();
                 rule_protected_sids.push((sid, warmest_keep));
-            } else if is_pinned {
+            } else if pin_applies {
                 protected_spans_count += keep_spans.len();
                 mixed_pinned_soft_deletes.push(MixedPinnedSoftDelete {
                     sid,
@@ -23200,16 +23258,20 @@ impl TrajectDb {
         let mut expire_unlink_sids: Vec<(u64, PathBuf)> = Vec::new();
         let mut expire_soft_sids: Vec<(u64, PathBuf)> = Vec::new();
         for (sid, seg_path) in expire_sids {
-            if !db.columnar.segments.iter().any(|s| {
+            let Some(seg) = db.columnar.segments.iter().find(|s| {
                 s.zonemap.segment_id == sid
                     && (!expiry_by_file || s.path == seg_path)
                     && s.live_row_count() > 0
-            }) {
+            }) else {
                 continue;
-            }
+            };
             if self.branches.is_segment_pinned(sid) {
                 if !legacy_branch_pinned_retention {
-                    expire_soft_sids.push((sid, seg_path));
+                    if expiry_by_file && is_manifest_backed_segment(seg, &manifest_seg_prefix) {
+                        expire_unlink_sids.push((sid, seg_path));
+                    } else {
+                        expire_soft_sids.push((sid, seg_path));
+                    }
                 }
             } else {
                 expire_unlink_sids.push((sid, seg_path));
@@ -23352,7 +23414,6 @@ impl TrajectDb {
         // call strictly AFTER the WAL redo record and BEFORE updating tier records.
         // Segments outside `{ManifestCatalog::prefix()}/segments/` keep the local/plain-cold path
         // below without issuing any manifest bucket reads.
-        let manifest_seg_prefix = manifest_segments_prefix_for(&db.config.object_store_prefix);
         let mut claimed_indices: HashSet<usize> = HashSet::new();
         struct ManifestMixedMeta {
             kept_tier: StorageTier,
