@@ -86116,58 +86116,250 @@ mod routed_replication_tests {
             l1_res.err()
         );
 
-        // 4. BOTH legacy (`install_snapshot_into_db`) and streamed (`handle_install_snapshot_chunk`)
-        //    snapshot installs carrying ONLY an unscoped score for `tid_eu` (no span in snapshot)
-        //    must stay cache-only (never falling back to node-local storage)!
-        let score_json = mk_score("sc_snap_only").to_json().to_canonical_string();
-        for streamed in [false, true] {
+        // 3b. Snapshot installs must still never fall back to node-local storage when looking up
+        //     a trace tenant (`in_snapshot_install()` keeps lookup cache-only).
+        {
+            let _snap_guard =
+                crate::engine::SnapshotInstallGuard::enter_with_apply_level(Some(1));
+            assert_eq!(
+                db.lookup_cached_trace_tenant(&tid_eu),
+                None,
+                "snapshot install must stay cache-only and never look up a trace tenant in local storage"
+            );
+        }
+
+        let install_snap = |g: &ShardRaftGroup,
+                            streamed: bool,
+                            idx: u64,
+                            spans_json: &str,
+                            scores_json: &str| {
             let tag = if streamed {
                 SNAPSHOT_STREAM_CHUNK_TAG
             } else {
                 SNAPSHOT_FORMAT_TAG
             };
             let data = format!(
-                r#"{{"format":"{tag}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":5,"fencing_term":2,"fencing_leader_id":1,"spans":[],"scores":[{score_json}],"apply_level":1}}"#
+                r#"{{"format":"{tag}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":{idx},"fencing_term":2,"fencing_leader_id":1,"spans":[{spans_json}],"scores":[{scores_json}],"apply_level":1}}"#
             )
             .into_bytes();
             let total_len = if streamed { 1 } else { data.len() };
             let req = InstallSnapshotReq {
                 term: 2,
                 leader_id: 1,
-                last_included_index: 5,
+                last_included_index: idx,
                 last_included_term: 2,
                 data,
             };
-            let snap_res = group.handle_install_snapshot_chunk(&req, 0, total_len, true);
+            g.handle_install_snapshot_chunk(&req, 0, total_len, true)
+        };
+
+        // 4. Stored span with its unscoped score, BEFORE any other snapshot copy (so `eu_span` is
+        //    already flushed on disk and skipped during replay while `trace_tenant_cache` is empty).
+        //    Both legacy and streamed formats must install cleanly at strictly increasing indices,
+        //    keep the score readable, and leave `trace_tenant_cache` unpopulated.
+        let span_json = eu_span.to_internal_json().to_canonical_string();
+        for (streamed, idx, score_id) in [
+            (false, 5u64, "sc_stored_span_legacy"),
+            (true, 6u64, "sc_stored_span_streamed"),
+        ] {
+            let score_json = mk_score(score_id).to_json().to_canonical_string();
+            let resp = install_snap(&group, streamed, idx, &span_json, &score_json)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "streamed={streamed}: snapshot with already-stored span + score must install cleanly: {e:?}"
+                    )
+                });
+            assert!(resp.success, "streamed={streamed}: expected success");
+            assert_eq!(
+                group.status().unwrap().snapshot_index,
+                idx,
+                "streamed={streamed}: snapshot_index must advance to {idx}"
+            );
             assert!(
-                matches!(snap_res, Err(DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
-                "streamed={streamed}: snapshot install must stay cache-only and not fall back to local storage: {snap_res:?}"
+                !db.is_multi_raft_apply_halted(),
+                "streamed={streamed}: replica must not be halted after install"
+            );
+            let scores = db.export_scores_for_trace(&tid_eu).unwrap();
+            assert!(
+                scores.iter().any(|s| s.score_id == score_id),
+                "streamed={streamed}: installed score {score_id} must be readable"
+            );
+            let _snap_guard =
+                crate::engine::SnapshotInstallGuard::enter_with_apply_level(Some(1));
+            assert_eq!(
+                db.lookup_cached_trace_tenant(&tid_eu),
+                None,
+                "streamed={streamed}: snapshot install must not populate trace_tenant_cache from local storage"
             );
         }
 
-        // 5. A snapshot carrying BOTH the span and score succeeds because `import_stored_spans`
-        //    populates `trace_tenant_cache` identically to dev.
-        let span_json = eu_span.to_internal_json().to_canonical_string();
-        let data_with_span = format!(
-            r#"{{"format":"{SNAPSHOT_FORMAT_TAG}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":6,"fencing_term":2,"fencing_leader_id":1,"spans":[{span_json}],"scores":[{score_json}],"apply_level":1}}"#
-        )
-        .into_bytes();
-        let total_len = data_with_span.len();
-        let ok_resp = group
-            .handle_install_snapshot_chunk(
-                &InstallSnapshotReq {
-                    term: 2,
-                    leader_id: 1,
-                    last_included_index: 6,
-                    last_included_term: 2,
-                    data: data_with_span,
-                },
-                0,
-                total_len,
-                true,
-            )
-            .expect("snapshot with span + score must install cleanly");
-        assert!(ok_resp.success);
+        // Level-1 Raft log apply after those installs still sees a cache miss on `tid_eu`,
+        // confirming neither snapshot format looked up the tenant from local storage.
+        let sc_l1_after = mk_score("sc_l1_miss_after_snap");
+        let l1_cmd_after = MultiRaftCmd::IngestScoreBatch {
+            fencing_term: 2,
+            scores_json: JsonValue::Array(vec![sc_l1_after.to_json()]).to_canonical_string(),
+            caller_role: None,
+            tenant_scope: None,
+        }
+        .to_log_bytes(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED);
+        let l1_after_res = group.apply_single_entry(
+            &RaftLogEntry {
+                term: 2,
+                index: 7,
+                command: l1_cmd_after,
+            },
+            false,
+        );
+        assert!(
+            matches!(l1_after_res, Err(DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+            "level-1 apply after snapshot install must still see cache miss: {:?}",
+            l1_after_res.err()
+        );
+
+        // 5. Snapshot carrying ONLY the unscoped score (no span in snapshot): both legacy and
+        //    streamed formats must install cleanly at strictly increasing indices.
+        for (streamed, idx, score_id) in [
+            (false, 8u64, "sc_only_legacy"),
+            (true, 9u64, "sc_only_streamed"),
+        ] {
+            let score_json = mk_score(score_id).to_json().to_canonical_string();
+            let resp = install_snap(&group, streamed, idx, "", &score_json).unwrap_or_else(|e| {
+                panic!(
+                    "streamed={streamed}: score-only snapshot must install cleanly: {e:?}"
+                )
+            });
+            assert!(resp.success, "streamed={streamed}: expected success");
+            assert_eq!(group.status().unwrap().snapshot_index, idx);
+            assert!(!db.is_multi_raft_apply_halted());
+            let scores = db.export_scores_for_trace(&tid_eu).unwrap();
+            assert!(
+                scores.iter().any(|s| s.score_id == score_id),
+                "streamed={streamed}: score-only snapshot score {score_id} must be readable"
+            );
+        }
+
+        // 6. With `install_pending.state` present on disk (reopened in pending-repair mode):
+        //    both legacy and streamed formats must install cleanly and remove the marker.
+        let raft_dir = dir.join("raft");
+        let pending_path = group.persist_dir.join(INSTALL_PENDING_STATE_FILE);
+        let mut group = group;
+        for (streamed, pending_target, idx, score_id) in [
+            (false, 10u64, 11u64, "sc_pending_legacy"),
+            (true, 12u64, 13u64, "sc_pending_streamed"),
+        ] {
+            drop(group);
+            persist_install_pending(&pending_path, pending_target)
+                .expect("persist install_pending.state");
+            assert!(
+                pending_path.exists(),
+                "streamed={streamed}: install_pending.state must exist before reinstall"
+            );
+            group = ShardRaftGroup::open(ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir.clone(),
+                Arc::clone(&db),
+            ))
+            .expect("reopen shard group with install_pending");
+            assert!(
+                group.is_snapshot_install_pending(),
+                "streamed={streamed}: group must report snapshot install pending after reopen"
+            );
+            assert!(
+                db.is_multi_raft_apply_halted(),
+                "streamed={streamed}: db must be halted while install_pending.state is present"
+            );
+            let score_json = mk_score(score_id).to_json().to_canonical_string();
+            let resp = install_snap(&group, streamed, idx, "", &score_json).unwrap_or_else(|e| {
+                panic!(
+                    "streamed={streamed}: snapshot install with install_pending.state must succeed: {e:?}"
+                )
+            });
+            assert!(resp.success, "streamed={streamed}: expected success");
+            assert!(
+                !pending_path.exists(),
+                "streamed={streamed}: install_pending.state marker must be removed after install"
+            );
+            assert!(
+                !group.is_snapshot_install_pending(),
+                "streamed={streamed}: group must clear snapshot_install_pending after install"
+            );
+            assert!(
+                !db.is_multi_raft_apply_halted(),
+                "streamed={streamed}: db must clear apply halt after install"
+            );
+            assert_eq!(group.status().unwrap().snapshot_index, idx);
+            let scores = db.export_scores_for_trace(&tid_eu).unwrap();
+            assert!(
+                scores.iter().any(|s| s.score_id == score_id),
+                "streamed={streamed}: score {score_id} must be readable after pending install"
+            );
+        }
+        drop(group);
+        drop(db);
+
+        // 7. Empty database, region set, `geo_default_deny_unregistered` on, no policy:
+        //    both legacy and streamed formats must install a span with its score cleanly while
+        //    continuing to refuse new unregistered writes afterwards.
+        for (streamed, idx, suffix) in [
+            (false, 15u64, "empty_legacy"),
+            (true, 16u64, "empty_streamed"),
+        ] {
+            let empty_db = Arc::new(open_geo_db(&dir.join(format!("db_{suffix}"))));
+            let empty_group = ShardRaftGroup::open(ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join(format!("raft_{suffix}")),
+                Arc::clone(&empty_db),
+            ))
+            .expect("open empty shard group");
+            let score_id = format!("sc_{suffix}");
+            let score_json = mk_score(&score_id).to_json().to_canonical_string();
+            let resp = install_snap(&empty_group, streamed, idx, &span_json, &score_json)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "streamed={streamed}: empty default-deny DB with no policy must install span + score snapshot: {e:?}"
+                    )
+                });
+            assert!(resp.success, "streamed={streamed}: expected success");
+            assert_eq!(empty_group.status().unwrap().snapshot_index, idx);
+            assert!(!empty_db.is_multi_raft_apply_halted());
+            let installed_spans = empty_db.get_trace_spans(&tid_eu).unwrap();
+            assert_eq!(
+                installed_spans.len(),
+                1,
+                "streamed={streamed}: span must be installed on empty default-deny DB"
+            );
+            assert_eq!(installed_spans[0].span_id, eu_span.span_id);
+            let installed_scores = empty_db.export_scores_for_trace(&tid_eu).unwrap();
+            assert!(
+                installed_scores.iter().any(|s| s.score_id == score_id),
+                "streamed={streamed}: score must be installed on empty default-deny DB"
+            );
+            // New writes and rebalance imports (`StoredRow` outside snapshot install) are still refused.
+            let write_err = empty_db
+                .ingest_spans_lww(vec![eu_span.clone()])
+                .expect_err("new write for unregistered tenant must remain refused");
+            assert!(
+                matches!(write_err, DbError::PermissionDenied(ref m) if m.contains("geo_residency_violation")),
+                "streamed={streamed}: expected geo_residency_violation on new write, got: {write_err:?}"
+            );
+            let rebal_err = empty_db
+                .import_rebalanced_spans(vec![eu_span.clone()])
+                .expect_err("rebalance import for unregistered tenant must remain refused");
+            assert!(
+                matches!(rebal_err, DbError::PermissionDenied(ref m) if m.contains("geo_residency_violation")),
+                "streamed={streamed}: expected geo_residency_violation on rebalance import, got: {rebal_err:?}"
+            );
+            drop(empty_group);
+            drop(empty_db);
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 

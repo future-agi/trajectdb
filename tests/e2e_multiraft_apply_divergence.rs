@@ -3812,3 +3812,540 @@ fn test_delete_user_unattributed_media_bytes_level2_vs_level3() {
     run_cluster_at_level(2);
     run_cluster_at_level(3);
 }
+
+fn exec_geo_sql(db: &TrajectDb, sql: &str) {
+    let mut headers = HashMap::new();
+    headers.insert("content-type".into(), "application/json".into());
+    let mut payload = BTreeMap::new();
+    payload.insert("query".into(), JsonValue::String(sql.into()));
+    let body = JsonValue::Object(payload).to_canonical_string();
+    let resp = trajectdb::server::routes::handle_request(
+        db,
+        &trajectdb::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers,
+            body: body.into_bytes(),
+        },
+    );
+    let resp_body = String::from_utf8_lossy(&resp.body);
+    assert_eq!(
+        resp.status, 200,
+        "geo SQL `{sql}` failed with HTTP {}: {resp_body}",
+        resp.status
+    );
+}
+
+fn spawn_three_node_geo_shard_with_router(
+    tag: &str,
+    region_id: &str,
+) -> (
+    PathBuf,
+    Vec<Arc<MultiRaftClusterNode>>,
+    Vec<Arc<TrajectDb>>,
+    ShardLeaderRouter,
+) {
+    let dir = make_temp_dir(tag);
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn geo node"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(
+                DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())))
+                    .with_region_id(region_id),
+            )
+            .expect("open geo db"),
+        );
+        node.add_shard(0, peers, db.clone(), None)
+            .expect("add geo shard 0");
+        dbs.push(db);
+    }
+
+    let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let tracker = Arc::new(ShardLeaderTracker::new());
+    let endpoints: Vec<ShardReplicaEndpoint> = nodes
+        .iter()
+        .map(|n| ShardReplicaEndpoint {
+            node_id: n.node_id(),
+            shard_id: 0,
+            http_addr: String::new(),
+            raft_addr: n.addr().to_string(),
+        })
+        .collect();
+    tracker.register_shard(0, endpoints);
+    let transport = Arc::new(MultiRaftTransport::new(None, "localhost"));
+    let router = ShardLeaderRouter::new(tracker, transport);
+    let _ = router.discover_leader(0);
+
+    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let statuses: Vec<ShardGroupStatus> = nodes
+            .iter()
+            .map(|n| n.shard_status(0).expect("status"))
+            .collect();
+        let leader_commit = statuses
+            .iter()
+            .find(|s| s.role == RaftRole::Leader)
+            .map(|s| s.commit_index);
+        if let Some(lc) = leader_commit
+            && lc > 0
+            && statuses
+                .iter()
+                .all(|s| s.apply_level == APPLY_LEVEL_MAX && s.last_applied >= lc)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "timed out waiting for geo shard 0 replicas to adopt apply level {APPLY_LEVEL_MAX}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = router.discover_leader(0);
+    (dir, nodes, dbs, router)
+}
+
+fn make_geo_span(id_num: u64, name: &str, tenant_id: Option<&str>) -> trajectdb::model::span::Span {
+    let mut attrs = BTreeMap::new();
+    if let Some(tid) = tenant_id {
+        attrs.insert("tenant_id".into(), JsonValue::String(tid.into()));
+    }
+    trajectdb::model::span::Span {
+        trace_id: trajectdb::model::ids::TraceId::from_hex(&format!("{id_num:032x}")).unwrap(),
+        span_id: trajectdb::model::ids::SpanId::from_hex(&format!("{id_num:016x}")).unwrap(),
+        name: name.into(),
+        start_ns: 1_000 + id_num,
+        end_ns: 2_000 + id_num,
+        attributes: attrs,
+        ..trajectdb::model::span::Span::default()
+    }
+}
+
+fn compact_and_catchup_partitioned_follower(
+    nodes: &[Arc<MultiRaftClusterNode>],
+    f2_idx: usize,
+    target_applied: u64,
+    timeout: Duration,
+    desc: &str,
+) {
+    let active_indices: Vec<usize> = (0..nodes.len()).filter(|&i| i != f2_idx).collect();
+    let apply_deadline = Instant::now() + Duration::from_secs(15);
+    while !active_indices.iter().all(|&i| {
+        nodes[i]
+            .shard_status(0)
+            .is_ok_and(|st| st.last_applied >= target_applied)
+    }) {
+        assert!(
+            Instant::now() < apply_deadline,
+            "{desc}: active replicas did not reach applied_index {target_applied}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut snap_idx = u64::MAX;
+    for &i in &active_indices {
+        let sidx = nodes[i]
+            .force_compact_snapshot(0)
+            .expect("compact active replica snapshot");
+        snap_idx = snap_idx.min(sidx);
+    }
+    assert!(
+        snap_idx >= target_applied,
+        "{desc}: compacted snapshot index {snap_idx} < target {target_applied}"
+    );
+
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        nodes,
+        &active_indices,
+        0,
+        &nodes[f2_idx],
+        Duration::from_secs(10),
+    );
+    nodes[f2_idx].set_partitioned(false);
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        nodes,
+        &active_indices,
+        0,
+        &nodes[f2_idx],
+        snap_idx,
+        target_applied,
+        timeout,
+        desc,
+    );
+}
+
+fn assert_forbidden_span_refused(db: &TrajectDb, span: trajectdb::model::span::Span, ctx: &str) {
+    let err_append = db
+        .ingest_spans(vec![span.clone()])
+        .expect_err("new forbidden append span must still be refused");
+    assert!(
+        matches!(err_append, DbError::PermissionDenied(ref m) if m.contains("geo_residency_violation")),
+        "{ctx}: expected geo_residency_violation on ingest_spans, got: {err_append:?}"
+    );
+    let err_lww = db
+        .ingest_spans_lww(vec![span.clone()])
+        .expect_err("new forbidden LWW span must still be refused");
+    assert!(
+        matches!(err_lww, DbError::PermissionDenied(ref m) if m.contains("geo_residency_violation")),
+        "{ctx}: expected geo_residency_violation on ingest_spans_lww, got: {err_lww:?}"
+    );
+    let err_rebal = db
+        .import_rebalanced_spans(vec![span])
+        .expect_err("rebalance import of forbidden span must still be refused");
+    assert!(
+        matches!(err_rebal, DbError::PermissionDenied(ref m) if m.contains("geo_residency_violation")),
+        "{ctx}: expected geo_residency_violation on import_rebalanced_spans, got: {err_rebal:?}"
+    );
+}
+
+const GEO_POLICY_ACME_US: &str =
+    "SET GEO RESIDENCY POLICY 'acme' REGION 'us-east-1' ALLOWED 'us-east-1' MODE STRICT";
+const GEO_POLICY_ACME_EU: &str =
+    "SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1' ALLOWED 'eu-west-1' MODE STRICT";
+const GEO_POLICY_DROP_ACME: &str = "DROP GEO RESIDENCY POLICY 'acme'";
+
+#[test]
+fn test_geo_residency_snapshot_install_case1_untenanted_then_policy() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_geo_shard_with_router("geo_snap_case1", "us-east-1");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+
+    let s_untenanted = make_geo_span(0x101, "case1_untenanted", None);
+    let r1 = router
+        .propose_span_batch_quorum(0, vec![s_untenanted.clone()], Duration::from_secs(5))
+        .expect("case 1 seed untenanted span");
+    wait_all_replicas_applied(&nodes, r1.index, Duration::from_secs(5));
+
+    for db in &dbs {
+        exec_geo_sql(db, GEO_POLICY_ACME_US);
+    }
+
+    nodes[f2_idx].set_partitioned(true);
+    let s_after = make_geo_span(0x102, "case1_acme_after", Some("acme"));
+    let r2 = router
+        .propose_span_batch_quorum(0, vec![s_after.clone()], Duration::from_secs(5))
+        .expect("case 1 post-policy acme span");
+
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        r2.index,
+        Duration::from_secs(15),
+        "case 1 follower snapshot catchup",
+    );
+
+    assert!(!dbs[f2_idx].is_multi_raft_apply_halted(), "case 1: follower halted");
+    assert!(
+        nodes[f2_idx].shard_status(0).unwrap().last_apply_error.is_none(),
+        "case 1: unexpected follower apply error"
+    );
+    assert_eq!(query_count(&dbs[f2_idx], "spans"), 2, "case 1: follower span count");
+    assert_eq!(
+        dbs[f2_idx].get_trace_spans(&s_untenanted.trace_id).unwrap().len(),
+        1,
+        "case 1: follower missing untenanted span"
+    );
+    assert_eq!(
+        dbs[f2_idx].get_trace_spans(&s_after.trace_id).unwrap().len(),
+        1,
+        "case 1: follower missing post-policy span"
+    );
+
+    // After case 1, a new forbidden (untenanted) span is still refused on the follower.
+    assert_forbidden_span_refused(
+        &dbs[f2_idx],
+        make_geo_span(0x103, "case1_forbidden_new", None),
+        "case 1 post-install",
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(dbs);
+    drop(nodes);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_geo_residency_snapshot_install_case2_tenant_then_policy_moved() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_geo_shard_with_router("geo_snap_case2", "us-east-1");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+
+    for db in &dbs {
+        exec_geo_sql(db, GEO_POLICY_ACME_US);
+    }
+    let s_acme = make_geo_span(0x201, "case2_acme_old", Some("acme"));
+    let r1 = router
+        .propose_span_batch_quorum(0, vec![s_acme.clone()], Duration::from_secs(5))
+        .expect("case 2 seed acme span");
+    wait_all_replicas_applied(&nodes, r1.index, Duration::from_secs(5));
+
+    for db in &dbs {
+        exec_geo_sql(db, GEO_POLICY_ACME_EU);
+    }
+
+    nodes[f2_idx].set_partitioned(true);
+    let s_other = make_geo_span(0x202, "case2_other_us", Some("other_us"));
+    let r2 = router
+        .propose_span_batch_quorum(0, vec![s_other.clone()], Duration::from_secs(5))
+        .expect("case 2 allowed span after policy move");
+
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        r2.index,
+        Duration::from_secs(15),
+        "case 2 follower snapshot catchup",
+    );
+
+    assert!(!dbs[f2_idx].is_multi_raft_apply_halted(), "case 2: follower halted");
+    assert!(
+        nodes[f2_idx].shard_status(0).unwrap().last_apply_error.is_none(),
+        "case 2: unexpected follower apply error"
+    );
+    assert_eq!(query_count(&dbs[f2_idx], "spans"), 2, "case 2: follower span count");
+    assert_eq!(
+        dbs[f2_idx].get_trace_spans(&s_acme.trace_id).unwrap().len(),
+        1,
+        "case 2: follower missing pre-move acme span"
+    );
+    assert_eq!(
+        dbs[f2_idx].get_trace_spans(&s_other.trace_id).unwrap().len(),
+        1,
+        "case 2: follower missing post-move span"
+    );
+
+    // After case 2, a new forbidden (acme) span is still refused on the follower.
+    assert_forbidden_span_refused(
+        &dbs[f2_idx],
+        make_geo_span(0x203, "case2_forbidden_acme_new", Some("acme")),
+        "case 2 post-install",
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(dbs);
+    drop(nodes);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_geo_residency_snapshot_install_case3_policy_dropped_then_untenanted() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_geo_shard_with_router("geo_snap_case3", "us-east-1");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+
+    for db in &dbs {
+        exec_geo_sql(db, GEO_POLICY_ACME_US);
+        exec_geo_sql(db, GEO_POLICY_DROP_ACME);
+    }
+    let s1 = make_geo_span(0x301, "case3_untenanted_1", None);
+    let r1 = router
+        .propose_span_batch_quorum(0, vec![s1.clone()], Duration::from_secs(5))
+        .expect("case 3 seed untenanted span");
+    wait_all_replicas_applied(&nodes, r1.index, Duration::from_secs(5));
+
+    nodes[f2_idx].set_partitioned(true);
+    let s2 = make_geo_span(0x302, "case3_untenanted_2", None);
+    let r2 = router
+        .propose_span_batch_quorum(0, vec![s2.clone()], Duration::from_secs(5))
+        .expect("case 3 second untenanted span");
+
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        r2.index,
+        Duration::from_secs(15),
+        "case 3 follower snapshot catchup",
+    );
+
+    assert!(!dbs[f2_idx].is_multi_raft_apply_halted(), "case 3: follower halted");
+    assert!(
+        nodes[f2_idx].shard_status(0).unwrap().last_apply_error.is_none(),
+        "case 3: unexpected follower apply error"
+    );
+    assert_eq!(query_count(&dbs[f2_idx], "spans"), 2, "case 3: follower span count");
+    assert_eq!(dbs[f2_idx].get_trace_spans(&s1.trace_id).unwrap().len(), 1);
+    assert_eq!(dbs[f2_idx].get_trace_spans(&s2.trace_id).unwrap().len(), 1);
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(dbs);
+    drop(nodes);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_geo_residency_snapshot_install_empty_follower_with_policy() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_geo_shard_with_router("geo_snap_empty_follower", "us-east-1");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+
+    // Partition f2 before any span is written so f2 has zero local rows.
+    nodes[f2_idx].set_partitioned(true);
+    assert_eq!(query_count(&dbs[f2_idx], "spans"), 0);
+
+    let s_untenanted = make_geo_span(0x401, "empty_follower_untenanted", None);
+    let r1 = router
+        .propose_span_batch_quorum(0, vec![s_untenanted.clone()], Duration::from_secs(5))
+        .expect("empty follower seed untenanted span on quorum");
+    let active_indices: Vec<usize> = (0..3).filter(|&i| i != f2_idx).collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !active_indices.iter().all(|&i| {
+        nodes[i]
+            .shard_status(0)
+            .is_ok_and(|st| st.last_applied >= r1.index)
+    }) {
+        assert!(Instant::now() < deadline, "active replicas did not apply r1");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Apply policy P on all three nodes while f2 still holds zero rows.
+    for db in &dbs {
+        exec_geo_sql(db, GEO_POLICY_ACME_US);
+    }
+    assert_eq!(query_count(&dbs[f2_idx], "spans"), 0);
+
+    let s_acme = make_geo_span(0x402, "empty_follower_acme", Some("acme"));
+    let r2 = router
+        .propose_span_batch_quorum(0, vec![s_acme.clone()], Duration::from_secs(5))
+        .expect("empty follower acme span");
+
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        r2.index,
+        Duration::from_secs(15),
+        "empty follower with policy snapshot catchup",
+    );
+
+    assert!(
+        !dbs[f2_idx].is_multi_raft_apply_halted(),
+        "empty follower with policy must not halt"
+    );
+    assert!(
+        nodes[f2_idx].shard_status(0).unwrap().last_apply_error.is_none(),
+        "empty follower with policy: unexpected apply error"
+    );
+    assert_eq!(query_count(&dbs[f2_idx], "spans"), 2);
+    assert_eq!(dbs[f2_idx].get_trace_spans(&s_untenanted.trace_id).unwrap().len(), 1);
+    assert_eq!(dbs[f2_idx].get_trace_spans(&s_acme.trace_id).unwrap().len(), 1);
+
+    assert_forbidden_span_refused(
+        &dbs[f2_idx],
+        make_geo_span(0x403, "empty_follower_forbidden_new", None),
+        "empty follower post-install",
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(dbs);
+    drop(nodes);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_geo_residency_snapshot_install_bulk_over_4096_spans() {
+    const BULK_EXTRA_SPANS: usize = 4_104;
+    const BATCH_SIZE: usize = 456;
+
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_geo_shard_with_router("geo_snap_bulk_4096", "us-east-1");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+
+    // Seed an untenanted span before setting policy P so the bulk snapshot carries a stored
+    // pre-policy row alongside > 4,096 allowed spans (triggering `bulk_span_replay`).
+    let s_untenanted = make_geo_span(0x50_0000, "bulk_untenanted_seed", None);
+    let r_seed = router
+        .propose_span_batch_quorum(0, vec![s_untenanted.clone()], Duration::from_secs(5))
+        .expect("seed untenanted span");
+    wait_all_replicas_applied(&nodes, r_seed.index, Duration::from_secs(5));
+
+    for db in &dbs {
+        exec_geo_sql(db, GEO_POLICY_ACME_US);
+    }
+
+    nodes[f2_idx].set_partitioned(true);
+
+    let mut last_idx = r_seed.index;
+    let mut written = 0usize;
+    while written < BULK_EXTRA_SPANS {
+        let take = (BULK_EXTRA_SPANS - written).min(BATCH_SIZE);
+        let batch: Vec<_> = (0..take)
+            .map(|offset| {
+                let id_num = 0x50_0001 + (written + offset) as u64;
+                make_geo_span(id_num, "bulk_acme_span", Some("acme"))
+            })
+            .collect();
+        let receipt = router
+            .propose_span_batch_quorum(0, batch, Duration::from_secs(10))
+            .expect("propose bulk acme batch");
+        last_idx = receipt.index;
+        written += take;
+    }
+
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        last_idx,
+        Duration::from_secs(30),
+        "bulk (>4096 spans) follower snapshot catchup",
+    );
+
+    let expected_total = (1 + BULK_EXTRA_SPANS) as u64;
+    assert!(
+        !dbs[f2_idx].is_multi_raft_apply_halted(),
+        "bulk snapshot follower must not halt"
+    );
+    assert!(
+        nodes[f2_idx].shard_status(0).unwrap().last_apply_error.is_none(),
+        "bulk snapshot follower: unexpected apply error"
+    );
+    assert_eq!(
+        query_count(&dbs[leader_idx], "spans"),
+        expected_total,
+        "leader span count mismatch"
+    );
+    assert_eq!(
+        query_count(&dbs[f2_idx], "spans"),
+        expected_total,
+        "follower span count mismatch after >4096-span snapshot install"
+    );
+    assert_eq!(
+        dbs[f2_idx].get_trace_spans(&s_untenanted.trace_id).unwrap().len(),
+        1,
+        "follower missing pre-policy untenanted span"
+    );
+
+    assert_forbidden_span_refused(
+        &dbs[f2_idx],
+        make_geo_span(0x5f_ffff, "bulk_forbidden_new", None),
+        "bulk snapshot post-install",
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(dbs);
+    drop(nodes);
+    let _ = std::fs::remove_dir_all(&dir);
+}

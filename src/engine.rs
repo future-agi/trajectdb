@@ -19169,7 +19169,8 @@ impl TrajectDb {
             return Ok(0);
         }
         // Fail-closed cross-region geo-residency enforcement BEFORE WAL / LSM mutation!
-        if self.geo_residency_enforcement_active() {
+        // Snapshot installs copy already-stored shard scores rather than admitting new writes.
+        if !in_snapshot_install() && self.geo_residency_enforcement_active() {
             let oidc_col = self.configured_oidc_tenant_col();
             let mut tenants: Vec<String> = Vec::with_capacity(items.len());
             for (sc, _) in &items {
@@ -41664,8 +41665,11 @@ impl TrajectDb {
         self.refuse_span_write_without_master_key()?;
         // v1.11.0 Fail-Closed Cross-Region Geo-Residency Enforcement BEFORE PII redaction
         // or any LWW mutation, matching `ingest_spans_internal` so geo-residency inspects raw
-        // tenant values before redaction.
-        self.enforce_geo_residency_for_spans_with_wan_tenants(&spans, wan_tenants)?;
+        // tenant values before redaction. Snapshot installs copy already-stored shard rows
+        // rather than admitting new writes, so they skip this write gate.
+        if !in_snapshot_install() {
+            self.enforce_geo_residency_for_spans_with_wan_tenants(&spans, wan_tenants)?;
+        }
         if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
             for sp in &mut spans {
                 sp.canonicalize_non_finite_floats();
@@ -66130,7 +66134,7 @@ impl TrajectDb {
             .filter(|s| !s.is_empty())
     }
 
-    fn lookup_cached_trace_tenant(&self, trace_id: &TraceId) -> Option<String> {
+    pub(crate) fn lookup_cached_trace_tenant(&self, trace_id: &TraceId) -> Option<String> {
         self.lookup_cached_trace_tenant_with_db(None, trace_id)
     }
 
