@@ -1881,6 +1881,22 @@ fn is_trackable(span: &Span) -> bool {
     span.trace_id != TraceId::ZERO || span.span_id != SpanId::ZERO
 }
 
+fn delete_mark_targets_all_views(span: &Span) -> bool {
+    const TENANT_FIELDS: [&str; 4] = ["project_id", "tenant_id", "org_id", "workspace_id"];
+    let Some(scope) = span.rls_tenant_scope() else {
+        return false;
+    };
+    if !scope.contains('=') {
+        return false;
+    }
+    !scope.split(';').any(|part| {
+        let Some((name, value)) = part.split_once('=') else {
+            return false;
+        };
+        TENANT_FIELDS.contains(&name) && !value.is_empty()
+    })
+}
+
 fn encode_rollup_lww_key(span: &Span) -> Vec<u8> {
     let k = span.lww_key();
     let raw_sid = k.raw_span_id.as_deref().unwrap_or("");
@@ -4269,6 +4285,87 @@ impl IncrementalRollupEngine {
             self.note_spill_request(view.ingest_slice_with_budget(&span_refs, kr.as_ref(), self.budget_mode())?);
         }
         Ok(spans.len())
+    }
+
+    /// Feed LWW delete-mark spans into matching rollup views through
+    /// [`CompiledRollupView::ingest_slice_with_budget`], which retracts prior contributions and
+    /// records a delete tombstone even for spans the view has not seen yet.
+    ///
+    /// Targets global views (`tenant_id == ""`) and views matching each span's
+    /// [`Span::routing_tenant`]. When a span carries a `=` scope that names no `project_id`,
+    /// `tenant_id`, `org_id`, or `workspace_id`, every registered rollup view receives it.
+    pub fn ingest_delete_marks(&self, spans: &[Span]) -> Result<usize> {
+        if spans.is_empty() {
+            return Ok(0);
+        }
+        let mut all_views_spans: Vec<&Span> = Vec::new();
+        let mut by_tenant_spans: HashMap<String, Vec<&Span>> = HashMap::new();
+        for sp in spans {
+            if delete_mark_targets_all_views(sp) {
+                all_views_spans.push(sp);
+            } else {
+                let tenant = sp.routing_tenant();
+                if !tenant.is_empty() {
+                    by_tenant_spans
+                        .entry(tenant.into_owned())
+                        .or_default()
+                        .push(sp);
+                }
+            }
+        }
+        let matched: Vec<(Arc<CompiledRollupView>, Vec<&Span>)> = {
+            let reg = self
+                .registry
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if reg.views.is_empty() {
+                return Ok(0);
+            }
+            let mut out = Vec::new();
+            if let Some(globals) = reg.by_tenant.get("")
+                && !globals.is_empty()
+            {
+                let all_refs: Vec<&Span> = spans.iter().collect();
+                for v in globals {
+                    out.push((Arc::clone(v), all_refs.clone()));
+                }
+            }
+            if !all_views_spans.is_empty() {
+                for (tenant, views) in &reg.by_tenant {
+                    if tenant.is_empty() || views.is_empty() {
+                        continue;
+                    }
+                    let mut sp_list = all_views_spans.clone();
+                    if let Some(tenant_spans) = by_tenant_spans.get(tenant) {
+                        sp_list.extend(tenant_spans.iter().copied());
+                    }
+                    for v in views {
+                        out.push((Arc::clone(v), sp_list.clone()));
+                    }
+                }
+            } else {
+                for (tenant, sp_list) in by_tenant_spans {
+                    if let Some(views) = reg.by_tenant.get(&tenant) {
+                        for v in views {
+                            out.push((Arc::clone(v), sp_list.clone()));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let mut applied = 0usize;
+        let kr = self.record_key_ring();
+        let budget_mode = self.budget_mode();
+        for (view, sp_list) in matched {
+            applied += sp_list.len();
+            self.note_spill_request(view.ingest_slice_with_budget(
+                &sp_list,
+                kr.as_ref(),
+                budget_mode,
+            )?);
+        }
+        Ok(applied)
     }
 
     fn resolve_view_for_tenant(
@@ -8465,5 +8562,101 @@ mod rollup_quota_and_budget_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ingest_delete_marks_routes_global_tenant_and_opaque_rls_scopes() {
+        let eng = IncrementalRollupEngine::new();
+        for tenant in ["", "acme", "beta"] {
+            eng.create_view(RollupViewDef {
+                name: "v_del".into(),
+                tenant_id: tenant.into(),
+                time_bucket_ns: 60_000_000_000,
+                group_by_fields: vec!["model".into()],
+                where_filters: Vec::new(),
+                metrics: vec![RollupMetricSpec::Count {
+                    alias: "count".into(),
+                }],
+                max_groups_per_view: 1_000,
+                created_ns: 1,
+            })
+            .unwrap();
+        }
+
+        let mk_del = |scope: &str, raw_sid: Option<&str>, ver: u64| {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                ..Span::default()
+            };
+            if let Some(raw) = raw_sid {
+                sp.attributes.insert(
+                    crate::model::ids::ATTR_RAW_SPAN_ID.into(),
+                    JsonValue::String(raw.into()),
+                );
+            }
+            if scope.contains('=') {
+                sp.stamp_rls_tenant_scope(scope);
+            } else if !scope.is_empty() {
+                sp.attributes
+                    .insert("project_id".into(), JsonValue::String(scope.into()));
+            }
+            let ver_val = match i64::try_from(ver) {
+                Ok(v) => JsonValue::Int(v),
+                Err(_) => JsonValue::String(ver.to_string()),
+            };
+            sp.attributes.insert("_version".into(), ver_val);
+            sp.attributes
+                .insert("is_deleted".into(), JsonValue::Bool(true));
+            sp
+        };
+
+        let del_global = mk_del("", None, 2);
+        let del_proj = mk_del("acme", Some("raw-acme-1"), 4);
+        let del_rls_org = mk_del("org_id=acme;user_id=u1", None, 6);
+        let del_rls_user = mk_del("user_id=u1", Some("raw-user-1"), u64::MAX);
+
+        let batch = vec![
+            del_global.clone(),
+            del_proj.clone(),
+            del_rls_org.clone(),
+            del_rls_user.clone(),
+        ];
+        eng.ingest_delete_marks(&batch).unwrap();
+
+        let has_del_record = |tenant: &str, sp: &Span| -> Option<u64> {
+            let v = eng
+                .registry
+                .read()
+                .unwrap()
+                .views
+                .get(&(tenant.into(), "v_del".into()))
+                .cloned()
+                .unwrap();
+            let st = v.state.read().unwrap();
+            let lk = encode_rollup_lww_key(sp);
+            st.seen
+                .get(&lk)
+                .filter(|r| r.is_deleted)
+                .map(|r| r.version)
+        };
+
+        // Global view receives every delete mark.
+        assert_eq!(has_del_record("", &del_global), Some(2));
+        assert_eq!(has_del_record("", &del_proj), Some(4));
+        assert_eq!(has_del_record("", &del_rls_org), Some(6));
+        assert_eq!(has_del_record("", &del_rls_user), Some(u64::MAX));
+
+        // Tenant 'acme' receives its project/org marks plus the user-only RLS mark, not global.
+        assert_eq!(has_del_record("acme", &del_global), None);
+        assert_eq!(has_del_record("acme", &del_proj), Some(4));
+        assert_eq!(has_del_record("acme", &del_rls_org), Some(6));
+        assert_eq!(has_del_record("acme", &del_rls_user), Some(u64::MAX));
+
+        // Tenant 'beta' receives only the opaque user-only RLS mark.
+        assert_eq!(has_del_record("beta", &del_global), None);
+        assert_eq!(has_del_record("beta", &del_proj), None);
+        assert_eq!(has_del_record("beta", &del_rls_org), None);
+        assert_eq!(has_del_record("beta", &del_rls_user), Some(u64::MAX));
     }
 }

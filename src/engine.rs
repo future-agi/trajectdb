@@ -62986,6 +62986,36 @@ fn wal_dir_bytes(wal_dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+fn delete_span_from_lww_mark(key: &SpanLwwKey, version: u64) -> Span {
+    let mut span = Span {
+        trace_id: key.trace_id,
+        span_id: key.span_id,
+        ..Span::default()
+    };
+    if let Some(raw_sid) = key.raw_span_id.as_deref().filter(|s| !s.is_empty()) {
+        span.attributes.insert(
+            crate::model::ids::ATTR_RAW_SPAN_ID.to_string(),
+            JsonValue::String(raw_sid.to_string()),
+        );
+    }
+    if key.tenant_scope.contains('=') {
+        span.stamp_rls_tenant_scope(&key.tenant_scope);
+    } else if !key.tenant_scope.is_empty() {
+        span.attributes.insert(
+            "project_id".to_string(),
+            JsonValue::String(key.tenant_scope.clone()),
+        );
+    }
+    let ver_val = match i64::try_from(version) {
+        Ok(v) => JsonValue::Int(v),
+        Err(_) => JsonValue::String(version.to_string()),
+    };
+    span.attributes.insert("_version".to_string(), ver_val);
+    span.attributes
+        .insert("is_deleted".to_string(), JsonValue::Bool(true));
+    span
+}
+
 /// Bound on the write-ahead log bytes kept only because rollup totals are not saved:
 /// `TRAJECTDB_ROLLUP_WAL_RETENTION_MAX_BYTES` when set to a positive integer, else
 /// [`DEFAULT_ROLLUP_WAL_RETENTION_MAX_BYTES`].
@@ -64023,6 +64053,81 @@ impl TrajectDb {
             return self.rollup_engine.ingest_batch_global(&tagged);
         }
         Ok(0)
+    }
+
+    pub(crate) fn has_rollup_views(&self) -> bool {
+        self.has_rollup_views.load(Ordering::Acquire)
+    }
+
+    /// Feed durable LWW delete marks carried by a snapshot into incremental rollup views before
+    /// snapshot rows are imported, retracting existing contributions and recording delete versions
+    /// so older versions are not counted.
+    pub(crate) fn apply_snapshot_lww_tombstones_to_rollups<I>(&self, marks: I) -> Result<()>
+    where
+        I: IntoIterator<Item = Result<(SpanLwwKey, u64)>>,
+    {
+        const BATCH_SIZE: usize = 1_024;
+        const CHECKPOINT_EVERY: usize = 65_536;
+
+        if !self.has_rollup_views.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut iter = marks.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(());
+        }
+
+        let guard = self.rollup_ingest_guard()?;
+        let mut batch: Vec<Span> = Vec::with_capacity(BATCH_SIZE);
+        let mut marks_since_save = 0usize;
+
+        let save_checkpoint = || -> Result<()> {
+            match self.save_rollup_checkpoint_locked(&guard, false, None) {
+                Ok(()) => Ok(()),
+                Err(e @ DbError::PayloadTooLarge(_)) => {
+                    self.rollup_batches_since_checkpoint
+                        .store(1, Ordering::Release);
+                    eprintln!(
+                        "[trajectdb] rollup checkpoint skipped (committed spans unaffected): {e}"
+                    );
+                    Ok(())
+                }
+                Err(e) => {
+                    self.rollup_batches_since_checkpoint
+                        .fetch_max(1, Ordering::AcqRel);
+                    Err(e)
+                }
+            }
+        };
+
+        for entry in iter {
+            let (key, version) = entry?;
+            batch.push(delete_span_from_lww_mark(&key, version));
+            marks_since_save += 1;
+            if batch.len() >= BATCH_SIZE {
+                let _ = self.rollup_engine.ingest_delete_marks(&batch)?;
+                self.bump_data_generation();
+                batch.clear();
+            }
+            if marks_since_save >= CHECKPOINT_EVERY {
+                if !batch.is_empty() {
+                    let _ = self.rollup_engine.ingest_delete_marks(&batch)?;
+                    self.bump_data_generation();
+                    batch.clear();
+                }
+                save_checkpoint()?;
+                marks_since_save = 0;
+            }
+        }
+        if !batch.is_empty() {
+            let _ = self.rollup_engine.ingest_delete_marks(&batch)?;
+            self.bump_data_generation();
+            batch.clear();
+        }
+        if marks_since_save > 0 {
+            save_checkpoint()?;
+        }
+        Ok(())
     }
 
     /// Register a new O(1) incremental rollup materialized view, fill it from stored spans and

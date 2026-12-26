@@ -11623,6 +11623,11 @@ impl ShardRaftGroup {
                         // data chunks under level-1 scope so stale fences never reject live rows.
                         self.db
                             .clear_legacy_lww_tombstones_for_traces(&pre_tomb_traces)?;
+                        self.apply_stream_snapshot_lww_tombstones_to_rollups(
+                            &staging_dir,
+                            snap_applied_idx,
+                            &session.tombstone_chunks,
+                        )?;
                     }
 
                     // Pre-persist incoming trace IDs from this snapshot BEFORE writing spans or
@@ -11731,6 +11736,15 @@ impl ShardRaftGroup {
                                 rt.owned_traces = pre_owned;
                             }
                         }
+                    }
+                    if session.apply_level
+                        >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES
+                    {
+                        self.apply_stream_snapshot_lww_tombstones_to_rollups(
+                            &staging_dir,
+                            snap_applied_idx,
+                            &session.tombstone_chunks,
+                        )?;
                     }
                     for (i, &seq) in session.data_chunks.iter().enumerate() {
                         let (part, _) =
@@ -12175,6 +12189,41 @@ impl ShardRaftGroup {
         Ok(())
     }
 
+    /// Feed staged level-2+ LWW delete marks into incremental rollup views before snapshot rows
+    /// are imported, streaming one chunk at a time.
+    fn apply_stream_snapshot_lww_tombstones_to_rollups(
+        &self,
+        staging_dir: &Path,
+        snap_applied_idx: u64,
+        tombstone_chunks: &[usize],
+    ) -> Result<()> {
+        if tombstone_chunks.is_empty() || !self.db.has_rollup_views() {
+            return Ok(());
+        }
+        let mut pending: std::vec::IntoIter<(SpanLwwKey, u64)> = Vec::new().into_iter();
+        let mut chunk_idx = 0usize;
+        self.db
+            .apply_snapshot_lww_tombstones_to_rollups(std::iter::from_fn(|| {
+                loop {
+                    if let Some(item) = pending.next() {
+                        return Some(Ok(item));
+                    }
+                    let &seq = tombstone_chunks.get(chunk_idx)?;
+                    let idx = chunk_idx;
+                    chunk_idx += 1;
+                    if idx > 0 && idx.is_multiple_of(32) {
+                        maybe_trim_snapshot_allocator();
+                    }
+                    match self.read_staged_stream_chunk(staging_dir, snap_applied_idx, seq) {
+                        Ok((part, _)) => {
+                            pending = part.lww_tombstones.into_iter();
+                        }
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+            }))
+    }
+
     /// Install the MV catalog, then the dictionaries, rebuilt from stream parts. Each replaces
     /// the whole local state, as a single-chunk import does, also when it holds nothing.
     fn finish_stream_snapshot_catalog(&self, import: StreamCatalogImport) -> Result<()> {
@@ -12347,6 +12396,9 @@ impl ShardRaftGroup {
         tomb_traces.extend(snap_tombstone_traces.iter().copied());
         if snap_apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
             self.db.clear_legacy_lww_tombstones_for_traces(&tomb_traces)?;
+            self.db.apply_snapshot_lww_tombstones_to_rollups(
+                snap.lww_tombstones.iter().map(|(k, v)| Ok((k.clone(), *v))),
+            )?;
         }
         // Insert spans missing locally PLUS surviving spans from any purged partial-delete trace!
         let to_insert: Vec<Span> = snap
@@ -36541,6 +36593,705 @@ mod tests {
             let sum = rollup.rows[0][2].as_f64().unwrap();
             assert!((sum - 5.0).abs() < 1e-9, "streamed = {streamed}: rollup sum {sum}");
             assert!((base.rows[0][1].as_f64().unwrap() - 5.0).abs() < 1e-9);
+            drop(group);
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
+    struct RollupSaveFaultGuard(PathBuf);
+
+    impl Drop for RollupSaveFaultGuard {
+        fn drop(&mut self) {
+            crate::streaming::incremental_mv::save_faults::clear(&self.0);
+        }
+    }
+
+    fn level2_test_group(dir: &std::path::Path) -> Result<Arc<ShardRaftGroup>> {
+        let level2 = crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES;
+        let group = purge_test_group(dir)?;
+        let adopt = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: MultiRaftCmd::AdoptApplyLevel { level: level2 }
+                .to_log_bytes(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED),
+        };
+        let outcome = group.apply_single_entry(&adopt, false)?;
+        assert!(outcome.apply_error.is_none());
+        assert_eq!(group.apply_level(), level2);
+        Ok(group)
+    }
+
+    fn rollup_tombstone_test_span(
+        trace_id: TraceId,
+        span_id: SpanId,
+        model: &str,
+        version: i64,
+        start_ns: u64,
+        duration_ns: u64,
+    ) -> Span {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("_version".into(), JsonValue::Int(version));
+        Span {
+            trace_id,
+            span_id,
+            name: "llm".into(),
+            model: model.into(),
+            start_ns,
+            end_ns: start_ns + duration_ns,
+            attributes: attrs,
+            ..Span::default()
+        }
+    }
+
+    fn install_level2_rollup_snapshot(
+        group: &ShardRaftGroup,
+        streamed: bool,
+        applied_index: u64,
+        spans: Vec<Span>,
+        lww_tombstones: Vec<(SpanLwwKey, u64)>,
+    ) -> Result<InstallSnapshotResp> {
+        let level2 = crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES;
+        if streamed {
+            if !spans.is_empty() && !lww_tombstones.is_empty() {
+                let chunk0 = SnapshotStreamChunk {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 7,
+                    chunk_seq: 0,
+                    total_chunks: 2,
+                    applied_index,
+                    fencing_term: 1,
+                    fencing_leader_id: 2,
+                    spans,
+                    scores: Vec::new(),
+                    custom_tables_chunk_json: None,
+                    custom_tables_json: None,
+                    keyed_tables_json: None,
+                    builtin_schema_extensions_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    active_features: BTreeMap::new(),
+                    catalog_part: None,
+                    lww_tombstones: Vec::new(),
+                };
+                let req0 = InstallSnapshotReq {
+                    term: 1,
+                    leader_id: 2,
+                    last_included_index: applied_index,
+                    last_included_term: 1,
+                    data: chunk0.to_bytes_at_level(Some(level2)),
+                };
+                let r0 = group.handle_install_snapshot_chunk(&req0, 0, 2, false)?;
+                assert!(r0.success, "chunk 0 staging must succeed");
+                let chunk1 = SnapshotStreamChunk {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 7,
+                    chunk_seq: 1,
+                    total_chunks: 2,
+                    applied_index,
+                    fencing_term: 1,
+                    fencing_leader_id: 2,
+                    spans: Vec::new(),
+                    scores: Vec::new(),
+                    custom_tables_chunk_json: None,
+                    custom_tables_json: None,
+                    keyed_tables_json: None,
+                    builtin_schema_extensions_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    active_features: BTreeMap::new(),
+                    catalog_part: None,
+                    lww_tombstones,
+                };
+                let req1 = InstallSnapshotReq {
+                    term: 1,
+                    leader_id: 2,
+                    last_included_index: applied_index,
+                    last_included_term: 1,
+                    data: chunk1.to_bytes_at_level(Some(level2)),
+                };
+                group.handle_install_snapshot_chunk(&req1, 1, 2, true)
+            } else {
+                let chunk = SnapshotStreamChunk {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 7,
+                    chunk_seq: 0,
+                    total_chunks: 1,
+                    applied_index,
+                    fencing_term: 1,
+                    fencing_leader_id: 2,
+                    spans,
+                    scores: Vec::new(),
+                    custom_tables_chunk_json: None,
+                    custom_tables_json: None,
+                    keyed_tables_json: None,
+                    builtin_schema_extensions_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    active_features: BTreeMap::new(),
+                    catalog_part: None,
+                    lww_tombstones,
+                };
+                let req = InstallSnapshotReq {
+                    term: 1,
+                    leader_id: 2,
+                    last_included_index: applied_index,
+                    last_included_term: 1,
+                    data: chunk.to_bytes_at_level(Some(level2)),
+                };
+                group.handle_install_snapshot_chunk(&req, 0, 1, true)
+            }
+        } else {
+            let snap = ShardSnapshotPayload {
+                snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                shard_id: 7,
+                applied_index,
+                fencing_term: 1,
+                fencing_leader_id: 2,
+                spans,
+                scores: Vec::new(),
+                custom_tables_json: None,
+                keyed_tables_json: None,
+                builtin_schema_extensions_json: None,
+                databases_json: None,
+                mv_catalog_json: None,
+                dictionaries_json: None,
+                lww_tombstones,
+            };
+            let req = InstallSnapshotReq {
+                term: 1,
+                leader_id: 2,
+                last_included_index: applied_index,
+                last_included_term: 1,
+                data: snap.to_bytes_at_level(Some(level2)),
+            };
+            group.handle_install_snapshot(&req)
+        }
+    }
+
+    fn assert_rollup_has_no_model_a(
+        db: &TrajectDb,
+        view_name: &str,
+        tenant_id: &str,
+        ctx: &str,
+    ) -> Result<()> {
+        let res = db.query_rollup_view(view_name, tenant_id, None, None)?;
+        let model_col = res
+            .columns
+            .iter()
+            .position(|c| c == "model")
+            .expect("model column in rollup view");
+        let has_a = res
+            .rows
+            .iter()
+            .any(|row| row[model_col].as_str() == Some("a"));
+        assert!(!has_a, "{ctx}: expected model 'a' gone, got {:?}", res.rows);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rollup_tombstone_retracts_existing_local_v1() -> Result<()> {
+        let base_ns = 1_760_000_040_000_001_000u64;
+        for streamed in [false, true] {
+            let dir = temp_dir("snap_rollup_tomb_local_v1");
+            let group = level2_test_group(&dir)?;
+            let db = &group.db;
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT")?;
+            let s_v1 = rollup_tombstone_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "a",
+                1,
+                base_ns,
+                50_000_000,
+            );
+            db.ingest_spans(vec![s_v1.clone()])?;
+            let before = db.query("SELECT model, count FROM rollup('r')")?;
+            assert_eq!(before.rows.len(), 1, "streamed={streamed}");
+            assert_eq!(before.rows[0][1].as_i64(), Some(1), "streamed={streamed}");
+
+            let resp = install_level2_rollup_snapshot(
+                &group,
+                streamed,
+                5,
+                vec![s_v1.clone()],
+                vec![(s_v1.lww_key(), 2)],
+            )?;
+            assert!(resp.success, "streamed={streamed}");
+            assert_rollup_has_no_model_a(db, "r", "", &format!("live streamed={streamed}"))?;
+
+            drop(group);
+            let reopened = TrajectDb::open(DbConfig::new(dir.join("db")))?;
+            assert_rollup_has_no_model_a(
+                &reopened,
+                "r",
+                "",
+                &format!("reopened streamed={streamed}"),
+            )?;
+            drop(reopened);
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rollup_tombstone_blocks_stale_row_on_empty_server() -> Result<()> {
+        let base_ns = 1_760_000_040_000_001_000u64;
+        for streamed in [false, true] {
+            let dir = temp_dir("snap_rollup_tomb_empty");
+            let group = level2_test_group(&dir)?;
+            let db = &group.db;
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT")?;
+            let s_v1 = rollup_tombstone_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "a",
+                1,
+                base_ns,
+                50_000_000,
+            );
+
+            let resp = install_level2_rollup_snapshot(
+                &group,
+                streamed,
+                5,
+                vec![s_v1.clone()],
+                vec![(s_v1.lww_key(), 2)],
+            )?;
+            assert!(resp.success, "streamed={streamed}");
+            assert_rollup_has_no_model_a(db, "r", "", &format!("live streamed={streamed}"))?;
+
+            drop(group);
+            let reopened = TrajectDb::open(DbConfig::new(dir.join("db")))?;
+            assert_rollup_has_no_model_a(
+                &reopened,
+                "r",
+                "",
+                &format!("reopened streamed={streamed}"),
+            )?;
+            drop(reopened);
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rollup_tombstone_only_blocks_later_plain_write() -> Result<()> {
+        let base_ns = 1_760_000_040_000_001_000u64;
+        let level2 = crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES;
+        for streamed in [false, true] {
+            for had_local_before in [false, true] {
+                let dir = temp_dir("snap_rollup_tomb_only");
+                let group = level2_test_group(&dir)?;
+                let db = &group.db;
+                db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT")?;
+                let s_v1 = rollup_tombstone_test_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    "a",
+                    1,
+                    base_ns,
+                    50_000_000,
+                );
+                if had_local_before {
+                    // Apply via Raft so the shard owns the trace and snapshot reconciliation runs
+                    // its trace purge (which rebuilds rollups) before applying delete marks.
+                    let cmd = MultiRaftCmd::from_spans(1, std::slice::from_ref(&s_v1));
+                    let entry = RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: cmd.to_log_bytes(level2),
+                    };
+                    let outcome = group.apply_single_entry(&entry, true)?;
+                    assert!(outcome.apply_error.is_none());
+                    let before = db.query("SELECT model, count FROM rollup('r')")?;
+                    assert_eq!(before.rows.len(), 1);
+                }
+
+                let resp = install_level2_rollup_snapshot(
+                    &group,
+                    streamed,
+                    5,
+                    Vec::new(),
+                    vec![(s_v1.lww_key(), 2)],
+                )?;
+                assert!(
+                    resp.success,
+                    "streamed={streamed} had_local_before={had_local_before}"
+                );
+
+                // Plain append write of the stale v1 span after snapshot install.
+                db.ingest_spans(vec![s_v1.clone()])?;
+                assert_rollup_has_no_model_a(
+                    db,
+                    "r",
+                    "",
+                    &format!("live streamed={streamed} had_local_before={had_local_before}"),
+                )?;
+
+                drop(group);
+                let reopened = TrajectDb::open(DbConfig::new(dir.join("db")))?;
+                assert_rollup_has_no_model_a(
+                    &reopened,
+                    "r",
+                    "",
+                    &format!("reopened streamed={streamed} had_local_before={had_local_before}"),
+                )?;
+                drop(reopened);
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rollup_tombstone_keeps_max_view_readable_on_empty_server() -> Result<()> {
+        let base_ns = 1_760_000_040_000_001_000u64;
+        for streamed in [false, true] {
+            let dir = temp_dir("snap_rollup_tomb_max");
+            let group = level2_test_group(&dir)?;
+            let db = &group.db;
+            db.query("CREATE ROLLUP VIEW r_max BUCKET 60s GROUP BY model METRICS MAX(duration_ms)")?;
+            let s_v1 = rollup_tombstone_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "a",
+                1,
+                base_ns,
+                50_000_000,
+            );
+
+            let resp = install_level2_rollup_snapshot(
+                &group,
+                streamed,
+                5,
+                vec![s_v1.clone()],
+                vec![(s_v1.lww_key(), 2)],
+            )?;
+            assert!(resp.success, "streamed={streamed}");
+            // Must remain readable (not invalidated as stale_non_retractable) and omit model 'a'.
+            assert_rollup_has_no_model_a(db, "r_max", "", &format!("live streamed={streamed}"))?;
+
+            drop(group);
+            let reopened = TrajectDb::open(DbConfig::new(dir.join("db")))?;
+            assert_rollup_has_no_model_a(
+                &reopened,
+                "r_max",
+                "",
+                &format!("reopened streamed={streamed}"),
+            )?;
+            drop(reopened);
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rollup_tombstone_reaches_tenant_view_for_project_and_user_rls_scope() -> Result<()> {
+        let base_ns = 1_760_000_040_000_001_000u64;
+        for streamed in [false, true] {
+            for user_only_rls in [false, true] {
+                let dir = temp_dir("snap_rollup_tomb_tenant");
+                let group = level2_test_group(&dir)?;
+                let db = &group.db;
+                db.query(
+                    "CREATE ROLLUP VIEW r_acme BUCKET 60s GROUP BY model METRICS COUNT TENANT 'acme'",
+                )?;
+                let mut s_v1 = rollup_tombstone_test_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    "a",
+                    1,
+                    base_ns,
+                    50_000_000,
+                );
+                s_v1.attributes
+                    .insert("project_id".into(), JsonValue::String("acme".into()));
+                if user_only_rls {
+                    s_v1.stamp_rls_tenant_scope("user_id=u1");
+                }
+
+                let resp = install_level2_rollup_snapshot(
+                    &group,
+                    streamed,
+                    5,
+                    vec![s_v1.clone()],
+                    vec![(s_v1.lww_key(), 2)],
+                )?;
+                assert!(
+                    resp.success,
+                    "streamed={streamed} user_only_rls={user_only_rls}"
+                );
+                assert_rollup_has_no_model_a(
+                    db,
+                    "r_acme",
+                    "acme",
+                    &format!("live streamed={streamed} user_only_rls={user_only_rls}"),
+                )?;
+
+                drop(group);
+                let reopened = TrajectDb::open(DbConfig::new(dir.join("db")))?;
+                assert_rollup_has_no_model_a(
+                    &reopened,
+                    "r_acme",
+                    "acme",
+                    &format!("reopened streamed={streamed} user_only_rls={user_only_rls}"),
+                )?;
+                drop(reopened);
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rollup_tombstone_save_fault_retries_storage_and_tolerates_payload_too_large()
+    -> Result<()> {
+        let base_ns = 1_760_000_040_000_001_000u64;
+        for streamed in [false, true] {
+            // Part A: storage save error fails the install; retry after clearing succeeds and
+            // keeps model 'a' gone across reopen without flush.
+            let dir = temp_dir("snap_rollup_tomb_fault_storage");
+            let group = level2_test_group(&dir)?;
+            let db = &group.db;
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT")?;
+            let s_v1 = rollup_tombstone_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "a",
+                1,
+                base_ns,
+                50_000_000,
+            );
+            let timv = dir.join("db").join("streaming").join("incremental_mvs.timv");
+            {
+                let _guard = RollupSaveFaultGuard(timv.clone());
+                crate::streaming::incremental_mv::save_faults::set(&timv, false);
+                let err = install_level2_rollup_snapshot(
+                    &group,
+                    streamed,
+                    5,
+                    vec![s_v1.clone()],
+                    vec![(s_v1.lww_key(), 2)],
+                )
+                .expect_err("storage save fault must fail snapshot install");
+                assert!(
+                    matches!(err, DbError::Storage(_)),
+                    "streamed={streamed}: expected Storage error, got {err:?}"
+                );
+            }
+            let retry = install_level2_rollup_snapshot(
+                &group,
+                streamed,
+                5,
+                vec![s_v1.clone()],
+                vec![(s_v1.lww_key(), 2)],
+            )?;
+            assert!(retry.success, "retry install must succeed (streamed={streamed})");
+            assert_rollup_has_no_model_a(db, "r", "", &format!("retry live streamed={streamed}"))?;
+            drop(group);
+            let reopened = TrajectDb::open(DbConfig::new(dir.join("db")))?;
+            assert_rollup_has_no_model_a(
+                &reopened,
+                "r",
+                "",
+                &format!("retry reopened streamed={streamed}"),
+            )?;
+            drop(reopened);
+            let _ = fs::remove_dir_all(dir);
+
+            // Part B: PayloadTooLarge logs and lets the snapshot install complete.
+            let dir_ptl = temp_dir("snap_rollup_tomb_fault_ptl");
+            let group_ptl = level2_test_group(&dir_ptl)?;
+            let db_ptl = &group_ptl.db;
+            db_ptl.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT")?;
+            let s_ptl = rollup_tombstone_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "a",
+                1,
+                base_ns,
+                50_000_000,
+            );
+            let timv_ptl = dir_ptl
+                .join("db")
+                .join("streaming")
+                .join("incremental_mvs.timv");
+            let resp_ptl = {
+                let _guard = RollupSaveFaultGuard(timv_ptl.clone());
+                crate::streaming::incremental_mv::save_faults::set(&timv_ptl, true);
+                install_level2_rollup_snapshot(
+                    &group_ptl,
+                    streamed,
+                    5,
+                    vec![s_ptl.clone()],
+                    vec![(s_ptl.lww_key(), 2)],
+                )?
+            };
+            assert!(
+                resp_ptl.success,
+                "PayloadTooLarge must not fail snapshot install (streamed={streamed})"
+            );
+            assert_rollup_has_no_model_a(
+                db_ptl,
+                "r",
+                "",
+                &format!("PayloadTooLarge live streamed={streamed}"),
+            )?;
+            drop(group_ptl);
+            let _ = fs::remove_dir_all(dir_ptl);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rollup_tombstone_guard_newer_version_still_counts() -> Result<()> {
+        let base_ns = 1_760_000_040_000_001_000u64;
+        for streamed in [false, true] {
+            let dir = temp_dir("snap_rollup_guard_v3");
+            let group = level2_test_group(&dir)?;
+            let db = &group.db;
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT")?;
+            let s_v3 = rollup_tombstone_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "a",
+                3,
+                base_ns,
+                50_000_000,
+            );
+
+            let resp = install_level2_rollup_snapshot(
+                &group,
+                streamed,
+                5,
+                vec![s_v3.clone()],
+                vec![(s_v3.lww_key(), 2)],
+            )?;
+            assert!(resp.success, "streamed={streamed}");
+            let r = db.query("SELECT model, count FROM rollup('r')")?;
+            assert_eq!(r.rows.len(), 1, "live streamed={streamed}: {:?}", r.rows);
+            assert_eq!(r.rows[0][0].as_str(), Some("a"));
+            assert_eq!(r.rows[0][1].as_i64(), Some(1));
+
+            drop(group);
+            let reopened = TrajectDb::open(DbConfig::new(dir.join("db")))?;
+            let r2 = reopened.query("SELECT model, count FROM rollup('r')")?;
+            assert_eq!(r2.rows.len(), 1, "reopened streamed={streamed}: {:?}", r2.rows);
+            assert_eq!(r2.rows[0][0].as_str(), Some("a"));
+            assert_eq!(r2.rows[0][1].as_i64(), Some(1));
+            drop(reopened);
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rollup_tombstone_guard_expired_spans_keep_totals() -> Result<()> {
+        let old_ns = 1_700_000_000_000_001_000u64;
+        let now_ns = 1_760_000_040_000_001_000u64;
+        for streamed in [false, true] {
+            let dir = temp_dir("snap_rollup_guard_expired");
+            let group = level2_test_group(&dir)?;
+            let db = &group.db;
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT")?;
+            let s_old = rollup_tombstone_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "old",
+                1,
+                old_ns,
+                50_000_000,
+            );
+            db.ingest_spans(vec![s_old])?;
+            db.flush()?;
+            db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                policy_id: "expire_old".into(),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(60),
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: now_ns,
+            })?;
+            db.apply_retention(None, None, Some(now_ns))?;
+            assert_eq!(
+                db.query("SELECT count() FROM spans")?.rows[0][0].as_i64(),
+                Some(0),
+                "expired span must be removed from base spans (streamed={streamed})"
+            );
+
+            let other_key = SpanLwwKey {
+                tenant_scope: String::new(),
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                raw_span_id: None,
+            };
+            let resp = install_level2_rollup_snapshot(
+                &group,
+                streamed,
+                5,
+                Vec::new(),
+                vec![(other_key, 2)],
+            )?;
+            assert!(resp.success, "streamed={streamed}");
+            let r = db.query("SELECT model, count FROM rollup('r')")?;
+            assert_eq!(r.rows.len(), 1, "live streamed={streamed}: {:?}", r.rows);
+            assert_eq!(r.rows[0][0].as_str(), Some("old"));
+            assert_eq!(r.rows[0][1].as_i64(), Some(1));
+
+            drop(group);
+            let reopened = TrajectDb::open(DbConfig::new(dir.join("db")))?;
+            let r2 = reopened.query("SELECT model, count FROM rollup('r')")?;
+            assert_eq!(r2.rows.len(), 1, "reopened streamed={streamed}: {:?}", r2.rows);
+            assert_eq!(r2.rows[0][0].as_str(), Some("old"));
+            assert_eq!(r2.rows[0][1].as_i64(), Some(1));
+            drop(reopened);
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rollup_tombstone_guard_no_marks_ignores_save_fault() -> Result<()> {
+        let base_ns = 1_760_000_040_000_001_000u64;
+        for streamed in [false, true] {
+            let dir = temp_dir("snap_rollup_guard_no_marks");
+            let group = level2_test_group(&dir)?;
+            let db = &group.db;
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT")?;
+            let s_v1 = rollup_tombstone_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "a",
+                1,
+                base_ns,
+                50_000_000,
+            );
+            let timv = dir.join("db").join("streaming").join("incremental_mvs.timv");
+            let resp = {
+                let _guard = RollupSaveFaultGuard(timv.clone());
+                crate::streaming::incremental_mv::save_faults::set(&timv, false);
+                install_level2_rollup_snapshot(
+                    &group,
+                    streamed,
+                    5,
+                    vec![s_v1],
+                    Vec::new(),
+                )?
+            };
+            assert!(
+                resp.success,
+                "snapshot without delete marks must succeed despite failing rollup save (streamed={streamed})"
+            );
+            let r = db.query("SELECT model, count FROM rollup('r')")?;
+            assert_eq!(r.rows.len(), 1, "streamed={streamed}: {:?}", r.rows);
+            assert_eq!(r.rows[0][0].as_str(), Some("a"));
+            assert_eq!(r.rows[0][1].as_i64(), Some(1));
             drop(group);
             let _ = fs::remove_dir_all(dir);
         }
