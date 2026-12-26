@@ -260,3 +260,5 @@ mod whole_row_lww_property;
 mod e2e_mv_legacy_unsupported_expression_diagnostics;
 #[path = "e2e_span_compaction_write_order_and_partial_merge.rs"]
 mod e2e_span_compaction_write_order_and_partial_merge;
+#[path = "e2e_delete_spans_lww_merged.rs"]
+mod e2e_delete_spans_lww_merged;

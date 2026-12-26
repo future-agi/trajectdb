@@ -12325,10 +12325,11 @@ fn execute_statement_inner_body(
                                 session_id,
                                 action_qctx,
                             )?;
-                            let deleted = db.delete_spans_where_with_ctx(
+                            let deleted = db.delete_spans_where_with_ctx_and_qctx(
                                 Some(&where_clause),
                                 &rls_policies,
                                 &ctx,
+                                (!in_replicated_apply_context()).then_some(action_qctx),
                             )?;
                             affected += deleted;
                         }
