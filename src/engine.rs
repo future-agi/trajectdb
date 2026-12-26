@@ -72042,7 +72042,7 @@ mod tests {
             .collect();
 
         // 2. Real snapshot install order (both single-payload and streamed snapshot installs now
-        //    install `builtin_schema_extensions_json` BEFORE `import_stored_spans`): receiver
+        //    install `builtin_schema_extensions_json` BEFORE `import_stored_spans_for_snapshot`): receiver
         //    starts at `span_clear_epoch == 0`, installs extensions -> epoch 1, then imports.
         {
             let db_snap = TrajectDb::open(DbConfig::new(&dir_snap)).unwrap();
@@ -74465,7 +74465,7 @@ mod tests {
         // 1. Stored-row import (shard rebalance backfill & Multi-Raft snapshot install):
         // Flush a sole `'' = 'Y'` span with client `tenant_id = 'B'`, export hydrated rows from
         // storage (where the transient override is no longer in memory), and import them into a
-        // target DB with active B and Y rules via `import_stored_spans`. Neither B nor Y fires.
+        // target DB with active B and Y rules via `import_stored_spans_for_snapshot`. Neither B nor Y fires.
         let tid_rebal = TraceId::new_random();
         {
             let db_src = TrajectDb::open(DbConfig::new(&dir_src)).unwrap();
@@ -74526,14 +74526,14 @@ mod tests {
                     .streaming_alerts
                     .alert_history(Some("B"), 0, 10)
                     .is_empty(),
-                "import_stored_spans must not fire alerts for tenant B"
+                "import_stored_spans_for_snapshot must not fire alerts for tenant B"
             );
             assert!(
                 db_dst
                     .streaming_alerts
                     .alert_history(Some("Y"), 0, 10)
                     .is_empty(),
-                "import_stored_spans must not re-fire historical alerts on target"
+                "import_stored_spans_for_snapshot must not re-fire historical alerts on target"
             );
         }
 

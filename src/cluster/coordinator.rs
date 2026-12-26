@@ -6136,22 +6136,6 @@ fn mark_ambiguous_if_seen(err: DbError, ambiguous_seen: bool) -> DbError {
     }
 }
 
-fn mark_http_503_ambiguous_if_seen(
-    res: (u16, Vec<u8>),
-    ambiguous_seen: bool,
-) -> (u16, Vec<u8>) {
-    if !ambiguous_seen || res.0 != 503 {
-        return res;
-    }
-    if let Ok(s) = std::str::from_utf8(&res.1)
-        && let Ok(JsonValue::Object(mut m)) = json::parse(s)
-    {
-        m.insert("ambiguous".into(), JsonValue::Bool(true));
-        return (503, JsonValue::Object(m).to_canonical_string().into_bytes());
-    }
-    res
-}
-
 /// JSON body of the HTTP 503 for a Multi-Raft write that did not commit. When the error carries
 /// a retry hint, as an overloaded leader or a mixed-version refusal does, the body also has its
 /// `reason`, `retry_after_ms` and `ambiguous` fields, and [`add_retry_after_from_json_body`]
@@ -11367,7 +11351,7 @@ fn route_span_write(
                                         sid,
                                         is_dual,
                                         cnt,
-                                        Ok(mark_http_503_ambiguous_if_seen(ok, ambiguous_seen)),
+                                        Ok(ok),
                                     );
                                 }
                             }
@@ -22619,7 +22603,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                                         return (
                                             sid,
                                             is_dual,
-                                            Ok(mark_http_503_ambiguous_if_seen(ok, ambiguous_seen)),
+                                            Ok(ok),
                                         );
                                     }
                                 }
@@ -27937,7 +27921,7 @@ fn route_otlp_write(
                                         sid,
                                         is_dual,
                                         cnt,
-                                        Ok(mark_http_503_ambiguous_if_seen(ok, ambiguous_seen)),
+                                        Ok(ok),
                                     );
                                 }
                             }
@@ -59682,6 +59666,284 @@ mod route_fence_cutover_tests {
             n.stop();
         }
         drop((b_nodes, b_dbs));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_ambiguous_if_seen_propagates_ambiguous_outcome() {
+        // When no prior attempt was ambiguous, error stays unchanged.
+        let unchanged = mark_ambiguous_if_seen(
+            DbError::unavailable("overloaded", 250, false, "busy"),
+            false,
+        );
+        assert!(!unchanged.is_ambiguous());
+
+        // Once any prior attempt was ambiguous, Unavailable flips ambiguous -> true
+        // while preserving its reason and retry_after_ms.
+        let flipped = mark_ambiguous_if_seen(
+            DbError::unavailable("overloaded", 250, false, "busy"),
+            true,
+        );
+        assert!(flipped.is_ambiguous());
+        match flipped {
+            DbError::Unavailable {
+                reason,
+                retry_after_ms,
+                ambiguous,
+                ..
+            } => {
+                assert_eq!(reason, "overloaded");
+                assert_eq!(retry_after_ms, 250);
+                assert!(ambiguous);
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+
+        // Timeout / ResourceExhausted / Http become ambiguous Unavailable errors.
+        for err in [
+            DbError::Timeout("timed out".into()),
+            DbError::ResourceExhausted("full".into()),
+            DbError::Http("connection reset".into()),
+        ] {
+            let wrapped = mark_ambiguous_if_seen(err, true);
+            assert!(wrapped.is_ambiguous(), "must mark {wrapped:?} ambiguous");
+            assert!(matches!(wrapped, DbError::Unavailable { ambiguous: true, .. }));
+        }
+
+        // Already-ambiguous errors and non-retryable errors pass through intact.
+        let already = DbError::unavailable("election", 100, true, "unknown");
+        assert!(mark_ambiguous_if_seen(already, true).is_ambiguous());
+        let bad_req = DbError::InvalidArgument("bad span".into());
+        assert!(matches!(
+            mark_ambiguous_if_seen(bad_req, true),
+            DbError::InvalidArgument(_)
+        ));
+    }
+
+    #[test]
+    fn coordinator_otlp_multishard_level2_mixed_flagged_and_unflagged_positions() {
+        let dir = std::env::temp_dir().join(format!(
+            "coord_otlp_2shard_pos_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        fn wait_until(label: &str, mut cond: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                if cond() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("timed out waiting for: {label}");
+        }
+
+        // 3 nodes hosting 2 independent shards (shard 0 and shard 1), both capped at apply level 2
+        // via node 3's apply_level_max_override = Some(2).
+        let mut dbs_by_shard: [Vec<Arc<crate::engine::TrajectDb>>; 2] = [Vec::new(), Vec::new()];
+        let mut srvs_by_shard: [Vec<crate::server::http::ServerHandle>; 2] =
+            [Vec::new(), Vec::new()];
+        let mut nodes = Vec::new();
+        let mut raft_addrs = Vec::new();
+        for i in 1..=3u64 {
+            for sid in 0..2usize {
+                let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("s{sid}_n{i}")));
+                db_cfg.enable_pii_redaction = true;
+                db_cfg.auto_sketch_embeddings = false;
+                db_cfg.async_secondary_indexing = false;
+                let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+                srvs_by_shard[sid].push(
+                    crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap(),
+                );
+                dbs_by_shard[sid].push(db);
+            }
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 160;
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            raft_addrs.push(node.addr().to_string());
+            nodes.push(node);
+        }
+
+        for sid in 0..2u32 {
+            for idx in 0..3 {
+                let nid = (idx + 1) as u64;
+                let peers: HashMap<u64, String> = (0..3)
+                    .filter(|&j| j != idx)
+                    .map(|j| ((j + 1) as u64, raft_addrs[j].clone()))
+                    .collect();
+                let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                    sid,
+                    nid,
+                    raft_addrs[idx].clone(),
+                    peers,
+                    dir.join(format!("raft_n{nid}")).join(format!("shard_{sid}")),
+                    dbs_by_shard[sid as usize][idx].clone(),
+                );
+                if nid == 3 {
+                    scfg.apply_level_max_override = Some(2);
+                }
+                nodes[idx].add_shard_with_config(scfg).unwrap();
+            }
+            wait_until(&format!("shard {sid} leader at level 2"), || {
+                nodes.iter().any(|n| {
+                    n.shard_status(sid).is_ok_and(|s| {
+                        s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 2
+                    })
+                })
+            });
+        }
+
+        let mut ring = ConsistentHashRing::new(64);
+        let mut replica_map = HashMap::new();
+        for sid in 0..2u32 {
+            ring.add_shard(
+                sid,
+                srvs_by_shard[sid as usize]
+                    .iter()
+                    .map(|s| format!("http://{}", s.addr))
+                    .collect(),
+            );
+            let reps: Vec<ShardReplicaEndpoint> = (0..3)
+                .map(|idx| {
+                    ShardReplicaEndpoint::new(
+                        (idx + 1) as u64,
+                        sid,
+                        format!("http://{}", srvs_by_shard[sid as usize][idx].addr),
+                        raft_addrs[idx].clone(),
+                    )
+                })
+                .collect();
+            replica_map.insert(sid, reps);
+        }
+
+        // Pick 2 TraceIds routing to shard 0 and 2 routing to shard 1.
+        let mut s0_tids = Vec::new();
+        let mut s1_tids = Vec::new();
+        for n in 1u128..10_000 {
+            let tid = TraceId(n.to_be_bytes());
+            match ring.route(&tid.to_hex()).map(|s| s.shard_id) {
+                Some(0) if s0_tids.len() < 2 => s0_tids.push(tid),
+                Some(1) if s1_tids.len() < 2 => s1_tids.push(tid),
+                _ => {}
+            }
+            if s0_tids.len() == 2 && s1_tids.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(s0_tids.len(), 2);
+        assert_eq!(s1_tids.len(), 2);
+
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            replica_map,
+            None,
+            "localhost",
+        ));
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router.clone()),
+        )
+        .unwrap();
+
+        // Build one OTLP batch with 4 spans interleaved across shard 0 and shard 1,
+        // mixing flagged (nested OpenAI tool call) and unflagged spans, each with distinct text.
+        // Order in OTLP array:
+        //   pos 0: shard 0, flagged   (text "s0-flagged-alpha", nested tool "t_s0_flag")
+        //   pos 1: shard 1, unflagged (text "s1-plain-beta")
+        //   pos 2: shard 1, flagged   (text "s1-flagged-gamma", nested tool "t_s1_flag")
+        //   pos 3: shard 0, unflagged (text "s0-plain-delta")
+        let make_flagged_span = |tid: &TraceId, span_hex: &str, name: &str, text: &str, tool: &str| {
+            format!(
+                r#"{{"traceId":"{}","spanId":"{span_hex}","name":"{name}","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"role","value":{{"stringValue":"assistant"}}}},{{"key":"content","value":{{"stringValue":"{text}"}}}},{{"key":"tool_calls","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"id","value":{{"stringValue":"call_{tool}"}}}},{{"key":"type","value":{{"stringValue":"function"}}}},{{"key":"function","value":{{"kvlistValue":{{"values":[{{"key":"name","value":{{"stringValue":"{tool}"}}}},{{"key":"arguments","value":{{"kvlistValue":{{"values":[{{"key":"arg","value":{{"stringValue":"{text}"}}}}]}}}}}}]}}}}}}]}}}}]}}}}}}]}}}}]}}}}}}]}}"#,
+                tid.to_hex()
+            )
+        };
+        let make_plain_span = |tid: &TraceId, span_hex: &str, name: &str, text: &str| {
+            format!(
+                r#"{{"traceId":"{}","spanId":"{span_hex}","name":"{name}","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"role","value":{{"stringValue":"user"}}}},{{"key":"content","value":{{"stringValue":"{text}"}}}}]}}}}]}}}}}}]}}"#,
+                tid.to_hex()
+            )
+        };
+
+        let otlp_body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{},{},{},{}]}}]}}]}}"#,
+            make_flagged_span(&s0_tids[0], "1111000000000001", "s0-flag", "s0-flagged-alpha", "t_s0_flag"),
+            make_plain_span(&s1_tids[0], "2222000000000002", "s1-plain", "s1-plain-beta"),
+            make_flagged_span(&s1_tids[1], "3333000000000003", "s1-flag", "s1-flagged-gamma", "t_s1_flag"),
+            make_plain_span(&s0_tids[1], "4444000000000004", "s0-plain", "s0-plain-delta"),
+        );
+
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+            body: otlp_body.into_bytes(),
+        };
+        let resp = route_otlp_write(coord.state(), &req, &[]);
+        assert_eq!(
+            resp.status,
+            200,
+            "multi-shard level-2 OTLP write failed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+
+        let expected: [(usize, TraceId, &str, &str, bool); 4] = [
+            (0, s0_tids[0], "s0-flag", "s0-flagged-alpha", true),
+            (1, s1_tids[0], "s1-plain", "s1-plain-beta", false),
+            (1, s1_tids[1], "s1-flag", "s1-flagged-gamma", true),
+            (0, s0_tids[1], "s0-plain", "s0-plain-delta", false),
+        ];
+
+        wait_until("all 4 spans replicated to all 3 replicas of both shards", || {
+            expected.iter().all(|(sid, tid, _, _, _)| {
+                dbs_by_shard[*sid]
+                    .iter()
+                    .all(|db| db.get_trace_spans_hydrated(tid).is_ok_and(|v| v.len() == 1))
+            })
+        });
+
+        for (sid, tid, exp_name, exp_text, is_flagged) in &expected {
+            for (ridx, db) in dbs_by_shard[*sid].iter().enumerate() {
+                let sp = &db.get_trace_spans_hydrated(tid).unwrap()[0];
+                assert_eq!(
+                    sp.name, *exp_name,
+                    "shard {sid} replica {ridx} span name mismatch"
+                );
+                assert_eq!(
+                    sp.input_messages.len(),
+                    1,
+                    "shard {sid} replica {ridx} ({exp_name}) missing input_messages"
+                );
+                assert_eq!(
+                    sp.input_messages[0].content, *exp_text,
+                    "shard {sid} replica {ridx} ({exp_name}) content mismatch (position mixup?)"
+                );
+                if *is_flagged {
+                    assert!(
+                        sp.input_messages[0].tool_calls.is_empty(),
+                        "shard {sid} replica {ridx} ({exp_name}) at level 2 must use legacy parse (nested tool call dropped)"
+                    );
+                }
+            }
+        }
+
+        coord.stop();
+        for srvs in srvs_by_shard {
+            for s in srvs {
+                s.stop();
+            }
+        }
+        for n in &nodes {
+            n.stop();
+        }
+        drop((nodes, dbs_by_shard));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -571,44 +571,75 @@ fn is_email_local(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
 }
 
-#[inline]
-fn decode_u_escape_char(hex: &[u8]) -> Option<char> {
-    if hex.len() != 4 || !hex.iter().all(u8::is_ascii_hexdigit) {
-        return None;
+/// Decode one `\uXXXX` escape, or two that form a surrogate pair, each behind one or more backslashes.
+fn decode_u_escape(bytes: &[u8], start: usize) -> Option<(char, usize)> {
+    let unit = |from: usize| {
+        let u = from + bytes[from..].iter().take_while(|&&b| b == b'\\').count();
+        if u == from || bytes.get(u) != Some(&b'u') {
+            return None;
+        }
+        let hex = bytes
+            .get(u + 1..u + 5)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
+        Some((
+            u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?,
+            u + 5,
+        ))
+    };
+    let (first, end) = unit(start)?;
+    if let Some(ch) = char::from_u32(u32::from(first)) {
+        return Some((ch, end));
     }
-    let mut code = 0u32;
-    for &b in hex {
-        let d = match b {
-            b'0'..=b'9' => u32::from(b - b'0'),
-            b'a'..=b'f' => u32::from(b - b'a' + 10),
-            b'A'..=b'F' => u32::from(b - b'A' + 10),
-            _ => return None,
-        };
-        code = (code << 4) | d;
-    }
-    char::from_u32(code)
+    let (second, end) = unit(end)?;
+    Some((char::decode_utf16([first, second]).next()?.ok()?, end))
 }
 
-#[inline]
-fn is_escaped_email_local_char(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '+' | '-' | '_' | '.')
+/// Marks inside a name that `char::is_alphanumeric` leaves out.
+fn is_name_mark(ch: char) -> bool {
+    let c = u32::from(ch);
+    matches!(
+        c,
+        0x0300..=0x036F
+            | 0x0DCA
+            | 0x0E47..=0x0E4E
+            | 0x0EBA
+            | 0x0EC8..=0x0ECE
+            | 0x1037
+            | 0x1039
+            | 0x103A
+            | 0x17C9..=0x17D3
+            | 0x17DD
+            | 0x3099
+            | 0x309A
+            | 0xE0100..=0xE01EF
+    ) || ((0x0900..=0x0D7F).contains(&c) && matches!(c & 0x7F, 0x3C | 0x4D)) // Indic nukta, virama
 }
 
-/// Match one or more backslashes followed by `uXXXX` where `XXXX` encodes a letter, a digit, or
-/// one of `+`, `-`, `_`, `.`. Counts as a single character of an email local part.
-fn match_email_local_unicode_escape(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'\\') {
-        return None;
-    }
-    let mut bs_end = start;
-    while bs_end < bytes.len() && bytes[bs_end] == b'\\' {
-        bs_end += 1;
-    }
-    if bytes.get(bs_end) != Some(&b'u') || bs_end + 5 > bytes.len() {
-        return None;
-    }
-    let ch = decode_u_escape_char(&bytes[bs_end + 1..bs_end + 5])?;
-    is_escaped_email_local_char(ch).then_some(bs_end + 5)
+/// Blocks of scripts written without spaces between words.
+fn is_unspaced_script(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x0E00..=0x0EFF
+            | 0x1000..=0x109F
+            | 0x1100..=0x11FF
+            | 0x1780..=0x17FF
+            | 0x3000..=0x9FFF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7FF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x3FFFF
+    )
+}
+
+fn match_email_local_unicode_escape(
+    bytes: &[u8],
+    start: usize,
+    ascii_name: bool,
+) -> Option<usize> {
+    let (ch, end) = decode_u_escape(bytes, start)?;
+    let local = ch.is_alphanumeric() || matches!(ch, '+' | '-' | '_' | '.') || is_name_mark(ch);
+    (local && !(ascii_name && is_unspaced_script(ch))).then_some(end)
 }
 
 fn is_email_domain(b: u8) -> bool {
@@ -639,10 +670,12 @@ fn match_email(
     sql_preview: bool,
     json_escape_boundaries: bool,
 ) -> Option<usize> {
+    let ascii_name =
+        bytes[at - 1].is_ascii_alphanumeric() && !is_json_escape_boundary(bytes, at - 1);
     let starts_with_escaped_local = json_escape_boundaries
         && bytes[i] == b'\\'
         && (i == 0 || bytes[i - 1] != b'\\')
-        && match_email_local_unicode_escape(bytes, i).is_some();
+        && match_email_local_unicode_escape(bytes, i, ascii_name).is_some();
     if !starts_with_escaped_local
         && (!bytes[i].is_ascii_alphanumeric()
             || (i > 0
@@ -666,7 +699,7 @@ fn match_email(
             j += 1;
             local_chars += 1;
         } else if json_escape_boundaries
-            && let Some(end) = match_email_local_unicode_escape(bytes, j)
+            && let Some(end) = match_email_local_unicode_escape(bytes, j, ascii_name)
             && end <= at
         {
             j = end;
@@ -1485,7 +1518,10 @@ mod tests {
             let joined = format!(r#"{{"msg":"a@firma.com{bs}u548cb@firma.com"}}"#);
             let (out_j, rep_j) = redact_pii(&joined);
             assert_eq!(rep_j.emails, 2, "joined bs={bs}: {out_j}");
-            assert_eq!(out_j, r#"{"msg":"[REDACTED_EMAIL][REDACTED_EMAIL]"}"#);
+            assert_eq!(
+                out_j,
+                format!(r#"{{"msg":"[REDACTED_EMAIL]{bs}u548c[REDACTED_EMAIL]"}}"#)
+            );
             assert!(!out_j.contains("firma.com"));
 
             // API key directly followed by an escaped-preceded address (both escaped letter & emoji).
@@ -1532,5 +1568,128 @@ mod tests {
             assert_eq!(rep_leg.emails, 1);
             assert!(out_leg.contains(r"andr\[REDACTED_EMAIL]"), "legacy: {out_leg}");
         });
+    }
+
+    #[test]
+    fn redact_pii_unicode_escape_email_table() {
+        const M: &str = "[REDACTED_EMAIL]";
+        let render = |template: &str, bs: &str, upper_hex: bool| -> String {
+            let mut out = String::with_capacity(template.len() * 2);
+            let bytes = template.as_bytes();
+            let mut idx = 0;
+            while idx < bytes.len() {
+                if bytes[idx] == b'\\'
+                    && bytes.get(idx + 1) == Some(&b'u')
+                    && idx + 6 <= bytes.len()
+                    && bytes[idx + 2..idx + 6].iter().all(u8::is_ascii_hexdigit)
+                {
+                    out.push_str(bs);
+                    out.push('u');
+                    let hex = std::str::from_utf8(&bytes[idx + 2..idx + 6]).unwrap();
+                    if upper_hex {
+                        out.push_str(&hex.to_ascii_uppercase());
+                    } else {
+                        out.push_str(&hex.to_ascii_lowercase());
+                    }
+                    idx += 6;
+                } else {
+                    let ch = template[idx..].chars().next().unwrap();
+                    out.push(ch);
+                    idx += ch.len_utf8();
+                }
+            }
+            out
+        };
+
+        let sixty_five_cjk = r"\u5ba2".repeat(65);
+        let sixty_five_in = format!("{sixty_five_cjk}alice@firma.com");
+        let sixty_five_out = format!("{sixty_five_cjk}{M}");
+
+        let cases: Vec<(&str, &str, &str)> = vec![
+            // Combining marks & surrogate-pair letters
+            ("latin_combining_acute", r"andre\u0301@firma.com", M),
+            (
+                "cjk_plus_surrogate_letter",
+                r"\u7530\ud842\udfb7@firma.com",
+                M,
+            ),
+            ("surrogate_letter_only", r"\ud842\udfb7@firma.com", M),
+            // Each script ending in its combining mark
+            ("hindi_nukta_end", r"\u0915\u093c@firma.com", M),
+            ("bengali_nukta_end", r"\u09a1\u09bc@firma.com", M),
+            ("thai_tone_mark_end", r"\u0e01\u0e48@firma.com", M),
+            ("burmese_asat_end", r"\u1000\u103a@firma.com", M),
+            ("khmer_bantoc_end", r"\u1780\u17cb@firma.com", M),
+            ("japanese_dakuten_end", r"\u304b\u3099@firma.com", M),
+            // Non-ASCII / mixed names that mask whole
+            ("cjk_name", r"\u7530\u4e2d@firma.com", M),
+            ("cjk_name_trailing_underscore", r"\u7530\u4e2d_@firma.com", M),
+            ("ascii_then_cjk_name", r"san\u5f20@firma.com", M),
+            ("latin_escaped_mid", r"andr\u00e9@firma.com", M),
+            ("latin_escaped_start", r"\u00e9milie@firma.com", M),
+            // Unspaced scripts directly preceding ASCII addresses stay intact
+            (
+                "chinese_prefix_before_ascii",
+                r"\u8bf7\u8054\u7cfb\u5ba2\u670dalice@example.com",
+                r"\u8bf7\u8054\u7cfb\u5ba2\u670d[REDACTED_EMAIL]",
+            ),
+            (
+                "chinese_phone_prefix_before_ascii",
+                r"\u7535\u8bdd13812345678\u90ae\u7bb1alice@example.com",
+                r"\u7535\u8bdd13812345678\u90ae\u7bb1[REDACTED_EMAIL]",
+            ),
+            (
+                "fullwidth_and_japanese_prefix_before_ascii",
+                r"\uff21\u793e\u306ealice@example.com",
+                r"\uff21\u793e\u306e[REDACTED_EMAIL]",
+            ),
+            (
+                "two_addresses_joined_by_cjk",
+                r"a@firma.com\u548cb@firma.com",
+                r"[REDACTED_EMAIL]\u548c[REDACTED_EMAIL]",
+            ),
+            // Unspaced script prefix before an ASCII name cannot be distinguished from
+            // prose preceding an ASCII address (such as the row above), so the leading
+            // unspaced character stays while the ASCII address is masked.
+            (
+                "cjk_prefix_before_ascii_name",
+                r"\u5f20san@firma.com",
+                r"\u5f20[REDACTED_EMAIL]",
+            ),
+            ("sixty_five_cjk_before_ascii", &sixty_five_in, &sixty_five_out),
+            // An emoji is not a letter of a local part, so the text stays unchanged on purpose.
+            (
+                "emoji_inside_local_unchanged",
+                r"alice\ud83d\ude00@example.com",
+                r"alice\ud83d\ude00@example.com",
+            ),
+        ];
+
+        for (label, input_tpl, expected_tpl) in cases {
+            for bs in ["\\", "\\\\", "\\\\\\\\"] {
+                for upper_hex in [false, true] {
+                    let input = render(input_tpl, bs, upper_hex);
+                    let expected = render(expected_tpl, bs, upper_hex);
+                    let (out1, _) = redact_pii(&input);
+                    assert_eq!(
+                        out1, expected,
+                        "case={label} bs_len={} upper={upper_hex} input={input}",
+                        bs.len()
+                    );
+                    let (out2, rep2) = redact_pii(&out1);
+                    assert_eq!(
+                        out2, out1,
+                        "idempotency failed: case={label} bs_len={} upper={upper_hex}",
+                        bs.len()
+                    );
+                    assert_eq!(
+                        rep2.total(),
+                        0,
+                        "second pass redacted again: case={label} bs_len={} upper={upper_hex}",
+                        bs.len()
+                    );
+                }
+            }
+        }
     }
 }

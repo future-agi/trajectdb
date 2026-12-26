@@ -5833,7 +5833,7 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap();
         assert_eq!(
-            dst_joined_inp, r#"{"msg":"[REDACTED_EMAIL][REDACTED_EMAIL]"}"#,
+            dst_joined_inp, r#"{"msg":"[REDACTED_EMAIL]\u548c[REDACTED_EMAIL]"}"#,
             "both joined addresses must be masked on target: {dst_joined_inp}"
         );
 
