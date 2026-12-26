@@ -42729,6 +42729,43 @@ impl TrajectDb {
         }
     }
 
+    /// Validate that an existing Iceberg v2 export target (local directory or attached object
+    /// store prefix) has readable, non-corrupt metadata and manifest-list artifacts before a
+    /// Multi-Raft shard leader proposes `POST /api/v1/iceberg/export` into the Raft log.
+    pub(crate) fn pre_check_export_iceberg_v2_target(
+        &self,
+        table_dir_or_prefix: &str,
+        table_name: &str,
+        use_object_store: bool,
+        apply_level: u32,
+    ) -> Result<()> {
+        if use_object_store {
+            let store = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                db.cold_store.clone()
+            };
+            let Some(store) = store else {
+                // Missing cold_store returns deterministic HTTP 400 in the route handler.
+                return Ok(());
+            };
+            crate::storage::iceberg::pre_check_iceberg_v2_export_target_object_store(
+                &store,
+                table_dir_or_prefix,
+                table_name,
+                apply_level,
+            )
+        } else {
+            let validated_dir = self.validate_local_admin_path(table_dir_or_prefix, true)?;
+            crate::storage::iceberg::pre_check_iceberg_v2_export_target_local(
+                validated_dir,
+                apply_level,
+            )
+        }
+    }
+
     pub fn add_iceberg_refresh_schedule(
         &self,
         sched: IcebergRefreshSchedule,
@@ -52952,6 +52989,7 @@ struct ShreddedKeyRecord {
     memtables_zeroized: bool,
     query_cache_invalidated: bool,
     audit_chain_tip: [u8; 32],
+    raft_apply: Option<(u32, u64, u32)>,
 }
 
 impl ShreddedKeyRecord {
@@ -53007,6 +53045,16 @@ impl ShreddedKeyRecord {
             "audit_chain_tip".into(),
             JsonValue::String(crate::codec::base64::hex_encode(&self.audit_chain_tip)),
         );
+        if let Some((shard_id, log_index, step)) = self.raft_apply {
+            m.insert(
+                "raft_apply".into(),
+                JsonValue::Array(vec![
+                    JsonValue::Int(i64::from(shard_id)),
+                    JsonValue::Int(log_index.min(i64::MAX as u64) as i64),
+                    JsonValue::Int(i64::from(step)),
+                ]),
+            );
+        }
         JsonValue::Object(m)
     }
 
@@ -53072,6 +53120,22 @@ impl ShreddedKeyRecord {
         let audit_chain_tip = decode_hex_32(tip_hex).ok_or_else(|| {
             DbError::Corruption("shredded key record invalid audit_chain_tip hex".into())
         })?;
+        let raft_apply = v
+            .get("raft_apply")
+            .and_then(JsonValue::as_array)
+            .filter(|arr| arr.len() == 3)
+            .and_then(|arr| {
+                let strict_u64 = |elem: &JsonValue| match elem {
+                    JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
+                    #[cfg(feature = "full")]
+                    JsonValue::UInt(u) => Some(*u),
+                    _ => None,
+                };
+                let shard_id = u32::try_from(strict_u64(&arr[0])?).ok()?;
+                let log_index = strict_u64(&arr[1])?;
+                let step = u32::try_from(strict_u64(&arr[2])?).ok()?;
+                Some((shard_id, log_index, step))
+            });
         Ok(Self {
             pending: v.get("pending").and_then(JsonValue::as_bool).unwrap_or(false),
             key_name,
@@ -53084,6 +53148,7 @@ impl ShreddedKeyRecord {
             memtables_zeroized,
             query_cache_invalidated,
             audit_chain_tip,
+            raft_apply,
         })
     }
 }

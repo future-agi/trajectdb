@@ -43693,8 +43693,11 @@ fn execute_select_leaf_inner(
                 && (idx.fulltext.primary_doc_count() as u64) == corpus_rows_ft;
             for q in &all_hints.fulltext_queries {
                 if ft_is_complete {
-                    // Unbounded exact match from complete in-memory index, bounded by qctx.
-                    let hits = idx.fulltext.matching_docs_budgeted(q, Some(qctx))?;
+                    // Unbounded exact match from complete in-memory index; skip intermediate set
+                    // budget reservations during replicated apply to match v1.13.2 apply budgets.
+                    let ft_qctx =
+                        (!crate::cluster::apply_level::skip_eval_budget_active()).then_some(qctx);
+                    let hits = idx.fulltext.matching_docs_budgeted(q, ft_qctx)?;
                     // Charge the retained hit sets like the exact fallback does (`TRA-337`).
                     qctx.reserve_memory(hits.len().saturating_mul(64))?;
                     let mut sp_set = HashSet::with_capacity(hits.len());
@@ -131377,6 +131380,7 @@ fn extract_external_projection(stmt: &SelectStmt) -> Option<Vec<String>> {
         }
     }
 
+    let legacy_lake = crate::cluster::apply_level::legacy_lake_reader_active();
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for c in raw_cols {
@@ -131384,7 +131388,12 @@ fn extract_external_projection(stmt: &SelectStmt) -> Option<Vec<String>> {
             continue;
         }
         let stripped = strip_external_col_alias(&c, stmt.from_alias.as_deref())?;
-        if seen.insert(stripped.clone()) {
+        let key = if legacy_lake {
+            stripped.to_ascii_lowercase()
+        } else {
+            stripped.clone()
+        };
+        if seen.insert(key) {
             out.push(stripped);
         }
     }
@@ -134094,6 +134103,10 @@ fn exact_bm25_full_corpus_topk_offlock(
     if parsed.is_empty() || top_k == 0 {
         return Ok(Vec::new());
     }
+    // Preserve v1.13.2 exact BM25 apply budgets (flat 64 bytes/match, no extra LWW/orphan/dangling
+    // match charge, single-pass scan for prefix queries) during replicated apply so committed DML
+    // never halts on node-local memory/timeout limits where earlier builds succeeded.
+    let legacy_bm25_apply = crate::cluster::apply_level::skip_eval_budget_active();
 
     let col_lower_opt: Option<String> = bm25_col
         .map(|c| c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase());
@@ -134160,12 +134173,12 @@ fn exact_bm25_full_corpus_topk_offlock(
                 }
                 accumulate_span_bm25(&parsed, &mut acc, &sp, extra, &mut jpaths, true)
             };
-            if retained > 0 {
+            if !legacy_bm25_apply && retained > 0 {
                 qctx.reserve_memory(retained)?;
             }
         }
         parts.push(acc);
-    } else if !parsed.prefixes.is_empty() {
+    } else if !legacy_bm25_apply && !parsed.prefixes.is_empty() {
         // Two-pass streaming for prefix queries: Pass 1 gathers exact corpus DF/length statistics
         // while budgeting newly retained `prefix_dfs` keys without keeping per-span match records;
         // Pass 2 scores matching spans on the fly into a bounded top-K buffer.
@@ -134491,6 +134504,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                                 qctx.check()?;
                             }
                             crate::engine::hydrate_span_with_handle(&mut sp, mh_ref)?;
+                            let before = local_acc.matches.len();
                             let retained = if let Some(col_lower) = col_ref {
                                 let hay = span_bm25_column_text(&sp, col_lower, span_exts);
                                 if hay.trim().is_empty() {
@@ -134526,7 +134540,11 @@ fn exact_bm25_full_corpus_topk_offlock(
                                     true,
                                 )
                             };
-                            if retained > 0 {
+                            if legacy_bm25_apply {
+                                if local_acc.matches.len() > before {
+                                    qctx.reserve_memory(64)?;
+                                }
+                            } else if retained > 0 {
                                 qctx.reserve_memory(retained)?;
                             }
                         }
@@ -134547,6 +134565,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                 qctx.check()?;
                 let mut sp = (**sp_arc).clone();
                 crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
+                let before = mem_acc.matches.len();
                 let retained = if let Some(ref col_lower) = col_lower_opt {
                     let hay = span_bm25_column_text(&sp, col_lower, span_exts);
                     if hay.trim().is_empty() {
@@ -134575,7 +134594,11 @@ fn exact_bm25_full_corpus_topk_offlock(
                     }
                     accumulate_span_bm25(&parsed, &mut mem_acc, &sp, extra, &mut jpaths, true)
                 };
-                if retained > 0 {
+                if legacy_bm25_apply {
+                    if mem_acc.matches.len() > before {
+                        qctx.reserve_memory(64)?;
+                    }
+                } else if retained > 0 {
                     qctx.reserve_memory(retained)?;
                 }
             }
@@ -134592,7 +134615,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                 let refs: Vec<&str> = chunks.iter().map(|s| s.as_str()).collect();
                 let retained =
                     parsed.accumulate_document(&mut orphan_acc, *tid, *sid, &refs, jpaths, true);
-                if retained > 0 {
+                if !legacy_bm25_apply && retained > 0 {
                     qctx.reserve_memory(retained)?;
                 }
             }
@@ -134620,7 +134643,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                         jpaths,
                         true,
                     );
-                    if retained > 0 {
+                    if !legacy_bm25_apply && retained > 0 {
                         qctx.reserve_memory(retained)?;
                     }
                 }
@@ -134734,7 +134757,7 @@ fn score_bm25_local_corpus(
             let extra = linked_map.get(&(tid, sid));
             accumulate_span_bm25(&parsed, &mut acc, sp, extra, &mut jpaths, true)
         };
-        if retained > 0 {
+        if !crate::cluster::apply_level::skip_eval_budget_active() && retained > 0 {
             qctx.reserve_memory(retained)?;
         }
     }
