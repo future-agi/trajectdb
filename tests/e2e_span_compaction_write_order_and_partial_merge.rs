@@ -1355,6 +1355,7 @@ fn local_vacuum_reclaims_deletes_in_equal_max_lsn_group_preserving_order() {
             store_after_v1.segments[1].zonemap.max_lsn,
             "both outputs from one VACUUM must share the same max_lsn"
         );
+        let second_seg_id_before = store_after_v1.segments[1].zonemap.segment_id;
         drop(store_after_v1);
 
         let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("reopen part1 db");
@@ -1398,6 +1399,18 @@ fn local_vacuum_reclaims_deletes_in_equal_max_lsn_group_preserving_order() {
         assert_eq!(
             remaining_deleted, 0,
             "VACUUM must reclaim deleted rows from non-tail segments in an equal-max_lsn group"
+        );
+        assert!(
+            store_after_v2
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == second_seg_id_before),
+            "second equal-max_lsn file must keep its segment number when first file is rewritten alone (expected seg {second_seg_id_before} in {:?})",
+            store_after_v2
+                .segments
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1636,4 +1649,621 @@ fn shard_export_orders_renumbered_segments_by_write_order() {
         ],
         "shard export must emit older write-order copy before newer copy even after segment renumbering"
     );
+
+    // Also verify the other two export capture paths: empty export_id (unpinned) and
+    // pin_export_snapshot + export_pinned_spans_page_for_with_total.
+    let unpinned_exported = db
+        .export_hydrated_spans_page_for("", 0, 500)
+        .expect("unpinned export spans");
+    let unpinned_copies: Vec<String> = unpinned_exported
+        .into_iter()
+        .filter(|sp| sp.trace_id == tid && sp.span_id == sid)
+        .map(|sp| sp.output_text)
+        .collect();
+    assert_eq!(
+        unpinned_copies,
+        vec![
+            "old_exported_copy".to_string(),
+            "new_exported_copy".to_string()
+        ],
+        "unpinned shard export must emit older write-order copy before newer copy"
+    );
+
+    let pinned_total = db
+        .pin_export_snapshot("pinned-write-order-check")
+        .expect("pin export snapshot");
+    assert!(pinned_total >= 2);
+    let (pinned_exported, _) = db
+        .export_pinned_spans_page_for_with_total("pinned-write-order-check", 0, 500)
+        .expect("pinned export spans");
+    let pinned_copies: Vec<String> = pinned_exported
+        .into_iter()
+        .filter(|sp| sp.trace_id == tid && sp.span_id == sid)
+        .map(|sp| sp.output_text)
+        .collect();
+    assert_eq!(
+        pinned_copies,
+        vec![
+            "old_exported_copy".to_string(),
+            "new_exported_copy".to_string()
+        ],
+        "pin_export_snapshot path must emit older write-order copy before newer copy"
+    );
+}
+
+#[test]
+fn local_sixteen_flushes_delete_vacuum_final_clears_lww_unreconciled() {
+    let tmp = DirGuard::new("sixteen_flushes_final_lww");
+    let db_dir = tmp.0.join("db");
+    let base_ns = 1_750_800_000_000_000_000u64;
+    let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("open db");
+
+    let dup_tid = TraceId([0xAA; 16]);
+    let dup_sid = SpanId([0xBB; 8]);
+    let make_light = |tid: TraceId, sid: SpanId, ts: u64, name: &str| Span {
+        trace_id: tid,
+        span_id: sid,
+        name: name.into(),
+        start_ns: ts,
+        end_ns: ts + 10,
+        status: SpanStatus::Ok,
+        ..Span::default()
+    };
+
+    // 16 flushes of 33,000 spans, with a few spans sent twice across flushes so `lww_unreconciled`
+    // is created and must be cleared by FINAL.
+    let flushes = 16usize;
+    let per_flush = 33_000usize;
+    for f in 0..flushes {
+        let mut batch = Vec::with_capacity(per_flush);
+        for i in 0..per_flush {
+            let g = (f * per_flush + i) as u64;
+            if i == 0 && (f == 0 || f == 7 || f == 15) {
+                batch.push(make_light(
+                    dup_tid,
+                    dup_sid,
+                    base_ns + g,
+                    &format!("dup_flush_{f}"),
+                ));
+                continue;
+            }
+            let mut tb = [0u8; 16];
+            tb[0] = (f as u8) + 1;
+            tb[8..16].copy_from_slice(&g.to_be_bytes());
+            let mut sb = [0u8; 8];
+            sb.copy_from_slice(&(g + 1).to_be_bytes());
+            batch.push(make_light(TraceId(tb), SpanId(sb), base_ns + g, "s"));
+        }
+        db.ingest_spans(batch).unwrap();
+        db.flush().unwrap();
+    }
+
+    assert!(
+        db_dir.join("lww_unreconciled").exists(),
+        "duplicate spans across flushes must create lww_unreconciled"
+    );
+
+    db.query("VACUUM").expect("VACUUM 1");
+    db.query("VACUUM").expect("VACUUM 2");
+
+    // Pick a trace residing in the second full file (sorted by write order) and delete it.
+    let victim_tid = {
+        let store =
+            trajectdb::storage::columnar_seg::ColumnarStore::open(db_dir.join("segments")).unwrap();
+        let mut ordered = store.segments.clone();
+        ordered.sort_by_key(|s| (s.zonemap.max_lsn, s.zonemap.segment_id));
+        assert!(
+            ordered.len() >= 2,
+            "16x33k flushes after VACUUM must produce at least 2 full files, got {}",
+            ordered.len()
+        );
+        let second = &ordered[1];
+        let mut mask = trajectdb::storage::columnar_seg::ColMask::default();
+        mask.add(trajectdb::storage::columnar_seg::ColMask::TRACE_ID);
+        let proj = second.read_projected_columns(mask).unwrap();
+        proj.trace_ids
+            .as_ref()
+            .unwrap()
+            .iter()
+            .copied()
+            .find(|&tid| tid != dup_tid)
+            .expect("second full file must have a non-dup trace")
+    };
+
+    db.query(&format!(
+        "DELETE FROM spans WHERE trace_id = '{}'",
+        victim_tid.to_hex()
+    ))
+    .expect("DELETE one trace in second full file");
+
+    db.query("VACUUM").expect("VACUUM 3");
+    db.query("VACUUM").expect("VACUUM 4");
+    db.query("OPTIMIZE TABLE spans FINAL")
+        .expect("OPTIMIZE TABLE spans FINAL");
+
+    assert!(
+        !db_dir.join("lww_unreconciled").exists(),
+        "FINAL must converge and clear lww_unreconciled after 16x33k flushes + VACUUM + DELETE + VACUUM"
+    );
+    assert_eq!(
+        single_string_cell(
+            &db,
+            &format!(
+                "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                dup_tid.to_hex(),
+                dup_sid.to_hex()
+            )
+        ),
+        "dup_flush_15",
+        "newest duplicate copy must survive FINAL"
+    );
+    assert_eq!(
+        single_i64_cell(
+            &db,
+            &format!(
+                "SELECT count() FROM spans WHERE trace_id = '{}'",
+                victim_tid.to_hex()
+            )
+        ),
+        0,
+        "deleted trace must stay gone after FINAL"
+    );
+}
+
+#[test]
+fn local_vacuum_reclaims_first_file_alone_with_common_traces_and_cold_third_file() {
+    let tmp = DirGuard::new("reclaim_alone_common_traces_and_cold");
+    let base_ns = 1_750_850_000_000_000_000u64;
+
+    let make_proj_span = |tid: TraceId, sid: SpanId, ts: u64, proj: &str, name: &str, out: &str| {
+        let mut sp = plain_span(tid, sid, ts, name, SpanStatus::Ok, out);
+        sp.attributes.insert("project_id".into(), JsonValue::String(proj.to_string()));
+        sp
+    };
+
+    // Subcase A: Three projects sharing common traces (different span_ids) across 3 equal-max_lsn
+    // files, lww_read_dedup_needed ON, DELETE from the first file, VACUUM:
+    // the first file is rewritten alone and the other two keep their exact segment numbers!
+    {
+        let db_dir = tmp.0.join("case_a_db");
+        let segs_dir = db_dir.join("segments");
+        fs::create_dir_all(&segs_dir).unwrap();
+
+        let shared_tid = TraceId([0x41; 16]);
+        let victim_tid = TraceId([0x42; 16]);
+        let sid_a = SpanId([0x01; 8]);
+        let sid_b = SpanId([0x02; 8]);
+        let sid_c = SpanId([0x03; 8]);
+
+        let build_padded_file = |proj: &str, sid: SpanId, tag: &str, include_victim: bool| {
+            let mut rows = vec![make_proj_span(
+                shared_tid,
+                sid,
+                base_ns,
+                proj,
+                &format!("live_{tag}"),
+                &format!("out_{tag}"),
+            )];
+            if include_victim {
+                rows.push(make_proj_span(
+                    victim_tid,
+                    SpanId([0x99; 8]),
+                    base_ns + 1,
+                    proj,
+                    "victim",
+                    "delete_me",
+                ));
+            }
+            for i in 0..120u64 {
+                rows.push(make_proj_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    base_ns + 1_000 + i,
+                    proj,
+                    &format!("pad_{tag}_{i}"),
+                    &format!("unique_tok_{tag}_{i:04}_k_{}", i * 37),
+                ));
+            }
+            rows
+        };
+
+        let mut store = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        let s1_id = store
+            .flush_spans(&build_padded_file("proj_a", sid_a, "a", true), 10, 50)
+            .unwrap()
+            .zonemap
+            .segment_id;
+        let s2_id = store
+            .flush_spans(&build_padded_file("proj_b", sid_b, "b", false), 10, 50)
+            .unwrap()
+            .zonemap
+            .segment_id;
+        let s3_id = store
+            .flush_spans(&build_padded_file("proj_c", sid_c, "c", false), 10, 50)
+            .unwrap()
+            .zonemap
+            .segment_id;
+        let min_tidx = store
+            .segments
+            .iter()
+            .map(|s| fs::metadata(tidx_path_for_segment(&s.path)).unwrap().len())
+            .min()
+            .unwrap();
+        drop(store);
+        // Ensure lww_read_dedup_needed is ON at open.
+        fs::write(db_dir.join("lww_unreconciled"), b"1").unwrap();
+
+        let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("open case_a db");
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            victim_tid.to_hex()
+        ))
+        .expect("DELETE from file 1");
+
+        // Cap `.tidx` budget below all 3 files so batch merging skips them and only delete reclaim runs.
+        let cap = min_tidx.max(16);
+        {
+            let _guard = override_max_tidx_file_bytes_for_test(cap);
+            db.query("VACUUM").expect("VACUUM case A");
+        }
+        assert_eq!(
+            single_i64_cell(
+                &db,
+                &format!(
+                    "SELECT count() FROM spans WHERE trace_id = '{}'",
+                    shared_tid.to_hex()
+                )
+            ),
+            3,
+            "all 3 projects' spans in the shared trace must remain readable"
+        );
+        drop(db);
+
+        let store_after = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        let remaining_deleted: u64 = store_after
+            .segments
+            .iter()
+            .map(|s| s.deleted_row_count())
+            .sum();
+        assert_eq!(remaining_deleted, 0, "zero deleted rows may remain after VACUUM");
+        let ids_after: Vec<u64> = store_after
+            .segments
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        assert!(!ids_after.contains(&s1_id), "file 1 must be rewritten to reclaim deletes");
+        assert!(
+            ids_after.contains(&s2_id),
+            "file 2 must keep its segment number {s2_id} (got {ids_after:?})"
+        );
+        assert!(
+            ids_after.contains(&s3_id),
+            "file 3 must keep its segment number {s3_id} (got {ids_after:?})"
+        );
+    }
+
+    // Subcase B: Same 3 projects with common traces and lww_read_dedup_needed ON, with the third
+    // file COLD remote: VACUUM still rewrites file 1 alone and leaves zero deleted rows!
+    {
+        let db_dir = tmp.0.join("case_b_db");
+        let cold_dir = tmp.0.join("case_b_cold");
+        let segs_dir = db_dir.join("segments");
+        fs::create_dir_all(&segs_dir).unwrap();
+        fs::create_dir_all(&cold_dir).unwrap();
+        let cold_store = Arc::new(LocalFsObjectStore::new(&cold_dir).unwrap());
+
+        let shared_tid = TraceId([0x51; 16]);
+        let victim_tid = TraceId([0x52; 16]);
+        let sid_a = SpanId([0x11; 8]);
+        let sid_b = SpanId([0x12; 8]);
+        let sid_c = SpanId([0x13; 8]);
+
+        let build_padded_file = |proj: &str, sid: SpanId, tag: &str, include_victim: bool| {
+            let mut rows = vec![make_proj_span(
+                shared_tid,
+                sid,
+                base_ns,
+                proj,
+                &format!("cold_live_{tag}"),
+                &format!("cold_out_{tag}"),
+            )];
+            if include_victim {
+                rows.push(make_proj_span(
+                    victim_tid,
+                    SpanId([0x88; 8]),
+                    base_ns + 1,
+                    proj,
+                    "victim",
+                    "delete_me",
+                ));
+            }
+            for i in 0..120u64 {
+                rows.push(make_proj_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    base_ns + 1_000 + i,
+                    proj,
+                    &format!("cpad_{tag}_{i}"),
+                    &format!("unique_ctok_{tag}_{i:04}_m_{}", i * 41),
+                ));
+            }
+            rows
+        };
+
+        let mut store = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        let s1_id = store
+            .flush_spans(&build_padded_file("proj_a", sid_a, "a", true), 10, 50)
+            .unwrap()
+            .zonemap
+            .segment_id;
+        let s2_id = store
+            .flush_spans(&build_padded_file("proj_b", sid_b, "b", false), 10, 50)
+            .unwrap()
+            .zonemap
+            .segment_id;
+        let (s3_id, s3_path) = {
+            let s3 = store
+                .flush_spans(&build_padded_file("proj_c", sid_c, "c", false), 10, 50)
+                .unwrap();
+            (s3.zonemap.segment_id, s3.path.clone())
+        };
+        let min_tidx = store
+            .segments
+            .iter()
+            .map(|s| fs::metadata(tidx_path_for_segment(&s.path)).unwrap().len())
+            .min()
+            .unwrap();
+
+        // Offload file 3 to cold object store.
+        let remote_key = format!("cold/seg_{s3_id:06}.tseg");
+        cold_store
+            .put(&remote_key, &fs::read(&s3_path).unwrap())
+            .unwrap();
+        let tidx_local = tidx_path_for_segment(&s3_path);
+        if tidx_local.exists() {
+            cold_store
+                .put(
+                    &format!("cold/seg_{s3_id:06}.tidx"),
+                    &fs::read(&tidx_local).unwrap(),
+                )
+                .unwrap();
+        }
+        assert!(
+            store
+                .mark_segment_cold(s3_id, remote_key, cold_store.clone())
+                .unwrap()
+        );
+        drop(store);
+        fs::write(db_dir.join("lww_unreconciled"), b"1").unwrap();
+
+        let mut cfg = local_db_cfg(&db_dir);
+        cfg.cold_store = Some(cold_store.clone());
+        let db = TrajectDb::open(cfg).expect("open case_b db with cold 3rd file");
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            victim_tid.to_hex()
+        ))
+        .expect("DELETE from file 1");
+
+        let cap = min_tidx.max(16);
+        {
+            let _guard = override_max_tidx_file_bytes_for_test(cap);
+            db.query("VACUUM").expect("VACUUM case B with cold 3rd file");
+        }
+        assert_eq!(
+            single_i64_cell(
+                &db,
+                &format!(
+                    "SELECT count() FROM spans WHERE trace_id = '{}'",
+                    shared_tid.to_hex()
+                )
+            ),
+            3,
+            "all 3 projects' spans including the cold 3rd file must remain readable"
+        );
+        drop(db);
+
+        let mut store_after =
+            trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        store_after.attach_cold_store(cold_store.clone()).unwrap();
+        let remaining_deleted: u64 = store_after
+            .segments
+            .iter()
+            .map(|s| s.deleted_row_count())
+            .sum();
+        assert_eq!(
+            remaining_deleted, 0,
+            "zero deleted rows may remain even when a 3rd equal-max_lsn file with common traces is cold"
+        );
+        let ids_after: Vec<u64> = store_after
+            .segments
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        assert!(!ids_after.contains(&s1_id), "file 1 must be rewritten");
+        assert!(ids_after.contains(&s2_id), "file 2 must keep its number {s2_id}");
+        assert!(ids_after.contains(&s3_id), "cold file 3 must keep its number {s3_id}");
+    }
+}
+
+#[test]
+fn manifest_raft_checkpoint_keeps_legacy_order_on_shard_reader_refresh_and_empty_folder() {
+    use trajectdb::storage::compactor::{ManifestCatalog, ManifestSegmentEntry, ObjectStoreManifest, RaftCheckpoint};
+
+    let tmp = DirGuard::new("manifest_raft_checkpoint_order");
+    let obj_dir = tmp.0.join("obj");
+    let build_segs_dir = tmp.0.join("build_segs");
+    fs::create_dir_all(&obj_dir).unwrap();
+    fs::create_dir_all(&build_segs_dir).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let prefix = "raft-cp-order";
+    let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+    let tid = TraceId([0x77; 16]);
+    let sid = SpanId([0x78; 8]);
+    let base_ns = 1_750_900_000_000_000_000u64;
+
+    // Build two remote segments where the OLDER copy sits in the HIGHER segment number (seg 2)
+    // with the LOWER max_lsn (5), and the NEWER copy sits in seg 1 with the HIGHER max_lsn (20).
+    // - Write-order `(max_lsn, segment_id)` picks seg 1 -> "newer_by_lsn"
+    // - Legacy `segment_id` order picks seg 2 -> "older_by_lsn_higher_id"
+    let mut builder = trajectdb::storage::columnar_seg::ColumnarStore::open(&build_segs_dir).unwrap();
+    builder
+        .flush_spans(
+            &[plain_span(tid, sid, base_ns + 100, "newer_by_lsn", SpanStatus::Ok, "newer")],
+            10,
+            20,
+        )
+        .unwrap();
+    builder
+        .flush_spans(
+            &[plain_span(
+                tid,
+                sid,
+                base_ns,
+                "older_by_lsn_higher_id",
+                SpanStatus::Ok,
+                "older",
+            )],
+            1,
+            5,
+        )
+        .unwrap();
+    let seg1 = builder.segments[0].clone();
+    let seg2 = builder.segments[1].clone();
+    assert!(seg1.zonemap.segment_id < seg2.zonemap.segment_id);
+    assert!(seg1.zonemap.max_lsn > seg2.zonemap.max_lsn);
+
+    let mut entries = Vec::new();
+    for seg in [&seg1, &seg2] {
+        let key = format!("{prefix}/segments/seg_{:06}.tseg", seg.zonemap.segment_id);
+        let bytes = fs::read(&seg.path).unwrap();
+        store.put(&key, &bytes).unwrap();
+        let tidx_path = tidx_path_for_segment(&seg.path);
+        if tidx_path.exists() {
+            store
+                .put(
+                    &format!("{prefix}/segments/seg_{:06}.tidx", seg.zonemap.segment_id),
+                    &fs::read(&tidx_path).unwrap(),
+                )
+                .unwrap();
+        }
+        entries.push(ManifestSegmentEntry {
+            segment_id: seg.zonemap.segment_id,
+            filename: format!("seg_{:06}.tseg", seg.zonemap.segment_id),
+            object_key: key,
+            file_size_bytes: bytes.len() as u64,
+            row_count: seg.zonemap.row_count as u64,
+            min_start_ns: seg.zonemap.min_start_ns,
+            max_start_ns: seg.zonemap.max_start_ns,
+            min_lsn: seg.zonemap.min_lsn,
+            max_lsn: seg.zonemap.max_lsn,
+        });
+    }
+    drop(builder);
+
+    let query_name = |db: &TrajectDb| -> String {
+        single_string_cell(
+            db,
+            &format!(
+                "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                tid.to_hex(),
+                sid.to_hex()
+            ),
+        )
+    };
+
+    // Epoch 1: NO raft_checkpoint (ordinary standalone object-store-primary store).
+    let mut m1 = ObjectStoreManifest::empty("node-1");
+    m1.epoch = 1;
+    m1.next_segment_id = 3;
+    m1.flushed_lsn = 20;
+    m1.segments = entries.clone();
+    m1.span_dedup_needed = Some(true);
+    m1.commit_nonce = "nonce-1".into();
+    assert!(catalog.try_commit(&m1).unwrap());
+
+    // 1. Control check: ordinary store without raft_checkpoint uses write-order ("newer_by_lsn").
+    let ordinary_dir = tmp.0.join("ordinary_db");
+    let ordinary_db =
+        TrajectDb::open(object_store_db_cfg(&ordinary_dir, store.clone(), prefix)).unwrap();
+    assert_eq!(
+        query_name(&ordinary_db),
+        "newer_by_lsn",
+        "ordinary store without raft_checkpoint must use write-order"
+    );
+    drop(ordinary_db);
+
+    // Open a read-only reader on Epoch 1 (before raft_checkpoint exists); verify it initially sees
+    // write-order ("newer_by_lsn"), then keep it open to test refresh to Epoch 2 below!
+    let refresh_reader_dir = tmp.0.join("refresh_reader_db");
+    let mut rr_cfg = object_store_db_cfg(&refresh_reader_dir, store.clone(), prefix);
+    rr_cfg.read_only = true;
+    let refresh_reader = TrajectDb::open(rr_cfg).unwrap();
+    assert_eq!(
+        query_name(&refresh_reader),
+        "newer_by_lsn",
+        "reader before raft_checkpoint appears uses write-order"
+    );
+
+    // Epoch 2: Same segments, NOW with `raft_checkpoint` set!
+    let mut m2 = m1.clone();
+    m2.epoch = 2;
+    m2.commit_nonce = "nonce-2".into();
+    m2.raft_checkpoint = Some(RaftCheckpoint {
+        shard_id: 7,
+        applied_index: 42,
+        captured_ns: base_ns,
+    });
+    assert!(catalog.try_commit(&m2).unwrap());
+
+    // 2. Reader that gets raft_checkpoint ONLY via manifest refresh must switch to legacy order!
+    let refreshed_epoch = refresh_reader.refresh_object_store_manifest().unwrap();
+    assert_eq!(refreshed_epoch, 2);
+    assert_eq!(
+        query_name(&refresh_reader),
+        "older_by_lsn_higher_id",
+        "reader receiving raft_checkpoint via refresh must switch to legacy segment_id order"
+    );
+    drop(refresh_reader);
+
+    // 3. Fresh read-only reader opening Epoch 2 directly must use legacy order!
+    let ro_dir = tmp.0.join("fresh_reader_db");
+    let mut ro_cfg = object_store_db_cfg(&ro_dir, store.clone(), prefix);
+    ro_cfg.read_only = true;
+    let ro_db = TrajectDb::open(ro_cfg).unwrap();
+    assert_eq!(
+        query_name(&ro_db),
+        "older_by_lsn_higher_id",
+        "fresh read-only reader mounting manifest with raft_checkpoint must use legacy order"
+    );
+    drop(ro_db);
+
+    // 4. Writable shard starting with a completely EMPTY folder (before its Raft group opens and
+    //    with no raft_apply_level.state on disk) must ALSO use legacy order AND must NOT write
+    //    raft_apply_level.state during open!
+    let empty_shard_dir = tmp.0.join("empty_shard_db");
+    let empty_shard_db =
+        TrajectDb::open(object_store_db_cfg(&empty_shard_dir, store.clone(), prefix)).unwrap();
+    assert_eq!(
+        query_name(&empty_shard_db),
+        "older_by_lsn_higher_id",
+        "writable shard starting with an empty folder must use legacy order when manifest has raft_checkpoint"
+    );
+    assert!(
+        !empty_shard_dir.join("raft_apply_level.state").exists(),
+        "mounting a manifest with raft_checkpoint must NOT pollute raft_apply_level or write raft_apply_level.state"
+    );
+    drop(empty_shard_db);
+
+    // 5. Writable shard reopening an existing local folder (still without raft_apply_level.state)
+    //    must also keep legacy order!
+    let shard_reopen_db =
+        TrajectDb::open(object_store_db_cfg(&empty_shard_dir, store.clone(), prefix)).unwrap();
+    assert_eq!(
+        query_name(&shard_reopen_db),
+        "older_by_lsn_higher_id",
+        "reopened shard mounting manifest with raft_checkpoint must keep legacy order"
+    );
+    drop(shard_reopen_db);
 }

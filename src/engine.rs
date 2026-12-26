@@ -5078,6 +5078,9 @@ fn refresh_primary_manifest_if_newer(
             // Phase 1 prepared off-lock; defer to the next poll tick without advancing the epoch.
             return Ok(false);
         };
+        if manifest.raft_checkpoint.is_some() {
+            db.columnar.set_manifest_has_raft_checkpoint(true);
+        }
         if !has_remote_merkle {
             db.merkle.attach_remote_store(store.clone(), &prefix);
             db.merkle.spawn_remote_pack_dir_prewarm();
@@ -5988,6 +5991,9 @@ impl TrajectDb {
                 object_store_manifest_mounted = true;
                 if let Some(manifest) = mounted {
                     mounted_manifest_span_dedup = manifest.span_dedup_needed;
+                    if manifest.raft_checkpoint.is_some() {
+                        columnar.set_manifest_has_raft_checkpoint(true);
+                    }
                     if read_only && let Some(cp) = manifest.raft_checkpoint {
                         let _ = raft_checkpoint.set(RaftCheckpointState::with_captured(
                             cp.shard_id,
@@ -6034,6 +6040,31 @@ impl TrajectDb {
             }
             if !read_only && !columnar.held_remote_deletes().is_empty() {
                 let _ = columnar.forget_missing_held_remote_segments(cs);
+            }
+        }
+        {
+            let (order_mode, reason) = columnar.write_order_startup_description();
+            if columnar.write_order() {
+                let issues =
+                    crate::storage::columnar_seg::scan_write_order_overlaps(&columnar.segments);
+                if let Some(ex) = issues.first_overlap {
+                    eprintln!(
+                        "[trajectdb] span order: {order_mode} ({reason}); overlapping_lsn_ranges={} (example: seg {} [{}, {}] and seg {} [{}, {}])",
+                        issues.overlap_count,
+                        ex.prev_seg_id,
+                        ex.prev_min_lsn,
+                        ex.prev_max_lsn,
+                        ex.seg_id,
+                        ex.min_lsn,
+                        ex.max_lsn,
+                    );
+                } else {
+                    eprintln!(
+                        "[trajectdb] span order: {order_mode} ({reason}); overlapping_lsn_ranges=0"
+                    );
+                }
+            } else {
+                eprintln!("[trajectdb] span order: {order_mode} ({reason})");
             }
         }
         if read_only
@@ -8428,7 +8459,7 @@ impl TrajectDb {
                     let mut id_mask = crate::storage::columnar_seg::ColMask::default();
                     id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
                     id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
-                    for seg in &columnar.segments {
+                    for seg in columnar.in_write_order() {
                         if seg.is_cold_remote() || seg.live_row_count() == 0 {
                             continue;
                         }
@@ -14988,6 +15019,9 @@ impl TrajectDb {
                 else {
                     unreachable!("can_swap_remote_segments verified under the same write lock");
                 };
+                if manifest.raft_checkpoint.is_some() {
+                    db.columnar.set_manifest_has_raft_checkpoint(true);
+                }
                 if manifest.span_dedup_needed == Some(true)
                     || (mounted_new
                         && (db.memtable_has_lww_attrs()
@@ -37609,6 +37643,9 @@ impl TrajectDb {
                         manifest.flushed_lsn,
                     )
             {
+                if manifest.raft_checkpoint.is_some() {
+                    db.columnar.set_manifest_has_raft_checkpoint(true);
+                }
                 if !has_remote_merkle {
                     db.merkle.attach_remote_store(ctx.store.clone(), &ctx.prefix);
                     db.merkle.spawn_remote_pack_dir_prewarm();
@@ -41376,7 +41413,7 @@ impl TrajectDb {
         // Phase 2: Brief read-lock snapshot of striped memtable, LWW tombstones, and segment Arcs.
         // Uses O(1/16) per-stripe `id_set` probing (skips untouched stripes and non-matching stripes!).
         let mut existing_state: HashMap<SpanLwwKey, ExistingSpanState> = HashMap::new();
-        let (segments_snap, snap_seg_ids, has_pending_cold_snap, merkle_handle) = loop {
+        let (segments_snap, snap_seg_ids, has_pending_cold_snap, merkle_handle, use_write_order) = loop {
             let needs_wait_flushing = {
                 let db = self
                     .inner
@@ -41566,10 +41603,11 @@ impl TrajectDb {
                     }
                 }
             }
-            let segs = db.columnar.in_write_order_or_id();
+            let use_wo = db.columnar.write_order();
+            let segs = db.columnar.in_write_order();
             let ids: HashSet<u64> = segs.iter().map(|s| s.zonemap.segment_id).collect();
             let has_pending = db.columnar.has_pending_cold();
-            break (segs, ids, has_pending, merkle);
+            break (segs, ids, has_pending, merkle, use_wo);
         };
 
         // Phase 3: Off-lock single-pass segment probe (ZERO DB lock held, ZERO O(N²) rescans!).
@@ -41648,7 +41686,12 @@ impl TrajectDb {
                 } else {
                     Vec::new()
                 };
-                let seg_rank = ((seg_pos as u128) << 32) | (row_idx as u128);
+                let seg_order = if use_write_order {
+                    seg_pos as u64
+                } else {
+                    seg_id
+                };
+                let seg_rank = ((seg_order as u128) << 32) | (row_idx as u128);
                 let entry = match existing_state.entry(key) {
                     std::collections::hash_map::Entry::Occupied(occ) => {
                         let entry = occ.into_mut();
@@ -44029,7 +44072,7 @@ pub(crate) struct EqualVersionConflict {
 /// `raft_apply_level.state` and (if present) any `multi_raft/shard_*/apply_level.state` files,
 /// taking the lowest level found. Returns `None` for standalone databases (when neither file
 /// exists; read/decode errors fall back conservatively to `APPLY_LEVEL_UNSTAMPED`).
-fn load_replay_apply_level(storage_root: &Path) -> Option<u32> {
+pub(crate) fn load_replay_apply_level(storage_root: &Path) -> Option<u32> {
     let mut level: Option<u32> = None;
     let direct_path = storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE);
     match crate::cluster::apply_level::load_apply_level_state(&direct_path) {
@@ -49307,7 +49350,7 @@ fn prune_secondary_indexes_for_erasure(
             let mut id_mask = crate::storage::columnar_seg::ColMask::default();
             id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
             id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
-            for seg in &db.columnar.segments {
+            for seg in db.columnar.in_write_order() {
                 if seg.is_cold_remote() || seg.live_row_count() == 0 {
                     continue;
                 }
@@ -56775,7 +56818,7 @@ impl TrajectDb {
                     let q = self.span_memtable.in_flight_inserts() == 0;
                     let sig: Vec<SegmentProofSig> = db
                         .columnar
-                        .snapshot_segments()
+                        .in_write_order()
                         .iter()
                         .map(|s| segment_proof_sig(s))
                         .collect();

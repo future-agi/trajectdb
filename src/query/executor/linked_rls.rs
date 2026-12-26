@@ -184,6 +184,7 @@ struct Snapshot<'a> {
     lww: bool,
     tombstones: Option<crate::engine::LwwTombstoneSnapshot>,
     tomb_kr: Option<crate::crypto::aead::KeyRing>,
+    write_order: bool,
 }
 
 impl<'a> Snapshot<'a> {
@@ -217,6 +218,7 @@ impl<'a> Snapshot<'a> {
                 lww: true,
                 tombstones: None,
                 tomb_kr: None,
+                write_order: false,
             });
         }
         let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
@@ -259,8 +261,6 @@ impl<'a> Snapshot<'a> {
         }
         if write_order {
             local.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
-        } else {
-            local.sort_by_key(|s| s.zonemap.segment_id);
         }
         Ok(Self {
             db,
@@ -273,6 +273,7 @@ impl<'a> Snapshot<'a> {
             lww,
             tombstones,
             tomb_kr,
+            write_order,
         })
     }
 
@@ -444,7 +445,11 @@ impl<'a> Snapshot<'a> {
         } else {
             for (i, seg) in self.local.iter().enumerate() {
                 self.qctx.check()?;
-                let order = i as u64;
+                let order = if self.write_order {
+                    i as u64
+                } else {
+                    seg.zonemap.segment_id
+                };
                 if !skip(order) {
                     // TRA-80: the trace and tenant Bloom prunes in `segment` trust a legacy
                     // segment only after its whole-file CRC.

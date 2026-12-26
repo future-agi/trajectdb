@@ -651,40 +651,112 @@ pub(crate) fn segment_write_order_key(seg: &ColumnarSegment) -> (u64, u64) {
     (seg.zonemap.max_lsn, seg.zonemap.segment_id)
 }
 
-/// Trim trailing items from a contiguous write-order run so the last selected item's `max_lsn`
-/// stays strictly below the next unselected item's `max_lsn`.
+/// Single rule for whether a write-order merge batch `[first ..= last]` may end before `next`.
+///
+/// Never stop inside a chain of segments sharing `min_lsn` unless the batch also started in that
+/// chain, and never stop while `next` shares `last.max_lsn`.
 #[inline]
-pub(crate) fn trim_trailing_lsn_tie_len<T, F>(
-    slice: &[T],
-    next_max_lsn: Option<u64>,
-    max_lsn_of: F,
+pub(crate) fn may_end_write_order_batch(
+    first: (u64, u64),
+    last: (u64, u64),
+    next: Option<(u64, u64)>,
+) -> bool {
+    let Some((next_min, next_max)) = next else {
+        return true;
+    };
+    next_max > last.1 && (next_min != last.0 || first.0 == last.0)
+}
+
+/// Trim the end of `all_sorted[run_start..run_end]` to the longest prefix that satisfies
+/// [`may_end_write_order_batch`] with respect to `all_sorted.get(end)`.
+pub(crate) fn trim_run_end_by_may_end<T, F>(
+    all_sorted: &[T],
+    run_start: usize,
+    run_end: usize,
+    lsn_range_of: F,
 ) -> usize
 where
-    F: Fn(&T) -> u64,
+    F: Fn(&T) -> (u64, u64),
 {
-    let Some(next_lsn) = next_max_lsn else {
-        return slice.len();
-    };
-    let mut end = slice.len();
-    while end > 0 && max_lsn_of(&slice[end - 1]) == next_lsn {
+    if run_start >= run_end {
+        return run_start;
+    }
+    let first = lsn_range_of(&all_sorted[run_start]);
+    let mut end = run_end;
+    while end > run_start {
+        let last = lsn_range_of(&all_sorted[end - 1]);
+        let next = all_sorted.get(end).map(&lsn_range_of);
+        if may_end_write_order_batch(first, last, next) {
+            return end;
+        }
         end -= 1;
     }
-    end
+    run_start
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WriteOrderOverlapExample {
+    pub prev_seg_id: u64,
+    pub prev_min_lsn: u64,
+    pub prev_max_lsn: u64,
+    pub seg_id: u64,
+    pub min_lsn: u64,
+    pub max_lsn: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WriteOrderRunIssues {
+    pub unknown_lsn_count: usize,
+    pub overlap_count: usize,
+    pub first_overlap: Option<WriteOrderOverlapExample>,
+    pub overlap_stopped_merge: bool,
+}
+
+impl WriteOrderRunIssues {
+    pub(crate) fn log_if_overlap_stopped_merge(&self, planner: &str) {
+        if !self.overlap_stopped_merge {
+            return;
+        }
+        if let Some(ex) = self.first_overlap {
+            eprintln!(
+                "[trajectdb] compaction ({planner}): {cnt} overlapping LSN range(s) prevented merging across a gap (example: seg {pseg} [{pmin}, {pmax}] and seg {seg} [{min}, {max}])",
+                cnt = self.overlap_count,
+                pseg = ex.prev_seg_id,
+                pmin = ex.prev_min_lsn,
+                pmax = ex.prev_max_lsn,
+                seg = ex.seg_id,
+                min = ex.min_lsn,
+                max = ex.max_lsn,
+            );
+        }
+    }
+}
+
+/// Count overlapping LSN ranges across `segments` in `(max_lsn, segment_id)` order using the
+/// exact rule of [`write_order_runs`] (`min_lsn <= prev_max_lsn && min_lsn != prev_min_lsn`).
+pub(crate) fn scan_write_order_overlaps(segments: &[Arc<ColumnarSegment>]) -> WriteOrderRunIssues {
+    let (_, _, issues) = write_order_runs(
+        segments,
+        |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
+        |_| Some(()),
+    );
+    issues
 }
 
 /// Partition segment descriptors into maximal contiguous write-order runs `(max_lsn, segment_id)`.
 ///
-/// Returns `(sorted_indices, runs)` where `sorted_indices` lists every item index sorted by
-/// `(max_lsn, segment_id)` and each `(start, end)` in `runs` indexes `sorted_indices`.
+/// Returns `(sorted_indices, runs, issues)` where `sorted_indices` lists every item index sorted
+/// by `(max_lsn, segment_id)` and each `(start, end)` in `runs` indexes `sorted_indices`.
 ///
 /// A run ends (and the item is excluded) on any item whose `bucket_of` returns `None`, whose
 /// `max_lsn == 0`, or whose `min_lsn > max_lsn`. A run also ends between adjacent items whose
-/// `[min_lsn, max_lsn]` ranges overlap without being equal, or when `bucket_of` changes.
+/// `[min_lsn, max_lsn]` ranges overlap with a different `min_lsn` (`min_lsn <= pmax && min_lsn != pmin`),
+/// or when `bucket_of` changes. This function prints nothing; callers log once per pass if needed.
 pub(crate) fn write_order_runs<T, B, FKey, FBucket>(
     items: &[T],
     key_of: FKey,
     bucket_of: FBucket,
-) -> (Vec<usize>, Vec<(usize, usize)>)
+) -> (Vec<usize>, Vec<(usize, usize)>, WriteOrderRunIssues)
 where
     B: PartialEq,
     FKey: Fn(&T) -> (u64, u64, u64),
@@ -697,6 +769,7 @@ where
     });
 
     let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut issues = WriteOrderRunIssues::default();
     let mut run_start: Option<usize> = None;
     let mut run_bucket: Option<B> = None;
     let mut prev_range: Option<(u64, u64, u64)> = None;
@@ -704,9 +777,7 @@ where
     for (pos, &idx) in sorted.iter().enumerate() {
         let (min_lsn, max_lsn, seg_id) = key_of(&items[idx]);
         if max_lsn == 0 || min_lsn > max_lsn {
-            eprintln!(
-                "[WARN] compaction: skipping segment {seg_id} with unknown LSN range [{min_lsn}, {max_lsn}]"
-            );
+            issues.unknown_lsn_count += 1;
             if let Some(rs) = run_start.take() {
                 runs.push((rs, pos));
             }
@@ -715,13 +786,28 @@ where
             continue;
         }
 
+        let curr_bucket = bucket_of(&items[idx]);
         if let Some((pmin, pmax, pseg)) = prev_range
             && min_lsn <= pmax
-            && (min_lsn, max_lsn) != (pmin, pmax)
+            && min_lsn != pmin
         {
-            eprintln!(
-                "[WARN] compaction: ending write-order run at overlapping LSN ranges seg {pseg} [{pmin}, {pmax}] and seg {seg_id} [{min_lsn}, {max_lsn}]"
-            );
+            issues.overlap_count += 1;
+            if issues.first_overlap.is_none() {
+                issues.first_overlap = Some(WriteOrderOverlapExample {
+                    prev_seg_id: pseg,
+                    prev_min_lsn: pmin,
+                    prev_max_lsn: pmax,
+                    seg_id,
+                    min_lsn,
+                    max_lsn,
+                });
+            }
+            if run_start.is_some()
+                && curr_bucket.is_some()
+                && run_bucket.as_ref() == curr_bucket.as_ref()
+            {
+                issues.overlap_stopped_merge = true;
+            }
             if let Some(rs) = run_start.take() {
                 runs.push((rs, pos));
             }
@@ -729,7 +815,7 @@ where
         }
         prev_range = Some((min_lsn, max_lsn, seg_id));
 
-        let Some(bucket) = bucket_of(&items[idx]) else {
+        let Some(bucket) = curr_bucket else {
             if let Some(rs) = run_start.take() {
                 runs.push((rs, pos));
             }
@@ -751,7 +837,73 @@ where
     if let Some(rs) = run_start {
         runs.push((rs, sorted.len()));
     }
-    (sorted, runs)
+    (sorted, runs, issues)
+}
+
+/// Shared local write-order batch planner used by both `plan_hot_merge_with_barriers` and
+/// `compact_local_unpinned_segments_with_barriers`.
+///
+/// Within each contiguous run `(run_start, run_end)`, greedily packs segments within
+/// `(max_rows, max_bytes, max_tidx_bytes)` and closes a batch only at an end satisfying
+/// [`may_end_write_order_batch`], cutting back to the start of any `min_lsn` chain otherwise.
+pub(crate) fn plan_bounded_write_order_batches<F>(
+    segments: &[Arc<ColumnarSegment>],
+    all_sorted: &[usize],
+    runs: &[(usize, usize)],
+    max_rows: usize,
+    max_bytes: u64,
+    max_tidx_bytes: u64,
+    tidx_bytes_of: F,
+) -> Vec<Vec<usize>>
+where
+    F: Fn(&ColumnarSegment) -> u64,
+{
+    let lsn_of = |pos: usize| {
+        let z = &segments[all_sorted[pos]].zonemap;
+        (z.min_lsn, z.max_lsn)
+    };
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    for &(run_start, run_end) in runs {
+        let mut pos = run_start;
+        while pos < run_end {
+            let batch_start = pos;
+            let first = lsn_of(batch_start);
+            let mut rows = 0usize;
+            let mut bytes = 0u64;
+            let mut tidx = 0u64;
+            let mut last_valid_end: Option<usize> = None;
+
+            for end in (batch_start + 1)..=run_end {
+                let seg = &segments[all_sorted[end - 1]];
+                let next_rows = rows.saturating_add(seg.zonemap.row_count as usize);
+                let next_bytes = bytes.saturating_add(seg.file_size_bytes);
+                let next_tidx = tidx.saturating_add(tidx_bytes_of(seg));
+                if end > batch_start + 1
+                    && (next_rows > max_rows || next_bytes > max_bytes || next_tidx > max_tidx_bytes)
+                {
+                    break;
+                }
+                rows = next_rows;
+                bytes = next_bytes;
+                tidx = next_tidx;
+                let last = (seg.zonemap.min_lsn, seg.zonemap.max_lsn);
+                let next = (end < all_sorted.len()).then(|| lsn_of(end));
+                if may_end_write_order_batch(first, last, next) {
+                    last_valid_end = Some(end);
+                }
+            }
+
+            if let Some(valid_end) = last_valid_end {
+                if valid_end.saturating_sub(batch_start) >= 2 {
+                    batches.push(all_sorted[batch_start..valid_end].to_vec());
+                }
+                pos = valid_end;
+            } else {
+                pos = batch_start + 1;
+            }
+        }
+    }
+    batches
 }
 
 /// Segment-level statistics & min/max zonemap for predicate pushdown and segment pruning.
@@ -7678,6 +7830,10 @@ pub struct ColumnarStore {
     /// Controls [`Self::write_order`] so single-server stores order equal-version spans by
     /// `(max_lsn, segment_id)` while cluster replicas preserve legacy segment-ID order.
     raft_apply_level: Arc<std::sync::atomic::AtomicU32>,
+    /// Set whenever a mounted or refreshed remote manifest carries a `raft_checkpoint`, keeping
+    /// legacy segment-ID order on shards (even before their Raft group opens on an empty disk)
+    /// and read-only readers without writing into `raft_apply_level`.
+    manifest_has_raft_checkpoint: bool,
     /// Plaintext cold-segment objects replaced by a TDE re-encrypt (`TRA-414`). They are deleted
     /// only once the caller's whole upgrade has succeeded, so a backup taken before the upgrade
     /// can still read them if a later step fails.
@@ -7950,6 +8106,7 @@ impl ColumnarStore {
             merkle_handle: None,
             compression_profile: CompressionProfile::Balanced,
             raft_apply_level: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+            manifest_has_raft_checkpoint: false,
             tde_retired_cold_objects: Vec::new(),
             held_remote_deletes,
             pending_remote_deletes,
@@ -8024,16 +8181,39 @@ impl ColumnarStore {
         self.raft_apply_level = raft_apply_level;
     }
 
+    pub(crate) fn set_manifest_has_raft_checkpoint(&mut self, has_checkpoint: bool) {
+        self.manifest_has_raft_checkpoint = has_checkpoint;
+    }
+
     /// True when this store orders equal-version spans and compaction batches by write order
-    /// `(max_lsn, segment_id)`. Disabled whenever a Raft shard owns the store or a forwarded
-    /// replicated apply level is active on the current thread so cluster replicas preserve exact
-    /// legacy ordering.
+    /// `(max_lsn, segment_id)`. Disabled whenever a Raft shard owns the store, a mounted/refreshed
+    /// manifest carries a `raft_checkpoint`, or a forwarded replicated apply level is active on
+    /// the current thread so cluster replicas preserve exact legacy ordering.
     #[inline]
     pub(crate) fn write_order(&self) -> bool {
-        self.raft_apply_level
-            .load(std::sync::atomic::Ordering::Acquire)
-            == u32::MAX
+        !self.manifest_has_raft_checkpoint
+            && self
+                .raft_apply_level
+                .load(std::sync::atomic::Ordering::Acquire)
+                == u32::MAX
             && crate::cluster::apply_level::forwarded_apply_level().is_none()
+    }
+
+    /// Describe the active span ordering mode and why it was chosen (for startup logging).
+    pub(crate) fn write_order_startup_description(&self) -> (&'static str, String) {
+        if self.manifest_has_raft_checkpoint {
+            return ("segment_id", "manifest has raft_checkpoint".to_string());
+        }
+        let lvl = self
+            .raft_apply_level
+            .load(std::sync::atomic::Ordering::Acquire);
+        if lvl != u32::MAX {
+            return ("segment_id", format!("raft_apply_level={lvl}"));
+        }
+        if let Some(fwd) = crate::cluster::apply_level::forwarded_apply_level() {
+            return ("segment_id", format!("forwarded_apply_level={fwd}"));
+        }
+        ("write_order", "standalone store".to_string())
     }
 
     /// Snapshot of active segments in write order `(max_lsn, segment_id)` when [`Self::write_order`]
@@ -10145,7 +10325,7 @@ impl ColumnarStore {
             );
         }
 
-        let (all_sorted, raw_runs) = write_order_runs(
+        let (all_sorted, raw_runs, run_issues) = write_order_runs(
             &self.segments,
             |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
             |s| {
@@ -10156,18 +10336,15 @@ impl ColumnarStore {
                 }
             },
         );
+        run_issues.log_if_overlap_stopped_merge("compact_tenant_partitioned");
         let mut runs: Vec<Vec<u64>> = Vec::new();
         for (run_start, run_end) in raw_runs {
-            let next_max_lsn = all_sorted
-                .get(run_end)
-                .map(|&idx| self.segments[idx].zonemap.max_lsn);
-            let safe_len = trim_trailing_lsn_tie_len(
-                &all_sorted[run_start..run_end],
-                next_max_lsn,
-                |&idx| self.segments[idx].zonemap.max_lsn,
-            );
-            if safe_len > 0 {
-                let seg_ids: Vec<u64> = all_sorted[run_start..run_start + safe_len]
+            let safe_end = trim_run_end_by_may_end(&all_sorted, run_start, run_end, |&idx| {
+                let z = &self.segments[idx].zonemap;
+                (z.min_lsn, z.max_lsn)
+            });
+            if safe_end > run_start {
+                let seg_ids: Vec<u64> = all_sorted[run_start..safe_end]
                     .iter()
                     .map(|&idx| self.segments[idx].zonemap.segment_id)
                     .collect();

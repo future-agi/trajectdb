@@ -47,12 +47,6 @@ pub struct ManifestSegmentEntry {
 }
 
 impl ManifestSegmentEntry {
-    /// Canonical write-order key `(max_lsn, segment_id)` matching local segment ordering.
-    #[inline]
-    pub fn write_order_key(&self) -> (u64, u64) {
-        (self.max_lsn, self.segment_id)
-    }
-
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("segment_id".into(), JsonValue::Int(self.segment_id as i64));
@@ -1933,14 +1927,17 @@ impl StatelessCompactor {
         // Plan strictly over contiguous write-order `(max_lsn, segment_id)` runs so compaction
         // never merges across a skipped (large, pinned, zero-LSN, or non-equal overlapping-LSN)
         // segment and never promotes an older batch past a same-`max_lsn` successor.
-        let (sorted_indices, raw_runs) = crate::storage::columnar_seg::write_order_runs(
-            &raw_base_segments,
-            |s| (s.min_lsn, s.max_lsn, s.segment_id),
-            |s| {
-                (s.row_count < self.target_segment_rows && !self.is_segment_pinned(s.segment_id))
-                    .then_some(())
-            },
-        );
+        let (sorted_indices, raw_runs, run_issues) =
+            crate::storage::columnar_seg::write_order_runs(
+                &raw_base_segments,
+                |s| (s.min_lsn, s.max_lsn, s.segment_id),
+                |s| {
+                    (s.row_count < self.target_segment_rows
+                        && !self.is_segment_pinned(s.segment_id))
+                        .then_some(())
+                },
+            );
+        run_issues.log_if_overlap_stopped_merge("s3_compactor");
         let all_base_segments: Vec<ManifestSegmentEntry> = sorted_indices
             .into_iter()
             .map(|idx| raw_base_segments[idx].clone())
@@ -1951,9 +1948,7 @@ impl StatelessCompactor {
             .collect();
 
         // Pick the longest valid window within `(max_segments, max_rows)`; on a tie pick the
-        // lowest start. A window may end only where the next segment has a strictly higher
-        // `max_lsn`, and may start inside an equal-`max_lsn` group only if it ends at the end of
-        // that exact group (letting oversized equal-`max_lsn` groups compact in bounded tail parts).
+        // lowest start. Every candidate end is validated by `may_end_write_order_batch`.
         let best_bounded_slice = |all: &[ManifestSegmentEntry],
                                   run_start: usize,
                                   run_end: usize|
@@ -1961,62 +1956,28 @@ impl StatelessCompactor {
             if max_segments < 2 || run_end.saturating_sub(run_start) < 2 {
                 return None;
             }
-            let safe_len = crate::storage::columnar_seg::trim_trailing_lsn_tie_len(
-                &all[run_start..run_end],
-                all.get(run_end).map(|s| s.max_lsn),
-                |s| s.max_lsn,
-            );
-            let safe_end = run_start + safe_len;
-            if safe_end.saturating_sub(run_start) < 2 {
-                return None;
-            }
             let mut best: Option<(usize, usize)> = None;
-            for start in run_start..safe_end {
-                let starts_inside_group = start > 0 && all[start - 1].max_lsn == all[start].max_lsn;
-                if starts_inside_group {
-                    let grp_lsn = all[start].max_lsn;
-                    let mut g_end = start + 1;
-                    while g_end < safe_end && all[g_end].max_lsn == grp_lsn {
-                        g_end += 1;
-                    }
-                    let g_len = g_end - start;
-                    if g_len >= 2 && g_len <= max_segments {
-                        let g_rows = all[start..g_end]
-                            .iter()
-                            .fold(0usize, |acc, s| acc.saturating_add(s.row_count as usize));
-                        if g_rows <= max_rows
-                            && best.is_none_or(|(bs, be)| g_len > (be - bs))
-                        {
-                            best = Some((start, g_end));
-                        }
-                    }
-                    continue;
-                }
-
-                let mut pos = start;
-                let mut chosen_len = 0usize;
-                let mut chosen_rows = 0usize;
-                while pos < safe_end {
-                    let grp_lsn = all[pos].max_lsn;
-                    let mut g_end = pos + 1;
-                    while g_end < safe_end && all[g_end].max_lsn == grp_lsn {
-                        g_end += 1;
-                    }
-                    let g_len = g_end - pos;
-                    let g_rows = all[pos..g_end]
-                        .iter()
-                        .fold(0usize, |acc, s| acc.saturating_add(s.row_count as usize));
-                    if chosen_len + g_len > max_segments
-                        || chosen_rows.saturating_add(g_rows) > max_rows
-                    {
+            for start in run_start..run_end {
+                let first = (all[start].min_lsn, all[start].max_lsn);
+                let mut rows = 0usize;
+                let mut last_valid_end: Option<usize> = None;
+                let max_end = run_end.min(start.saturating_add(max_segments));
+                for end in (start + 1)..=max_end {
+                    rows = rows.saturating_add(all[end - 1].row_count as usize);
+                    if rows > max_rows {
                         break;
                     }
-                    chosen_len += g_len;
-                    chosen_rows = chosen_rows.saturating_add(g_rows);
-                    pos = g_end;
+                    let last = (all[end - 1].min_lsn, all[end - 1].max_lsn);
+                    let next = all.get(end).map(|s| (s.min_lsn, s.max_lsn));
+                    if crate::storage::columnar_seg::may_end_write_order_batch(first, last, next) {
+                        last_valid_end = Some(end);
+                    }
                 }
-                if chosen_len >= 2 && best.is_none_or(|(bs, be)| chosen_len > (be - bs)) {
-                    best = Some((start, pos));
+                if let Some(end) = last_valid_end {
+                    let len = end - start;
+                    if len >= 2 && best.is_none_or(|(bs, be)| len > (be - bs)) {
+                        best = Some((start, end));
+                    }
                 }
             }
             best
@@ -3433,7 +3394,7 @@ where
         return Vec::new();
     }
 
-    let (all_sorted, runs) = crate::storage::columnar_seg::write_order_runs(
+    let (all_sorted, runs, run_issues) = crate::storage::columnar_seg::write_order_runs(
         segments,
         |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
         |s| {
@@ -3449,30 +3410,47 @@ where
             }
         },
     );
+    run_issues.log_if_overlap_stopped_merge("auto_tenant_compactor");
+    let lsn_of = |pos: usize| {
+        let z = &segments[all_sorted[pos]].zonemap;
+        (z.min_lsn, z.max_lsn)
+    };
     for (run_start, run_end) in runs {
-        let next_max_lsn = all_sorted
-            .get(run_end)
-            .map(|&idx| segments[idx].zonemap.max_lsn);
-        let safe_len = crate::storage::columnar_seg::trim_trailing_lsn_tie_len(
-            &all_sorted[run_start..run_end],
-            next_max_lsn,
-            |&idx| segments[idx].zonemap.max_lsn,
-        );
-        let capped_end = run_start + safe_len.min(max_per_cycle);
-        let final_len = if capped_end < run_start + safe_len {
-            crate::storage::columnar_seg::trim_trailing_lsn_tie_len(
-                &all_sorted[run_start..capped_end],
-                Some(segments[all_sorted[capped_end]].zonemap.max_lsn),
-                |&idx| segments[idx].zonemap.max_lsn,
-            )
-        } else {
-            safe_len
-        };
-        if final_len >= min_req {
-            return all_sorted[run_start..run_start + final_len]
-                .iter()
-                .map(|&idx| segments[idx].clone())
-                .collect();
+        let mut win_start = run_start;
+        while win_start < run_end {
+            let first = lsn_of(win_start);
+            let max_end = run_end.min(win_start.saturating_add(max_per_cycle));
+            let mut last_valid_end: Option<usize> = None;
+            for end in (win_start + 1)..=max_end {
+                let last = lsn_of(end - 1);
+                let next = (end < all_sorted.len()).then(|| lsn_of(end));
+                if crate::storage::columnar_seg::may_end_write_order_batch(first, last, next) {
+                    last_valid_end = Some(end);
+                }
+            }
+            if let Some(valid_end) = last_valid_end {
+                if valid_end.saturating_sub(win_start) >= min_req {
+                    let window: Vec<Arc<ColumnarSegment>> = all_sorted[win_start..valid_end]
+                        .iter()
+                        .map(|&idx| segments[idx].clone())
+                        .collect();
+                    if discover_tenant_repack_work(&window, config)
+                        .map(|w| w.is_some())
+                        .unwrap_or(true)
+                    {
+                        return window;
+                    }
+                }
+                win_start = valid_end;
+            } else {
+                // Skip an equal-`max_lsn` group larger than `max_per_cycle` (or blocked at
+                // `run_end`) as a whole so later windows inside the run are still visited.
+                let grp_lsn = segments[all_sorted[win_start]].zonemap.max_lsn;
+                while win_start < run_end && segments[all_sorted[win_start]].zonemap.max_lsn == grp_lsn
+                {
+                    win_start += 1;
+                }
+            }
         }
     }
     Vec::new()
@@ -3566,7 +3544,7 @@ where
             }
         }
     } else {
-        let (all_sorted, runs) = crate::storage::columnar_seg::write_order_runs(
+        let (all_sorted, runs, run_issues) = crate::storage::columnar_seg::write_order_runs(
             &snapshot,
             |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
             |s| {
@@ -3586,65 +3564,16 @@ where
                 }
             },
         );
-        for (run_start, run_end) in runs {
-            let next_max_lsn = all_sorted
-                .get(run_end)
-                .map(|&idx| snapshot[idx].zonemap.max_lsn);
-            let safe_len = crate::storage::columnar_seg::trim_trailing_lsn_tie_len(
-                &all_sorted[run_start..run_end],
-                next_max_lsn,
-                |&idx| snapshot[idx].zonemap.max_lsn,
-            );
-            let run = &all_sorted[run_start..run_start + safe_len];
-            let mut curr_batch: Vec<usize> = Vec::new();
-            let mut curr_rows = 0usize;
-            let mut curr_bytes = 0u64;
-            let mut curr_tidx_bytes = 0u64;
-            let mut rpos = 0usize;
-            while rpos < run.len() {
-                let grp_lsn = snapshot[run[rpos]].zonemap.max_lsn;
-                let mut g_end = rpos + 1;
-                while g_end < run.len() && snapshot[run[g_end]].zonemap.max_lsn == grp_lsn {
-                    g_end += 1;
-                }
-                let grp = &run[rpos..g_end];
-                rpos = g_end;
-
-                let mut grp_rows = 0usize;
-                let mut grp_bytes = 0u64;
-                let mut grp_tidx = 0u64;
-                for &idx in grp {
-                    grp_rows = grp_rows.saturating_add(snapshot[idx].zonemap.row_count as usize);
-                    grp_bytes = grp_bytes.saturating_add(snapshot[idx].file_size_bytes);
-                    grp_tidx = grp_tidx.saturating_add(seg_tidx_bytes(&snapshot[idx]));
-                }
-                let exceeds_budget = curr_rows.saturating_add(grp_rows)
-                    > MAX_SPANS_PER_COMPACTION_BATCH
-                    || curr_bytes.saturating_add(grp_bytes) > MAX_DISK_BYTES_PER_COMPACTED_SEG
-                    || curr_tidx_bytes.saturating_add(grp_tidx) > tidx_batch_budget;
-                if !curr_batch.is_empty() && exceeds_budget {
-                    batches.push(std::mem::take(&mut curr_batch));
-                    curr_rows = 0;
-                    curr_bytes = 0;
-                    curr_tidx_bytes = 0;
-                }
-                if curr_batch.is_empty()
-                    && grp.len() > 1
-                    && (grp_rows > MAX_SPANS_PER_COMPACTION_BATCH
-                        || grp_bytes > MAX_DISK_BYTES_PER_COMPACTED_SEG
-                        || grp_tidx > tidx_batch_budget)
-                {
-                    continue;
-                }
-                curr_batch.extend_from_slice(grp);
-                curr_rows = curr_rows.saturating_add(grp_rows);
-                curr_bytes = curr_bytes.saturating_add(grp_bytes);
-                curr_tidx_bytes = curr_tidx_bytes.saturating_add(grp_tidx);
-            }
-            if !curr_batch.is_empty() {
-                batches.push(curr_batch);
-            }
-        }
+        run_issues.log_if_overlap_stopped_merge("compact_local_unpinned");
+        batches = crate::storage::columnar_seg::plan_bounded_write_order_batches(
+            &snapshot,
+            &all_sorted,
+            &runs,
+            MAX_SPANS_PER_COMPACTION_BATCH,
+            MAX_DISK_BYTES_PER_COMPACTED_SEG,
+            tidx_batch_budget,
+            seg_tidx_bytes,
+        );
     }
     let active_batches: Vec<Vec<usize>> = batches.into_iter().filter(|b| b.len() >= 2).collect();
     if active_batches.is_empty() {
@@ -3848,7 +3777,7 @@ where
             }
         }
     } else {
-        let (all_sorted, raw_runs) = crate::storage::columnar_seg::write_order_runs(
+        let (all_sorted, raw_runs, run_issues) = crate::storage::columnar_seg::write_order_runs(
             &snapshot,
             |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
             |s| {
@@ -3863,18 +3792,20 @@ where
                 }
             },
         );
+        run_issues.log_if_overlap_stopped_merge("compact_local_unpinned_tenant");
         for (run_start, run_end) in raw_runs {
-            let next_max_lsn = all_sorted
-                .get(run_end)
-                .map(|&idx| snapshot[idx].zonemap.max_lsn);
-            let safe_len = crate::storage::columnar_seg::trim_trailing_lsn_tie_len(
-                &all_sorted[run_start..run_end],
-                next_max_lsn,
-                |&idx| snapshot[idx].zonemap.max_lsn,
+            let safe_end = crate::storage::columnar_seg::trim_run_end_by_may_end(
+                &all_sorted,
+                run_start,
+                run_end,
+                |&idx| {
+                    let z = &snapshot[idx].zonemap;
+                    (z.min_lsn, z.max_lsn)
+                },
             );
-            if safe_len > 0 {
+            if safe_end > run_start {
                 runs.push(
-                    all_sorted[run_start..run_start + safe_len]
+                    all_sorted[run_start..safe_end]
                         .iter()
                         .map(|&idx| snapshot[idx].clone())
                         .collect(),
@@ -4086,6 +4017,62 @@ fn compact_span_tenant_tuple(s: &Span) -> (&str, &str, &str, &str) {
 /// for each output segment, allowing callers (such as `engine.rs`) to perform all reading, LWW
 /// deduplication, sorting, compression, and disk writes without blocking concurrent readers!
 #[allow(clippy::too_many_arguments)]
+struct TenantRepackWork {
+    tenant_rows_by_seg: BTreeMap<String, Vec<(usize, Vec<u32>)>>,
+    tenant_total_rows: BTreeMap<String, usize>,
+}
+
+/// Discover per-tenant live rows across `selected` and return `Some(work)` only when the window
+/// has real repack work (a splittable tenant, a fragmented tenant across >= 2 segments, or >= 2
+/// segments that can shrink within `target_rows`).
+fn discover_tenant_repack_work(
+    selected: &[Arc<ColumnarSegment>],
+    config: &AutoTenantCompactorConfig,
+) -> Result<Option<TenantRepackWork>> {
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let dedicated_thresh = config.tenant_split_threshold_rows.max(1);
+    let target_rows = config
+        .tenant_split_threshold_rows
+        .clamp(16_384, 524_288);
+
+    let mut tenant_rows_by_seg: BTreeMap<String, Vec<(usize, Vec<u32>)>> = BTreeMap::new();
+    let mut tenant_total_rows: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_live_rows = 0usize;
+
+    for (seg_idx, seg) in selected.iter().enumerate() {
+        let local_map = extract_primary_tenant_rows(seg)?;
+        for (tid, rids) in local_map {
+            if rids.is_empty() {
+                continue;
+            }
+            total_live_rows = total_live_rows.saturating_add(rids.len());
+            *tenant_total_rows.entry(tid.clone()).or_insert(0) += rids.len();
+            tenant_rows_by_seg
+                .entry(tid)
+                .or_default()
+                .push((seg_idx, rids));
+        }
+    }
+    if tenant_total_rows.is_empty() {
+        return Ok(None);
+    }
+
+    let has_splittable_tenant = tenant_total_rows
+        .iter()
+        .any(|(tid, &cnt)| !tid.is_empty() && cnt >= dedicated_thresh);
+    let has_fragmented_tenant = tenant_rows_by_seg.values().any(|segs| segs.len() >= 2);
+    let can_shrink_segments = selected.len() >= 2 && total_live_rows <= target_rows;
+    if !has_splittable_tenant && !has_fragmented_tenant && !can_shrink_segments {
+        return Ok(None);
+    }
+    Ok(Some(TenantRepackWork {
+        tenant_rows_by_seg,
+        tenant_total_rows,
+    }))
+}
+
 pub fn build_tenant_repack_offlock<F>(
     selected: &[Arc<ColumnarSegment>],
     total_store_segments: usize,
@@ -4165,39 +4152,13 @@ where
         .tenant_split_threshold_rows
         .clamp(16_384, 524_288);
 
-    // Pass 1: Discover `(tenant -> [(seg_idx, live_row_ids)])` without hydrating full spans.
-    let mut tenant_rows_by_seg: BTreeMap<String, Vec<(usize, Vec<u32>)>> = BTreeMap::new();
-    let mut tenant_total_rows: BTreeMap<String, usize> = BTreeMap::new();
-    let mut total_live_rows = 0usize;
-
-    for (seg_idx, seg) in selected.iter().enumerate() {
-        let local_map = extract_primary_tenant_rows(seg)?;
-        for (tid, rids) in local_map {
-            if rids.is_empty() {
-                continue;
-            }
-            total_live_rows = total_live_rows.saturating_add(rids.len());
-            *tenant_total_rows.entry(tid.clone()).or_insert(0) += rids.len();
-            tenant_rows_by_seg
-                .entry(tid)
-                .or_default()
-                .push((seg_idx, rids));
-        }
-    }
-    if tenant_total_rows.is_empty() {
+    let Some(TenantRepackWork {
+        tenant_rows_by_seg,
+        tenant_total_rows,
+    }) = discover_tenant_repack_work(selected, config)?
+    else {
         return Ok(None);
-    }
-
-    // Convergence guard: only repack when splitting a tenant into its own pure segment,
-    // consolidating a tenant fragmented across >= 2 segments, or shrinking total segment count!
-    let has_splittable_tenant = tenant_total_rows
-        .iter()
-        .any(|(tid, &cnt)| !tid.is_empty() && cnt >= dedicated_thresh);
-    let has_fragmented_tenant = tenant_rows_by_seg.values().any(|segs| segs.len() >= 2);
-    let can_shrink_segments = selected.len() >= 2 && total_live_rows <= target_rows;
-    if !has_splittable_tenant && !has_fragmented_tenant && !can_shrink_segments {
-        return Ok(None);
-    }
+    };
 
     // Partition tenants into dedicated tenant-pure groups vs packed small-tenant groups.
     let mut groups: Vec<(bool, Vec<String>)> = Vec::new();
@@ -4604,10 +4565,17 @@ pub fn run_auto_compaction_pass_on_stores(
     }
 
     let snapshot = columnar.snapshot_segments();
+    let write_order = columnar.write_order();
     // Detached pending cold segments may hold older versions of keys tombstoned locally;
     // inflate `total_segs` so `build_tenant_repack_offlock` keeps `retain_tombstones == true`.
     let total_segs = snapshot.len() + usize::from(columnar.has_pending_cold());
-    let selected = select_mixed_segments_for_cycle(&snapshot, config);
+    let selected = select_mixed_segments_for_cycle_with_pin_check_and_barriers(
+        &snapshot,
+        config,
+        |_| false,
+        &[],
+        write_order,
+    );
     let mixed_detected = selected.len();
 
     let mut segments_repacked = 0usize;
@@ -4619,7 +4587,7 @@ pub fn run_auto_compaction_pass_on_stores(
         let dir = columnar.dir().to_path_buf();
         let kr = columnar.key_ring_clone();
         let compression_profile = columnar.compression_profile();
-        if let Some(plan) = build_tenant_repack_offlock_with_profile(
+        if let Some(plan) = build_tenant_repack_offlock_with_order(
             &selected,
             total_segs,
             &dir,
@@ -4627,6 +4595,7 @@ pub fn run_auto_compaction_pass_on_stores(
             kr,
             None,
             compression_profile,
+            write_order,
             || Ok(columnar.reserve_offlock_flush_slot()),
         )? {
             let in_cnt = plan.replaced_segments.len();
@@ -4705,6 +4674,18 @@ pub fn run_auto_compaction_pass(
 
     if let Some(ref sd) = segs_dir {
         let mut columnar = ColumnarStore::open_with_keyring(sd, key_ring)?;
+        let folder_level = crate::engine::load_replay_apply_level(data_dir).or_else(|| {
+            if sd == data_dir {
+                data_dir
+                    .parent()
+                    .and_then(crate::engine::load_replay_apply_level)
+            } else {
+                None
+            }
+        });
+        if let Some(level) = folder_level {
+            columnar.set_raft_apply_level(Arc::new(std::sync::atomic::AtomicU32::new(level)));
+        }
         return run_auto_compaction_pass_on_stores(&mut columnar, eval_lsm.as_mut(), config);
     }
 
@@ -6011,5 +5992,177 @@ mod tests {
         assert!(!spans[0].attributes.contains_key("input"));
 
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn same_min_lsn_chain_across_hours_converges_to_one_file() {
+        let hour_ns = 3_600_000_000_000u64;
+        let h9_ns = 1_750_000_000_000_000_000u64 - (1_750_000_000_000_000_000u64 % hour_ns)
+            + 9 * hour_ns
+            + 1_000;
+        let h10_ns = h9_ns + hour_ns;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_s3_min_lsn_chain_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&obj_dir).unwrap();
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(crate::storage::object_store::LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "min-lsn-chain-test";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let shared_tid = TraceId::new_random();
+        let shared_sid = SpanId::new_random();
+
+        // [1,4] h9, [5,12] h9, [5,12] h10, [13,16] h10, [17,20] h10
+        let specs: &[(u64, u64, u64, u64, Option<u64>)] = &[
+            (1, 1, 4, h9_ns, Some(10)),
+            (2, 5, 12, h9_ns + 10, Some(20)),
+            (3, 5, 12, h10_ns, Some(30)),
+            (4, 13, 16, h10_ns + 10, Some(40)),
+            (5, 17, 20, h10_ns + 20, None),
+        ];
+        for &(seg_id, min_lsn, max_lsn, ts, tok) in specs {
+            let mut rows = vec![make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                ts,
+                Some("p1"),
+            )];
+            if let Some(out_tok) = tok {
+                let mut sp = make_test_span(shared_tid, shared_sid, ts + 1, Some("p1"));
+                sp.output_tokens = out_tok;
+                rows.push(sp);
+            }
+            publish_segment_with_lsn(&store, &catalog, &seg_dir, seg_id, min_lsn, max_lsn, &rows);
+        }
+
+        let compactor =
+            StatelessCompactor::new("w-min-lsn-chain", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+
+        // Pass 1 merges hour-10 [5,12], [13,16], [17,20] into [5,20] (3*2 >= 5).
+        let r1 = compactor.compact_once(16, 250_000).unwrap();
+        assert!(r1.committed, "first pass must commit");
+        let after_p1 = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(store.as_ref())
+            .unwrap();
+        assert_eq!(
+            after_p1.len(),
+            3,
+            "pass 1 should compact the 3 hour-10 files into [5,20], leaving 3 files"
+        );
+
+        // Pass 2 must NOT merge [1,4]+[5,12] alone (blocked by may_end against [5,20]); it merges
+        // all 3 into one single file [1,20].
+        let mut passes = 1usize;
+        while passes < 10 {
+            let r = compactor.compact_once(16, 250_000).unwrap();
+            if !r.committed {
+                break;
+            }
+            passes += 1;
+        }
+
+        let final_segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(store.as_ref())
+            .unwrap();
+        assert_eq!(
+            final_segs.len(),
+            1,
+            "S3 [1,4] h9, [5,12] h9, [5,12] h10, [13,16] h10, [17,20] h10 must converge to 1 file (passes={passes})"
+        );
+        assert_eq!((final_segs[0].min_lsn, final_segs[0].max_lsn), (1, 20));
+        let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+        let winner = spans
+            .iter()
+            .find(|s| s.trace_id == shared_tid && s.span_id == shared_sid)
+            .expect("shared span must survive");
+        assert_eq!(winner.output_tokens, 40, "newest copy must win");
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn auto_tenant_compactor_advances_through_run_visiting_all_40_files_119_customers() {
+        let nonce = SpanId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("trajectdb_auto_40x32k_119_{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let num_files = 40usize;
+        let rows_per_file = 32_768usize;
+        let num_customers = 119usize;
+        let base_ns = 1_750_000_000_000_000_000u64;
+
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        let mut initial_ids: HashSet<u64> = HashSet::with_capacity(num_files);
+
+        for file_idx in 0..num_files {
+            let mut spans = Vec::with_capacity(rows_per_file);
+            for row_idx in 0..rows_per_file {
+                let global_idx = (file_idx * rows_per_file + row_idx) as u64;
+                let cust_idx = (file_idx * 7 + row_idx) % num_customers;
+                let mut tb = [0u8; 16];
+                tb[0..8].copy_from_slice(&(cust_idx as u64).to_be_bytes());
+                tb[8..16].copy_from_slice(&(global_idx / 64).to_be_bytes());
+                let mut sb = [0u8; 8];
+                sb.copy_from_slice(&(global_idx + 1).to_be_bytes());
+                let mut sp = Span {
+                    trace_id: TraceId(tb),
+                    span_id: SpanId(sb),
+                    name: "s".into(),
+                    start_ns: base_ns + global_idx,
+                    end_ns: base_ns + global_idx + 1,
+                    status: crate::model::span::SpanStatus::Ok,
+                    ..Span::default()
+                };
+                sp.attributes.insert("project_id".into(), JsonValue::String(format!("cust_{cust_idx:03}")));
+                spans.push(sp);
+            }
+            let min_lsn = (file_idx as u64) * 100 + 1;
+            let max_lsn = min_lsn + 50;
+            let seg = store.flush_spans(&spans, min_lsn, max_lsn).unwrap();
+            initial_ids.insert(seg.zonemap.segment_id);
+        }
+        assert_eq!(initial_ids.len(), num_files);
+
+        let cfg = AutoTenantCompactorConfig::default();
+        let mut passes = 0usize;
+        while passes < 64 {
+            let res = run_auto_compaction_pass_on_stores(&mut store, None, &cfg).unwrap();
+            if !res.did_work {
+                break;
+            }
+            passes += 1;
+        }
+
+        let untouched: Vec<u64> = store
+            .segments
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .filter(|id| initial_ids.contains(id))
+            .collect();
+        assert!(
+            untouched.is_empty(),
+            "auto tenant compactor must advance through the run and visit all {num_files} files (untouched={:?}, passes={passes})",
+            untouched
+        );
+        let total_rows: u64 = store.segments.iter().map(|s| s.live_row_count()).sum();
+        assert_eq!(
+            total_rows,
+            (num_files * rows_per_file) as u64,
+            "all rows must be preserved across auto tenant compaction passes"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

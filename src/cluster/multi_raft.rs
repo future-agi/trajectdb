@@ -89708,10 +89708,26 @@ mod routed_replication_tests {
             }
 
             // Restart replica_b to verify `raft_apply_level.state` keeps write_order() disabled
-            // immediately upon reopen and across subsequent replicated entries.
+            // AND restores `rollup_shard_apply_level()` immediately upon reopen before the Raft
+            // group even opens.
             drop(group_b);
             drop(db_b);
-            let (db_b, group_b) = open_replica(&db_dir_b, &raft_dir_b, 2)?;
+            let db_b = Arc::new(TrajectDb::open(DbConfig::new(&db_dir_b))?);
+            assert_eq!(
+                db_b.rollup_shard_apply_level(),
+                Some(level),
+                "reopened replica_b must restore rollup_shard_apply_level() at level {level} right at open"
+            );
+            let mut cfg_b = ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                &raft_dir_b,
+                Arc::clone(&db_b),
+            );
+            cfg_b.apply_level_max_override = Some(level);
+            let group_b = ShardRaftGroup::open(cfg_b)?;
 
             apply_both(
                 &group_a,

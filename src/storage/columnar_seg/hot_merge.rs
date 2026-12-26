@@ -12,6 +12,111 @@ fn seg_tidx_disk_bytes(seg: &ColumnarSegment) -> u64 {
         .unwrap_or(0)
 }
 
+/// Return `true` if `a` and `b` share any living row with the same `(trace_id, span_id)`, or if
+/// either segment cannot be read (fail-safe: never abort `VACUUM` and never risk inverting order).
+fn segments_share_living_span(a: &ColumnarSegment, b: &ColumnarSegment) -> bool {
+    if a.live_row_count() == 0 || b.live_row_count() == 0 {
+        return false;
+    }
+    if a.has_trace_index() && b.has_trace_index() {
+        let (Ok(idx_a), Ok(idx_b)) = (a.read_trace_index_cached(), b.read_trace_index_cached())
+        else {
+            return true;
+        };
+        let mut common_ranges: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let (mut ia, mut ib) = (0usize, 0usize);
+        while ia < idx_a.len() && ib < idx_b.len() {
+            let (ta, sa, ca) = idx_a[ia];
+            let (tb, sb, cb) = idx_b[ib];
+            match ta.cmp(&tb) {
+                std::cmp::Ordering::Less => ia += 1,
+                std::cmp::Ordering::Greater => ib += 1,
+                std::cmp::Ordering::Equal => {
+                    let a_has_live = (sa as usize..sa.saturating_add(ca) as usize)
+                        .any(|r| !a.is_row_deleted(r));
+                    let b_has_live = (sb as usize..sb.saturating_add(cb) as usize)
+                        .any(|r| !b.is_row_deleted(r));
+                    if a_has_live && b_has_live {
+                        common_ranges.push((sa, ca, sb, cb));
+                    }
+                    ia += 1;
+                    ib += 1;
+                }
+            }
+        }
+        if common_ranges.is_empty() {
+            return false;
+        }
+        let mut span_mask = ColMask::default();
+        span_mask.add(ColMask::SPAN_ID);
+        let (Ok(pa), Ok(pb)) = (
+            a.read_projected_columns(span_mask),
+            b.read_projected_columns(span_mask),
+        ) else {
+            return true;
+        };
+        let (Some(sids_a), Some(sids_b)) = (pa.span_ids.as_ref(), pb.span_ids.as_ref()) else {
+            return true;
+        };
+        let mut live_sids: HashSet<crate::model::ids::SpanId> = HashSet::new();
+        for (sa, ca, sb, cb) in common_ranges {
+            live_sids.clear();
+            let ea = (sa.saturating_add(ca) as usize).min(sids_a.len());
+            for r in (sa as usize).min(ea)..ea {
+                if !a.is_row_deleted(r) {
+                    live_sids.insert(sids_a[r]);
+                }
+            }
+            if live_sids.is_empty() {
+                continue;
+            }
+            let eb = (sb.saturating_add(cb) as usize).min(sids_b.len());
+            for r in (sb as usize).min(eb)..eb {
+                if !b.is_row_deleted(r) && live_sids.contains(&sids_b[r]) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    let mut mask = ColMask::default();
+    mask.add(ColMask::TRACE_ID);
+    mask.add(ColMask::SPAN_ID);
+    let (Ok(pa), Ok(pb)) = (
+        a.read_projected_columns(mask),
+        b.read_projected_columns(mask),
+    ) else {
+        return true;
+    };
+    let (Some(tids_a), Some(sids_a), Some(tids_b), Some(sids_b)) = (
+        pa.trace_ids.as_ref(),
+        pa.span_ids.as_ref(),
+        pb.trace_ids.as_ref(),
+        pb.span_ids.as_ref(),
+    ) else {
+        return true;
+    };
+    let mut live_a: HashSet<(crate::model::ids::TraceId, crate::model::ids::SpanId)> =
+        HashSet::new();
+    let lim_a = tids_a.len().min(sids_a.len());
+    for r in 0..lim_a {
+        if !a.is_row_deleted(r) {
+            live_a.insert((tids_a[r], sids_a[r]));
+        }
+    }
+    if live_a.is_empty() {
+        return false;
+    }
+    let lim_b = tids_b.len().min(sids_b.len());
+    for r in 0..lim_b {
+        if !b.is_row_deleted(r) && live_a.contains(&(tids_b[r], sids_b[r])) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) struct HotMergePlan {
     pub report: HotCompactionReport,
     dir: PathBuf,
@@ -57,13 +162,14 @@ impl ColumnarStore {
         allow_reconcile: bool,
         pinned: impl Fn(u64) -> bool,
     ) -> Result<HotMergePlan> {
-        self.plan_hot_merge_with_barriers(reclaim_deletes, allow_reconcile, pinned, &[])
+        self.plan_hot_merge_with_barriers(reclaim_deletes, allow_reconcile, true, pinned, &[])
     }
 
     pub(crate) fn plan_hot_merge_with_barriers(
         &mut self,
         reclaim_deletes: bool,
         allow_reconcile: bool,
+        lww_read_dedup_needed: bool,
         pinned: impl Fn(u64) -> bool,
         watermark_barriers: &[u64],
     ) -> Result<HotMergePlan> {
@@ -138,7 +244,7 @@ impl ColumnarStore {
                 .collect();
             (active_batches, merging, reclaim)
         } else {
-            let (all_sorted, runs) = write_order_runs(
+            let (all_sorted, runs, run_issues) = write_order_runs(
                 &self.segments,
                 |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
                 |s| {
@@ -158,84 +264,26 @@ impl ColumnarStore {
                     }
                 },
             );
+            run_issues.log_if_overlap_stopped_merge("hot_merge");
 
-            // Plan bounded batches strictly over contiguous write-order runs `(max_lsn, segment_id)`,
-            // breaking on skipped segments, watermark barriers, zero-LSN segments, and non-equal
-            // overlapping LSN ranges, while never splitting trailing equal-`max_lsn` ties.
-            let mut batches: Vec<Vec<usize>> = Vec::new();
-            for (run_start, run_end) in runs {
-                let next_max_lsn = all_sorted
-                    .get(run_end)
-                    .map(|&idx| self.segments[idx].zonemap.max_lsn);
-                let safe_len = trim_trailing_lsn_tie_len(
-                    &all_sorted[run_start..run_end],
-                    next_max_lsn,
-                    |&idx| self.segments[idx].zonemap.max_lsn,
-                );
-                let run = &all_sorted[run_start..run_start + safe_len];
-                let mut curr_batch: Vec<usize> = Vec::new();
-                let mut curr_rows = 0usize;
-                let mut curr_bytes = 0u64;
-                let mut curr_tidx_bytes = 0u64;
-                let mut rpos = 0usize;
-                while rpos < run.len() {
-                    let grp_lsn = self.segments[run[rpos]].zonemap.max_lsn;
-                    let mut g_end = rpos + 1;
-                    while g_end < run.len()
-                        && self.segments[run[g_end]].zonemap.max_lsn == grp_lsn
-                    {
-                        g_end += 1;
-                    }
-                    let grp = &run[rpos..g_end];
-                    rpos = g_end;
-
-                    let mut grp_rows = 0usize;
-                    let mut grp_bytes = 0u64;
-                    let mut grp_tidx = 0u64;
-                    for &idx in grp {
-                        grp_rows =
-                            grp_rows.saturating_add(self.segments[idx].zonemap.row_count as usize);
-                        grp_bytes = grp_bytes.saturating_add(self.segments[idx].file_size_bytes);
-                        grp_tidx = grp_tidx.saturating_add(seg_tidx_disk_bytes(&self.segments[idx]));
-                    }
-
-                    let exceeds_budget = curr_rows.saturating_add(grp_rows)
-                        > MAX_SPANS_PER_COMPACTION_BATCH
-                        || curr_bytes.saturating_add(grp_bytes) > MAX_DISK_BYTES_PER_COMPACTED_SEG
-                        || curr_tidx_bytes.saturating_add(grp_tidx) > tidx_batch_budget;
-                    if !curr_batch.is_empty() && exceeds_budget {
-                        batches.push(std::mem::take(&mut curr_batch));
-                        curr_rows = 0;
-                        curr_bytes = 0;
-                        curr_tidx_bytes = 0;
-                    }
-                    if curr_batch.is_empty()
-                        && grp.len() > 1
-                        && (grp_rows > MAX_SPANS_PER_COMPACTION_BATCH
-                            || grp_bytes > MAX_DISK_BYTES_PER_COMPACTED_SEG
-                            || grp_tidx > tidx_batch_budget)
-                    {
-                        continue;
-                    }
-                    curr_batch.extend_from_slice(grp);
-                    curr_rows = curr_rows.saturating_add(grp_rows);
-                    curr_bytes = curr_bytes.saturating_add(grp_bytes);
-                    curr_tidx_bytes = curr_tidx_bytes.saturating_add(grp_tidx);
-                }
-                if !curr_batch.is_empty() {
-                    batches.push(curr_batch);
-                }
-            }
-            let active_batches: Vec<Vec<usize>> =
-                batches.into_iter().filter(|b| b.len() >= 2).collect();
+            let active_batches = plan_bounded_write_order_batches(
+                &self.segments,
+                &all_sorted,
+                &runs,
+                MAX_SPANS_PER_COMPACTION_BATCH,
+                MAX_DISK_BYTES_PER_COMPACTED_SEG,
+                tidx_batch_budget,
+                seg_tidx_disk_bytes,
+            );
             let merging: HashSet<usize> = active_batches.iter().flatten().copied().collect();
 
-            // Reclaim deleted rows while preserving relative `(max_lsn, segment_id)` order across
-            // every equal-`max_lsn` group: rewrite from the first non-merging segment with live +
-            // deleted rows through the end of that equal-`max_lsn` group in one atomic commit.
+            // Reclaim deleted rows in one upward walk per equal-`max_lsn` group.
+            // When `lww_read_dedup_needed` is off, each file with deleted rows is rewritten alone.
+            // When it is on, a later file in the same `max_lsn` group is taken along only when it
+            // holds a living row of the same `(trace_id, span_id)` as a living row already in the
+            // group's rewrite list (or cannot be read to prove disjointness).
             let mut reclaim: Vec<usize> = Vec::new();
             if reclaim_deletes {
-                let mut reclaim_set: HashSet<usize> = HashSet::new();
                 let mut g_start = 0usize;
                 while g_start < all_sorted.len() {
                     let grp_lsn = self.segments[all_sorted[g_start]].zonemap.max_lsn;
@@ -245,38 +293,79 @@ impl ColumnarStore {
                     {
                         g_end += 1;
                     }
-                    // Segments whose rows are 100% deleted emit zero output files, so dropping them
-                    // never shifts write-order rank for any sibling in the group.
-                    for &idx in &all_sorted[g_start..g_end] {
-                        let s = &self.segments[idx];
-                        if !merging.contains(&idx)
-                            && !s.is_cold_remote()
-                            && !pinned(s.zonemap.segment_id)
-                            && s.deleted_row_count() != 0
-                            && s.live_row_count() == 0
-                            && reclaim_set.insert(idx)
-                        {
-                            reclaim.push(idx);
+                    if !lww_read_dedup_needed {
+                        for &idx in &all_sorted[g_start..g_end] {
+                            let s = &self.segments[idx];
+                            if !merging.contains(&idx)
+                                && !s.is_cold_remote()
+                                && !pinned(s.zonemap.segment_id)
+                                && s.deleted_row_count() != 0
+                            {
+                                reclaim.push(idx);
+                            }
                         }
-                    }
-                    if let Some(first_del_pos) = (g_start..g_end).find(|&p| {
-                        let idx = all_sorted[p];
-                        let s = &self.segments[idx];
-                        !merging.contains(&idx)
-                            && !s.is_cold_remote()
-                            && !pinned(s.zonemap.segment_id)
-                            && s.deleted_row_count() != 0
-                            && s.live_row_count() > 0
-                    }) {
-                        let tail_rewritable = (first_del_pos..g_end).all(|p| {
-                            let s = &self.segments[all_sorted[p]];
-                            !s.is_cold_remote() && !pinned(s.zonemap.segment_id)
-                        });
-                        if tail_rewritable {
-                            for &idx in &all_sorted[first_del_pos..g_end] {
-                                if !merging.contains(&idx) && reclaim_set.insert(idx) {
+                    } else {
+                        struct ReclaimNode {
+                            idx: usize,
+                            has_deletes: bool,
+                            pulled_by: Vec<usize>,
+                            alive: bool,
+                        }
+                        let mut selected: Vec<ReclaimNode> = Vec::new();
+                        for &idx in &all_sorted[g_start..g_end] {
+                            if merging.contains(&idx) {
+                                continue;
+                            }
+                            let s = &self.segments[idx];
+                            let rewritable = !s.is_cold_remote() && !pinned(s.zonemap.segment_id);
+                            if s.live_row_count() == 0 {
+                                if rewritable && s.deleted_row_count() != 0 {
                                     reclaim.push(idx);
                                 }
+                                continue;
+                            }
+                            let mut conflicting: Vec<usize> = Vec::new();
+                            for (pos, node) in selected.iter().enumerate() {
+                                if node.alive
+                                    && segments_share_living_span(&self.segments[node.idx], s)
+                                {
+                                    conflicting.push(pos);
+                                }
+                            }
+                            if rewritable {
+                                let has_deletes = s.deleted_row_count() != 0;
+                                if has_deletes || !conflicting.is_empty() {
+                                    selected.push(ReclaimNode {
+                                        idx,
+                                        has_deletes,
+                                        pulled_by: conflicting,
+                                        alive: true,
+                                    });
+                                }
+                            } else if !conflicting.is_empty() {
+                                let mut stack = conflicting;
+                                while let Some(cancel_pos) = stack.pop() {
+                                    if selected[cancel_pos].alive {
+                                        selected[cancel_pos].alive = false;
+                                        stack.extend_from_slice(&selected[cancel_pos].pulled_by);
+                                    }
+                                }
+                                for pos in 0..selected.len() {
+                                    if selected[pos].alive
+                                        && !selected[pos].has_deletes
+                                        && !selected[pos]
+                                            .pulled_by
+                                            .iter()
+                                            .any(|&p| selected[p].alive)
+                                    {
+                                        selected[pos].alive = false;
+                                    }
+                                }
+                            }
+                        }
+                        for node in selected {
+                            if node.alive {
+                                reclaim.push(node.idx);
                             }
                         }
                     }

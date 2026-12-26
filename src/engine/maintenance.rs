@@ -30,9 +30,11 @@ impl TrajectDb {
                 let barriers = self.active_iceberg_watermark_barriers();
                 allow_reconcile &=
                     barriers.is_empty() && db.span_memtable.is_empty() && pins.is_empty();
+                let lww_dedup_needed = db.lww_read_dedup_needed.load(Ordering::Acquire);
                 let plan = db.columnar.plan_hot_merge_with_barriers(
                     true,
                     allow_reconcile,
+                    lww_dedup_needed,
                     |id| pins.contains_key(&id),
                     &barriers,
                 )?;
