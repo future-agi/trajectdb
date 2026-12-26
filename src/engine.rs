@@ -43982,61 +43982,28 @@ fn flush_local_data(
                 &idx_dir.join("fulltext.tidx"),
                 kr.as_ref(),
             )?;
-            let mut skipped_oversized_vector = false;
-            for (&dim, part) in &idx.vector_partitions {
-                if !part.is_empty() {
-                    let part_path = idx_dir.join(vector_partition_filename(dim));
-                    match save_secondary_vector_index(part, &part_path, kr.as_ref()) {
-                        Ok(()) => {}
-                        Err(DbError::PayloadTooLarge(msg)) => {
-                            eprintln!(
-                                "[trajectdb] skipping secondary vector index {} during FLUSH (keeping last good file): {msg}",
-                                part_path.display()
-                            );
-                            skipped_oversized_vector = true;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            prune_stale_vector_partition_files(&idx_dir, &idx.vector_partitions);
-            write_watermark_atomic(&idx_dir.join(VECTOR_PARTITIONS_MARKER_FILE), "1\n")?;
-            let primary_path = idx_dir.join("vectors.thnsw");
-            let mut primary_vector_saved = true;
-            match save_secondary_vector_index(&idx.vector, &primary_path, kr.as_ref()) {
-                Ok(()) => {}
-                Err(DbError::PayloadTooLarge(msg)) => {
-                    eprintln!(
-                        "[trajectdb] skipping secondary vector index {} during FLUSH (keeping last good file): {msg}",
-                        primary_path.display()
-                    );
-                    skipped_oversized_vector = true;
-                    primary_vector_saved = false;
-                }
-                Err(err) => return Err(err),
-            }
+            save_secondary_vector_partitions(&idx.vector_partitions, &idx_dir, kr.as_ref())?;
+            save_secondary_vector_index(&idx.vector, &idx_dir.join("vectors.thnsw"), kr.as_ref())?;
             save_skipped_explicit_dims(&idx_dir, &idx.skipped_explicit_dims, kr.as_ref())?;
-            if primary_vector_saved && idx.sketches_current {
+            if idx.sketches_current {
                 // Best effort: a missing or stale stamp only makes the next open rebuild the index.
                 let _ = write_sketch_input_stamp(
-                    &primary_path,
+                    &idx_dir.join("vectors.thnsw"),
                     &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
                 );
             }
-            if !skipped_oversized_vector {
-                if idx.multimodal_synth_ids_current {
-                    let _ = write_multimodal_synth_id_stamp(
-                        &idx_dir.join("fulltext.tidx"),
-                        &primary_path,
-                        &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
-                    );
-                }
-                let wm_final = idx_dir.join("watermark.lsn");
-                write_watermark_atomic(&wm_final, &format!("{wm_lsn}\n"))?;
-                let _ = fs::remove_file(osp_secondary_exclusions_path(&db.config.data_dir));
-                idx.dirty = false;
-                idx.has_unpersisted_erasure = false;
+            if idx.multimodal_synth_ids_current {
+                let _ = write_multimodal_synth_id_stamp(
+                    &idx_dir.join("fulltext.tidx"),
+                    &idx_dir.join("vectors.thnsw"),
+                    &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+                );
             }
+            let wm_final = idx_dir.join("watermark.lsn");
+            write_watermark_atomic(&wm_final, &format!("{wm_lsn}\n"))?;
+            let _ = fs::remove_file(osp_secondary_exclusions_path(&db.config.data_dir));
+            idx.dirty = false;
+            idx.has_unpersisted_erasure = false;
         } else {
             if !idx.skipped_explicit_dims.is_empty() {
                 save_skipped_explicit_dims(&idx_dir, &idx.skipped_explicit_dims, kr.as_ref())?;
