@@ -20508,31 +20508,67 @@ fn broadcast_cluster_ddl(
         .then(|| state.multiraft_admin_assertion(req, "coordinator DDL"))
         .flatten();
     let ddl_assertion_ref = ddl_assertion.as_ref();
-    let is_erasure_ddl = crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
-        .is_ok_and(|stmt| {
+    let parsed_stmt = crate::query::parser::parse_query_with_dialect(sql, sql_dialect).ok();
+    let is_erasure_ddl = parsed_stmt.as_ref().is_some_and(|stmt| {
+        matches!(
+            stmt,
+            crate::query::ast::Statement::DeleteUser { .. }
+                | crate::query::ast::Statement::PurgeTrace { .. }
+        )
+    });
+    let can_erase_spans = parsed_stmt.as_ref().is_some_and(|stmt| match stmt {
+        crate::query::ast::Statement::DeleteUser { .. }
+        | crate::query::ast::Statement::PurgeTrace { .. } => true,
+        crate::query::ast::Statement::DeleteFrom { table, .. } => {
+            let bare = table
+                .rsplit('.')
+                .next()
+                .unwrap_or(table.as_str())
+                .trim_matches(|c| c == '"' || c == '`');
             matches!(
-                stmt,
-                crate::query::ast::Statement::DeleteUser { .. }
-                    | crate::query::ast::Statement::PurgeTrace { .. }
+                bare.to_ascii_lowercase().as_str(),
+                "spans" | "observations" | "traces"
             )
-        });
+        }
+        crate::query::ast::Statement::AlterTable { table, actions, .. } => {
+            let bare = table
+                .rsplit('.')
+                .next()
+                .unwrap_or(table.as_str())
+                .trim_matches(|c| c == '"' || c == '`');
+            matches!(
+                bare.to_ascii_lowercase().as_str(),
+                "spans" | "observations" | "traces"
+            ) && actions.iter().any(|a| {
+                matches!(a, crate::query::ast::AlterTableAction::DeleteWhere { .. })
+            })
+        }
+        _ => false,
+    });
     let propose_timeout = if is_erasure_ddl {
         Duration::from_secs(120)
     } else {
         Duration::from_secs(30)
     };
-    // During an active shard move (including Pruning), send cluster DDL/erasure statements to
-    // `active_migration.new_shard_id` last, after all old shards have answered, so the new
-    // shard's `erase_seq` never advances while an old shard still holds rows.
-    let deferred_new_shard: Option<(u32, Vec<String>)> = state
-        .active_migration_new_shard_id()
-        .filter(|_| shards.len() > 1)
-        .and_then(|new_sid| {
-            shards
-                .iter()
-                .position(|(sid, _)| *sid == new_sid)
-                .map(|pos| shards.remove(pos))
-        });
+    let total_shards = shards.len();
+    // During an active shard move (including Pruning), send statements that can erase spans to
+    // `active_migration.new_shard_id` last, and only after every old shard answers 2xx, so the
+    // new shard's `erase_seq` never advances (and no idempotency receipt is saved there) while an
+    // old shard still holds rows. Non-erasure DDL (CREATE, OPTIMIZE, VACUUM, etc.) still scatters
+    // to every shard in parallel.
+    let deferred_new_shard: Option<(u32, Vec<String>)> = if can_erase_spans {
+        state
+            .active_migration_new_shard_id()
+            .filter(|_| shards.len() > 1)
+            .and_then(|new_sid| {
+                shards
+                    .iter()
+                    .position(|(sid, _)| *sid == new_sid)
+                    .map(|pos| shards.remove(pos))
+            })
+    } else {
+        None
+    };
     let dispatch_one = |sid: u32, eps: &[String]| -> ShardHttpOutcome {
         let q_bytes = q_body.as_slice();
         if let Some(ref router) = state.multi_raft_router {
@@ -20612,8 +20648,16 @@ fn broadcast_cluster_ddl(
             })
             .collect()
     });
+    let mut skipped_new_shard: Option<u32> = None;
     if let Some((sid, eps)) = deferred_new_shard {
-        outcomes.push(dispatch_one(sid, &eps));
+        let all_old_ok = outcomes
+            .iter()
+            .all(|(_, res)| matches!(res, Ok((200..=299, _))));
+        if all_old_ok {
+            outcomes.push(dispatch_one(sid, &eps));
+        } else {
+            skipped_new_shard = Some(sid);
+        }
     }
 
     let mut committed = Vec::new();
@@ -20643,6 +20687,9 @@ fn broadcast_cluster_ddl(
             }
         }
     }
+    if let Some(sid) = skipped_new_shard {
+        failed.push((sid, "not sent".to_string()));
+    }
     // Invalidate coordinator query cache again AFTER fan-out completes so any concurrent
     // read that raced between pre-fan-out invalidation and shard commit cannot stay cached.
     state.invalidate_query_cache();
@@ -20670,7 +20717,7 @@ fn broadcast_cluster_ddl(
     }
     committed.sort_unstable();
     committed.dedup();
-    Ok((committed, shards.len()))
+    Ok((committed, total_shards))
 }
 
 fn scatter_gather_query(
@@ -44507,6 +44554,16 @@ fn probe_shard_export_metadata(
     Ok((crate::engine::parse_spans_clear_modes_json(&val), erase_seq))
 }
 
+fn record_migration_source_restart(state: &CoordinatorState, new_shard_id: u32, reason: &str) {
+    if let Ok(mut guard) = state.active_migration.write()
+        && let Some(ref mut mig) = *guard
+        && mig.new_shard_id == new_shard_id
+    {
+        mig.source_restarts = mig.source_restarts.saturating_add(1);
+        mig.last_source_restart_reason = Some(reason.to_string());
+    }
+}
+
 fn is_migration_aborted(state: &CoordinatorState, new_shard_id: u32) -> bool {
     state.active_migration.read().ok().is_some_and(|g| {
         g.as_ref().is_some_and(|m| {
@@ -44566,6 +44623,11 @@ fn backfill_pass_for_migration(
             if observed_del_seq != current_del_seq {
                 current_del_seq = observed_del_seq;
                 export_attempt += 1;
+                record_migration_source_restart(
+                    state,
+                    new_shard_id,
+                    &format!("shard {src_sid}: coordinator mutation during export"),
+                );
                 export_id = format!(
                     "rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}-p{pass_seq}-t{export_attempt}"
                 );
@@ -44615,14 +44677,22 @@ fn backfill_pass_for_migration(
                         .ok()
                         .and_then(|v| v.get("erase_seq").and_then(|x| x.as_u64()))
                 };
+                // Treat a source 409 as an erasure on the same source process only when its
+                // monotonic counter advanced by a small positive delta; failover to another replica
+                // (different random start) or an unchanged counter counts toward the restart cap.
                 let src_erased = matches!(
                     (src_erase_seq, src_409_erase_seq),
-                    (Some(prev), Some(curr)) if curr != prev
+                    (Some(seen), Some(now)) if (1..=1_000_000).contains(&now.wrapping_sub(seen))
                 );
                 if src_erased {
                     export_attempt += 1;
+                    record_migration_source_restart(
+                        state,
+                        new_shard_id,
+                        &format!("shard {src_sid}: source erased_since_export"),
+                    );
                     eprintln!(
-                        "[trajectdb][coordinator] backfill export from shard {src_sid} (export_id={export_id}) received HTTP 409 at offset {offset} after source erase_seq changed; restarting from offset 0"
+                        "[trajectdb][coordinator] backfill export from shard {src_sid} (export_id={export_id}) received HTTP 409 at offset {offset} after source erase_seq advanced; restarting from offset 0"
                     );
                     export_id = format!(
                         "rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}-p{pass_seq}-t{export_attempt}"
@@ -44637,6 +44707,13 @@ fn backfill_pass_for_migration(
                 if conflict_restarts < MAX_EXPORT_CONFLICT_RESTARTS {
                     conflict_restarts += 1;
                     export_attempt += 1;
+                    record_migration_source_restart(
+                        state,
+                        new_shard_id,
+                        &format!(
+                            "shard {src_sid}: export snapshot lost ({conflict_restarts}/{MAX_EXPORT_CONFLICT_RESTARTS})"
+                        ),
+                    );
                     eprintln!(
                         "[trajectdb][coordinator] backfill export from shard {src_sid} (export_id={export_id}) received HTTP 409 at offset {offset}; restarting from offset 0 ({conflict_restarts}/{MAX_EXPORT_CONFLICT_RESTARTS})"
                     );
@@ -44750,6 +44827,11 @@ fn backfill_pass_for_migration(
                 })?;
                 if imp_code == 409 && crate::server::routes::is_erased_since_export_body(&imp_body) {
                     export_attempt += 1;
+                    record_migration_source_restart(
+                        state,
+                        new_shard_id,
+                        &format!("shard {src_sid}: target erased_since_export during span import"),
+                    );
                     eprintln!(
                         "[trajectdb][coordinator] import into new shard {new_shard_id} from shard {src_sid} received HTTP 409 erased_since_export; restarting source from offset 0"
                     );
@@ -44901,6 +44983,11 @@ fn backfill_pass_for_migration(
             }
             drop(score_mut_lock);
             if erased_conflict {
+                record_migration_source_restart(
+                    state,
+                    new_shard_id,
+                    &format!("shard {src_sid}: target erased_since_export during score import"),
+                );
                 if is_migration_aborted(state, new_shard_id) {
                     return Err((409, "migration aborted during backfill".into()));
                 }
@@ -45065,6 +45152,15 @@ fn persist_active_migration_atomic(dir: &Path, mig: Option<&ActiveMigration>) ->
         "source_traces_pruned".into(),
         JsonValue::Int(m.source_traces_pruned as i64),
     );
+    if m.source_restarts > 0 {
+        root.insert("source_restarts".into(), JsonValue::Int(m.source_restarts as i64));
+    }
+    if let Some(ref reason) = m.last_source_restart_reason {
+        root.insert(
+            "last_source_restart_reason".into(),
+            JsonValue::String(reason.clone()),
+        );
+    }
     root.insert("started_ns".into(), JsonValue::Int(m.started_ns as i64));
     if let Some(done) = m.completed_ns {
         root.insert("completed_ns".into(), JsonValue::Int(done as i64));
@@ -45307,6 +45403,11 @@ fn load_active_migration_from_dir(dir: &Path) -> Result<Option<ActiveMigration>>
     // current catalog epoch.
     let route_fence_epoch =
         crate::cluster::raft::optional_lossless_u64(&v, "route_fence_epoch")?.unwrap_or(0);
+    let source_restarts = v.get("source_restarts").and_then(|x| x.as_u64()).unwrap_or(0);
+    let last_source_restart_reason = v
+        .get("last_source_restart_reason")
+        .and_then(|x| x.as_str())
+        .map(str::to_string);
     let last_error = v
         .get("last_error")
         .and_then(|x| x.as_str())
@@ -45340,6 +45441,8 @@ fn load_active_migration_from_dir(dir: &Path) -> Result<Option<ActiveMigration>>
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
         route_fence_epoch,
+        source_restarts,
+        last_source_restart_reason,
     }))
 }
 
@@ -58155,6 +58258,7 @@ mod erase_seq_backfill_tests {
             while !stop_src.load(Ordering::Acquire) {
                 match src_listener.accept() {
                     Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
                         let Some((req_line, _)) = read_http_req(&mut s) else { continue };
                         let (status, body) = if req_line.contains("/internal/shard/export_scores") {
                             let n = src_calls_c.fetch_add(1, Ordering::AcqRel) + 1;
@@ -58192,6 +58296,7 @@ mod erase_seq_backfill_tests {
             while !stop_dst.load(Ordering::Acquire) {
                 match dst_listener.accept() {
                     Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
                         let Some((req_line, body)) = read_http_req(&mut s) else { continue };
                         let (status, resp_body) = if req_line.contains("/api/v1/scores") {
                             let count = json::parse(&String::from_utf8_lossy(&body))
@@ -58266,10 +58371,17 @@ mod erase_seq_backfill_tests {
         let _ = src_t.join();
         let _ = dst_t.join();
 
-        // Also confirm a legacy target shard omitting erase_seq receives no if_erase_seq param.
+        // Also confirm a legacy shard omitting erase_seq sends 1 span import and 1 score POST,
+        // neither carrying if_erase_seq.
         let stop2 = Arc::new(AtomicBool::new(false));
         let leg_posts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let leg_posts_c = leg_posts.clone();
+        let leg_span_body = format!(
+            r#"{{"count":1,"spans":[{{"trace_id":"{target_tid}","span_id":"0000000000000001","name":"leg-sp","start_ns":1700000000000000001,"end_ns":1700000000000001001}}]}}"#
+        );
+        let leg_score_body = format!(
+            r#"{{"count":1,"scores":[{{"score_id":"sc-leg-1","trace_id":"{target_tid}","name":"acc","value_num":1.0,"source":"API","version_ns":1700000000000000001}}]}}"#
+        );
         let leg_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let leg_addr = format!("http://{}", leg_listener.local_addr().unwrap());
         leg_listener.set_nonblocking(true).unwrap();
@@ -58278,14 +58390,19 @@ mod erase_seq_backfill_tests {
             while !stop2_c.load(Ordering::Acquire) {
                 match leg_listener.accept() {
                     Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
                         let Some((req_line, _)) = read_http_req(&mut s) else { continue };
                         leg_posts_c.lock().unwrap().push(req_line.clone());
                         let (status, body) = if req_line.contains("/api/v1/scores") {
                             (201, r#"{"upserted":1}"#)
+                        } else if req_line.contains("/internal/shard/import") {
+                            (200, r#"{"ingested":1}"#)
                         } else if req_line.contains("/internal/shard/export_scores") {
-                            (200, r#"{"count":0,"scores":[]}"#)
-                        } else {
+                            (200, leg_score_body.as_str())
+                        } else if req_line.contains("limit=0") || !req_line.contains("offset=0") {
                             (200, r#"{"count":0,"spans":[]}"#)
+                        } else {
+                            (200, leg_span_body.as_str())
                         };
                         let resp = format!(
                             "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -58318,13 +58435,29 @@ mod erase_seq_backfill_tests {
             &mut migrated2,
         )
         .expect("legacy shard without erase_seq must copy cleanly");
+        let recorded_leg = leg_posts.lock().unwrap().clone();
+        let leg_imports: Vec<&String> = recorded_leg
+            .iter()
+            .filter(|l| l.starts_with("POST /api/v1/internal/shard/import"))
+            .collect();
+        let leg_score_posts: Vec<&String> = recorded_leg
+            .iter()
+            .filter(|l| l.starts_with("POST /api/v1/scores"))
+            .collect();
+        assert_eq!(
+            leg_imports.len(),
+            1,
+            "expected exactly 1 span import to legacy shard, got {leg_imports:?}"
+        );
+        assert_eq!(
+            leg_score_posts.len(),
+            1,
+            "expected exactly 1 score POST to legacy shard, got {leg_score_posts:?}"
+        );
         assert!(
-            leg_posts
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|l| !l.contains("if_erase_seq")),
-            "legacy shard omitting erase_seq must not receive if_erase_seq"
+            leg_imports.iter().all(|l| !l.contains("if_erase_seq"))
+                && leg_score_posts.iter().all(|l| !l.contains("if_erase_seq")),
+            "legacy shard omitting erase_seq must not receive if_erase_seq: {recorded_leg:?}"
         );
         stop2.store(true, Ordering::Release);
         let _ = leg_t.join();
@@ -58342,6 +58475,7 @@ mod erase_seq_backfill_tests {
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
                             let Some((req_line, _)) = read_http_req(&mut s) else { continue };
                             if req_line.starts_with("DELETE ") {
                                 order.lock().unwrap().push(sid);
@@ -58400,5 +58534,594 @@ mod erase_seq_backfill_tests {
         stop.store(true, Ordering::Release);
         let _ = j0.join();
         let _ = j1.join();
+    }
+
+    #[test]
+    fn broadcast_cluster_ddl_orders_new_shard_last_and_reports_full_shard_count() {
+        let order: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawn_rec = |sid: u32, order: Arc<Mutex<Vec<u32>>>, stop: Arc<AtomicBool>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let j = thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                            if req_line.contains("/api/v1/query") {
+                                order.lock().unwrap().push(sid);
+                            }
+                            let body = r#"{"status":"ok"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, j)
+        };
+
+        let (addr0, j0) = spawn_rec(0, order.clone(), stop.clone());
+        let (addr1, j1) = spawn_rec(1, order.clone(), stop.clone());
+        let (addr2, j2) = spawn_rec(2, order.clone(), stop.clone());
+        let (addr3, j3) = spawn_rec(3, order.clone(), stop.clone());
+
+        let mut source_ring = ConsistentHashRing::new(16);
+        source_ring.add_shard(0, vec![addr0]);
+        source_ring.add_shard(1, vec![addr1]);
+        source_ring.add_shard(2, vec![addr2]);
+        let mut target_ring = source_ring.clone();
+        target_ring.add_shard(3, vec![addr3.clone()]);
+
+        let coord = spawn_coordinator_with_config(source_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut mig = ActiveMigration::new(3, vec![addr3], target_ring);
+        mig.dual_write_active = true;
+        mig.phase = RebalancePhase::Backfilling;
+        *coord.state().active_migration.write().unwrap() = Some(mig);
+
+        let mut s = TcpStream::connect(&coord.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let body = r#"{"query":"DELETE USER 'u1'"}"#;
+        let raw = format!(
+            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            coord.addr,
+            body.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut resp_bytes = Vec::new();
+        s.read_to_end(&mut resp_bytes).unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        assert!(resp_text.starts_with("HTTP/1.1 200"), "{resp_text}");
+        let json_part = resp_text.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed = json::parse(json_part).expect("valid JSON response");
+        assert_eq!(
+            parsed.get("shards_queried").and_then(|v| v.as_i64()),
+            Some(4),
+            "shards_queried must include the deferred new shard: {json_part}"
+        );
+        let status_cell = parsed
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get("status"))
+            .and_then(|v| v.as_str());
+        assert_eq!(
+            status_cell,
+            Some("OK (4/4 shards)"),
+            "status must report 4/4 shards: {json_part}"
+        );
+        let committed: Vec<i64> = parsed
+            .get("committed_shards")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .collect();
+        assert_eq!(committed, vec![0, 1, 2, 3], "unexpected committed_shards: {json_part}");
+
+        let observed = order.lock().unwrap().clone();
+        assert_eq!(observed.len(), 4, "all 4 shards must be contacted: {observed:?}");
+        assert_eq!(
+            observed[3], 3,
+            "active_migration.new_shard_id (3) must be contacted strictly last: {observed:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = j0.join();
+        let _ = j1.join();
+        let _ = j2.join();
+        let _ = j3.join();
+    }
+
+    #[test]
+    fn broadcast_cluster_ddl_skips_new_shard_on_old_failure_and_scatters_non_erasure_ddl_in_parallel() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let spawn_shard = |sid: u32, status: u16, hits: Arc<Mutex<Vec<u32>>>, stop: Arc<AtomicBool>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let j = thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                            if req_line.contains("/api/v1/query") {
+                                hits.lock().unwrap().push(sid);
+                            }
+                            let body = if status == 200 {
+                                r#"{"status":"ok"}"#
+                            } else {
+                                r#"{"error":"temporary 503"}"#
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, j)
+        };
+
+        let (a0, j0) = spawn_shard(0, 200, hits.clone(), stop.clone());
+        let (a1, j1) = spawn_shard(1, 503, hits.clone(), stop.clone());
+        let (a2, j2) = spawn_shard(2, 200, hits.clone(), stop.clone());
+        let (a3, j3) = spawn_shard(3, 200, hits.clone(), stop.clone());
+
+        let mut source_ring = ConsistentHashRing::new(16);
+        source_ring.add_shard(0, vec![a0]);
+        source_ring.add_shard(1, vec![a1]);
+        source_ring.add_shard(2, vec![a2]);
+        let mut target_ring = source_ring.clone();
+        target_ring.add_shard(3, vec![a3.clone()]);
+
+        let coord = spawn_coordinator_with_config(source_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut mig = ActiveMigration::new(3, vec![a3], target_ring);
+        mig.dual_write_active = true;
+        mig.phase = RebalancePhase::Backfilling;
+        *coord.state().active_migration.write().unwrap() = Some(mig);
+
+        let mut s = TcpStream::connect(&coord.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let body = r#"{"query":"DELETE USER 'u_fail'"}"#;
+        let raw = format!(
+            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            coord.addr,
+            body.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut resp_bytes = Vec::new();
+        s.read_to_end(&mut resp_bytes).unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        assert!(resp_text.starts_with("HTTP/1.1 503"), "expected 503: {resp_text}");
+        assert!(
+            resp_text.contains("not sent"),
+            "failed response must report new shard as 'not sent': {resp_text}"
+        );
+        let observed = hits.lock().unwrap().clone();
+        assert!(
+            !observed.contains(&3),
+            "new shard 3 must NOT be contacted when old shard 1 returned 503: {observed:?}"
+        );
+        stop.store(true, Ordering::Release);
+        let _ = j0.join();
+        let _ = j1.join();
+        let _ = j2.join();
+        let _ = j3.join();
+
+        // Part B: Non-erasure DDL (VACUUM) scatters to all shards in parallel without waiting for
+        // old shards first: shard 0 blocks until shard 3 has already answered.
+        let stop_p = Arc::new(AtomicBool::new(false));
+        let shard3_answered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let spawn_parallel_shard = |sid: u32,
+                                    gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+                                    stop: Arc<AtomicBool>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let j = thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let Some((_req_line, _)) = read_http_req(&mut s) else { continue };
+                            if sid == 0 {
+                                let (lk, cv) = &*gate;
+                                let mut done = lk.lock().unwrap();
+                                let deadline = Instant::now() + Duration::from_secs(5);
+                                while !*done {
+                                    let rem = deadline.saturating_duration_since(Instant::now());
+                                    assert!(
+                                        !rem.is_zero(),
+                                        "VACUUM must scatter to shard 3 in parallel while shard 0 is still in flight"
+                                    );
+                                    done = cv.wait_timeout(done, rem).unwrap().0;
+                                }
+                            }
+                            let body = r#"{"status":"ok"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                            if sid == 3 {
+                                let (lk, cv) = &*gate;
+                                *lk.lock().unwrap() = true;
+                                cv.notify_all();
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, j)
+        };
+        let (p0, pj0) = spawn_parallel_shard(0, shard3_answered.clone(), stop_p.clone());
+        let (p3, pj3) = spawn_parallel_shard(3, shard3_answered.clone(), stop_p.clone());
+        let mut s_ring = ConsistentHashRing::new(16);
+        s_ring.add_shard(0, vec![p0]);
+        let mut t_ring = s_ring.clone();
+        t_ring.add_shard(3, vec![p3.clone()]);
+        let coord_p = spawn_coordinator_with_config(s_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut mig_p = ActiveMigration::new(3, vec![p3], t_ring);
+        mig_p.dual_write_active = true;
+        mig_p.phase = RebalancePhase::Backfilling;
+        *coord_p.state().active_migration.write().unwrap() = Some(mig_p);
+
+        let mut sp = TcpStream::connect(&coord_p.addr).unwrap();
+        sp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let vac_body = r#"{"query":"VACUUM"}"#;
+        let vac_raw = format!(
+            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{vac_body}",
+            coord_p.addr,
+            vac_body.len()
+        );
+        sp.write_all(vac_raw.as_bytes()).unwrap();
+        let mut vac_resp = Vec::new();
+        sp.read_to_end(&mut vac_resp).unwrap();
+        let vac_text = String::from_utf8_lossy(&vac_resp);
+        assert!(vac_text.starts_with("HTTP/1.1 200"), "{vac_text}");
+        assert!(vac_text.contains("OK (2/2 shards)"), "{vac_text}");
+
+        stop_p.store(true, Ordering::Release);
+        let _ = pj0.join();
+        let _ = pj3.join();
+    }
+
+    #[test]
+    fn source_failover_to_second_replica_with_different_erase_seq_stops_after_three_restarts() {
+        let mut spans_arr = Vec::with_capacity(2_000);
+        for i in 0..2_000u128 {
+            let tid = format!("{:032x}", 0x7700_0000_0000_0000u128 + i);
+            let mut m = BTreeMap::new();
+            m.insert("trace_id".into(), JsonValue::String(tid));
+            m.insert("span_id".into(), JsonValue::String("0000000000000001".into()));
+            m.insert("name".into(), JsonValue::String("s".into()));
+            m.insert("start_ns".into(), JsonValue::Int(1_700_000_000_000_000_001));
+            m.insert("end_ns".into(), JsonValue::Int(1_700_000_000_000_001_001));
+            spans_arr.push(JsonValue::Object(m));
+        }
+        let full_page = JsonValue::Object(BTreeMap::from([
+            ("count".into(), JsonValue::Int(2_000)),
+            ("erase_seq".into(), JsonValue::Int(1_000)),
+            ("spans".into(), JsonValue::Array(spans_arr)),
+        ]))
+        .to_canonical_string();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let ep1_offset0_calls = Arc::new(AtomicU64::new(0));
+        let ep2_409_calls = Arc::new(AtomicU64::new(0));
+
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a1 = format!("http://{}", l1.local_addr().unwrap());
+        l1.set_nonblocking(true).unwrap();
+        let stop1 = stop.clone();
+        let ep1_c = ep1_offset0_calls.clone();
+        let full_page_c = full_page.clone();
+        let j1 = thread::spawn(move || {
+            while !stop1.load(Ordering::Acquire) {
+                match l1.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        let resp = if !req_line.contains("/internal/shard/export") {
+                            let body = r#"{"status":"ok"}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if req_line.contains("offset=0") {
+                            ep1_c.fetch_add(1, Ordering::AcqRel);
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{full_page_c}",
+                                full_page_c.len()
+                            )
+                        } else {
+                            let body = r#"{"error":"overloaded"}"#;
+                            format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n{OVERLOADED_HEADER}: admission\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a2 = format!("http://{}", l2.local_addr().unwrap());
+        l2.set_nonblocking(true).unwrap();
+        let stop2 = stop.clone();
+        let ep2_c = ep2_409_calls.clone();
+        let j2 = thread::spawn(move || {
+            while !stop2.load(Ordering::Acquire) {
+                match l2.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        let resp = if !req_line.contains("/internal/shard/export") {
+                            let body = r#"{"status":"ok"}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else {
+                            ep2_c.fetch_add(1, Ordering::AcqRel);
+                            let body = r#"{"error":"missing pin","erase_seq":9000000000}"#;
+                            format!(
+                                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let ld = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ad = format!("http://{}", ld.local_addr().unwrap());
+        ld.set_nonblocking(true).unwrap();
+        let stopd = stop.clone();
+        let jd = thread::spawn(move || {
+            while !stopd.load(Ordering::Acquire) {
+                match ld.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        let body = if req_line.contains("/internal/shard/import") {
+                            r#"{"ingested":1}"#
+                        } else {
+                            r#"{"count":0,"erase_seq":42,"spans":[]}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut s_ring = ConsistentHashRing::new(16);
+        s_ring.add_shard(0, vec![a1.clone(), a2.clone()]);
+        let mut t_ring = s_ring.clone();
+        t_ring.add_shard(1, vec![ad.clone()]);
+        let coord = spawn_coordinator_with_config(s_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut mig = ActiveMigration::new(1, vec![ad.clone()], t_ring.clone());
+        mig.phase = RebalancePhase::Backfilling;
+        *coord.state().active_migration.write().unwrap() = Some(mig);
+
+        let mut migrated = HashMap::new();
+        let err = backfill_pass_for_migration(
+            coord.state(),
+            &[(0, vec![a1, a2])],
+            1,
+            &[ad],
+            &t_ring,
+            &[],
+            21,
+            &mut migrated,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 409, "expected 409 after 3 restarts, got {err:?}");
+        assert!(err.1.contains("after 3 restarts"), "got: {}", err.1);
+        assert_eq!(
+            ep1_offset0_calls.load(Ordering::Acquire),
+            4,
+            "initial attempt + 3 restarts = 4 offset=0 calls"
+        );
+        assert_eq!(
+            ep2_409_calls.load(Ordering::Acquire),
+            4,
+            "4 failovers to replica 2 before stopping after 3 restarts"
+        );
+        let status_json = coord
+            .state()
+            .active_migration
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .to_json();
+        assert_eq!(
+            status_json.get("source_restarts").and_then(|v| v.as_u64()),
+            Some(3),
+            "status must report 3 source_restarts: {status_json:?}"
+        );
+        assert!(
+            status_json
+                .get("last_source_restart_reason")
+                .and_then(|v| v.as_str())
+                .is_some_and(|r| r.contains("export snapshot lost")),
+            "status must report last_source_restart_reason: {status_json:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = j1.join();
+        let _ = j2.join();
+        let _ = jd.join();
+    }
+
+    #[test]
+    fn source_409_with_unchanged_erase_seq_stops_after_three_restarts() {
+        let mut spans_arr = Vec::with_capacity(2_000);
+        for i in 0..2_000u128 {
+            let tid = format!("{:032x}", 0x7800_0000_0000_0000u128 + i);
+            let mut m = BTreeMap::new();
+            m.insert("trace_id".into(), JsonValue::String(tid));
+            m.insert("span_id".into(), JsonValue::String("0000000000000001".into()));
+            m.insert("name".into(), JsonValue::String("s".into()));
+            m.insert("start_ns".into(), JsonValue::Int(1_700_000_000_000_000_001));
+            m.insert("end_ns".into(), JsonValue::Int(1_700_000_000_000_001_001));
+            spans_arr.push(JsonValue::Object(m));
+        }
+        let full_page = JsonValue::Object(BTreeMap::from([
+            ("count".into(), JsonValue::Int(2_000)),
+            ("erase_seq".into(), JsonValue::Int(5_000)),
+            ("spans".into(), JsonValue::Array(spans_arr)),
+        ]))
+        .to_canonical_string();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let conflicts = Arc::new(AtomicU64::new(0));
+        let l_src = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a_src = format!("http://{}", l_src.local_addr().unwrap());
+        l_src.set_nonblocking(true).unwrap();
+        let stop_s = stop.clone();
+        let conf_c = conflicts.clone();
+        let j_src = thread::spawn(move || {
+            while !stop_s.load(Ordering::Acquire) {
+                match l_src.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        let (status, body) = if !req_line.contains("/internal/shard/export") {
+                            (200, r#"{"status":"ok"}"#)
+                        } else if req_line.contains("offset=0") {
+                            (200, full_page.as_str())
+                        } else {
+                            conf_c.fetch_add(1, Ordering::AcqRel);
+                            (409, r#"{"error":"missing pin","erase_seq":5000}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let l_dst = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a_dst = format!("http://{}", l_dst.local_addr().unwrap());
+        l_dst.set_nonblocking(true).unwrap();
+        let stop_d = stop.clone();
+        let j_dst = thread::spawn(move || {
+            while !stop_d.load(Ordering::Acquire) {
+                match l_dst.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        let body = if req_line.contains("/internal/shard/import") {
+                            r#"{"ingested":1}"#
+                        } else {
+                            r#"{"count":0,"erase_seq":42,"spans":[]}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut s_ring = ConsistentHashRing::new(16);
+        s_ring.add_shard(0, vec![a_src.clone()]);
+        let mut t_ring = s_ring.clone();
+        t_ring.add_shard(1, vec![a_dst.clone()]);
+        let coord = spawn_coordinator_with_config(s_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut mig = ActiveMigration::new(1, vec![a_dst.clone()], t_ring.clone());
+        mig.phase = RebalancePhase::Backfilling;
+        *coord.state().active_migration.write().unwrap() = Some(mig);
+
+        let mut migrated = HashMap::new();
+        let err = backfill_pass_for_migration(
+            coord.state(),
+            &[(0, vec![a_src])],
+            1,
+            &[a_dst],
+            &t_ring,
+            &[],
+            22,
+            &mut migrated,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 409, "expected 409 after 3 restarts, got {err:?}");
+        assert!(err.1.contains("after 3 restarts"), "got: {}", err.1);
+        assert_eq!(conflicts.load(Ordering::Acquire), 4);
+        let status_json = coord
+            .state()
+            .active_migration
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .to_json();
+        assert_eq!(status_json.get("source_restarts").and_then(|v| v.as_u64()), Some(3));
+
+        stop.store(true, Ordering::Release);
+        let _ = j_src.join();
+        let _ = j_dst.join();
     }
 }

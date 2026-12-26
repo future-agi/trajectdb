@@ -2449,6 +2449,7 @@ struct GateRule {
     query_contains: Option<String>,
     query_excludes: Vec<String>,
     target_occurrences: Option<std::collections::HashSet<usize>>,
+    synthetic_response: Option<(u16, String)>,
     matched_count: usize,
     armed: bool,
 }
@@ -2537,6 +2538,32 @@ impl GateProxy {
             query_contains: query_contains.map(str::to_string),
             query_excludes: query_excludes.iter().map(|s| (*s).to_string()).collect(),
             target_occurrences: target_occurrences.map(|s| s.iter().copied().collect()),
+            synthetic_response: None,
+            matched_count: 0,
+            armed: true,
+        });
+        cv.notify_all();
+    }
+
+    fn add_synthetic_status_rule(
+        &self,
+        id: &'static str,
+        method: &'static str,
+        bare_path: &'static str,
+        target_occurrences: &[usize],
+        status: u16,
+        body: &str,
+    ) {
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        g.rules.push(GateRule {
+            id,
+            method,
+            bare_path,
+            query_contains: None,
+            query_excludes: Vec::new(),
+            target_occurrences: Some(target_occurrences.iter().copied().collect()),
+            synthetic_response: Some((status, body.to_string())),
             matched_count: 0,
             armed: true,
         });
@@ -2722,11 +2749,12 @@ fn handle_gate_proxy_conn(
 
         let bare = path.split('?').next().unwrap_or(&path);
         let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
-        let hold_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>> = {
+        let (hold_gate, synthetic_reply) = {
             let (lock, cv) = &**state;
             let mut g = lock.lock().unwrap();
             g.started.push((method.clone(), path.clone()));
             let mut matched_rule_id: Option<&'static str> = None;
+            let mut matched_synth: Option<(u16, String)> = None;
             for r in &mut g.rules {
                 if !r.armed || r.method != method || r.bare_path != bare {
                     continue;
@@ -2740,16 +2768,22 @@ fn handle_gate_proxy_conn(
                     continue;
                 }
                 r.matched_count += 1;
-                let should_hold = r
+                let should_trigger = r
                     .target_occurrences
                     .as_ref()
                     .is_none_or(|occ| occ.contains(&r.matched_count));
-                if should_hold {
-                    matched_rule_id = Some(r.id);
+                if should_trigger {
+                    if let Some(ref synth) = r.synthetic_response {
+                        matched_synth = Some(synth.clone());
+                    } else {
+                        matched_rule_id = Some(r.id);
+                    }
                     break;
                 }
             }
-            if let Some(rule_id) = matched_rule_id {
+            if let Some(synth) = matched_synth {
+                (None, Some(synth))
+            } else if let Some(rule_id) = matched_rule_id {
                 let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
                 g.held.push(HeldGateRequest {
                     rule_id,
@@ -2758,9 +2792,9 @@ fn handle_gate_proxy_conn(
                     released: gate.clone(),
                 });
                 cv.notify_all();
-                Some(gate)
+                (Some(gate), None)
             } else {
-                None
+                (None, None)
             }
         };
 
@@ -2773,23 +2807,27 @@ fn handle_gate_proxy_conn(
             }
         }
 
-        let fwd_hdrs: Vec<(&str, &str)> = headers
-            .iter()
-            .filter(|(k, _)| {
-                !k.eq_ignore_ascii_case("host")
-                    && !k.eq_ignore_ascii_case("content-length")
-                    && !k.eq_ignore_ascii_case("connection")
-            })
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let (st, resp_ct, resp_bytes) = http_req_raw_timeout(
-            upstream,
-            &method,
-            &path,
-            &fwd_hdrs,
-            if body.is_empty() { None } else { Some(&body) },
-            Duration::from_secs(60),
-        )?;
+        let (st, resp_ct, resp_bytes) = if let Some((code, body_str)) = synthetic_reply {
+            (code, "application/json; charset=utf-8".to_string(), body_str.into_bytes())
+        } else {
+            let fwd_hdrs: Vec<(&str, &str)> = headers
+                .iter()
+                .filter(|(k, _)| {
+                    !k.eq_ignore_ascii_case("host")
+                        && !k.eq_ignore_ascii_case("content-length")
+                        && !k.eq_ignore_ascii_case("connection")
+                })
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            http_req_raw_timeout(
+                upstream,
+                &method,
+                &path,
+                &fwd_hdrs,
+                if body.is_empty() { None } else { Some(&body) },
+                Duration::from_secs(60),
+            )?
+        };
         {
             let (lock, cv) = &**state;
             let mut g = lock.lock().unwrap();
@@ -2821,6 +2859,7 @@ struct TwoCoordCluster {
     _shards: Vec<ChildGuard>,
     shard_addrs: Vec<String>,
     proxy0: Option<GateProxy>,
+    proxy1: Option<GateProxy>,
     proxy3: GateProxy,
     _coord_a: ChildGuard,
     _coord_b: ChildGuard,
@@ -2832,6 +2871,16 @@ impl TwoCoordCluster {
     fn spawn(
         prefix: &str,
         use_proxy0: bool,
+        api_keys_file: Option<&Path>,
+        pre_init_shard: Option<&dyn Fn(&Path)>,
+    ) -> Self {
+        Self::spawn_with_proxies(prefix, use_proxy0, false, api_keys_file, pre_init_shard)
+    }
+
+    fn spawn_with_proxies(
+        prefix: &str,
+        use_proxy0: bool,
+        use_proxy1: bool,
         api_keys_file: Option<&Path>,
         pre_init_shard: Option<&dyn Fn(&Path)>,
     ) -> Self {
@@ -2906,14 +2955,18 @@ impl TwoCoordCluster {
         });
 
         let proxy0 = use_proxy0.then(|| GateProxy::spawn(shard_addrs[0].clone()));
+        let proxy1 = use_proxy1.then(|| GateProxy::spawn(shard_addrs[1].clone()));
         let proxy3 = GateProxy::spawn(shard_addrs[3].clone());
         let s0_ep = proxy0
             .as_ref()
             .map(|p| p.listen_addr.as_str())
             .unwrap_or(shard_addrs[0].as_str());
+        let s1_ep = proxy1
+            .as_ref()
+            .map(|p| p.listen_addr.as_str())
+            .unwrap_or(shard_addrs[1].as_str());
         let shards_spec = format!(
-            "0=http://{s0_ep},1=http://{s1},2=http://{s2}",
-            s1 = shard_addrs[1],
+            "0=http://{s0_ep},1=http://{s1_ep},2=http://{s2}",
             s2 = shard_addrs[2]
         );
         let raft_ep_url = format!("http://{raft_http_addr}");
@@ -2952,6 +3005,7 @@ impl TwoCoordCluster {
             _shards: shards,
             shard_addrs,
             proxy0,
+            proxy1,
             proxy3,
             _coord_a: coord_a_guard,
             _coord_b: coord_b_guard,
@@ -3176,6 +3230,10 @@ fn test_12_two_coordinators_erasure_during_held_import_zero_resurrection() {
         );
         let (st1, resp1) = sql_exec(&cluster.coord_b, &su_hdrs, "DELETE USER 'u1'");
         assert_eq!(st1, 200, "DELETE USER failed on B: {resp1}");
+        assert!(
+            resp1.contains("OK (4/4 shards)") && resp1.contains("\"shards_queried\":4"),
+            "DELETE USER during active migration must report OK (4/4 shards): {resp1}"
+        );
         cluster.proxy3.release_one("hold_import");
         cluster.proxy3.wait_for_recorded_status(
             "POST",
@@ -3199,6 +3257,10 @@ fn test_12_two_coordinators_erasure_during_held_import_zero_resurrection() {
             &format!("PURGE TRACE '{tid_purge}'"),
         );
         assert_eq!(st2, 200, "PURGE TRACE failed on B: {resp2}");
+        assert!(
+            resp2.contains("OK (4/4 shards)") && resp2.contains("\"shards_queried\":4"),
+            "PURGE TRACE during active migration must report OK (4/4 shards): {resp2}"
+        );
         cluster.proxy3.release_one("hold_import");
         cluster.proxy3.wait_for_recorded_status(
             "POST",
@@ -3222,6 +3284,10 @@ fn test_12_two_coordinators_erasure_during_held_import_zero_resurrection() {
             &format!("DELETE FROM spans WHERE trace_id = '{tid_del_spans}'"),
         );
         assert_eq!(st3, 200, "DELETE FROM spans failed on B: {resp3}");
+        assert!(
+            resp3.contains("OK (4/4 shards)") && resp3.contains("\"shards_queried\":4"),
+            "DELETE FROM spans during active migration must report OK (4/4 shards): {resp3}"
+        );
         cluster.proxy3.release_one("hold_import");
         cluster.proxy3.wait_for_recorded_status(
             "POST",
@@ -3271,6 +3337,10 @@ fn test_12_two_coordinators_erasure_during_held_import_zero_resurrection() {
             &format!("PURGE TRACE '{tid_purge_rls}'"),
         );
         assert_eq!(st5, 200, "RLS-bound admin PURGE TRACE failed on B: {resp5}");
+        assert!(
+            resp5.contains("OK (4/4 shards)") && resp5.contains("\"shards_queried\":4"),
+            "RLS-bound admin PURGE TRACE during active migration must report OK (4/4 shards): {resp5}"
+        );
         cluster.proxy3.disarm("hold_import");
         cluster.proxy3.release_one("hold_import");
         cluster.proxy3.wait_for_recorded_status(
@@ -3834,5 +3904,153 @@ fn test_15_two_coordinators_five_erasures_between_export_pages_commits() {
         )
         .unwrap(),
         2_400
+    );
+    let (st_status, status_body) =
+        http_req(&cluster.coord_a, "GET", "/api/v1/cluster/rebalance/status", &[], None).unwrap();
+    assert_eq!(st_status, 200, "rebalance status failed: {status_body}");
+    let status_val = json::parse(&status_body).expect("valid status JSON");
+    assert!(
+        status_val
+            .get("source_restarts")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|n| n >= 5),
+        "rebalance status must report >= 5 source_restarts after 5 erasures: {status_body}"
+    );
+    assert!(
+        status_val
+            .get("last_source_restart_reason")
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| !r.is_empty()),
+        "rebalance status must report last_source_restart_reason: {status_body}"
+    );
+}
+
+#[test]
+fn test_16_two_coordinators_old_shard_503_skips_new_shard_and_idempotent_retry_erases_copied_rows() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cluster = TwoCoordCluster::spawn_with_proxies(
+        "two_coord_old_shard_503_idem_retry",
+        false,
+        true,
+        None,
+        None,
+    );
+    let proxy1 = cluster.proxy1.as_ref().expect("proxy1 enabled");
+
+    // Seed traces of u_idem on shard 1 that relocate to shard 3, plus keepers on shard 1.
+    let moving_tids = collect_trace_ids_matching(0x6100_0000_0000_0000u128, 30, Some(1), Some(3));
+    let keeper_tids = collect_trace_ids_matching(0x6200_0000_0000_0000u128, 20, Some(1), Some(3));
+    let mut batch: Vec<(String, String, Option<&str>)> = Vec::new();
+    for tid in &moving_tids {
+        batch.push((tid.clone(), "u_idem".into(), None));
+    }
+    for tid in &keeper_tids {
+        batch.push((tid.clone(), "u_keep_16".into(), None));
+    }
+    ingest_span_batches(&cluster.coord_a, &[], &batch, 0x6000_0001);
+    assert_eq!(
+        sql_query_count(
+            &cluster.shard_addrs[1],
+            &[],
+            "SELECT count(*) FROM spans WHERE user_id = 'u_idem'"
+        )
+        .unwrap(),
+        30
+    );
+
+    // Pause shard 1's first span export so u_idem has not copied yet during attempt #1,
+    // fail the first POST /api/v1/query to shard 1 with HTTP 503, and pause shard 1's
+    // export_scores so the rebalance stays in Backfilling right after shard 1's spans land
+    // on shard 3.
+    proxy1.add_rule(
+        "hold_s1_export",
+        "GET",
+        "/api/v1/internal/shard/export",
+        Some("offset=0"),
+        &[],
+        Some(&[1]),
+    );
+    proxy1.add_synthetic_status_rule(
+        "fail_s1_query_once",
+        "POST",
+        "/api/v1/query",
+        &[1],
+        503,
+        r#"{"error":"shard 1 temporarily unavailable"}"#,
+    );
+    proxy1.add_rule(
+        "hold_s1_scores",
+        "GET",
+        "/api/v1/internal/shard/export_scores",
+        None,
+        &[],
+        Some(&[1]),
+    );
+
+    let rebal = cluster.start_rebalance(None);
+    cluster.wait_coord_b_status("\"dual_write_active\":true");
+    let _ = proxy1.wait_for_held("hold_s1_export", Duration::from_secs(30));
+
+    // Attempt #1 with Idempotency-Key: shard 1 returns 503 -> coord B must NOT send to shard 3
+    // and must report shard 3 as "not sent".
+    let idem_hdrs = [("Idempotency-Key", "idem-delete-u-idem-503-retry")];
+    let (st1, resp1) = sql_exec(&cluster.coord_b, &idem_hdrs, "DELETE USER 'u_idem'");
+    assert_eq!(st1, 503, "expected 503 when shard 1 fails: {resp1}");
+    assert!(
+        resp1.contains("not sent"),
+        "error response must report deferred new shard as 'not sent': {resp1}"
+    );
+    assert_eq!(
+        cluster.proxy3.count_started("POST", "/api/v1/query"),
+        0,
+        "shard 3 must NOT receive DELETE USER when old shard 1 failed with 503"
+    );
+
+    // Now let shard 1's span page copy into shard 3 before the SDK retries with the same key.
+    proxy1.release_one("hold_s1_export");
+    let _ = proxy1.wait_for_held("hold_s1_scores", Duration::from_secs(30));
+    assert_eq!(
+        sql_query_count(
+            &cluster.shard_addrs[3],
+            &[],
+            "SELECT count(*) FROM spans WHERE user_id = 'u_idem'"
+        )
+        .unwrap(),
+        30,
+        "shard 1's u_idem rows must have been copied to shard 3 before retry"
+    );
+
+    // Attempt #2 with the exact same Idempotency-Key: shard 1 now erases and returns 200, then
+    // shard 3 runs the erasure for the first time (no stale receipt) and erases the copied rows.
+    let (st2, resp2) = sql_exec(&cluster.coord_b, &idem_hdrs, "DELETE USER 'u_idem'");
+    assert_eq!(st2, 200, "idempotent retry must succeed: {resp2}");
+    assert!(
+        resp2.contains("OK (4/4 shards)") && resp2.contains("\"shards_queried\":4"),
+        "retried DELETE USER must report OK (4/4 shards): {resp2}"
+    );
+
+    proxy1.release_one("hold_s1_scores");
+    let (rc, rb) = rebal.join().expect("rebalance join");
+    assert_eq!(rc, 200, "rebalance must COMMIT, got {rc}: {rb}");
+    assert!(rb.contains("COMMITTED"), "{rb}");
+
+    let q_erased = "SELECT count(*) FROM spans WHERE user_id = 'u_idem'";
+    assert_eq!(sql_query_count(&cluster.coord_a, &[], q_erased).unwrap(), 0);
+    assert_eq!(sql_query_count(&cluster.coord_b, &[], q_erased).unwrap(), 0);
+    for (sid, saddr) in cluster.shard_addrs.iter().enumerate() {
+        assert_eq!(
+            sql_query_count(saddr, &[], q_erased).unwrap(),
+            0,
+            "shard {sid} must have 0 rows for u_idem after COMMITTED"
+        );
+    }
+    assert_eq!(
+        sql_query_count(
+            &cluster.coord_a,
+            &[],
+            "SELECT count(*) FROM spans WHERE user_id = 'u_keep_16'"
+        )
+        .unwrap(),
+        20
     );
 }

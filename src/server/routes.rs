@@ -7979,7 +7979,16 @@ fn handle_put_scores(
         if_erase_seq,
     ) {
         Ok(cnt) => HttpResponse::json(201, format!(r#"{{"upserted":{cnt}}}"#)),
-        Err(e) => db_err_to_http_resp(e),
+        Err(e)
+            if matches!(
+                &e,
+                crate::error::DbError::Conflict(m)
+                    if m.starts_with(crate::engine::ERASED_SINCE_EXPORT_ERROR_CLASS)
+            ) =>
+        {
+            db_err_to_http_resp(e)
+        }
+        Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
     }
 }
 
@@ -37450,6 +37459,22 @@ mod erase_seq_http_tests {
         );
         assert_eq!(stale_sc.status, 409);
         assert!(is_erased_since_export_body(&stale_sc.body));
+
+        // Non-erased_since_export errors on POST /api/v1/scores keep the existing error_json format.
+        let bad_sc = http_call(
+            &db,
+            "POST",
+            "/api/v1/scores",
+            "",
+            br#"[{"score_id":"s-bad","trace_id":"not-a-trace","name":"","value_num":1.0}]"#,
+        );
+        assert_eq!(bad_sc.status, 400);
+        let bad_sc_json = json::parse(&String::from_utf8_lossy(&bad_sc.body)).unwrap();
+        assert!(bad_sc_json.get("error").is_some(), "{bad_sc_json:?}");
+        assert!(
+            bad_sc_json.get("error_class").is_none() && bad_sc_json.get("retryable").is_none(),
+            "non-erased_since_export score error must keep error_json format: {bad_sc_json:?}"
+        );
         assert_eq!(
             db.query("SELECT count(*) FROM spans").unwrap().rows,
             vec![vec![JsonValue::Int(0)]]

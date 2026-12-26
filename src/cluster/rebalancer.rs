@@ -130,6 +130,11 @@ pub struct ActiveMigration {
     /// migration rebuilt from the catalog, or saved by an earlier release); the roll-forward
     /// then fences at the current catalog epoch and records it.
     pub route_fence_epoch: u64,
+    /// Number of times a source shard backfill or score copy restarted from the start during this
+    /// migration (e.g. concurrent erasures or lost export snapshots).
+    pub source_restarts: u64,
+    /// Reason recorded for the most recent source restart during this migration.
+    pub last_source_restart_reason: Option<String>,
 }
 
 impl ActiveMigration {
@@ -158,6 +163,8 @@ impl ActiveMigration {
             last_error: None,
             register_outcome_unknown: false,
             route_fence_epoch: 0,
+            source_restarts: 0,
+            last_source_restart_reason: None,
         }
     }
 
@@ -213,6 +220,18 @@ impl ActiveMigration {
             "source_traces_pruned".into(),
             JsonValue::Int(self.source_traces_pruned as i64),
         );
+        if self.source_restarts > 0 {
+            m.insert(
+                "source_restarts".into(),
+                JsonValue::Int(self.source_restarts as i64),
+            );
+        }
+        if let Some(ref reason) = self.last_source_restart_reason {
+            m.insert(
+                "last_source_restart_reason".into(),
+                JsonValue::String(reason.clone()),
+            );
+        }
         m.insert(
             "new_shard_count".into(),
             JsonValue::Int(self.target_ring.shard_count() as i64),
@@ -1131,6 +1150,8 @@ impl MigrationRecord {
             last_error: None,
             register_outcome_unknown: false,
             route_fence_epoch: 0,
+            source_restarts: 0,
+            last_source_restart_reason: None,
         }
     }
 
