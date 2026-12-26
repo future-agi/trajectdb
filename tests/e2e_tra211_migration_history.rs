@@ -844,8 +844,8 @@ fn migration_split_source() {
         warnings
             .iter()
             .filter_map(|v| v.as_str())
-            .any(|w| w.contains("acc") && w.contains("accounts")),
-        "warnings must mention acc and accounts: {warnings:?}"
+            .any(|w| w.contains("dictionary 'acc'") && w.contains("accounts")),
+        "warnings must mention dictionary 'acc' and accounts: {warnings:?}"
     );
 
     for ep in &c.endpoints {
@@ -883,6 +883,10 @@ fn migration_seeded_source() {
         ],
     );
     assert_eq!(st, 200, "single seeded migration must succeed: {body}");
+    assert!(
+        json::parse(&body).unwrap().get("warnings").is_none(),
+        "equal rows must omit warnings: {body}"
+    );
     for ep in &c.endpoints {
         let (st, resp) = post_sql_url(ep, "SELECT dictGetString('dict_one','plan','u1')");
         assert_eq!(st, 200, "dictGetString on {ep}: {resp}");
@@ -914,6 +918,10 @@ fn migration_seeded_source() {
         ],
     );
     assert_eq!(st, 200, "migration 203 over identical shards must succeed: {body}");
+    assert!(
+        json::parse(&body).unwrap().get("warnings").is_none(),
+        "equal rows must omit warnings: {body}"
+    );
     for ep in &c.endpoints {
         let (st, resp) = post_sql_url(ep, "SELECT dictGetString('dict_two','plan','u2')");
         assert_eq!(st, 200, "dictGetString dict_two on {ep}: {resp}");
@@ -944,6 +952,10 @@ fn migration_seeded_source() {
         ],
     );
     assert_eq!(st, 200, "truncate+reseed migration must succeed: {body}");
+    assert!(
+        json::parse(&body).unwrap().get("warnings").is_none(),
+        "equal rows must omit warnings: {body}"
+    );
     for ep in &c.endpoints {
         let (st, resp) = post_sql_url(ep, "SELECT dictGetString('dict_three','plan','u3')");
         assert_eq!(st, 200, "dictGetString dict_three on {ep}: {resp}");

@@ -5302,30 +5302,6 @@ fn select_reads_only_reference_sources(
     true
 }
 
-fn physical_custom_table_query(table_lower: &str, db_lower: Option<&str>) -> Option<String> {
-    if table_lower.is_empty()
-        || !table_lower
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return None;
-    }
-    let excluded = "('NativeColumnar', 'NativeRollup', 'NativeLSM', 'NativeShredded', 'MaterializedView', 'View', 'Dictionary', 'SystemVirtual')";
-    if let Some(db) = db_lower
-        && !db.is_empty()
-    {
-        if !db.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return None;
-        }
-        return Some(format!(
-            "SELECT name FROM system.tables WHERE lower(name) = '{table_lower}' AND lower(database) = '{db}' AND engine NOT IN {excluded}"
-        ));
-    }
-    Some(format!(
-        "SELECT name FROM system.tables WHERE lower(name) = '{table_lower}' AND engine NOT IN {excluded}"
-    ))
-}
-
 fn shard_has_physical_custom_table(
     state: &CoordinatorState,
     shard_id: u32,
@@ -5334,11 +5310,20 @@ fn shard_has_physical_custom_table(
     fwd_hdrs: &[(String, String)],
     route_policy: ShardReadRoutePolicy,
 ) -> std::result::Result<bool, (u16, String)> {
-    let Some(query) = physical_custom_table_query(table_lower, None) else {
+    if table_lower.is_empty()
+        || !table_lower
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
         return Ok(false);
-    };
+    }
     let mut payload = BTreeMap::new();
-    payload.insert("sql".into(), JsonValue::String(query));
+    payload.insert(
+        "sql".into(),
+        JsonValue::String(format!(
+            "SELECT name FROM system.tables WHERE name = '{table_lower}'"
+        )),
+    );
     let body = JsonValue::Object(payload).to_canonical_string();
     let mut hdrs = fwd_hdrs.to_vec();
     hdrs.push(("Content-Type".into(), "application/json".into()));
@@ -16390,16 +16375,8 @@ impl CoordinatorClickHouseHandler {
             self.build_req_and_headers_in_database(principal, database)?;
         if is_cluster_broadcast_ddl(sql) {
             match broadcast_cluster_ddl_with_warnings(&self.state, &synthetic_req, sql, &fwd_hdrs) {
-                Ok((committed, total, warnings)) => {
+                Ok((committed, total, _warnings)) => {
                     let applied = committed.len();
-                    let extra_json = if warnings.is_empty() {
-                        None
-                    } else {
-                        Some(JsonValue::Object(BTreeMap::from([(
-                            "warnings".into(),
-                            JsonValue::Array(warnings.into_iter().map(JsonValue::String).collect()),
-                        )])))
-                    };
                     return Ok(crate::query::executor::QueryResult {
                         columns: vec!["status".into()],
                         rows: vec![vec![JsonValue::String(format!(
@@ -16409,7 +16386,7 @@ impl CoordinatorClickHouseHandler {
                         segments_scanned: 0,
                         segments_pruned: 0,
                         text_output: None,
-                        extra_json,
+                        extra_json: None,
                     });
                 }
                 Err(resp) => {
@@ -20426,26 +20403,141 @@ fn dictionary_hash_columns(
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ShardSourceProbe {
+    /// Physical table exists and returned distinct `(row_count, hash_sum)`.
     Rows(u64, i128),
-    HttpError(u16, Vec<u8>),
-    TransportError(String),
+    /// Source table does not exist on this shard.
+    Missing,
+    /// Comparison failed, timed out, or caller lacks visibility to verify.
+    Unknown(String),
 }
 
-enum SplitDictProbeSummary {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SplitDictOutcome {
     IdenticalNonEmpty,
     AllEmpty,
-    DifferentRows,
-    Error(HttpResponse),
+    RingDifferentRows,
+    OnlyNewShardDiffers,
+    Unknown(String),
 }
 
 struct SplitDictCheckResult {
-    outcome: SplitDictProbeSummary,
+    outcome: SplitDictOutcome,
     has_trace_id: bool,
     co_located_span_key: bool,
 }
 
-const SPLIT_DICT_RETRY_PAUSE: Duration = Duration::from_millis(150);
+/// Table names that carry a built-in virtual meaning and may also exist as physical custom tables.
+/// Only these names consult `system.tables` before running the distinct-row comparison query.
+fn has_virtual_table_meaning(table_lower: &str) -> bool {
+    matches!(
+        table_lower,
+        "end_users"
+            | "users"
+            | "trace_sessions"
+            | "sessions"
+            | "conversations"
+            | "traces"
+            | "tracer_trace"
+            | "eval_results"
+            | "tracer_eval_logger"
+            | "tracer_eval_logger_v2"
+            | "model_hub_score"
+    )
+}
+
+fn active_database_from_headers(fwd_hdrs: &[(String, String)]) -> String {
+    extract_header_value(fwd_hdrs, "x-clickhouse-database")
+        .unwrap_or("default")
+        .to_ascii_lowercase()
+}
+
+fn headers_with_active_database(
+    fwd_hdrs: &[(String, String)],
+    active_db: &str,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("x-clickhouse-database"))
+        .cloned()
+        .collect();
+    let trimmed = active_db.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default") {
+        out.push(("x-clickhouse-database".into(), trimmed.to_string()));
+    }
+    out
+}
+
+fn resolve_dict_source_db_and_table(raw_source: &str, active_db: &str) -> (String, String) {
+    let (explicit_db, table_lower) = split_explicit_dict_source_db_and_table(raw_source);
+    let effective_db = explicit_db.unwrap_or_else(|| {
+        let trimmed = active_db.trim();
+        if trimmed.is_empty() {
+            "default".to_string()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    });
+    (effective_db, table_lower)
+}
+
+fn dict_physical_custom_table_query_for_dialect(
+    table_lower: &str,
+    db_lower: Option<&str>,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Option<String> {
+    if table_lower.is_empty() || table_lower.chars().any(char::is_control) {
+        return None;
+    }
+    let excluded = "('NativeColumnar', 'NativeRollup', 'NativeLSM', 'NativeShredded', 'MaterializedView', 'View', 'Dictionary', 'SystemVirtual')";
+    let table_lit =
+        sql_quote_string_literal_for_dialect(&table_lower.to_ascii_lowercase(), dialect);
+    if let Some(db) = db_lower
+        && !db.is_empty()
+    {
+        if db.chars().any(char::is_control) {
+            return None;
+        }
+        let db_lit = sql_quote_string_literal_for_dialect(&db.to_ascii_lowercase(), dialect);
+        return Some(format!(
+            "SELECT name FROM system.tables WHERE lower(name) = {table_lit} AND lower(database) = {db_lit} AND engine NOT IN {excluded}"
+        ));
+    }
+    Some(format!(
+        "SELECT name FROM system.tables WHERE lower(name) = {table_lit} AND engine NOT IN {excluded}"
+    ))
+}
+
+#[cfg(test)]
+fn dict_physical_custom_table_query(table_lower: &str, db_lower: Option<&str>) -> Option<String> {
+    dict_physical_custom_table_query_for_dialect(
+        table_lower,
+        db_lower,
+        crate::query::lexer::SqlDialect::Standard,
+    )
+}
+
+/// Escape an identifier with `escape_debug` for warning/refusal text so control characters and line
+/// breaks stay printable on a single line.
+fn format_warning_ident(raw: &str) -> String {
+    raw.escape_debug().to_string()
+}
+
+/// Replace control characters in warning text or error snippets with spaces so log lines stay
+/// single-line.
+fn sanitize_warning_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Replace every character outside printable ASCII (`0x20..=0x7E`) in HTTP response header values.
+fn sanitize_http_warning_header_value(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { ' ' })
+        .collect()
+}
 
 fn is_missing_table_probe_response(code: u16, body: &[u8]) -> bool {
     if code == 404 {
@@ -20462,6 +20554,22 @@ fn is_missing_table_probe_response(code: u16, body: &[u8]) -> bool {
     let low = msg.to_ascii_lowercase();
     low.starts_with("not found:")
         && (low.contains("table") || low.contains("database") || low.contains("view"))
+}
+
+fn shard_probe_error_message(code: u16, body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    if let Ok(v) = json::parse(&text)
+        && let Some(err) = v.get("error").and_then(|e| e.as_str())
+        && !err.trim().is_empty()
+    {
+        return err.trim().to_string();
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        format!("shard returned HTTP {code}")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn json_cell_to_u64(v: &JsonValue) -> Option<u64> {
@@ -20506,16 +20614,18 @@ fn leader_first_shard_list(
         .collect()
 }
 
-/// Check whether a physical custom table exists on one shard, routing through leader-first
-/// endpoints (`leader_eps`) and preserving HTTP/transport errors instead of masking them as empty.
+/// Check whether a physical custom table exists on one shard for a virtual-meaning table name,
+/// routing through leader-first endpoints and returning an error message when verification fails.
 fn shard_has_physical_custom_table_strict(
     state: &CoordinatorState,
     leader_eps: &[String],
     db_lower: Option<&str>,
     table_lower: &str,
     fwd_hdrs: &[(String, String)],
-) -> std::result::Result<bool, ShardSourceProbe> {
-    let Some(query) = physical_custom_table_query(table_lower, db_lower) else {
+) -> std::result::Result<bool, String> {
+    let dialect = sql_dialect_from_headers(fwd_hdrs);
+    let Some(query) = dict_physical_custom_table_query_for_dialect(table_lower, db_lower, dialect)
+    else {
         return Ok(false);
     };
     let payload = JsonValue::Object(BTreeMap::from([(
@@ -20536,20 +20646,20 @@ fn shard_has_physical_custom_table_strict(
     ) {
         Ok((200..=299, body)) => {
             let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
-                return Err(ShardSourceProbe::HttpError(502, body));
+                return Err(shard_probe_error_message(502, &body));
             };
             let Some(rows) = v.get("rows").and_then(|r| r.as_array()) else {
-                return Err(ShardSourceProbe::HttpError(502, body));
+                return Err(shard_probe_error_message(502, &body));
             };
             Ok(!rows.is_empty())
         }
-        Ok((code, body)) => Err(ShardSourceProbe::HttpError(code, body)),
-        Err(e) => Err(ShardSourceProbe::TransportError(e.to_string())),
+        Ok((code, body)) => Err(shard_probe_error_message(code, &body)),
+        Err(e) => Err(e.to_string()),
     }
 }
 
 /// Check whether a physical custom table declares an exact case-sensitive `trace_id` column by
-/// issuing `DESCRIBE TABLE` against a shard that holds the physical table (leader-first).
+/// issuing `DESCRIBE TABLE` against a shard that holds the table (leader-first).
 fn source_table_has_trace_id_column(
     state: &CoordinatorState,
     leader_eps: &[String],
@@ -20603,122 +20713,168 @@ fn source_table_has_trace_id_column(
     Some(has_trace_id)
 }
 
-/// Probe `(row_count, row_hash_sum)` once per distinct shard for a dictionary source table,
-/// covering the key and every column declared by the dictionary. Checks for a physical custom
-/// table first (a missing physical table counts as empty) and routes every probe through
-/// `leader_first_read_endpoints`.
-fn probe_split_dictionary_once(
+/// Build the distinct-row comparison query over a dictionary's primary key and declared columns,
+/// including an `isNull(c)` marker for each column so `NULL` hashes differently from `""` and
+/// duplicate identical rows collapse to a single dictionary entry.
+fn build_split_dictionary_probe_sql(
+    raw_source_table: &str,
+    primary_keys: &[String],
+    columns: &[crate::query::ast::ClickHouseColSpec],
+) -> String {
+    let quoted_table = quote_sql_table_ref(raw_source_table);
+    let hash_cols = dictionary_hash_columns(primary_keys, columns);
+    if hash_cols.is_empty() {
+        format!("SELECT count() AS _cnt, 0 AS _hash FROM {quoted_table} FINAL")
+    } else {
+        let hash_args = hash_cols
+            .iter()
+            .map(|c| {
+                let q = quote_sql_backtick_ident(c);
+                format!("{q}, isNull({q})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "SELECT count() AS _cnt, sum(h % 1000003) AS _hash FROM (SELECT DISTINCT cityHash64({hash_args}) AS h FROM {quoted_table} FINAL) _d"
+        )
+    }
+}
+
+fn run_split_dictionary_probe_on_shard(
     state: &CoordinatorState,
-    shards: &[(u32, Vec<String>)],
+    leader_eps: &[String],
+    payload: &[u8],
     fwd_hdrs: &[(String, String)],
+) -> ShardSourceProbe {
+    match send_with_safe_failover(
+        state,
+        leader_eps,
+        "POST",
+        "/api/v1/query",
+        payload,
+        fwd_hdrs,
+        true,
+        4 * 1024 * 1024,
+    ) {
+        Ok((code, body)) if is_missing_table_probe_response(code, &body) => {
+            ShardSourceProbe::Missing
+        }
+        Ok((200..=299, body)) => {
+            let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
+                return ShardSourceProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            let Some(rows) = v.get("rows").and_then(|x| x.as_array()) else {
+                return ShardSourceProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            let Some(first) = rows.first() else {
+                return ShardSourceProbe::Rows(0, 0);
+            };
+            let (cnt_val, hash_val) = if let Some(arr) = first.as_array() {
+                (arr.first(), arr.get(1))
+            } else if let Some(obj) = first.as_object() {
+                let cols = v.get("columns").and_then(|c| c.as_array());
+                let c0 = cols
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("_cnt");
+                let c1 = cols
+                    .and_then(|a| a.get(1))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("_hash");
+                (
+                    obj.get("_cnt").or_else(|| obj.get(c0)),
+                    obj.get("_hash").or_else(|| obj.get(c1)),
+                )
+            } else {
+                (None, None)
+            };
+            let Some(cnt) = cnt_val.and_then(json_cell_to_u64) else {
+                return ShardSourceProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            if cnt == 0 {
+                return ShardSourceProbe::Rows(0, 0);
+            }
+            let Some(hash) = hash_val.and_then(json_cell_to_i128) else {
+                return ShardSourceProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            ShardSourceProbe::Rows(cnt, hash)
+        }
+        Ok((code, body)) => ShardSourceProbe::Unknown(shard_probe_error_message(code, &body)),
+        Err(e) => ShardSourceProbe::Unknown(e.to_string()),
+    }
+}
+
+fn effective_probe_count_hash(probe: &ShardSourceProbe) -> Option<(u64, i128)> {
+    match probe {
+        ShardSourceProbe::Rows(cnt, hash) => Some((*cnt, *hash)),
+        ShardSourceProbe::Missing => Some((0, 0)),
+        ShardSourceProbe::Unknown(_) => None,
+    }
+}
+
+fn summarize_split_dictionary_with_adding_shard(
+    ring_probes: &[ShardSourceProbe],
+    new_shard_probe: Option<&ShardSourceProbe>,
+) -> SplitDictOutcome {
+    let mut ring_pairs: Vec<(u64, i128)> = Vec::with_capacity(ring_probes.len());
+    for probe in ring_probes {
+        match probe {
+            ShardSourceProbe::Unknown(msg) => return SplitDictOutcome::Unknown(msg.clone()),
+            other => {
+                if let Some(pair) = effective_probe_count_hash(other) {
+                    ring_pairs.push(pair);
+                }
+            }
+        }
+    }
+    if ring_pairs.is_empty() {
+        return SplitDictOutcome::AllEmpty;
+    }
+    let first = ring_pairs[0];
+    if ring_pairs.len() > 1 && !ring_pairs.iter().all(|&p| p == first) {
+        return SplitDictOutcome::RingDifferentRows;
+    }
+    if let Some(new_probe) = new_shard_probe {
+        match new_probe {
+            ShardSourceProbe::Unknown(msg) => return SplitDictOutcome::Unknown(msg.clone()),
+            other => {
+                let new_pair = effective_probe_count_hash(other).unwrap_or((0, 0));
+                if new_pair != first {
+                    return SplitDictOutcome::OnlyNewShardDiffers;
+                }
+            }
+        }
+    }
+    if first.0 == 0 {
+        SplitDictOutcome::AllEmpty
+    } else {
+        SplitDictOutcome::IdenticalNonEmpty
+    }
+}
+
+/// Probe distinct `(row_count, row_hash_sum)` once per distinct ring shard (plus any new shard
+/// currently being added) for a dictionary source table. Only names with a built-in virtual
+/// meaning consult `system.tables` first; all other table names send the comparison query directly.
+/// Every probe routes through `leader_first_read_endpoints`.
+#[allow(clippy::too_many_arguments)]
+fn probe_split_dictionary(
+    state: &CoordinatorState,
+    ring_shards: &[(u32, Vec<String>)],
+    adding_new_shard: Option<&(u32, Vec<String>)>,
+    fwd_hdrs: &[(String, String)],
+    caller_is_admin: bool,
     raw_source_table: &str,
     primary_keys: &[String],
     columns: &[crate::query::ast::ClickHouseColSpec],
 ) -> SplitDictCheckResult {
-    let leader_shards = leader_first_shard_list(state, shards);
-    let (explicit_db, source_lower) = split_explicit_dict_source_db_and_table(raw_source_table);
-    let explicit_db_ref = explicit_db.as_deref();
-    let source_lower_ref = source_lower.as_str();
-
-    // Check physical custom-table existence on every shard first so built-in aliases like
-    // `end_users`, `trace_sessions`, or legacy score names are never scanned when no physical
-    // table exists.
-    let presence: Vec<std::result::Result<bool, ShardSourceProbe>> = thread::scope(|scope| {
-        let handles: Vec<_> = leader_shards
-            .iter()
-            .map(|(_, eps)| {
-                let eps = eps.clone();
-                scope.spawn(move || {
-                    shard_has_physical_custom_table_strict(
-                        state,
-                        &eps,
-                        explicit_db_ref,
-                        source_lower_ref,
-                        fwd_hdrs,
-                    )
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join().unwrap_or_else(|_| {
-                    Err(ShardSourceProbe::TransportError(
-                        "physical table probe worker panicked".into(),
-                    ))
-                })
-            })
-            .collect()
-    });
-
-    let mut exists_per_shard: Vec<bool> = Vec::with_capacity(presence.len());
-    for res in presence {
-        match res {
-            Ok(exists) => exists_per_shard.push(exists),
-            Err(ShardSourceProbe::HttpError(code, body)) => {
-                return SplitDictCheckResult {
-                    outcome: SplitDictProbeSummary::Error(shard_probe_error_response(code, &body)),
-                    has_trace_id: false,
-                    co_located_span_key: false,
-                };
-            }
-            Err(ShardSourceProbe::TransportError(msg)) => {
-                return SplitDictCheckResult {
-                    outcome: SplitDictProbeSummary::Error(HttpResponse::error_json(503, &msg)),
-                    has_trace_id: false,
-                    co_located_span_key: false,
-                };
-            }
-            Err(ShardSourceProbe::Rows(_, _)) => exists_per_shard.push(false),
-        }
-    }
-
-    let first_present_idx = exists_per_shard.iter().position(|&e| e);
-    let has_trace_id = first_present_idx
-        .and_then(|idx| {
-            source_table_has_trace_id_column(
-                state,
-                &leader_shards[idx].1,
-                raw_source_table,
-                fwd_hdrs,
-            )
-        })
-        .unwrap_or_else(|| columns.iter().any(|c| c.name == "trace_id"));
-
-    let key_is_span_id = primary_keys
-        .iter()
-        .any(|k| k == "span_id" || k == "parent_span_id");
-    if has_trace_id && key_is_span_id {
-        return SplitDictCheckResult {
-            outcome: SplitDictProbeSummary::IdenticalNonEmpty,
-            has_trace_id: true,
-            co_located_span_key: true,
-        };
-    }
-
-    if first_present_idx.is_none() {
-        return SplitDictCheckResult {
-            outcome: SplitDictProbeSummary::AllEmpty,
-            has_trace_id,
-            co_located_span_key: false,
-        };
-    }
-
-    let quoted_table = quote_sql_table_ref(raw_source_table);
-    let hash_cols = dictionary_hash_columns(primary_keys, columns);
-    let hash_expr = if hash_cols.is_empty() {
-        "0".to_string()
-    } else {
-        let cols_sql = hash_cols
-            .iter()
-            .map(|c| quote_sql_backtick_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("sum(cityHash64({cols_sql}) % 1000003)")
-    };
-    let probe_sql = format!(
-        "SELECT count() AS _cnt, {hash_expr} AS _hash FROM {quoted_table} FINAL"
-    );
+    let leader_ring = leader_first_shard_list(state, ring_shards);
+    let leader_new: Option<(u32, Vec<String>)> = adding_new_shard
+        .map(|(sid, eps)| (*sid, leader_first_read_endpoints(state, *sid, eps)));
+    let active_db = active_database_from_headers(fwd_hdrs);
+    let (effective_db, source_lower) =
+        resolve_dict_source_db_and_table(raw_source_table, &active_db);
+    let check_virtual = has_virtual_table_meaning(&source_lower);
+    let probe_sql = build_split_dictionary_probe_sql(raw_source_table, primary_keys, columns);
     let payload = JsonValue::Object(BTreeMap::from([(
         "query".to_string(),
         JsonValue::String(probe_sql),
@@ -20726,73 +20882,42 @@ fn probe_split_dictionary_once(
     .to_canonical_string()
     .into_bytes();
     let payload_ref = payload.as_slice();
+    let effective_db_ref = Some(effective_db.as_str());
+    let source_lower_ref = source_lower.as_str();
 
-    let probes: Vec<ShardSourceProbe> = thread::scope(|scope| {
-        let handles: Vec<_> = leader_shards
+    let mut all_targets: Vec<Vec<String>> = leader_ring.iter().map(|(_, eps)| eps.clone()).collect();
+    if let Some((_, ref new_eps)) = leader_new {
+        all_targets.push(new_eps.clone());
+    }
+
+    let all_probes: Vec<ShardSourceProbe> = thread::scope(|scope| {
+        let handles: Vec<_> = all_targets
             .iter()
-            .zip(exists_per_shard.iter())
-            .map(|((_, eps), &exists)| {
+            .map(|eps| {
                 let eps = eps.clone();
                 scope.spawn(move || {
-                    if !exists {
-                        return ShardSourceProbe::Rows(0, 0);
-                    }
-                    match send_with_safe_failover(
-                        state,
-                        &eps,
-                        "POST",
-                        "/api/v1/query",
-                        payload_ref,
-                        fwd_hdrs,
-                        true,
-                        4 * 1024 * 1024,
-                    ) {
-                        Ok((code, body)) if is_missing_table_probe_response(code, &body) => {
-                            ShardSourceProbe::Rows(0, 0)
-                        }
-                        Ok((200..=299, body)) => {
-                            let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
-                                return ShardSourceProbe::HttpError(502, body);
-                            };
-                            let Some(rows) = v.get("rows").and_then(|x| x.as_array()) else {
-                                return ShardSourceProbe::HttpError(502, body);
-                            };
-                            let Some(first) = rows.first() else {
-                                return ShardSourceProbe::Rows(0, 0);
-                            };
-                            let (cnt_val, hash_val) = if let Some(arr) = first.as_array() {
-                                (arr.first(), arr.get(1))
-                            } else if let Some(obj) = first.as_object() {
-                                let cols = v.get("columns").and_then(|c| c.as_array());
-                                let c0 = cols
-                                    .and_then(|a| a.first())
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("_cnt");
-                                let c1 = cols
-                                    .and_then(|a| a.get(1))
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("_hash");
-                                (
-                                    obj.get("_cnt").or_else(|| obj.get(c0)),
-                                    obj.get("_hash").or_else(|| obj.get(c1)),
-                                )
-                            } else {
-                                (None, None)
-                            };
-                            let Some(cnt) = cnt_val.and_then(json_cell_to_u64) else {
-                                return ShardSourceProbe::HttpError(502, body);
-                            };
-                            if cnt == 0 {
-                                return ShardSourceProbe::Rows(0, 0);
+                    if check_virtual {
+                        match shard_has_physical_custom_table_strict(
+                            state,
+                            &eps,
+                            effective_db_ref,
+                            source_lower_ref,
+                            fwd_hdrs,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                if !caller_is_admin {
+                                    return ShardSourceProbe::Unknown(
+                                        "non-admin caller cannot verify physical table in system.tables"
+                                            .into(),
+                                    );
+                                }
+                                return ShardSourceProbe::Missing;
                             }
-                            let Some(hash) = hash_val.and_then(json_cell_to_i128) else {
-                                return ShardSourceProbe::HttpError(502, body);
-                            };
-                            ShardSourceProbe::Rows(cnt, hash)
+                            Err(msg) => return ShardSourceProbe::Unknown(msg),
                         }
-                        Ok((code, body)) => ShardSourceProbe::HttpError(code, body),
-                        Err(e) => ShardSourceProbe::TransportError(e.to_string()),
                     }
+                    run_split_dictionary_probe_on_shard(state, &eps, payload_ref, fwd_hdrs)
                 })
             })
             .collect();
@@ -20800,47 +20925,53 @@ fn probe_split_dictionary_once(
             .into_iter()
             .map(|h| {
                 h.join().unwrap_or_else(|_| {
-                    ShardSourceProbe::TransportError("probe worker panicked".into())
+                    ShardSourceProbe::Unknown("probe worker panicked".into())
                 })
             })
             .collect()
     });
 
+    let ring_len = leader_ring.len();
+    let ring_probes = &all_probes[..ring_len];
+    let new_shard_probe = (all_probes.len() > ring_len).then(|| &all_probes[ring_len]);
+
+    let key_is_span_id = primary_keys
+        .iter()
+        .any(|k| k == "span_id" || k == "parent_span_id");
+    let outcome = summarize_split_dictionary_with_adding_shard(ring_probes, new_shard_probe);
+
+    let need_describe = key_is_span_id
+        || matches!(
+            outcome,
+            SplitDictOutcome::RingDifferentRows | SplitDictOutcome::AllEmpty
+        );
+    let first_non_missing_eps = all_probes
+        .iter()
+        .zip(all_targets.iter())
+        .find_map(|(p, eps)| (!matches!(p, ShardSourceProbe::Missing)).then_some(eps.as_slice()));
+    let has_trace_id = if need_describe {
+        first_non_missing_eps
+            .and_then(|eps| {
+                source_table_has_trace_id_column(state, eps, raw_source_table, fwd_hdrs)
+            })
+            .unwrap_or_else(|| columns.iter().any(|c| c.name == "trace_id"))
+    } else {
+        columns.iter().any(|c| c.name == "trace_id")
+    };
+
+    if has_trace_id && key_is_span_id {
+        return SplitDictCheckResult {
+            outcome: SplitDictOutcome::IdenticalNonEmpty,
+            has_trace_id: true,
+            co_located_span_key: true,
+        };
+    }
+
     SplitDictCheckResult {
-        outcome: summarize_split_dictionary_probes(&probes),
+        outcome,
         has_trace_id,
         co_located_span_key: false,
     }
-}
-
-fn probe_split_dictionary_with_retry(
-    state: &CoordinatorState,
-    shards: &[(u32, Vec<String>)],
-    fwd_hdrs: &[(String, String)],
-    raw_source_table: &str,
-    primary_keys: &[String],
-    columns: &[crate::query::ast::ClickHouseColSpec],
-) -> SplitDictCheckResult {
-    let first = probe_split_dictionary_once(
-        state,
-        shards,
-        fwd_hdrs,
-        raw_source_table,
-        primary_keys,
-        columns,
-    );
-    if first.co_located_span_key || !matches!(first.outcome, SplitDictProbeSummary::DifferentRows) {
-        return first;
-    }
-    thread::sleep(SPLIT_DICT_RETRY_PAUSE);
-    probe_split_dictionary_once(
-        state,
-        shards,
-        fwd_hdrs,
-        raw_source_table,
-        primary_keys,
-        columns,
-    )
 }
 
 /// Check whether `SHOW DICTIONARIES` on every target shard lists `dict_name` (exact match after
@@ -20898,118 +21029,119 @@ fn dictionary_exists_on_all_shards(
 }
 
 fn split_dictionary_refusal_response(source: &str, has_trace_id: bool) -> HttpResponse {
+    let clean_source = format_warning_ident(source);
     let reason = if has_trace_id {
-        format!("table '{source}' is not complete on every shard: each shard holds other rows.")
+        format!(
+            "table '{clean_source}' is not complete on every shard: each shard holds other rows."
+        )
     } else {
         format!(
-            "table '{source}' is not complete on every shard, so dictionary lookups would miss."
+            "table '{clean_source}' is not complete on every shard, so dictionary lookups would miss."
         )
     };
     HttpResponse::error_json(
         400,
         &format!(
-            "{reason} Use an INLINE dictionary, or: export the rows, add {source} to \
-             --broadcast-dimension-tables, restart every coordinator, TRUNCATE and reload the \
-             table, then create the dictionary."
+            "{reason} Use an INLINE dictionary, or: export the rows through the coordinator, add \
+             {clean_source} to --broadcast-dimension-tables, restart every coordinator, TRUNCATE \
+             and reload the table, then create the dictionary."
         ),
     )
 }
 
 fn split_dictionary_empty_warning(dict_name: &str, source: &str, has_trace_id: bool) -> String {
-    let clean_dict = strip_default_dict_prefix(dict_name);
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
     if has_trace_id {
         format!(
-            "dictionary '{clean_dict}' reads table '{source}', which is empty across shards and \
-             not in --broadcast-dimension-tables: each shard holds other rows unless {source} is \
+            "dictionary '{clean_dict}' reads table '{clean_source}', which is empty across shards and \
+             not in --broadcast-dimension-tables: each shard holds other rows unless {clean_source} is \
              added to --broadcast-dimension-tables"
         )
     } else {
         format!(
-            "dictionary '{clean_dict}' reads table '{source}', which is empty across shards and \
+            "dictionary '{clean_dict}' reads table '{clean_source}', which is empty across shards and \
              not in --broadcast-dimension-tables, so dictionary lookups would miss after later \
-             inserts unless {source} is added to --broadcast-dimension-tables"
+             inserts unless {clean_source} is added to --broadcast-dimension-tables"
         )
     }
 }
 
 fn split_dictionary_diff_warning(dict_name: &str, source: &str, has_trace_id: bool) -> String {
-    let clean_dict = strip_default_dict_prefix(dict_name);
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
     if has_trace_id {
         format!(
-            "dictionary '{clean_dict}' reads table '{source}', which is not complete on every \
-             shard: each shard holds other rows; export the rows, add {source} to \
-             --broadcast-dimension-tables, restart every coordinator, TRUNCATE and reload \
-             {source}, then reload the dictionary"
+            "dictionary '{clean_dict}' reads table '{clean_source}', which is not complete on every \
+             shard: each shard holds other rows; export the rows through the coordinator, add \
+             {clean_source} to --broadcast-dimension-tables, restart every coordinator, TRUNCATE \
+             and reload {clean_source}, then reload the dictionary"
         )
     } else {
         format!(
-            "dictionary '{clean_dict}' reads table '{source}', which is not complete on every \
-             shard, so dictionary lookups would miss; export the rows, add {source} to \
-             --broadcast-dimension-tables, restart every coordinator, TRUNCATE and reload \
-             {source}, then reload the dictionary"
+            "dictionary '{clean_dict}' reads table '{clean_source}', which is not complete on every \
+             shard, so dictionary lookups would miss; export the rows through the coordinator, add \
+             {clean_source} to --broadcast-dimension-tables, restart every coordinator, TRUNCATE \
+             and reload {clean_source}, then reload the dictionary"
         )
     }
 }
 
-fn shard_probe_error_response(code: u16, body: &[u8]) -> HttpResponse {
-    let text = String::from_utf8_lossy(body);
-    if let Ok(v) = json::parse(&text)
-        && let Some(err) = v.get("error").and_then(|e| e.as_str())
-    {
-        return HttpResponse::error_json(code, err);
-    }
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        HttpResponse::error_json(code, &format!("shard returned HTTP {code}"))
-    } else {
-        HttpResponse::error_json(code, trimmed)
-    }
+fn split_dictionary_listed_diff_warning(dict_name: &str, source: &str) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    format!(
+        "dictionary '{clean_dict}' reads table '{clean_source}': the shards hold different rows \
+         now; if nobody writes to the table, load it again"
+    )
 }
 
-fn summarize_split_dictionary_probes(probes: &[ShardSourceProbe]) -> SplitDictProbeSummary {
-    let mut counts_and_hashes: Vec<(u64, i128)> = Vec::with_capacity(probes.len());
-    for probe in probes {
-        match probe {
-            ShardSourceProbe::Rows(cnt, hash) => counts_and_hashes.push((*cnt, *hash)),
-            ShardSourceProbe::HttpError(code, body) => {
-                return SplitDictProbeSummary::Error(shard_probe_error_response(*code, body));
-            }
-            ShardSourceProbe::TransportError(msg) => {
-                return SplitDictProbeSummary::Error(HttpResponse::error_json(503, msg));
-            }
-        }
-    }
-    if counts_and_hashes.is_empty() || counts_and_hashes.iter().all(|&(cnt, _)| cnt == 0) {
-        return SplitDictProbeSummary::AllEmpty;
-    }
-    if let Some(&(first_cnt, first_hash)) = counts_and_hashes.first()
-        && first_cnt > 0
-        && counts_and_hashes
-            .iter()
-            .all(|&(cnt, hash)| cnt == first_cnt && hash == first_hash)
-    {
-        return SplitDictProbeSummary::IdenticalNonEmpty;
-    }
-    SplitDictProbeSummary::DifferentRows
+fn split_dictionary_unknown_warning(dict_name: &str, source: &str, err: &str) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    let clean_err = sanitize_warning_text(err.trim());
+    let detail = if clean_err.is_empty() {
+        "unknown error"
+    } else {
+        clean_err.as_str()
+    };
+    format!(
+        "dictionary '{clean_dict}': the rows of {clean_source} could not be compared across the \
+         shards: {detail}"
+    )
+}
+
+fn split_dictionary_rebalance_warning(dict_name: &str, source: &str) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    format!(
+        "dictionary '{clean_dict}' reads table '{clean_source}', which differs on the shard being \
+         added; load {clean_source} again after the shard addition reaches COMMITTED, then reload \
+         the dictionary"
+    )
 }
 
 /// Check a direct `CREATE [OR REPLACE] DICTIONARY` backed by a table source on a multi-shard
 /// coordinator:
-/// - refuses with HTTP 400 when shards hold different rows (after one short retry);
-/// - accepts cleanly when every shard holds identical non-empty rows, when co-located by
+/// - refuses with HTTP 400 ONLY when the source table is not in `--broadcast-dimension-tables` and
+///   its distinct rows differ between the shards of the ring;
+/// - accepts cleanly when every shard holds identical non-empty distinct rows, when co-located by
 ///   `trace_id` / `traces(id)` / `span_id` or `parent_span_id` over a `trace_id` table, or when
-///   `IF NOT EXISTS` (without `OR REPLACE`) already exists on every shard;
-/// - accepts when the source table is empty on every shard or does not exist yet, returning a
-///   warning sentence when the source table is not in `--broadcast-dimension-tables`.
+///   `IF NOT EXISTS` (without `OR REPLACE`) already exists on every target shard;
+/// - accepts with a warning when the source table is listed and currently differs across shards,
+///   when only a new shard being added differs (reload after `COMMITTED`), when the source table
+///   is empty/missing and unlisted, or when the comparison cannot be verified.
 fn check_direct_split_dictionary(
     state: &CoordinatorState,
-    shards: &[(u32, Vec<String>)],
+    ring_shards: &[(u32, Vec<String>)],
+    adding_new_shard: Option<&(u32, Vec<String>)>,
     fwd_hdrs: &[(String, String)],
+    caller_is_admin: bool,
     stmt: &crate::query::ast::Statement,
 ) -> std::result::Result<Option<String>, HttpResponse> {
     use crate::query::ast::{ClickHouseDictSourceSpec, Statement};
-    let distinct_shards = dedup_shards_by_id(shards);
-    if distinct_shards.len() <= 1 {
+    let distinct_ring = dedup_shards_by_id(ring_shards);
+    if distinct_ring.len() <= 1 && adding_new_shard.is_none() {
         return Ok(None);
     }
     let Some(source) = dictionary_split_source(stmt) else {
@@ -21027,16 +21159,22 @@ fn check_direct_split_dictionary(
     else {
         return Ok(None);
     };
+    let mut exists_targets = distinct_ring.clone();
+    if let Some(new_sh) = adding_new_shard {
+        exists_targets.push(new_sh.clone());
+    }
     if *if_not_exists
         && !*or_replace
-        && dictionary_exists_on_all_shards(state, &distinct_shards, fwd_hdrs, name)
+        && dictionary_exists_on_all_shards(state, &exists_targets, fwd_hdrs, name)
     {
         return Ok(None);
     }
-    let check = probe_split_dictionary_with_retry(
+    let check = probe_split_dictionary(
         state,
-        &distinct_shards,
+        &distinct_ring,
+        adding_new_shard,
         fwd_hdrs,
+        caller_is_admin,
         raw_source,
         primary_keys,
         columns,
@@ -21044,10 +21182,11 @@ fn check_direct_split_dictionary(
     if check.co_located_span_key {
         return Ok(None);
     }
+    let is_listed = state.broadcast_dimension_tables.contains(&source);
     match check.outcome {
-        SplitDictProbeSummary::IdenticalNonEmpty => Ok(None),
-        SplitDictProbeSummary::AllEmpty => {
-            if state.broadcast_dimension_tables.contains(&source) {
+        SplitDictOutcome::IdenticalNonEmpty => Ok(None),
+        SplitDictOutcome::AllEmpty => {
+            if is_listed {
                 Ok(None)
             } else {
                 Ok(Some(split_dictionary_empty_warning(
@@ -21057,17 +21196,79 @@ fn check_direct_split_dictionary(
                 )))
             }
         }
-        SplitDictProbeSummary::DifferentRows => {
-            Err(split_dictionary_refusal_response(&source, check.has_trace_id))
+        SplitDictOutcome::RingDifferentRows => {
+            if is_listed {
+                Ok(Some(split_dictionary_listed_diff_warning(name, &source)))
+            } else {
+                Err(split_dictionary_refusal_response(
+                    &source,
+                    check.has_trace_id,
+                ))
+            }
         }
-        SplitDictProbeSummary::Error(resp) => Err(resp),
+        SplitDictOutcome::OnlyNewShardDiffers => {
+            Ok(Some(split_dictionary_rebalance_warning(name, &source)))
+        }
+        SplitDictOutcome::Unknown(err) => {
+            Ok(Some(split_dictionary_unknown_warning(name, &source, &err)))
+        }
     }
+}
+
+/// Extract the last `CREATE [OR REPLACE] DICTIONARY` definition for each dictionary name created
+/// by a migration's forward statements, preserving first-seen order and tracking `USE <database>`
+/// so unqualified source table names are checked in the active database.
+fn collect_migration_created_dictionaries(
+    sqls: &[String],
+    sql_dialect: crate::query::lexer::SqlDialect,
+    initial_db: &str,
+) -> Vec<(crate::query::ast::Statement, String)> {
+    use crate::query::ast::Statement;
+    let mut active_db = {
+        let trimmed = initial_db.trim();
+        if trimmed.is_empty() {
+            "default".to_string()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    };
+    let mut created_order: Vec<String> = Vec::new();
+    let mut created_stmts: HashMap<String, (Statement, String)> = HashMap::new();
+    for sql in sqls {
+        let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, sql_dialect) else {
+            continue;
+        };
+        match stmt {
+            Statement::UseDatabase { name } => {
+                let db_clean = name
+                    .trim()
+                    .trim_matches(|c| c == '`' || c == '"')
+                    .to_ascii_lowercase();
+                if !db_clean.is_empty() {
+                    active_db = db_clean;
+                }
+            }
+            Statement::CreateDictionary { ref name, .. } => {
+                let key = strip_default_dict_prefix(name).to_ascii_lowercase();
+                if !created_stmts.contains_key(&key) {
+                    created_order.push(key.clone());
+                }
+                created_stmts.insert(key, (stmt, active_db.clone()));
+            }
+            _ => {}
+        }
+    }
+    created_order
+        .into_iter()
+        .filter_map(|k| created_stmts.remove(&k))
+        .collect()
 }
 
 /// After a multi-shard migration has been applied, check each table-backed dictionary created by
 /// its forward statements and return warning sentences for any non-co-located dictionary whose
-/// source table is empty (and unlisted) or holds different rows across shards. Never refuses the
-/// migration; logs one warning line on the coordinator for each returned warning.
+/// source table is empty (and unlisted), holds different rows across shards, or could not be
+/// compared. Never refuses the migration; logs one warning line on the coordinator for each
+/// returned warning.
 fn collect_migration_split_dictionary_warnings(
     state: &CoordinatorState,
     shards: &[(u32, Vec<String>)],
@@ -21102,29 +21303,12 @@ fn collect_migration_split_dictionary_warnings(
         return Vec::new();
     };
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
-    // Deduplicate by dictionary name while preserving order, keeping the last definition created
-    // for each dictionary in this migration so each created dictionary is checked once.
-    let mut created_order: Vec<String> = Vec::new();
-    let mut created_stmts: HashMap<String, Statement> = HashMap::new();
-    for sql in &sqls {
-        let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, sql_dialect) else {
-            continue;
-        };
-        if let Statement::CreateDictionary { ref name, .. } = stmt {
-            let key = strip_default_dict_prefix(name).to_ascii_lowercase();
-            if !created_stmts.contains_key(&key) {
-                created_order.push(key.clone());
-            }
-            created_stmts.insert(key, stmt);
-        }
-    }
+    let initial_db = active_database_from_headers(fwd_hdrs);
+    let created = collect_migration_created_dictionaries(&sqls, sql_dialect, &initial_db);
 
     let mut warnings = Vec::new();
-    for dict_key in created_order {
-        let Some(stmt) = created_stmts.get(&dict_key) else {
-            continue;
-        };
-        let Some(source) = dictionary_split_source(stmt) else {
+    for (stmt, stmt_active_db) in created {
+        let Some(source) = dictionary_split_source(&stmt) else {
             continue;
         };
         let Statement::CreateDictionary {
@@ -21137,39 +21321,54 @@ fn collect_migration_split_dictionary_warnings(
         else {
             continue;
         };
-        let check = probe_split_dictionary_with_retry(
+        let probe_hdrs = headers_with_active_database(fwd_hdrs, &stmt_active_db);
+        let check = probe_split_dictionary(
             state,
             &distinct_shards,
-            fwd_hdrs,
-            raw_source,
-            primary_keys,
-            columns,
+            None,
+            &probe_hdrs,
+            true,
+            &raw_source,
+            &primary_keys,
+            &columns,
         );
         if check.co_located_span_key {
             continue;
         }
+        let is_listed = state.broadcast_dimension_tables.contains(&source);
         let warn_opt = match check.outcome {
-            SplitDictProbeSummary::IdenticalNonEmpty => None,
-            SplitDictProbeSummary::AllEmpty => {
-                if state.broadcast_dimension_tables.contains(&source) {
+            SplitDictOutcome::IdenticalNonEmpty => None,
+            SplitDictOutcome::AllEmpty => {
+                if is_listed {
                     None
                 } else {
                     Some(split_dictionary_empty_warning(
-                        name,
+                        &name,
                         &source,
                         check.has_trace_id,
                     ))
                 }
             }
-            SplitDictProbeSummary::DifferentRows => Some(split_dictionary_diff_warning(
-                name,
-                &source,
-                check.has_trace_id,
-            )),
-            SplitDictProbeSummary::Error(_) => None,
+            SplitDictOutcome::RingDifferentRows => {
+                if is_listed {
+                    Some(split_dictionary_listed_diff_warning(&name, &source))
+                } else {
+                    Some(split_dictionary_diff_warning(
+                        &name,
+                        &source,
+                        check.has_trace_id,
+                    ))
+                }
+            }
+            SplitDictOutcome::OnlyNewShardDiffers => {
+                Some(split_dictionary_rebalance_warning(&name, &source))
+            }
+            SplitDictOutcome::Unknown(err) => {
+                Some(split_dictionary_unknown_warning(&name, &source, &err))
+            }
         };
         if let Some(w) = warn_opt {
-            eprintln!("[trajectdb-coord] warning: {w}");
+            eprintln!("[trajectdb-coord] warning: {}", sanitize_warning_text(&w));
             warnings.push(w);
         }
     }
@@ -21205,7 +21404,7 @@ fn broadcast_cluster_ddl_with_warnings(
             "read-only request: DDL and mutating statements are not permitted",
         ));
     }
-    let caller_role = match state.resolve_caller_policy(req) {
+    let (caller_role, caller_is_admin) = match state.resolve_caller_policy(req) {
         Ok(Some(pol)) => {
             if !pol.can_write {
                 return Err(HttpResponse::error_json(
@@ -21219,9 +21418,23 @@ fn broadcast_cluster_ddl_with_warnings(
                     &format!("forbidden: role '{}' requires admin privilege for FILE dictionary source", pol.role),
                 ));
             }
-            Some(pol.role.clone())
+            (Some(pol.role.clone()), pol.is_admin)
         }
-        Ok(None) => None,
+        Ok(None) => {
+            let is_admin = if !state.api_key_hashes.is_empty()
+                || !state.admin_api_key_hashes.is_empty()
+                || state.oidc_active()
+            {
+                state.check_coord_admin_auth(req)
+            } else {
+                !fwd_hdrs.iter().any(|(k, _)| {
+                    k.eq_ignore_ascii_case("authorization")
+                        || k.eq_ignore_ascii_case("x-api-key")
+                        || k.eq_ignore_ascii_case("x-clickhouse-key")
+                })
+            };
+            (None, is_admin)
+        }
         Err((code, msg)) => return Err(HttpResponse::error_json(code, &msg)),
     };
     if is_coordinator_refused_lww_full_reconcile(sql) {
@@ -21290,17 +21503,20 @@ fn broadcast_cluster_ddl_with_warnings(
         .enter_write_snapshot()
         .map_err(|e| HttpResponse::error_json(500, &e))?;
     state.invalidate_query_cache();
-    let mut shards: Vec<(u32, Vec<String>)> = ring
+    let ring_shards: Vec<(u32, Vec<String>)> = ring
         .all_shards()
         .into_iter()
         .map(|s| (s.shard_id, s.endpoints.clone()))
         .collect();
+    let mut shards = ring_shards.clone();
+    let mut adding_new_shard: Option<(u32, Vec<String>)> = None;
     // Forward ALL cluster DDL/DML (`DELETE FROM`, `DELETE USER`, `PURGE`, `UPDATE`, `TRUNCATE`,
     // `CREATE TABLE`, etc.) to `dual_write_target` AND any `pending_prune_sources` too (`TRA-18`)!
     let mut has_rebalance_shard = false;
     if let Some((new_sid, new_eps, _)) = dual_write_target {
         has_rebalance_shard = true;
         if !shards.iter().any(|(sid, _)| *sid == new_sid) {
+            adding_new_shard = Some((new_sid, new_eps.clone()));
             shards.push((new_sid, new_eps));
         }
     }
@@ -21314,10 +21530,17 @@ fn broadcast_cluster_ddl_with_warnings(
         return Err(HttpResponse::error_json(503, "coordinator has no shards configured"));
     }
     let mut ddl_warnings: Vec<String> = Vec::new();
-    if shards.len() > 1
+    if (ring_shards.len() > 1 || adding_new_shard.is_some())
         && let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
     {
-        match check_direct_split_dictionary(state, &shards, fwd_hdrs, &stmt) {
+        match check_direct_split_dictionary(
+            state,
+            &ring_shards,
+            adding_new_shard.as_ref(),
+            fwd_hdrs,
+            caller_is_admin,
+            &stmt,
+        ) {
             Ok(Some(w)) => ddl_warnings.push(w),
             Ok(None) => {}
             Err(resp) => return Err(resp),
@@ -21537,7 +21760,7 @@ fn broadcast_cluster_ddl_with_warnings(
     committed.sort_unstable();
     committed.dedup();
     for w in &ddl_warnings {
-        eprintln!("[trajectdb-coord] warning: {w}");
+        eprintln!("[trajectdb-coord] warning: {}", sanitize_warning_text(w));
     }
     Ok((committed, shards.len(), ddl_warnings))
 }
@@ -23900,7 +24123,10 @@ fn scatter_gather_clickhouse(
                     format!("OK {}\n", committed.len()).into_bytes(),
                 );
                 for w in warnings {
-                    resp.extra_headers.push(("X-TrajectDB-Warning".into(), w));
+                    resp.extra_headers.push((
+                        "X-TrajectDB-Warning".into(),
+                        sanitize_http_warning_header_value(&w),
+                    ));
                 }
                 resp
             }
@@ -59020,6 +59246,175 @@ mod route_fence_cutover_tests {
         assert_eq!(
             dictionary_split_source(&parse("SELECT 1")),
             None
+        );
+    }
+
+    #[test]
+    fn dictionary_split_physical_query_database_scope_and_warning_sanitization() {
+        // 1. Physical custom-table query accepts hyphenated names and quotes, escapes SQL, and
+        //    rejects empty or control strings.
+        let q_hyphen = dict_physical_custom_table_query("dim-users", Some("default")).unwrap();
+        assert!(
+            q_hyphen.contains("lower(name) = 'dim-users'")
+                && q_hyphen.contains("lower(database) = 'default'"),
+            "unexpected hyphenated query: {q_hyphen}"
+        );
+        let q_quote = dict_physical_custom_table_query("user'plans", Some("my'db")).unwrap();
+        assert!(
+            q_quote.contains("lower(name) = 'user''plans'")
+                && q_quote.contains("lower(database) = 'my''db'"),
+            "unexpected quote-escaped query: {q_quote}"
+        );
+        let q_ch_bs = dict_physical_custom_table_query_for_dialect(
+            r"a\b",
+            Some("default"),
+            crate::query::lexer::SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        assert!(
+            q_ch_bs.contains(r"lower(name) = 'a\\b'"),
+            "ClickHouse dialect must escape backslashes: {q_ch_bs}"
+        );
+        assert!(dict_physical_custom_table_query("", Some("default")).is_none());
+        assert!(dict_physical_custom_table_query("bad\nname", Some("default")).is_none());
+        assert!(dict_physical_custom_table_query("bad\rname", Some("default")).is_none());
+        assert!(dict_physical_custom_table_query("bad\0name", Some("default")).is_none());
+        assert!(dict_physical_custom_table_query("end_users", Some("bad\ndb")).is_none());
+
+        // 2. Active-database resolution: explicit DB wins, otherwise active DB from header or
+        //    `default`.
+        let hdrs_none: Vec<(String, String)> = Vec::new();
+        let hdrs_analytics = vec![("X-ClickHouse-Database".into(), "Analytics".into())];
+        assert_eq!(active_database_from_headers(&hdrs_none), "default");
+        assert_eq!(active_database_from_headers(&hdrs_analytics), "analytics");
+        assert_eq!(
+            resolve_dict_source_db_and_table("end_users", "default"),
+            ("default".into(), "end_users".into())
+        );
+        assert_eq!(
+            resolve_dict_source_db_and_table("end_users", "analytics"),
+            ("analytics".into(), "end_users".into())
+        );
+        assert_eq!(
+            resolve_dict_source_db_and_table("analytics.end_users", "default"),
+            ("analytics".into(), "end_users".into())
+        );
+        assert_eq!(
+            resolve_dict_source_db_and_table("other.end_users", "analytics"),
+            ("other".into(), "end_users".into())
+        );
+
+        // 3. Migration USE <database> tracking across statements.
+        let mig_sqls = vec![
+            "CREATE DICTIONARY d1 (k String, v String) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(HASHED()) LIFETIME(0)".to_string(),
+            "USE analytics".to_string(),
+            "CREATE DICTIONARY default.d2 (k String, v String) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(HASHED()) LIFETIME(0)".to_string(),
+            "USE default".to_string(),
+            "CREATE DICTIONARY d3 (k String, v String) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(HASHED()) LIFETIME(0)".to_string(),
+        ];
+        let collected = collect_migration_created_dictionaries(
+            &mig_sqls,
+            crate::query::lexer::SqlDialect::Standard,
+            "default",
+        );
+        let dbs: Vec<&str> = collected.iter().map(|(_, db)| db.as_str()).collect();
+        assert_eq!(dbs, vec!["default", "analytics", "default"]);
+
+        // 4. Virtual table classification: only virtual-meaning names query system.tables.
+        assert!(has_virtual_table_meaning("end_users"));
+        assert!(has_virtual_table_meaning("trace_sessions"));
+        assert!(has_virtual_table_meaning("traces"));
+        assert!(has_virtual_table_meaning("tracer_eval_logger_v2"));
+        assert!(!has_virtual_table_meaning("accounts"));
+        assert!(!has_virtual_table_meaning("dim-users"));
+
+        // 5. Distinct-row probe SQL uses SELECT DISTINCT and isNull markers.
+        let parsed = crate::query::parser::parse_query(
+            "CREATE DICTIONARY acc (user_id String, plan String DEFAULT '') PRIMARY KEY user_id              SOURCE(CLICKHOUSE(TABLE 'dim-users')) LAYOUT(HASHED()) LIFETIME(0)",
+        )
+        .unwrap();
+        let crate::query::ast::Statement::CreateDictionary {
+            primary_keys,
+            columns,
+            source: crate::query::ast::ClickHouseDictSourceSpec::Table(raw_tbl),
+            ..
+        } = parsed
+        else {
+            panic!("expected CreateDictionary");
+        };
+        let probe_sql = build_split_dictionary_probe_sql(&raw_tbl, &primary_keys, &columns);
+        assert!(
+            probe_sql.contains("SELECT DISTINCT cityHash64(`user_id`, isNull(`user_id`), `plan`, isNull(`plan`)) AS h FROM `dim-users` FINAL"),
+            "unexpected probe SQL: {probe_sql}"
+        );
+
+        // 6. Active shard addition summary: ring shards match, only new shard differs ->
+        //    OnlyNewShardDiffers (never refused). Ring shards differ -> RingDifferentRows.
+        assert_eq!(
+            summarize_split_dictionary_with_adding_shard(
+                &[ShardSourceProbe::Rows(2, 42), ShardSourceProbe::Rows(2, 42)],
+                Some(&ShardSourceProbe::Missing),
+            ),
+            SplitDictOutcome::OnlyNewShardDiffers
+        );
+        assert_eq!(
+            summarize_split_dictionary_with_adding_shard(
+                &[ShardSourceProbe::Rows(2, 42)],
+                Some(&ShardSourceProbe::Missing),
+            ),
+            SplitDictOutcome::OnlyNewShardDiffers
+        );
+        assert_eq!(
+            summarize_split_dictionary_with_adding_shard(
+                &[ShardSourceProbe::Rows(2, 42), ShardSourceProbe::Rows(1, 10)],
+                Some(&ShardSourceProbe::Missing),
+            ),
+            SplitDictOutcome::RingDifferentRows
+        );
+        assert_eq!(
+            summarize_split_dictionary_with_adding_shard(
+                &[
+                    ShardSourceProbe::Rows(2, 42),
+                    ShardSourceProbe::Unknown("limit".into()),
+                ],
+                None,
+            ),
+            SplitDictOutcome::Unknown("limit".into())
+        );
+
+        // 7. Warning text escapes identifiers with escape_debug and header sanitization strips
+        //    all characters outside printable ASCII.
+        let warn = split_dictionary_empty_warning(
+            "d\r\nname",
+            "t\r\nX-Extra-Line: 1\0",
+            false,
+        );
+        assert!(!warn.chars().any(char::is_control), "control char in warn: {warn:?}");
+        assert!(warn.contains("d\\r\\nname"), "dict name must use escape_debug: {warn}");
+        assert!(
+            warn.contains("t\\r\\nX-Extra-Line: 1\\0"),
+            "table name must use escape_debug: {warn}"
+        );
+        let hdr_val = sanitize_http_warning_header_value("ok\r\nX-Line: 2\0\u{00e9}");
+        assert_eq!(hdr_val, "ok  X-Line: 2  ");
+
+        let listed_warn = split_dictionary_listed_diff_warning("acc", "accounts");
+        assert!(
+            listed_warn.contains("dictionary 'acc'")
+                && listed_warn.contains("the shards hold different rows now; if nobody writes to the table, load it again")
+                && !listed_warn.contains("--broadcast-dimension-tables"),
+            "unexpected listed diff warning: {listed_warn}"
+        );
+        let unknown_warn = split_dictionary_unknown_warning("acc", "accounts", "limit\nexceeded");
+        assert!(
+            unknown_warn.contains("dictionary 'acc'")
+                && unknown_warn.contains("the rows of accounts could not be compared across the shards: limit exceeded"),
+            "unexpected unknown warning: {unknown_warn}"
+        );
+        let reb_warn = split_dictionary_rebalance_warning("acc", "accounts");
+        assert!(
+            reb_warn.contains("dictionary 'acc'") && reb_warn.contains("COMMITTED"),
+            "unexpected rebalance warning: {reb_warn}"
         );
     }
 

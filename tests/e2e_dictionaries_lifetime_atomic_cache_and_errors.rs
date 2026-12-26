@@ -1759,8 +1759,8 @@ fn multiraft_migration_split_source_and_seeded_source() {
         warnings
             .iter()
             .filter_map(|v| v.as_str())
-            .any(|w| w.contains("acc") && w.contains("accounts")),
-        "warnings must name acc and accounts: {warnings:?}"
+            .any(|w| w.contains("dictionary 'acc'") && w.contains("accounts")),
+        "warnings must name dictionary 'acc' and accounts: {warnings:?}"
     );
 
     for addr in [&http0, &http1] {
@@ -1786,6 +1786,10 @@ fn multiraft_migration_split_source_and_seeded_source() {
         ],
     );
     assert_eq!(st, 200, "Multi-Raft seeded migration must succeed: {body}");
+    assert!(
+        json::parse(&body).unwrap().get("warnings").is_none(),
+        "Multi-Raft seeded migration with equal rows must omit warnings: {body}"
+    );
     for addr in [&http0, &http1] {
         let (st, resp) = http_sql(addr, "SELECT dictGetString('mr_seeded_dict','plan','u1')", &[]);
         assert_eq!(st, 200, "dictGetString on {addr}: {resp}");
