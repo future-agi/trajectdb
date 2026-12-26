@@ -118,7 +118,7 @@ use crate::storage::iceberg::{
     IcebergRefreshSchedule, IcebergRefreshScheduler, IcebergSnapshotReport,
 };
 use crate::storage::compactor::{
-    build_tenant_repack_offlock_with_profile,
+    build_tenant_repack_offlock_with_order,
     compact_local_tenant_partitioned_unpinned_with_reclaim_and_barriers,
     select_mixed_segments_for_cycle_with_pin_check_and_barriers, AutoCompactionPassResult,
     AutoTenantCompactorConfig, AutoTenantCompactorHandle, AutoTenantCompactorStatsSnapshot,
@@ -302,6 +302,9 @@ pub struct DbConfig {
     /// Object-Store-First stateless compute mode: boot directly from versioned S3 manifests
     /// (`{object_store_prefix}/manifests/v{epoch:016}.json`) and commit flushes atomically via S3 CAS!
     pub object_store_primary: bool,
+    /// True when this database is opened as a Multi-Raft cluster shard member (so first-start
+    /// ordering and startup logging use legacy segment-ID order immediately before Raft opens).
+    pub multi_raft_member: bool,
     /// ObjectStore namespace prefix for Object-Store-First manifests and segments (default `"trajectdb"`).
     pub object_store_prefix: String,
     /// Bounded local RAM LRU cache budget in bytes for remote ObjectStore byte-range reads (default 64 MiB; 0 disables).
@@ -446,6 +449,7 @@ impl DbConfig {
             dictionary_allowed_file_dirs: Vec::new(),
             cold_store: None,
             object_store_primary: false,
+            multi_raft_member: false,
             object_store_prefix: "trajectdb".to_string(),
             block_cache_bytes: 64 * 1024 * 1024,
             nvme_cache_dir: None,
@@ -4376,6 +4380,8 @@ pub struct TrajectDb {
     readyz_row_groups_decoded: Arc<AtomicU64>,
     /// Number of span rows projected during `TrajectDb::open`'s bounded unversioned-dup check.
     open_dup_scan_rows: u64,
+    /// Number of multi-occurrence span rows routed to partitions by the last visible-span DELETE.
+    visible_delete_buffered_rows: Arc<AtomicU64>,
     /// Local scrubs reopen pack files by path. Their shared guard keeps one
     /// Merkle generation in place until every verification read finishes,
     /// including the encrypted index checks. Tape restore takes it exclusively;
@@ -5077,6 +5083,9 @@ fn refresh_primary_manifest_if_newer(
             // Phase 1 prepared off-lock; defer to the next poll tick without advancing the epoch.
             return Ok(false);
         };
+        if manifest.raft_checkpoint.is_some() {
+            db.columnar.set_manifest_has_raft_checkpoint(true);
+        }
         if !has_remote_merkle {
             db.merkle.attach_remote_store(store.clone(), &prefix);
             db.merkle.spawn_remote_pack_dir_prewarm();
@@ -5827,6 +5836,14 @@ impl TrajectDb {
             read_only,
         )?;
         columnar.set_compression_profile(config.compression_profile);
+        let raft_apply_level_path = storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE);
+        let replay_apply_level = load_replay_apply_level(&storage_root);
+        rollup_engine.set_shard_apply_level(replay_apply_level);
+        let raft_apply_level = Arc::new(std::sync::atomic::AtomicU32::new(
+            replay_apply_level.unwrap_or(u32::MAX),
+        ));
+        columnar.set_raft_apply_level(Arc::clone(&raft_apply_level));
+        columnar.set_multi_raft_member(config.multi_raft_member);
         let mut initial_stateless_eval_dir: Option<PathBuf> = None;
         let eval_open_dir = if read_only && stateless_s3.is_some() {
             if let Ok(entries) = fs::read_dir(&storage_root) {
@@ -5982,6 +5999,9 @@ impl TrajectDb {
                 object_store_manifest_mounted = true;
                 if let Some(manifest) = mounted {
                     mounted_manifest_span_dedup = manifest.span_dedup_needed;
+                    if manifest.raft_checkpoint.is_some() {
+                        columnar.set_manifest_has_raft_checkpoint(true);
+                    }
                     if read_only && let Some(cp) = manifest.raft_checkpoint {
                         let _ = raft_checkpoint.set(RaftCheckpointState::with_captured(
                             cp.shard_id,
@@ -6028,6 +6048,31 @@ impl TrajectDb {
             }
             if !read_only && !columnar.held_remote_deletes().is_empty() {
                 let _ = columnar.forget_missing_held_remote_segments(cs);
+            }
+        }
+        {
+            let (order_mode, reason) = columnar.write_order_startup_description();
+            if columnar.write_order() {
+                let issues =
+                    crate::storage::columnar_seg::scan_write_order_overlaps(&columnar.segments);
+                if let Some(ex) = issues.first_overlap {
+                    eprintln!(
+                        "[trajectdb] span order: {order_mode} ({reason}); overlapping_lsn_ranges={} (example: seg {} [{}, {}] and seg {} [{}, {}])",
+                        issues.overlap_count,
+                        ex.prev_seg_id,
+                        ex.prev_min_lsn,
+                        ex.prev_max_lsn,
+                        ex.seg_id,
+                        ex.min_lsn,
+                        ex.max_lsn,
+                    );
+                } else {
+                    eprintln!(
+                        "[trajectdb] span order: {order_mode} ({reason}); overlapping_lsn_ranges=0"
+                    );
+                }
+            } else {
+                eprintln!("[trajectdb] span order: {order_mode} ({reason})");
             }
         }
         if read_only
@@ -6416,7 +6461,8 @@ impl TrajectDb {
             {
                 need_index_rebuild = true;
                 let mut seen_catchup_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
-                for seg in columnar.segments.iter().rev() {
+                let catchup_segs = columnar.in_write_order();
+                for seg in catchup_segs.iter().rev() {
                     if idx_watermark_lsn > 0 && seg.zonemap.max_lsn <= idx_watermark_lsn {
                         continue;
                     }
@@ -6966,10 +7012,7 @@ impl TrajectDb {
         let rollup_replay_floor = rollup_watermark_lsn.max(rebuilt_through);
         let has_mvs_at_open = mv_catalog.has_mvs();
         let has_rollups_at_open = has_rollup_views.load(Ordering::Acquire);
-        let raft_apply_level_path = storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE);
-        let replay_apply_level = load_replay_apply_level(&storage_root);
         let belongs_to_shard = replay_apply_level.is_some() || raft_checkpoint.get().is_some();
-        rollup_engine.set_shard_apply_level(replay_apply_level);
         let allow_replay_eqver = replay_apply_level
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE);
         let mut mv_replay_spans: Vec<Span> = Vec::new();
@@ -8532,7 +8575,8 @@ impl TrajectDb {
             skipped_explicit_dims.clear();
             let merkle_handle = merkle.read_handle();
             let mut seen_gdpr_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
-            for seg in columnar.segments.iter().rev() {
+            let gdpr_segs = columnar.in_write_order();
+            for seg in gdpr_segs.iter().rev() {
                 if !fulltext.ensure_capacity_for_insert(MAX_INMEM_FULLTEXT_DOCS) {
                     fulltext_complete = false;
                     if vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES {
@@ -8673,7 +8717,7 @@ impl TrajectDb {
                     let mut id_mask = crate::storage::columnar_seg::ColMask::default();
                     id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
                     id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
-                    for seg in &columnar.segments {
+                    for seg in columnar.in_write_order() {
                         if seg.is_cold_remote() || seg.live_row_count() == 0 {
                             continue;
                         }
@@ -9302,9 +9346,10 @@ impl TrajectDb {
                 } else {
                     LwwTombstoneSnapshot::from_legacy_map(&legacy_lww_tombstones)
                 };
+                let ivf_restore_segs = columnar.in_write_order_or_id();
                 let restored = restore_ivf_delta_from_storage(
                     &restore_delta_candidates,
-                    &columnar.segments,
+                    &ivf_restore_segs,
                     &span_memtable,
                     &tomb_snap,
                     active_kr,
@@ -9640,10 +9685,12 @@ impl TrajectDb {
                     let (
                         snapshot,
                         has_pending_cold,
+                        lww_read_dedup_needed,
                         seg_dir,
                         kr,
                         merkle_handle,
                         compression_profile,
+                        write_order,
                     ) = {
                         let guard = inner_strong
                             .read()
@@ -9651,26 +9698,35 @@ impl TrajectDb {
                         (
                             guard.columnar.snapshot_segments(),
                             guard.columnar.has_pending_cold(),
+                            guard.lww_read_dedup_needed.load(Ordering::Acquire),
                             guard.columnar.dir().to_path_buf(),
                             guard.columnar.key_ring_clone(),
                             guard.merkle.read_handle(),
                             guard.columnar.compression_profile(),
+                            guard.columnar.write_order(),
                         )
                     };
                     // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
                     // MUST ALWAYS retain winning LWW tombstones.
-                    let _ = has_pending_cold;
                     let barriers = weak_iceberg
                         .upgrade()
                         .map(|s| TrajectDb::iceberg_watermark_barriers_for(&s))
                         .unwrap_or_default();
                     let total_segs = usize::MAX;
-                    let selected = select_mixed_segments_for_cycle_with_pin_check_and_barriers(
-                        &snapshot,
-                        &pass_cfg,
-                        |sid| branches_strong.is_segment_pinned(sid),
-                        &barriers,
-                    );
+                    let selected = if write_order && lww_read_dedup_needed && has_pending_cold {
+                        eprintln!(
+                            "[trajectdb] compaction (auto_tenant_compactor): merging waits until the cold store is attached"
+                        );
+                        Vec::new()
+                    } else {
+                        select_mixed_segments_for_cycle_with_pin_check_and_barriers(
+                            &snapshot,
+                            &pass_cfg,
+                            |sid| branches_strong.is_segment_pinned(sid),
+                            &barriers,
+                            write_order,
+                        )
+                    };
                     let mixed_detected = selected.len();
                     let mut segments_repacked = 0usize;
                     let mut output_segments_created = 0usize;
@@ -9678,7 +9734,7 @@ impl TrajectDb {
                     let mut rows_repacked = 0usize;
 
                     if !selected.is_empty()
-                        && let Some(mut plan) = build_tenant_repack_offlock_with_profile(
+                        && let Some(mut plan) = build_tenant_repack_offlock_with_order(
                             &selected,
                             total_segs,
                             &seg_dir,
@@ -9686,6 +9742,7 @@ impl TrajectDb {
                             kr,
                             Some(&merkle_handle),
                             compression_profile,
+                            write_order,
                             || {
                                 let mut guard = inner_strong
                                     .write()
@@ -9893,6 +9950,7 @@ impl TrajectDb {
             span_chunk_health_flight: Arc::new(Mutex::new(())),
             readyz_row_groups_decoded: Arc::new(AtomicU64::new(0)),
             open_dup_scan_rows,
+            visible_delete_buffered_rows: Arc::new(AtomicU64::new(0)),
             merkle_generation: Arc::new(RwLock::new(())),
             indexer,
             idempotency: Arc::new(Mutex::new(IdempotencyStore::new())),
@@ -9946,9 +10004,7 @@ impl TrajectDb {
             has_global_rollup_views,
             rollup_watermark_path,
             raft_apply_level_path,
-            raft_apply_level: Arc::new(std::sync::atomic::AtomicU32::new(
-                replay_apply_level.unwrap_or(u32::MAX),
-            )),
+            raft_apply_level,
             raft_apply_level_shards: Arc::new(Mutex::new(BTreeMap::new())),
             rollup_batches_since_checkpoint: Arc::new(AtomicUsize::new(usize::from(
                 rollup_replay_unsaved,
@@ -11323,6 +11379,13 @@ impl TrajectDb {
     #[doc(hidden)]
     pub fn open_dup_scan_rows_for_test(&self) -> u64 {
         self.open_dup_scan_rows
+    }
+
+    /// Test hook: number of multi-occurrence span rows routed through the partition/merge path
+    /// by the most recent visible-span `DELETE FROM spans WHERE` / `ALTER TABLE spans DELETE WHERE`.
+    #[doc(hidden)]
+    pub fn last_visible_delete_buffered_rows_for_test(&self) -> u64 {
+        self.visible_delete_buffered_rows.load(Ordering::Relaxed)
     }
 
     /// Generate a comprehensive diagnostic health & maintenance report (powers `trajectdb doctor`
@@ -15284,6 +15347,9 @@ impl TrajectDb {
                 else {
                     unreachable!("can_swap_remote_segments verified under the same write lock");
                 };
+                if manifest.raft_checkpoint.is_some() {
+                    db.columnar.set_manifest_has_raft_checkpoint(true);
+                }
                 if manifest.span_dedup_needed == Some(true)
                     || (mounted_new
                         && (db.memtable_has_lww_attrs()
@@ -23897,7 +23963,8 @@ impl TrajectDb {
         visit: impl FnMut(&mut [Span]) -> Result<()>,
     ) -> Result<()> {
         let mem = db.snapshot_all_memtable();
-        self.visit_pinned_span_winners(&db.columnar.segments, &mem, kr, visit)
+        let segs = db.columnar.in_write_order_or_id();
+        self.visit_pinned_span_winners(&segs, &mem, kr, visit)
     }
 
     /// [`Self::visit_local_span_winners`] over segments and memtable rows the caller pinned,
@@ -25037,46 +25104,93 @@ impl TrajectDb {
                 map_span_hydration_error(e)
             }
         };
-        let mut mem_has_match = false;
-        for sp in db.snapshot_all_memtable() {
-            if !rls_policies.is_empty() && !span_matches_rls_policies(&sp, rls_policies) {
-                continue;
-            }
-            let matched = match where_clause {
+        let is_plain_form = rls_policies.is_empty()
+            && match where_clause {
                 None => true,
                 Some(wc) => {
-                    if need_hydrate_for_where {
-                        let mut tmp = (*sp).clone();
-                        let _ = hydrate_span_with_handle(&mut tmp, &merkle_handle)
-                            .map_err(map_del_hydration_err)?;
-                        crate::query::executor::eval_where_on_span_with_ctx_checked(
-                            wc,
-                            &tmp,
-                            eval_ctx,
-                        )?
-                    } else {
-                        crate::query::executor::eval_where_on_span_with_ctx_checked(
-                            wc,
-                            &sp,
-                            eval_ctx,
-                        )?
-                    }
+                    extract_simple_col_eq_str(wc, "user_id").is_some()
+                        || extract_simple_col_eq_str(wc, "trace_id")
+                            .is_some_and(|s| TraceId::parse_flexible(&s).is_ok())
                 }
             };
-            if matched {
-                mem_has_match = true;
+        let by_visible = !is_plain_form
+            && !crate::cluster::apply_level::in_scoped_apply_level()
+            && db.lww_read_dedup_needed.load(Ordering::Acquire);
+
+        let visible_selection = if by_visible {
+            // Resolve visible merged spans BEFORE flushing the memtable so equal-version tie
+            // ordering matches SELECT (flushing sorts rows by start_ns within a segment).
+            let selection = visible_delete::select_visible(
+                &self.storage_root,
+                &db,
+                qctx,
+                |sp| {
+                    if !rls_policies.is_empty() && !span_matches_rls_policies(sp, rls_policies) {
+                        return Ok(false);
+                    }
+                    match where_clause {
+                        None => Ok(true),
+                        Some(wc) => {
+                            if need_hydrate_for_where {
+                                let _ = hydrate_span_with_handle(sp, &merkle_handle)
+                                    .map_err(map_del_hydration_err)?;
+                            }
+                            crate::query::executor::eval_where_on_span_with_ctx_checked(
+                                wc, sp, eval_ctx,
+                            )
+                        }
+                    }
+                },
+            )?;
+            self.visible_delete_buffered_rows
+                .store(selection.buffered_multi_rows, Ordering::Relaxed);
+            if selection.mem_has_match {
+                flush_local_data_inner(&mut db, false)?;
             }
-        }
-        if mem_has_match {
-            flush_local_data_inner(&mut db, false)?;
-        }
+            Some(selection)
+        } else {
+            let mut mem_has_match = false;
+            for sp in db.snapshot_all_memtable() {
+                if !rls_policies.is_empty() && !span_matches_rls_policies(&sp, rls_policies) {
+                    continue;
+                }
+                let matched = match where_clause {
+                    None => true,
+                    Some(wc) => {
+                        if need_hydrate_for_where {
+                            let mut tmp = (*sp).clone();
+                            let _ = hydrate_span_with_handle(&mut tmp, &merkle_handle)
+                                .map_err(map_del_hydration_err)?;
+                            crate::query::executor::eval_where_on_span_with_ctx_checked(
+                                wc,
+                                &tmp,
+                                eval_ctx,
+                            )?
+                        } else {
+                            crate::query::executor::eval_where_on_span_with_ctx_checked(
+                                wc,
+                                &sp,
+                                eval_ctx,
+                            )?
+                        }
+                    }
+                };
+                if matched {
+                    mem_has_match = true;
+                }
+            }
+            if mem_has_match {
+                flush_local_data_inner(&mut db, false)?;
+            }
+            None
+        };
 
         // Fast-path: simple `user_id = '...'` or `trace_id = '...'` without RLS skips full span decode!
         let mut ivf_excluded_ids: HashSet<[u8; 24]> = HashSet::new();
         let mut ivf_excluded_traces: HashSet<TraceId> = HashSet::new();
         let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
         let mut wan_scrub_trace: Option<TraceId> = None;
-        let removed = if rls_policies.is_empty()
+        let (removed, answer) = if rls_policies.is_empty()
             && let Some(wc) = where_clause
             && let Some(simple_uid) = extract_simple_col_eq_str(wc, "user_id")
         {
@@ -25099,10 +25213,11 @@ impl TrajectDb {
             let cutoff = db.wal.last_lsn();
             db.wal.sync_pending()?;
             db.columnar.record_tape_column_delete(&simple_uid, cutoff)?;
-            soft_delete_user_segments_inner(&mut db, plan, |sid| {
+            let n = soft_delete_user_segments_inner(&mut db, plan, |sid| {
                 self.branches.is_segment_pinned(sid)
             })?
-            .1
+            .1;
+            (n, n)
         } else if rls_policies.is_empty()
             && let Some(wc) = where_clause
             && let Some(simple_tid_s) = extract_simple_col_eq_str(wc, "trace_id")
@@ -25133,10 +25248,16 @@ impl TrajectDb {
             let cutoff = db.wal.last_lsn();
             db.wal.sync_pending()?;
             db.columnar.record_tape_trace_purge(tid, cutoff)?;
-            soft_delete_traces_segments_inner(&mut db, &set, |sid| {
+            let n = soft_delete_traces_segments_inner(&mut db, &set, |sid| {
                 self.branches.is_segment_pinned(sid)
             })?
-            .1
+            .1;
+            (n, n)
+        } else if visible_selection
+            .as_ref()
+            .is_some_and(|sel| sel.has_no_segment_work())
+        {
+            (0, 0)
         } else {
             // Resolve predicates (including RLS, subqueries and volatile functions) once.
             // Segment IDs and row offsets aren't portable across flush/replica boundaries,
@@ -25154,6 +25275,7 @@ impl TrajectDb {
             let mh = db.merkle.read_handle();
             let del_kr = db.config.resolved_key_ring();
             let mut remote_committed = false;
+            let mut untracked_deleted = 0usize;
             let purge_res = {
                 let DbInner {
                     columnar,
@@ -25224,6 +25346,75 @@ impl TrajectDb {
                                 cold_removed += 1;
                                 return Ok(());
                             }
+                            if let Some(ref sel) = visible_selection {
+                                let id = span_row_id(row)?;
+                                if *id != [0u8; 24] {
+                                    let is_visible_unique = sel.unique_ids.contains(id);
+                                    let is_hidden_unique =
+                                        !is_visible_unique && sel.hidden_unique_ids.contains(id);
+                                    if is_visible_unique || is_hidden_unique {
+                                        plan.add_row(*id, row);
+                                        if wan_feed_on {
+                                            let sp = Span::decode_bin(row)?;
+                                            if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
+                                                &sp,
+                                                wan_oidc_col.as_deref(),
+                                            ) {
+                                                wan_targets.push(t);
+                                            }
+                                        }
+                                        if cold {
+                                            cold_removed += 1;
+                                        } else {
+                                            rows.push(idx as u32);
+                                        }
+                                        return Ok(());
+                                    }
+                                    if !sel.multi_id_filter.contains(id) {
+                                        if cold {
+                                            kept.push(Span::decode_bin(row)?);
+                                        }
+                                        return Ok(());
+                                    }
+                                    let sp = Span::decode_bin(row)?;
+                                    let key = sp.lww_key();
+                                    let is_visible_multi = sel.multi_keys.contains(&key);
+                                    let hidden_multi = (!is_visible_multi)
+                                        .then(|| sel.hidden_multi_keys.get(&key).copied())
+                                        .flatten()
+                                        .filter(|&(tv, _)| {
+                                            !span_is_deleted(&sp) && span_lww_version(&sp) <= tv
+                                        });
+                                    if !is_visible_multi && hidden_multi.is_none() {
+                                        if cold {
+                                            kept.push(sp);
+                                        }
+                                        return Ok(());
+                                    }
+                                    let visible_survives =
+                                        hidden_multi.is_some_and(|(_, survives)| survives);
+                                    if visible_survives {
+                                        plan.add_hidden_row(*id, row);
+                                    } else {
+                                        plan.add_row(*id, row);
+                                    }
+                                    if wan_feed_on
+                                        && !visible_survives
+                                        && let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
+                                            &sp,
+                                            wan_oidc_col.as_deref(),
+                                        )
+                                    {
+                                        wan_targets.push(t);
+                                    }
+                                    if cold {
+                                        cold_removed += 1;
+                                    } else {
+                                        rows.push(idx as u32);
+                                    }
+                                    return Ok(());
+                                }
+                            }
                             let mut sp = Span::decode_bin(row)?;
                             if !rls_policies.is_empty()
                                 && !span_matches_rls_policies(&sp, rls_policies)
@@ -25253,6 +25444,9 @@ impl TrajectDb {
                                     }
                                     return Ok(());
                                 }
+                            }
+                            if visible_selection.is_some() {
+                                untracked_deleted += 1;
                             }
                             plan.add_row(pack_ivf_id(sp.trace_id, sp.span_id), row);
                             if wan_feed_on
@@ -25326,7 +25520,11 @@ impl TrajectDb {
                 }
                 return Err(e);
             }
-            total_deleted
+            let visible_deleted = match visible_selection {
+                Some(ref sel) => sel.visible_count + untracked_deleted,
+                None => total_deleted,
+            };
+            (total_deleted, visible_deleted)
         };
 
         let mut need_local_ivf_compact = false;
@@ -25367,7 +25565,7 @@ impl TrajectDb {
             rebuild_res = rebuild_res.and(ivf_res);
         }
         rebuild_res?;
-        Ok(removed)
+        Ok(answer)
     }
 
     /// Rebalance-safe span-only trace prune: writes a durable `WalRecordType::RebalancePruneSpans`
@@ -34153,9 +34351,10 @@ impl TrajectDb {
                 ref mut vector_partition_dims,
                 ..
             } = *idx;
+            let ivf_restore_segs = db.columnar.in_write_order_or_id();
             let restored = restore_ivf_delta_from_storage(
                 &masked_ids,
-                &db.columnar.segments,
+                &ivf_restore_segs,
                 &mem_spans,
                 &tomb_snap,
                 db_key_ring.as_ref(),
@@ -35913,10 +36112,9 @@ impl TrajectDb {
                 // a legacy trace Bloom miss must not hide a foreign tenant's span.
                 verify_legacy_segment_crcs(&db.columnar.segments)?;
                 db.columnar
-                    .segments
-                    .iter()
+                    .in_write_order()
+                    .into_iter()
                     .filter(|seg| seg.zonemap.may_match_trace(&trace_id))
-                    .cloned()
                     .collect()
             } else {
                 Vec::new()
@@ -38143,6 +38341,9 @@ impl TrajectDb {
                         manifest.flushed_lsn,
                     )
             {
+                if manifest.raft_checkpoint.is_some() {
+                    db.columnar.set_manifest_has_raft_checkpoint(true);
+                }
                 if !has_remote_merkle {
                     db.merkle.attach_remote_store(ctx.store.clone(), &ctx.prefix);
                     db.merkle.spawn_remote_pack_dir_prewarm();
@@ -38260,10 +38461,15 @@ impl TrajectDb {
             .collect();
         let barriers = self.active_iceberg_watermark_barriers();
         let no_pinned_before = self.branches.pinned_segment_refcounts().is_empty();
+        let lww_dedup = db.lww_read_dedup_needed.load(Ordering::Acquire);
         let (segs_compacted, fully_reconciled, superseded_refs) = if no_pinned_before {
             let (report, superseded_refs) = db
                 .columnar
-                .compact_tenant_partitioned_with_reclaim_and_barriers(target_rows, &barriers)?;
+                .compact_tenant_partitioned_with_reclaim_and_barriers(
+                    target_rows,
+                    &barriers,
+                    lww_dedup,
+                )?;
             (report.compacted, report.fully_reconciled, superseded_refs)
         } else {
             let merkle_handle = db.merkle.read_handle();
@@ -38274,6 +38480,7 @@ impl TrajectDb {
                     target_rows,
                     |seg_id| self.branches.is_segment_pinned(seg_id),
                     &barriers,
+                    lww_dedup,
                 )?;
             (compacted, false, superseded_refs)
         };
@@ -38396,6 +38603,7 @@ impl TrajectDb {
             .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
                 LWW_FULL_RECONCILE_TARGET_ROWS,
                 &barriers,
+                true,
                 Some(&self.shutdown_cancel),
             )?;
         if !superseded_refs.is_empty()
@@ -40086,7 +40294,7 @@ impl TrajectDb {
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let segs = db.columnar.segments.clone();
+        let segs = db.columnar.in_write_order();
         let mem = db.snapshot_all_memtable();
         let expected_live_rows = segs
             .iter()
@@ -40182,7 +40390,7 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let segs = db.columnar.segments.clone();
+            let segs = db.columnar.in_write_order();
             let mem = db.snapshot_all_memtable();
             let expected_live_rows = segs
                 .iter()
@@ -40223,7 +40431,7 @@ impl TrajectDb {
                     }
                 }
             } else {
-                let segs = db.columnar.segments.clone();
+                let segs = db.columnar.in_write_order();
                 let mem = db.snapshot_all_memtable();
                 let expected_live_rows = segs
                     .iter()
@@ -41175,8 +41383,8 @@ impl TrajectDb {
             }
             let matching_segs: Vec<Arc<ColumnarSegment>> = db
                 .columnar
-                .segments
-                .iter()
+                .in_write_order()
+                .into_iter()
                 .filter(|seg| {
                     seg.zonemap.row_count > 0
                         && seg.live_row_count() > 0
@@ -41184,7 +41392,6 @@ impl TrajectDb {
                             seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
                         })
                 })
-                .cloned()
                 .collect();
             (matching_segs, db.merkle.read_handle())
         };
@@ -42147,7 +42354,7 @@ impl TrajectDb {
         // Phase 2: Brief read-lock snapshot of striped memtable, LWW tombstones, and segment Arcs.
         // Uses O(1/16) per-stripe `id_set` probing (skips untouched stripes and non-matching stripes!).
         let mut existing_state: HashMap<SpanLwwKey, ExistingSpanState> = HashMap::new();
-        let (segments_snap, snap_seg_ids, has_pending_cold_snap, merkle_handle) = loop {
+        let (segments_snap, snap_seg_ids, has_pending_cold_snap, merkle_handle, use_write_order) = loop {
             let needs_wait_flushing = {
                 let db = self
                     .inner
@@ -42337,10 +42544,11 @@ impl TrajectDb {
                     }
                 }
             }
-            let segs = db.columnar.segments.clone();
+            let use_wo = db.columnar.write_order();
+            let segs = db.columnar.in_write_order();
             let ids: HashSet<u64> = segs.iter().map(|s| s.zonemap.segment_id).collect();
             let has_pending = db.columnar.has_pending_cold();
-            break (segs, ids, has_pending, merkle);
+            break (segs, ids, has_pending, merkle, use_wo);
         };
 
         // Phase 3: Off-lock single-pass segment probe (zero DB lock held, ZERO O(N²) rescans!).
@@ -42350,7 +42558,7 @@ impl TrajectDb {
         id_mask.add(ColMask::TRACE_ID);
         id_mask.add(ColMask::SPAN_ID);
 
-        for seg in &segments_snap {
+        for (seg_pos, seg) in segments_snap.iter().enumerate() {
             let n = seg.zonemap.row_count as usize;
             if n == 0 || seg.live_row_count() == 0 {
                 continue;
@@ -42419,7 +42627,12 @@ impl TrajectDb {
                 } else {
                     Vec::new()
                 };
-                let seg_rank = ((seg_id as u128) << 32) | (row_idx as u128);
+                let seg_order = if use_write_order {
+                    seg_pos as u64
+                } else {
+                    seg_id
+                };
+                let seg_rank = ((seg_order as u128) << 32) | (row_idx as u128);
                 let entry = match existing_state.entry(key) {
                     std::collections::hash_map::Entry::Occupied(occ) => {
                         let entry = occ.into_mut();
@@ -44837,7 +45050,7 @@ pub(crate) struct EqualVersionConflict {
 /// `raft_apply_level.state` and (if present) any `multi_raft/shard_*/apply_level.state` files,
 /// taking the lowest level found. Returns `None` for standalone databases (when neither file
 /// exists; read/decode errors fall back conservatively to `APPLY_LEVEL_UNSTAMPED`).
-fn load_replay_apply_level(storage_root: &Path) -> Option<u32> {
+pub(crate) fn load_replay_apply_level(storage_root: &Path) -> Option<u32> {
     let mut level: Option<u32> = None;
     let direct_path = storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE);
     match crate::cluster::apply_level::load_apply_level_state(&direct_path) {
@@ -48132,7 +48345,7 @@ fn load_trace_spans_from_stores(
             }
         }
     };
-    for seg in &columnar.segments {
+    for seg in columnar.in_write_order() {
         for sp in seg.read_trace_spans(trace_id)? {
             consider(sp);
         }
@@ -48695,11 +48908,10 @@ fn restore_ivf_delta_from_storage(
         }
     };
 
-    let mut local_segs: Vec<&Arc<crate::storage::columnar_seg::ColumnarSegment>> = segments
+    let local_segs: Vec<&Arc<crate::storage::columnar_seg::ColumnarSegment>> = segments
         .iter()
         .filter(|s| !s.is_cold_remote() && s.live_row_count() > 0)
         .collect();
-    local_segs.sort_by_key(|s| s.zonemap.segment_id);
 
     let mut id_mask = crate::storage::columnar_seg::ColMask::default();
     id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
@@ -50099,6 +50311,7 @@ mod lww_tombstones;
 mod secondary_rebuild;
 mod maintenance;
 mod ivf_delta;
+mod visible_delete;
 
 pub(crate) use lww_tombstones::{
     LWW_TOMBSTONE_DIR, LWW_TOMBSTONE_MANIFEST, LwwTombstoneSnapshot, LwwTombstoneStore,
@@ -50329,7 +50542,7 @@ fn prune_secondary_indexes_for_erasure(
             let mut id_mask = crate::storage::columnar_seg::ColMask::default();
             id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
             id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
-            for seg in &db.columnar.segments {
+            for seg in db.columnar.in_write_order() {
                 if seg.is_cold_remote() || seg.live_row_count() == 0 {
                     continue;
                 }
@@ -52680,7 +52893,7 @@ pub(crate) fn load_trace_spans_inner_with_ctx(
         }
         Ok(())
     };
-    for seg in &db.columnar.segments {
+    for seg in db.columnar.in_write_order() {
         qctx.check()?;
         for sp in seg.read_trace_spans_with_ctx(trace_id, qctx)? {
             consider(sp)?;
@@ -52732,7 +52945,7 @@ pub(crate) fn load_trace_spans_inner(db: &DbInner, trace_id: &TraceId) -> Result
             }
         }
     };
-    for seg in &db.columnar.segments {
+    for seg in db.columnar.in_write_order() {
         for sp in seg.read_trace_spans(trace_id)? {
             consider(sp);
         }
@@ -53122,7 +53335,7 @@ impl TrajectDb {
             return Ok(out);
         }
 
-        let (has_lww_local, local_tombstones, local_tomb_kr) = self
+        let (has_lww_local, local_tombstones, local_tomb_kr, use_write_order) = self
             .inner
             .read()
             .map(|db| {
@@ -53133,12 +53346,18 @@ impl TrajectDb {
                         || has_tombs,
                     has_tombs.then(|| db.active_lww_tombstone_snapshot()),
                     db.columnar.key_ring_clone(),
+                    db.columnar.write_order(),
                 )
             })
-            .unwrap_or_else(|_| (false, None, None));
+            .unwrap_or_else(|_| (false, None, None, false));
         let early_limit = if has_lww_local { None } else { filter.limit };
+        let mut ordered_segments: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
+        if use_write_order {
+            ordered_segments
+                .sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        }
 
-        'segs: for seg in &segments {
+        'segs: for seg in ordered_segments {
             qctx.check()?;
             if seg.live_row_count() == 0 {
                 continue;
@@ -56716,7 +56935,7 @@ impl TrajectDb {
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 (
-                    db.columnar.snapshot_segments(),
+                    db.columnar.in_write_order(),
                     db.snapshot_all_memtable(),
                     db.active_lww_tombstone_snapshot(),
                     db.config.resolved_key_ring(),
@@ -57064,7 +57283,7 @@ impl TrajectDb {
                 let q = self.span_memtable.in_flight_inserts() == 0;
                 let sig: Vec<SegmentProofSig> = db
                     .columnar
-                    .snapshot_segments()
+                    .in_write_order()
                     .iter()
                     .map(|s| segment_proof_sig(s))
                     .collect();
@@ -57107,7 +57326,7 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let g = db.data_generation.load(Ordering::SeqCst);
             let q = self.span_memtable.in_flight_inserts() == 0;
-            let segs = db.columnar.snapshot_segments();
+            let segs = db.columnar.in_write_order();
             let sig: Vec<SegmentProofSig> = segs.iter().map(|s| segment_proof_sig(s)).collect();
             let mem = db.snapshot_all_memtable();
             let has_tombs = db.has_active_lww_tombstones();
@@ -57294,7 +57513,7 @@ impl TrajectDb {
                 .has_active_lww_tombstones()
                 .then(|| db.active_lww_tombstone_snapshot());
             (
-                db.columnar.snapshot_segments(),
+                db.columnar.in_write_order(),
                 db.span_memtable.spans_for_trace(trace_id),
                 tomb_snap,
                 db.columnar.key_ring_clone(),
@@ -57847,7 +58066,7 @@ impl TrajectDb {
                     let q = self.span_memtable.in_flight_inserts() == 0;
                     let sig: Vec<SegmentProofSig> = db
                         .columnar
-                        .snapshot_segments()
+                        .in_write_order()
                         .iter()
                         .map(|s| segment_proof_sig(s))
                         .collect();
@@ -62959,8 +63178,7 @@ fn visit_pinned_span_winners_in(
     stop: Option<&dyn Fn() -> bool>,
     mut visit: impl FnMut(&mut [Span]) -> Result<()>,
 ) -> Result<()> {
-    let mut segments: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
-    segments.sort_by_key(|seg| seg.zonemap.segment_id);
+
     let rows = segments.iter().fold(mem.len() as u64, |n, seg| {
         n.saturating_add(u64::from(seg.zonemap.row_count))
     });
@@ -64328,7 +64546,7 @@ impl TrajectDb {
             self.rollup_engine.mark_fill_needing_rebuild(fill)?;
         }
         Ok(RollupFillSource::Local {
-            segments: db.columnar.segments.clone(),
+            segments: db.columnar.in_write_order_or_id(),
             mem: db.snapshot_all_memtable(),
             merkle: db.merkle.read_handle(),
             misses_cold,
@@ -68190,17 +68408,19 @@ where
         let min_lsn = seg.zonemap.min_lsn;
         let max_lsn = seg.zonemap.max_lsn;
         let live_spans = seg.read_all_spans()?;
-        // Crash-safe ordering: write the clean compacted segment FIRST before removing the old one!
-        let mut new_seg_id_opt: Option<u64> = None;
-        if !live_spans.is_empty() {
-            let new_seg = db.columnar.flush_spans_with_merkle(
+        // Drop our local Arc clone BEFORE replacing or removing `old_id` so `mark_unlink_on_drop()`
+        // unlinks both the old `.tseg` and old `.tdv` immediately on drop.
+        drop(seg);
+        let new_seg_id_opt = if !live_spans.is_empty() {
+            let replaced = db.columnar.replace_segment(
+                old_id,
                 &live_spans,
                 min_lsn,
                 max_lsn,
                 Some(&db.merkle),
             )?;
+            let new_seg = &replaced.segment;
             let new_id = new_seg.zonemap.segment_id;
-            new_seg_id_opt = Some(new_id);
             let fname = new_seg
                 .path
                 .file_name()
@@ -68220,11 +68440,11 @@ where
             {
                 rec.tier = prev_tier;
             }
-        }
-        // Drop our local Arc clone BEFORE `remove_segment_by_id` so `mark_unlink_on_drop()` unlinks
-        // both the old `.tseg` and old `.tdv` immediately on drop!
-        drop(seg);
-        db.columnar.remove_segment_by_id(old_id)?;
+            Some(new_id)
+        } else {
+            db.columnar.remove_segment_by_id(old_id)?;
+            None
+        };
         db.tier_manager.records.remove(&old_id);
         let added_slice = new_seg_id_opt.as_slice();
         propagate_ivf_coverage_across_compaction(db, &[old_id], added_slice);
@@ -83304,11 +83524,15 @@ mod tests {
             ));
             leader.ingest_spans(vec![b_tomb]).unwrap();
 
-            // LSN 5: Predicate DELETE removes ONLY Tenant A Part 2; replicating the WAL entries
-            // to the follower leaves follower unflushed so reopen exercises WAL SpanDelete promotion.
-            leader
-                .query("DELETE FROM spans WHERE status = 'OK'")
-                .unwrap();
+            // LSN 5: Predicate DELETE at replicated apply level 2 removes ONLY Tenant A Part 2;
+            // replicating the WAL entries to the follower leaves follower unflushed so reopen
+            // exercises WAL SpanDelete promotion of Tenant A Part 1 (LSN 1).
+            {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+                leader
+                    .query("DELETE FROM spans WHERE status = 'OK'")
+                    .unwrap();
+            }
             let tail_entries = leader.wal_entries_since(lsn_after_2, 10_000).unwrap();
             assert!(
                 tail_entries
