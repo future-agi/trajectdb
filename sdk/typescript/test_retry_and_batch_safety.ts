@@ -393,6 +393,148 @@ async function testBatchExportFailureCounterCallbacksAndBoundedClose(): Promise<
   }
 }
 
+async function testBatchProcessorDrainsAgainAfterEarlierDrain(): Promise<void> {
+  const received: string[] = [];
+  const mock = await startMockServer(async (req, res) => {
+    const { spans } = JSON.parse((await readBody(req)).toString("utf8")) as { spans: SpanPayload[] };
+    received.push(...spans.map((sp) => sp.name));
+    const ok = Buffer.from(`{"accepted":${spans.length}}`);
+    res.writeHead(200, { "Content-Type": "application/json", "Content-Length": ok.length });
+    res.end(ok);
+  });
+  try {
+    for (const [label, Ctor] of [
+      ["src", TrajectClient],
+      ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+    ] as const) {
+      const span = (name: string): SpanPayload => ({ trace_id: "c".repeat(32), name });
+
+      // Later flush() and closeAsync() calls must export spans queued after an earlier drain.
+      received.length = 0;
+      const client = new Ctor({
+        baseUrl: mock.url,
+        maxRetries: 0,
+        batchExport: true,
+        batchFlushMs: 60_000,
+      });
+      try {
+        client.enqueueSpan(span("first"));
+        await client.batchProcessor!.flush(5_000);
+        client.enqueueSpan(span("second"));
+        await client.batchProcessor!.flush(5_000);
+        assert.deepEqual(received, ["first", "second"], `${label}: second flush`);
+        client.enqueueSpan(span("third"));
+      } finally {
+        await client.closeAsync(5_000);
+      }
+      assert.deepEqual(received, ["first", "second", "third"], `${label}: closeAsync`);
+      assert.equal(client.failedSpans, 0);
+
+      // An empty flush immediately followed by enqueue + closeAsync must not reuse a finished drain.
+      received.length = 0;
+      const emptyFlushClient = new Ctor({
+        baseUrl: mock.url,
+        maxRetries: 0,
+        batchExport: true,
+        batchFlushMs: 60_000,
+      });
+      try {
+        const firstEmpty = emptyFlushClient.batchProcessor!.flush(5_000);
+        emptyFlushClient.enqueueSpan(span("after_empty_flush"));
+        await emptyFlushClient.closeAsync(5_000);
+        await firstEmpty;
+        assert.deepEqual(received, ["after_empty_flush"], `${label}: enqueue + closeAsync after empty flush`);
+        assert.equal(emptyFlushClient.failedSpans, 0);
+      } finally {
+        emptyFlushClient.close();
+      }
+
+      // A zero-timeout flush (expired deadline) must not wedge a subsequent flush or closeAsync.
+      received.length = 0;
+      const expiredClient = new Ctor({
+        baseUrl: mock.url,
+        maxRetries: 0,
+        batchExport: true,
+        batchFlushMs: 60_000,
+      });
+      try {
+        expiredClient.enqueueSpan(span("after_zero_flush"));
+        await expiredClient.batchProcessor!.flush(0);
+        await expiredClient.closeAsync(5_000);
+        assert.deepEqual(received, ["after_zero_flush"], `${label}: closeAsync after flush(0)`);
+        assert.equal(expiredClient.failedSpans, 0);
+      } finally {
+        expiredClient.close();
+      }
+
+      // A timer tick on an empty queue must not block later exports.
+      received.length = 0;
+      const idleClient = new Ctor({
+        baseUrl: mock.url,
+        maxRetries: 0,
+        batchExport: true,
+        batchFlushMs: 50,
+      });
+      try {
+        await new Promise<void>((resolve) => setTimeout(resolve, 150));
+        idleClient.enqueueSpan(span("after_idle"));
+        await idleClient.batchProcessor!.flush(5_000);
+        assert.deepEqual(received, ["after_idle"], `${label}: flush after idle tick`);
+      } finally {
+        await idleClient.closeAsync(1_000);
+      }
+    }
+  } finally {
+    await mock.close();
+  }
+
+  // A failed drain must also clear activeDrain so subsequent spans export normally.
+  let failOnce = true;
+  const retryReceived: string[] = [];
+  const flakyMock = await startMockServer(async (req, res) => {
+    const { spans } = JSON.parse((await readBody(req)).toString("utf8")) as { spans: SpanPayload[] };
+    if (failOnce) {
+      failOnce = false;
+      const errBody = Buffer.from('{"error":"temporary"}');
+      res.writeHead(400, { "Content-Type": "application/json", "Content-Length": errBody.length });
+      res.end(errBody);
+      return;
+    }
+    retryReceived.push(...spans.map((sp) => sp.name));
+    const ok = Buffer.from(`{"accepted":${spans.length}}`);
+    res.writeHead(200, { "Content-Type": "application/json", "Content-Length": ok.length });
+    res.end(ok);
+  });
+  try {
+    for (const [label, Ctor] of [
+      ["src", TrajectClient],
+      ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+    ] as const) {
+      failOnce = true;
+      retryReceived.length = 0;
+      const client = new Ctor({
+        baseUrl: flakyMock.url,
+        maxRetries: 0,
+        batchExport: true,
+        batchFlushMs: 60_000,
+      });
+      try {
+        client.enqueueSpan({ trace_id: "d".repeat(32), name: "fails_first" });
+        await client.batchProcessor!.flush(5_000);
+        assert.equal(client.failedSpans, 1, `${label}: first drain fails`);
+        client.enqueueSpan({ trace_id: "d".repeat(32), name: "succeeds_second" });
+        await client.closeAsync(5_000);
+        assert.deepEqual(retryReceived, ["succeeds_second"], `${label}: drain after rejected export`);
+        assert.equal(client.failedSpans, 1, `${label}: no extra failed spans`);
+      } finally {
+        client.close();
+      }
+    }
+  } finally {
+    await flakyMock.close();
+  }
+}
+
 async function testInt64LosslessRoundTripAndReFilter(): Promise<void> {
   const ns = 1766000000123456789n;
   const aboveSafe = 9007199254740993n;
@@ -1276,6 +1418,7 @@ export async function runRetryAndBatchSafetyTests(): Promise<void> {
   await testPresendConnectionRefusedNotAmbiguous();
   await testHttpDateRetryAfterParsingAndCap();
   await testBatchExportFailureCounterCallbacksAndBoundedClose();
+  await testBatchProcessorDrainsAgainAfterEarlierDrain();
   await testInt64LosslessRoundTripAndReFilter();
   await testTypedReadHelpersPreserveInt64BigInt();
   await testUInt64AboveI64MaxAndSignedStringSerialization();
