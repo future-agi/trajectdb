@@ -63594,7 +63594,7 @@ impl TrajectDb {
             None => match recorded_choice {
                 Some(DropChoice::First) => drop_key("", true)?,
                 Some(DropChoice::Other) => {
-                    let mut matches: BTreeSet<String> = {
+                    let matches: BTreeSet<String> = {
                         let idx = self
                             .rollup_view_index
                             .read()
@@ -63604,11 +63604,6 @@ impl TrajectDb {
                             .map(|(t, _)| t.clone())
                             .collect()
                     };
-                    for t in self.rollup_engine.view_tenants_for_name(name)? {
-                        if !t.is_empty() {
-                            matches.insert(t);
-                        }
-                    }
                     match matches.len() {
                         0 => {
                             self.persist_rollup_state()?;

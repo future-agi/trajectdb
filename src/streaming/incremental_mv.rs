@@ -4018,20 +4018,6 @@ impl IncrementalRollupEngine {
             .contains_key(&(tenant_id.to_string(), view_name.to_string())))
     }
 
-    /// Return every tenant ID that currently owns a registered rollup view named `view_name`.
-    pub fn view_tenants_for_name(&self, view_name: &str) -> Result<Vec<String>> {
-        let reg = self
-            .registry
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        Ok(reg
-            .views
-            .keys()
-            .filter(|(_, n)| n == view_name)
-            .map(|(t, _)| t.clone())
-            .collect())
-    }
-
     /// List view definitions visible to `tenant_id`.
     pub fn list_views(&self, tenant_id: &str) -> Result<Vec<RollupViewDef>> {
         let reg = self

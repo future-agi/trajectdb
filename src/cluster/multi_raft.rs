@@ -94033,18 +94033,13 @@ mod routed_replication_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn open_drop_choice_test_follower(
+    fn open_drop_choice_test_follower_with_cfg(
         dir: &Path,
         label: &str,
-        lake_root: Option<&Path>,
+        cfg: DbConfig,
     ) -> (Arc<TrajectDb>, Arc<ShardRaftGroup>) {
-        let mut cfg = DbConfig::new(dir.join(format!("db_{label}")));
-        if let Some(root) = lake_root {
-            cfg.external_access_policy = Some(
-                crate::storage::external_lake::ExternalAccessPolicy::with_local_root(root),
-            );
-        }
         let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        db.set_multi_raft_replica_guard(true);
         let mut peers = HashMap::new();
         peers.insert(1u64, "127.0.0.1:1".to_string());
         let follower = ShardRaftGroup::open(ShardRaftConfig::new(
@@ -94057,6 +94052,20 @@ mod routed_replication_tests {
         ))
         .unwrap();
         (db, follower)
+    }
+
+    fn open_drop_choice_test_follower(
+        dir: &Path,
+        label: &str,
+        lake_root: Option<&Path>,
+    ) -> (Arc<TrajectDb>, Arc<ShardRaftGroup>) {
+        let mut cfg = DbConfig::new(dir.join(format!("db_{label}")));
+        if let Some(root) = lake_root {
+            cfg.external_access_policy = Some(
+                crate::storage::external_lake::ExternalAccessPolicy::with_local_root(root),
+            );
+        }
+        open_drop_choice_test_follower_with_cfg(dir, label, cfg)
     }
 
     fn append_commit_on_follower(
@@ -94170,6 +94179,36 @@ mod routed_replication_tests {
         }
     }
 
+    fn http_query_cmd(sql: &str) -> MultiRaftCmd {
+        let body = format!(r#"{{"query":"{sql}"}}"#);
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: Some(admin_replicated_principal()),
+        }
+    }
+
+    fn mcp_query_sql_cmd(sql: &str) -> MultiRaftCmd {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"{sql}"}}}}}}"#
+        );
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/mcp".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: Some(admin_replicated_principal()),
+        }
+    }
+
     fn rest_delete_lake_ext_cmd(name: &str, query: &str) -> MultiRaftCmd {
         MultiRaftCmd::ApplyLocalHttpWrite {
             fencing_term: 1,
@@ -94184,19 +94223,19 @@ mod routed_replication_tests {
     }
 
     /// Replaying an un-tenanted rollup view DROP after rewinding `applied_index.state`
-    /// (across SQL, REST `DELETE /api/v1/streaming/rollups/r`, and MCP `manage_rollup_view`,
+    /// (across SQL DDL, `POST /api/v1/query`, and REST `DELETE /api/v1/streaming/rollups/r`,
     /// at apply levels 1, 2, and 3) consults `drop_choice.state` and leaves `acme`'s `r` intact.
     #[test]
-    fn drop_choice_rollup_replay_keeps_other_tenant_across_sql_rest_mcp_and_levels() {
+    fn drop_choice_rollup_replay_keeps_other_tenant_across_sql_http_query_rest_and_levels() {
         let dir = temp_dir("drop_choice_rollup_replay");
         for level in [1u32, 2, 3] {
-            for mode in ["sql", "rest", "mcp"] {
+            for mode in ["sql", "http_query", "rest"] {
                 let label = format!("l{level}_{mode}");
                 let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
                 let drop_cmd = match mode {
                     "sql" => MultiRaftCmd::execute_ddl(1, "DROP ROLLUP VIEW r".into(), None),
+                    "http_query" => http_query_cmd("DROP ROLLUP VIEW r"),
                     "rest" => rest_delete_rollup_cmd("r", ""),
-                    "mcp" => mcp_drop_rollup_cmd("r", false),
                     _ => unreachable!(),
                 };
                 append_commit_on_follower(
@@ -94443,7 +94482,7 @@ mod routed_replication_tests {
     }
 
     /// Replaying a DROP of a single rollup view without `IF EXISTS` (un-tenanted or single
-    /// other tenant, across SQL, REST, and MCP) succeeds and lets apply continue at levels 1, 2, 3.
+    /// other tenant, across SQL and REST) succeeds and lets apply continue at levels 1, 2, 3.
     #[test]
     fn drop_choice_single_view_no_if_exists_replay_advances_at_all_levels() {
         let dir = temp_dir("drop_choice_single_view");
@@ -94460,13 +94499,12 @@ mod routed_replication_tests {
                     "other",
                 ),
             ] {
-                for mode in ["sql", "rest", "mcp"] {
+                for mode in ["sql", "rest"] {
                     let label = format!("l{level}_{kind}_{mode}");
                     let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
                     let drop_cmd = match mode {
                         "sql" => MultiRaftCmd::execute_ddl(1, "DROP ROLLUP VIEW r".into(), None),
                         "rest" => rest_delete_rollup_cmd("r", ""),
-                        "mcp" => mcp_drop_rollup_cmd("r", false),
                         _ => unreachable!(),
                     };
                     append_commit_on_follower(
@@ -94645,8 +94683,8 @@ mod routed_replication_tests {
     }
 
     /// An unreadable or corrupt `drop_choice.state` halts apply before any view or external table
-    /// is touched, leaving `acme`'s object intact at apply levels 1, 2, and 3 across SQL, REST,
-    /// and MCP.
+    /// is touched, leaving `acme`'s object intact at apply levels 1, 2, and 3 across SQL and REST
+    /// (`DELETE /api/v1/streaming/rollups/r` and `DELETE /api/v1/lake/external-tables/e`).
     #[test]
     fn drop_choice_unreadable_file_halts_apply_and_keeps_other_tenant_at_all_levels() {
         let dir = temp_dir("drop_choice_unreadable");
@@ -94658,10 +94696,11 @@ mod routed_replication_tests {
                 ("rollup", "sql", false),
                 ("rollup", "sql", true),
                 ("rollup", "rest", false),
-                ("rollup", "mcp", false),
-                ("rollup", "mcp", true),
+                ("rollup", "rest", true),
                 ("ext", "sql", false),
                 ("ext", "sql", true),
+                ("ext", "rest", false),
+                ("ext", "rest", true),
             ] {
                 let label = format!("l{level}_{kind}_{mode}_{fault_as_dir}");
                 let (db, follower) = open_drop_choice_test_follower(
@@ -94673,7 +94712,6 @@ mod routed_replication_tests {
                     let drop_cmd = match mode {
                         "sql" => MultiRaftCmd::execute_ddl(1, "DROP ROLLUP VIEW r".into(), None),
                         "rest" => rest_delete_rollup_cmd("r", ""),
-                        "mcp" => mcp_drop_rollup_cmd("r", false),
                         _ => unreachable!(),
                     };
                     (
@@ -94682,10 +94720,15 @@ mod routed_replication_tests {
                         drop_cmd,
                     )
                 } else {
+                    let drop_cmd = match mode {
+                        "sql" => MultiRaftCmd::execute_ddl(1, "DROP EXTERNAL TABLE e".into(), None),
+                        "rest" => rest_delete_lake_ext_cmd("e", ""),
+                        _ => unreachable!(),
+                    };
                     (
                         "CREATE EXTERNAL TABLE e FORMAT PARQUET LOCATION 'a.parquet'",
                         "CREATE EXTERNAL TABLE e FORMAT PARQUET LOCATION 'a.parquet' TENANT 'acme'",
-                        MultiRaftCmd::execute_ddl(1, "DROP EXTERNAL TABLE e".into(), None),
+                        drop_cmd,
                     )
                 };
                 append_commit_on_follower(
@@ -95044,13 +95087,25 @@ mod routed_replication_tests {
         follower.apply_committed().unwrap();
         db.wait_for_pending_rollup_backfills();
 
-        let mig_body = r#"{"version":"m_drop_two","statements":["DROP ROLLUP VIEW r","DROP ROLLUP VIEW r"]}"#;
-        let mig_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+        let mig_one_body = r#"{"version":"m_drop_one","statements":["DROP ROLLUP VIEW r"]}"#;
+        let mig_one_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
             fencing_term: 1,
             method: "POST".into(),
             path: "/api/v1/admin/migrations/record".into(),
             query: String::new(),
-            body_b64: crate::codec::base64::base64_encode(mig_body.as_bytes()),
+            body_b64: crate::codec::base64::base64_encode(mig_one_body.as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: Some(admin_replicated_principal()),
+        };
+        let mig_two_body =
+            r#"{"version":"m_drop_two","statements":["DROP ROLLUP VIEW r","DROP ROLLUP VIEW r"]}"#;
+        let mig_two_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(mig_two_body.as_bytes()),
             headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
             auth_token: None,
             principal: Some(admin_replicated_principal()),
@@ -95063,10 +95118,40 @@ mod routed_replication_tests {
             vec![RaftLogEntry {
                 index: 3,
                 term: 1,
-                command: mig_cmd.to_log_bytes(3),
+                command: mig_one_cmd.to_log_bytes(3),
             }],
         );
         follower.apply_committed().unwrap();
+        assert_eq!(rollup_tenants_named(&db, "r"), vec!["acme"]);
+        assert!(
+            !follower.persist_dir.join(DROP_CHOICE_STATE_FILE).exists(),
+            "single-DROP migration entries must not write drop_choice.state"
+        );
+        append_commit_on_follower(
+            &follower,
+            3,
+            1,
+            1,
+            vec![
+                RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "CREATE ROLLUP VIEW r BUCKET 60s METRICS COUNT".into(),
+                        None,
+                    )
+                    .to_log_bytes(3),
+                },
+                RaftLogEntry {
+                    index: 5,
+                    term: 1,
+                    command: mig_two_cmd.to_log_bytes(3),
+                },
+            ],
+        );
+        follower.apply_committed().unwrap();
+        db.wait_for_pending_rollup_backfills();
         assert!(rollup_tenants_named(&db, "r").is_empty());
         assert!(
             !follower.persist_dir.join(DROP_CHOICE_STATE_FILE).exists(),
@@ -95074,6 +95159,193 @@ mod routed_replication_tests {
         );
         drop(follower);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// On a Multi-Raft server (`set_multi_raft_replica_guard(true)`), mutating MCP DROP calls
+    /// inside a log entry are refused on every replica just as in v1.13.2: both rollup views stay
+    /// intact, `drop_choice.state` is not written, and apply advances through the following Noop.
+    #[test]
+    fn drop_choice_mcp_drop_refused_by_replica_guard_keeps_views_and_advances() {
+        let dir = temp_dir("drop_choice_mcp_guard");
+        for level in [1u32, 2, 3] {
+            for (mode, mcp_cmd) in [
+                ("manage_rollup_view", mcp_drop_rollup_cmd("r", false)),
+                ("trajectdb_query_sql", mcp_query_sql_cmd("DROP ROLLUP VIEW r")),
+            ] {
+                let label = format!("l{level}_{mode}");
+                let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
+                append_commit_on_follower(
+                    &follower,
+                    0,
+                    0,
+                    1,
+                    vec![
+                        RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(
+                                1,
+                                "CREATE ROLLUP VIEW r BUCKET 60s METRICS COUNT".into(),
+                                None,
+                            )
+                            .to_log_bytes(level),
+                        },
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(
+                                1,
+                                "CREATE ROLLUP VIEW r TENANT 'acme' BUCKET 60s METRICS COUNT"
+                                    .into(),
+                                None,
+                            )
+                            .to_log_bytes(level),
+                        },
+                    ],
+                );
+                follower.apply_committed().unwrap();
+                db.wait_for_pending_rollup_backfills();
+                assert_eq!(rollup_tenants_named(&db, "r"), vec!["", "acme"]);
+
+                let mcp_entry = RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: mcp_cmd.to_log_bytes(level),
+                };
+                let direct_out = follower.apply_single_entry(&mcp_entry, true).unwrap();
+                let (status, body) = direct_out.http_response.expect("MCP reply");
+                let body_str = String::from_utf8_lossy(&body);
+                assert_eq!(status, 200);
+                assert!(
+                    body_str.contains("-32003")
+                        && body_str.contains("multi-raft replica rejects direct external writes"),
+                    "level {level} {mode}: expected replica guard refusal, got {body_str}"
+                );
+
+                append_commit_on_follower(
+                    &follower,
+                    2,
+                    1,
+                    1,
+                    vec![
+                        mcp_entry,
+                        RaftLogEntry {
+                            index: 4,
+                            term: 1,
+                            command: MultiRaftCmd::Noop.to_log_bytes(level),
+                        },
+                    ],
+                );
+                follower.apply_committed().unwrap();
+                assert_eq!(
+                    follower.last_applied_index(),
+                    4,
+                    "level {level} {mode}: apply must continue past refused MCP DROP to Noop"
+                );
+                assert!(!follower.runtime.lock().unwrap().apply_halted);
+                assert_eq!(
+                    rollup_tenants_named(&db, "r"),
+                    vec!["", "acme"],
+                    "level {level} {mode}: both rollup views must stay intact"
+                );
+                assert!(
+                    !follower.persist_dir.join(DROP_CHOICE_STATE_FILE).exists(),
+                    "level {level} {mode}: refused MCP DROP must not touch drop_choice.state"
+                );
+                drop(follower);
+                drop(db);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Across apply levels 1, 2, and 3, an MCP `trajectdb_query_sql` read (`SELECT * FROM spans`)
+    /// that exceeds `max_query_memory_bytes` returns a normal MCP tool error result without
+    /// halting Multi-Raft apply; apply advances through the following `Noop`.
+    #[test]
+    fn drop_choice_mcp_query_memory_limit_does_not_halt_apply_at_all_levels() {
+        let dir = temp_dir("drop_choice_mcp_mem");
+        let payload = "x".repeat(2048);
+        let spans: Vec<Span> = (0..16u64)
+            .map(|i| Span {
+                trace_id: TraceId([0x42; 16]),
+                span_id: SpanId::from_hex(&format!("{:016x}", i + 1)).unwrap(),
+                start_ns: 1_700_000_000_000_000_000 + i * 1_000,
+                end_ns: 1_700_000_000_000_000_500 + i * 1_000,
+                name: format!("mem_span_{i}"),
+                output_text: payload.clone(),
+                ..Span::default()
+            })
+            .collect();
+
+        for level in [1u32, 2, 3] {
+            let label = format!("l{level}");
+            let mut cfg = DbConfig::new(dir.join(format!("db_{label}")));
+            cfg.max_query_memory_bytes = 4 * 1024;
+            let (db, follower) = open_drop_choice_test_follower_with_cfg(&dir, &label, cfg);
+
+            append_commit_on_follower(
+                &follower,
+                0,
+                0,
+                1,
+                vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &spans).to_log_bytes(level),
+                }],
+            );
+            follower.apply_committed().unwrap();
+
+            let direct_err = db.query("SELECT * FROM spans").unwrap_err();
+            assert!(
+                matches!(direct_err, DbError::ResourceExhausted(_)),
+                "level {level}: SELECT * FROM spans must exceed small max_query_memory_bytes, got {direct_err:?}"
+            );
+
+            let mcp_entry = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: mcp_query_sql_cmd("SELECT * FROM spans").to_log_bytes(level),
+            };
+            let direct_out = follower.apply_single_entry(&mcp_entry, true).unwrap();
+            let (status, body) = direct_out.http_response.expect("MCP tool error reply");
+            let body_str = String::from_utf8_lossy(&body);
+            assert_eq!(status, 200);
+            assert!(
+                body_str.contains(r#""isError":true"#)
+                    && body_str.contains("max_query_memory_bytes"),
+                "level {level}: expected MCP tool memory error reply, got {body_str}"
+            );
+
+            append_commit_on_follower(
+                &follower,
+                1,
+                1,
+                1,
+                vec![
+                    mcp_entry,
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::Noop.to_log_bytes(level),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+            assert_eq!(
+                follower.last_applied_index(),
+                3,
+                "level {level}: apply must reach Noop after MCP memory-budget error"
+            );
+            assert!(
+                !follower.runtime.lock().unwrap().apply_halted,
+                "level {level}: apply must not halt on MCP memory-budget error"
+            );
+            drop(follower);
+            drop(db);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

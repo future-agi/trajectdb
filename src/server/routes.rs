@@ -17038,16 +17038,6 @@ fn mcp_tool_result(id: JsonValue, text: String, is_error: bool) -> HttpResponse 
     mcp_jsonrpc_ok(id, JsonValue::Object(res))
 }
 
-fn mcp_tool_db_error(id: JsonValue, e: crate::error::DbError) -> HttpResponse {
-    let cls = db_error_http_class(&e).1;
-    let resp = mcp_tool_result(id, e.to_string(), true);
-    if is_node_local_error_class(cls) || cls == "node_local" {
-        resp.with_header("X-TrajectDB-Error-Class", cls)
-    } else {
-        resp
-    }
-}
-
 pub(crate) fn mcp_tools_manifest_json() -> JsonValue {
     let make_tool = |name: &str, desc: &str, props: &[(&str, &str, &str)], req: &[&str]| {
         let mut prop_map = BTreeMap::new();
@@ -17524,7 +17514,7 @@ fn handle_mcp_rpc(
                             {
                                 mcp_jsonrpc_err(id, -32003, &msg)
                             } else {
-                                mcp_tool_db_error(id, e)
+                                mcp_tool_result(id, msg, true)
                             }
                         }
                     }
@@ -17981,7 +17971,7 @@ fn handle_mcp_rpc(
                     };
                     match exec_manage_rollup_view_json(db, &args, principal) {
                         Ok(out) => mcp_tool_result(id, out.to_canonical_string(), false),
-                        Err(e) => mcp_tool_db_error(id, e),
+                        Err(e) => mcp_tool_result(id, e.to_string(), true),
                     }
                 }
                 "query_external_lake" => {
