@@ -2327,3 +2327,247 @@ fn partial_span_merge_missing_chunk_returns_500_without_hash() {
         "engine error must not expose internal chunk hash {chunk_hex}: {err_str}"
     );
 }
+
+
+fn build_large_partial_merge_batch(
+    tid: &str,
+    count: usize,
+    p_val: &str,
+    versioned: bool,
+) -> (Vec<Span>, Vec<Span>) {
+    let ver1 = if versioned { r#","_version":1"# } else { "" };
+    let ver2 = if versioned { r#","_version":2"# } else { "" };
+    let mut first_parts = Vec::with_capacity(count);
+    let mut second_parts = Vec::with_capacity(count);
+    for i in 0..count {
+        let sid = format!("{:016x}", 0x00f0_67aa_0ba9_0000u64 + i as u64);
+        let mut p1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"attributes":{{"p":"x"}}{ver1}}}"#
+        ));
+        p1.attributes
+            .insert("p".into(), JsonValue::String(p_val.to_string()));
+        let p2 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000{ver2}}}"#
+        ));
+        first_parts.push(p1);
+        second_parts.push(p2);
+    }
+    (first_parts, second_parts)
+}
+
+fn assert_large_partial_merge_rows(
+    db: &TrajectDb,
+    tid: &str,
+    count: usize,
+    expected_p: &str,
+    expected_output: &str,
+    versioned: bool,
+    label: &str,
+) {
+    let trace_id = TraceId::parse_flexible(tid).unwrap();
+    let raw = db.get_trace_spans(&trace_id).unwrap();
+    assert_eq!(
+        raw.len(),
+        count,
+        "{label}: expected exactly 1 raw row per span ({count}), got {}",
+        raw.len()
+    );
+    let sql_cnt = db.query("SELECT count() FROM spans").unwrap().rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        sql_cnt as usize, count,
+        "{label}: SQL count() must equal {count}, got {sql_cnt}"
+    );
+    let hydrated = db.get_trace_spans_hydrated_by_str(tid).unwrap();
+    assert_eq!(
+        hydrated.len(),
+        count,
+        "{label}: expected {count} hydrated rows, got {}",
+        hydrated.len()
+    );
+    let by_sid: HashMap<String, &Span> = hydrated
+        .iter()
+        .map(|s| (s.span_id.to_hex(), s))
+        .collect();
+    assert_eq!(by_sid.len(), count, "{label}: duplicate span_ids present");
+    for i in 0..count {
+        let sid = format!("{:016x}", 0x00f0_67aa_0ba9_0000u64 + i as u64);
+        let sp = by_sid
+            .get(&sid)
+            .unwrap_or_else(|| panic!("{label}: missing span {sid}"));
+        assert_eq!(sp.name, "chat", "{label}: span {sid} lost name");
+        assert_eq!(
+            sp.output_text, expected_output,
+            "{label}: span {sid} output mismatch"
+        );
+        assert!(
+            !sp.attributes.contains_key("x"),
+            "{label}: span {sid} must not carry rejected attribute x"
+        );
+        assert_eq!(
+            sp.attributes.get("p").and_then(|v| v.as_str()),
+            Some(expected_p),
+            "{label}: span {sid} lost full p attribute"
+        );
+        if versioned {
+            let expected_ver = if expected_output.is_empty() { 1 } else { 2 };
+            assert_eq!(
+                sp.attributes.get("_version").and_then(|v| v.as_i64()),
+                Some(expected_ver),
+                "{label}: span {sid} _version mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn partial_span_merge_chunks_large_hydrated_batches() {
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let count = 200usize;
+
+    // Control case: 200 spans with 3,000-byte `p` stay below 64 MiB -> 1 group commit.
+    {
+        let dir = TempDirGuard::new("chunk_hydrated_3k_control");
+        let short_p = "b".repeat(3_000);
+        let (first_parts, second_parts) =
+            build_large_partial_merge_batch(tid, count, &short_p, false);
+        let db = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+        for chunk in first_parts.chunks(20) {
+            db.ingest_spans(chunk.to_vec()).unwrap();
+        }
+        let gc_before = db.group_commit_stats().0;
+        let ids = db.ingest_spans_dedup(second_parts).unwrap();
+        let gc_delta = db.group_commit_stats().0 - gc_before;
+        assert_eq!(ids.len(), count);
+        assert_eq!(
+            gc_delta, 1,
+            "200 spans with 3,000-byte p must commit in 1 group commit, got {gc_delta}"
+        );
+        assert_large_partial_merge_rows(&db, tid, count, &short_p, "4", false, "3k control");
+    }
+
+    // Large hydrated batch: 200 spans with 1 MiB `p`, 20 per call for part 1, all 200 part 2 in
+    // one `ingest_spans_dedup` -> group_commit_stats().0 grows by 4, each span has 1 row with
+    // output "4" and full `p` both live and after reopen. Repeat with `_version` 1/2 and with
+    // `span_memtable_flush_rows = 50`.
+    let big_p = "b".repeat(1_048_576);
+    for (versioned, flush_rows, tag) in [
+        (false, None, "unversioned_default"),
+        (true, None, "versioned_default"),
+        (false, Some(50usize), "unversioned_flush50"),
+        (true, Some(50usize), "versioned_flush50"),
+    ] {
+        let dir = TempDirGuard::new(&format!("chunk_hydrated_{tag}"));
+        let (first_parts, second_parts) =
+            build_large_partial_merge_batch(tid, count, &big_p, versioned);
+        let make_cfg = || {
+            let mut cfg = DbConfig::new(dir.path());
+            if let Some(rows) = flush_rows {
+                cfg.span_memtable_flush_rows = rows;
+            }
+            cfg
+        };
+
+        {
+            let db = TrajectDb::open(make_cfg()).unwrap();
+            for chunk in first_parts.chunks(20) {
+                db.ingest_spans(chunk.to_vec()).unwrap();
+            }
+            let gc_before = db.group_commit_stats().0;
+            let ids = db.ingest_spans_dedup(second_parts).unwrap();
+            let gc_delta = db.group_commit_stats().0 - gc_before;
+            assert_eq!(ids.len(), count, "{tag}: expected {count} committed ids");
+            assert_eq!(
+                gc_delta, 4,
+                "{tag}: 200 spans with 1 MiB p must grow group_commit_stats().0 by 4, got {gc_delta}"
+            );
+            assert_large_partial_merge_rows(
+                &db,
+                tid,
+                count,
+                &big_p,
+                "4",
+                versioned,
+                &format!("{tag} live"),
+            );
+        }
+
+        {
+            let reopened = TrajectDb::open(make_cfg()).unwrap();
+            assert_large_partial_merge_rows(
+                &reopened,
+                tid,
+                count,
+                &big_p,
+                "4",
+                versioned,
+                &format!("{tag} reopen"),
+            );
+        }
+    }
+}
+
+#[test]
+fn partial_span_merge_chunked_batch_refuses_reserved_prefix_in_last_part() {
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let count = 200usize;
+    let big_p = "b".repeat(1_048_576);
+    let reserved_ptr = format!("__tdb_cdc__:{}", "1".repeat(64));
+
+    for (versioned, tag) in [(false, "unversioned"), (true, "versioned")] {
+        let dir = TempDirGuard::new(&format!("chunk_hydrated_reserved_last_{tag}"));
+        let (first_parts, mut second_parts) =
+            build_large_partial_merge_batch(tid, count, &big_p, versioned);
+        let last_sid = format!("{:016x}", 0x00f0_67aa_0ba9_0000u64 + (count - 1) as u64);
+        let ver2 = if versioned { r#","_version":2"# } else { "" };
+        second_parts[count - 1] = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{last_sid}","output":"4","status":"OK","end_ns":1760000001000000000,"attributes":{{"x":"{reserved_ptr}"}}{ver2}}}"#
+        ));
+
+        {
+            let db = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+            for chunk in first_parts.chunks(20) {
+                db.ingest_spans(chunk.to_vec()).unwrap();
+            }
+            let gc_before = db.group_commit_stats().0;
+            let err = db
+                .ingest_spans_dedup(second_parts)
+                .expect_err("reserved prefix in last part must refuse the entire batch");
+            match err {
+                trajectdb::DbError::InvalidArgument(ref msg)
+                    if msg.contains("reserved internal FastCDC blob pointer prefix") => {}
+                other => panic!(
+                    "{tag}: expected InvalidArgument with reserved prefix message, got {other:?}"
+                ),
+            }
+            assert_eq!(
+                db.group_commit_stats().0,
+                gc_before,
+                "{tag}: refused batch must not commit any chunk"
+            );
+            assert_large_partial_merge_rows(
+                &db,
+                tid,
+                count,
+                &big_p,
+                "",
+                versioned,
+                &format!("{tag} refused live"),
+            );
+        }
+
+        {
+            let reopened = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+            assert_large_partial_merge_rows(
+                &reopened,
+                tid,
+                count,
+                &big_p,
+                "",
+                versioned,
+                &format!("{tag} refused reopen"),
+            );
+        }
+    }
+}

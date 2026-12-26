@@ -37646,6 +37646,178 @@ mod tests {
         Ok(())
     }
 
+    /// Full-copy streamed snapshot install carrying 200 long-value first parts in chunks of 20 and
+    /// all 200 second parts (`_version` 2) in one chunk must split the hydrated second-part import
+    /// across multiple group commits while converging to complete rows on empty and non-empty
+    /// followers.
+    #[test]
+    fn streamed_snapshot_install_chunks_large_hydrated_second_parts() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_SPAN_MERGE_LONG_VALUES;
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let count = 200usize;
+        let big_p = "b".repeat(1_048_576);
+        let mut first_parts = Vec::with_capacity(count);
+        let mut second_parts = Vec::with_capacity(count);
+        for i in 0..count {
+            let sid = format!("{:016x}", 0x00f0_67aa_0ba9_2000u64 + i as u64);
+            let mut p1 = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"attributes":{{"p":"x"}},"_version":1}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            p1.attributes
+                .insert("p".into(), JsonValue::String(big_p.clone()));
+            let p2 = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000,"_version":2}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            first_parts.push(p1);
+            second_parts.push(p2);
+        }
+
+        let first_chunks: Vec<Vec<Span>> = first_parts.chunks(20).map(|c| c.to_vec()).collect();
+        let total_chunks = first_chunks.len() + 1;
+        assert_eq!(total_chunks, 11);
+
+        let verify_rows = |db: &TrajectDb, label: &str| -> Result<()> {
+            let trace_id = TraceId::parse_flexible(tid)?;
+            let raw = db.get_trace_spans(&trace_id)?;
+            assert_eq!(raw.len(), count, "{label}: expected {count} raw rows");
+            let hydrated = db.get_trace_spans_hydrated_by_str(tid)?;
+            assert_eq!(
+                hydrated.len(),
+                count,
+                "{label}: expected {count} hydrated rows"
+            );
+            let by_sid: HashMap<String, &Span> =
+                hydrated.iter().map(|s| (s.span_id.to_hex(), s)).collect();
+            assert_eq!(by_sid.len(), count, "{label}: duplicate span_ids present");
+            for i in 0..count {
+                let sid = format!("{:016x}", 0x00f0_67aa_0ba9_2000u64 + i as u64);
+                let sp = by_sid
+                    .get(&sid)
+                    .unwrap_or_else(|| panic!("{label}: missing span {sid}"));
+                assert_eq!(sp.name, "chat", "{label}: span {sid} lost name");
+                assert_eq!(sp.output_text, "4", "{label}: span {sid} missing output");
+                assert_eq!(
+                    sp.attributes.get("p").and_then(|v| v.as_str()),
+                    Some(big_p.as_str()),
+                    "{label}: span {sid} lost full p"
+                );
+                assert_eq!(
+                    sp.attributes.get("_version").and_then(|v| v.as_i64()),
+                    Some(2),
+                    "{label}: span {sid} expected _version=2"
+                );
+            }
+            Ok(())
+        };
+
+        for non_empty_follower in [false, true] {
+            let dir = temp_dir(if non_empty_follower {
+                "stream_snap_chunked_hydrated_non_empty"
+            } else {
+                "stream_snap_chunked_hydrated_empty"
+            });
+            let db_dir = dir.join("db");
+            {
+                let group = purge_test_group(&dir)?;
+                if non_empty_follower {
+                    let existing = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "local_before_install".into(),
+                        start_ns: 1_750_000_000_000_000_000,
+                        end_ns: 1_750_000_001_000_000_000,
+                        ..Span::default()
+                    };
+                    group.db.ingest_spans(vec![existing])?;
+                }
+
+                let req = |seq: usize, spans: Vec<Span>| {
+                    let chunk = SnapshotStreamChunk {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 7,
+                        chunk_seq: seq,
+                        total_chunks: 0,
+                        applied_index: 2,
+                        fencing_term: 1,
+                        fencing_leader_id: 2,
+                        spans,
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        custom_tables_chunk_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        active_features: BTreeMap::new(),
+                        catalog_part: None,
+                        lww_tombstones: Vec::new(),
+                        shredded_keys: None,
+                    };
+                    InstallSnapshotReq {
+                        term: 1,
+                        leader_id: 2,
+                        last_included_index: 2,
+                        last_included_term: 1,
+                        data: chunk.to_bytes_at_level(Some(LEVEL_SPAN_MERGE_LONG_VALUES)),
+                    }
+                };
+
+                let gc_before = group.db.group_commit_stats().0;
+                for (seq, spans) in first_chunks.iter().enumerate() {
+                    let r = req(seq, spans.clone());
+                    assert!(
+                        group
+                            .handle_install_snapshot_chunk(&r, seq, total_chunks, false)?
+                            .success
+                    );
+                }
+                let final_req = req(first_chunks.len(), second_parts.clone());
+                assert!(
+                    group
+                        .handle_install_snapshot_chunk(
+                            &final_req,
+                            first_chunks.len(),
+                            total_chunks,
+                            true,
+                        )?
+                        .success
+                );
+                let gc_delta = group.db.group_commit_stats().0 - gc_before;
+                assert!(
+                    gc_delta > total_chunks as u64,
+                    "non_empty={non_empty_follower}: expected more group commits than chunks ({total_chunks}), got {gc_delta}"
+                );
+                assert_eq!(group.status()?.snapshot_index, 2);
+
+                verify_rows(
+                    &group.db,
+                    &format!("snapshot live non_empty={non_empty_follower}"),
+                )?;
+                drop(group);
+            }
+
+            {
+                let reopened = TrajectDb::open(DbConfig::new(&db_dir))?;
+                verify_rows(
+                    &reopened,
+                    &format!("snapshot reopen non_empty={non_empty_follower}"),
+                )?;
+            }
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
     /// MV and dictionary state travel as bounded parts to a follower that advertises
     /// `SNAPSHOT_STREAM_V3_CAPABILITY`, and as rebuilt single chunks to one that does not. Both
     /// followers end with the same catalog, and neither shows it before the last chunk.
@@ -53411,6 +53583,276 @@ mod tests {
             let _ = fs::remove_dir_all(dir);
         }
 
+        Ok(())
+    }
+
+    const CHUNKED_MERGE_FAIL_CHILD_DIR_ENV: &str = "TRAJECTDB_TEST_CHUNKED_MERGE_FAIL_DIR";
+
+    /// Child process helper for [`level3_chunked_partial_span_merge_fail_point_matches_clean_replica`].
+    /// Armed with `TRAJECTDB_FAIL_ONCE_AT=lww_between_hydrated_parts`:
+    /// 1. Applies the log entries cleanly on Store A (proving the fail point never fires inside
+    ///    replicated apply).
+    /// 2. On Store B, runs `ingest_spans_lww_trusted` on the second-parts batch up to the fail
+    ///    point between parts so only a prefix of spans (plus the trailing short span) has output,
+    ///    then applies the replicated entry and verifies rows and `sum(cost_usd)` MV state match
+    ///    Store A bit-for-bit both live and after reopen.
+    #[test]
+    fn level3_chunked_partial_span_merge_fail_point_child() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_SPAN_MERGE_LONG_VALUES,
+        };
+
+        let Ok(dir_str) = std::env::var(CHUNKED_MERGE_FAIL_CHILD_DIR_ENV) else {
+            return;
+        };
+        let root = PathBuf::from(dir_str);
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let long_count = 200usize;
+        let total_count = long_count + 1;
+        let big_p = "b".repeat(1_048_576);
+        let costs = [0.1f64, 0.2f64, 0.3f64];
+
+        let mut first_long = Vec::with_capacity(long_count);
+        let mut second_parts = Vec::with_capacity(total_count);
+        for i in 0..long_count {
+            let sid = format!("{:016x}", 0x00f0_67aa_0ba9_3000u64 + i as u64);
+            let mut p1 = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","model":"m1","start_ns":1760000000000000000,"attributes":{{"p":"x"}}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            p1.attributes
+                .insert("p".into(), JsonValue::String(big_p.clone()));
+            let cost = costs[i % costs.len()];
+            let p2 = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000,"cost_usd":{cost}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            first_long.push(p1);
+            second_parts.push(p2);
+        }
+        // Final span without a long text.
+        let tail_sid = format!("{:016x}", 0x00f0_67aa_0ba9_3000u64 + long_count as u64);
+        let tail_p1 = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{tail_sid}","name":"chat","model":"m1","start_ns":1760000000000000000}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let tail_cost = costs[long_count % costs.len()];
+        let tail_p2 = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{tail_sid}","output":"4","status":"OK","end_ns":1760000001000000000,"cost_usd":{tail_cost}}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        second_parts.push(tail_p2);
+
+        let mut part1_entries: Vec<RaftLogEntry> = Vec::new();
+        for (idx, chunk) in first_long.chunks(20).enumerate() {
+            part1_entries.push(RaftLogEntry {
+                index: (idx + 1) as u64,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, chunk)
+                    .to_log_bytes(LEVEL_SPAN_MERGE_LONG_VALUES),
+            });
+        }
+        part1_entries.push(RaftLogEntry {
+            index: (part1_entries.len() + 1) as u64,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[tail_p1])
+                .to_log_bytes(LEVEL_SPAN_MERGE_LONG_VALUES),
+        });
+        let part2_entry = RaftLogEntry {
+            index: (part1_entries.len() + 1) as u64,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &second_parts)
+                .to_log_bytes(LEVEL_SPAN_MERGE_LONG_VALUES),
+        };
+
+        let mv_sql = "CREATE MATERIALIZED VIEW mv_cost_sum ENGINE = AggregatingMergeTree() ORDER BY tuple() \
+                      AS SELECT countState() AS c, sumState(cost_usd) AS s FROM spans";
+
+        let open_store = |name: &str| -> (PathBuf, Arc<TrajectDb>, Arc<ShardRaftGroup>) {
+            let store_dir = root.join(name);
+            let db_dir = store_dir.join("db");
+            let raft_dir = store_dir.join("raft");
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_SPAN_MERGE_LONG_VALUES),
+            )
+            .unwrap();
+            let mut cfg = DbConfig::new(&db_dir);
+            cfg.auto_cost_estimation = false;
+            let db = Arc::new(TrajectDb::open(cfg).unwrap());
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir,
+                Arc::clone(&db),
+            ))
+            .unwrap();
+            (db_dir, db, group)
+        };
+
+        let snapshot_rows_and_mv = |db: &TrajectDb, label: &str| {
+            let trace_id = TraceId::parse_flexible(tid).unwrap();
+            let raw = db.get_trace_spans(&trace_id).unwrap();
+            assert_eq!(raw.len(), total_count, "{label}: raw row count");
+            let mut hydrated = db.get_trace_spans_hydrated_by_str(tid).unwrap();
+            assert_eq!(hydrated.len(), total_count, "{label}: hydrated row count");
+            hydrated.sort_by_key(|a| a.span_id.to_hex());
+            let rows: Vec<(String, String, String, u64, u64, Option<String>)> = hydrated
+                .into_iter()
+                .map(|s| {
+                    (
+                        s.span_id.to_hex(),
+                        s.name,
+                        s.output_text,
+                        s.cost_usd.to_bits(),
+                        s.end_ns,
+                        s.attributes
+                            .get("p")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                    )
+                })
+                .collect();
+            let mv_res = db
+                .query("SELECT countMerge(c), sumMerge(s) FROM mv_cost_sum")
+                .unwrap();
+            assert_eq!(mv_res.rows.len(), 1, "{label}: expected 1 MV row");
+            let mv_cnt = mv_res.rows[0][0].as_i64().unwrap();
+            let mv_sum_bits = mv_res.rows[0][1].as_f64().unwrap().to_bits();
+            assert_eq!(mv_cnt as usize, total_count, "{label}: MV count mismatch");
+            (rows, mv_cnt, mv_sum_bits)
+        };
+
+        // Store A: apply all log entries cleanly while fail point is armed (must never fire inside
+        // replicated apply).
+        let (db_dir_a, db_a, grp_a) = open_store("store_a");
+        db_a.query(mv_sql).unwrap();
+        for e in &part1_entries {
+            let out = grp_a.apply_single_entry(e, false).unwrap();
+            assert!(out.apply_error.is_none(), "store_a part1: {:?}", out.apply_error);
+        }
+        let gc_before_a = db_a.group_commit_stats().0;
+        let out_a = grp_a.apply_single_entry(&part2_entry, false).unwrap();
+        assert!(out_a.apply_error.is_none(), "store_a part2: {:?}", out_a.apply_error);
+        assert_eq!(
+            db_a.group_commit_stats().0 - gc_before_a,
+            4,
+            "store_a: second-parts entry must commit in 4 parts"
+        );
+        let state_a_live = snapshot_rows_and_mv(&db_a, "store_a live");
+
+        // Store B: apply part 1 entries, then run `ingest_spans_lww_trusted` up to the fail point
+        // between two parts, verify only some spans have output, then apply the log entry.
+        let (db_dir_b, db_b, grp_b) = open_store("store_b");
+        db_b.query(mv_sql).unwrap();
+        for e in &part1_entries {
+            let out = grp_b.apply_single_entry(e, false).unwrap();
+            assert!(out.apply_error.is_none(), "store_b part1: {:?}", out.apply_error);
+        }
+        let fail_err = db_b
+            .ingest_spans_lww_trusted(second_parts.clone())
+            .expect_err("expected injected lww_between_hydrated_parts failure");
+        assert!(
+            fail_err.to_string().contains("lww_between_hydrated_parts"),
+            "unexpected failure: {fail_err:?}"
+        );
+        let mid_rows = db_b.get_trace_spans_hydrated_by_str(tid).unwrap();
+        assert_eq!(mid_rows.len(), total_count);
+        let with_output = mid_rows.iter().filter(|s| s.output_text == "4").count();
+        assert!(
+            with_output > 0 && with_output < total_count,
+            "expected only some spans to have output after fail point, got {with_output}/{total_count}"
+        );
+
+        let out_b = grp_b.apply_single_entry(&part2_entry, false).unwrap();
+        assert!(out_b.apply_error.is_none(), "store_b part2 replay: {:?}", out_b.apply_error);
+        let state_b_live = snapshot_rows_and_mv(&db_b, "store_b live");
+
+        assert_eq!(
+            state_a_live.0, state_b_live.0,
+            "rows on store A and store B must be identical (live)"
+        );
+        assert_eq!(
+            state_a_live.1, state_b_live.1,
+            "MV count on store A and store B must be identical (live)"
+        );
+        assert_eq!(
+            state_a_live.2, state_b_live.2,
+            "MV sum(cost_usd) bits on store A and store B must be identical (live)"
+        );
+        for (i, row) in state_a_live.0.iter().enumerate() {
+            assert_eq!(row.2, "4", "row {i} must have output 4");
+            if i < long_count {
+                assert_eq!(row.5.as_deref(), Some(big_p.as_str()), "row {i} must keep full p");
+            } else {
+                assert_eq!(row.5, None, "tail row without long text must have no p");
+            }
+        }
+
+        drop(grp_a);
+        drop(grp_b);
+        drop(db_a);
+        drop(db_b);
+
+        // Reopen both stores and verify rows + MV state stay identical.
+        let mut cfg_a = DbConfig::new(&db_dir_a);
+        cfg_a.auto_cost_estimation = false;
+        let mut cfg_b = DbConfig::new(&db_dir_b);
+        cfg_b.auto_cost_estimation = false;
+        let reopened_a = TrajectDb::open(cfg_a).unwrap();
+        let reopened_b = TrajectDb::open(cfg_b).unwrap();
+        let state_a_reopen = snapshot_rows_and_mv(&reopened_a, "store_a reopen");
+        let state_b_reopen = snapshot_rows_and_mv(&reopened_b, "store_b reopen");
+        assert_eq!(state_a_reopen, state_a_live, "store A must survive reopen unchanged");
+        assert_eq!(
+            state_a_reopen, state_b_reopen,
+            "reopened rows and MV sum(cost_usd) on store A and store B must be identical"
+        );
+    }
+
+    #[test]
+    fn level3_chunked_partial_span_merge_fail_point_matches_clean_replica() -> Result<()> {
+        let child_dir = temp_dir("chunked_merge_fail_point_replay");
+        let exact = match module_path!().split_once("::") {
+            Some((_, module)) => {
+                format!("{module}::level3_chunked_partial_span_merge_fail_point_child")
+            }
+            None => "level3_chunked_partial_span_merge_fail_point_child".to_string(),
+        };
+        let out = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+            .env(CHUNKED_MERGE_FAIL_CHILD_DIR_ENV, &child_dir)
+            .env(
+                crate::fault_hooks::FAIL_ONCE_AT_ENV,
+                "lww_between_hydrated_parts",
+            )
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let _ = fs::remove_dir_all(&child_dir);
+        assert!(
+            out.status.success()
+                && stderr.contains("fail point 'lww_between_hydrated_parts' reached")
+                && stdout.contains("1 passed"),
+            "child must hit lww_between_hydrated_parts and pass; status {:?}, stdout: {stdout}, stderr: {stderr}",
+            out.status
+        );
         Ok(())
     }
 
