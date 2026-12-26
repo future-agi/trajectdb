@@ -18400,9 +18400,10 @@ fn handle_admin_compact(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
     if let Some(table) = table_opt
         && !table.eq_ignore_ascii_case("spans")
     {
-        // On a Multi-Raft replica this request runs on one node only, so it must not remove rows
-        // the other replicas keep: it compacts the layout and leaves TTL to compactions applied
-        // through the Raft log (`OPTIMIZE TABLE`, `VACUUM`, `SYSTEM COMPACT`).
+        // On a Multi-Raft replica this request runs on one node only, so it must not remove or
+        // merge rows the other replicas keep: it compacts the layout, leaves TTL to compactions
+        // applied through the Raft log (`OPTIMIZE TABLE`, `VACUUM`, `SYSTEM COMPACT`), and keeps
+        // rows unmerged for non-`ReplacingMergeTree` merge engines.
         let opts = if db.is_multi_raft_replica_guard()
             && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
         {
@@ -36440,6 +36441,64 @@ mod admin_compact_tests {
         assert_eq!(body.get("ttl_skipped"), Some(&JsonValue::Bool(false)));
         assert_eq!(count(&db), 1, "a standalone node applies TTL");
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `POST /api/v1/admin/compact` on a Multi-Raft replica must not merge rows for
+    /// `CollapsingMergeTree` or `SummingMergeTree`, so the compacted replica matches an
+    /// uncompacted peer after subsequent writes, `FINAL` queries, `UPDATE`, and `DELETE`.
+    #[test]
+    fn admin_compact_keeps_merging_engine_rows_unmerged_on_a_multi_raft_replica() {
+        let dir = std::env::temp_dir().join(format!(
+            "admin_compact_merge_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db_a = TrajectDb::open(crate::DbConfig::new(dir.join("a"))).unwrap();
+        let db_b = TrajectDb::open(crate::DbConfig::new(dir.join("b"))).unwrap();
+        for db in [&db_a, &db_b] {
+            db.query("CREATE TABLE cmt (id Int64, sign Int8) ENGINE = CollapsingMergeTree(sign) ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO cmt VALUES (1, 1)").unwrap();
+            db.query("INSERT INTO cmt VALUES (1, 1)").unwrap();
+            db.query("CREATE TABLE smt (id Int64, amount Int64) ENGINE = SummingMergeTree(amount) ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO smt VALUES (1, 10)").unwrap();
+            db.query("INSERT INTO smt VALUES (1, 20)").unwrap();
+        }
+
+        db_a.set_multi_raft_replica_guard(true);
+        let resp_c = handle_admin_compact(&db_a, &compact_request("cmt"));
+        assert_eq!(resp_c.status, 200);
+        let resp_s = handle_admin_compact(&db_a, &compact_request("smt"));
+        assert_eq!(resp_s.status, 200);
+        db_a.set_multi_raft_replica_guard(false);
+
+        assert_eq!(db_a.custom_tables().scan_rows("cmt", false).unwrap().len(), 2);
+        assert_eq!(db_a.custom_tables().scan_rows("smt", false).unwrap().len(), 2);
+
+        for db in [&db_a, &db_b] {
+            db.query("INSERT INTO cmt VALUES (1, -1)").unwrap();
+        }
+        let c_a = db_a.query("SELECT id, sign FROM cmt FINAL ORDER BY id").unwrap().rows;
+        let c_b = db_b.query("SELECT id, sign FROM cmt FINAL ORDER BY id").unwrap().rows;
+        assert_eq!(c_a, vec![vec![JsonValue::Int(1), JsonValue::Int(1)]]);
+        assert_eq!(c_a, c_b);
+
+        for db in [&db_a, &db_b] {
+            db.query("DELETE FROM smt WHERE amount = 10").unwrap();
+        }
+        let s_a = db_a.query("SELECT id, amount FROM smt FINAL ORDER BY id").unwrap().rows;
+        let s_b = db_b.query("SELECT id, amount FROM smt FINAL ORDER BY id").unwrap().rows;
+        assert_eq!(s_a, vec![vec![JsonValue::Int(1), JsonValue::Int(20)]]);
+        assert_eq!(s_a, s_b);
+
+        // Standalone node (guard off) still merges CollapsingMergeTree rows.
+        let resp_standalone = handle_admin_compact(&db_a, &compact_request("cmt"));
+        assert_eq!(resp_standalone.status, 200);
+        assert_eq!(db_a.custom_tables().scan_rows("cmt", false).unwrap().len(), 1);
+
+        drop(db_a);
+        drop(db_b);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -562,7 +562,8 @@ fn open_local_sql(parsed: &ParsedArgs, data_dir: &Path) -> Result<TrajectDb> {
     let db = TrajectDb::open(cfg)?;
     // Statements run here (including migration files) on one node only. On a Multi-Raft
     // replica's directory, custom-table compaction therefore merges and sorts segments without
-    // applying TTL or dropping delete rows, so this node keeps the rows its peers keep.
+    // applying TTL, dropping delete rows, or merging rows of non-`ReplacingMergeTree` merge
+    // engines, so this node keeps the rows its peers keep.
     if data_dir_is_multi_raft_member(data_dir) {
         db.custom_tables().set_multi_raft_member(true);
         db.dictionaries().set_multi_raft_member(true);
@@ -577,8 +578,9 @@ fn data_dir_is_multi_raft_member(data_dir: &Path) -> bool {
 }
 
 /// Compact one custom table from an offline CLI command. On a Multi-Raft replica's directory
-/// the compaction is layout-only: TTL and delete-row cleanup are applied only through the Raft
-/// log, so this node does not remove rows the other replicas keep.
+/// the compaction is layout-only: TTL, delete-row cleanup, and non-`ReplacingMergeTree` row
+/// merges are applied only through the Raft log, so this node does not remove or merge rows the
+/// other replicas keep.
 fn compact_custom_table_offline(
     db: &TrajectDb,
     table: &str,
@@ -13146,6 +13148,52 @@ mod tests {
         };
         assert_eq!(run(true)?, ((2, true), 3), "replica dir: expired rows stay");
         assert_eq!(run(false)?, ((1, false), 1), "plain dir: TTL applies");
+        Ok(())
+    }
+
+    #[test]
+    fn offline_compaction_on_a_multi_raft_replica_dir_keeps_collapsing_rows_unmerged() -> Result<()> {
+        let run = |member: bool| -> Result<(usize, usize, usize)> {
+            let dir = env::temp_dir().join(format!(
+                "offline_compact_cmt_{}",
+                SpanId::new_random().to_hex()
+            ));
+            if member {
+                fs::create_dir_all(dir.join("multi_raft").join("shard_0"))?;
+            }
+            let create = "CREATE TABLE cmt (id Int64, sign Int8) ENGINE = CollapsingMergeTree(sign) ORDER BY id";
+            // `trajectdb compact --data-dir <dir> --table cmt`.
+            let cli_stored = {
+                let db = TrajectDb::open_path(&dir)?;
+                db.query(create)?;
+                db.query("INSERT INTO cmt VALUES (1, 1)")?;
+                db.query("INSERT INTO cmt VALUES (1, 1)")?;
+                compact_custom_table_offline(&db, "cmt", data_dir_is_multi_raft_member(&dir))?;
+                db.custom_tables().scan_rows("cmt", false)?.len()
+            };
+            // `trajectdb query` / `trajectdb migrate --data-dir <dir>` running `OPTIMIZE TABLE`.
+            let (sql_stored, final_after_neg) = {
+                let parsed = ParsedArgs::parse(&[], &[], &[])?;
+                let db = open_local_sql(&parsed, &dir)?;
+                db.query("OPTIMIZE TABLE cmt FINAL")?;
+                let stored = db.custom_tables().scan_rows("cmt", false)?.len();
+                db.query("INSERT INTO cmt VALUES (1, -1)")?;
+                let final_rows = db.query("SELECT id FROM cmt FINAL")?.rows.len();
+                (stored, final_rows)
+            };
+            let _ = fs::remove_dir_all(&dir);
+            Ok((cli_stored, sql_stored, final_after_neg))
+        };
+        assert_eq!(
+            run(true)?,
+            (2, 2, 1),
+            "replica dir: local offline compaction keeps both +1 rows so +1,+1,-1 stays visible under FINAL"
+        );
+        assert_eq!(
+            run(false)?,
+            (1, 1, 0),
+            "plain standalone dir: compaction merges +1,+1 into one +1 row"
+        );
         Ok(())
     }
 

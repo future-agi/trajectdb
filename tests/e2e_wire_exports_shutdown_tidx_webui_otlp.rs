@@ -2176,7 +2176,19 @@ fn sql_uint64_max_numeric_literal_roundtrips_and_orders_numerically() {
             trajectdb::storage::custom_tables::CompactionOptions::layout_only(),
         )
         .unwrap();
+    let raw_after_layout_only = db2.query("SELECT c FROM u64_l1_sum").unwrap();
+    assert_eq!(
+        raw_after_layout_only.rows.len(),
+        2,
+        "node-local layout_only compaction on a Multi-Raft replica must keep SummingMergeTree rows unmerged"
+    );
+    let l2_final_after_layout_only = db2.query("SELECT c FROM u64_l1_sum FINAL").unwrap();
+    assert_eq!(
+        l2_final_after_layout_only.rows, l1_final_before.rows,
+        "FINAL read after node-local layout_only compaction must still match pre-compaction FINAL identically"
+    );
     db2.custom_tables().set_multi_raft_member(false);
+    db2.query("OPTIMIZE TABLE u64_l1_sum FINAL").unwrap();
     let l2_after_compact = db2.query("SELECT c FROM u64_l1_sum").unwrap();
     assert_eq!(
         l2_after_compact.rows, l1_final_before.rows,
