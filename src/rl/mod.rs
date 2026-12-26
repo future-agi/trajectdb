@@ -334,7 +334,7 @@ pub fn build_rl_views(
         });
         let sps_refs: Vec<&Span> = sps.iter().collect();
         // A failed DAG walk is recorded, not papered over with `first_dag_head`: the rollout
-        // forest views path then fails for this trace like the spans path does (`TRA-331`).
+        // forest views path then fails for this trace like the spans path does.
         let (leaf_dag_heads, leaf_dag_heads_error) =
             match resolve_trace_forest_heads(&sps_refs, &merkle_handle) {
                 Ok(heads) => (heads, None),
@@ -1995,7 +1995,7 @@ mod tests {
 
         let forest = MerkleRolloutForest::build_with_pricing(&rollouts, &handle, 3.0, 0.30).unwrap();
 
-        // 1. IRONCLAD PROOF OF ZERO PAYLOAD DECOMPRESSION!
+        // 1. Verify zero payload decompression.
         assert_eq!(
             handle.chunk_reads(),
             0,

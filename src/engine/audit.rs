@@ -177,7 +177,8 @@ pub(crate) fn outcome<T>(result: &Result<T>) -> &'static str {
         Ok(_) => "allow",
         Err(DbError::PermissionDenied(_)) => "deny",
         Err(DbError::InvalidArgument(msg) | DbError::QueryExec(msg))
-            if msg.to_ascii_lowercase().contains("permission denied") =>
+            if msg.to_ascii_lowercase().contains("permission denied")
+                || msg.contains(crate::query::executor::REPLICATED_POLICY_REFUSAL_MSG) =>
         {
             "deny"
         }

@@ -16,9 +16,8 @@ def source(name):
     return (ROOT / f"src/{name}.rs").read_text()
 
 
-def location(name, match):
-    line = source(name).count("\n", 0, match.start()) + 1
-    return f"[{name}.rs:{line}]({REPO}{name}.rs#L{line})"
+def location(name):
+    return f"[{name}.rs]({REPO}{name}.rs)"
 
 
 COMMANDS = {
@@ -607,7 +606,7 @@ trajectdb doctor --data-dir /var/lib/trajectdb
 
 | Command | Usage | Description |
 | :--- | :--- | :--- |
-| `compact` | `trajectdb compact [--data DIR] [--table NAME] [--tenant-partition] [--target-rows N] [--workers W]` or `trajectdb compact --url URL [--table NAME] [--api-key KEY]` | Flushes memtables and compacts local `.tseg`/`.ctseg` segments and eval `.tsst` files (`OPTIMIZE TABLE`). Pass `--tenant-partition` (with optional `--target-rows` / `--workers`) for tenant-pure segment packing with 8,192-row `GranuleMark` pruning, or `--table scores` to upgrade L1 score SSTs to `0xB4 SCOL` columnar layout. |
+| `compact` | `trajectdb compact [--data DIR] [--table NAME] [--tenant-partition] [--target-rows N] [--workers W]` or `trajectdb compact --url URL [--table NAME] [--api-key KEY]` | Flushes memtables and compacts local `.tseg`/`.ctseg` segments and eval `.tsst` files (`OPTIMIZE TABLE`). Pass `--tenant-partition` (with optional `--target-rows` / `--workers`) for tenant-pure segment packing with 8,192-row `GranuleMark` pruning, or `--table scores` to upgrade L1 score SSTs to `0xB4 SCOL` columnar layout. On a Multi-Raft replica, `--table` does nothing for `SummingMergeTree`, `CollapsingMergeTree`, or `VersionedCollapsingMergeTree` tables; reclaiming the space of dropped columns and rewriting under a new encryption key also require a replicated `OPTIMIZE TABLE` through the cluster. |
 | `check-table` | `trajectdb check-table --url URL --table NAME [--api-key KEY]` or `trajectdb check-table --data-dir DIR --table NAME` | Runs `CHECK TABLE <name>` to validate CRC32C/BLAKE3 checksums on every part and exits non-zero if any part fails. |
 | `scrub` (alias `verify`) | `trajectdb scrub [--data DIR]` | Opens the local directory and executes a deep CRC32C + BLAKE3 bit-rot integrity scrub (`VERIFY INTEGRITY`). |
 | `stats` | `trajectdb stats [--data DIR]` | Prints storage footprint, row counts, Merkle-DAG deduplication ratio, and index stats. |
@@ -922,7 +921,7 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
             if value % scale:
                 raise ValueError(f"{symbol}: no longer a multiple of {unit}")
             value //= scale
-        lines.append(f"| {label} | {value:,} {unit} | {consequence} | {location(file, match)} |")
+        lines.append(f"| {label} | {value:,} {unit} | {consequence} | {location(file)} |")
     lines.append("""
 ## Retention and retries {#retention}
 

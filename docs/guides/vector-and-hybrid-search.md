@@ -63,7 +63,7 @@ Explicit span embeddings up to `65,536` dimensions across up to `64` distinct no
 
 ### Pure Vector ANN Query
 
-SQL `COSINE_DISTANCE` over `spans` uses the span vector index or a scan of the filtered rows (see [Limits](#limits)). The `.tivf` engine above is reached through the vector search endpoint.
+SQL `COSINE_DISTANCE` over `spans` uses the span vector index or a scan of the filtered rows (see [Limits](#limits)). Across a multi-shard cluster, a SQL vector search succeeds when at least one shard has embeddings matching the query width, though `EXPLAIN ANALYZE` of a `UNION` whose branches query different vector widths still returns HTTP 400 when each shard lacks one of those widths. The `.tivf` engine above is reached through the vector search endpoint.
 
 <!-- illustrative -->
 ```sql

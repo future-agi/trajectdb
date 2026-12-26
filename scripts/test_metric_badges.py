@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""TRA-143: the brand generator's tests.svg must be the canonical badge render.
+"""The brand generator's tests.svg must be the canonical badge render.
 
 scripts/check_docs_site.py requires docs/assets/metrics/tests.svg to equal
 metric_badges.render_test_badge(). scripts/generate_brand_assets.py writes
 tests.svg by default (write_initial_metric_badges), so its output must be that
 same render. The scheduled workflow .github/workflows/metrics-badges.yml writes
 tests.svg by running scripts/metric_badges.py and has no writer of its own;
-tests/tra143_metric_badge_writers.rs checks that workflow file.
+tests/metric_badge_writers.rs checks that workflow file.
 
-The Rust test tests/tra143_metric_badge_writers.rs runs this file in CI.
+The Rust test tests/metric_badge_writers.rs runs this file in CI.
 """
 
 import sys

@@ -242,7 +242,7 @@ impl<'a> Snapshot<'a> {
             // Confirmation may read a shredded-attribute directory. Do not do
             // even that I/O for a segment excluded by the trace Bloom filter.
             if matches!(scope, Scope::Traces(_)) {
-                // TRA-80: a legacy trace Bloom is trusted only after its file CRC.
+                // a legacy trace Bloom is trusted only after its file CRC.
                 for seg in &local {
                     seg.verify_legacy_crc_before_prune()?;
                 }
@@ -424,7 +424,7 @@ impl<'a> Snapshot<'a> {
                 if !complete {
                     let seg = engine.reader().open_remote_segment(meta)?;
                     self.qctx.check()?;
-                    // TRA-80: as below, a legacy zonemap prunes only after its whole-file CRC.
+                    // as below, a legacy zonemap prunes only after its whole-file CRC.
                     seg.verify_legacy_crc_before_prune()?;
                     segment(seg.as_ref(), i as u64)?;
                 }
@@ -433,7 +433,7 @@ impl<'a> Snapshot<'a> {
             for seg in &self.local {
                 self.qctx.check()?;
                 if !skip(seg.zonemap.segment_id) {
-                    // TRA-80: the trace and tenant Bloom prunes in `segment` trust a legacy
+                    // the trace and tenant Bloom prunes in `segment` trust a legacy
                     // segment only after its whole-file CRC.
                     seg.verify_legacy_crc_before_prune()?;
                     segment(seg.as_ref(), seg.zonemap.segment_id)?;
