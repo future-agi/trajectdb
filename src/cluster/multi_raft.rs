@@ -80083,8 +80083,8 @@ mod routed_replication_tests {
             "l3 40-deep IN-form UPDATE must persist computed value 2"
         );
 
-        // Unclosed 200k position( chain: ExecuteDdl refuses before log; HTTP & MCP hit level-3
-        // parser depth limit cleanly without crashing and subsequent writes still apply.
+        // Unclosed 200k position( chain: ExecuteDdl and HTTP /api/v1/query refuse before the log;
+        // MCP hits the level-3 parser depth limit cleanly without crashing and subsequent writes apply.
         let l3_log_before_bad = g3.status().unwrap().log_len;
         let err_ddl = g3
             .propose_cmd_local(MultiRaftCmd::execute_ddl(0, unclosed_200k.clone(), None), None)
@@ -80092,18 +80092,14 @@ mod routed_replication_tests {
         assert!(matches!(err_ddl, DbError::QueryParse(_)));
         assert_eq!(g3.status().unwrap().log_len, l3_log_before_bad);
 
-        let (idx_q_bad, term_q_bad, _) = g3
+        let err_q = g3
             .propose_cmd_local(mk_query_cmd(&unclosed_200k), None)
-            .unwrap()
-            .expect("leader accepted");
-        let rec_q_bad = g3
-            .wait_for_commit(idx_q_bad, term_q_bad, 1, Duration::from_secs(5))
-            .unwrap();
-        assert_eq!(
-            rec_q_bad.http_status,
-            Some(400),
-            "l3 /api/v1/query unclosed 200k must return HTTP 400"
+            .expect_err("l3 /api/v1/query unclosed 200k must be refused before the log");
+        assert!(
+            matches!(err_q, DbError::InvalidArgument(_)),
+            "expected InvalidArgument for l3 /api/v1/query unclosed 200k, got {err_q:?}"
         );
+        assert_eq!(g3.status().unwrap().log_len, l3_log_before_bad);
 
         let (idx_m_bad, term_m_bad, _) = g3
             .propose_cmd_local(mk_mcp_cmd(&unclosed_200k), None)

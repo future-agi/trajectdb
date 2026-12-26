@@ -22,7 +22,7 @@ filter = '''
   | test(/^e2e_v09_stateless_and_tcp_cli::/)
   | test(/^e2e_v10_deep_audit_hardening::/)
   | test(/^e2e_v111_http_mcp_sdk_integration::/)
-  | test(/^e2e_v111_redteam_fix_shuffle_split_helm::/)
+  | test(/^e2e_v111_shuffle_split_and_helm_hardening::/)
   | test(/^e2e_v112_ecosystem_ch_pg_wire::/)
   | test(/^e2e_v112_cli_reader_drain::/)
   | test(/^e2e_v113_pg_mirror_cdc::/)

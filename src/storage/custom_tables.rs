@@ -146765,7 +146765,7 @@ fn tra283_catalog_checkpoint_runs_while_optimize_is_paused() {
 /// `big` paused inside its callback, holding its pin, instead of an OPTIMIZE. The checkpoint
 /// that comes due completes, and `catalog.json` changes, before the scan ends; the folded files
 /// then reopen with the tables, schemas and flushed sequences of a full checkpoint written from
-/// memory. `tests/tra283.rs` runs the same scenario through the public API only. Each wait has
+/// memory. `tests/custom_table_concurrent_wal_recovery.rs` runs the same scenario through the public API only. Each wait has
 /// a 30 s hang guard only; nothing is timed.
 #[cfg(test)]
 #[test]

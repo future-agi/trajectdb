@@ -659,6 +659,48 @@ fn coordinator_mv_merge_and_derived_state_merge_match_single_node() {
         "mv_merge_if",
     );
 
+    // (a) Derived sub-select wrapping grouped avgMerge, uniqExactMerge, and argMaxMerge.
+    let derived_grouped_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model, av, ue, am FROM (SELECT model, avgMerge(a) AS av, uniqExactMerge(ue) AS ue, argMaxMerge(am) AS am FROM ev_mv_t GROUP BY model) t ORDER BY model",
+        1e-9,
+        "mv_merge_derived_grouped_avg_uniqexact_argmax",
+    );
+    assert_eq!(
+        derived_grouped_rows.len(),
+        3,
+        "derived grouped MV merge must return all 3 models"
+    );
+
+    // (b) Derived sub-select wrapping quantileTDigestMerge(0.5).
+    let derived_quantile_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT q50 FROM (SELECT quantileTDigestMerge(0.5)(q) AS q50 FROM ev_mv_t) t",
+        0.05,
+        "mv_merge_derived_quantile_tdigest",
+    );
+    assert_eq!(derived_quantile_rows.len(), 1);
+
+    // (c) UNION ALL of two avgMerge reads (both ungrouped and grouped).
+    let union_ungrouped_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT avgMerge(a) AS av FROM ev_mv_t UNION ALL SELECT avgMerge(a) AS av FROM ev_mv_t",
+        1e-9,
+        "mv_merge_union_all_avg_ungrouped",
+    );
+    assert_eq!(union_ungrouped_rows.len(), 2);
+    let union_grouped_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model, avgMerge(a) AS av FROM ev_mv_t WHERE model = 'm1' GROUP BY model UNION ALL SELECT model, avgMerge(a) AS av FROM ev_mv_t WHERE model = 'm2' GROUP BY model",
+        1e-9,
+        "mv_merge_union_all_avg_grouped",
+    );
+    assert_eq!(union_grouped_rows.len(), 2);
+
     // 3. Derived `*State` -> `*Merge` (both ungrouped and grouped).
     let derived_avg_sql = "SELECT avgMerge(a) AS av FROM (SELECT avgState(x) AS a FROM ev)";
     assert_rows_parity(&coord, &single, derived_avg_sql, 1e-9, "derived_avg_state_merge");

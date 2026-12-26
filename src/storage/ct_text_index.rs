@@ -24052,7 +24052,7 @@ mod tests {
     /// `expand_regex_terms` prunes dictionary terms with them BEFORE `LinearRegex` verifies a
     /// term. If the parser read these escapes as the plain letters `x`/`A`/`z` again, the hints
     /// would demand those letters (and longer terms) and the index would drop true matches.
-    /// Docs mirror `tests/e2e_tra12_regex_escapes.rs::tra12_ct_text_index_hex_and_anchor_escape_parity`.
+    /// Docs mirror `tests/e2e_regex_escapes.rs::ct_text_index_hex_and_anchor_escape_parity`.
     #[test]
     fn test_tra12_token_regex_hex_and_anchor_escape_hints_keep_index_matches() {
         let docs = vec!["alpha beta", "foo bar", "xfoo baz", "x61 only", "zzzz"];

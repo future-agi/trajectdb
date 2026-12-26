@@ -39917,7 +39917,7 @@ fn execute_distributed_set_op(
             fwd_hdrs,
             subquery_depth + 1,
             allow_mv_state,
-            false,
+            true, // allow_internal_mv_state_merge
             None,
             defer_vector_width_errors,
             outer_rollup_reagg,
@@ -43219,7 +43219,7 @@ fn execute_derived_subquery_select(
         fwd_hdrs,
         subquery_depth + 1,
         true,
-        false,
+        true, // allow_internal_mv_state_merge
         None,
         defer_vector_width_errors,
         inner_reagg,
