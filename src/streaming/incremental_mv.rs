@@ -56,7 +56,7 @@ const MAX_SNAPSHOT_GROUPS_PER_BUCKET: usize = 2_000_000;
 const MAX_SNAPSHOT_METRICS_PER_VIEW: usize = 128;
 /// Leave headroom for sealed envelope header (16B) + KMS AEAD overhead so saved snapshots always
 /// reload cleanly under `MAX_STREAMING_STATE_FILE_BYTES`.
-const MAX_SNAPSHOT_PAYLOAD_BYTES: usize = MAX_STREAMING_STATE_FILE_BYTES - 1024;
+pub(crate) const MAX_SNAPSHOT_PAYLOAD_BYTES: usize = MAX_STREAMING_STATE_FILE_BYTES - 1024;
 /// Hard decode guardrail on the record runs one view lists in a snapshot.
 const MAX_SNAPSHOT_RECORD_RUNS: usize = 4_096;
 /// Binary magic of a rollup aggregate page (`TIAP01`): part of the buckets of one view whose
@@ -1941,6 +1941,12 @@ struct ViewMutableState {
     /// The aggregate pages that hold `buckets` once they did not fit the snapshot. A view
     /// keeps its buckets in pages until it is dropped or rebuilt.
     agg_pages: Option<AggregatePages>,
+    /// Highest main WAL LSN up to which this view has been fed every span row. Persisted in
+    /// the optional `RPOS01` snapshot section so open-time WAL replay feeds only rows above it.
+    fed_lsn: u64,
+    /// Set when live rows reach this view while it is still being filled from stored spans.
+    /// Never persisted; prevents advancing `fed_lsn` until the next open.
+    live_during_fill: bool,
 }
 
 impl ViewMutableState {
@@ -2341,46 +2347,6 @@ impl CompiledRollupView {
         true
     }
 
-    fn incoming_cost_input_hash(
-        &self,
-        span: &Span,
-        bucket_start_ns: u64,
-        where_reads_cost: bool,
-        key_scratch: &mut Vec<u8>,
-    ) -> Option<u64> {
-        if matches!(
-            span.cost_provenance,
-            crate::model::span::CostProvenance::AutoEstimated
-                | crate::model::span::CostProvenance::OmittedLevel2
-        ) {
-            Some(self.omitted_view_input_hash(span, bucket_start_ns, where_reads_cost, key_scratch))
-        } else {
-            None
-        }
-    }
-
-    fn row_matches_live_seen(
-        &self,
-        st: &ViewMutableState,
-        span: &Span,
-        bucket_start_ns: u64,
-        prev: &RollupSeenRecord,
-        incoming_input_hash: Option<u64>,
-        key_scratch: &mut Vec<u8>,
-    ) -> bool {
-        span.lww_version() == prev.version
-            && !span.is_lww_deleted()
-            && !prev.is_deleted
-            && self.preview_matches_seen(st, span, bucket_start_ns, prev, key_scratch)
-            && (!self.reads_cost_usd()
-                || !crate::model::span::view_cost_provenance_needs_independence_check(
-                    prev.cost_provenance,
-                    prev.pricing_hash,
-                    span.cost_provenance,
-                    incoming_input_hash.unwrap_or(0),
-                ))
-    }
-
     #[inline(always)]
     fn ingest_one_locked(
         &self,
@@ -2402,8 +2368,15 @@ impl CompiledRollupView {
         // contribution a second time.
         let mut replaced_bucket: Option<u64> = None;
         let where_reads_cost = self.where_reads_cost_usd();
-        let incoming_input_hash =
-            self.incoming_cost_input_hash(span, bucket_start_ns, where_reads_cost, key_scratch);
+        let incoming_input_hash = if matches!(
+            span.cost_provenance,
+            crate::model::span::CostProvenance::AutoEstimated
+                | crate::model::span::CostProvenance::OmittedLevel2
+        ) {
+            Some(self.omitted_view_input_hash(span, bucket_start_ns, where_reads_cost, key_scratch))
+        } else {
+            None
+        };
         if let Some(ref lk) = lww_key
             && let Some(prev) = st.seen.get(lk).cloned()
         {
@@ -2421,14 +2394,18 @@ impl CompiledRollupView {
             if in_ver == prev.version && in_del && prev.is_deleted {
                 return;
             }
-            if self.row_matches_live_seen(
-                st,
-                span,
-                bucket_start_ns,
-                &prev,
-                incoming_input_hash,
-                key_scratch,
-            ) {
+            if in_ver == prev.version
+                && !in_del
+                && !prev.is_deleted
+                && self.preview_matches_seen(st, span, bucket_start_ns, &prev, key_scratch)
+                && (!self.reads_cost_usd()
+                    || !crate::model::span::view_cost_provenance_needs_independence_check(
+                        prev.cost_provenance,
+                        prev.pricing_hash,
+                        span.cost_provenance,
+                        incoming_input_hash.unwrap_or(0),
+                    ))
+            {
                 return;
             }
             replaced_bucket = Some(prev.bucket_start_ns.max(prev.reclaim_bucket_ns));
@@ -2768,8 +2745,19 @@ impl CompiledRollupView {
     /// Ingest `spans`, reading the run records they need before taking the state write lock.
     /// Returns whether the view's hot records crossed a multiple of
     /// [`ROLLUP_RECORD_SPILL_THRESHOLD`], so the caller should save early.
-    fn ingest_slice(&self, spans: &[&Span], kr: Option<&KeyRing>, replay: bool) -> Result<bool> {
-        self.ingest_slice_with_budget(spans, kr, RollupBudgetMode::for_current_thread(), replay)
+    fn ingest_slice(
+        &self,
+        spans: &[&Span],
+        kr: Option<&KeyRing>,
+        fed_through: Option<u64>,
+    ) -> Result<bool> {
+        self.ingest_slice_with_budget(
+            spans,
+            kr,
+            RollupBudgetMode::for_current_thread(),
+            false,
+            fed_through,
+        )
     }
 
     fn ingest_slice_with_budget(
@@ -2777,7 +2765,8 @@ impl CompiledRollupView {
         spans: &[&Span],
         kr: Option<&KeyRing>,
         budget_mode: RollupBudgetMode,
-        replay: bool,
+        from_fill: bool,
+        fed_through: Option<u64>,
     ) -> Result<bool> {
         let mut prefetched = None;
         {
@@ -2814,77 +2803,19 @@ impl CompiledRollupView {
             // were read: resolve against the current runs.
             _ => self.resolve_records_locked(&mut st, spans.iter().copied(), kr),
         }
-        let mut scratch = Vec::with_capacity(64);
-        let mut skip: Vec<bool> = Vec::new();
-        if replay
-            && spans.len() > 1
-            && crate::cluster::apply_level::equal_version_span_replace_active()
-        {
-            enum ReplayMatchState {
-                Pending(Vec<usize>),
-                Matched,
-            }
-            let where_reads_cost = self.where_reads_cost_usd();
-            let mut by_key: HashMap<Vec<u8>, ReplayMatchState> = HashMap::new();
-            for (idx, &sp) in spans.iter().enumerate() {
-                if !is_trackable(sp) || sp.is_lww_deleted() {
-                    continue;
-                }
-                let lk = encode_rollup_lww_key(sp);
-                let Some(prev) = st.seen.get(&lk) else {
-                    continue;
-                };
-                if prev.is_deleted || sp.lww_version() != prev.version {
-                    continue;
-                }
-                if matches!(by_key.get(&lk), Some(ReplayMatchState::Matched)) {
-                    continue;
-                }
-                let bucket_start_ns =
-                    (sp.start_ns / self.def.time_bucket_ns) * self.def.time_bucket_ns;
-                let incoming_input_hash = self.incoming_cost_input_hash(
-                    sp,
-                    bucket_start_ns,
-                    where_reads_cost,
-                    &mut scratch,
-                );
-                if self.row_matches_live_seen(
-                    &st,
-                    sp,
-                    bucket_start_ns,
-                    prev,
-                    incoming_input_hash,
-                    &mut scratch,
-                ) {
-                    if let Some(ReplayMatchState::Pending(earlier)) =
-                        by_key.insert(lk, ReplayMatchState::Matched)
-                    {
-                        if skip.is_empty() {
-                            skip.resize(spans.len(), false);
-                        }
-                        for i in earlier {
-                            skip[i] = true;
-                        }
-                    }
-                } else {
-                    match by_key.entry(lk) {
-                        std::collections::hash_map::Entry::Occupied(mut e) => {
-                            if let ReplayMatchState::Pending(v) = e.get_mut() {
-                                v.push(idx);
-                            }
-                        }
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            e.insert(ReplayMatchState::Pending(vec![idx]));
-                        }
-                    }
-                }
-            }
+        if !from_fill && st.backfilling && !spans.is_empty() {
+            st.live_during_fill = true;
+            st.fed_lsn = 0;
         }
-        for (idx, &sp) in spans.iter().enumerate() {
-            if skip.get(idx).copied().unwrap_or(false) {
-                continue;
-            }
+        let mut scratch = Vec::with_capacity(64);
+        for &sp in spans {
             self.ingest_one_locked(&mut st, sp, &mut scratch, budget_mode);
+        }
+        if let Some(lsn) = fed_through
+            && !spans.is_empty()
+            && !st.live_during_fill
+        {
+            st.fed_lsn = st.fed_lsn.max(lsn);
         }
         // Ask once per threshold crossed, so a failing save is not retried on every batch.
         // Trigger spill on both hot record count and hot record bytes (independent of active
@@ -3647,8 +3578,23 @@ impl IncrementalRollupEngine {
             &spans,
             kr.as_ref(),
             budget_mode,
-            false,
+            true,
+            None,
         )?);
+        Ok(())
+    }
+
+    /// Record the pinned WAL LSN on a view whose local fill just completed, unless live rows
+    /// arrived while the fill was running.
+    pub(crate) fn advance_fill_fed_lsn(&self, fill: &RollupBackfill, lsn: u64) -> Result<()> {
+        let mut st = fill
+            .view
+            .state
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if !st.live_during_fill {
+            st.fed_lsn = st.fed_lsn.max(lsn);
+        }
         Ok(())
     }
 
@@ -4153,7 +4099,7 @@ impl IncrementalRollupEngine {
         };
         let kr = self.record_key_ring();
         for view in &views {
-            self.note_spill_request(view.ingest_slice(&[span], kr.as_ref(), false)?);
+            self.note_spill_request(view.ingest_slice(&[span], kr.as_ref(), None)?);
         }
         Ok(())
     }
@@ -4174,23 +4120,38 @@ impl IncrementalRollupEngine {
     /// Same as [`Self::ingest_batch`], returning the total number of span-view applications
     /// (`0` when no registered rollup view matches any span's tenant).
     pub fn ingest_batch_counted(&self, spans: &[Span]) -> Result<usize> {
-        self.ingest_batch_counted_inner(spans, false)
+        self.ingest_batch_counted_inner(spans, None)
     }
 
-    /// Open-time WAL replay variant of [`Self::ingest_batch_counted`], skipping earlier
-    /// equal-version live parts that precede the row already saved in a view's seen record.
-    pub(crate) fn ingest_batch_counted_replay(&self, spans: &[Span]) -> Result<usize> {
-        self.ingest_batch_counted_inner(spans, true)
+    /// Like [`Self::ingest_batch_counted`], advancing each fed view's `fed_lsn` to `fed_through`
+    /// when appropriate (a global view receives `fed_through` here only if the batch has no
+    /// tenant-tagged rows; otherwise [`Self::ingest_batch_global_through`] sets it after feeding
+    /// those rows).
+    pub(crate) fn ingest_batch_counted_through(
+        &self,
+        spans: &[Span],
+        fed_through: Option<u64>,
+    ) -> Result<usize> {
+        self.ingest_batch_counted_inner(spans, fed_through)
     }
 
-    fn ingest_batch_counted_inner(&self, spans: &[Span], replay: bool) -> Result<usize> {
+    fn ingest_batch_counted_inner(
+        &self,
+        spans: &[Span],
+        fed_through: Option<u64>,
+    ) -> Result<usize> {
         if spans.is_empty() {
             return Ok(0);
         }
         let mut by_tenant_spans: HashMap<String, Vec<&Span>> = HashMap::new();
+        let mut has_tagged = false;
         for sp in spans {
+            let tenant = sp.routing_tenant();
+            if !tenant.is_empty() {
+                has_tagged = true;
+            }
             by_tenant_spans
-                .entry(sp.routing_tenant().into_owned())
+                .entry(tenant.into_owned())
                 .or_default()
                 .push(sp);
         }
@@ -4213,11 +4174,17 @@ impl IncrementalRollupEngine {
         let kr = self.record_key_ring();
         for (view, sp_list) in matched {
             applied += sp_list.len();
+            let view_fed_through = if view.def.tenant_id.is_empty() && has_tagged {
+                None
+            } else {
+                fed_through
+            };
             self.note_spill_request(view.ingest_slice_with_budget(
                 &sp_list,
                 kr.as_ref(),
                 self.budget_mode(),
-                replay,
+                false,
+                view_fed_through,
             )?);
         }
         Ok(applied)
@@ -4230,15 +4197,24 @@ impl IncrementalRollupEngine {
     /// Note: if the caller also invokes [`Self::ingest_batch`] on the same spans, pass only spans
     /// with `!span.routing_tenant().is_empty()` here so unscoped spans are not counted twice.
     pub fn ingest_batch_global(&self, spans: &[Span]) -> Result<usize> {
-        self.ingest_batch_global_inner(spans, false)
+        self.ingest_batch_global_inner(spans, None)
     }
 
-    /// Open-time WAL replay variant of [`Self::ingest_batch_global`].
-    pub(crate) fn ingest_batch_global_replay(&self, spans: &[Span]) -> Result<usize> {
-        self.ingest_batch_global_inner(spans, true)
+    /// Like [`Self::ingest_batch_global`], advancing each fed global view's `fed_lsn` to
+    /// `fed_through`.
+    pub(crate) fn ingest_batch_global_through(
+        &self,
+        spans: &[Span],
+        fed_through: Option<u64>,
+    ) -> Result<usize> {
+        self.ingest_batch_global_inner(spans, fed_through)
     }
 
-    fn ingest_batch_global_inner(&self, spans: &[Span], replay: bool) -> Result<usize> {
+    fn ingest_batch_global_inner(
+        &self,
+        spans: &[Span],
+        fed_through: Option<u64>,
+    ) -> Result<usize> {
         if spans.is_empty() {
             return Ok(0);
         }
@@ -4259,10 +4235,152 @@ impl IncrementalRollupEngine {
                 &span_refs,
                 kr.as_ref(),
                 self.budget_mode(),
-                replay,
+                false,
+                fed_through,
             )?);
         }
         Ok(spans.len())
+    }
+
+    /// Reset any view whose loaded `fed_lsn` exceeds `wal_end_lsn` back to `0` (for example
+    /// when a WAL lost its tail before open) and return the highest reset `fed_lsn` (`0` if none).
+    pub(crate) fn reset_fed_lsn_above(&self, wal_end_lsn: u64) -> Result<u64> {
+        let views: Vec<Arc<CompiledRollupView>> = {
+            let reg = self
+                .registry
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            reg.views.values().cloned().collect()
+        };
+        let mut max_stale = 0u64;
+        for view in views {
+            let mut st = view
+                .state
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if st.fed_lsn > wal_end_lsn {
+                max_stale = max_stale.max(st.fed_lsn);
+                st.fed_lsn = 0;
+            }
+        }
+        Ok(max_stale)
+    }
+
+    /// Advance every registered view's `fed_lsn` to at least `lsn` (unless live rows arrived
+    /// while that view was filling).
+    pub(crate) fn advance_all_fed_lsn(&self, lsn: u64) -> Result<()> {
+        let views: Vec<Arc<CompiledRollupView>> = {
+            let reg = self
+                .registry
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            reg.views.values().cloned().collect()
+        };
+        for view in views {
+            let mut st = view
+                .state
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !st.live_during_fill {
+                st.fed_lsn = st.fed_lsn.max(lsn);
+            }
+        }
+        Ok(())
+    }
+
+    /// Open-time WAL replay: feed each registered view only the rows whose LSN exceeds that
+    /// view's own `fed_lsn`. Global views receive untagged rows first, then tenant-tagged rows.
+    pub(crate) fn replay_wal_spans(
+        &self,
+        spans: &[(u64, Span)],
+        has_global_views: bool,
+    ) -> Result<usize> {
+        if spans.is_empty() {
+            return Ok(0);
+        }
+        let (tenant_views, global_views): (Vec<Arc<CompiledRollupView>>, Vec<Arc<CompiledRollupView>>) = {
+            let reg = self
+                .registry
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut tenant_views = Vec::new();
+            let mut global_views = Vec::new();
+            for (tenant, list) in &reg.by_tenant {
+                if tenant.is_empty() {
+                    global_views.extend(list.iter().cloned());
+                } else {
+                    tenant_views.extend(list.iter().cloned());
+                }
+            }
+            (tenant_views, global_views)
+        };
+        let kr = self.record_key_ring();
+        let budget_mode = self.budget_mode();
+        let mut applied = 0usize;
+        for view in &tenant_views {
+            let view_fed_lsn = view
+                .state
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .fed_lsn;
+            let sp_list: Vec<&Span> = spans
+                .iter()
+                .filter(|(lsn, sp)| {
+                    *lsn > view_fed_lsn && sp.routing_tenant() == view.def.tenant_id
+                })
+                .map(|(_, sp)| sp)
+                .collect();
+            if !sp_list.is_empty() {
+                applied += sp_list.len();
+                self.note_spill_request(view.ingest_slice_with_budget(
+                    &sp_list,
+                    kr.as_ref(),
+                    budget_mode,
+                    false,
+                    None,
+                )?);
+            }
+        }
+        for view in &global_views {
+            let view_fed_lsn = view
+                .state
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .fed_lsn;
+            let untagged: Vec<&Span> = spans
+                .iter()
+                .filter(|(lsn, sp)| *lsn > view_fed_lsn && sp.routing_tenant().is_empty())
+                .map(|(_, sp)| sp)
+                .collect();
+            if !untagged.is_empty() {
+                applied += untagged.len();
+                self.note_spill_request(view.ingest_slice_with_budget(
+                    &untagged,
+                    kr.as_ref(),
+                    budget_mode,
+                    false,
+                    None,
+                )?);
+            }
+            if has_global_views {
+                let tagged: Vec<&Span> = spans
+                    .iter()
+                    .filter(|(lsn, sp)| *lsn > view_fed_lsn && !sp.routing_tenant().is_empty())
+                    .map(|(_, sp)| sp)
+                    .collect();
+                if !tagged.is_empty() {
+                    applied += tagged.len();
+                    self.note_spill_request(view.ingest_slice_with_budget(
+                        &tagged,
+                        kr.as_ref(),
+                        budget_mode,
+                        false,
+                        None,
+                    )?);
+                }
+            }
+        }
+        Ok(applied)
     }
 
     fn resolve_view_for_tenant(
@@ -4619,11 +4737,11 @@ impl IncrementalRollupEngine {
 
     /// Return indices in `spans` for which every matching rollup view already holds a live
     /// `RollupSeenRecord` at the exact same `span.lww_version()`.
-    pub(crate) fn spans_with_live_seen_in_all_rollups(&self, spans: &[Span]) -> HashSet<usize> {
+    pub(crate) fn spans_with_live_seen_in_all_rollups(&self, spans: &[(u64, Span)]) -> HashSet<usize> {
         let mut eligible: HashSet<usize> = spans
             .iter()
             .enumerate()
-            .filter_map(|(i, sp)| (is_trackable(sp) && !sp.is_lww_deleted()).then_some(i))
+            .filter_map(|(i, (_, sp))| (is_trackable(sp) && !sp.is_lww_deleted()).then_some(i))
             .collect();
         if eligible.is_empty() {
             return eligible;
@@ -4639,7 +4757,7 @@ impl IncrementalRollupEngine {
         }
         let raw_keys: Vec<Option<Vec<u8>>> = spans
             .iter()
-            .map(|sp| is_trackable(sp).then(|| encode_rollup_lww_key(sp)))
+            .map(|(_, sp)| is_trackable(sp).then(|| encode_rollup_lww_key(sp)))
             .collect();
         for view in &views {
             let Ok(st) = view.state.read() else {
@@ -4647,7 +4765,7 @@ impl IncrementalRollupEngine {
             };
             let bucket_ns = view.def.time_bucket_ns;
             eligible.retain(|&idx| {
-                let sp = &spans[idx];
+                let sp = &spans[idx].1;
                 if !view.def.tenant_id.is_empty() && sp.routing_tenant() != view.def.tenant_id {
                     return true;
                 }
@@ -4720,7 +4838,7 @@ impl IncrementalRollupEngine {
 
     /// [`Self::save_snapshot`] with the payload cap and the inline record budget as
     /// parameters.
-    fn save_snapshot_with_caps(
+    pub(crate) fn save_snapshot_with_caps(
         &self,
         path: &Path,
         keyring: Option<&KeyRing>,
@@ -4858,6 +4976,8 @@ impl IncrementalRollupEngine {
         let mut pages_section = Vec::new();
         let mut listed_pages: HashSet<PathBuf> = HashSet::new();
         let mut any_paged = false;
+        let mut pos_section = Vec::with_capacity(reg.views.len().saturating_mul(8));
+        let mut any_fed_lsn = false;
 
         for view in reg.views.values() {
             let def_bytes = view.def.to_json().to_canonical_string().into_bytes();
@@ -4997,6 +5117,7 @@ impl IncrementalRollupEngine {
             }
             let retained_from = st.retained_from_bucket_ns;
             let records_id = st.records_id;
+            let fed_lsn = st.fed_lsn;
             drop(st);
 
             // Write the run without the view lock; ingest keeps going and reads the frozen
@@ -5156,6 +5277,11 @@ impl IncrementalRollupEngine {
             for seq in run_seqs {
                 trailer.extend_from_slice(&seq.to_le_bytes());
             }
+
+            if fed_lsn > 0 {
+                any_fed_lsn = true;
+            }
+            pos_section.extend_from_slice(&fed_lsn.to_le_bytes());
         }
 
         raw.extend_from_slice(b"RLWW02");
@@ -5167,6 +5293,12 @@ impl IncrementalRollupEngine {
         if any_paged {
             raw.extend_from_slice(b"RAGP01");
             raw.extend_from_slice(&pages_section);
+        }
+        // Written only when at least one view holds a nonzero fed WAL LSN. Earlier releases stop
+        // reading before this section.
+        if any_fed_lsn {
+            raw.extend_from_slice(b"RPOS01");
+            raw.extend_from_slice(&pos_section);
         }
         Ok(SnapshotPass {
             raw,
@@ -5565,6 +5697,19 @@ impl IncrementalRollupEngine {
                         }
                         max_records_id = max_records_id.max(id);
                         load_view_aggregate_pages(compiled, &runs_dir, id, next_seq, seqs, keyring)?;
+                    }
+                }
+
+                // Optional `RPOS01` section: per-view WAL LSN up to which each view was fed.
+                if pos + 6 <= raw.len() && &raw[pos..pos + 6] == b"RPOS01" {
+                    pos += 6;
+                    for compiled in &loaded_views {
+                        let fed_lsn = read_u64_le(&raw, &mut pos)?;
+                        let mut st = compiled
+                            .state
+                            .write()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        st.fed_lsn = fed_lsn;
                     }
                 }
             }
@@ -6809,121 +6954,6 @@ mod record_store_tests {
         saver.join().unwrap().unwrap();
         assert_ne!(std::fs::read(dir.snapshot()).unwrap(), before);
     }
-    fn two_part_hll_view_def(name: &str) -> RollupViewDef {
-        RollupViewDef {
-            name: name.into(),
-            tenant_id: String::new(),
-            time_bucket_ns: 60 * SEC,
-            group_by_fields: Vec::new(),
-            where_filters: Vec::new(),
-            metrics: vec![RollupMetricSpec::count(), RollupMetricSpec::uniq_hll("user_id")],
-            max_groups_per_view: 100,
-            created_ns: 0,
-        }
-    }
-
-    fn two_part_hll_spans(span_hex: &str, user_id: &str) -> (Span, Span) {
-        let tid = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
-        let sid = SpanId::from_hex(span_hex).unwrap();
-        let start_ns = 1_760_000_000_000_000_000u64;
-        let part1 = Span {
-            trace_id: tid,
-            span_id: sid,
-            name: "chat".into(),
-            start_ns,
-            ..Span::default()
-        };
-        let part2 = Span {
-            trace_id: tid,
-            span_id: sid,
-            name: "chat".into(),
-            start_ns,
-            end_ns: start_ns + 2 * SEC,
-            user_id: user_id.into(),
-            ..Span::default()
-        };
-        (part1, part2)
-    }
-
-    #[test]
-    fn replay_two_part_span_hll_with_records_in_run_files_stays_readable() {
-        let dir = TempDir::new("replay_two_part_runs");
-        let eng = engine_with(two_part_hll_view_def("v"));
-        let (part1, part2) = two_part_hll_spans("00f067aa0ba902b7", "u1");
-        eng.ingest_batch(std::slice::from_ref(&part1)).unwrap();
-        eng.ingest_batch(std::slice::from_ref(&part2)).unwrap();
-        let qr = eng.query_rollup("v", "", None, &[]).unwrap();
-        assert_eq!(qr.rows.len(), 1);
-        assert_eq!(qr.rows[0].count("count"), Some(1));
-        assert_eq!(qr.rows[0].uniq("uniq_user_id"), Some(1));
-
-        // Force all per-span seen records into on-disk run files (inline budget = 0).
-        eng.save_snapshot_with_caps(&dir.snapshot(), None, MAX_SNAPSHOT_PAYLOAD_BYTES, 0)
-            .unwrap();
-        let runs_dir = rollup_record_runs_dir(&dir.snapshot());
-        assert_eq!(run_files(&runs_dir).len(), 1, "records moved to a run file");
-        assert_eq!(view(&eng, "v").state.read().unwrap().seen.hot_len(), 0);
-
-        let reloaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
-        assert_eq!(view(&reloaded, "v").state.read().unwrap().seen.hot_len(), 0);
-        assert!(view(&reloaded, "v").state.read().unwrap().seen.has_runs());
-
-        reloaded
-            .ingest_batch_counted_replay(&[part1, part2])
-            .unwrap();
-        let qr = reloaded.query_rollup("v", "", None, &[]).unwrap();
-        assert_eq!(qr.rows.len(), 1);
-        assert_eq!(qr.rows[0].count("count"), Some(1));
-        assert_eq!(qr.rows[0].uniq("uniq_user_id"), Some(1));
-
-        // Also cover the global replay path with a tenant-tagged two-part span in run files.
-        let (mut tagged1, mut tagged2) = two_part_hll_spans("00f067aa0ba902b8", "u2");
-        tagged1.attributes.insert(
-            "tenant_id".into(),
-            crate::codec::json::JsonValue::String("tenant_a".into()),
-        );
-        tagged2.attributes.insert(
-            "tenant_id".into(),
-            crate::codec::json::JsonValue::String("tenant_a".into()),
-        );
-        reloaded.ingest_batch_global(std::slice::from_ref(&tagged1)).unwrap();
-        reloaded.ingest_batch_global(std::slice::from_ref(&tagged2)).unwrap();
-        reloaded
-            .save_snapshot_with_caps(&dir.snapshot(), None, MAX_SNAPSHOT_PAYLOAD_BYTES, 0)
-            .unwrap();
-        let reloaded2 = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
-        reloaded2
-            .ingest_batch_global_replay(&[tagged1, tagged2])
-            .unwrap();
-        let qr2 = reloaded2.query_rollup("v", "", None, &[]).unwrap();
-        assert_eq!(qr2.rows.len(), 1);
-        assert_eq!(qr2.rows[0].count("count"), Some(2));
-        assert_eq!(qr2.rows[0].uniq("uniq_user_id"), Some(2));
-    }
-
-    #[test]
-    fn replay_two_part_span_hll_under_legacy_eqver_guard_keeps_first_part() {
-        let dir = TempDir::new("replay_two_part_legacy");
-        let _guard = crate::cluster::apply_level::LegacyEqverViewReplayGuard::enter(true);
-        let eng = engine_with(two_part_hll_view_def("v"));
-        let (part1, part2) = two_part_hll_spans("00f067aa0ba902b7", "u1");
-        eng.ingest_batch(std::slice::from_ref(&part1)).unwrap();
-        eng.ingest_batch(std::slice::from_ref(&part2)).unwrap();
-        let qr = eng.query_rollup("v", "", None, &[]).unwrap();
-        assert_eq!(qr.rows.len(), 1);
-        assert_eq!(qr.rows[0].count("count"), Some(1));
-        assert_eq!(qr.rows[0].uniq("uniq_user_id"), Some(0));
-
-        eng.save_snapshot(&dir.snapshot(), None).unwrap();
-        let reloaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
-        reloaded
-            .ingest_batch_counted_replay(&[part1, part2])
-            .unwrap();
-        let qr = reloaded.query_rollup("v", "", None, &[]).unwrap();
-        assert_eq!(qr.rows.len(), 1);
-        assert_eq!(qr.rows[0].count("count"), Some(1));
-        assert_eq!(qr.rows[0].uniq("uniq_user_id"), Some(0));
-    }
 }
 
 /// The filling and rebuild states of a view: reads refused while set, kept across a save,
@@ -7636,6 +7666,160 @@ mod aggregate_page_tests {
             loaded.query_rollup("rv_hll", "", None, &[]).is_err(),
             "changed user_id on pre-upgrade HLL span must invalidate stale rollup"
         );
+    }
+
+    /// Frozen copy of the v1.13.2 snapshot decoder through `RLWW02`, `RLWW03`, and optional
+    /// `RAGP01`. Returns `(raw_payload, stop_offset, view_count, saw_ragp01)`.
+    fn frozen_v1132_parse_through_ragp01(path: &Path) -> Result<(Vec<u8>, usize, usize, bool)> {
+        let raw = load_sealed_envelope(
+            path,
+            INCREMENTAL_MV_MAGIC,
+            INCREMENTAL_MV_AAD,
+            None,
+            MAX_STREAMING_STATE_FILE_BYTES,
+        )?;
+        let mut pos = 0usize;
+        let view_count = read_u32_le(&raw, &mut pos)? as usize;
+        for _ in 0..view_count {
+            let _def_bytes = read_len_bytes(&raw, &mut pos)?;
+            let _ingested_spans = read_u64_le(&raw, &mut pos)?;
+            let _overflow = read_u64_le(&raw, &mut pos)?;
+            let bucket_count = read_u32_le(&raw, &mut pos)? as usize;
+            for _ in 0..bucket_count {
+                let _bucket_ts = read_u64_le(&raw, &mut pos)?;
+                let entry_count = read_u32_le(&raw, &mut pos)? as usize;
+                for _ in 0..entry_count {
+                    let dim_count = read_u32_le(&raw, &mut pos)? as usize;
+                    for _ in 0..dim_count {
+                        let _d = read_len_bytes(&raw, &mut pos)?;
+                    }
+                    let met_count = read_u32_le(&raw, &mut pos)? as usize;
+                    for _ in 0..met_count {
+                        let _m = MetricState::decode_bin(&raw, &mut pos)?;
+                    }
+                }
+            }
+        }
+        // `RLWW02` tail
+        assert!(
+            pos + 6 <= raw.len() && &raw[pos..pos + 6] == b"RLWW02",
+            "expected RLWW02 tail at offset {pos}"
+        );
+        pos += 6;
+        for _ in 0..view_count {
+            let _stale = read_u8(&raw, &mut pos)?;
+            if read_u8(&raw, &mut pos)? != 0 {
+                let _rf = read_u64_le(&raw, &mut pos)?;
+            }
+            let rec_count = read_u32_le(&raw, &mut pos)? as usize;
+            for _ in 0..rec_count {
+                let _key = read_len_bytes(&raw, &mut pos)?;
+                let _ver = read_u64_le(&raw, &mut pos)?;
+                let _del = read_u8(&raw, &mut pos)?;
+                let _bstart = read_u64_le(&raw, &mut pos)?;
+                let _gkey = read_len_bytes(&raw, &mut pos)?;
+                let c_len = read_u32_le(&raw, &mut pos)? as usize;
+                for _ in 0..c_len {
+                    if read_u8(&raw, &mut pos)? != 0 {
+                        let _v = read_f64_le(&raw, &mut pos)?;
+                    }
+                }
+            }
+        }
+        // v1.13.2 `RLWW03` trailer
+        let mut saw_ragp01 = false;
+        if pos + 6 <= raw.len() && &raw[pos..pos + 6] == b"RLWW03" {
+            pos += 6;
+            for _ in 0..view_count {
+                let _flags = read_u8(&raw, &mut pos)?;
+                if read_u8(&raw, &mut pos)? != 0 {
+                    let _records_id = read_u64_le(&raw, &mut pos)?;
+                }
+                let _next_seq = read_u64_le(&raw, &mut pos)?;
+                let run_count = read_u32_le(&raw, &mut pos)? as usize;
+                for _ in 0..run_count {
+                    let _seq = read_u64_le(&raw, &mut pos)?;
+                }
+            }
+            // v1.13.2 optional `RAGP01` section
+            if pos + 6 <= raw.len() && &raw[pos..pos + 6] == b"RAGP01" {
+                saw_ragp01 = true;
+                pos += 6;
+                for _ in 0..view_count {
+                    if read_u8(&raw, &mut pos)? == 0 {
+                        continue;
+                    }
+                    let _id = read_u64_le(&raw, &mut pos)?;
+                    let _next_seq = read_u64_le(&raw, &mut pos)?;
+                    let page_count = read_u32_le(&raw, &mut pos)? as usize;
+                    for _ in 0..page_count {
+                        let _seq = read_u64_le(&raw, &mut pos)?;
+                    }
+                }
+            }
+        }
+        Ok((raw, pos, view_count, saw_ragp01))
+    }
+
+    #[test]
+    fn frozen_v1132_rlww03_and_ragp01_reader_stops_at_rpos01_with_and_without_pages() {
+        // 1. Without aggregate pages (`RAGP01` absent): v1.13.2 stops right at `RPOS01`.
+        {
+            let dir = TempDir::new("rpos_no_pages");
+            let eng = engine();
+            eng.ingest_batch_counted_through(&[span(OTHER, 0, "s", 5.0, 1)], Some(42))
+                .unwrap();
+            eng.save_snapshot(&dir.snapshot(), None).unwrap();
+            let (raw, stop, view_count, saw_ragp01) =
+                frozen_v1132_parse_through_ragp01(&dir.snapshot()).unwrap();
+            assert!(!saw_ragp01, "small snapshot should not write RAGP01");
+            assert_eq!(view_count, 2);
+            assert!(
+                stop + 6 <= raw.len() && &raw[stop..stop + 6] == b"RPOS01",
+                "v1.13.2 reader must stop right at RPOS01"
+            );
+            assert_eq!(raw.len(), stop + 6 + view_count * 8);
+            let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+            assert_eq!(view(&loaded, "big").state.read().unwrap().fed_lsn, 42);
+            assert_eq!(view(&loaded, "small").state.read().unwrap().fed_lsn, 42);
+        }
+
+        // 2. With aggregate pages (`RAGP01` present): v1.13.2 stops after `RAGP01` right at `RPOS01`.
+        {
+            let dir = TempDir::new("rpos_with_pages");
+            let eng = engine();
+            eng.ingest_batch_counted_through(&big_spans(), Some(99))
+                .unwrap();
+            eng.ingest_batch_counted_through(&[span(OTHER, 0, "s", 5.0, 1)], Some(100))
+                .unwrap();
+            save(&eng, &dir);
+            let (raw, stop, view_count, saw_ragp01) =
+                frozen_v1132_parse_through_ragp01(&dir.snapshot()).unwrap();
+            assert!(saw_ragp01, "paged snapshot must write RAGP01");
+            assert_eq!(view_count, 2);
+            assert!(
+                stop + 6 <= raw.len() && &raw[stop..stop + 6] == b"RPOS01",
+                "v1.13.2 reader must stop after RAGP01 right at RPOS01"
+            );
+            assert_eq!(raw.len(), stop + 6 + view_count * 8);
+            let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+            assert_eq!(count_and_sum(&loaded, "big"), (BIG, BIG as f64));
+            assert_eq!(count_and_sum(&loaded, "small"), (1, 5.0));
+            assert_eq!(view(&loaded, "big").state.read().unwrap().fed_lsn, 100);
+            assert_eq!(view(&loaded, "small").state.read().unwrap().fed_lsn, 100);
+        }
+
+        // 3. When every view has `fed_lsn == 0`, `RPOS01` is omitted completely.
+        {
+            let dir = TempDir::new("rpos_omitted_zero");
+            let eng = engine();
+            eng.ingest_batch(&[span(OTHER, 0, "s", 5.0, 1)]).unwrap();
+            eng.save_snapshot(&dir.snapshot(), None).unwrap();
+            let (raw, stop, _, saw_ragp01) =
+                frozen_v1132_parse_through_ragp01(&dir.snapshot()).unwrap();
+            assert!(!saw_ragp01);
+            assert_eq!(stop, raw.len(), "RPOS01 must be omitted when all fed_lsn are 0");
+        }
     }
 }
 
