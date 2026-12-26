@@ -4023,6 +4023,10 @@ fn run_migration_rollback_refused_rights_and_keys_scenario(server_count: usize) 
         matches!(err1, DbError::PermissionDenied(_)),
         "statement 1: expected PermissionDenied, got {err1:?}"
     );
+    assert!(
+        err1.to_string().contains("migration 'v1' inverse statement 1/1"),
+        "statement 1: expected migration version/statement context, got {err1}"
+    );
     assert_eq!(
         max_commit_index(&nodes),
         commit_before_plain,
@@ -4046,6 +4050,10 @@ fn run_migration_rollback_refused_rights_and_keys_scenario(server_count: usize) 
     assert!(
         matches!(err3, DbError::PermissionDenied(_)),
         "statement 3: expected PermissionDenied, got {err3:?}"
+    );
+    assert!(
+        err3.to_string().contains("migration 'v1' inverse statement 1/1 (DROP ROLE r) failed:"),
+        "statement 3: expected migration version/statement context, got {err3}"
     );
     assert_eq!(
         max_commit_index(&nodes),
@@ -4145,8 +4153,9 @@ fn run_migration_rollback_refused_rights_and_keys_scenario(server_count: usize) 
         "statement 2: expected PermissionDenied, got {err2:?}"
     );
     assert!(
-        err2.to_string().contains("requires encryption key 'k'"),
-        "statement 2: expected missing key 'k' message, got {err2}"
+        err2.to_string().contains("migration 'v1' inverse statement 1/1")
+            && err2.to_string().contains("requires encryption key 'k'"),
+        "statement 2: expected wrapped missing key 'k' message, got {err2}"
     );
     assert_eq!(
         max_commit_index(&nodes_k),

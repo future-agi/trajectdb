@@ -5857,22 +5857,186 @@ fn check_rollback_encrypted_columns_keys<'a>(
     Ok(())
 }
 
+/// Tracks catalog object names created, dropped, or renamed while walking a migration
+/// rollback's inverse statement list on the shard leader.
+#[derive(Default)]
+struct RollbackCatalogState {
+    created_custom_exact: HashSet<String>,
+    created_custom_default_exact: HashSet<String>,
+    created_custom_by_lower: HashMap<String, String>,
+    cleared_custom_lower: HashSet<String>,
+    created_rel_tables: HashSet<String>,
+    cleared_rel_tables: HashSet<String>,
+    created_views: HashSet<String>,
+    cleared_views: HashSet<String>,
+    touched_names: HashSet<String>,
+}
+
+impl RollbackCatalogState {
+    fn record_create_custom(&mut self, database: Option<&str>, name: &str) {
+        let db_name = database.unwrap_or("default");
+        let low = name.to_ascii_lowercase();
+        self.touched_names.insert(low.clone());
+        self.cleared_custom_lower.remove(&low);
+        self.created_custom_exact.insert(name.to_string());
+        if db_name.eq_ignore_ascii_case("default") {
+            self.created_custom_default_exact.insert(name.to_string());
+        }
+        self.created_custom_by_lower.insert(low, db_name.to_string());
+    }
+
+    fn record_create_rel(&mut self, name: &str) {
+        if name.eq_ignore_ascii_case("traces") {
+            self.record_create_custom(None, name);
+            return;
+        }
+        let low = name.to_ascii_lowercase();
+        self.touched_names.insert(low.clone());
+        self.cleared_rel_tables.remove(&low);
+        self.created_rel_tables.insert(low);
+    }
+
+    fn record_create_view(&mut self, name: &str) {
+        let low = name.to_ascii_lowercase();
+        self.touched_names.insert(low.clone());
+        self.cleared_views.remove(&low);
+        self.created_views.insert(low);
+    }
+
+    fn record_create_dictionary(&mut self, name: &str) {
+        self.touched_names.insert(name.to_ascii_lowercase());
+    }
+
+    fn record_drop_table(
+        &mut self,
+        db: &TrajectDb,
+        database: Option<&str>,
+        name: &str,
+    ) -> Result<()> {
+        let drop_db = database.unwrap_or("default");
+        let low = name.to_ascii_lowercase();
+        self.touched_names.insert(low.clone());
+        if drop_db.eq_ignore_ascii_case("default") {
+            self.cleared_rel_tables.insert(low.clone());
+            self.created_rel_tables.remove(&low);
+        }
+        let created_matches = self
+            .created_custom_by_lower
+            .get(&low)
+            .is_some_and(|d| d.eq_ignore_ascii_case(drop_db));
+        let existing_matches = !self.cleared_custom_lower.contains(&low)
+            && db.custom_tables().table_exists_in_database(name, drop_db)?;
+        if created_matches || existing_matches {
+            self.cleared_custom_lower.insert(low.clone());
+            self.created_custom_by_lower.remove(&low);
+            self.created_custom_exact
+                .retain(|n| !n.eq_ignore_ascii_case(name));
+            self.created_custom_default_exact
+                .retain(|n| !n.eq_ignore_ascii_case(name));
+        }
+        Ok(())
+    }
+
+    fn record_drop_view(&mut self, name: &str) {
+        let low = name.to_ascii_lowercase();
+        self.touched_names.insert(low.clone());
+        self.cleared_views.insert(low.clone());
+        self.created_views.remove(&low);
+    }
+
+    fn record_drop_dictionary(&mut self, name: &str) {
+        self.touched_names.insert(name.to_ascii_lowercase());
+    }
+
+    fn record_drop_database(&mut self, db: &TrajectDb, name: &str) -> Result<()> {
+        if name.eq_ignore_ascii_case("default") || name.eq_ignore_ascii_case("system") {
+            return Ok(());
+        }
+        let mut dropped_lows: Vec<String> = self
+            .created_custom_by_lower
+            .iter()
+            .filter(|(_, d)| d.eq_ignore_ascii_case(name))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for schema in db.custom_tables().list_tables()? {
+            if schema.database.eq_ignore_ascii_case(name) {
+                dropped_lows.push(schema.name.to_ascii_lowercase());
+            }
+        }
+        for low in dropped_lows {
+            self.touched_names.insert(low.clone());
+            self.cleared_custom_lower.insert(low.clone());
+            self.created_custom_by_lower.remove(&low);
+            self.created_custom_exact
+                .retain(|n| !n.eq_ignore_ascii_case(&low));
+            self.created_custom_default_exact
+                .retain(|n| !n.eq_ignore_ascii_case(&low));
+        }
+        Ok(())
+    }
+
+    fn record_rename_table(
+        &mut self,
+        db: &TrajectDb,
+        old_database: Option<&str>,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        let old_db = old_database.unwrap_or("default");
+        let old_low = old_name.to_ascii_lowercase();
+        let new_low = new_name.to_ascii_lowercase();
+        self.touched_names.insert(old_low.clone());
+        self.touched_names.insert(new_low.clone());
+        if old_name == new_name {
+            return Ok(());
+        }
+        let old_created_db = self.created_custom_by_lower.get(&old_low).cloned();
+        let old_is_custom = old_created_db
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(old_db))
+            || (!self.cleared_custom_lower.contains(&old_low)
+                && db.custom_tables().table_exists_in_database(old_name, old_db)?);
+        if old_is_custom {
+            self.created_custom_by_lower.remove(&old_low);
+            self.created_custom_exact
+                .retain(|n| !n.eq_ignore_ascii_case(old_name));
+            self.created_custom_default_exact
+                .retain(|n| !n.eq_ignore_ascii_case(old_name));
+            self.cleared_custom_lower.insert(old_low.clone());
+            if old_low != new_low {
+                self.cleared_custom_lower.remove(&new_low);
+            }
+            self.created_custom_exact.insert(new_name.to_string());
+            if old_db.eq_ignore_ascii_case("default") {
+                self.created_custom_default_exact
+                    .insert(new_name.to_string());
+            }
+            self.created_custom_by_lower
+                .insert(new_low, old_db.to_string());
+        }
+        Ok(())
+    }
+}
+
 /// Return `(skip_all_keys, skip_named_keys)` for a `CREATE TABLE [IF NOT EXISTS]` in a
 /// migration rollback.
 ///
 /// - Built-in reserved names (other than physical `traces`) reject `ENCRYPTED` with a
 ///   deterministic `InvalidArgument` before any key check.
-/// - `CREATE TABLE IF NOT EXISTS` answers OK without keys when an existing relational table
-///   or view/MV takes the name in `default` at or above `LEVEL_CUSTOM_TABLE_COLLISION_GUARD`,
-///   or when an earlier statement in the rollback list is a table/view `CREATE` or `RENAME`.
-/// - When an existing custom table already holds the exact name, apply still checks the master
-///   key first, then returns before named-key validation.
+/// - For `CREATE TABLE IF NOT EXISTS`:
+///   - Master-key validation is skipped only at or above `LEVEL_CUSTOM_TABLE_COLLISION_GUARD` in
+///     `default` when a relational table or view/MV with this exact name exists and was not
+///     dropped, or an earlier statement in the rollback list created one with this name. An
+///     existing custom table never skips the master-key check because apply checks the master key
+///     first.
+///   - Named-key validation is skipped also when a custom table with this exact name exists and
+///     was not dropped or renamed away, or an earlier statement created or renamed to it.
 fn rollback_create_table_key_skip(
     db: &TrajectDb,
     database: Option<&str>,
     name: &str,
     if_not_exists: bool,
-    saw_create_or_rename: bool,
+    state: &RollbackCatalogState,
 ) -> Result<(bool, bool)> {
     let is_physical_traces = name.eq_ignore_ascii_case("traces");
     if crate::storage::custom_tables::is_reserved_table_name(name) && !is_physical_traces {
@@ -5881,60 +6045,107 @@ fn rollback_create_table_key_skip(
     if !if_not_exists {
         return Ok((false, false));
     }
-    if saw_create_or_rename {
-        return Ok((true, true));
-    }
     let db_name = database.unwrap_or("default");
+    let low = name.to_ascii_lowercase();
+    let has_live_custom_exact = state.created_custom_exact.contains(name)
+        || (!state.cleared_custom_lower.contains(&low)
+            && db.custom_tables().has_table_exact(name)?);
     if db_name.eq_ignore_ascii_case("default")
         && crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
         )
     {
-        let table_lower = name.to_ascii_lowercase();
-        let (has_rel_table, has_stored_view) = {
+        let (db_has_rel, db_has_stored_view) = {
             let guard = db
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             (
-                guard.eval_lsm.user_table_exists(&table_lower)?,
-                guard.eval_lsm.get_materialized_view(&table_lower)?.is_some(),
+                guard.eval_lsm.user_table_exists(&low)?,
+                guard.eval_lsm.get_materialized_view(&low)?.is_some(),
             )
         };
-        if has_rel_table || has_default_view_collision(db, name, has_stored_view)? {
+        let has_rel = state.created_rel_tables.contains(&low)
+            || (!state.cleared_rel_tables.contains(&low) && db_has_rel);
+        if has_rel {
+            return Ok((true, true));
+        }
+        let has_live_custom_default = state.created_custom_default_exact.contains(name)
+            || (!state.cleared_custom_lower.contains(&low)
+                && db
+                    .custom_tables()
+                    .table_exists_in_database_exact(name, "default")?);
+        let has_view = !has_live_custom_default
+            && (state.created_views.contains(&low)
+                || (!state.cleared_views.contains(&low)
+                    && (db_has_stored_view || db.mv_catalog().has_mv_by_name(name)?)));
+        if has_view {
             return Ok((true, true));
         }
     }
-    if db.custom_tables().has_table_exact(name)? {
+    if has_live_custom_exact {
         return Ok((false, true));
     }
     Ok((false, false))
 }
 
-/// Leader-side pre-check of statement privileges and column encryption keys for
-/// `POST /api/v1/admin/migrations/rollback`.
+fn wrap_rollback_stmt_error(
+    version: &str,
+    idx: usize,
+    total: usize,
+    sql: &str,
+    err: DbError,
+) -> DbError {
+    let wrap = |msg: String| {
+        format!(
+            "migration '{version}' inverse statement {}/{total} ({sql}) failed: {msg}",
+            idx + 1
+        )
+    };
+    match err {
+        DbError::PermissionDenied(m) => DbError::PermissionDenied(wrap(m)),
+        DbError::InvalidArgument(m) => DbError::InvalidArgument(wrap(m)),
+        DbError::QueryParse(m) => DbError::QueryParse(wrap(m)),
+        DbError::QueryExec(m) => DbError::QueryExec(wrap(m)),
+        DbError::NotFound(m) => DbError::NotFound(wrap(m)),
+        DbError::Conflict(m) => DbError::Conflict(wrap(m)),
+        DbError::ResourceExhausted(m) => DbError::ResourceExhausted(wrap(m)),
+        DbError::Storage(m) => DbError::Storage(wrap(m)),
+        other => other,
+    }
+}
+
+/// Leader-side pre-check of statement privileges, DDL ownership, alert/branch tenant scope, and
+/// column encryption keys for `POST /api/v1/admin/migrations/rollback`.
 ///
 /// Walks `stmts` in order inside `ApplyLevelScope::enter(apply_level)`, tracking inline
-/// `PREPARE` / `DEALLOCATE` statements and opening `EXPLAIN ANALYZE` / `EXECUTE` via
-/// [`resolve_pre_check_statement`]. Stops without error when an `EXECUTE` cannot be opened.
+/// `PREPARE` / `DEALLOCATE` statements and created/dropped/renamed object names, and opening
+/// `EXPLAIN ANALYZE` / `EXECUTE` via [`resolve_pre_check_statement`]. Stops without error when an
+/// `EXECUTE` cannot be opened.
 pub(crate) fn pre_check_migration_rollback_rights_and_keys(
     db: &TrajectDb,
+    version: &str,
+    sqls: &[String],
     stmts: &[Statement],
     active_role: Option<&str>,
     apply_level: u32,
 ) -> Result<()> {
     let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
     let mut pending_prepared: HashMap<String, Option<String>> = HashMap::new();
-    let mut saw_create_or_rename = false;
-    for stmt in stmts {
+    let mut state = RollbackCatalogState::default();
+    for (idx, stmt) in stmts.iter().enumerate() {
+        let wrap = |err: DbError| {
+            let sql = sqls.get(idx).map(String::as_str).unwrap_or("");
+            wrap_rollback_stmt_error(version, idx, stmts.len(), sql, err)
+        };
         match stmt {
             Statement::PrepareStmt { name, sql_template } => {
-                enforce_statement_privileges(db, stmt, active_role)?;
+                enforce_statement_privileges(db, stmt, active_role).map_err(wrap)?;
                 pending_prepared.insert(name.to_ascii_lowercase(), Some(sql_template.clone()));
                 continue;
             }
             Statement::DeallocatePrepared { name } => {
-                enforce_statement_privileges(db, stmt, active_role)?;
+                enforce_statement_privileges(db, stmt, active_role).map_err(wrap)?;
                 pending_prepared.insert(name.to_ascii_lowercase(), None);
                 continue;
             }
@@ -5945,7 +6156,23 @@ pub(crate) fn pre_check_migration_rollback_rights_and_keys(
         else {
             break;
         };
-        enforce_statement_privileges(db, &resolved, active_role)?;
+        enforce_statement_privileges(db, &resolved, active_role).map_err(wrap)?;
+        let create_ddl_name = match &resolved {
+            Statement::CreateCustomTable { name, .. }
+            | Statement::CreateTable { name, .. }
+            | Statement::CreateView { name, .. }
+            | Statement::CreateMaterializedView { name, .. }
+            | Statement::CreateClickHouseMv { name, .. }
+            | Statement::CreateDictionary { name, .. } => Some(name.as_str()),
+            _ => None,
+        };
+        if let Some(ddl_name) = create_ddl_name
+            && !state.touched_names.contains(&ddl_name.to_ascii_lowercase())
+            && let Err(err @ DbError::PermissionDenied(_)) =
+                pre_check_ddl_authorization_at_level(db, &resolved, active_role, apply_level, None)
+        {
+            return Err(wrap(err));
+        }
         match &resolved {
             Statement::PrepareStmt { name, sql_template } => {
                 pending_prepared.insert(name.to_ascii_lowercase(), Some(sql_template.clone()));
@@ -5955,6 +6182,53 @@ pub(crate) fn pre_check_migration_rollback_rights_and_keys(
                 pending_prepared.insert(name.to_ascii_lowercase(), None);
                 continue;
             }
+            Statement::CreateContinuousAlert { tenant, .. } => {
+                if tenant.as_deref() == Some(crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE) {
+                    if !resolve_role_is_superuser(db, active_role).map_err(wrap)? {
+                        return Err(wrap(DbError::PermissionDenied(
+                            "wildcard tenant '*' continuous alert requires SUPERUSER privileges"
+                                .into(),
+                        )));
+                    }
+                } else if let Err(err @ DbError::PermissionDenied(_)) =
+                    resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)
+                {
+                    return Err(wrap(err));
+                }
+            }
+            Statement::DropContinuousAlert { tenant, .. } => {
+                if tenant.as_deref() == Some(crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE) {
+                    if !resolve_role_is_superuser(db, active_role).map_err(wrap)? {
+                        return Err(wrap(DbError::PermissionDenied(
+                            "dropping wildcard tenant '*' continuous alert requires SUPERUSER privileges"
+                                .into(),
+                        )));
+                    }
+                } else if let Err(err @ DbError::PermissionDenied(_)) =
+                    resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)
+                {
+                    return Err(wrap(err));
+                }
+            }
+            Statement::ShowContinuousAlerts { tenant }
+            | Statement::ShowAlertHistory { tenant, .. } => {
+                if let Err(err @ DbError::PermissionDenied(_)) =
+                    resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)
+                {
+                    return Err(wrap(err));
+                }
+            }
+            Statement::CreateBranch { tenant, .. }
+            | Statement::ShowBranches { tenant }
+            | Statement::DiffBranch { tenant, .. }
+            | Statement::MergeBranch { tenant, .. }
+            | Statement::DropBranch { tenant, .. } => {
+                if let Err(err @ DbError::PermissionDenied(_)) =
+                    resolve_branch_tenant_scope_full(db, tenant.as_deref(), active_role)
+                {
+                    return Err(wrap(err));
+                }
+            }
             Statement::CreateCustomTable {
                 database,
                 name,
@@ -5962,44 +6236,79 @@ pub(crate) fn pre_check_migration_rollback_rights_and_keys(
                 columns,
                 ..
             } => {
-                if columns.iter().any(|c| c.encryption.is_some()) {
-                    let (skip_all, skip_named) = rollback_create_table_key_skip(
-                        db,
-                        database.as_deref(),
-                        name,
-                        *if_not_exists,
-                        saw_create_or_rename,
-                    )?;
-                    if !skip_all {
-                        check_rollback_encrypted_columns_keys(
-                            db,
-                            columns.iter(),
-                            "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts",
-                            skip_named,
-                        )?;
-                    }
-                }
-                saw_create_or_rename = true;
-            }
-            Statement::AlterTable { actions, .. } => {
-                check_rollback_encrypted_columns_keys(
+                let (skip_all, skip_named) = rollback_create_table_key_skip(
                     db,
-                    actions.iter().filter_map(|action| match action {
-                        AlterTableAction::AddColumn { column, .. } => Some(column),
-                        _ => None,
-                    }),
-                    "SQL ALTER TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts",
-                    false,
-                )?;
+                    database.as_deref(),
+                    name,
+                    *if_not_exists,
+                    &state,
+                )
+                .map_err(wrap)?;
+                if columns.iter().any(|c| c.encryption.is_some()) && !skip_all {
+                    check_rollback_encrypted_columns_keys(
+                        db,
+                        columns.iter(),
+                        "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts",
+                        skip_named,
+                    )
+                    .map_err(wrap)?;
+                }
+                if !skip_all {
+                    state.record_create_custom(database.as_deref(), name);
+                }
             }
-            Statement::CreateTable { .. }
-            | Statement::CreateView { .. }
-            | Statement::CreateMaterializedView { .. }
-            | Statement::CreateClickHouseMv { .. }
-            | Statement::CreateExternalTable { .. }
-            | Statement::CreateRollupView { .. }
-            | Statement::RenameTable { .. } => {
-                saw_create_or_rename = true;
+            Statement::AlterTable { table, actions, .. } => {
+                let low = table.to_ascii_lowercase();
+                let target_is_custom = state.created_custom_by_lower.contains_key(&low)
+                    || (!state.cleared_custom_lower.contains(&low)
+                        && resolve_custom_table_name(db, table).is_some());
+                if target_is_custom {
+                    check_rollback_encrypted_columns_keys(
+                        db,
+                        actions.iter().filter_map(|action| match action {
+                            AlterTableAction::AddColumn { column, .. } => Some(column),
+                            _ => None,
+                        }),
+                        "SQL ALTER TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts",
+                        false,
+                    )
+                    .map_err(wrap)?;
+                }
+            }
+            Statement::CreateTable { name, .. } => {
+                state.record_create_rel(name);
+            }
+            Statement::CreateView { name, .. }
+            | Statement::CreateMaterializedView { name, .. }
+            | Statement::CreateClickHouseMv { name, .. } => {
+                state.record_create_view(name);
+            }
+            Statement::CreateDictionary { name, .. } => {
+                state.record_create_dictionary(name);
+            }
+            Statement::DropTable { database, name, .. } => {
+                state
+                    .record_drop_table(db, database.as_deref(), name)
+                    .map_err(wrap)?;
+            }
+            Statement::DropMaterializedView { name, .. } => {
+                state.record_drop_view(name);
+            }
+            Statement::DropDictionary { name, .. } => {
+                state.record_drop_dictionary(name);
+            }
+            Statement::DropDatabase { name, .. } => {
+                state.record_drop_database(db, name).map_err(wrap)?;
+            }
+            Statement::RenameTable {
+                old_database,
+                old_name,
+                new_name,
+                ..
+            } => {
+                state
+                    .record_rename_table(db, old_database.as_deref(), old_name, new_name)
+                    .map_err(wrap)?;
             }
             _ => {}
         }
