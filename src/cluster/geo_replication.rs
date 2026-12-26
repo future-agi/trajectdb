@@ -5798,6 +5798,8 @@ impl WanReplicationStream {
     /// Hold committed local span changes (live versions and tombstones) for
     /// [`Self::flush_staged_local_spans`]. Never waits on the stream state, so the engine can
     /// call it while holding its write or flush gates; the staging order is the commit order.
+    /// Takes only rows the engine has just committed; callers should use
+    /// [`Self::enqueue_local_spans`].
     pub fn stage_local_spans(&self, spans: Vec<Span>) {
         if spans.is_empty() {
             return;
@@ -10154,6 +10156,8 @@ impl WanReplicationMesh {
     }
 
     /// Hold committed local span changes for [`Self::flush_staged_local_spans`].
+    /// Takes only rows the engine has just committed; callers should use
+    /// [`Self::enqueue_local_spans`].
     pub fn stage_local_spans(&self, spans: Vec<Span>) {
         self.stream.stage_local_spans(spans);
     }
