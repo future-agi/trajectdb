@@ -9083,6 +9083,16 @@ impl ColumnarStore {
         Ok(mounted)
     }
 
+    /// Return `true` iff exactly one currently mounted segment carries `segment_id`.
+    pub fn segment_id_mounted_once(&self, segment_id: u64) -> bool {
+        self.segments
+            .iter()
+            .filter(|s| s.zonemap.segment_id == segment_id)
+            .take(2)
+            .count()
+            == 1
+    }
+
     /// Transition a local hot segment to a queryable remote cold segment:
     /// installs remote fallback for any in-flight lock-free readers, commits manifest FIRST
     /// (`cold_seg=...`), and ONLY THEN unlinks local hot copy (via deferred drop guard if busy)!
@@ -14633,4 +14643,41 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn segment_id_mounted_once_counts_exact_mounts() {
+        let dir = std::env::temp_dir().join(format!(
+            "cs-mounted-once-{}",
+            crate::model::ids::TraceId::new_random().to_hex()
+        ));
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        assert!(!store.segment_id_mounted_once(1));
+
+        let s1 = Span {
+            trace_id: crate::model::ids::TraceId::new_random(),
+            span_id: crate::model::ids::SpanId::new_random(),
+            name: "s1".into(),
+            start_ns: 100,
+            end_ns: 200,
+            ..Default::default()
+        };
+        store.flush_spans(std::slice::from_ref(&s1), 1, 1).unwrap();
+        assert!(store.segment_id_mounted_once(1));
+        assert!(!store.segment_id_mounted_once(2));
+
+        let stage = dir.join("stage_dup");
+        std::fs::create_dir_all(&stage).unwrap();
+        let written = ColumnarSegment::write(&stage, 1, 2, 2, &[s1]).unwrap();
+        let dup_path = dir.join("seg_00000001_dup.tseg");
+        std::fs::copy(&written.path, &dup_path).unwrap();
+        drop(written);
+        let _ = std::fs::remove_dir_all(&stage);
+
+        let dup_seg = ColumnarSegment::open(&dup_path).unwrap();
+        store.swap_segments(vec![dup_seg], &[], 0).unwrap();
+        assert!(!store.segment_id_mounted_once(1));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
