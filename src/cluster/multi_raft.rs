@@ -6297,6 +6297,9 @@ pub struct ShardRaftConfig {
     pub election_timeout_ms: u64,
     /// Auto-compact Raft log into a snapshot once uncompacted log reaches this entry count (0 disables).
     /// Default is `4_096` to avoid quadratic full-state snapshot I/O under high ingest throughput!
+    /// While a leader has any follower owed, receiving, or catching up after a snapshot copy,
+    /// automatic compaction limits expand to `64 * snapshot_threshold` entries and `1 GiB` of
+    /// in-memory log bytes so the log tail stays available for catch-up.
     pub snapshot_threshold: usize,
     /// Optional external/shared `FencingGuard` (e.g., S3 manifest / shared storage fencing barrier).
     pub external_fencing_guard: Option<Arc<FencingGuard>>,
@@ -6312,7 +6315,9 @@ pub struct ShardRaftConfig {
     #[doc(hidden)]
     pub apply_level_max_override: Option<u32>,
     /// Default grace period before a leader automatically compacts and streams a repair snapshot
-    /// to a follower reporting a halted local applier.
+    /// to a follower reporting a halted local applier. Repair copies are serialized so quorum
+    /// remains available; while another follower is receiving or catching up after a copy, a
+    /// second repair waits up to 10 minutes (or until the first follower catches up or is held back).
     pub auto_snapshot_repair_delay_ms: u64,
     /// While leading, never activate a replicated-entry feature ([`MULTI_RAFT_KNOWN_FEATURES`]),
     /// so the group keeps writing entries that the previous release applies the same way. A
@@ -6693,6 +6698,10 @@ impl LogScanCache {
             }
         };
         for entry in &node.log[start_pos..] {
+            #[cfg(test)]
+            {
+                self.entries_scanned += 1;
+            }
             self.log_bytes = self.log_bytes.saturating_add(entry.command.len());
             self.bytes_last_index = entry.index;
             self.bytes_last_term = entry.term;
@@ -6722,7 +6731,6 @@ impl LogScanCache {
         for entry in &node.log[start_pos..] {
             #[cfg(test)]
             {
-                self.entries_scanned += 1;
                 self.heads_scanned += 1;
             }
             if self.first_non_legacy_index.is_none() || !self.has_adopt_apply_level_above_one {
@@ -6840,6 +6848,9 @@ struct ShardRaftRuntime {
     /// first copy is due or running, `Some(ended_at)` once that first copy ended (including on
     /// send error, because the peer may still be installing or catching up).
     snapshot_copies: HashMap<u64, Option<Instant>>,
+    /// Last wait reason logged per halted peer while waiting to start an automatic snapshot
+    /// repair, so a repeating wait emits one log line per reason change.
+    peer_snapshot_repair_wait_logged: HashMap<u64, &'static str>,
     /// Durable applied index at which a fence or applied-watermark write last failed, with the
     /// time of its last log message (deduplicates retry-loop counter/log spam).
     metadata_error_at: Option<(u64, Instant)>,
@@ -7149,15 +7160,26 @@ impl ShardRaftRuntime {
     }
 
     fn on_became_leader(&mut self) -> Result<()> {
+        self.on_became_leader_at(Instant::now())
+    }
+
+    fn on_became_leader_at(&mut self, now: Instant) -> Result<()> {
         self.cancel_pre_vote();
         self.halted_leaderless_since = None;
         self.halted_fallback_election = false;
-        self.became_leader_at = Instant::now();
+        self.became_leader_at = now;
         self.compaction_grace_until = None;
         self.peer_last_ack.clear();
         self.peer_apply_halted.clear();
         self.peer_snapshot_repair_at.clear();
+        self.peer_snapshot_repair_wait_logged.clear();
         let became_leader_at = self.became_leader_at;
+        self.snapshot_copies.retain(|_, slot| {
+            slot.is_none_or(|at| {
+                became_leader_at.saturating_duration_since(at)
+                    < SNAPSHOT_COPY_REPAIR_BLOCK_TIMEOUT
+            })
+        });
         for slot in self.snapshot_copies.values_mut() {
             if slot.is_none() {
                 *slot = Some(became_leader_at);
@@ -9263,6 +9285,7 @@ impl ShardRaftGroup {
             peer_apply_halted: HashMap::new(),
             peer_snapshot_repair_at: HashMap::new(),
             snapshot_copies: HashMap::new(),
+            peer_snapshot_repair_wait_logged: HashMap::new(),
             metadata_error_at: None,
             peer_supported_ops: HashMap::new(),
             apply_results: ApplyResultsState::new(apply_results_floor),
@@ -9763,17 +9786,34 @@ impl ShardRaftGroup {
         halted_idx: Option<u64>,
         immediate_repair: bool,
     ) -> bool {
+        self.observe_peer_apply_halted_with_mode_at(
+            peer_id,
+            halted_idx,
+            immediate_repair,
+            Instant::now(),
+        )
+    }
+
+    fn observe_peer_apply_halted_with_mode_at(
+        &self,
+        peer_id: u64,
+        halted_idx: Option<u64>,
+        immediate_repair: bool,
+        now: Instant,
+    ) -> bool {
         const AUTO_SNAPSHOT_REPAIR_COOLDOWN: Duration = Duration::from_secs(10);
         let Some(h_idx) = halted_idx else {
             if let Ok(mut rt) = self.runtime.lock() {
                 rt.peer_apply_halted.remove(&peer_id);
                 rt.peer_snapshot_repair_at.remove(&peer_id);
+                rt.peer_snapshot_repair_wait_logged.remove(&peer_id);
             }
             return false;
         };
 
         let mut need_compact = false;
         let mut initiated_snap_idx: Option<u64> = None;
+        let mut wait_log: Option<(&'static str, u64, usize, usize)> = None;
         {
             let Ok(mut rt) = self.runtime.lock() else {
                 return false;
@@ -9784,7 +9824,6 @@ impl ShardRaftGroup {
             {
                 return false;
             }
-            let now = Instant::now();
             let first_seen = match rt.peer_apply_halted.get(&peer_id).copied() {
                 Some((prev_idx, since)) if prev_idx == h_idx => since,
                 _ => {
@@ -9794,7 +9833,9 @@ impl ShardRaftGroup {
             };
             let grace = Duration::from_millis(self.auto_snapshot_repair_delay_ms);
             let must_compact = rt.node.snapshot_index < h_idx;
-            if now.duration_since(first_seen) < grace && !(immediate_repair && must_compact) {
+            if now.saturating_duration_since(first_seen) < grace
+                && !(immediate_repair && must_compact)
+            {
                 return false;
             }
             if rt.persisted_applied_index < h_idx {
@@ -9803,7 +9844,7 @@ impl ShardRaftGroup {
             if rt
                 .peer_snapshot_repair_at
                 .get(&peer_id)
-                .is_some_and(|at| now.duration_since(*at) < AUTO_SNAPSHOT_REPAIR_COOLDOWN)
+                .is_some_and(|at| now.saturating_duration_since(*at) < AUTO_SNAPSHOT_REPAIR_COOLDOWN)
             {
                 return false;
             }
@@ -9822,20 +9863,41 @@ impl ShardRaftGroup {
                         })
                 })
                 .count();
-            if other_busy >= max_concurrent_copies {
-                return false;
-            }
-            if rt.node.snapshot_index >= h_idx {
+            let wait_reason: Option<&'static str> =
+                if self.bg_snapshot_running.load(Ordering::Acquire) {
+                    Some("background snapshot compaction in progress")
+                } else if other_busy >= max_concurrent_copies {
+                    Some("concurrent snapshot copy limit reached")
+                } else if rt.node.snapshot_index < h_idx && other_busy > 0 {
+                    Some("retaining log for another peer's snapshot copy before compacting")
+                } else {
+                    None
+                };
+            if let Some(reason) = wait_reason {
+                if rt.peer_snapshot_repair_wait_logged.get(&peer_id).copied() != Some(reason) {
+                    rt.peer_snapshot_repair_wait_logged.insert(peer_id, reason);
+                    wait_log = Some((reason, rt.node.snapshot_index, other_busy, max_concurrent_copies));
+                }
+            } else if rt.node.snapshot_index >= h_idx {
                 if rt.node.reset_peer_for_snapshot_repair(peer_id) {
                     rt.peer_snapshot_repair_at.insert(peer_id, now);
+                    rt.peer_snapshot_repair_wait_logged.remove(&peer_id);
                     rt.snapshot_copies.entry(peer_id).or_insert(None);
                     initiated_snap_idx = Some(rt.node.snapshot_index);
                 }
             } else {
+                rt.peer_snapshot_repair_wait_logged.remove(&peer_id);
                 need_compact = true;
             }
         }
 
+        if let Some((reason, snap_idx, busy, limit)) = wait_log {
+            eprintln!(
+                "[trajectdb][multi-raft][shard={}][node={}] waiting to start automatic snapshot repair for halted peer {} (halted_at_index={}, snapshot_index={}, active_copies={}, limit={}): {}",
+                self.shard_id, self.node_id, peer_id, h_idx, snap_idx, busy, limit, reason
+            );
+            return false;
+        }
         if let Some(snap_idx) = initiated_snap_idx {
             eprintln!(
                 "[trajectdb][multi-raft][shard={}][node={}] initiating automatic snapshot repair for halted peer {} (halted_at_index={}, snapshot_index={})",
@@ -13249,7 +13311,11 @@ impl ShardRaftGroup {
                             return false;
                         }
                         let over_threshold = self.snapshot_threshold > 0 && {
-                            let log_bytes = rt.cached_log_bytes();
+                            let log_bytes = if rt.node.role == RaftRole::Leader {
+                                rt.refresh_log_scan_cache().log_bytes
+                            } else {
+                                rt.cached_log_bytes()
+                            };
                             let hold_log_for_snapshot_copy =
                                 rt.node.role == RaftRole::Leader && !rt.snapshot_copies.is_empty();
                             snapshot_log_over_threshold(
@@ -19583,12 +19649,15 @@ impl ShardRaftGroup {
                 && resp.term == req_term
                 && resp.success
             {
-                let matched = rt.node.match_index.get(&peer_id).copied().unwrap_or(0);
                 let next_idx = rt.node.next_index.get(&peer_id).copied().unwrap_or(1);
-                let max_lag =
-                    SNAPSHOT_COPY_CATCHUP_MAX_LAG.min(self.snapshot_threshold / 2) as u64;
+                let max_lag = if self.snapshot_threshold == 0 {
+                    SNAPSHOT_COPY_CATCHUP_MAX_LAG
+                } else {
+                    SNAPSHOT_COPY_CATCHUP_MAX_LAG.min(self.snapshot_threshold / 2)
+                } as u64;
                 if next_idx > rt.node.snapshot_index
-                    && rt.node.last_log_index().saturating_sub(matched) <= max_lag
+                    && resp.match_index >= rt.node.snapshot_index
+                    && rt.node.last_log_index().saturating_sub(resp.match_index) <= max_lag
                 {
                     rt.snapshot_copies.remove(&peer_id);
                 }
@@ -71877,16 +71946,26 @@ mod tests {
                 rt.node.last_applied = adopt_idx + ENTRY_COUNT;
                 (adopt_idx + ENTRY_COUNT, bytes_sum)
             };
-            let scanned_before_bytes = leader.runtime.lock().unwrap().log_scan_cache.heads_scanned;
+            let (bytes_before_lvl, heads_before_lvl) = {
+                let rt = leader.runtime.lock().unwrap();
+                (
+                    rt.log_scan_cache.entries_scanned,
+                    rt.log_scan_cache.heads_scanned,
+                )
+            };
             {
                 let mut rt = leader.runtime.lock().unwrap();
                 assert_eq!(rt.cached_log_bytes(), expected_level_bytes);
                 assert_eq!(
-                    rt.log_scan_cache.heads_scanned, scanned_before_bytes,
+                    rt.log_scan_cache.entries_scanned - bytes_before_lvl,
+                    ENTRY_COUNT,
+                    "level-{level} cached_log_bytes must scan each entry's bytes once"
+                );
+                assert_eq!(
+                    rt.log_scan_cache.heads_scanned, heads_before_lvl,
                     "level-{level} cached_log_bytes must not parse command heads"
                 );
             }
-            let scanned_before_lvl = leader.runtime.lock().unwrap().log_scan_cache.entries_scanned;
             let empty_hb_lvl = AppendEntriesReq {
                 term,
                 leader_id: 1,
@@ -71902,11 +71981,22 @@ mod tests {
                     "level-{level} heartbeat round {round} for routed peer must promote onto routed action"
                 );
                 assert_eq!(hb_out.leader_commit, tip);
-                let scanned = leader.runtime.lock().unwrap().log_scan_cache.entries_scanned;
+                let (bytes_scanned, heads_scanned) = {
+                    let rt = leader.runtime.lock().unwrap();
+                    (
+                        rt.log_scan_cache.entries_scanned,
+                        rt.log_scan_cache.heads_scanned,
+                    )
+                };
                 assert_eq!(
-                    scanned - scanned_before_lvl,
+                    bytes_scanned - bytes_before_lvl,
                     ENTRY_COUNT,
-                    "level-{level} round {round}: 10 empty heartbeats must scan each of 1,000 entries once"
+                    "level-{level} round {round}: 10 empty heartbeats must not re-scan entry bytes"
+                );
+                assert_eq!(
+                    heads_scanned - heads_before_lvl,
+                    ENTRY_COUNT,
+                    "level-{level} round {round}: 10 empty heartbeats must scan each of 1,000 command heads once"
                 );
             }
         }
@@ -72228,14 +72318,30 @@ mod tests {
             })?;
             assert!(resp.success);
             rt.active_apply_level = APPLY_LEVEL_MAX;
+            let entries_before = rt.log_scan_cache.entries_scanned;
             let heads_before = rt.log_scan_cache.heads_scanned;
             let expected_max_bytes = adopt_max.len() + noop_max.len();
             assert_eq!(rt.cached_log_bytes(), expected_max_bytes);
+            assert_eq!(
+                rt.log_scan_cache.entries_scanned,
+                entries_before + 2,
+                "cached_log_bytes on follower must advance byte-loop counter for the 2 new entries"
+            );
             assert_eq!(
                 rt.log_scan_cache.heads_scanned, heads_before,
                 "cached_log_bytes on follower must not parse command heads"
             );
             assert_log_scan_cache_matches_full_walk(&mut rt, "apply-level-max-after-bytes-only");
+            assert_eq!(
+                rt.log_scan_cache.entries_scanned,
+                entries_before + 2,
+                "head sync after byte sync must not re-scan entry bytes"
+            );
+            assert_eq!(
+                rt.log_scan_cache.heads_scanned,
+                heads_before + 2,
+                "head sync must scan the 2 new command heads once"
+            );
         }
 
         drop(follower);
@@ -97134,42 +97240,57 @@ mod routed_replication_tests {
             );
         }
 
-        // Verify on_became_leader replaces None entries with Some(now) while preserving an earlier
-        // Some timestamp.
+        // Advance time forward from peer 2's recorded copy end time (never subtracting from
+        // `Instant::now()`, which can underflow on fresh CI runners with uptime < 10 minutes).
+        let copy_ended_at = match leader.runtime.lock().unwrap().snapshot_copies.get(&2).copied() {
+            Some(Some(at)) => at,
+            other => panic!("expected Some(ended_at) for peer 2, got {other:?}"),
+        };
+        let t_2m = copy_ended_at + Duration::from_secs(120);
         {
             let mut rt = leader.runtime.lock().unwrap();
-            let earlier = Instant::now()
-                .checked_sub(Duration::from_secs(120))
-                .expect("instant subtraction");
-            rt.snapshot_copies.insert(2, Some(earlier));
             rt.snapshot_copies.insert(99, None);
-            rt.on_became_leader().unwrap();
-            assert_eq!(rt.snapshot_copies.get(&2).copied(), Some(Some(earlier)));
-            assert!(matches!(rt.snapshot_copies.get(&99), Some(Some(_))));
+            rt.on_became_leader_at(t_2m).unwrap();
+            assert_eq!(
+                rt.snapshot_copies.get(&2).copied(),
+                Some(Some(copy_ended_at)),
+                "entry 2 minutes old must stay in snapshot_copies across on_became_leader"
+            );
+            assert_eq!(
+                rt.snapshot_copies.get(&99).copied(),
+                Some(Some(t_2m)),
+                "None entry must be stamped with became_leader time"
+            );
             rt.snapshot_copies.remove(&99);
             // Restore peer 3 halt observation after on_became_leader cleared peer_apply_halted.
-            rt.peer_apply_halted.insert(
-                3,
-                (
-                    10,
-                    Instant::now()
-                        .checked_sub(Duration::from_secs(1))
-                        .expect("instant subtraction"),
-                ),
-            );
-            // Move peer 2's stored end time back 10 minutes.
-            rt.snapshot_copies.insert(
-                2,
-                Some(
-                    Instant::now()
-                        .checked_sub(Duration::from_secs(600))
-                        .expect("instant subtraction"),
-                ),
-            );
+            rt.peer_apply_halted.insert(3, (10, t_2m));
         }
 
         assert!(
-            leader.observe_peer_apply_halted_with_mode(3, Some(10), false),
+            !leader.observe_peer_apply_halted_with_mode_at(
+                3,
+                Some(10),
+                false,
+                copy_ended_at + Duration::from_secs(540),
+            ),
+            "peer 3 must still be blocked 9 minutes after peer 2's copy ended"
+        );
+        assert!(
+            !leader.observe_peer_apply_halted_with_mode_at(
+                3,
+                Some(10),
+                false,
+                copy_ended_at + Duration::from_secs(599),
+            ),
+            "peer 3 must still be blocked at 599s after peer 2's copy ended"
+        );
+        assert!(
+            leader.observe_peer_apply_halted_with_mode_at(
+                3,
+                Some(10),
+                false,
+                copy_ended_at + Duration::from_secs(600),
+            ),
             "peer 3 must start its repair copy once peer 2's copy ended 10 minutes ago"
         );
 
@@ -98046,6 +98167,7 @@ mod routed_replication_tests {
             assert!(Instant::now() < deadline, "cluster did not elect leader");
             thread::sleep(Duration::from_millis(20));
         };
+        let initial_leader_id = (leader_idx + 1) as u64;
         let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
         let lagging_idx = followers[1];
         let leader_g = nodes[leader_idx].shard_group(0).unwrap();
@@ -98106,6 +98228,8 @@ mod routed_replication_tests {
         // Start steady 10 ms writes while server 3 rejoins and receives the slow snapshot.
         let stop_writer = Arc::new(AtomicBool::new(false));
         let stop_writer_bg = stop_writer.clone();
+        let confirmed_writes = Arc::new(AtomicU64::new(0));
+        let confirmed_writes_bg = confirmed_writes.clone();
         let writer_group = leader_g.clone();
         let writer = thread::spawn(move || {
             let mut id = 201i64;
@@ -98118,8 +98242,11 @@ mod routed_replication_tests {
                         None,
                     ),
                     None,
-                ) {
-                    let _ = writer_group.wait_for_commit(idx, term, 1, Duration::from_secs(5));
+                ) && writer_group
+                    .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+                    .is_ok()
+                {
+                    confirmed_writes_bg.fetch_add(1, Ordering::AcqRel);
                     id += 1;
                 }
                 if let Some(rem) = Duration::from_millis(10).checked_sub(tick.elapsed()) {
@@ -98128,14 +98255,23 @@ mod routed_replication_tests {
             }
         });
 
+        let confirmed_before_copy = confirmed_writes.load(Ordering::Acquire);
         nodes[lagging_idx].set_partitioned(false);
 
         let lagging_g = nodes[lagging_idx].shard_group(0).unwrap();
         let catchup_deadline = Instant::now() + Duration::from_secs(60);
         let mut caught_up = false;
+        let mut confirmed_at_copy_done: Option<u64> = None;
         while Instant::now() < catchup_deadline {
             let l_st = leader_g.status().unwrap();
             let f_st = nodes[lagging_idx].shard_status(0).unwrap();
+            if confirmed_at_copy_done.is_none() && f_st.snapshot_index > f3_before {
+                confirmed_at_copy_done = Some(
+                    confirmed_writes
+                        .load(Ordering::Acquire)
+                        .saturating_sub(confirmed_before_copy),
+                );
+            }
             let l_last_log = leader_g.runtime.lock().unwrap().node.last_log_index();
             let f_last_log = lagging_g.runtime.lock().unwrap().node.last_log_index();
             let log_lag = l_last_log.saturating_sub(f_last_log);
@@ -98150,18 +98286,512 @@ mod routed_replication_tests {
         stop_writer.store(true, Ordering::Release);
         let _ = writer.join();
 
+        let total_confirmed = confirmed_writes
+            .load(Ordering::Acquire)
+            .saturating_sub(confirmed_before_copy);
+        let during_copy = confirmed_at_copy_done.unwrap_or(0);
         let l_st = leader_g.status().unwrap();
         let f_st = nodes[lagging_idx].shard_status(0).unwrap();
         assert!(
             caught_up,
             "lagging follower must catch up within 32 entries of leader within 60s under 10ms writes \
-             (leader={l_st:?}, follower={f_st:?})"
+             (leader={l_st:?}, follower={f_st:?}, confirmed_during_copy={during_copy}, total_confirmed={total_confirmed})"
+        );
+        assert!(
+            during_copy > 64,
+            "more than 64 writes must confirm during the slow snapshot copy (above normal threshold 64), got {during_copy} (total_confirmed={total_confirmed})"
+        );
+        assert_eq!(
+            l_st.role,
+            RaftRole::Leader,
+            "initial leader must still be leader at the end of catch-up"
+        );
+        assert_eq!(
+            l_st.leader_id,
+            Some(initial_leader_id),
+            "initial leader {initial_leader_id} must still lead at the end of catch-up"
         );
 
         for n in &nodes {
             n.stop();
         }
         drop((nodes, dbs));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raft_log_scan_cache_leader_apply_keeps_empty_heartbeat_incremental() {
+        let dir = temp_dir("log_scan_cache_leader_apply_incremental");
+        let (leader, leader_db) =
+            open_no_network_leader_group(&dir, "leader", &[1, 2, 3], 4_096, 20);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            rt.on_became_leader().unwrap();
+        }
+        leader.record_peer_ops(2, None);
+
+        // Append and apply 1,000 entries on the leader with zero empty heartbeats in between.
+        for _ in 0..10 {
+            append_commit_and_apply_noops(&leader, 100);
+        }
+        let applied_tip = leader.runtime.lock().unwrap().node.last_log_index();
+
+        // Append 4 more entries after the last apply without applying them yet.
+        let mut last_idx = applied_tip;
+        for _ in 0..4 {
+            let (idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::Noop, None)
+                .unwrap()
+                .unwrap();
+            last_idx = idx;
+        }
+        let heads_before_hb = leader.runtime.lock().unwrap().log_scan_cache.heads_scanned;
+        let entries_before_hb = leader.runtime.lock().unwrap().log_scan_cache.entries_scanned;
+        let empty_hb = AppendEntriesReq {
+            term: 2,
+            leader_id: 1,
+            prev_log_index: last_idx,
+            prev_log_term: 2,
+            entries: Vec::new(),
+            leader_commit: last_idx,
+        };
+        let _ = prepare_append_for_peer(&leader, 2, empty_hb);
+        let (heads_after_hb, entries_after_hb) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                rt.log_scan_cache.heads_scanned,
+                rt.log_scan_cache.entries_scanned,
+            )
+        };
+        assert!(
+            heads_after_hb - heads_before_hb <= 4,
+            "first empty heartbeat after applying 1,000 entries on leader must scan at most the 4 entries since last apply, scanned {} (before={heads_before_hb}, after={heads_after_hb})",
+            heads_after_hb - heads_before_hb
+        );
+        assert_eq!(
+            entries_after_hb - entries_before_hb,
+            4,
+            "byte-loop counter must scan only the 4 newly appended entries on empty heartbeat"
+        );
+
+        // On a follower, applying 1,000 entries updates only the byte sum (entries_scanned) and
+        // never parses command heads (heads_scanned stays 0).
+        let (follower, follower_db) =
+            open_no_network_leader_group(&dir, "follower", &[1, 2, 3], 4_096, 20);
+        {
+            let mut rt = follower.runtime.lock().unwrap();
+            let noop = MultiRaftCmd::Noop.to_log_bytes(crate::cluster::apply_level::APPLY_LEVEL_MIN);
+            let entries: Vec<RaftLogEntry> = (1..=1_000u64)
+                .map(|index| RaftLogEntry {
+                    index,
+                    term: 2,
+                    command: noop.clone(),
+                })
+                .collect();
+            let resp = rt
+                .node
+                .handle_append_entries(&AppendEntriesReq {
+                    term: 2,
+                    leader_id: 2,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries,
+                    leader_commit: 1_000,
+                })
+                .unwrap();
+            assert!(resp.success);
+            assert_eq!(rt.node.role, RaftRole::Follower);
+        }
+        follower.apply_committed().unwrap();
+        {
+            let rt = follower.runtime.lock().unwrap();
+            assert_eq!(
+                rt.log_scan_cache.entries_scanned, 1_000,
+                "follower apply compaction check must advance byte-loop counter across all 1,000 entries"
+            );
+            assert_eq!(
+                rt.log_scan_cache.heads_scanned, 0,
+                "follower apply compaction check must not parse command heads"
+            );
+        }
+
+        drop((leader, leader_db, follower, follower_db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_snapshot_copies_on_became_leader_evicts_after_10m_keeps_at_1m() {
+        let dir = temp_dir("repair_copies_on_became_leader_11m_vs_1m");
+        let (leader, db) = open_no_network_leader_group(&dir, "leader", &[1, 2, 3], 4_096, 20);
+        let base = Instant::now();
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            rt.snapshot_copies.insert(2, Some(base));
+            rt.snapshot_copies.insert(3, None);
+
+            // Leading again after 1 minute keeps the 1-minute-old entry and stamps None -> Some.
+            let t_1m = base + Duration::from_secs(60);
+            rt.on_became_leader_at(t_1m).unwrap();
+            assert_eq!(
+                rt.snapshot_copies.get(&2).copied(),
+                Some(Some(base)),
+                "1-minute-old entry must remain in snapshot_copies when leading again"
+            );
+            assert_eq!(
+                rt.snapshot_copies.get(&3).copied(),
+                Some(Some(t_1m)),
+                "None entry must be stamped with current time when leading again"
+            );
+
+            // Leading again after 11 minutes removes the entry older than 10 minutes.
+            let t_11m = base + Duration::from_secs(660);
+            rt.snapshot_copies.insert(3, Some(t_11m - Duration::from_secs(60)));
+            rt.on_became_leader_at(t_11m).unwrap();
+            assert!(
+                !rt.snapshot_copies.contains_key(&2),
+                "11-minute-old entry must be removed from snapshot_copies when leading again"
+            );
+            assert!(
+                rt.snapshot_copies.contains_key(&3),
+                "1-minute-old entry must still be retained when leading again"
+            );
+        }
+        drop((leader, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_snapshot_copies_five_servers_halted_above_snapshot_does_not_compact() {
+        let dir = temp_dir("repair_copies_5srv_stop_above_snap");
+        let (leader, db) =
+            open_no_network_leader_group(&dir, "leader", &[1, 2, 3, 4, 5], 64, 20);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            rt.on_became_leader().unwrap();
+        }
+        leader.record_peer_supported_ops(2, test_modern_peer_caps());
+        leader.record_peer_supported_ops(3, test_modern_peer_caps());
+
+        append_commit_and_apply_noops(&leader, 3);
+        let snap_s = leader.force_compact_snapshot().unwrap();
+        assert!(snap_s >= 3);
+
+        // Peer 2 starts receiving snapshot S (other_busy = 1 < max_concurrent_copies = 2).
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.next_index.insert(2, 1);
+            rt.node.match_index.insert(2, 0);
+        }
+        assert!(matches!(
+            leader.next_peer_rpc(2),
+            Some(PeerGroupRpc::Snapshot(ref s)) if s.last_included_index == snap_s
+        ));
+
+        // Apply entries above S so peer 3 can halt above S.
+        let tip = append_commit_and_apply_noops(&leader, 20);
+        let halted_above_snap = snap_s + 10;
+        assert!(tip >= halted_above_snap);
+
+        let t0 = Instant::now();
+        assert!(!leader.observe_peer_apply_halted_with_mode_at(3, Some(halted_above_snap), false, t0));
+        let t1 = t0 + Duration::from_millis(50);
+        assert!(
+            !leader.observe_peer_apply_halted_with_mode_at(3, Some(halted_above_snap), false, t1),
+            "5-server cluster must not start repair or compact above S while peer 2 still needs the log"
+        );
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            !leader.bg_snapshot_running.load(Ordering::Acquire),
+            "5-server cluster must not spawn background compaction while another peer is in snapshot_copies"
+        );
+        assert_eq!(
+            leader.runtime.lock().unwrap().node.snapshot_index,
+            snap_s,
+            "5-server cluster snapshot_index must remain at S while peer 2 is busy"
+        );
+
+        drop((leader, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_snapshot_copies_waits_while_bg_snapshot_running() {
+        let dir = temp_dir("repair_copies_waits_bg_snapshot");
+        let (leader, db) = open_no_network_leader_group(&dir, "leader", &[1, 2, 3], 4_096, 20);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            rt.persisted_applied_index = 12;
+            rt.node.snapshot_index = 12;
+            rt.node.snapshot_term = 2;
+            rt.node.match_index.insert(2, 12);
+            rt.node.next_index.insert(2, 13);
+        }
+        leader.shutdown.store(true, Ordering::Release);
+
+        let t0 = Instant::now();
+        assert!(!leader.observe_peer_apply_halted_with_mode_at(2, Some(10), false, t0));
+        let t1 = t0 + Duration::from_millis(50);
+
+        leader.bg_snapshot_running.store(true, Ordering::Release);
+        assert!(
+            !leader.observe_peer_apply_halted_with_mode_at(2, Some(10), false, t1),
+            "repair copy must wait while bg_snapshot_running is set so peer gets the fresher snapshot"
+        );
+        assert!(
+            leader.runtime.lock().unwrap().snapshot_copies.is_empty(),
+            "waiting on bg_snapshot_running must not insert peer into snapshot_copies"
+        );
+
+        leader.bg_snapshot_running.store(false, Ordering::Release);
+        assert!(
+            leader.observe_peer_apply_halted_with_mode_at(2, Some(10), false, t1),
+            "repair copy must start once bg_snapshot_running clears"
+        );
+
+        drop((leader, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_snapshot_copies_append_response_uses_resp_match_index_and_zero_threshold_slack() {
+        let dir = temp_dir("repair_copies_resp_match_and_zero_thresh");
+        let (leader, db) = open_no_network_leader_group(&dir, "leader", &[1, 2, 3], 64, 20);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            rt.on_became_leader().unwrap();
+        }
+        append_commit_and_apply_noops(&leader, 3);
+        let snap_s = leader.force_compact_snapshot().unwrap();
+        let tip = append_commit_and_apply_noops(&leader, 100);
+        assert_eq!(tip, snap_s + 100);
+
+        // Peer 2 had an old high match_index (at tip), came back with a lower reply match_index
+        // (snap_s + 20, which is 80 entries behind > min(256, 64/2) = 32): must stay in snapshot_copies.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.match_index.insert(2, tip);
+            rt.node.next_index.insert(2, tip + 1);
+            rt.snapshot_copies.insert(2, Some(Instant::now()));
+        }
+        let _ = leader.on_append_response(
+            2,
+            2,
+            Instant::now(),
+            &AppendEntriesResp {
+                term: 2,
+                success: true,
+                match_index: snap_s + 20,
+            },
+        );
+        assert!(
+            leader.runtime.lock().unwrap().snapshot_copies.contains_key(&2),
+            "peer with old higher match_index but lagging resp.match_index must remain in snapshot_copies"
+        );
+
+        // Even when total log lag from 0 would fit in max_lag, an empty-disk reply below
+        // snapshot_index must keep the peer in snapshot_copies.
+        let (leader_small, db_small) =
+            open_no_network_leader_group(&dir, "leader_small", &[1, 2, 3], 4_096, 20);
+        {
+            let mut rt = leader_small.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            rt.on_became_leader().unwrap();
+        }
+        append_commit_and_apply_noops(&leader_small, 10);
+        let small_snap = leader_small.force_compact_snapshot().unwrap();
+        let small_tip = append_commit_and_apply_noops(&leader_small, 5);
+        {
+            let mut rt = leader_small.runtime.lock().unwrap();
+            rt.node.match_index.insert(2, small_tip);
+            rt.node.next_index.insert(2, small_tip + 1);
+            rt.snapshot_copies.insert(2, Some(Instant::now()));
+        }
+        let _ = leader_small.on_append_response(
+            2,
+            2,
+            Instant::now(),
+            &AppendEntriesResp {
+                term: 2,
+                success: true,
+                match_index: 0,
+            },
+        );
+        assert!(
+            leader_small
+                .runtime
+                .lock()
+                .unwrap()
+                .snapshot_copies
+                .contains_key(&2),
+            "reply with resp.match_index (0) < snapshot_index ({small_snap}) must keep peer in snapshot_copies"
+        );
+
+        // When snapshot_threshold == 0 (auto-compaction disabled), catch-up slack uses
+        // SNAPSHOT_COPY_CATCHUP_MAX_LAG (256) rather than min(256, 0/2) == 0.
+        let (leader_zero, db_zero) =
+            open_no_network_leader_group(&dir, "leader_zero", &[1, 2, 3], 0, 20);
+        {
+            let mut rt = leader_zero.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            rt.on_became_leader().unwrap();
+        }
+        append_commit_and_apply_noops(&leader_zero, 5);
+        let zero_snap = leader_zero.force_compact_snapshot().unwrap();
+        let zero_tip = append_commit_and_apply_noops(&leader_zero, 300);
+        {
+            let mut rt = leader_zero.runtime.lock().unwrap();
+            rt.snapshot_copies.insert(2, Some(Instant::now()));
+            rt.snapshot_copies.insert(3, Some(Instant::now()));
+        }
+        // Peer 3 is 257 entries behind (> 256): stays in snapshot_copies.
+        let _ = leader_zero.on_append_response(
+            3,
+            2,
+            Instant::now(),
+            &AppendEntriesResp {
+                term: 2,
+                success: true,
+                match_index: zero_tip - 257,
+            },
+        );
+        assert!(
+            leader_zero
+                .runtime
+                .lock()
+                .unwrap()
+                .snapshot_copies
+                .contains_key(&3),
+            "with snapshot_threshold == 0, peer 257 entries behind must stay in snapshot_copies"
+        );
+        // Peer 2 is 256 entries behind (<= 256, >= snapshot_index): leaves snapshot_copies.
+        assert!(zero_tip - 256 >= zero_snap);
+        let _ = leader_zero.on_append_response(
+            2,
+            2,
+            Instant::now(),
+            &AppendEntriesResp {
+                term: 2,
+                success: true,
+                match_index: zero_tip - 256,
+            },
+        );
+        assert!(
+            !leader_zero
+                .runtime
+                .lock()
+                .unwrap()
+                .snapshot_copies
+                .contains_key(&2),
+            "with snapshot_threshold == 0, peer 256 entries behind must leave snapshot_copies"
+        );
+
+        drop((leader, db, leader_small, db_small, leader_zero, db_zero));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_snapshot_copies_next_peer_rpc_marks_held_peer_and_refuses_second_at_9m() {
+        let dir = temp_dir("repair_copies_next_rpc_marks_9m");
+        let (leader, db) = open_no_network_leader_group(&dir, "leader", &[1, 2, 3], 4_096, 20);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            rt.persisted_applied_index = 12;
+            rt.node.snapshot_index = 12;
+            rt.node.snapshot_term = 2;
+            rt.node.match_index.insert(2, 5);
+            rt.node.next_index.insert(2, 6);
+            rt.node.match_index.insert(3, 12);
+            rt.node.next_index.insert(3, 13);
+        }
+        leader.shutdown.store(true, Ordering::Release);
+
+        // Hold peer 2 back from snapshot 12, then mark peer 2 due for repair (None in snapshot_copies).
+        leader.record_peer_snapshot_upgrade_required(2, 12, "upgrade required".into());
+        let t0 = Instant::now();
+        assert!(!leader.observe_peer_apply_halted_with_mode_at(2, Some(10), false, t0));
+        assert!(!leader.observe_peer_apply_halted_with_mode_at(3, Some(10), false, t0));
+        let t1 = t0 + Duration::from_millis(50);
+        assert!(leader.observe_peer_apply_halted_with_mode_at(2, Some(10), false, t1));
+        assert_eq!(
+            leader.runtime.lock().unwrap().snapshot_copies.get(&2).copied(),
+            Some(None),
+            "peer 2 must start due (None) before next_peer_rpc runs"
+        );
+
+        // next_peer_rpc(2) must return a Probe and stamp snapshot_copies[2] with Some(time).
+        let rpc = leader.next_peer_rpc(2);
+        assert!(
+            matches!(rpc, Some(PeerGroupRpc::Probe(_))),
+            "held-back peer 2 must receive a Probe from next_peer_rpc"
+        );
+        let marked_at = match leader.runtime.lock().unwrap().snapshot_copies.get(&2).copied() {
+            Some(Some(at)) => at,
+            other => panic!("next_peer_rpc(2) must mark snapshot_copies[2] as Some(at), got {other:?}"),
+        };
+
+        // Server 3 must still be refused after 9 minutes (540s) and at 599s, then allowed at 10m (600s).
+        assert!(
+            !leader.observe_peer_apply_halted_with_mode_at(
+                3,
+                Some(10),
+                false,
+                marked_at + Duration::from_secs(540),
+            ),
+            "server 3 must still be refused 9 minutes after peer 2 was marked"
+        );
+        assert!(
+            !leader.observe_peer_apply_halted_with_mode_at(
+                3,
+                Some(10),
+                false,
+                marked_at + Duration::from_secs(599),
+            ),
+            "server 3 must still be refused at 599s"
+        );
+        assert!(
+            leader.observe_peer_apply_halted_with_mode_at(
+                3,
+                Some(10),
+                false,
+                marked_at + Duration::from_secs(600),
+            ),
+            "server 3 must be allowed at 10 minutes (600s)"
+        );
+
+        // Also verify the snapshot_send_hold_reason path (peer due with unconfirmed caps -> Probe marks Some).
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.peer_snapshot_holds.clear();
+            rt.snapshot_copies.clear();
+            rt.snapshot_caps_unconfirmed.insert(2);
+            rt.node.next_index.insert(2, 1);
+            rt.snapshot_copies.insert(2, None);
+        }
+        let rpc2 = leader.next_peer_rpc(2);
+        assert!(
+            matches!(rpc2, Some(PeerGroupRpc::Probe(_))),
+            "peer 2 with unconfirmed caps must receive a Probe"
+        );
+        assert!(
+            matches!(leader.runtime.lock().unwrap().snapshot_copies.get(&2), Some(Some(_))),
+            "next_peer_rpc(2) on snapshot_send_hold_reason path must mark snapshot_copies[2] as Some"
+        );
+
+        drop((leader, db));
         let _ = fs::remove_dir_all(&dir);
     }
 }
