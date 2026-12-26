@@ -71,6 +71,7 @@
 //! - [`LEVEL_UINT64_TRUTHINESS`]: `UInt64` and wide-integer truthiness.
 //! - [`LEVEL_VECTOR_RANK_READS_ROWS`]: skipping local IVF vector indexes during replicated apply for vector-ordered `spans` queries and disabling the `max_query_ms` query time limit for every SQL statement in a replicated entry.
 //! - [`LEVEL_VECTOR_WIDTH_MISMATCH_ERROR`]: vector query width mismatch errors and mixed-width coverage reporting in ranking queries.
+//! - [`LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS`]: filtering out live stored rows superseded by active LWW delete marks during local span view rebuilds.
 //! - [`LEVEL_VOICE_SESSION_ALL_MATCH_AUTH`]: all-match tenant scope checks on existing voice sessions.
 //! - [`LEVEL_VOICE_TELEMETRY_NULLS`]: nullable/unknown voice telemetry defaults.
 //! - [`LEVEL_WIDE_INT_TOPK`]: wide-integer (`UInt64`/`Int128`/`UInt128`) numeric Top-K ordering in custom-table queries.
@@ -832,6 +833,12 @@ pub const LEVEL_AUDIO_CEIL_END_MS: u32 = 3;
 /// such as `INSERT ... SELECT`. Below it, replicated apply preserves `v1.13.2` ranking semantics
 /// during rolling upgrades.
 pub const LEVEL_VECTOR_WIDTH_MISMATCH_ERROR: u32 = 3;
+
+/// First level at which local span view rebuilds filter out live stored rows whose LWW version is
+/// less than or equal to an active delete mark while preserving zero-span-ID rows and stored delete
+/// rows. Below level 3 (levels 1 and 2, including mixed-version rolling upgrades with `v1.13.2`),
+/// replicated apply and shards below level 3 preserve `v1.13.2` span view rebuild behavior.
+pub const LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS: u32 = 3;
 
 /// First level at which Multi-Raft apply erases matching branch overlay spans, overlay evals, and
 /// trace-matching branch tombstones within the caller's authorized branch tenant namespaces during
@@ -4113,6 +4120,24 @@ mod tests {
             });
         }
         assert!(helper_checked_standalone_mig.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn view_rebuild_respects_delete_marks_uses_level_3() {
+        assert_eq!(LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS, 3);
+        assert!(apply_semantics_at_least(LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS));
+        for legacy_lvl in [1u32, LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(
+                LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS
+            ));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS);
+            assert!(apply_semantics_at_least(
+                LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS
+            ));
+        }
     }
 
     #[test]

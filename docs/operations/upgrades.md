@@ -104,6 +104,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_UINT64_TRUTHINESS`: treating non-zero `UInt64` and wide-integer values as truthy.
 - `LEVEL_VECTOR_RANK_READS_ROWS`: skipping local IVF vector indexes during replicated apply for vector-ordered `spans` queries and disabling the `max_query_ms` query time limit for every SQL statement in a replicated entry.
 - `LEVEL_VECTOR_WIDTH_MISMATCH_ERROR`: vector ranking width mismatch errors with mixed-width coverage reporting.
+- `LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS`: filtering out live stored rows superseded by active LWW delete marks during local span view rebuilds.
 - `LEVEL_VOICE_SESSION_ALL_MATCH_AUTH`: all-match tenant scope checks on existing voice sessions.
 - `LEVEL_VOICE_TELEMETRY_NULLS`: nullable/unknown voice telemetry defaults.
 - `LEVEL_WIDE_INT_TOPK`: wide-integer numeric Top-K and `OPTIMIZE` ordering.

@@ -96348,4 +96348,411 @@ mod routed_replication_tests {
         drop(follower_db);
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn multiraft_view_rebuild_respects_delete_marks_by_apply_level() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE,
+            LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS,
+        };
+
+        let root = temp_dir("mr_view_rebuild_delete_marks_levels");
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        let mv_rows = |db: &TrajectDb| -> Result<Vec<(String, i64)>> {
+            let mut out: Vec<(String, i64)> = db
+                .query("SELECT model, n FROM v ORDER BY model")?
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or_default().to_string(),
+                        r[1].as_i64().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            out.sort();
+            Ok(out)
+        };
+
+        let rollup_rows = |db: &TrajectDb| -> Result<Vec<(String, i64)>> {
+            let qr = db.query_rollup_view("r", "", None, None)?;
+            let model_col = qr
+                .columns
+                .iter()
+                .position(|c| c == "model")
+                .expect("model col");
+            let count_col = qr
+                .columns
+                .iter()
+                .position(|c| c == "count" || c == "span_count")
+                .expect("count col");
+            let mut out: Vec<(String, i64)> = qr
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[model_col].as_str().unwrap_or_default().to_string(),
+                        r[count_col].as_i64().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            out.sort();
+            Ok(out)
+        };
+
+        for apply_level in [1u32, 2u32, LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS] {
+            let base = root.join(format!("level_{apply_level}"));
+            let persist = base.join("raft").join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist)?;
+            fs::write(
+                persist.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(apply_level),
+            )?;
+            let mut db_cfg = DbConfig::new(base.join("db"));
+            db_cfg.auto_cost_estimation = false;
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            db_cfg.enable_query_cache = false;
+            let db = Arc::new(TrajectDb::open(db_cfg)?);
+            let mut raft_cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                base.join("raft"),
+                Arc::clone(&db),
+            );
+            raft_cfg.apply_level_max_override = Some(apply_level);
+            let grp = ShardRaftGroup::open(raft_cfg)?;
+            assert_eq!(grp.apply_level(), apply_level);
+
+            // Step 1: create materialized view v and rollup view r.
+            db.query(
+                "CREATE MATERIALIZED VIEW v ENGINE = AggregatingMergeTree ORDER BY model \
+                 AS SELECT model, count() AS n FROM spans GROUP BY model",
+            )?;
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT")?;
+
+            let t1 = TraceId::new_random().to_hex();
+            let t2 = TraceId::new_random().to_hex();
+            let s_id = SpanId::new_random().to_hex();
+            let b_id = SpanId::new_random().to_hex();
+
+            let post_batch = |idx: u64, query: &str, body: &str| -> Result<()> {
+                let o = grp.apply_single_entry(
+                    &RaftLogEntry {
+                        index: idx,
+                        term: 1,
+                        command: MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/spans/batch".into(),
+                            query: query.into(),
+                            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: Some(admin.clone()),
+                        }
+                        .to_log_bytes(apply_level),
+                    },
+                    false,
+                )?;
+                assert!(o.apply_error.is_none(), "level {apply_level} idx {idx}: {:?}", o.apply_error);
+                assert!(
+                    o.http_response
+                        .as_ref()
+                        .is_some_and(|(c, _)| (200..300).contains(c)),
+                    "level {apply_level} idx {idx}: {:?}",
+                    o.http_response
+                );
+                Ok(())
+            };
+
+            // Step 2: S and B both _version 1, then FLUSH.
+            let step2_body = format!(
+                r#"[{{"trace_id":"{t1}","span_id":"{s_id}","name":"s","model":"a","start_ns":1760000040000000000,"end_ns":1760000040001000000,"_version":1,"is_deleted":false}},{{"trace_id":"{t2}","span_id":"{b_id}","name":"b","model":"b","user_id":"bob","start_ns":1760000040000000000,"end_ns":1760000040001000000,"_version":1,"is_deleted":false}}]"#
+            );
+            post_batch(1, "", &step2_body)?;
+            db.flush()?;
+
+            // Step 3: delete S with ?dedup_span_id=1 at _version 2.
+            let step3_body = format!(
+                r#"[{{"trace_id":"{t1}","span_id":"{s_id}","name":"s","model":"a","start_ns":1760000040000000000,"end_ns":1760000040001000000,"_version":2,"is_deleted":true}}]"#
+            );
+            post_batch(2, "dedup_span_id=1", &step3_body)?;
+
+            // Step 4: late retry of S at _version 1 without dedup_span_id.
+            let step4_body = format!(
+                r#"[{{"trace_id":"{t1}","span_id":"{s_id}","name":"s","model":"a","start_ns":1760000040000000000,"end_ns":1760000040001000000,"_version":1,"is_deleted":false}}]"#
+            );
+            post_batch(3, "", &step4_body)?;
+
+            // Confirm the late row IS stored before step 5.
+            assert_eq!(
+                db.stats()?.memtable_spans,
+                1,
+                "level {apply_level}: late retry row must be stored before step 5"
+            );
+
+            // Step 5: PURGE TRACE T2.
+            let o5 = grp.apply_single_entry(
+                &RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: format!("PURGE TRACE '{t2}'"),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(apply_level),
+                },
+                false,
+            )?;
+            assert!(o5.apply_error.is_none(), "level {apply_level} step 5: {:?}", o5.apply_error);
+
+            if apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
+                assert_eq!(
+                    db.query("SELECT count() FROM spans")?.rows[0][0].as_i64(),
+                    Some(0),
+                    "level {apply_level}: spans table must be empty"
+                );
+            }
+            if apply_level < LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS {
+                assert_eq!(
+                    mv_rows(&db)?,
+                    vec![("a".to_string(), 1)],
+                    "level {apply_level}: v must keep v1.13.2 result (a, 1)"
+                );
+                assert_eq!(
+                    rollup_rows(&db)?,
+                    vec![("a".to_string(), 1)],
+                    "level {apply_level}: r must keep v1.13.2 result (a, 1)"
+                );
+            } else {
+                assert!(
+                    mv_rows(&db)?.is_empty(),
+                    "level {apply_level}: v must exclude deleted model a"
+                );
+                assert!(
+                    rollup_rows(&db)?.is_empty(),
+                    "level {apply_level}: r must exclude deleted model a"
+                );
+            }
+
+            drop(grp);
+            drop(db);
+        }
+
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn multiraft_level3_restarted_replica_matches_views_after_delete_user_and_purge() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE,
+            LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS,
+        };
+
+        let root = temp_dir("mr_l3_restart_view_rebuild_parity");
+        let apply_level = LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS;
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        let make_db_cfg = |db_dir: &Path| {
+            let mut cfg = DbConfig::new(db_dir);
+            cfg.auto_cost_estimation = false;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.enable_query_cache = false;
+            cfg.span_memtable_flush_rows = 10_000_000;
+            cfg.span_memtable_flush_bytes = usize::MAX;
+            cfg
+        };
+
+        let open_replica = |db_dir: &Path| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let persist = db_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist)?;
+            if !persist.join(APPLY_LEVEL_STATE_FILE).exists() {
+                fs::write(
+                    persist.join(APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(apply_level),
+                )?;
+            }
+            let db = Arc::new(TrajectDb::open(make_db_cfg(db_dir))?);
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19995".to_string())]),
+                db_dir,
+                Arc::clone(&db),
+            );
+            cfg.apply_level_max_override = Some(apply_level);
+            let grp = ShardRaftGroup::open(cfg)?;
+            assert_eq!(grp.apply_level(), apply_level);
+            Ok((db, grp))
+        };
+
+        let apply_entries = |grp: &Arc<ShardRaftGroup>,
+                             prev_idx: u64,
+                             prev_term: u64,
+                             entries: Vec<RaftLogEntry>|
+         -> Result<()> {
+            let last_idx = entries.last().map(|e| e.index).unwrap_or(prev_idx);
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: prev_idx,
+                prev_log_term: prev_term,
+                entries,
+                leader_commit: last_idx,
+            };
+            let (resp, should_apply) = grp.handle_append_entries_deferred(&ae)?;
+            assert!(resp.success && should_apply);
+            grp.apply_committed()?;
+            assert_eq!(grp.last_applied_index(), last_idx);
+            Ok(())
+        };
+
+        let rep_stay_dir = root.join("rep_stay");
+        let rep_restart_dir = root.join("rep_restart");
+
+        let (stay_db, stay_grp) = open_replica(&rep_stay_dir)?;
+        let (restart_db, restart_grp) = open_replica(&rep_restart_dir)?;
+
+        for db in [&stay_db, &restart_db] {
+            db.query(
+                "CREATE MATERIALIZED VIEW v ENGINE = AggregatingMergeTree ORDER BY model \
+                 AS SELECT model, count() AS n FROM spans GROUP BY model",
+            )?;
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT")?;
+        }
+
+        let t1 = TraceId::new_random().to_hex();
+        let t2 = TraceId::new_random().to_hex();
+        let s_id = SpanId::new_random().to_hex();
+        let b_id = SpanId::new_random().to_hex();
+
+        // Entry 1: S (no user, model a, v1) and B (bob, model b, v1), then flush both replicas.
+        let seed_body = format!(
+            r#"[{{"trace_id":"{t1}","span_id":"{s_id}","name":"s","model":"a","start_ns":1760000040000000000,"end_ns":1760000040001000000,"_version":1,"is_deleted":false}},{{"trace_id":"{t2}","span_id":"{b_id}","name":"b","model":"b","user_id":"bob","start_ns":1760000040000000000,"end_ns":1760000040001000000,"_version":1,"is_deleted":false}}]"#
+        );
+        let entry1 = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/spans/batch".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(seed_body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin.clone()),
+            }
+            .to_log_bytes(apply_level),
+        };
+        apply_entries(&stay_grp, 0, 0, vec![entry1.clone()])?;
+        apply_entries(&restart_grp, 0, 0, vec![entry1])?;
+        stay_db.flush()?;
+        restart_db.flush()?;
+
+        // Entry 2: plain delete of S (without ?dedup_span_id=1) carrying user_id 'alice'.
+        // Entry 3: DELETE USER 'alice' (removes only that delete row; S stays stored).
+        let del_body = format!(
+            r#"[{{"trace_id":"{t1}","span_id":"{s_id}","name":"s","model":"a","user_id":"alice","start_ns":1760000040000000000,"end_ns":1760000040001000000,"_version":2,"is_deleted":true}}]"#
+        );
+        let entries_2_3 = vec![
+            RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/spans/batch".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(del_body.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin),
+                }
+                .to_log_bytes(apply_level),
+            },
+            RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "DELETE USER 'alice'".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(apply_level),
+            },
+        ];
+        apply_entries(&stay_grp, 1, 1, entries_2_3.clone())?;
+        apply_entries(&restart_grp, 1, 1, entries_2_3)?;
+
+        // Restart the second replica WITHOUT a flush after DELETE USER.
+        drop(restart_grp);
+        drop(restart_db);
+        let (restart_db, restart_grp) = open_replica(&rep_restart_dir)?;
+
+        // Entry 4: PURGE TRACE T2 runs on both replicas.
+        let entry4 = RaftLogEntry {
+            index: 4,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: format!("PURGE TRACE '{t2}'"),
+                caller_role: None,
+            }
+            .to_log_bytes(apply_level),
+        };
+        apply_entries(&stay_grp, 3, 1, vec![entry4.clone()])?;
+        apply_entries(&restart_grp, 3, 1, vec![entry4])?;
+
+        let stay_v = stay_db.query("SELECT model, n FROM v ORDER BY model")?.rows;
+        let restart_v = restart_db.query("SELECT model, n FROM v ORDER BY model")?.rows;
+        let stay_r = stay_db.query_rollup_view("r", "", None, None)?.rows;
+        let restart_r = restart_db.query_rollup_view("r", "", None, None)?.rows;
+
+        assert!(stay_v.is_empty(), "stay replica v must be empty: {stay_v:?}");
+        assert!(stay_r.is_empty(), "stay replica r must be empty: {stay_r:?}");
+        assert_eq!(restart_v, stay_v, "restarted replica v must match stay replica");
+        assert_eq!(restart_r, stay_r, "restarted replica r must match stay replica");
+        assert_eq!(
+            stay_db.query("SELECT count() FROM spans")?.rows[0][0].as_i64(),
+            Some(0)
+        );
+        assert_eq!(
+            restart_db.query("SELECT count() FROM spans")?.rows[0][0].as_i64(),
+            Some(0)
+        );
+
+        drop(stay_grp);
+        drop(stay_db);
+        drop(restart_grp);
+        drop(restart_db);
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
 }

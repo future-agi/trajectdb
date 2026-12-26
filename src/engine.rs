@@ -24013,7 +24013,56 @@ impl TrajectDb {
                 // The view registry is not locked during this scan, so use the copied predicates.
                 let merkle = db.merkle.read_handle();
                 let mut attrs: HashMap<String, bool> = HashMap::new();
+                let filter_delete_marks = crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS,
+                ) && (crate::cluster::apply_level::in_scoped_apply_level()
+                    || !self.shard_apply_level_below(
+                        crate::cluster::apply_level::LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS,
+                    ));
+                let delete_marks = filter_delete_marks
+                    .then(|| {
+                        let tomb_snap = db.active_lww_tombstone_snapshot();
+                        (!tomb_snap.is_empty())
+                            .then(|| (tomb_snap, db.config.resolved_key_ring()))
+                    })
+                    .flatten();
                 self.visit_local_span_winners(db, kr.as_ref(), |batch| {
+                    let batch = if let Some((tomb_snap, tomb_kr)) = delete_marks.as_ref() {
+                        let keys: Vec<SpanLwwKey> = batch
+                            .iter()
+                            .filter(|sp| !sp.is_lww_deleted() && !sp.span_id.is_zero())
+                            .map(Span::lww_key)
+                            .collect();
+                        if keys.is_empty() {
+                            batch
+                        } else {
+                            let tombs = tomb_snap.lookup_many(keys.iter(), tomb_kr.as_ref())?;
+                            if tombs.is_empty() {
+                                batch
+                            } else {
+                                let mut keep_len = 0usize;
+                                for idx in 0..batch.len() {
+                                    let keep = batch[idx].is_lww_deleted()
+                                        || batch[idx].span_id.is_zero()
+                                        || tombs
+                                            .get(&batch[idx].lww_key())
+                                            .is_none_or(|&t| t < span_lww_version(&batch[idx]));
+                                    if keep {
+                                        if keep_len != idx {
+                                            batch.swap(keep_len, idx);
+                                        }
+                                        keep_len += 1;
+                                    }
+                                }
+                                &mut batch[..keep_len]
+                            }
+                        }
+                    } else {
+                        batch
+                    };
+                    if batch.is_empty() {
+                        return Ok(());
+                    }
                     hydrate_view_attributes(batch, &merkle, &mut attrs, |key| {
                         mv_attr(key) || rollup_attr(key)
                     })?;
