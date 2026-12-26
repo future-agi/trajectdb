@@ -8761,8 +8761,8 @@ fn classify_untagged_400_body_fault(
 /// other than a migration statement failure ([`is_recorded_migration_statement_error`]), a
 /// deterministic level-2 Iceberg remote-purge 501
 /// ([`is_recorded_iceberg_purge_unsupported_error`]), or a level-3+ shared refusal
-/// (`limit_reached` at any status, or `geo_residency_violation` on
-/// `/api/v1/admin/migrations/rollback`, when `refusal_decided` is true); for HTTP 429
+/// (`limit_reached` at any status, or `geo_residency_violation`, `permission_denied`, or
+/// `payload_too_large` on `/api/v1/admin/migrations/rollback`, when `refusal_decided` is true); for HTTP 429
 /// (`ResourceExhausted`) other than a level-3+ shared `limit_reached` refusal or a saved 429
 /// `deterministic_client` migration replay; for any node-local `X-TrajectDB-Error-Class` header;
 /// for local replica faults (locked KMS KeyRing / read-only replica); or for non-deterministic
@@ -8770,7 +8770,7 @@ fn classify_untagged_400_body_fault(
 /// Deterministic auth/ownership 403s, deterministic client 400/404s, deterministic level-2
 /// Iceberg remote-purge 501s, migration record or rollback replies accepted by
 /// [`is_recorded_migration_statement_error`], and level-3+ decided `limit_reached` (or rollback
-/// `geo_residency_violation`) refusals return `Ok(())`, so the failure is recorded as the entry's
+/// `geo_residency_violation` / `permission_denied` / `payload_too_large`) refusals return `Ok(())`, so the failure is recorded as the entry's
 /// outcome and unauthorized, malformed, or fixed-limit committed entries cannot permanently wedge
 /// the shard.
 fn classify_local_http_write_response(
@@ -8819,7 +8819,7 @@ fn classify_local_http_write_response_with_shared(
         && !body_low.as_deref().is_some_and(is_local_blocked_state_phrase)
         && match err_class.as_deref() {
             Some("limit_reached") => true,
-            Some("geo_residency_violation") => {
+            Some("geo_residency_violation" | "permission_denied" | "payload_too_large") => {
                 path.trim_end_matches('/') == "/api/v1/admin/migrations/rollback"
             }
             _ => false,
@@ -8842,7 +8842,8 @@ fn classify_local_http_write_response_with_shared(
         return Ok(());
     }
     if resp.status >= 500 {
-        // Only a level-3+ decided `limit_reached` (or rollback `geo_residency_violation`) refusal,
+        // Only a level-3+ decided `limit_reached` (or rollback `geo_residency_violation`,
+        // `permission_denied`, or `payload_too_large`) refusal,
         // a deterministic Iceberg purge 501, or a migration record or rollback tagged exactly
         // `deterministic_client` advances past a 5xx (all checked above). Any other class, or
         // none, and any other path are node-local failures and halt apply; a locked key ring or
@@ -15268,7 +15269,11 @@ impl ShardRaftGroup {
                         &resp,
                         principal_is_superuser,
                     ) {
-                        if !is_locally_proposed && can_share_refusal && is_first_run {
+                        if !is_locally_proposed
+                            && can_share_refusal
+                            && (is_first_run
+                                || (!shared_store && is_migration_path(&local_req.path)))
+                        {
                             let h = hash_http_refusal(resp.status, &resp.body);
                             let matched = self.runtime.lock().ok().is_some_and(|rt| {
                                 rt.leader_refused_matches(entry.index, entry.term, h)
@@ -112436,5 +112441,478 @@ mod shared_refusal_tests {
         }
 
         cluster.propose_span_and_verify("after_leader128_snap_f", 2702);
+    }
+
+    fn lr_seed_admin_no_spans(cluster: &SrCluster) -> BTreeMap<String, String> {
+        for i in 0..3 {
+            let _ = cluster.db(i).create_role(crate::security::RoleDef {
+                role_name: "admin_no_spans".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["t_allowed".into()]),
+                api_key: Some("key_admin_no_spans".into()),
+                created_ns: now_unix_nanos(),
+            });
+        }
+        BTreeMap::from([
+            ("x-api-key".into(), "key_admin_no_spans".into()),
+            ("content-type".into(), "application/json".into()),
+        ])
+    }
+
+    #[test]
+    fn limits_refusal_level3_rollback_drop_rollup_view_permission_denied_normal_late_and_restart() {
+        let mut cluster = SrCluster::spawn("lr_rb_rv_l3", [None, None, None], None, 30_000);
+        let no_spans_headers = lr_seed_admin_no_spans(&cluster);
+
+        // Superuser creates rollup view `rv` and records three migrations to roll back.
+        let r_rv = cluster.propose_sql_http(
+            "CREATE ROLLUP VIEW rv BUCKET 60s GROUP BY model METRICS COUNT",
+            sr_admin_headers(),
+        );
+        assert_eq!(r_rv.http_status, Some(200));
+        cluster.wait_all_applied(r_rv.index, Duration::from_secs(10));
+
+        for (ver, tbl) in [
+            ("v_rv_rb_1", "rv_rb_src_1"),
+            ("v_rv_rb_2", "rv_rb_src_2"),
+            ("v_rv_rb_3", "rv_rb_src_3"),
+        ] {
+            let create_sql = format!("CREATE TABLE {tbl} (id Int64) ENGINE = MergeTree ORDER BY id");
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(ver, &[&create_sql]),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+        }
+
+        // Part A: Level 3 normal rollback with `DROP ROLLUP VIEW rv` by admin without SELECT on spans:
+        // HTTP 500 to client, nobody stops, zero snapshot copies, next write reaches all 3 servers.
+        {
+            let rb_body = br#"{"version":"v_rv_rb_1","inverse_sqls":["DROP ROLLUP VIEW rv"]}"#;
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                no_spans_headers.clone(),
+            );
+            assert_eq!(rec.http_status, Some(500), "rollback permission refusal must return 500");
+            let body = String::from_utf8_lossy(
+                &rec.http_body_b64
+                    .as_deref()
+                    .and_then(|b| crate::codec::base64::base64_decode(b).ok())
+                    .unwrap_or_default(),
+            )
+            .into_owned();
+            assert!(
+                body.contains("lacks SELECT privilege on table 'spans'"),
+                "rollback 500 body must explain missing spans SELECT privilege, got: {body}"
+            );
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            cluster.propose_span_and_verify("after_rb_rv_normal", 2801);
+            cluster.assert_no_stop_no_copy();
+        }
+
+        // Part B: Leader answer arrives 3 seconds late on a multi-statement rollback:
+        // follower halts on Run 1 after 1s hold, resumes at statement 2 when leader answer arrives
+        // 3s later, matches leader refusal, and continues cleanly with zero snapshot copies.
+        {
+            let li = cluster.leader_idx();
+            let followers = cluster.followers();
+            let cap_at = cluster.node(li).shard_status(0).unwrap().commit_index;
+            let leader_grp = cluster.group(li);
+            leader_grp
+                .test_cap_sent_results_through
+                .store(cap_at, Ordering::Release);
+
+            let rb_body = br#"{"version":"v_rv_rb_2","inverse_sqls":["CREATE TABLE rb_rv_late_step1 (id Int64) ENGINE = MergeTree ORDER BY id","DROP ROLLUP VIEW rv"]}"#;
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                no_spans_headers.clone(),
+            );
+            assert_eq!(rec.http_status, Some(500));
+            let finished_at = Instant::now();
+
+            let halt_dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                if followers.iter().all(|&fi| {
+                    cluster.db(fi).is_multi_raft_apply_halted()
+                        && cluster.group(fi).apply_halted_index() == Some(rec.index)
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < halt_dl,
+                    "followers did not halt while leader rollback answer was withheld"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+
+            let rem = Duration::from_secs(3).saturating_sub(finished_at.elapsed());
+            if !rem.is_zero() {
+                thread::sleep(rem);
+            }
+            leader_grp
+                .test_cap_sent_results_through
+                .store(u64::MAX, Ordering::Release);
+            cluster.node(li).manager().wake_peers();
+
+            cluster.wait_all_applied(rec.index, Duration::from_secs(15));
+            cluster.assert_no_stop_no_copy();
+            for i in 0..3 {
+                assert!(
+                    sr_table_exists(cluster.db(i), "rb_rv_late_step1"),
+                    "node {i} must have statement 1 table rb_rv_late_step1"
+                );
+            }
+            cluster.propose_span_and_verify("after_rb_rv_late", 2802);
+            cluster.assert_no_stop_no_copy();
+        }
+
+        // Part C: Follower restarts before applying the rollback entry (entry already in its
+        // persisted Raft log so `may_have_run_before` is true on reopen): continues cleanly
+        // with zero snapshot copies.
+        {
+            let followers = cluster.followers();
+            let f1 = followers[0];
+            let (tx_pre, rx_pre) = std::sync::mpsc::channel::<()>();
+            let signaled = Arc::new(AtomicBool::new(false));
+            let signaled_c = Arc::clone(&signaled);
+            let f1_grp = cluster.group(f1);
+            *f1_grp.test_migration_hook.lock().unwrap() = Some(Box::new(move |pt| {
+                if pt
+                    == (MigrationTestHookPoint::AfterStateWrite {
+                        stmt_idx: 0,
+                        action_idx: None,
+                    })
+                {
+                    if !signaled_c.swap(true, Ordering::SeqCst) {
+                        let _ = tx_pre.send(());
+                    }
+                    return Err(DbError::Storage(
+                        "simulated follower stop before rollback statement 0".into(),
+                    ));
+                }
+                Ok(())
+            }));
+
+            let rb_body = br#"{"version":"v_rv_rb_3","inverse_sqls":["DROP ROLLUP VIEW rv"]}"#;
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                no_spans_headers.clone(),
+            );
+            assert_eq!(rec.http_status, Some(500));
+
+            rx_pre
+                .recv_timeout(Duration::from_secs(10))
+                .expect("follower f1 did not reach pre-statement hook for rollback entry");
+            let st_before = cluster.node(f1).shard_status(0).unwrap();
+            assert!(
+                st_before.last_applied < rec.index && (st_before.log_len as u64) >= rec.index,
+                "f1 must have rollback entry in log but not yet applied before restart: {st_before:?}"
+            );
+            drop(f1_grp);
+            cluster.restart_node(f1);
+
+            cluster.wait_all_applied(rec.index, Duration::from_secs(15));
+            cluster.assert_no_stop_no_copy();
+            cluster.propose_span_and_verify("after_rb_rv_restart", 2803);
+            cluster.assert_no_stop_no_copy();
+        }
+    }
+
+    #[test]
+    fn limits_refusal_level3_rollback_missing_encryption_key_follower_stops_and_levels_1_2() {
+        let master_key = [0x6Bu8; 32];
+        let kr = KeyRing::new(1, master_key);
+
+        // Part A: Master encryption key missing on ONE follower only, with `cross-tenant ` in SQL:
+        // keyed leader and follower apply cleanly (200), keyless follower classifies missing key
+        // as `node_local` and stops.
+        {
+            let mut cluster = SrCluster::spawn(
+                "lr_rb_key_one_f",
+                [Some(kr.clone()), Some(kr.clone()), None],
+                None,
+                60_000,
+            );
+            let mut li = cluster.leader_idx();
+            if li == 2 {
+                cluster.restart_node(2);
+                cluster.wait_settled(Duration::from_secs(10));
+                li = cluster.leader_idx();
+            }
+            assert!(li != 2, "leader must be one of the two keyed servers");
+            let keyed_follower = if li == 0 { 1 } else { 0 };
+            let keyless_follower = 2usize;
+
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_key_rb_master",
+                    &["CREATE TABLE key_rb_m_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let rb_body = br#"{"version":"v_key_rb_master","inverse_sqls":["CREATE TABLE enc_rb_m (id Int64, secret String ENCRYPTED) ENGINE = MergeTree ORDER BY id /* cross-tenant */"]}"#;
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(200), "keyed leader must complete encrypted rollback");
+
+            let dl = Instant::now() + Duration::from_secs(10);
+            loop {
+                let kf_applied = cluster.node(keyed_follower).shard_status(0).unwrap().last_applied
+                    >= rec.index;
+                let keyless_halted = cluster.db(keyless_follower).is_multi_raft_apply_halted()
+                    && cluster.group(keyless_follower).apply_halted_index() == Some(rec.index);
+                if kf_applied && keyless_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "expected keyed follower applied and keyless follower halted at {}: kf={:?}, keyless_halted={}, keyless_st={:?}",
+                    rec.index,
+                    cluster.node(keyed_follower).shard_status(0),
+                    cluster.db(keyless_follower).is_multi_raft_apply_halted(),
+                    cluster.node(keyless_follower).shard_status(0),
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                cluster.node(keyless_follower).shard_status(0).unwrap().last_applied < rec.index,
+                "keyless follower must not advance past rollback entry"
+            );
+            assert!(sr_table_exists(cluster.db(li), "enc_rb_m"));
+            assert!(sr_table_exists(cluster.db(keyed_follower), "enc_rb_m"));
+        }
+
+        // Part B: Named encryption key missing on ONE follower only, with `cross-tenant ` in SQL:
+        // follower missing the named key classifies `requires encryption key` as `node_local` and stops.
+        {
+            let kr_with = KeyRing::new(1, master_key);
+            kr_with.register_named_key("k_rb_only_two", [0x42u8; 32]).unwrap();
+            let kr_without = KeyRing::new(1, master_key);
+
+            let mut cluster = SrCluster::spawn(
+                "lr_rb_named_key_one_f",
+                [Some(kr_with.clone()), Some(kr_with), Some(kr_without)],
+                None,
+                60_000,
+            );
+            let mut li = cluster.leader_idx();
+            if li == 2 {
+                cluster.restart_node(2);
+                cluster.wait_settled(Duration::from_secs(10));
+                li = cluster.leader_idx();
+            }
+            assert!(li != 2, "leader must have the named encryption key");
+            let keyed_follower = if li == 0 { 1 } else { 0 };
+            let missing_key_follower = 2usize;
+
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_key_rb_named",
+                    &["CREATE TABLE key_rb_n_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let rb_body = br#"{"version":"v_key_rb_named","inverse_sqls":["CREATE TABLE enc_rb_n (id Int64, secret String ENCRYPTED WITH KEY 'k_rb_only_two') ENGINE = MergeTree ORDER BY id /* cross-tenant */"]}"#;
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(200));
+
+            let dl = Instant::now() + Duration::from_secs(10);
+            loop {
+                let kf_applied = cluster.node(keyed_follower).shard_status(0).unwrap().last_applied
+                    >= rec.index;
+                let missing_halted = cluster.db(missing_key_follower).is_multi_raft_apply_halted()
+                    && cluster.group(missing_key_follower).apply_halted_index() == Some(rec.index);
+                if kf_applied && missing_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "expected named-keyless follower halted at {}: st={:?}",
+                    rec.index,
+                    cluster.node(missing_key_follower).shard_status(0),
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                cluster.node(missing_key_follower).shard_status(0).unwrap().last_applied
+                    < rec.index,
+                "named-keyless follower must not advance past rollback entry"
+            );
+        }
+
+        // Part C: All 3 servers missing master key on rollback at level 3:
+        // missing key is classified `node_local` (not `permission_denied`), so even the proposing
+        // leader halts, matching v1.13.2.
+        {
+            let cluster = SrCluster::spawn(
+                "lr_rb_key_all_stop",
+                [None, None, None],
+                None,
+                60_000,
+            );
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_key_rb_all",
+                    &["CREATE TABLE key_rb_all_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let rb_body = br#"{"version":"v_key_rb_all","inverse_sqls":["CREATE TABLE enc_rb_all (id Int64, secret String ENCRYPTED) ENGINE = MergeTree ORDER BY id /* cross-tenant */"]}"#;
+            let res = cluster.try_propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+                Duration::from_millis(800),
+            );
+            assert!(
+                res.is_err(),
+                "missing encryption key on rollback must halt even the proposing leader: {res:?}"
+            );
+            let dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                let all_halted = (0..3).all(|i| {
+                    cluster.db(i).is_multi_raft_apply_halted()
+                        || cluster
+                            .node(i)
+                            .shard_group(0)
+                            .and_then(|g| g.apply_halted_index())
+                            .is_some()
+                });
+                if all_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "all 3 keyless servers must halt on encrypted rollback: {:?}",
+                    (0..3)
+                        .map(|i| (
+                            i,
+                            cluster.db(i).is_multi_raft_apply_halted(),
+                            cluster.node(i).shard_status(0),
+                        ))
+                        .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        // Part D: Levels 1 and 2 preserve v1.13.2 behavior: rollback `DROP ROLLUP VIEW rv` by an
+        // admin without SELECT on spans halts all 3 servers.
+        for level in [1u32, 2u32] {
+            let cluster = SrCluster::spawn(
+                &format!("lr_rb_rv_l{level}"),
+                [None, None, None],
+                Some(level),
+                60_000,
+            );
+            let no_spans_headers = lr_seed_admin_no_spans(&cluster);
+            let r_rv = cluster.propose_sql_http(
+                "CREATE ROLLUP VIEW rv BUCKET 60s GROUP BY model METRICS COUNT",
+                sr_admin_headers(),
+            );
+            assert_eq!(r_rv.http_status, Some(200));
+            cluster.wait_all_applied(r_rv.index, Duration::from_secs(10));
+
+            let ver = format!("v_rv_rb_l{level}");
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    &ver,
+                    &["CREATE TABLE rv_rb_l_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let rb_body = format!(r#"{{"version":"{ver}","inverse_sqls":["DROP ROLLUP VIEW rv"]}}"#);
+            let res = cluster.try_propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body.as_bytes(),
+                no_spans_headers,
+                Duration::from_millis(800),
+            );
+            assert!(
+                res.is_err(),
+                "at level {level}, rollback permission refusal must halt proposer as in v1.13.2: {res:?}"
+            );
+            let dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                let all_halted = (0..3).all(|i| {
+                    cluster.db(i).is_multi_raft_apply_halted()
+                        || cluster
+                            .node(i)
+                            .shard_group(0)
+                            .and_then(|g| g.apply_halted_index())
+                            .is_some()
+                });
+                if all_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "at level {level}, all 3 servers must halt on rollback permission refusal: {:?}",
+                    (0..3)
+                        .map(|i| (
+                            i,
+                            cluster.db(i).is_multi_raft_apply_halted(),
+                            cluster.node(i).shard_status(0),
+                        ))
+                        .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
     }
 }

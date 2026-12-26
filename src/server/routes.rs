@@ -20273,6 +20273,18 @@ fn is_deterministic_migration_analyze_permission_refusal(
     is_deterministic_rbac_or_rls && !is_local_state
 }
 
+/// Returns `true` when `e` is a `DbError::PermissionDenied` caused by a missing node-local
+/// encryption key or an unconfigured master KMS KeyRing. Inspects `e` directly rather than any
+/// formatted rollback reply that echoes caller SQL or migration version text.
+fn is_missing_encryption_key_permission_denied(e: &crate::error::DbError) -> bool {
+    matches!(
+        e,
+        crate::error::DbError::PermissionDenied(msg)
+            if msg.contains("requires encryption key")
+                || msg.contains("requires a configured master KMS KeyRing")
+    )
+}
+
 pub(crate) fn migration_stmt_error_class(
     stmt_err: &crate::error::DbError,
     is_analyze_table_stmt: bool,
@@ -21230,12 +21242,14 @@ fn handle_admin_rollback_migration(
                     JsonValue::Int(rolled_back_stmts as i64),
                 );
                 resp_map.insert("error".into(), JsonValue::String(err_msg.clone()));
+                let rollback_err_class = if is_missing_encryption_key_permission_denied(&e) {
+                    "node_local"
+                } else {
+                    migration_stmt_error_class(&e, rb_is_analyze)
+                };
                 let candidate_resp =
                     HttpResponse::json(500, JsonValue::Object(resp_map).to_canonical_string())
-                        .with_header(
-                            "X-TrajectDB-Error-Class",
-                            migration_stmt_error_class(&e, rb_is_analyze),
-                        );
+                        .with_header("X-TrajectDB-Error-Class", rollback_err_class);
                 let recorded_decision =
                     crate::cluster::multi_raft::migration_reply_would_be_recorded(
                         req,
@@ -36823,6 +36837,130 @@ mod edge_sync_tests {
                 "below level 3, cross-tenant external ANALYZE refusal must remain permission_denied"
             );
         }
+    }
+
+    /// In the migration rollback handler, a `PermissionDenied` caused by a missing encryption key
+    /// or unconfigured master KMS KeyRing must be tagged `node_local` by inspecting the `DbError`
+    /// itself (never the formatted reply that echoes caller SQL or migration version).
+    #[test]
+    fn test_migration_rollback_missing_key_class_is_node_local() {
+        use crate::crypto::aead::KeyRing;
+        use crate::error::DbError;
+        use std::collections::HashSet;
+
+        let class_of = |resp: &HttpResponse| {
+            resp.extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("X-TrajectDB-Error-Class"))
+                .map(|(_, v)| v.clone())
+        };
+
+        // 1. Missing master KMS KeyRing on rollback -> 500 tagged `node_local`.
+        let dir1 = std::env::temp_dir().join(format!(
+            "trajectdb_rb_missing_kms_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir1);
+        let db1 = TrajectDb::open(DbConfig::new(&dir1)).unwrap();
+        assert!(!db1.has_key_ring());
+        let resp_kms = handle_request(
+            &db1,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: br#"{"version":"v_rb_kms","inverse_sqls":["CREATE TABLE enc_m (id Int64, secret String ENCRYPTED) ENGINE = MergeTree ORDER BY id /* cross-tenant */"]}"#
+                    .to_vec(),
+            },
+        );
+        assert_eq!(resp_kms.status, 500);
+        assert_eq!(
+            class_of(&resp_kms).as_deref(),
+            Some("node_local"),
+            "missing master KMS KeyRing on rollback must be tagged node_local; body={}",
+            String::from_utf8_lossy(&resp_kms.body)
+        );
+        // `migration_error_class` itself keeps `permission_denied` so `/migrations/record` stays unchanged.
+        assert_eq!(
+            migration_error_class(&DbError::PermissionDenied(
+                "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts".into(),
+            )),
+            "permission_denied"
+        );
+        assert_eq!(
+            migration_error_class(&DbError::PermissionDenied(
+                "column 'secret' requires encryption key 'k_missing', which is not found or cryptographically shredded".into(),
+            )),
+            "permission_denied"
+        );
+
+        // 2. Missing named encryption key on rollback -> 500 tagged `node_local`.
+        let dir2 = std::env::temp_dir().join(format!(
+            "trajectdb_rb_missing_named_key_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let mut cfg2 = DbConfig::new(&dir2);
+        cfg2.key_ring = Some(KeyRing::new(1, [0x71u8; 32]));
+        let db2 = TrajectDb::open(cfg2).unwrap();
+        let resp_named = handle_request(
+            &db2,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: br#"{"version":"v_rb_named","inverse_sqls":["CREATE TABLE enc_n (id Int64, secret String ENCRYPTED WITH KEY 'k_missing') ENGINE = MergeTree ORDER BY id /* cross-tenant */"]}"#
+                    .to_vec(),
+            },
+        );
+        assert_eq!(resp_named.status, 500);
+        assert_eq!(
+            class_of(&resp_named).as_deref(),
+            Some("node_local"),
+            "missing named encryption key on rollback must be tagged node_local; body={}",
+            String::from_utf8_lossy(&resp_named.body)
+        );
+
+        // 3. Key phrases echoed ONLY in caller SQL or version must NOT turn a normal RBAC
+        // `PermissionDenied` into `node_local` (must inspect `DbError` directly, not the reply).
+        db1.create_role(crate::security::RoleDef {
+            role_name: "admin_no_spans".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["t_allowed".into()]),
+            api_key: Some("key_rb_no_spans".into()),
+            created_ns: 1,
+        })
+        .unwrap();
+        let mut hdrs = HashMap::new();
+        hdrs.insert("x-api-key".into(), "key_rb_no_spans".into());
+        hdrs.insert("content-type".into(), "application/json".into());
+        let resp_echoed = handle_request(
+            &db1,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                headers: hdrs,
+                body: br#"{"version":"v_requires encryption key_requires a configured master KMS KeyRing","inverse_sqls":["DROP ROLLUP VIEW rv /* requires encryption key requires a configured master KMS KeyRing */"]}"#
+                    .to_vec(),
+            },
+        );
+        assert_eq!(resp_echoed.status, 500);
+        assert_eq!(
+            class_of(&resp_echoed).as_deref(),
+            Some("permission_denied"),
+            "echoed SQL/version phrases must not misclassify RBAC PermissionDenied as node_local; body={}",
+            String::from_utf8_lossy(&resp_echoed.body)
+        );
+
+        drop(db1);
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     /// A migration whose statement raises a query execution error answers 500 tagged
