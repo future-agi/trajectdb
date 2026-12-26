@@ -53817,12 +53817,30 @@ fn load_shredded_keys_file(
     Ok(map)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static SHREDDED_KEYS_LEDGER_WRITE_COUNT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_shredded_keys_ledger_write_count() {
+    SHREDDED_KEYS_LEDGER_WRITE_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn shredded_keys_ledger_write_count() -> usize {
+    SHREDDED_KEYS_LEDGER_WRITE_COUNT.with(std::cell::Cell::get)
+}
+
 fn persist_shredded_keys_file(
     storage_root: &Path,
     key_ring: Option<&KeyRing>,
     tde_required: bool,
     records: &BTreeMap<String, ShreddedKeyRecord>,
 ) -> Result<()> {
+    #[cfg(test)]
+    SHREDDED_KEYS_LEDGER_WRITE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
     let kms_dir = storage_root.join("kms");
     let enc_path = kms_dir.join("shredded_keys.tae2");
     let plain_path = kms_dir.join("shredded_keys.json");

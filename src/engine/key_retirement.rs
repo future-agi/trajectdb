@@ -41,6 +41,9 @@ fn record_branch_overlay_markers(
     }
 }
 
+/// Sorted `(key_name, pending)` snapshot of the local named-key retirement ledger.
+pub(crate) type ShreddedKeyStates = Vec<(String, bool)>;
+
 /// The ledger's named-key retirements, the later WAL erasures and the verified restore.
 type StagedErasureRestore = (
     BTreeMap<String, ShreddedKeyRecord>,
@@ -371,6 +374,50 @@ impl TrajectDb {
         Ok(true)
     }
 
+    fn affected_tables_for_named_key(&self, name: &str) -> Result<Vec<String>> {
+        Ok(self
+            .custom_tables
+            .list_tables()?
+            .into_iter()
+            .filter(|schema| {
+                schema.columns.iter().any(|col| {
+                    matches!(
+                        &col.encryption,
+                        Some(crate::storage::custom_tables::ColumnEncryption::NamedKey(k)) if k == name
+                    )
+                })
+            })
+            .map(|schema| schema.name)
+            .collect())
+    }
+
+    fn build_local_pending_retirement_record(
+        &self,
+        ring: &KeyRing,
+        name: &str,
+    ) -> Result<ShreddedKeyRecord> {
+        let info = ring
+            .list_named_keys()?
+            .into_iter()
+            .find(|key| key.name == name)
+            .ok_or_else(|| DbError::NotFound(format!("encryption key '{name}' not found")))?;
+        let affected_tables = self.affected_tables_for_named_key(name)?;
+        Ok(ShreddedKeyRecord {
+            pending: true,
+            key_name: name.to_owned(),
+            key_version: info.active_kid,
+            cipher_suite: info.cipher_suite.as_str().to_owned(),
+            destroyed_key_fingerprint_blake3: ring.named_key_public_fingerprint(name)?,
+            affected_tables,
+            affected_shard_ids: vec![0],
+            shredded_at_ns: 0,
+            memtables_zeroized: false,
+            query_cache_invalidated: false,
+            audit_chain_tip: [0; 32],
+            raft_apply: None,
+        })
+    }
+
     fn reserve_and_remove(
         &self,
         guard: &std::sync::MutexGuard<'_, ()>,
@@ -384,39 +431,7 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             return Ok(map.get(name).filter(|record| record.pending).cloned());
         }
-        let info = ring
-            .list_named_keys()?
-            .into_iter()
-            .find(|key| key.name == name)
-            .ok_or_else(|| DbError::NotFound(format!("encryption key '{name}' not found")))?;
-        let affected_tables = self
-            .custom_tables
-            .list_tables()?
-            .into_iter()
-            .filter(|schema| {
-                schema.columns.iter().any(|col| {
-                    matches!(
-                        &col.encryption,
-                        Some(crate::storage::custom_tables::ColumnEncryption::NamedKey(k)) if k == name
-                    )
-                })
-            })
-            .map(|schema| schema.name)
-            .collect();
-        let record = ShreddedKeyRecord {
-            pending: true,
-            key_name: name.to_owned(),
-            key_version: info.active_kid,
-            cipher_suite: info.cipher_suite.as_str().to_owned(),
-            destroyed_key_fingerprint_blake3: ring.named_key_public_fingerprint(name)?,
-            affected_tables,
-            affected_shard_ids: vec![0],
-            shredded_at_ns: 0,
-            memtables_zeroized: false,
-            query_cache_invalidated: false,
-            audit_chain_tip: [0; 32],
-            raft_apply: None,
-        };
+        let record = self.build_local_pending_retirement_record(ring, name)?;
         self.save_retirement(guard, ring, record.clone())?;
         // Commit the smaller vault before changing the live ring. If this
         // fails, both still have the old slot and SHRED can be retried.
@@ -436,16 +451,27 @@ impl TrajectDb {
 
     fn save_retirement(
         &self,
-        _guard: &std::sync::MutexGuard<'_, ()>,
+        guard: &std::sync::MutexGuard<'_, ()>,
         ring: &KeyRing,
         record: ShreddedKeyRecord,
+    ) -> Result<()> {
+        self.save_retirements(guard, ring, std::iter::once(record))
+    }
+
+    fn save_retirements(
+        &self,
+        _guard: &std::sync::MutexGuard<'_, ()>,
+        ring: &KeyRing,
+        records_to_save: impl IntoIterator<Item = ShreddedKeyRecord>,
     ) -> Result<()> {
         let mut records = self
             .shredded_keys
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut staged = records.clone();
-        staged.insert(record.key_name.clone(), record);
+        for record in records_to_save {
+            staged.insert(record.key_name.clone(), record);
+        }
         persist_shredded_keys_file(&self.storage_root, Some(ring), true, &staged)?;
         // A directory sync failure must stop retirement before removing the
         // active slot. Completed receipts are only published after sync.
@@ -636,6 +662,236 @@ impl TrajectDb {
         Ok((ledger, history, restore))
     }
 
+    // Shared batched retirement applier for both erasure-ledger backup restore and Multi-Raft
+    // snapshot installation. Runs under `kms_vault_lock` and touches ONLY the names in `carried`,
+    // never finishing unrelated local pending records.
+    // Returns (keys removed from the vault, names only reserved).
+    fn apply_shredded_key_records_locked(
+        &self,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        ring: &KeyRing,
+        carried: BTreeMap<String, ShreddedKeyRecord>,
+        audit_source: &str,
+    ) -> Result<(usize, usize)> {
+        if carried.is_empty() {
+            return Ok((0, 0));
+        }
+
+        struct PendingWorkItem {
+            has_key: bool,
+            record: ShreddedKeyRecord,
+        }
+
+        // a) Drop names that are already finished locally and whose key is gone.
+        let local_snapshot: BTreeMap<String, ShreddedKeyRecord> = {
+            let map = self
+                .shredded_keys
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            carried
+                .keys()
+                .filter_map(|name| map.get(name).map(|rec| (name.clone(), rec.clone())))
+                .collect()
+        };
+
+        let mut work: Vec<PendingWorkItem> = Vec::with_capacity(carried.len());
+        let (mut reapplied, mut reserved) = (0usize, 0usize);
+        for (name, carried_rec) in carried {
+            let has_key = ring.has_named_key(&name)?;
+            let local = local_snapshot.get(&name);
+            let finished_here = local.is_some_and(|rec| !rec.pending);
+            if finished_here && !has_key {
+                self.custom_tables.mark_retired_named_key(&name);
+                continue;
+            }
+
+            // b) Build the record: local version/fingerprint/tables when the key is still here
+            //    or a local pending record exists; otherwise the carried record. Always keep
+            //    `raft_apply` from the carried record and combine both table lists sorted and
+            //    deduplicated.
+            let mut record = if has_key {
+                let mut rec = self.build_local_pending_retirement_record(ring, &name)?;
+                if let Some(local_rec) = local {
+                    rec.affected_tables
+                        .extend(local_rec.affected_tables.iter().cloned());
+                }
+                rec.affected_tables
+                    .extend(carried_rec.affected_tables.iter().cloned());
+                rec
+            } else if let Some(local_rec) = local {
+                let mut rec = local_rec.clone();
+                rec.pending = true;
+                rec.key_name = name.clone();
+                rec.shredded_at_ns = 0;
+                rec.memtables_zeroized = false;
+                rec.query_cache_invalidated = false;
+                rec.audit_chain_tip = [0; 32];
+                rec.affected_tables
+                    .extend(self.affected_tables_for_named_key(&name)?);
+                rec.affected_tables
+                    .extend(carried_rec.affected_tables.iter().cloned());
+                rec
+            } else {
+                let mut rec = carried_rec.clone();
+                rec.pending = true;
+                rec.key_name = name.clone();
+                rec.shredded_at_ns = 0;
+                rec.memtables_zeroized = false;
+                rec.query_cache_invalidated = false;
+                rec.audit_chain_tip = [0; 32];
+                rec.affected_tables
+                    .extend(self.affected_tables_for_named_key(&name)?);
+                rec
+            };
+            record.raft_apply = carried_rec.raft_apply;
+            record.affected_tables.sort();
+            record.affected_tables.dedup();
+
+            if has_key {
+                reapplied += 1;
+            } else {
+                reserved += 1;
+            }
+            work.push(PendingWorkItem { has_key, record });
+        }
+
+        if work.is_empty() {
+            return Ok((0, 0));
+        }
+
+        // c) Save ALL carried names to process as pending in ONE ledger write.
+        self.save_retirements(
+            guard,
+            ring,
+            work.iter().map(|item| item.record.clone()),
+        )?;
+
+        // d) Remove all keys still present locally in ONE vault commit.
+        let keys_to_remove: Vec<&str> = work
+            .iter()
+            .filter(|item| item.has_key)
+            .map(|item| item.record.key_name.as_str())
+            .collect();
+        if !keys_to_remove.is_empty() {
+            ring.commit_named_key_change(
+                |staged| {
+                    for &name in &keys_to_remove {
+                        staged.shred_named_key(name)?;
+                    }
+                    Ok(0)
+                },
+                |staged| self.persist_named_keys_if_master(guard, staged, &self.storage_root),
+            )?;
+        }
+
+        // e) Mark all names as retired (with one rollback guard), purge memtables and flush
+        //    affected tables, then raise `data_generation` and clear `query_cache` BEFORE
+        //    writing audit records so a failed audit append cannot leave cached answers live.
+        let allow_retired_maintenance = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
+        );
+        struct BatchRetiredKeyRollback<'a> {
+            ct: &'a crate::storage::custom_tables::CustomTableStore,
+            marked: Vec<String>,
+            active: bool,
+        }
+        impl Drop for BatchRetiredKeyRollback<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    for name in &self.marked {
+                        self.ct.unmark_retired_named_key(name);
+                    }
+                }
+            }
+        }
+        let mut rollback = BatchRetiredKeyRollback {
+            ct: &self.custom_tables,
+            marked: Vec::new(),
+            active: false,
+        };
+        if allow_retired_maintenance {
+            for item in &work {
+                let name = &item.record.key_name;
+                if !self.custom_tables.is_retired_named_key(name) {
+                    self.custom_tables.mark_retired_named_key(name);
+                    rollback.marked.push(name.clone());
+                    rollback.active = true;
+                }
+            }
+        }
+        for item in &work {
+            self.custom_tables
+                .try_purge_memtables_for_key(&item.record.key_name)?;
+        }
+        if allow_retired_maintenance {
+            let mut tables_to_flush: std::collections::BTreeSet<&str> =
+                std::collections::BTreeSet::new();
+            for item in &work {
+                for table_name in &item.record.affected_tables {
+                    tables_to_flush.insert(table_name.as_str());
+                }
+            }
+            for table_name in tables_to_flush {
+                match self.custom_tables.flush_table(table_name) {
+                    Ok(()) | Err(DbError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        {
+            let db = self
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.data_generation.fetch_add(1, Ordering::SeqCst);
+            db.query_cache
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .clear();
+        }
+
+        // f) One audit record per name with the caller-specified source.
+        let actor = current_audit_actor();
+        for item in &mut work {
+            let record = &mut item.record;
+            record.memtables_zeroized = true;
+            record.query_cache_invalidated = true;
+            record.shredded_at_ns = now_unix_nanos();
+            let audit = self.audit_logger.log_event(
+                &actor,
+                &actor,
+                "*",
+                "kms.crypto_erasure",
+                format!(
+                    "key={},version={},cipher={},tables={},source={audit_source}",
+                    record.key_name,
+                    record.key_version,
+                    record.cipher_suite,
+                    record.affected_tables.len()
+                ),
+                "reapplied",
+            )?;
+            record.audit_chain_tip = decode_hex_32(&audit.entry_hash)
+                .ok_or_else(|| DbError::Storage("invalid audit receipt for erasure".into()))?;
+            record.pending = false;
+        }
+
+        // g) Save ALL finished records in ONE ledger write, then disarm the rollback guard.
+        self.save_retirements(
+            guard,
+            ring,
+            work.iter().map(|item| item.record.clone()),
+        )?;
+        rollback.active = false;
+        if !allow_retired_maintenance {
+            for item in &work {
+                self.custom_tables
+                    .mark_retired_named_key(&item.record.key_name);
+            }
+        }
+        Ok((reapplied, reserved))
+    }
+
     // Returns (keys removed from the vault, names only reserved).
     fn reapply_shredded_key_records(
         &self,
@@ -648,112 +904,12 @@ impl TrajectDb {
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let (ring, _) = self.ensure_named_key_ring()?;
-        let (mut reapplied, mut reserved) = (0usize, 0usize);
-        for (name, ledger_record) in ledger {
-            let has_key = ring.has_named_key(&name)?;
-            let retired_here = self
-                .shredded_keys
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                .get(&name)
-                .is_some_and(|record| !record.pending);
-            if retired_here && !has_key {
-                continue;
-            }
-            // Reserve the name durably before removing key material, as SHRED does.
-            let mut record = ledger_record;
-            record.pending = true;
-            self.save_retirement(&guard, &ring, record.clone())?;
-            if has_key {
-                let version = record.key_version;
-                ring.commit_named_key_change(
-                    |staged| {
-                        staged.shred_named_key(&name)?;
-                        Ok(version)
-                    },
-                    |staged| self.persist_named_keys_if_master(&guard, staged, &self.storage_root),
-                )?;
-            }
-            // As SHRED does, purge for every re-applied record, including a pending one whose
-            // key is already gone, before the receipt records the memtables as zeroized.
-            let allow_retired_maintenance = crate::cluster::apply_level::apply_semantics_at_least(
-                crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
-            );
-            struct ReapplyRetiredKeyRollback<'a> {
-                ct: &'a crate::storage::custom_tables::CustomTableStore,
-                name: &'a str,
-                active: bool,
-            }
-            impl Drop for ReapplyRetiredKeyRollback<'_> {
-                fn drop(&mut self) {
-                    if self.active {
-                        self.ct.unmark_retired_named_key(self.name);
-                    }
-                }
-            }
-            let mut rollback = ReapplyRetiredKeyRollback {
-                ct: &self.custom_tables,
-                name: &name,
-                active: false,
-            };
-            if allow_retired_maintenance && !retired_here {
-                self.custom_tables.mark_retired_named_key(&name);
-                rollback.active = true;
-            }
-            self.custom_tables.try_purge_memtables_for_key(&name)?;
-            if allow_retired_maintenance {
-                for table_name in &record.affected_tables {
-                    match self.custom_tables.flush_table(table_name) {
-                        Ok(()) | Err(DbError::NotFound(_)) => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            record.memtables_zeroized = true;
-            record.query_cache_invalidated = true;
-            record.shredded_at_ns = now_unix_nanos();
-            let actor = current_audit_actor();
-            let audit = self.audit_logger.log_event(
-                &actor,
-                &actor,
-                "*",
-                "kms.crypto_erasure",
-                format!(
-                    "key={name},version={},cipher={},tables={},source=erasure_ledger",
-                    record.key_version,
-                    record.cipher_suite,
-                    record.affected_tables.len()
-                ),
-                "reapplied",
-            )?;
-            record.audit_chain_tip = decode_hex_32(&audit.entry_hash)
-                .ok_or_else(|| DbError::Storage("invalid audit receipt for erasure".into()))?;
-            record.pending = false;
-            self.save_retirement(&guard, &ring, record)?;
-            rollback.active = false;
-            self.custom_tables.mark_retired_named_key(&name);
-            if has_key {
-                reapplied += 1;
-            } else {
-                reserved += 1;
-            }
-        }
-        if reapplied + reserved > 0 {
-            let db = self
-                .inner
-                .write()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            db.data_generation.fetch_add(1, Ordering::SeqCst);
-            db.query_cache
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                .clear();
-        }
-        Ok((reapplied, reserved))
+        self.apply_shredded_key_records_locked(&guard, &ring, ledger, "erasure_ledger")
     }
 
     /// Copy every completed (`!pending`) named-key retirement record (metadata only, no key
     /// material) for inclusion in a Multi-Raft stream snapshot.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn finished_shredded_key_records(&self) -> Result<Vec<ShreddedKeyRecord>> {
         let map = self
             .shredded_keys
@@ -766,78 +922,127 @@ impl TrajectDb {
             .collect())
     }
 
+    /// Copy every named key present in the local retirement ledger (both completed and pending),
+    /// matching startup WAL replay (`src/engine.rs`).
+    pub(crate) fn all_shredded_key_names(&self) -> Result<HashSet<String>> {
+        let map = self
+            .shredded_keys
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(map.keys().cloned().collect())
+    }
+
+    /// Copy `(key_name, pending)` for every record in the local named-key retirement ledger.
+    pub(crate) fn shredded_key_states(&self) -> Result<ShreddedKeyStates> {
+        let map = self
+            .shredded_keys
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(map
+            .iter()
+            .map(|(name, rec)| (name.clone(), rec.pending))
+            .collect())
+    }
+
+    /// Atomically copy completed (`!pending`) retirement records and `(key_name, pending)` states
+    /// of every record in the local ledger under a single read lock for Multi-Raft snapshot export.
+    pub(crate) fn snapshot_shredded_key_export_state(
+        &self,
+    ) -> Result<(Vec<ShreddedKeyRecord>, ShreddedKeyStates)> {
+        let map = self
+            .shredded_keys
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let finished = map
+            .values()
+            .filter(|rec| !rec.pending)
+            .cloned()
+            .collect();
+        let states = map
+            .iter()
+            .map(|(name, rec)| (name.clone(), rec.pending))
+            .collect();
+        Ok((finished, states))
+    }
+
     /// Reconcile completed named-key retirements carried by a Multi-Raft snapshot after the
     /// snapshot's custom-table reset chunk has replaced local table schemas.
     ///
-    /// Returns immediately without touching the audit log when no work remains or when this node
-    /// has no master key. Names that still hold key material or have a pending retirement here
-    /// run through [`Self::shred_named_encryption_key`]; remaining absent names are recorded via
-    /// [`Self::reapply_shredded_key_records`].
+    /// Ignores carried records on a shared Raft store holding (or having held) several shard
+    /// groups, and returns immediately without touching the audit log when no work remains or when
+    /// this node has no master key. Only names carried by `records` are processed; unrelated local
+    /// pending retirements are left untouched.
     pub(crate) fn apply_snapshot_shredded_keys(
         &self,
         records: &[ShreddedKeyRecord],
     ) -> Result<()> {
+        if self.is_shared_raft_store()? {
+            return Ok(());
+        }
         if records.is_empty() {
             return Ok(());
         }
+        let mut carried: BTreeMap<String, ShreddedKeyRecord> = BTreeMap::new();
+        for rec in records {
+            if rec.pending {
+                continue;
+            }
+            let name = crate::crypto::aead::validate_named_key_name(&rec.key_name)?;
+            carried.entry(name.clone()).or_insert_with(|| {
+                let mut normalized = rec.clone();
+                normalized.key_name = name;
+                normalized
+            });
+        }
+        if carried.is_empty() {
+            return Ok(());
+        }
+        self.ensure_writable()?;
+        let guard = self
+            .kms_vault_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let ring = {
             let db = self
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             match db.config.resolved_key_ring().filter(KeyRing::has_master_key) {
-                Some(kr) => kr,
+                Some(kr) => {
+                    if self.custom_tables.key_ring_clone().is_none() {
+                        self.custom_tables.set_key_ring(Some(kr.clone()));
+                    }
+                    kr
+                }
                 None => return Ok(()),
             }
         };
+        let _ = self.apply_shredded_key_records_locked(&guard, &ring, carried, "raft_snapshot")?;
+        Ok(())
+    }
 
-        let mut to_shred: Vec<String> = Vec::new();
-        let mut to_reapply: BTreeMap<String, ShreddedKeyRecord> = BTreeMap::new();
-        let mut seen: HashSet<String> = HashSet::with_capacity(records.len());
-        for rec in records {
-            if rec.pending {
-                continue;
-            }
-            let name = crate::crypto::aead::validate_named_key_name(&rec.key_name)?;
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            let has_key = ring.has_named_key(&name)?;
-            let (finished_here, pending_here) = {
-                let map = self
-                    .shredded_keys
-                    .read()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                match map.get(&name) {
-                    Some(local) if !local.pending => (true, false),
-                    Some(_) => (false, true),
-                    None => (false, false),
-                }
-            };
-            if finished_here && !has_key {
-                self.custom_tables.mark_retired_named_key(&name);
-                continue;
-            }
-            if has_key || pending_here {
-                to_shred.push(name);
-            } else {
-                let mut clean = rec.clone();
-                clean.key_name = name.clone();
-                clean.raft_apply = None;
-                to_reapply.insert(name, clean);
-            }
-        }
+    #[cfg(test)]
+    pub(crate) fn test_reserve_pending_without_removing_key(&self, name: &str) -> Result<()> {
+        let guard = self
+            .kms_vault_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let (ring, _) = self.ensure_named_key_ring()?;
+        let name = crate::crypto::aead::validate_named_key_name(name)?;
+        let record = self.build_local_pending_retirement_record(&ring, &name)?;
+        self.save_retirement(&guard, &ring, record)
+    }
 
-        if to_shred.is_empty() && to_reapply.is_empty() {
-            return Ok(());
-        }
-
-        for name in &to_shred {
-            let _ = self.shred_named_encryption_key(name)?;
-        }
-        if !to_reapply.is_empty() {
-            let _ = self.reapply_shredded_key_records(to_reapply)?;
-        }
+    #[cfg(test)]
+    pub(crate) fn test_reserve_and_remove_pending_key(&self, name: &str) -> Result<()> {
+        let guard = self
+            .kms_vault_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let (ring, _) = self.ensure_named_key_ring()?;
+        let name = crate::crypto::aead::validate_named_key_name(name)?;
+        let pending = self.reserve_and_remove(&guard, &ring, &name)?;
+        assert!(pending.as_ref().is_some_and(|r| r.pending));
         Ok(())
     }
 }
@@ -1291,7 +1496,7 @@ mod tests {
             fs::set_permissions(&audit_path, orig_perms).unwrap();
         }
 
-        // 3. Pending local retirement routes through shred_named_encryption_key and finishes cleanly.
+        // 3. Pending local retirement finishes cleanly through the unified batched helper.
         {
             let mut cfg = DbConfig::new(root.join("pending_resume"));
             cfg.key_ring = Some(KeyRing::new(1, master));
@@ -1312,7 +1517,7 @@ mod tests {
             assert!(db.prove_erasure("k_active").is_ok());
         }
 
-        // 4. Mixed batch: active key goes to shred_named_encryption_key, absent key to reapply.
+        // 4. Mixed batch: active key keeps local fingerprint, absent key keeps carried fingerprint.
         {
             let mut cfg = DbConfig::new(root.join("mixed_batch"));
             cfg.key_ring = Some(KeyRing::new(1, master));
@@ -1335,6 +1540,96 @@ mod tests {
                 proof_b.destroyed_key_fingerprint_blake3,
                 rec_b.destroyed_key_fingerprint_blake3
             );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_snapshot_shredded_keys_300_names_writes_ledger_twice() {
+        let master = crate::crypto::aead::derive_key_from_secret("snap-shred-300-names-master");
+        let root = std::env::temp_dir().join(SpanId::new_random().to_hex());
+
+        let records_300: Vec<ShreddedKeyRecord> = (0..300usize)
+            .map(|i| ShreddedKeyRecord {
+                pending: false,
+                key_name: format!("k_{i:03}"),
+                key_version: 1,
+                cipher_suite: "AES256_GCM".into(),
+                destroyed_key_fingerprint_blake3: [((i % 251) + 1) as u8; 32],
+                shredded_at_ns: 1_700_000_000_000_000_000 + i as u64,
+                affected_tables: vec![],
+                affected_shard_ids: vec![0],
+                memtables_zeroized: true,
+                query_cache_invalidated: true,
+                audit_chain_tip: [0x22; 32],
+                raft_apply: Some((0, 100 + i as u64, 0)),
+            })
+            .collect();
+
+        // Snapshot path: 10 active local keys + 290 absent names + 1 unrelated local pending key.
+        {
+            let mut cfg = DbConfig::new(root.join("snap_300"));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            cfg.audit_fsync = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            for i in 0..10usize {
+                db.query(&format!("CREATE ENCRYPTION KEY k_{i:03}")).unwrap();
+            }
+            db.query("CREATE ENCRYPTION KEY unrelated_pending").unwrap();
+            db.test_reserve_and_remove_pending_key("unrelated_pending")
+                .unwrap();
+
+            reset_shredded_keys_ledger_write_count();
+            db.apply_snapshot_shredded_keys(&records_300).unwrap();
+            assert_eq!(
+                shredded_keys_ledger_write_count(),
+                2,
+                "applying 300 snapshot retirement records must write the ledger exactly twice (pending + finished)"
+            );
+            assert!(db.list_named_encryption_keys().unwrap().is_empty());
+            for i in 0..300usize {
+                let name = format!("k_{i:03}");
+                assert!(db.is_named_key_retired(&name), "{name} must be retired");
+            }
+            assert!(db.prove_erasure("k_000").is_ok());
+            assert!(db.prove_erasure("k_299").is_ok());
+            assert!(
+                !db.is_named_key_retired("unrelated_pending"),
+                "unrelated local pending retirement must not be finished by snapshot apply"
+            );
+            assert!(
+                db.shredded_key_states()
+                    .unwrap()
+                    .contains(&("unrelated_pending".to_string(), true))
+            );
+        }
+
+        // Restore path: reapply_shredded_key_records on 300 names also writes the ledger twice.
+        {
+            let mut cfg = DbConfig::new(root.join("restore_300"));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            cfg.audit_fsync = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            for i in 0..10usize {
+                db.query(&format!("CREATE ENCRYPTION KEY k_{i:03}")).unwrap();
+            }
+            let ledger: BTreeMap<String, ShreddedKeyRecord> = records_300
+                .into_iter()
+                .map(|r| (r.key_name.clone(), r))
+                .collect();
+            reset_shredded_keys_ledger_write_count();
+            let (reapplied, reserved) = db.reapply_shredded_key_records(ledger).unwrap();
+            assert_eq!(
+                shredded_keys_ledger_write_count(),
+                2,
+                "reapplying 300 erasure-ledger records must write the ledger exactly twice"
+            );
+            assert_eq!(reapplied, 10);
+            assert_eq!(reserved, 290);
+            assert!(db.list_named_encryption_keys().unwrap().is_empty());
+            assert!(db.prove_erasure("k_000").is_ok());
+            assert!(db.prove_erasure("k_299").is_ok());
         }
 
         let _ = fs::remove_dir_all(&root);

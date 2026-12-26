@@ -5448,8 +5448,10 @@ struct SnapshotStreamChunk {
     /// Durable LWW span tombstone watermarks `(key, deleted_version)` carried by level-2+
     /// snapshots so catch-up replicas converge on the exact durable tombstone store.
     lww_tombstones: Vec<(SpanLwwKey, u64)>,
-    /// Completed named-key retirement records (`!pending`, no key material) captured at
-    /// `applied_index`. Written in one chunk before custom tables; earlier builds ignore this key.
+    /// Completed named-key retirement records (`!pending`, no key material) of the whole database
+    /// at the time of the export (omitted when the database is a shared Raft store holding, or
+    /// having held, several shard groups). Written in ~1 MiB chunks before custom tables; earlier
+    /// builds ignore this key.
     shredded_keys: Option<Vec<crate::engine::ShreddedKeyRecord>>,
 }
 
@@ -5523,7 +5525,6 @@ struct StreamCatalogImport {
     table_id_remap: HashMap<String, String>,
     dict_json_installed: bool,
     shredded_keys: Vec<crate::engine::ShreddedKeyRecord>,
-    custom_tables_reset_done: bool,
 }
 
 impl SnapshotStreamChunk {
@@ -8650,6 +8651,10 @@ pub struct ShardRaftGroup {
     /// Count of staged snapshots dropped because a migration at index `> target_idx` started
     /// while the snapshot was being built.
     dropped_migration_snapshots: Arc<AtomicU64>,
+    /// Set when the previous staged snapshot was dropped because the local named-key retirement
+    /// ledger changed while building; cleared when a snapshot is published so continuous shreds
+    /// drop at most one snapshot in a row.
+    dropped_shredded_keys_snapshot_prev: Arc<AtomicBool>,
     runtime: Arc<Mutex<ShardRaftRuntime>>,
     pending_snapshot: Mutex<Option<PendingSnapshotAssembly>>,
     pending_stream_snapshot: Mutex<Option<PendingStreamInstall>>,
@@ -9179,6 +9184,7 @@ impl ShardRaftGroup {
             bg_snapshot_backoff_until: Arc::new(Mutex::new(None)),
             last_migration_index: Arc::new(AtomicU64::new(initial_last_migration_index)),
             dropped_migration_snapshots: Arc::new(AtomicU64::new(0)),
+            dropped_shredded_keys_snapshot_prev: Arc::new(AtomicBool::new(false)),
             runtime: Arc::new(Mutex::new(rt)),
             pending_snapshot: Mutex::new(None),
             pending_stream_snapshot: Mutex::new(None),
@@ -12166,11 +12172,7 @@ impl ShardRaftGroup {
             }
         }
         if let Some(ref records) = part.shredded_keys {
-            if import.custom_tables_reset_done {
-                self.db.apply_snapshot_shredded_keys(records)?;
-            } else {
-                import.shredded_keys.extend(records.iter().cloned());
-            }
+            import.shredded_keys.extend(records.iter().cloned());
         }
         if let Some(ref ct_json) = part.custom_tables_json {
             let remap = self
@@ -12189,12 +12191,14 @@ impl ShardRaftGroup {
             self.db.bump_data_generation();
         }
         if let Some(ref ct_chunk) = part.custom_tables_chunk_json {
+            let ledger_keys = self.db.all_shredded_key_names()?;
             if let Some(remap) = self
                 .db
                 .custom_tables()
-                .import_snapshot_chunk_bytes_with_id_remap_and_internal_floats(
+                .import_snapshot_chunk_bytes_with_id_remap_and_retired_keys(
                     ct_chunk.as_bytes(),
                     use_internal_floats,
+                    Some(&ledger_keys),
                 )?
             {
                 if !remap.is_empty() && import.dict_json_installed {
@@ -12203,7 +12207,6 @@ impl ShardRaftGroup {
                         .remap_source_table_identities(&remap)?;
                 }
                 import.table_id_remap = remap;
-                import.custom_tables_reset_done = true;
                 if !import.shredded_keys.is_empty() {
                     let records = std::mem::take(&mut import.shredded_keys);
                     self.db.apply_snapshot_shredded_keys(&records)?;
@@ -13124,6 +13127,8 @@ impl ShardRaftGroup {
             let bg_backoff_until = self.bg_snapshot_backoff_until.clone();
             let last_migration_index = self.last_migration_index.clone();
             let dropped_migration_snapshots = self.dropped_migration_snapshots.clone();
+            let dropped_shredded_keys_snapshot_prev =
+                self.dropped_shredded_keys_snapshot_prev.clone();
             let shutdown = self.shutdown.clone();
             let election_timeout_ms = self.election_timeout_ms;
             let key_ring = self.key_ring.clone();
@@ -13155,6 +13160,7 @@ impl ShardRaftGroup {
                         &snap_lock,
                         &last_migration_index,
                         &dropped_migration_snapshots,
+                        &dropped_shredded_keys_snapshot_prev,
                         &shutdown,
                         election_timeout_ms,
                         key_ring.as_ref(),
@@ -13869,6 +13875,7 @@ impl ShardRaftGroup {
             &self.snapshot_io_lock,
             &self.last_migration_index,
             &self.dropped_migration_snapshots,
+            &self.dropped_shredded_keys_snapshot_prev,
             &self.shutdown,
             self.election_timeout_ms,
             self.key_ring.as_ref(),
@@ -30328,6 +30335,33 @@ fn stream_custom_table_snapshot_section(
     }
 }
 
+/// Split completed named-key retirement records into batches of about `target_raw_bytes`
+/// canonical JSON bytes each (a single record larger than the target travels alone).
+fn emit_shredded_key_chunks(
+    records: Vec<crate::engine::ShreddedKeyRecord>,
+    target_raw_bytes: usize,
+    mut emit: impl FnMut(Vec<crate::engine::ShreddedKeyRecord>) -> Result<()>,
+) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut batch: Vec<crate::engine::ShreddedKeyRecord> = Vec::new();
+    let mut batch_bytes = 0usize;
+    for rec in records {
+        let rec_bytes = rec.to_json().to_canonical_string().len().saturating_add(1);
+        if !batch.is_empty() && batch_bytes.saturating_add(rec_bytes) > target_raw_bytes {
+            emit(std::mem::take(&mut batch))?;
+            batch_bytes = 0;
+        }
+        batch_bytes = batch_bytes.saturating_add(rec_bytes);
+        batch.push(rec);
+    }
+    if !batch.is_empty() {
+        emit(batch)?;
+    }
+    Ok(())
+}
+
 /// Export all `EvalScore` records in `db` whose `trace_id` belongs to `owned_traces`
 /// so per-shard Multi-Raft snapshots replicate ONLY this shard's scores!
 #[allow(clippy::too_many_arguments)]
@@ -30341,6 +30375,7 @@ fn compact_snapshot_io(
     snapshot_io_lock: &Mutex<()>,
     last_migration_index: &AtomicU64,
     dropped_migration_snapshots: &AtomicU64,
+    dropped_shredded_keys_snapshot_prev: &AtomicBool,
     shutdown: &AtomicBool,
     election_timeout_ms: u64,
     key_ring: Option<&KeyRing>,
@@ -30390,6 +30425,7 @@ fn compact_snapshot_io(
         active_features,
         durable_tombstone_snapshot,
         shredded_key_records,
+        shredded_key_states_at_start,
         expected_pin_rows,
     ) = {
         let _apply_guard = apply_lock
@@ -30444,7 +30480,12 @@ fn compact_snapshot_io(
             } else {
                 None
             };
-        let shredded_key_records = db.finished_shredded_key_records()?;
+        let (shredded_key_records, shredded_key_states_at_start) =
+            if db.is_shared_raft_store()? {
+                (Vec::new(), Vec::new())
+            } else {
+                db.snapshot_shredded_key_export_state()?
+            };
         let expected_pin_rows = db.pin_export_snapshot(&export_key)?;
         (
             target_idx,
@@ -30457,6 +30498,7 @@ fn compact_snapshot_io(
             active_features,
             durable_tombstone_snapshot,
             shredded_key_records,
+            shredded_key_states_at_start,
             expected_pin_rows,
         )
     };
@@ -30750,22 +30792,28 @@ fn compact_snapshot_io(
     // `SNAPSHOT_CUSTOM_TABLE_EXPORT_ATTEMPTS` attempts; the spans and scores already staged
     // are kept. Any other error, or a `Conflict` on the last attempt, ends this snapshot
     // attempt: the log stays uncompacted and the next attempt discards the staging directory.
-    if !shredded_key_records.is_empty() {
-        write_chunk_file_with_catalog(
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Vec::new(),
-            Some(shredded_key_records),
-            chunk_count,
-        )?;
-        chunk_count += 1;
-    }
+    const SNAPSHOT_STREAM_SHREDDED_KEYS_CHUNK_RAW_BYTES: usize = 1024 * 1024;
+    emit_shredded_key_chunks(
+        shredded_key_records,
+        SNAPSHOT_STREAM_SHREDDED_KEYS_CHUNK_RAW_BYTES,
+        |batch| {
+            write_chunk_file_with_catalog(
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Some(batch),
+                chunk_count,
+            )?;
+            chunk_count += 1;
+            Ok(())
+        },
+    )?;
     stream_custom_table_snapshot_section(
         db.custom_tables(),
         shard_id,
@@ -30931,16 +30979,30 @@ fn compact_snapshot_io(
     // apply pass). If a migration above `target_idx` ran concurrently, drop the staged snapshot
     // rather than publishing a mixed pre-/post-migration view; the next compaction will build a
     // clean snapshot past the migration.
-    let migration_idx = {
+    let (migration_idx, shredded_key_states_now) = {
         let _apply_guard = apply_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        last_migration_index.load(Ordering::Acquire)
+        let states = if db.is_shared_raft_store()? {
+            Vec::new()
+        } else {
+            db.shredded_key_states()?
+        };
+        (last_migration_index.load(Ordering::Acquire), states)
     };
     if migration_idx > target_idx {
         dropped_migration_snapshots.fetch_add(1, Ordering::Relaxed);
         eprintln!(
             "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] dropping staged snapshot at target_idx={target_idx} because migration at index={migration_idx} started while building (keeping snap_idx={snap_idx})"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(snap_idx);
+    }
+    if shredded_key_states_now != shredded_key_states_at_start
+        && !dropped_shredded_keys_snapshot_prev.swap(true, Ordering::AcqRel)
+    {
+        eprintln!(
+            "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] dropping staged snapshot at target_idx={target_idx} because named-key retirement ledger changed while building (keeping snap_idx={snap_idx})"
         );
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(snap_idx);
@@ -31027,6 +31089,7 @@ fn compact_snapshot_io(
             return Ok(rt.node.snapshot_index);
         }
         rt.node.compact_log(target_idx, snap_bytes)?;
+        dropped_shredded_keys_snapshot_prev.store(false, Ordering::Release);
         rt.compaction_grace_until =
             Some(Instant::now() + Duration::from_millis(election_timeout_ms.max(250)));
         let mut merged = rt.owned_traces.clone();
@@ -71689,6 +71752,1558 @@ mod tests {
         assert!(db_kept_reopened.prove_erasure("k").is_ok());
 
         drop(db_kept_reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two shard groups sharing one `TrajectDb` omit `shredded_keys` on snapshot export and ignore
+    /// them on snapshot install, so group 1's snapshot never destroys `k` before group 0's own log
+    /// runs `["SHRED ENCRYPTION KEY k", "CREATE ROLE r1 ..."]`.
+    #[test]
+    fn shared_db_two_groups_omits_and_ignores_snapshot_shredded_keys() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_RETIRED_KEY_MAINTENANCE,
+        };
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let dir = temp_dir("shared_db_two_groups_shred_keys");
+        let master = derive_key_from_secret("shared-db-two-groups-shred-master");
+
+        let open_db = |sub: &str| -> Arc<TrajectDb> {
+            let mut cfg = DbConfig::new(dir.join(format!("{sub}_db")));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let open_group = |sub: &str,
+                          shard_id: u32,
+                          node_id: u64,
+                          peer_id: u64,
+                          db: Arc<TrajectDb>|
+         -> Arc<ShardRaftGroup> {
+            let raft_dir = dir.join(format!("{sub}_s{shard_id}_raft"));
+            let persist_dir = raft_dir
+                .join("multi_raft")
+                .join(format!("shard_{shard_id}"));
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_RETIRED_KEY_MAINTENANCE),
+            )
+            .unwrap();
+            let mut peers = HashMap::new();
+            peers.insert(
+                peer_id,
+                format!("127.0.0.1:{}", 29200 + shard_id * 10 + peer_id as u32),
+            );
+            let mut cfg = ShardRaftConfig::new(
+                shard_id,
+                node_id,
+                format!("127.0.0.1:{}", 29200 + shard_id * 10 + node_id as u32),
+                peers,
+                raft_dir,
+                db,
+            );
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            cfg.apply_level_max_override = Some(LEVEL_RETIRED_KEY_MAINTENANCE);
+            cfg.snapshot_threshold = 0;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+
+        let elect = |g: &ShardRaftGroup| -> u64 {
+            let mut rt = g.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            assert!(rt
+                .node
+                .handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap());
+            rt.on_became_leader().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+            drop(rt);
+            g.apply_committed().unwrap();
+            t
+        };
+
+        let db_leader = open_db("leader");
+        let s0_leader = open_group("leader", 0, 1, 2, db_leader.clone());
+        let s1_leader = open_group("leader", 1, 1, 2, db_leader.clone());
+        assert!(db_leader.is_shared_raft_store().unwrap());
+        let t0 = elect(&s0_leader);
+        let t1 = elect(&s1_leader);
+
+        db_leader
+            .query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k")
+            .unwrap();
+        db_leader
+            .query(
+                "CREATE TABLE customers (id Int64, name String ENCRYPTED WITH KEY k) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+        db_leader
+            .query("INSERT INTO customers VALUES (1, 'Ada'), (2, 'Bob')")
+            .unwrap();
+
+        let mig_body = migration_json_body(
+            "9",
+            "statements",
+            &[
+                "SHRED ENCRYPTION KEY k",
+                "CREATE ROLE r1 API_KEY 'shared-two-groups-r1-key'",
+            ],
+        );
+        let mut mig_cmd =
+            det_migration_admin_write("/api/v1/admin/migrations/record", mig_body.as_bytes());
+        if let MultiRaftCmd::ApplyLocalHttpWrite {
+            ref mut fencing_term,
+            ..
+        } = mig_cmd
+        {
+            *fencing_term = t0;
+        }
+        let mig_log_bytes = mig_cmd.to_log_bytes(LEVEL_RETIRED_KEY_MAINTENANCE);
+        let mig_idx = {
+            let mut rt = s0_leader.runtime.lock().unwrap();
+            let idx = rt.node.propose(mig_log_bytes.clone()).unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(idx);
+            idx
+        };
+        s0_leader.apply_committed().unwrap();
+        let leader_status = {
+            let rt = s0_leader.runtime.lock().unwrap();
+            assert!(rt.applied_errors.is_empty());
+            rt.applied_http_responses
+                .get(&mig_idx)
+                .map(|r| r.0)
+                .expect("leader must record migration HTTP status")
+        };
+        assert!(matches!(leader_status, 200 | 201));
+        assert!(db_leader.is_named_key_retired("k"));
+        assert!(db_leader.list_named_encryption_keys().unwrap().is_empty());
+        let leader_rec_k = db_leader
+            .finished_shredded_key_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.key_name == "k")
+            .expect("leader has finished record for k");
+
+        // Advance group 1 and compact a snapshot: its chunks MUST carry no shredded_keys.
+        {
+            let mut rt = s1_leader.runtime.lock().unwrap();
+            let idx = rt
+                .node
+                .propose(MultiRaftCmd::Noop.to_log_bytes(LEVEL_RETIRED_KEY_MAINTENANCE))
+                .unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(idx);
+        }
+        s1_leader.apply_committed().unwrap();
+        let s1_snap_idx = s1_leader.force_compact_snapshot().unwrap();
+        let (manifest, s1_snap_term) = {
+            let rt = s1_leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunk_dir = PathBuf::from(&manifest.chunks_dir);
+        let decrypt_kr = KeyRing::new(1, master);
+        let mut s1_chunks = Vec::with_capacity(manifest.chunk_count);
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunk_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let plain = decrypt_snapshot_chunk_from_disk(
+                1,
+                manifest.applied_index,
+                seq,
+                &disk,
+                Some(&decrypt_kr),
+            )
+            .unwrap();
+            let (decoded, _) = SnapshotStreamChunk::decode_with_level(&plain, 1)
+                .unwrap()
+                .unwrap();
+            assert!(
+                decoded.shredded_keys.is_none(),
+                "shared-DB snapshot chunk {seq} must carry no shredded_keys"
+            );
+            s1_chunks.push(plain);
+        }
+
+        // Follower shares one DB across group 0 and group 1 and still holds `k`.
+        let db_follower = open_db("follower");
+        let s0_follower = open_group("follower", 0, 2, 1, db_follower.clone());
+        let s1_follower = open_group("follower", 1, 2, 1, db_follower.clone());
+        assert!(db_follower.is_shared_raft_store().unwrap());
+        db_follower
+            .query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k")
+            .unwrap();
+        db_follower
+            .query(
+                "CREATE TABLE customers (id Int64, name String ENCRYPTED WITH KEY k) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+        db_follower
+            .query("INSERT INTO customers VALUES (1, 'Ada'), (2, 'Bob')")
+            .unwrap();
+
+        // Install group 1's snapshot onto follower's group 1.
+        let total = s1_chunks.len();
+        for (seq, bytes) in s1_chunks.iter().enumerate() {
+            let req = InstallSnapshotReq {
+                term: t1,
+                leader_id: 1,
+                last_included_index: s1_snap_idx,
+                last_included_term: s1_snap_term,
+                data: bytes.clone(),
+            };
+            let resp = s1_follower
+                .handle_install_snapshot_chunk(&req, seq, total, seq + 1 == total)
+                .unwrap();
+            assert!(resp.success);
+        }
+
+        // Also install a crafted group-1 snapshot chunk carrying `k` to confirm the receiver guard
+        // ignores carried shredded_keys on a shared Raft store.
+        let crafted_idx = s1_snap_idx + 1;
+        let crafted_chunk = SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_STREAM_FORMAT_VERSION_SCOPED_KEYED,
+            shard_id: 1,
+            chunk_seq: 0,
+            total_chunks: 1,
+            applied_index: crafted_idx,
+            fencing_term: t1,
+            fencing_leader_id: 1,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            active_features: BTreeMap::new(),
+            catalog_part: None,
+            lww_tombstones: Vec::new(),
+            shredded_keys: Some(vec![leader_rec_k]),
+        };
+        let crafted_req = InstallSnapshotReq {
+            term: t1,
+            leader_id: 1,
+            last_included_index: crafted_idx,
+            last_included_term: s1_snap_term,
+            data: crafted_chunk.to_bytes_at_level(Some(LEVEL_RETIRED_KEY_MAINTENANCE)),
+        };
+        let crafted_resp = s1_follower
+            .handle_install_snapshot_chunk(&crafted_req, 0, 1, true)
+            .unwrap();
+        assert!(crafted_resp.success);
+
+        // Follower MUST still hold `k` until group 0's own log destroys it.
+        assert!(
+            db_follower
+                .list_named_encryption_keys()
+                .unwrap()
+                .iter()
+                .any(|info| info.name == "k"),
+            "shared-DB follower must keep k until its own shard log destroys it"
+        );
+        assert!(!db_follower.is_named_key_retired("k"));
+
+        // Now apply group 0's migration `["SHRED ENCRYPTION KEY k", "CREATE ROLE r1 ..."]`.
+        let mig_entry = RaftLogEntry {
+            index: mig_idx,
+            term: t0,
+            command: mig_log_bytes,
+        };
+        let out = s0_follower.apply_single_entry(&mig_entry, false).unwrap();
+        assert!(
+            out.apply_error.is_none(),
+            "group 0 migration on follower must succeed: {:?}",
+            out.apply_error
+        );
+        assert_eq!(
+            out.http_response.as_ref().map(|r| r.0),
+            Some(leader_status),
+            "follower group 0 migration must answer the same HTTP status as the leader"
+        );
+        assert!(db_follower.list_named_encryption_keys().unwrap().is_empty());
+        assert!(db_follower.is_named_key_retired("k"));
+        assert!(db_follower.prove_erasure("k").is_ok());
+        assert!(
+            db_follower
+                .query("SHOW ROLES")
+                .unwrap()
+                .rows
+                .iter()
+                .any(|r| r.first().and_then(|v| v.as_str()) == Some("r1")),
+            "CREATE ROLE r1 after SHRED in the same migration must succeed on follower"
+        );
+
+        drop((s0_leader, s1_leader, s0_follower, s1_follower, db_leader, db_follower));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// On a single-group shard, snapshot install preserves the carried `raft_apply` position so
+    /// replaying the exact same SHRED log entry after install (as when `applied_index.state` write
+    /// failed once) answers 200 instead of 404.
+    #[test]
+    fn snapshot_preserves_raft_apply_position_for_shred_replay() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_RETIRED_KEY_MAINTENANCE,
+        };
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let dir = temp_dir("snap_shred_preserves_raft_apply");
+        let master = derive_key_from_secret("snap-shred-raft-apply-master");
+
+        let open_db = |sub: &str| -> Arc<TrajectDb> {
+            let mut cfg = DbConfig::new(dir.join(format!("{sub}_db")));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let open_group = |sub: &str, node_id: u64, peer_id: u64, db: Arc<TrajectDb>| {
+            let raft_dir = dir.join(format!("{sub}_raft"));
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_RETIRED_KEY_MAINTENANCE),
+            )
+            .unwrap();
+            let mut peers = HashMap::new();
+            peers.insert(peer_id, format!("127.0.0.1:{}", 29300 + peer_id));
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                format!("127.0.0.1:{}", 29300 + node_id),
+                peers,
+                raft_dir,
+                db,
+            );
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            cfg.apply_level_max_override = Some(LEVEL_RETIRED_KEY_MAINTENANCE);
+            cfg.snapshot_threshold = 0;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+
+        let db_leader = open_db("leader");
+        let leader = open_group("leader", 1, 2, db_leader.clone());
+        let term = {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            assert!(rt
+                .node
+                .handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap());
+            rt.on_became_leader().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+            t
+        };
+        leader.apply_committed().unwrap();
+
+        db_leader
+            .query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k")
+            .unwrap();
+        let mut shred_cmd = det_migration_admin_write(
+            "/api/v1/query",
+            br#"{"query":"SHRED ENCRYPTION KEY k"}"#,
+        );
+        if let MultiRaftCmd::ApplyLocalHttpWrite {
+            ref mut fencing_term,
+            ..
+        } = shred_cmd
+        {
+            *fencing_term = term;
+        }
+        let shred_bytes = shred_cmd.to_log_bytes(LEVEL_RETIRED_KEY_MAINTENANCE);
+        let shred_idx = {
+            let mut rt = leader.runtime.lock().unwrap();
+            let idx = rt.node.propose(shred_bytes.clone()).unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(idx);
+            idx
+        };
+        leader.apply_committed().unwrap();
+        {
+            let rt = leader.runtime.lock().unwrap();
+            assert_eq!(
+                rt.applied_http_responses.get(&shred_idx).map(|r| r.0),
+                Some(200)
+            );
+        }
+
+        let snap_idx = leader.force_compact_snapshot().unwrap();
+        let (manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunk_dir = PathBuf::from(&manifest.chunks_dir);
+        let decrypt_kr = KeyRing::new(1, master);
+        let mut chunks = Vec::with_capacity(manifest.chunk_count);
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunk_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            chunks.push(
+                decrypt_snapshot_chunk_from_disk(
+                    0,
+                    manifest.applied_index,
+                    seq,
+                    &disk,
+                    Some(&decrypt_kr),
+                )
+                .unwrap(),
+            );
+        }
+
+        let same_entry = RaftLogEntry {
+            index: shred_idx,
+            term,
+            command: shred_bytes.clone(),
+        };
+        let later_entry = RaftLogEntry {
+            index: shred_idx + 10,
+            term,
+            command: shred_bytes,
+        };
+
+        // Test both a follower that still holds active `k` and an empty follower without `k`.
+        for (label, node_id, create_local_key) in [
+            ("follower_held_k", 2u64, true),
+            ("follower_empty", 3u64, false),
+        ] {
+            let db = open_db(label);
+            if create_local_key {
+                db.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k").unwrap();
+            }
+            let follower = open_group(label, node_id, 1, db.clone());
+            let total = chunks.len();
+            for (seq, bytes) in chunks.iter().enumerate() {
+                let req = InstallSnapshotReq {
+                    term,
+                    leader_id: 1,
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    data: bytes.clone(),
+                };
+                let resp = follower
+                    .handle_install_snapshot_chunk(&req, seq, total, seq + 1 == total)
+                    .unwrap();
+                assert!(resp.success);
+            }
+
+            // Replaying the exact same log entry answers 200, not 404.
+            let replay_out = follower.apply_single_entry(&same_entry, false).unwrap();
+            assert!(
+                replay_out.apply_error.is_none(),
+                "{label}: replay of same SHRED entry must not error: {:?}",
+                replay_out.apply_error
+            );
+            assert_eq!(
+                replay_out.http_response.as_ref().map(|r| r.0),
+                Some(200),
+                "{label}: replay of same SHRED entry after snapshot install must answer 200, not 404"
+            );
+
+            // A distinct later direct-HTTP SHRED entry at another index fails NotFound on follower.
+            let later_res = follower.apply_single_entry(&later_entry, false);
+            assert!(
+                matches!(later_res, Err(DbError::NotFound(_))),
+                "{label}: distinct later direct SHRED entry must fail NotFound, got err={:?}",
+                later_res.err()
+            );
+
+            // A distinct later migration shredding `k` answers 404 (not 200).
+            let later_mig_body =
+                migration_json_body("10", "statements", &["SHRED ENCRYPTION KEY k"]);
+            let later_mig_cmd = det_migration_admin_write(
+                "/api/v1/admin/migrations/record",
+                later_mig_body.as_bytes(),
+            );
+            let later_mig_entry = RaftLogEntry {
+                index: shred_idx + 11,
+                term,
+                command: later_mig_cmd.to_log_bytes(LEVEL_RETIRED_KEY_MAINTENANCE),
+            };
+            let later_mig_out = follower.apply_single_entry(&later_mig_entry, false).unwrap();
+            assert_eq!(
+                later_mig_out.http_response.as_ref().map(|r| r.0),
+                Some(404),
+                "{label}: distinct later migration for already-retired key must answer 404"
+            );
+        }
+
+        // Migration replay check: leader runs migration "9" (`SHRED ENCRYPTION KEY k_mig`),
+        // follower installs a stream carrying `rec_k_mig` (preserving `raft_apply`), and replaying
+        // the exact same migration entry answers 200 instead of 404.
+        {
+            db_leader
+                .query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k_mig")
+                .unwrap();
+            let mig9_body =
+                migration_json_body("9", "statements", &["SHRED ENCRYPTION KEY k_mig"]);
+            let mut mig9_cmd = det_migration_admin_write(
+                "/api/v1/admin/migrations/record",
+                mig9_body.as_bytes(),
+            );
+            if let MultiRaftCmd::ApplyLocalHttpWrite {
+                ref mut fencing_term,
+                ..
+            } = mig9_cmd
+            {
+                *fencing_term = term;
+            }
+            let mig9_bytes = mig9_cmd.to_log_bytes(LEVEL_RETIRED_KEY_MAINTENANCE);
+            let mig9_idx = {
+                let mut rt = leader.runtime.lock().unwrap();
+                let idx = rt.node.propose(mig9_bytes.clone()).unwrap();
+                rt.node.commit_index = rt.node.commit_index.max(idx);
+                idx
+            };
+            leader.apply_committed().unwrap();
+            let rec_k_mig = db_leader
+                .finished_shredded_key_records()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.key_name == "k_mig")
+                .expect("leader has finished record for k_mig");
+
+            for (label, node_id, create_local_key) in [
+                ("mig_follower_held", 4u64, true),
+                ("mig_follower_empty", 5u64, false),
+            ] {
+                let db = open_db(label);
+                if create_local_key {
+                    db.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k_mig")
+                        .unwrap();
+                }
+                let follower = open_group(label, node_id, 1, db.clone());
+                let chunk = SnapshotStreamChunk {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 0,
+                    chunk_seq: 0,
+                    total_chunks: 1,
+                    applied_index: mig9_idx,
+                    fencing_term: term,
+                    fencing_leader_id: 1,
+                    spans: Vec::new(),
+                    scores: Vec::new(),
+                    custom_tables_json: None,
+                    custom_tables_chunk_json: None,
+                    keyed_tables_json: None,
+                    builtin_schema_extensions_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    active_features: BTreeMap::new(),
+                    catalog_part: None,
+                    lww_tombstones: Vec::new(),
+                    shredded_keys: Some(vec![rec_k_mig.clone()]),
+                };
+                let req = InstallSnapshotReq {
+                    term,
+                    leader_id: 1,
+                    last_included_index: mig9_idx,
+                    last_included_term: term,
+                    data: chunk.to_bytes_at_level(Some(LEVEL_RETIRED_KEY_MAINTENANCE)),
+                };
+                assert!(follower
+                    .handle_install_snapshot_chunk(&req, 0, 1, true)
+                    .unwrap()
+                    .success);
+
+                let mig9_entry = RaftLogEntry {
+                    index: mig9_idx,
+                    term,
+                    command: mig9_bytes.clone(),
+                };
+                let out = follower.apply_single_entry(&mig9_entry, false).unwrap();
+                assert!(out.apply_error.is_none());
+                assert_eq!(
+                    out.http_response.as_ref().map(|r| r.0),
+                    Some(200),
+                    "{label}: replaying exact migration entry after snapshot install must answer 200, not 404"
+                );
+            }
+        }
+
+        drop((leader, db_leader));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A follower holding `k` gets deduplicated `affected_tables == ["customers"]`, writes its
+    /// `kms.crypto_erasure` audit record with `source=raft_snapshot`, and invalidates cached
+    /// `SELECT` answers before the audit write so a failed audit append cannot leave cached rows
+    /// readable.
+    #[test]
+    fn snapshot_follower_holding_key_dedups_tables_sets_audit_source_and_clears_cache_on_audit_failure() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_RETIRED_KEY_MAINTENANCE,
+        };
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let dir = temp_dir("snap_shred_dedup_source_cache");
+        let master = derive_key_from_secret("snap-shred-dedup-source-cache-master");
+        let fault_path = |db: &TrajectDb| {
+            crate::security::enterprise::audit_anchor_paths(&db.audit_logger().path())
+                .1
+                .with_extension("json.tmp")
+        };
+
+        let open_db = |sub: &str| -> Arc<TrajectDb> {
+            let mut cfg = DbConfig::new(dir.join(format!("{sub}_db")));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let open_group = |sub: &str, node_id: u64, peer_id: u64, db: Arc<TrajectDb>| {
+            let raft_dir = dir.join(format!("{sub}_raft"));
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_RETIRED_KEY_MAINTENANCE),
+            )
+            .unwrap();
+            let mut peers = HashMap::new();
+            peers.insert(peer_id, format!("127.0.0.1:{}", 29400 + peer_id));
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                format!("127.0.0.1:{}", 29400 + node_id),
+                peers,
+                raft_dir,
+                db,
+            );
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            cfg.apply_level_max_override = Some(LEVEL_RETIRED_KEY_MAINTENANCE);
+            cfg.snapshot_threshold = 0;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+
+        let db_leader = open_db("leader");
+        let leader = open_group("leader", 1, 2, db_leader.clone());
+        let term = {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            assert!(rt
+                .node
+                .handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap());
+            rt.on_became_leader().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+            t
+        };
+        leader.apply_committed().unwrap();
+
+        let commit = |cmd: MultiRaftCmd| {
+            let mut rt = leader.runtime.lock().unwrap();
+            let idx = rt
+                .node
+                .propose(cmd.to_log_bytes(LEVEL_RETIRED_KEY_MAINTENANCE))
+                .unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(idx);
+            drop(rt);
+            leader.apply_committed().unwrap();
+        };
+
+        db_leader
+            .query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k")
+            .unwrap();
+        commit(MultiRaftCmd::execute_ddl(
+            term,
+            "CREATE TABLE customers (id Int64, name String ENCRYPTED WITH KEY k) ENGINE = MergeTree ORDER BY id".into(),
+            None,
+        ));
+        commit(MultiRaftCmd::execute_ddl(
+            term,
+            "INSERT INTO customers VALUES (1, 'Ada'), (2, 'Bob')".into(),
+            None,
+        ));
+        commit(MultiRaftCmd::execute_ddl(
+            term,
+            "SHRED ENCRYPTION KEY k".into(),
+            None,
+        ));
+
+        let snap_idx = leader.force_compact_snapshot().unwrap();
+        let (manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunk_dir = PathBuf::from(&manifest.chunks_dir);
+        let decrypt_kr = KeyRing::new(1, master);
+        let mut chunks = Vec::with_capacity(manifest.chunk_count);
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunk_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            chunks.push(
+                decrypt_snapshot_chunk_from_disk(
+                    0,
+                    manifest.applied_index,
+                    seq,
+                    &disk,
+                    Some(&decrypt_kr),
+                )
+                .unwrap(),
+            );
+        }
+
+        // 1. Clean follower holding `k` and `customers`: affected_tables is `["customers"]` once
+        //    and the audit event carries `source=raft_snapshot`.
+        {
+            let db = open_db("follower_clean");
+            db.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k").unwrap();
+            db.query(
+                "CREATE TABLE customers (id Int64, name String ENCRYPTED WITH KEY k) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO customers VALUES (1, 'Ada'), (2, 'Bob')")
+                .unwrap();
+            let follower = open_group("follower_clean", 2, 1, db.clone());
+            let total = chunks.len();
+            for (seq, bytes) in chunks.iter().enumerate() {
+                let req = InstallSnapshotReq {
+                    term,
+                    leader_id: 1,
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    data: bytes.clone(),
+                };
+                let resp = follower
+                    .handle_install_snapshot_chunk(&req, seq, total, seq + 1 == total)
+                    .unwrap();
+                assert!(resp.success);
+            }
+            let proof = db.prove_erasure("k").unwrap();
+            assert_eq!(
+                proof.affected_tables,
+                vec!["customers".to_string()],
+                "affected_tables must contain 'customers' once without duplicates"
+            );
+            let audit_text = fs::read_to_string(db.audit_logger().path()).unwrap();
+            let erasure_lines: Vec<&str> = audit_text
+                .lines()
+                .filter(|l| l.contains("kms.crypto_erasure"))
+                .collect();
+            assert_eq!(erasure_lines.len(), 1);
+            assert!(
+                erasure_lines[0].contains("source=raft_snapshot"),
+                "expected source=raft_snapshot in audit record, got: {}",
+                erasure_lines[0]
+            );
+        }
+
+        // 2. Follower holding `k` with a cached `SELECT name` whose audit write fails during
+        //    snapshot install: the install fails and the cached SELECT is no longer answered.
+        {
+            let db = open_db("follower_audit_fail");
+            db.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k").unwrap();
+            db.query(
+                "CREATE TABLE customers (id Int64, name String ENCRYPTED WITH KEY k) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO customers VALUES (1, 'Ada'), (2, 'Bob')")
+                .unwrap();
+            let q = "SELECT name FROM customers ORDER BY id";
+            let r1 = db.query(q).unwrap();
+            assert_eq!(
+                r1.rows,
+                vec![
+                    vec![JsonValue::String("Ada".into())],
+                    vec![JsonValue::String("Bob".into())],
+                ]
+            );
+            let hits_before = db.stats().unwrap().query_cache_hits;
+            let r2 = db.query(q).unwrap();
+            assert_eq!(r2.rows, r1.rows);
+            assert!(
+                db.stats().unwrap().query_cache_hits > hits_before,
+                "second SELECT name must hit query_cache before snapshot install"
+            );
+
+            let follower = open_group("follower_audit_fail", 3, 1, db.clone());
+            let audit_path = db.audit_logger().path();
+            let orig_perms = fs::metadata(&audit_path).unwrap().permissions();
+            let mut ro_perms = orig_perms.clone();
+            ro_perms.set_readonly(true);
+            fs::set_permissions(&audit_path, ro_perms).unwrap();
+            let fault = fault_path(&db);
+            fs::create_dir_all(&fault).unwrap();
+
+            let total = chunks.len();
+            let mut last_res = None;
+            for (seq, bytes) in chunks.iter().enumerate() {
+                let req = InstallSnapshotReq {
+                    term,
+                    leader_id: 1,
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    data: bytes.clone(),
+                };
+                last_res = Some(follower.handle_install_snapshot_chunk(
+                    &req,
+                    seq,
+                    total,
+                    seq + 1 == total,
+                ));
+            }
+            assert!(
+                last_res.unwrap().is_err(),
+                "snapshot install must fail when audit write fails for a key requiring retirement"
+            );
+            assert!(
+                follower.runtime.lock().unwrap().snapshot_install_pending(),
+                "follower must remain in snapshot_install_pending while audit write fails"
+            );
+            // Even while audit is still broken, the cached SELECT MUST NOT be answered anymore.
+            assert!(
+                db.query(q).is_err(),
+                "cached SELECT name must fail after key removal even when audit write failed"
+            );
+            assert!(db.list_named_encryption_keys().unwrap().is_empty());
+            assert!(db.prove_erasure("k").is_err());
+
+            // Repair audit file and reinstall: finishes cleanly with deduped tables + source tag.
+            fs::remove_dir(&fault).unwrap();
+            fs::set_permissions(&audit_path, orig_perms).unwrap();
+            for (seq, bytes) in chunks.iter().enumerate() {
+                let req = InstallSnapshotReq {
+                    term,
+                    leader_id: 1,
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    data: bytes.clone(),
+                };
+                let resp = follower
+                    .handle_install_snapshot_chunk(&req, seq, total, seq + 1 == total)
+                    .unwrap();
+                assert!(resp.success);
+            }
+            let proof = db.prove_erasure("k").unwrap();
+            assert_eq!(proof.affected_tables, vec!["customers".to_string()]);
+            let audit_text = fs::read_to_string(&audit_path).unwrap();
+            assert!(
+                audit_text
+                    .lines()
+                    .any(|l| l.contains("kms.crypto_erasure") && l.contains("source=raft_snapshot")),
+                "repaired install must record source=raft_snapshot"
+            );
+        }
+
+        drop((leader, db_leader));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A snapshot that does not carry `k` when `k` is pending on the follower:
+    /// (a) key still present: `SELECT name` answers and the key stays;
+    /// (b) key gone: row import succeeds using all ledger names, `k` stays pending, and a later
+    ///     SHRED through the Raft log completes cleanly.
+    #[test]
+    fn snapshot_without_k_preserves_local_pending_retirement_with_and_without_key() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_RETIRED_KEY_MAINTENANCE,
+        };
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let dir = temp_dir("snap_without_k_pending_local");
+        let master = derive_key_from_secret("snap-without-k-pending-master");
+
+        let open_db = |sub: &str| -> Arc<TrajectDb> {
+            let mut cfg = DbConfig::new(dir.join(format!("{sub}_db")));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let open_group = |sub: &str, node_id: u64, peer_id: u64, db: Arc<TrajectDb>| {
+            let raft_dir = dir.join(format!("{sub}_raft"));
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_RETIRED_KEY_MAINTENANCE),
+            )
+            .unwrap();
+            let mut peers = HashMap::new();
+            peers.insert(peer_id, format!("127.0.0.1:{}", 29500 + peer_id));
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                format!("127.0.0.1:{}", 29500 + node_id),
+                peers,
+                raft_dir,
+                db,
+            );
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            cfg.apply_level_max_override = Some(LEVEL_RETIRED_KEY_MAINTENANCE);
+            cfg.snapshot_threshold = 0;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+
+        let db_leader = open_db("leader");
+        let leader = open_group("leader", 1, 2, db_leader.clone());
+        let term = {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            assert!(rt
+                .node
+                .handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap());
+            rt.on_became_leader().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+            t
+        };
+        leader.apply_committed().unwrap();
+
+        let commit = |cmd: MultiRaftCmd| {
+            let mut rt = leader.runtime.lock().unwrap();
+            let idx = rt
+                .node
+                .propose(cmd.to_log_bytes(LEVEL_RETIRED_KEY_MAINTENANCE))
+                .unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(idx);
+            drop(rt);
+            leader.apply_committed().unwrap();
+        };
+
+        // Leader keeps `k` active and shreds an unrelated key `other_k` so the snapshot carries
+        // `other_k` (exercising apply_snapshot_shredded_keys) while NOT naming `k`.
+        db_leader
+            .query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k")
+            .unwrap();
+        db_leader
+            .query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY other_k")
+            .unwrap();
+        commit(MultiRaftCmd::execute_ddl(
+            term,
+            "CREATE TABLE customers (id Int64, name String ENCRYPTED WITH KEY k) ENGINE = MergeTree ORDER BY id".into(),
+            None,
+        ));
+        commit(MultiRaftCmd::execute_ddl(
+            term,
+            "INSERT INTO customers VALUES (1, 'Ada'), (2, 'Bob')".into(),
+            None,
+        ));
+        commit(MultiRaftCmd::execute_ddl(
+            term,
+            "SHRED ENCRYPTION KEY other_k".into(),
+            None,
+        ));
+
+        let snap_idx = leader.force_compact_snapshot().unwrap();
+        let (manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunk_dir = PathBuf::from(&manifest.chunks_dir);
+        let decrypt_kr = KeyRing::new(1, master);
+        let mut chunks = Vec::with_capacity(manifest.chunk_count);
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunk_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            chunks.push(
+                decrypt_snapshot_chunk_from_disk(
+                    0,
+                    manifest.applied_index,
+                    seq,
+                    &disk,
+                    Some(&decrypt_kr),
+                )
+                .unwrap(),
+            );
+        }
+
+        // (a) `k` is pending on the follower and key `k` is still in the vault.
+        {
+            let db_a = open_db("follower_pending_key_present");
+            db_a.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k").unwrap();
+            db_a.test_reserve_pending_without_removing_key("k").unwrap();
+            let follower_a = open_group("follower_pending_key_present", 2, 1, db_a.clone());
+
+            let total = chunks.len();
+            for (seq, bytes) in chunks.iter().enumerate() {
+                let req = InstallSnapshotReq {
+                    term,
+                    leader_id: 1,
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    data: bytes.clone(),
+                };
+                let resp = follower_a
+                    .handle_install_snapshot_chunk(&req, seq, total, seq + 1 == total)
+                    .unwrap();
+                assert!(resp.success);
+            }
+
+            assert!(db_a.is_named_key_retired("other_k"));
+            assert_eq!(
+                db_a.query("SELECT name FROM customers ORDER BY id")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![JsonValue::String("Ada".into())],
+                    vec![JsonValue::String("Bob".into())],
+                ],
+                "case (a): SELECT name must answer when key k is still present"
+            );
+            assert!(
+                db_a.list_named_encryption_keys()
+                    .unwrap()
+                    .iter()
+                    .any(|info| info.name == "k"),
+                "case (a): key k must stay in the local vault"
+            );
+            assert!(
+                db_a.shredded_key_states()
+                    .unwrap()
+                    .contains(&("k".to_string(), true)),
+                "case (a): local pending record for k must stay pending"
+            );
+            assert!(!db_a.is_named_key_retired("k"));
+        }
+
+        // (b) `k` is pending on the follower and key `k` is already gone from the vault.
+        {
+            let db_b = open_db("follower_pending_key_gone");
+            db_b.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k").unwrap();
+            db_b.test_reserve_and_remove_pending_key("k").unwrap();
+            assert!(db_b.list_named_encryption_keys().unwrap().is_empty());
+            assert!(!db_b.custom_tables().is_retired_named_key("k"));
+
+            let follower_b = open_group("follower_pending_key_gone", 3, 1, db_b.clone());
+            let total = chunks.len();
+            for (seq, bytes) in chunks.iter().enumerate() {
+                let req = InstallSnapshotReq {
+                    term,
+                    leader_id: 1,
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    data: bytes.clone(),
+                };
+                let resp = follower_b
+                    .handle_install_snapshot_chunk(&req, seq, total, seq + 1 == total)
+                    .unwrap();
+                assert!(
+                    resp.success,
+                    "case (b): snapshot install must succeed when k is pending and key is gone"
+                );
+            }
+
+            assert!(db_b.is_named_key_retired("other_k"));
+            assert_eq!(
+                db_b.query("SELECT id FROM customers ORDER BY id")
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]],
+                "case (b): unencrypted columns must survive row import"
+            );
+            assert!(db_b.query("SELECT name FROM customers").is_err());
+            assert!(
+                db_b.shredded_key_states()
+                    .unwrap()
+                    .contains(&("k".to_string(), true)),
+                "case (b): k must stay pending until replicated SHRED completes it"
+            );
+            assert!(!db_b.is_named_key_retired("k"));
+            assert!(!db_b.custom_tables().is_retired_named_key("k"));
+            assert!(db_b.prove_erasure("k").is_err());
+
+            // A later SHRED through the Raft log completes cleanly.
+            let shred_cmd = MultiRaftCmd::execute_ddl(
+                term,
+                "SHRED ENCRYPTION KEY k".into(),
+                None,
+            );
+            let ae = AppendEntriesReq {
+                term,
+                leader_id: 1,
+                prev_log_index: snap_idx,
+                prev_log_term: snap_term,
+                entries: vec![RaftLogEntry {
+                    index: snap_idx + 1,
+                    term,
+                    command: shred_cmd.to_log_bytes(LEVEL_RETIRED_KEY_MAINTENANCE),
+                }],
+                leader_commit: snap_idx + 1,
+            };
+            let (ae_resp, _) = follower_b.handle_append_entries_deferred(&ae).unwrap();
+            assert!(ae_resp.success);
+            follower_b.apply_committed().unwrap();
+            {
+                let rt = follower_b.runtime.lock().unwrap();
+                assert!(
+                    !rt.apply_halted,
+                    "case (b): later SHRED through log must not halt: {:?}",
+                    rt.last_apply_error
+                );
+                assert!(rt.applied_errors.is_empty());
+            }
+            assert_eq!(follower_b.last_applied_index(), snap_idx + 1);
+            assert!(db_b.is_named_key_retired("k"));
+            assert!(db_b.custom_tables().is_retired_named_key("k"));
+            assert!(db_b.prove_erasure("k").is_ok());
+            assert_eq!(
+                db_b.query("SELECT id FROM customers ORDER BY id")
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+            );
+        }
+
+        drop((leader, db_leader));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Running `SHRED ENCRYPTION KEY k` as `ExecuteDdl` from the span-export page hook drops the
+    /// first staged snapshot so the next compaction captures `k`. At most one snapshot is dropped
+    /// in a row (cleared when a snapshot is published).
+    #[test]
+    fn snapshot_drops_once_when_execute_ddl_shred_runs_during_span_export() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_RETIRED_KEY_MAINTENANCE,
+        };
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+        use std::sync::mpsc;
+
+        let dir = temp_dir("snap_shred_page_hook_drop");
+        let master = derive_key_from_secret("snap-shred-page-hook-master");
+
+        let mut db_cfg = DbConfig::new(dir.join("leader_db"));
+        db_cfg.key_ring = Some(KeyRing::new(1, master));
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+        let raft_dir = dir.join("leader_raft");
+        let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&persist_dir).unwrap();
+        fs::write(
+            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_RETIRED_KEY_MAINTENANCE),
+        )
+        .unwrap();
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:29602".to_string());
+        let mut cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:29601", peers, raft_dir, db.clone());
+        cfg.key_ring = Some(KeyRing::new(1, master));
+        cfg.apply_level_max_override = Some(LEVEL_RETIRED_KEY_MAINTENANCE);
+        cfg.snapshot_threshold = 0;
+        let leader = ShardRaftGroup::open(cfg).unwrap();
+
+        let term = {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            assert!(rt
+                .node
+                .handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap());
+            rt.on_became_leader().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+            t
+        };
+        leader.apply_committed().unwrap();
+
+        let commit = |cmd: MultiRaftCmd| {
+            let mut rt = leader.runtime.lock().unwrap();
+            let idx = rt
+                .node
+                .propose(cmd.to_log_bytes(LEVEL_RETIRED_KEY_MAINTENANCE))
+                .unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(idx);
+            drop(rt);
+            leader.apply_committed().unwrap();
+        };
+
+        let ingest_one_span = |tag: &str| {
+            let sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: tag.to_string(),
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_000_000_500,
+                ..Span::default()
+            };
+            commit(MultiRaftCmd::from_spans(term, &[sp]));
+        };
+
+        db.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k").unwrap();
+        commit(MultiRaftCmd::execute_ddl(
+            term,
+            "CREATE TABLE customers (id Int64, name String ENCRYPTED WITH KEY k) ENGINE = MergeTree ORDER BY id".into(),
+            None,
+        ));
+        commit(MultiRaftCmd::execute_ddl(
+            term,
+            "INSERT INTO customers VALUES (1, 'Ada'), (2, 'Bob')".into(),
+            None,
+        ));
+        ingest_one_span("baseline");
+        let base_snap = leader.force_compact_snapshot().unwrap();
+        assert!(base_snap > 0);
+
+        let compact_with_mid_export_shred = |key_name: &str| -> u64 {
+            ingest_one_span(key_name);
+            let (paused_tx, paused_rx) = mpsc::channel::<()>();
+            let (resume_tx, resume_rx) = mpsc::channel::<()>();
+            let resume_rx = Arc::new(Mutex::new(resume_rx));
+            let fired = Arc::new(AtomicBool::new(false));
+            let fired_c = fired.clone();
+            leader.set_test_after_span_export_page_hook(Some(Box::new(move |offset| {
+                if offset == 0 && !fired_c.swap(true, Ordering::SeqCst) {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.lock().unwrap().recv();
+                }
+            })));
+            let g = leader.clone();
+            let handle = thread::spawn(move || g.force_compact_snapshot());
+            paused_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("span export page hook must fire");
+            commit(MultiRaftCmd::execute_ddl(
+                term,
+                format!("SHRED ENCRYPTION KEY {key_name}"),
+                None,
+            ));
+            let _ = resume_tx.send(());
+            let res = handle.join().unwrap().unwrap();
+            leader.set_test_after_span_export_page_hook(None);
+            assert!(fired.load(Ordering::SeqCst));
+            res
+        };
+
+        // 1. First snapshot sees ExecuteDdl SHRED of `k` mid-export and is dropped.
+        let first_idx = compact_with_mid_export_shred("k");
+        assert_eq!(
+            first_idx, base_snap,
+            "first snapshot must be dropped when ExecuteDdl SHRED runs during span export"
+        );
+        assert_eq!(leader.runtime.lock().unwrap().node.snapshot_index, base_snap);
+        assert_eq!(leader.dropped_migration_snapshots(), 0);
+        assert!(!leader.persist_dir.join("snapshot_stream_v2.tmp").exists());
+
+        // 2. Next snapshot succeeds and carries `k`.
+        let second_idx = leader.force_compact_snapshot().unwrap();
+        assert!(second_idx > base_snap);
+        let carried_names = {
+            let rt = leader.runtime.lock().unwrap();
+            let manifest = SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap();
+            let chunk_dir = PathBuf::from(&manifest.chunks_dir);
+            let decrypt_kr = KeyRing::new(1, master);
+            let mut names = Vec::new();
+            for seq in 0..manifest.chunk_count {
+                let disk = fs::read(chunk_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+                let plain = decrypt_snapshot_chunk_from_disk(
+                    0,
+                    manifest.applied_index,
+                    seq,
+                    &disk,
+                    Some(&decrypt_kr),
+                )
+                .unwrap();
+                let (chunk, _) = SnapshotStreamChunk::decode_with_level(&plain, 0)
+                    .unwrap()
+                    .unwrap();
+                if let Some(recs) = chunk.shredded_keys {
+                    names.extend(recs.into_iter().map(|r| r.key_name));
+                }
+            }
+            names
+        };
+        assert_eq!(
+            carried_names,
+            vec!["k".to_string()],
+            "second snapshot after drop must carry k"
+        );
+
+        // 3. Consecutive-drop bound: drop at most once in a row; second publishes and clears flag.
+        db.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k2").unwrap();
+        db.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k3").unwrap();
+        db.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k4").unwrap();
+
+        let drop_k2 = compact_with_mid_export_shred("k2");
+        assert_eq!(drop_k2, second_idx, "first consecutive SHRED drops snapshot");
+
+        let pub_k3 = compact_with_mid_export_shred("k3");
+        assert!(
+            pub_k3 > second_idx,
+            "second consecutive SHRED must publish rather than drop twice in a row"
+        );
+
+        let drop_k4 = compact_with_mid_export_shred("k4");
+        assert_eq!(
+            drop_k4, pub_k3,
+            "publishing must clear the consecutive-drop flag so a later SHRED drops once again"
+        );
+
+        drop((leader, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Decode validation for malformed `shredded_keys` fields, ~1 MiB chunk splitting, and stream
+    /// installation when `shredded_keys` appears after the reset chunk or in a stream without any
+    /// reset chunk.
+    #[test]
+    fn snapshot_shredded_keys_decode_errors_chunking_and_stream_positions() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_RETIRED_KEY_MAINTENANCE,
+        };
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let dir = temp_dir("snap_shred_decode_chunk_order");
+        let master = derive_key_from_secret("snap-shred-decode-chunk-order-master");
+
+        // Build a real finished ShreddedKeyRecord and a real custom-table reset chunk.
+        let (rec_k, reset_chunk_json) = {
+            let mut cfg = DbConfig::new(dir.join("src_db"));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE ENCRYPTION KEY k").unwrap();
+            db.query(
+                "CREATE TABLE customers (id Int64, name String ENCRYPTED WITH KEY k) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("SHRED ENCRYPTION KEY k").unwrap();
+            let rec = db
+                .finished_shredded_key_records()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.key_name == "k")
+                .unwrap();
+            let mut ct_chunks = Vec::new();
+            db.custom_tables()
+                .stream_snapshot_chunks(1024 * 1024, |c| {
+                    ct_chunks.push(c);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!ct_chunks.is_empty());
+            (rec, ct_chunks[0].clone())
+        };
+
+        let base_chunk = |seq: usize,
+                          total: usize,
+                          idx: u64,
+                          ct_chunk: Option<String>,
+                          shredded: Option<Vec<crate::engine::ShreddedKeyRecord>>| {
+            SnapshotStreamChunk {
+                snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                shard_id: 0,
+                chunk_seq: seq,
+                total_chunks: total,
+                applied_index: idx,
+                fencing_term: 1,
+                fencing_leader_id: 1,
+                spans: Vec::new(),
+                scores: Vec::new(),
+                custom_tables_json: None,
+                custom_tables_chunk_json: ct_chunk,
+                keyed_tables_json: None,
+                builtin_schema_extensions_json: None,
+                databases_json: None,
+                mv_catalog_json: None,
+                dictionaries_json: None,
+                active_features: BTreeMap::new(),
+                catalog_part: None,
+                lww_tombstones: Vec::new(),
+                shredded_keys: shredded,
+            }
+        };
+
+        // 1. Decode errors: non-list field, record missing `key_name`, invalid `key_name`, pending.
+        let base_json_text = String::from_utf8(
+            base_chunk(0, 1, 1, None, None).to_raw_json_at_level(Some(LEVEL_RETIRED_KEY_MAINTENANCE)),
+        )
+        .unwrap();
+        let make_framed = |val: JsonValue| -> Vec<u8> {
+            let mut obj = crate::codec::json::parse(&base_json_text)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone();
+            obj.insert("shredded_keys".into(), val);
+            let raw = JsonValue::Object(obj).to_canonical_string().into_bytes();
+            frame_snapshot_chunk_raw(raw)
+        };
+
+        // 1a. Field that is not a list.
+        for bad_field in [
+            JsonValue::String("not-a-list".into()),
+            JsonValue::Int(42),
+            JsonValue::Bool(true),
+            JsonValue::Object(BTreeMap::new()),
+        ] {
+            assert!(
+                SnapshotStreamChunk::decode_with_level(&make_framed(bad_field), 0).is_err(),
+                "non-array shredded_keys field must fail decode"
+            );
+        }
+
+        // 1b. Record without a name.
+        {
+            let mut rec_obj = rec_k.to_json().as_object().unwrap().clone();
+            rec_obj.remove("key_name");
+            assert!(
+                SnapshotStreamChunk::decode_with_level(
+                    &make_framed(JsonValue::Array(vec![JsonValue::Object(rec_obj)])),
+                    0,
+                )
+                .is_err(),
+                "shredded_keys record missing key_name must fail decode"
+            );
+        }
+
+        // 1c. Wrong (invalid) key names.
+        for bad_name in ["", " ", "../escape", "bad name!", "a/b"] {
+            let mut rec_obj = rec_k.to_json().as_object().unwrap().clone();
+            rec_obj.insert("key_name".into(), JsonValue::String(bad_name.into()));
+            assert!(
+                SnapshotStreamChunk::decode_with_level(
+                    &make_framed(JsonValue::Array(vec![JsonValue::Object(rec_obj)])),
+                    0,
+                )
+                .is_err(),
+                "invalid shredded key name {bad_name:?} must fail decode"
+            );
+        }
+
+        // 2. Chunking (~1 MiB splitting).
+        {
+            let many: Vec<crate::engine::ShreddedKeyRecord> = (0..3_500usize)
+                .map(|i| {
+                    let mut r = rec_k.clone();
+                    r.key_name = format!("chunk_key_{i:04}");
+                    r
+                })
+                .collect();
+            let mut batches: Vec<Vec<crate::engine::ShreddedKeyRecord>> = Vec::new();
+            emit_shredded_key_chunks(many.clone(), 1024 * 1024, |b| {
+                batches.push(b);
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                batches.len() >= 2,
+                "3,500 records (> 1 MiB JSON) must split across multiple ~1 MiB chunks, got {}",
+                batches.len()
+            );
+            let flattened: Vec<String> = batches
+                .into_iter()
+                .flatten()
+                .map(|r| r.key_name)
+                .collect();
+            let expected: Vec<String> = many.into_iter().map(|r| r.key_name).collect();
+            assert_eq!(flattened, expected);
+        }
+
+        let open_follower = |sub: &str, node_id: u64| -> (Arc<TrajectDb>, Arc<ShardRaftGroup>) {
+            let mut db_cfg = DbConfig::new(dir.join(format!("{sub}_db")));
+            db_cfg.key_ring = Some(KeyRing::new(1, master));
+            let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+            let raft_dir = dir.join(format!("{sub}_raft"));
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_RETIRED_KEY_MAINTENANCE),
+            )
+            .unwrap();
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:29701".to_string());
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                format!("127.0.0.1:{}", 29700 + node_id),
+                peers,
+                raft_dir,
+                db.clone(),
+            );
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            cfg.apply_level_max_override = Some(LEVEL_RETIRED_KEY_MAINTENANCE);
+            cfg.snapshot_threshold = 0;
+            (db, ShardRaftGroup::open(cfg).unwrap())
+        };
+
+        // 3. A shredded_keys list arriving AFTER the custom-table reset chunk.
+        {
+            let (db, follower) = open_follower("after_reset", 2);
+            db.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k").unwrap();
+            let c0 = base_chunk(0, 2, 5, Some(reset_chunk_json), None)
+                .to_bytes_at_level(Some(LEVEL_RETIRED_KEY_MAINTENANCE));
+            let c1 = base_chunk(1, 2, 5, None, Some(vec![rec_k.clone()]))
+                .to_bytes_at_level(Some(LEVEL_RETIRED_KEY_MAINTENANCE));
+            for (seq, bytes) in [c0, c1].into_iter().enumerate() {
+                let req = InstallSnapshotReq {
+                    term: 1,
+                    leader_id: 1,
+                    last_included_index: 5,
+                    last_included_term: 1,
+                    data: bytes,
+                };
+                let resp = follower
+                    .handle_install_snapshot_chunk(&req, seq, 2, seq == 1)
+                    .unwrap();
+                assert!(resp.success);
+            }
+            assert!(db.list_named_encryption_keys().unwrap().is_empty());
+            assert!(db.is_named_key_retired("k"));
+            assert!(db.prove_erasure("k").is_ok());
+            assert!(db.custom_tables().list_tables().unwrap().iter().any(|t| t.name == "customers"));
+        }
+
+        // 4. A shredded_keys list in a stream WITHOUT any reset chunk.
+        {
+            let (db, follower) = open_follower("no_reset", 3);
+            db.query("EXPLAIN ANALYZE CREATE ENCRYPTION KEY k").unwrap();
+            let c0 = base_chunk(0, 1, 6, None, Some(vec![rec_k]))
+                .to_bytes_at_level(Some(LEVEL_RETIRED_KEY_MAINTENANCE));
+            let req = InstallSnapshotReq {
+                term: 1,
+                leader_id: 1,
+                last_included_index: 6,
+                last_included_term: 1,
+                data: c0,
+            };
+            let resp = follower
+                .handle_install_snapshot_chunk(&req, 0, 1, true)
+                .unwrap();
+            assert!(resp.success);
+            assert!(db.list_named_encryption_keys().unwrap().is_empty());
+            assert!(db.is_named_key_retired("k"));
+            assert!(db.prove_erasure("k").is_ok());
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 
