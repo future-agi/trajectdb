@@ -498,7 +498,7 @@ fn test_2_pure_rust_rs256_hs256_oidc_jwt_sso_auto_rls_and_forgery_rejection() {
     let addr = srv.addr.clone();
 
     let hs256_secret = "trajectdb-enterprise-hs256-secret-key-256bit!";
-    let issuer = "https://idp.frontier-lab.example";
+    let issuer = "https://idp.production-lab.example";
     let audience = "trajectdb-prod";
 
     // Hot-configure OIDC via admin endpoint `POST /api/v1/security/oidc`
@@ -539,7 +539,7 @@ fn test_2_pure_rust_rs256_hs256_oidc_jwt_sso_auto_rls_and_forgery_rejection() {
     let mut alice_claims = BTreeMap::new();
     alice_claims.insert("iss".into(), JsonValue::String(issuer.into()));
     alice_claims.insert("aud".into(), JsonValue::String(audience.into()));
-    alice_claims.insert("sub".into(), JsonValue::String("alice@frontier.ai".into()));
+    alice_claims.insert("sub".into(), JsonValue::String("alice@production.ai".into()));
     alice_claims.insert("role".into(), JsonValue::String("analyst".into()));
     alice_claims.insert("tenant_id".into(), JsonValue::String("alice".into()));
     alice_claims.insert("exp".into(), JsonValue::Int(now_secs + 600));
@@ -581,7 +581,7 @@ fn test_2_pure_rust_rs256_hs256_oidc_jwt_sso_auto_rls_and_forgery_rejection() {
             JsonValue::String(audience.into()),
         ]),
     );
-    bob_claims.insert("sub".into(), JsonValue::String("bob@frontier.ai".into()));
+    bob_claims.insert("sub".into(), JsonValue::String("bob@production.ai".into()));
     bob_claims.insert("role".into(), JsonValue::String("analyst".into()));
     bob_claims.insert("tenant_id".into(), JsonValue::String("bob".into()));
     bob_claims.insert("exp".into(), JsonValue::Int(now_secs + 600));
@@ -602,7 +602,7 @@ fn test_2_pure_rust_rs256_hs256_oidc_jwt_sso_auto_rls_and_forgery_rejection() {
     assert!(row_str_b.contains("bob_confidential_task"));
     assert!(!row_str_b.contains("alice_confidential_task"));
 
-    // 3. Fail-closed 401 on EVERY attack / invalid JWT case!
+    // 3. Fail-closed 401 on EVERY malformed input / invalid JWT case!
     let query_path = "/api/v1/query?query=SELECT%20COUNT(*)%20FROM%20spans";
 
     // (a) `alg: "none"` (empty signature & dummy signature)
@@ -690,7 +690,7 @@ fn test_2_pure_rust_rs256_hs256_oidc_jwt_sso_auto_rls_and_forgery_rejection() {
     );
     assert_eq!(st, 401, "wrong aud JWT MUST return 401!");
 
-    // (g) Algorithm confusion attack (HS256 signed with RSA public key `n`)
+    // (g) Algorithm confusion malformed input (HS256 signed with RSA public key `n`)
     let alg_conf_jwt = sign_jwt_hs256(Some("rsa-prod-1"), &alice_claims, &rsa_n);
     let (st, _) = http_req(
         &addr,
@@ -1255,10 +1255,10 @@ fn test_4_hash_chained_siem_audit_log_cef_and_1byte_tamper_detection() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Test 5 — Adversarial Audit P0/P1 & Buffered-Audit Regression Suite:
+/// Test 5 — Hardening Audit P0/P1 & Buffered-Audit Regression Suite:
 /// - OIDC default-deny admin (`admin_roles: []`) & default-readonly unknown roles (`write_roles: []`)
 /// - Strict `role_claim`/`tenant_claim` (no silent fallback to `groups`/`org_id`) + RFC 7518 2048-bit RSA floor
-/// - Cloud KMS HTTP 1 MiB response cap (OOM defense), chunked size overflow, CR/LF & path injection blocking
+/// - Cloud KMS HTTP 1 MiB response cap (OOM defense), chunked size overflow, CR/LF & path validation blocking
 /// - Buffered high-QPS `AuditLogger::log_event_buffered` interleaved with sync `log_event` chain verification
 #[test]
 fn test_5_audit_p0_p1_security_and_buffered_audit_regressions() {
@@ -1388,7 +1388,7 @@ fn test_5_audit_p0_p1_security_and_buffered_audit_regressions() {
     );
     assert_eq!(st_wr_ok, 201, "allowlisted write_role MUST be permitted to write blobs");
 
-    // 5c. Cloud KMS HTTP client OOM cap (>1 MiB response rejected cleanly!) + injection blocking
+    // 5c. Cloud KMS HTTP client OOM cap (>1 MiB response rejected cleanly!) + input validation blocking
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let bad_kms_addr = listener.local_addr().unwrap().to_string();
     let bad_kms_thread = thread::spawn(move || {

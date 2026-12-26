@@ -9,7 +9,7 @@
 //!   variable and a `panic!` just above it, or a call of `require_or_skip`), an early
 //!   `return` right after a tool probe must go through `require_or_skip`, a `panic!` or an
 //!   `assert!`, and an `if <tool probe> {` block must have an `else`. Live-PostgreSQL `SKIPPING`
-//!   lines are checked per site by `tra103_live_pg_gate.rs`.
+//!   lines are checked per site by `live_pg_ci_gate.rs`.
 //! - `scripts/ci/check_no_silent_skips.py`: after the run, fails when a passing test in the
 //!   nextest JUnit report printed a skip marker. Its unit tests run here.
 
@@ -157,7 +157,7 @@ fn ungated_skip_markers(text: &str) -> Vec<usize> {
             .filter(|m| line.contains(*m))
             .all(|m| *m == LIVE_PG_SKIP_MARKER);
         if live_pg_file && only_live_pg_marker {
-            continue; // checked per site by tra103_live_pg_gate.rs
+            continue; // checked per site by live_pg_ci_gate.rs
         }
         if gated_above(&lines, idx) {
             continue;
@@ -471,7 +471,7 @@ fn lint_reports_planted_ungated_skips_and_accepts_gated_ones() {
     );
     assert!(ungated_skip_markers(&ignored).is_empty());
 
-    // A live-PG skip line is left to tra103_live_pg_gate.rs; other markers in that file are not.
+    // A live-PG skip line is left to live_pg_ci_gate.rs; other markers in that file are not.
     let live_pg = format!(
         "let initdb = find_pg_binary{LIVE_PG_MARKER};\nfn t() {{\n    eprintln!(\"{} pg\");\n    \
          eprintln!(\"{} other\");\n}}\n",

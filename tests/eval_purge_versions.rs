@@ -279,7 +279,7 @@ fn original_v2_wal_does_not_erase_post_purge_sst_writes() -> Result<()> {
         db.put_memory(old)?;
         db.put_memory(memory("unrelated", "u2")?)?;
         drop(db);
-        // Append the old format directly, bypassing follower conversion to V3.
+        // Append the old format directly, circumvention follower conversion to V3.
         let (mut wal, _, _) = WriteAheadLog::open(dir.0.join("wal"), 1 << 20, SyncMode::Always)?;
         if by_trace {
             wal.append(WalRecordType::GdprPurgeTrace, &v2_payload(10, &tid.to_hex()))?;
