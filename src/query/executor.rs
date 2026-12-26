@@ -7921,7 +7921,7 @@ fn direct_source_col_of_expr(
     }
 }
 
-const REPLICATED_POLICY_REFUSAL_MSG: &str =
+pub(crate) const REPLICATED_POLICY_REFUSAL_MSG: &str =
     "a row policy does not allow this statement to read one of its tables";
 
 fn is_replicated_level3_policy_apply() -> bool {
@@ -7988,11 +7988,26 @@ fn enforce_snapshot_mv_rls(
         0,
         &mut referenced_tables,
     ) {
-        if let Some(read_err) = err
-            && (is_replicated_level3_policy_apply()
-                || !crate::cluster::apply_level::dict_in_replicated_apply())
-        {
-            return Err(read_err);
+        if let Some(read_err) = err {
+            if !crate::cluster::apply_level::dict_in_replicated_apply() {
+                return Err(read_err);
+            }
+            if is_replicated_level3_policy_apply() {
+                match read_err {
+                    DbError::Io(_)
+                    | DbError::Storage(_)
+                    | DbError::StorageFull(_)
+                    | DbError::LockPoisoned(_)
+                    | DbError::Corruption(_) => return Err(read_err),
+                    #[cfg(feature = "full")]
+                    DbError::Unavailable { .. } => return Err(read_err),
+                    DbError::Codec(msg) | DbError::NotFound(msg) => {
+                        return Err(DbError::Corruption(msg));
+                    }
+                    DbError::Json(_) | DbError::InvalidArgument(_) => {}
+                    other => return Err(other),
+                }
+            }
         }
         if let Some(pol) = fallback_policy {
             return Err(deny(&pol.table_name, &pol.filter_column));
@@ -8844,10 +8859,10 @@ fn enforce_explain_table_access_inner(
             )
             && guard.has_policy_for_role_effective(&role.role_name)?
         {
-            return Err(DbError::PermissionDenied(format!(
+            return Err(policy_refusal(DbError::PermissionDenied(format!(
                 "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
                 role.role_name, bare
-            )));
+            ))));
         }
         return Ok(());
     }
@@ -8951,10 +8966,10 @@ fn enforce_explain_table_access_inner(
         && (is_unfiltered_query_log || is_unfiltered_table_stats)
         && guard.has_policy_for_role_effective(&role.role_name)?
     {
-        return Err(DbError::PermissionDenied(format!(
+        return Err(policy_refusal(DbError::PermissionDenied(format!(
             "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
             role.role_name, effective_lower
-        )));
+        ))));
     }
     if let TableRef::MaterializedView(view_name) = tref
         && guard.eval_lsm.get_materialized_view(&table_lower)?.is_none()
@@ -21874,12 +21889,12 @@ impl EvalContext {
         if let DbError::PermissionDenied(ref msg) = err {
             let _ = self.permission_error.set(msg.clone());
         }
-        self.eval_failed.store(true, AtomicOrdering::Release);
         if let Ok(mut guard) = self.eval_error.lock()
             && guard.is_none()
         {
             *guard = Some(err);
         }
+        self.eval_failed.store(true, AtomicOrdering::Release);
     }
 
     #[inline]
@@ -43140,10 +43155,10 @@ fn execute_select_leaf_inner(
                 )
                 && guard.has_policy_for_role_effective(&role.role_name)?
             {
-                return Err(DbError::PermissionDenied(format!(
+                return Err(policy_refusal(DbError::PermissionDenied(format!(
                     "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
                     role.role_name, bare
-                )));
+                ))));
             }
         }
         let is_safe_system_introspection = (!crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
@@ -43222,10 +43237,10 @@ fn execute_select_leaf_inner(
             && (is_unfiltered_query_log || is_unfiltered_table_stats)
             && guard.has_policy_for_role_effective(&role.role_name)?
         {
-            return Err(DbError::PermissionDenied(format!(
+            return Err(policy_refusal(DbError::PermissionDenied(format!(
                 "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
                 role.role_name, table_name_lower
-            )));
+            ))));
         }
         if !role.is_superuser {
             let oidc_col = db

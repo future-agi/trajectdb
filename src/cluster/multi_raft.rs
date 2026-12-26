@@ -7914,7 +7914,9 @@ fn classify_local_http_write_response(
             // maps that refusal to HTTP 400 (`deterministic_client`). A replica that has lost its
             // grant on `datasets` or `generations` therefore records the refusal and continues
             // instead of halting; the apply-results check detects the divergence and increments
-            // `trajectdb_multi_raft_apply_results_mismatch_total`.
+            // `trajectdb_multi_raft_apply_results_mismatch_total`. Over `/mcp`, a failed statement
+            // answers HTTP 200, so the comparison of the apply results does not see the difference
+            // there.
             let norm_path = path.trim_end_matches('/');
             let is_row_policy_403 = resp.status == 403
                 && (norm_path.is_empty() || norm_path == "/api/v1/query")
@@ -92558,7 +92560,7 @@ mod routed_replication_tests {
             // policy so a migration rollback can run `REFRESH MATERIALIZED VIEW v1_rb`.
             commit_all(MultiRaftCmd::ExecuteDdl {
                 fencing_term: 0,
-                sql: "CREATE MATERIALIZED VIEW v1_rb AS SELECT name FROM spans WHERE name IN (SELECT d.name FROM datasets d WHERE d.name = spans.name)".into(),
+                sql: "CREATE MATERIALIZED VIEW v1_rb AS SELECT name FROM spans WHERE trace_id NOT IN (SELECT d.name FROM datasets d WHERE d.name = spans.name)".into(),
                 caller_role: Some("r_wp".into()),
             });
             for sql in [
@@ -92573,7 +92575,7 @@ mod routed_replication_tests {
             }
 
             // (1) Over `/api/v1/query`: correlated subquery runs on worker threads on nodes 1 & 2.
-            let q_body = r#"{"query":"CREATE MATERIALIZED VIEW v1 AS SELECT name FROM spans WHERE name IN (SELECT d.name FROM datasets d WHERE d.name = spans.name)"}"#;
+            let q_body = r#"{"query":"CREATE MATERIALIZED VIEW v1 AS SELECT name FROM spans WHERE trace_id NOT IN (SELECT d.name FROM datasets d WHERE d.name = spans.name)"}"#;
             let idx_http = propose_and_apply_all(MultiRaftCmd::ApplyLocalHttpWrite {
                 fencing_term: 0,
                 method: "POST".into(),
@@ -92603,7 +92605,7 @@ mod routed_replication_tests {
             // (2) Over `ExecuteDdl`: compare both kind and text of recorded error on all 3 servers.
             let idx_ddl = propose_and_apply_all(MultiRaftCmd::ExecuteDdl {
                 fencing_term: 0,
-                sql: "CREATE MATERIALIZED VIEW v2 AS SELECT name FROM spans WHERE name IN (SELECT d.name FROM datasets d WHERE d.name = spans.name)".into(),
+                sql: "CREATE MATERIALIZED VIEW v2 AS SELECT name FROM spans WHERE trace_id NOT IN (SELECT d.name FROM datasets d WHERE d.name = spans.name)".into(),
                 caller_role: Some("r_wp".into()),
             });
             let mut ddl_recorded = Vec::new();
@@ -92806,6 +92808,78 @@ mod routed_replication_tests {
                 !body_mv.contains(FIXED_MSG),
                 "single-server migration REFRESH (MV) must not use level-3 fixed text: {body_mv}"
             );
+
+            // Part 3: deterministic helper-thread check on ScopedWorkerPool inside a level-3
+            // Multi-Raft entry (plus level-1/2 parity and audit outcome `"deny"`).
+            {
+                use crate::cluster::apply_level::ApplyLevelScope;
+                use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+                use std::sync::Barrier;
+
+                for sql in [
+                    "CREATE ROLE r_single_own WRITE API_KEY 'k-single-own'",
+                    "GRANT SELECT ON * TO r_single_own",
+                    "CREATE POLICY p_single_own ON spans FOR r_single_own USING (project_id = 'a')",
+                ] {
+                    db.query(sql).unwrap();
+                }
+
+                let caller_tid = std::thread::current().id();
+                with_raft_apply_entry_for_test(0, 1201, || {
+                    for lvl in [1u32, 2u32] {
+                        let _scope = ApplyLevelScope::enter(lvl);
+                        let helper_ran = AtomicBool::new(false);
+                        let barrier = Barrier::new(2);
+                        crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                            barrier.wait();
+                            if std::thread::current().id() != caller_tid {
+                                let err = db
+                                    .query_as_role("SELECT name FROM datasets", Some("r_single_own"))
+                                    .expect_err("below level 3 worker must refuse datasets");
+                                assert!(
+                                    err.to_string().contains("while tenant spans RLS is active")
+                                        && !err.to_string().contains(FIXED_MSG),
+                                    "level {lvl} worker must keep pre-level-3 refusal text, got: {err:?}"
+                                );
+                                helper_ran.store(true, AtomicOrdering::SeqCst);
+                            }
+                        });
+                        assert!(helper_ran.load(AtomicOrdering::SeqCst));
+                    }
+                    {
+                        let _scope = ApplyLevelScope::enter(
+                            crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES,
+                        );
+                        let helper_ran = AtomicBool::new(false);
+                        let barrier = Barrier::new(2);
+                        crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                            barrier.wait();
+                            if std::thread::current().id() != caller_tid {
+                                for role in ["r_single", "r_single_own"] {
+                                    let err = db
+                                        .query_as_role("SELECT name FROM datasets", Some(role))
+                                        .expect_err("level 3 worker must refuse datasets");
+                                    assert!(
+                                        matches!(err, DbError::InvalidArgument(_)),
+                                        "level 3 worker ({role}) must return InvalidArgument, got: {err:?}"
+                                    );
+                                    assert_eq!(
+                                        err.to_string(),
+                                        format!("Invalid argument: {FIXED_MSG}")
+                                    );
+                                    assert_eq!(
+                                        crate::engine::audit::outcome::<()>(&Err(err)),
+                                        "deny",
+                                        "level-3 policy refusal must log audit outcome as deny"
+                                    );
+                                }
+                                helper_ran.store(true, AtomicOrdering::SeqCst);
+                            }
+                        });
+                        assert!(helper_ran.load(AtomicOrdering::SeqCst));
+                    }
+                });
+            }
 
             let _ = fs::remove_dir_all(&dir);
         }
@@ -93408,6 +93482,467 @@ mod routed_replication_tests {
                     "healthy node {i} must not be apply_halted"
                 );
             }
+        }
+
+        for n in &nodes {
+            n.stop();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_name_policy_corrupt_block_codec_halts_damaged_follower() {
+        const FIXED_MSG: &str =
+            "a row policy does not allow this statement to read one of its tables";
+
+        for (label, path, body) in [
+            (
+                "rest_query",
+                "/api/v1/query",
+                r#"{"query":"CREATE MATERIALIZED VIEW mv_codec_write AS SELECT name FROM zzz_outer_codec"}"#,
+            ),
+            (
+                "ch_root",
+                "/",
+                "CREATE MATERIALIZED VIEW mv_codec_write AS SELECT name FROM zzz_outer_codec",
+            ),
+        ] {
+            let dir = temp_dir(&format!("second_name_codec_block_{label}"));
+            let mut dbs = Vec::new();
+            for nid in 1..=3u64 {
+                let mut cfg = DbConfig::new(dir.join(format!("db_{nid}")));
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                cfg.api_keys = vec!["k-admin-cc".into()];
+                dbs.push(Arc::new(TrajectDb::open(cfg).unwrap()));
+            }
+            let mut nodes = Vec::new();
+            for nid in 1..=3u64 {
+                let mut ncfg =
+                    MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("node_{nid}")));
+                ncfg.heartbeat_ms = 80;
+                ncfg.election_timeout_ms = 600;
+                nodes.push(MultiRaftClusterNode::spawn(ncfg).unwrap());
+            }
+            let mut groups = Vec::new();
+            for (n, db) in nodes.iter().zip(&dbs) {
+                let peers: HashMap<u64, String> = nodes
+                    .iter()
+                    .filter(|p| p.node_id() != n.node_id())
+                    .map(|p| (p.node_id(), p.addr().to_string()))
+                    .collect();
+                groups.push(n.add_shard(0, peers, db.clone(), None).unwrap());
+            }
+            let leader_idx =
+                super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
+            let lvl_dl = Instant::now() + Duration::from_secs(15);
+            while groups.iter().any(|g| {
+                g.apply_level() < crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES
+            }) {
+                assert!(Instant::now() < lvl_dl, "{label}: 3-node shard did not reach level 3");
+                thread::sleep(Duration::from_millis(25));
+            }
+            let commit_all = |cmd: MultiRaftCmd| -> u64 {
+                let idx =
+                    super::tests::commit_resolving(&groups, cmd, None, Duration::from_secs(15));
+                let dl = Instant::now() + Duration::from_secs(15);
+                while groups
+                    .iter()
+                    .any(|g| g.status().unwrap().last_applied < idx)
+                {
+                    assert!(Instant::now() < dl, "{label}: followers did not apply {idx}");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                idx
+            };
+
+            let now = crate::model::ids::now_unix_nanos();
+            let span_body = format!(
+                r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"sp_codec_a","start_ns":{now},"end_ns":{},"attributes":{{"project_id":"a"}}}}]}}"#,
+                TraceId::new_random().to_hex(),
+                SpanId::new_random().to_hex(),
+                now + 10
+            );
+            commit_all(MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(span_body.as_bytes()),
+                headers: BTreeMap::from([
+                    ("content-type".to_string(), "application/json".to_string()),
+                    ("x-api-key".to_string(), "k-admin-cc".to_string()),
+                ]),
+                auth_token: Some("k-admin-cc".into()),
+                principal: None,
+            });
+            for sql in [
+                "CREATE ROLE r_cc WRITE API_KEY 'k-role-cc'",
+                "GRANT SELECT ON * TO r_cc",
+                "CREATE POLICY p_cc ON observations FOR r_cc USING (project_id = 'a')",
+            ] {
+                commit_all(MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: sql.into(),
+                    caller_role: None,
+                });
+            }
+
+            // Isolate `aaa_inner_codec` in its own .tsst file on every node.
+            for db in &dbs {
+                db.inner.write().unwrap().eval_lsm.flush().unwrap();
+            }
+            let follower_idx = (leader_idx + 1) % 3;
+            let eval_dir_f = dir.join(format!("db_{}", follower_idx + 1)).join("eval_lsm");
+            let ssts_before: HashSet<String> = fs::read_dir(&eval_dir_f)
+                .unwrap()
+                .filter_map(|e| {
+                    let name = e.ok()?.file_name().to_string_lossy().into_owned();
+                    name.ends_with(".tsst").then_some(name)
+                })
+                .collect();
+            commit_all(MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: "CREATE VIEW aaa_inner_codec AS SELECT name, project_id FROM spans".into(),
+                caller_role: None,
+            });
+            for db in &dbs {
+                db.inner.write().unwrap().eval_lsm.flush().unwrap();
+            }
+            let inner_ssts: Vec<std::path::PathBuf> = fs::read_dir(&eval_dir_f)
+                .unwrap()
+                .filter_map(|e| {
+                    let entry = e.ok()?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    (name.ends_with(".tsst") && !ssts_before.contains(&name))
+                        .then(|| entry.path())
+                })
+                .collect();
+            assert_eq!(inner_ssts.len(), 1, "{label}: expected 1 SST for aaa_inner_codec");
+
+            // Keep `zzz_outer_codec` in memtable so only the nested view lookup hits the SST.
+            commit_all(MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: "CREATE MATERIALIZED VIEW zzz_outer_codec AS SELECT name, project_id FROM aaa_inner_codec".into(),
+                caller_role: None,
+            });
+            commit_all(MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: "GRANT SELECT ON zzz_outer_codec TO r_cc".into(),
+                caller_role: None,
+            });
+
+            // Flip bytes inside the compressed block while keeping the exact file length so block
+            // decompression fails with `DbError::Codec`.
+            let mut raw = fs::read(&inner_ssts[0]).unwrap();
+            let orig_len = raw.len();
+            let meta_len = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+            let body_start = 8 + meta_len + 4;
+            let body_len =
+                u32::from_le_bytes(raw[8 + meta_len..body_start].try_into().unwrap()) as usize;
+            assert!(
+                body_len >= 8 && body_start + body_len <= orig_len,
+                "{label}: unexpected .tsst block layout"
+            );
+            for b in &mut raw[body_start..body_start + body_len] {
+                *b ^= 0xFF;
+            }
+            assert_eq!(raw.len(), orig_len, "{label}: file length must stay unchanged");
+            fs::write(&inner_ssts[0], &raw).unwrap();
+
+            // Outside a log entry, the direct read returns the raw `DbError::Codec`.
+            let direct_err = dbs[follower_idx]
+                .query_as_role("SELECT name FROM zzz_outer_codec", Some("r_cc"))
+                .expect_err("direct query on same-length flipped block must fail");
+            assert!(
+                matches!(direct_err, DbError::Codec(_)),
+                "{label}: expected DbError::Codec from flipped block, got: {direct_err:?}"
+            );
+
+            // Inside a level-3 replicated entry over `/api/v1/query` and `/`, `Codec` is mapped to
+            // `Corruption` (HTTP 500), so ONLY the damaged follower stops while healthy nodes go on.
+            let l = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
+            let (idx_w, term_w, spans_w) = groups[l]
+                .propose_cmd_local(
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: path.into(),
+                        query: String::new(),
+                        body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                        headers: BTreeMap::from([("x-api-key".to_string(), "k-role-cc".to_string())]),
+                        auth_token: Some("k-role-cc".into()),
+                        principal: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            groups[l]
+                .wait_for_commit(idx_w, term_w, spans_w, Duration::from_secs(15))
+                .unwrap();
+
+            let dl = Instant::now() + Duration::from_secs(15);
+            loop {
+                let healthy_applied = groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != follower_idx)
+                    .all(|(_, g)| g.status().unwrap().last_applied >= idx_w);
+                let f_halted = groups[follower_idx].runtime.lock().unwrap().apply_halted;
+                if healthy_applied && f_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "{label}: expected healthy nodes to apply {idx_w} and damaged follower {follower_idx} to halt; states={:?}",
+                    groups
+                        .iter()
+                        .map(|g| {
+                            let st = g.status().unwrap();
+                            (st.last_applied, st.last_apply_error)
+                        })
+                        .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+
+            let f_st = groups[follower_idx].status().unwrap();
+            assert!(f_st.last_applied < idx_w, "{label}: damaged follower advanced past {idx_w}");
+            let f_err = f_st
+                .last_apply_error
+                .expect("damaged follower must report last_apply_error");
+            assert!(
+                f_err.contains("HTTP 500") || f_err.to_ascii_lowercase().contains("corrupt"),
+                "{label}: expected HTTP 500/Corruption halt, got: {f_err}"
+            );
+            assert!(
+                !f_err.contains(FIXED_MSG),
+                "{label}: damaged follower must not record policy refusal: {f_err}"
+            );
+            for (i, g) in groups.iter().enumerate() {
+                if i != follower_idx {
+                    let st = g.status().unwrap();
+                    assert!(st.last_applied >= idx_w, "{label}: healthy node {i} lagged");
+                    assert!(st.last_apply_error.is_none(), "{label}: healthy node {i} halted");
+                    assert!(!g.runtime.lock().unwrap().apply_halted);
+                }
+            }
+
+            for n in &nodes {
+                n.stop();
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn second_name_policy_unfiltered_table_stats_refresh_refusal() {
+        const FIXED_MSG: &str =
+            "a row policy does not allow this statement to read one of its tables";
+
+        let dir = temp_dir("second_name_unfiltered_table_stats");
+        let mut dbs = Vec::new();
+        for nid in 1..=3u64 {
+            let mut cfg = DbConfig::new(dir.join(format!("db_{nid}")));
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.api_keys = vec!["k-su-ts".into()];
+            dbs.push(Arc::new(TrajectDb::open(cfg).unwrap()));
+        }
+        let mut nodes = Vec::new();
+        for nid in 1..=3u64 {
+            let mut ncfg =
+                MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("node_{nid}")));
+            ncfg.heartbeat_ms = 80;
+            ncfg.election_timeout_ms = 600;
+            nodes.push(MultiRaftClusterNode::spawn(ncfg).unwrap());
+        }
+        let mut groups = Vec::new();
+        for (n, db) in nodes.iter().zip(&dbs) {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|p| p.node_id() != n.node_id())
+                .map(|p| (p.node_id(), p.addr().to_string()))
+                .collect();
+            groups.push(n.add_shard(0, peers, db.clone(), None).unwrap());
+        }
+        let _ = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
+        let lvl_dl = Instant::now() + Duration::from_secs(15);
+        while groups
+            .iter()
+            .any(|g| g.apply_level() < crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES)
+        {
+            assert!(Instant::now() < lvl_dl, "3-node shard did not reach level 3");
+            thread::sleep(Duration::from_millis(25));
+        }
+        let commit_all = |cmd: MultiRaftCmd| -> u64 {
+            let idx =
+                super::tests::commit_resolving(&groups, cmd, None, Duration::from_secs(15));
+            let dl = Instant::now() + Duration::from_secs(15);
+            while groups
+                .iter()
+                .any(|g| g.status().unwrap().last_applied < idx)
+            {
+                assert!(Instant::now() < dl, "followers did not apply {idx}");
+                thread::sleep(Duration::from_millis(20));
+            }
+            idx
+        };
+
+        // Seed spans + table_stats and create non-superuser admin role `ops` before giving it
+        // any row policy so it can create a snapshot view over `table_stats`.
+        let now0 = crate::model::ids::now_unix_nanos();
+        let seed_span_body = format!(
+            r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"ops_ts_seed_sp","start_ns":{now0},"end_ns":{},"attributes":{{"project_id":"a"}}}}]}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+            now0 + 10
+        );
+        commit_all(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(seed_span_body.as_bytes()),
+            headers: BTreeMap::from([
+                ("content-type".to_string(), "application/json".to_string()),
+                ("x-api-key".to_string(), "k-su-ts".to_string()),
+            ]),
+            auth_token: Some("k-su-ts".into()),
+            principal: None,
+        });
+        commit_all(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "ANALYZE TABLE spans".into(),
+            caller_role: None,
+        });
+        for db in &dbs {
+            db.create_role(crate::security::RoleDef {
+                role_name: "ops".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some("k-ops-ts".into()),
+                created_ns: 1,
+            })
+            .unwrap();
+        }
+        commit_all(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "CREATE MATERIALIZED VIEW mv_ops_stats AS SELECT table_name FROM table_stats".into(),
+            caller_role: Some("ops".into()),
+        });
+        // Superuser now attaches a row policy to `ops`.
+        commit_all(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "CREATE POLICY p_ops ON observations FOR ops USING (project_id = 'a')".into(),
+            caller_role: None,
+        });
+
+        // Direct REFRESH outside a log entry still returns the pre-level-3 PermissionDenied text.
+        let direct_err = dbs[0]
+            .query("REFRESH MATERIALIZED VIEW mv_ops_stats")
+            .expect_err("direct REFRESH of policy-bound ops view over table_stats must fail");
+        assert!(
+            matches!(direct_err, DbError::PermissionDenied(_))
+                && direct_err
+                    .to_string()
+                    .contains("table is not filtered by row-level security"),
+            "direct REFRESH unexpected error: {direct_err:?}"
+        );
+
+        // (1) Superuser refreshes `mv_ops_stats` over `/api/v1/query`: all 3 servers record HTTP
+        // 400 with FIXED_MSG and no follower halts.
+        let q_body = r#"{"query":"REFRESH MATERIALIZED VIEW mv_ops_stats"}"#;
+        let idx_q = commit_all(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(q_body.as_bytes()),
+            headers: BTreeMap::from([("x-api-key".to_string(), "k-su-ts".to_string())]),
+            auth_token: Some("k-su-ts".into()),
+            principal: None,
+        });
+        for (i, g) in groups.iter().enumerate() {
+            let st = g.status().unwrap();
+            assert!(st.last_apply_error.is_none(), "node {i} halted on /api/v1/query: {:?}", st.last_apply_error);
+            assert!(!g.runtime.lock().unwrap().apply_halted, "node {i} apply_halted");
+            let rt = g.runtime.lock().unwrap();
+            let (status, body) = rt
+                .applied_http_responses
+                .get(&idx_q)
+                .expect("recorded /api/v1/query reply");
+            let body_str = String::from_utf8_lossy(body);
+            assert_eq!(*status, 400, "node {i} expected 400, got {status}: {body_str}");
+            assert!(body_str.contains(FIXED_MSG), "node {i} missing fixed msg: {body_str}");
+        }
+
+        // (2) Superuser runs `REFRESH MATERIALIZED VIEW mv_ops_stats` as the inverse statement of
+        // a migration rollback: all 3 servers record the refusal and no follower halts.
+        let rec_body = r#"{"version":"m_ops_ts","statements":["CREATE TABLE ops_ts_seed (id Int64) ENGINE = MergeTree() ORDER BY id"]}"#;
+        commit_all(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(rec_body.as_bytes()),
+            headers: BTreeMap::from([("x-api-key".to_string(), "k-su-ts".to_string())]),
+            auth_token: Some("k-su-ts".into()),
+            principal: None,
+        });
+        let rb_body = r#"{"version":"m_ops_ts","inverse_sqls":["REFRESH MATERIALIZED VIEW mv_ops_stats"]}"#;
+        let idx_rb = commit_all(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/rollback".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(rb_body.as_bytes()),
+            headers: BTreeMap::from([("x-api-key".to_string(), "k-su-ts".to_string())]),
+            auth_token: Some("k-su-ts".into()),
+            principal: None,
+        });
+        for (i, g) in groups.iter().enumerate() {
+            let st = g.status().unwrap();
+            assert!(st.last_apply_error.is_none(), "node {i} halted on rollback: {:?}", st.last_apply_error);
+            assert!(!g.runtime.lock().unwrap().apply_halted, "node {i} apply_halted");
+            let rt = g.runtime.lock().unwrap();
+            let (_status, body) = rt
+                .applied_http_responses
+                .get(&idx_rb)
+                .expect("recorded rollback reply");
+            let body_str = String::from_utf8_lossy(body);
+            assert!(body_str.contains(FIXED_MSG), "node {i} rollback missing fixed msg: {body_str}");
+        }
+
+        // Follow-up span arrives on all 3 servers.
+        let now = crate::model::ids::now_unix_nanos();
+        let span_body = format!(
+            r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"ops_ts_follow","start_ns":{now},"end_ns":{},"attributes":{{"project_id":"a"}}}}]}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+            now + 10
+        );
+        commit_all(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(span_body.as_bytes()),
+            headers: BTreeMap::from([
+                ("content-type".to_string(), "application/json".to_string()),
+                ("x-api-key".to_string(), "k-su-ts".to_string()),
+            ]),
+            auth_token: Some("k-su-ts".into()),
+            principal: None,
+        });
+        for (i, db) in dbs.iter().enumerate() {
+            let q = db
+                .query("SELECT count(*) FROM spans WHERE name = 'ops_ts_follow'")
+                .unwrap();
+            assert_eq!(q.rows[0][0], JsonValue::Int(1), "follow span missing on node {i}");
         }
 
         for n in &nodes {
