@@ -223,7 +223,7 @@ LIMIT 25;
 
 ### `JOIN`
 
-TrajectDB executes `JOIN`s using an $O(N + M)$ hash join on equality predicates (and nested-loop fallback for non-equi predicates). In multi-shard clusters, cross-shard `JOIN`s execute via the Coordinator's Arrow IPC Shuffle Exchange while strictly enforcing RBAC, Row-Level Security (RLS), and `.tdv` live-row masks.
+TrajectDB executes `JOIN`s using an $O(N + M)$ hash join on equality predicates (and nested-loop fallback for non-equi predicates). In multi-shard clusters, cross-shard `JOIN`s execute via the Coordinator's Arrow IPC Shuffle Exchange while strictly enforcing RBAC, Row-Level Security (RLS), and `.tdv` live-row masks. In a join across shards with your own table, write the table in front of the column.
 
 | Join Type | Syntax | Unmatched Left Rows | Unmatched Right Rows |
 | :--- | :--- | :--- | :--- |

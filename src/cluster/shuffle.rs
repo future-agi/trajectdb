@@ -61,6 +61,8 @@ pub const DEFAULT_SHUFFLE_JOIN_PARTITIONS: usize = 16;
 const SHUFFLE_BATCH_ROWS: usize = 4_096;
 const MAX_SHUFFLE_WORKERS: usize = 32;
 const JSON_ENCODED_META_KEY: &str = "trajectdb:json_encoded";
+const SHUFFLE_EXTRA_ONLY_META_KEY: &str = "trajectdb:shuffle_extra_only";
+const SHUFFLE_HIDDEN_WILDCARD_META_KEY: &str = "trajectdb:shuffle_hidden_wildcard";
 
 /// Join strategy supported by the hash-repartitioned distributed shuffle join engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +213,12 @@ impl Write for BoundedVecWriter {
     }
 }
 
-fn build_shuffle_schema(columns: &[String], kinds: &[ShuffleColKind]) -> Arc<Schema> {
+fn build_shuffle_schema_with_flags(
+    columns: &[String],
+    kinds: &[ShuffleColKind],
+    extra_only_cols: &HashSet<String>,
+    hidden_wildcard_cols: &HashSet<String>,
+) -> Arc<Schema> {
     let fields: Vec<Field> = columns
         .iter()
         .zip(kinds.iter())
@@ -223,9 +230,18 @@ fn build_shuffle_schema(columns: &[String], kinds: &[ShuffleColKind]) -> Arc<Sch
                 ShuffleColKind::Utf8 | ShuffleColKind::JsonUtf8 => DataType::Utf8,
             };
             let mut field = Field::new(name, dt, true);
+            let mut meta = HashMap::new();
             if *kind == ShuffleColKind::JsonUtf8 {
-                let mut meta = HashMap::new();
                 meta.insert(JSON_ENCODED_META_KEY.to_string(), "1".to_string());
+            }
+            let low = name.to_ascii_lowercase();
+            if extra_only_cols.contains(&low) {
+                meta.insert(SHUFFLE_EXTRA_ONLY_META_KEY.to_string(), "1".to_string());
+            }
+            if hidden_wildcard_cols.contains(&low) {
+                meta.insert(SHUFFLE_HIDDEN_WILDCARD_META_KEY.to_string(), "1".to_string());
+            }
+            if !meta.is_empty() {
                 field = field.with_metadata(meta);
             }
             field
@@ -315,9 +331,39 @@ pub fn encode_rows_to_arrow_ipc(columns: &[String], rows: &[Vec<JsonValue>]) -> 
 }
 
 /// Encode tabular rows into an Apache Arrow IPC stream enforcing strict `max_rows` and `max_bytes`.
+pub(crate) fn encode_rows_to_arrow_ipc_with_col_flags(
+    columns: &[String],
+    rows: &[Vec<JsonValue>],
+    extra_only_cols: &HashSet<String>,
+    hidden_wildcard_cols: &HashSet<String>,
+) -> Result<Vec<u8>> {
+    encode_rows_to_arrow_ipc_bounded_with_col_flags(
+        columns,
+        rows,
+        extra_only_cols,
+        hidden_wildcard_cols,
+        DEFAULT_SHUFFLE_MAX_ROWS,
+        DEFAULT_SHUFFLE_MAX_BYTES,
+    )
+}
+
 pub fn encode_rows_to_arrow_ipc_bounded(
     columns: &[String],
     rows: &[Vec<JsonValue>],
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let empty = HashSet::new();
+    encode_rows_to_arrow_ipc_bounded_with_col_flags(
+        columns, rows, &empty, &empty, max_rows, max_bytes,
+    )
+}
+
+fn encode_rows_to_arrow_ipc_bounded_with_col_flags(
+    columns: &[String],
+    rows: &[Vec<JsonValue>],
+    extra_only_cols: &HashSet<String>,
+    hidden_wildcard_cols: &HashSet<String>,
     max_rows: usize,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
@@ -330,7 +376,8 @@ pub fn encode_rows_to_arrow_ipc_bounded(
     let kinds: Vec<ShuffleColKind> = (0..columns.len())
         .map(|ci| infer_shuffle_col_kind(rows, ci))
         .collect();
-    let schema = build_shuffle_schema(columns, &kinds);
+    let schema =
+        build_shuffle_schema_with_flags(columns, &kinds, extra_only_cols, hidden_wildcard_cols);
 
     let mut sink = BoundedVecWriter {
         buf: Vec::new(),
@@ -360,11 +407,28 @@ pub fn decode_arrow_ipc_to_rows(bytes: &[u8]) -> Result<(Vec<String>, Vec<Vec<Js
 }
 
 /// Decode an Apache Arrow IPC stream enforcing strict `max_rows` and `max_bytes` guards.
+type DecodedShuffleIpcWithFlags = (
+    Vec<String>,
+    Vec<Vec<JsonValue>>,
+    HashSet<String>,
+    HashSet<String>,
+);
+
 pub fn decode_arrow_ipc_to_rows_bounded(
     bytes: &[u8],
     max_rows: usize,
     max_bytes: usize,
 ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>)> {
+    let (cols, rows, _, _) =
+        decode_arrow_ipc_to_rows_with_col_flags_bounded(bytes, max_rows, max_bytes)?;
+    Ok((cols, rows))
+}
+
+fn decode_arrow_ipc_to_rows_with_col_flags_bounded(
+    bytes: &[u8],
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<DecodedShuffleIpcWithFlags> {
     if bytes.len() > max_bytes {
         return Err(DbError::InvalidArgument(format!(
             "413 Arrow IPC shuffle stream {} bytes exceeds limit {max_bytes}",
@@ -372,7 +436,7 @@ pub fn decode_arrow_ipc_to_rows_bounded(
         )));
     }
     if bytes.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), HashSet::new(), HashSet::new()));
     }
 
     let reader = ArrowIpcStreamReader::try_new(Cursor::new(bytes), None)
@@ -392,6 +456,23 @@ pub fn decode_arrow_ipc_to_rows_bounded(
                 .is_some_and(|v| v == "1")
         })
         .collect();
+    let mut extra_only_cols: HashSet<String> = HashSet::new();
+    let mut hidden_wildcard_cols: HashSet<String> = HashSet::new();
+    for f in schema.fields() {
+        let low = f.name().to_ascii_lowercase();
+        if f.metadata()
+            .get(SHUFFLE_EXTRA_ONLY_META_KEY)
+            .is_some_and(|v| v == "1")
+        {
+            extra_only_cols.insert(low.clone());
+        }
+        if f.metadata()
+            .get(SHUFFLE_HIDDEN_WILDCARD_META_KEY)
+            .is_some_and(|v| v == "1")
+        {
+            hidden_wildcard_cols.insert(low);
+        }
+    }
 
     let mut out_rows: Vec<Vec<JsonValue>> = Vec::new();
     let mut est_bytes: usize = 0;
@@ -430,7 +511,7 @@ pub fn decode_arrow_ipc_to_rows_bounded(
         }
     }
 
-    Ok((columns, out_rows))
+    Ok((columns, out_rows, extra_only_cols, hidden_wildcard_cols))
 }
 
 fn approx_json_bytes(v: &JsonValue) -> usize {
@@ -833,17 +914,30 @@ impl ShuffleExchange {
             .find(|(k, _)| k.eq_ignore_ascii_case("x-clickhouse-database"))
             .map_or("default", |(_, v)| v.as_str());
         let mut physical_tables = Vec::new();
-        collect_stmt_table_names(sel, &HashSet::new(), active, &mut physical_tables)?;
+        let mut non_physical_qualifiers = HashSet::new();
+        collect_stmt_table_names_with_qualifiers(
+            sel,
+            &HashSet::new(),
+            active,
+            &mut physical_tables,
+            &mut non_physical_qualifiers,
+        )?;
         if physical_tables.is_empty() {
             return Err((400, "shuffle join query references no physical tables".into()));
         }
 
         let has_wildcard = stmt_has_wildcard(sel);
+        let mut col_uses = Vec::new();
+        collect_stmt_col_uses(sel, &mut col_uses);
         let needed_cols: Option<Vec<String>> = if has_wildcard {
             None
         } else {
             let mut cols = Vec::new();
-            collect_stmt_col_names(sel, &mut cols);
+            for u in &col_uses {
+                if !cols.iter().any(|x: &String| x.eq_ignore_ascii_case(&u.name)) {
+                    cols.push(u.name.clone());
+                }
+            }
             if cols.is_empty() {
                 None
             } else {
@@ -854,18 +948,26 @@ impl ShuffleExchange {
         collect_stmt_attr_keys(sel, &mut needed_attrs);
 
         let mut tables: ShuffleTableMap = HashMap::new();
-        for ShuffleSource { key: tbl, database, bare } in physical_tables {
+        let mut extra_cols_by_table: HashMap<String, HashSet<String>> = HashMap::new();
+        for src in &physical_tables {
+            let tbl = src.key.as_str();
+            let database = src.database;
+            let bare = src.bare;
             let is_default = database.eq_ignore_ascii_case("default");
-            let fetched = if is_default && (tbl == "users" || tbl == "conversations")
-                && !self.is_broadcast_dimension_table_in_db(&tbl, "default")
+            let (fetched, table_extra_only) = if is_default
+                && (tbl == "users" || tbl == "conversations")
+                && !self.is_broadcast_dimension_table_in_db(tbl, "default")
             {
-                self.fetch_and_merge_entity_rows_with(&tbl, &needed_attrs, fetcher)?
+                (
+                    self.fetch_and_merge_entity_rows_with(tbl, &needed_attrs, fetcher)?,
+                    HashSet::new(),
+                )
             } else {
                 // Preserve primary-key deduplication columns alongside query-referenced columns
                 // so live-rebalance duplicate elimination stays 100% lossless!
                 let req_cols = needed_cols.as_ref().map(|cols| {
                     let mut c = cols.clone();
-                    match tbl.as_str() {
+                    match tbl {
                         "spans" => {
                             if !c.iter().any(|x| x.eq_ignore_ascii_case("trace_id")) {
                                 c.push("trace_id".into());
@@ -893,31 +995,87 @@ impl ShuffleExchange {
                     }
                     c
                 });
+                let mut extra_cols: Vec<String> = Vec::new();
+                let mut bare_allowed_extra_cols: HashSet<String> = HashSet::new();
+                if is_default {
+                    for u in &col_uses {
+                        let Some(extra) =
+                            crate::query::executor::shuffle_row_only_col(tbl, &u.name)
+                        else {
+                            continue;
+                        };
+                        if let Some(ref q) = u.qualifier {
+                            if !non_physical_qualifiers.contains(q)
+                                && !src.aliases.contains(q)
+                                && physical_tables
+                                    .iter()
+                                    .any(|other| other.key != src.key && other.aliases.contains(q))
+                            {
+                                continue;
+                            }
+                        } else {
+                            if u.bare_select_alias
+                                || !other_tables_cannot_own_bare(
+                                    tbl,
+                                    &u.name,
+                                    extra,
+                                    &physical_tables,
+                                    &non_physical_qualifiers,
+                                )
+                            {
+                                continue;
+                            }
+                            bare_allowed_extra_cols.insert(extra.to_ascii_lowercase());
+                        }
+                        if !extra_cols.iter().any(|c| c.eq_ignore_ascii_case(extra)) {
+                            extra_cols.push(extra.to_string());
+                        }
+                    }
+                }
                 // The merge map uses canonical keys, but shards need the original
                 // physical target to bind a non-default source before scanning.
-                if is_default {
-                    self.fetch_table_from_shards_with_db(
-                        &tbl,
+                let (fetched, mut table_extra_only) = if is_default {
+                    self.fetch_table_from_shards_with_db_and_extra(
+                        tbl,
                         "default",
                         req_cols.as_deref(),
+                        &extra_cols,
+                        has_wildcard,
                         fetcher,
                     )?
                 } else {
-                    let target = format!("{database}.{}", bare.unwrap_or(&tbl));
-                    self.fetch_table_from_shards_with_db(
+                    let target = format!("{database}.{}", bare.unwrap_or(tbl));
+                    self.fetch_table_from_shards_with_db_and_extra(
                         &target,
                         database,
                         req_cols.as_deref(),
+                        &[],
+                        has_wildcard,
                         fetcher,
                     )?
-                }
+                };
+                // Keep bare names immediately (before ON predicates) for extra columns that no
+                // other table in the join can own; carry qualified-only extra columns solely
+                // under `alias.column` so they never shadow another table's bare column.
+                table_extra_only.retain(|c| !bare_allowed_extra_cols.contains(c));
+                (fetched, table_extra_only)
             };
-            tables.insert(tbl, fetched);
+            tables.insert(src.key.clone(), fetched);
+            if !table_extra_only.is_empty() {
+                extra_cols_by_table.insert(src.key.clone(), table_extra_only);
+            }
         }
 
         let join_cfg = self.build_join_config();
         let qctx = self.build_query_ctx();
-        execute_multiway_shuffle_select(sel, &tables, &join_cfg, start, Some(&qctx))
+        execute_multiway_shuffle_select_with_extra(
+            sel,
+            &tables,
+            &extra_cols_by_table,
+            &join_cfg,
+            start,
+            Some(&qctx),
+        )
     }
 
     /// Stream a single physical table from all shards via `POST /api/v1/internal/shuffle`
@@ -938,6 +1096,26 @@ impl ShuffleExchange {
         requested_cols: Option<&[String]>,
         fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<ShuffleTableData, (u16, String)> {
+        let (data, _) = self.fetch_table_from_shards_with_db_and_extra(
+            table_name,
+            default_db,
+            requested_cols,
+            &[],
+            false,
+            fetcher,
+        )?;
+        Ok(data)
+    }
+
+    fn fetch_table_from_shards_with_db_and_extra(
+        &self,
+        table_name: &str,
+        default_db: &str,
+        requested_cols: Option<&[String]>,
+        extra_cols: &[String],
+        has_wildcard: bool,
+        fetcher: Option<ShuffleShardFetcher<'_>>,
+    ) -> std::result::Result<(ShuffleTableData, HashSet<String>), (u16, String)> {
         let mut req_map = BTreeMap::new();
         req_map.insert("mode".into(), JsonValue::String("table_scan".into()));
         req_map.insert("table".into(), JsonValue::String(table_name.to_string()));
@@ -947,6 +1125,12 @@ impl ShuffleExchange {
             req_map.insert(
                 "columns".into(),
                 JsonValue::Array(cols.iter().cloned().map(JsonValue::String).collect()),
+            );
+        }
+        if !extra_cols.is_empty() {
+            req_map.insert(
+                "extra_columns".into(),
+                JsonValue::Array(extra_cols.iter().cloned().map(JsonValue::String).collect()),
             );
         }
         let body = JsonValue::Object(req_map)
@@ -964,17 +1148,36 @@ impl ShuffleExchange {
         let mut seen_trace: HashSet<String> = HashSet::new();
         let mut seen_score: HashSet<String> = HashSet::new();
         let mut seen_mem: HashSet<String> = HashSet::new();
+        let mut visible_cols_low: HashSet<String> = HashSet::new();
+        let mut hidden_cols_low: HashSet<String> = HashSet::new();
+        let mut regular_cols_low: HashSet<String> = HashSet::new();
+        let mut extra_only_cols_low: HashSet<String> = HashSet::new();
 
         for raw in shard_blobs {
-            let (cols, rows) =
-                decode_arrow_ipc_to_rows_bounded(&raw, self.max_rows, self.max_fanin_bytes)
-                    .map_err(|e| {
-                        let msg = e.to_string();
-                        (if msg.contains("413") { 413 } else { 502 }, msg)
-                    })?;
+            let (cols, rows, shard_extra_only, shard_hidden) =
+                decode_arrow_ipc_to_rows_with_col_flags_bounded(
+                    &raw,
+                    self.max_rows,
+                    self.max_fanin_bytes,
+                )
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    (if msg.contains("413") { 413 } else { 502 }, msg)
+                })?;
             for c in &cols {
                 if !merged_cols.contains(c) {
                     merged_cols.push(c.clone());
+                }
+                let low = c.to_ascii_lowercase();
+                if shard_hidden.contains(&low) {
+                    hidden_cols_low.insert(low.clone());
+                } else {
+                    visible_cols_low.insert(low.clone());
+                }
+                if shard_extra_only.contains(&low) {
+                    extra_only_cols_low.insert(low);
+                } else {
+                    regular_cols_low.insert(low);
                 }
             }
             if all_row_maps.len().saturating_add(rows.len()) > self.max_rows {
@@ -989,6 +1192,9 @@ impl ShuffleExchange {
             for row in rows {
                 let mut map = BTreeMap::new();
                 for (c, v) in cols.iter().zip(row) {
+                    if matches!(v, JsonValue::Null) && shuffle_omit_null_col(table_name, c) {
+                        continue;
+                    }
                     map.insert(c.clone(), v);
                 }
                 let keep = match table_name {
@@ -1025,7 +1231,18 @@ impl ShuffleExchange {
             }
         }
 
-        Ok((merged_cols, all_row_maps))
+        if has_wildcard && !hidden_cols_low.is_empty() {
+            merged_cols.retain(|c| {
+                let low = c.to_ascii_lowercase();
+                !hidden_cols_low.contains(&low) || visible_cols_low.contains(&low)
+            });
+        }
+        let table_extra_only: HashSet<String> = extra_only_cols_low
+            .into_iter()
+            .filter(|c| !regular_cols_low.contains(c))
+            .collect();
+
+        Ok(((merged_cols, all_row_maps), table_extra_only))
     }
 
     /// Stream un-filtered `users` or `conversations` entity accumulators from all shards via
@@ -1938,34 +2155,99 @@ fn read_http_response_bounded(
     Ok((status_code, body))
 }
 
+fn shuffle_omit_null_col(table_name: &str, col: &str) -> bool {
+    if table_name == "scores" {
+        return matches!(
+            col.to_ascii_lowercase().as_str(),
+            "project_id"
+                | "session_id"
+                | "target_type"
+                | "custom_eval_config_id"
+                | "annotator_id"
+                | "_version"
+                | "is_deleted"
+        );
+    }
+    if table_name == "traces" || table_name.starts_with("experiment:") {
+        return col.eq_ignore_ascii_case("pass");
+    }
+    false
+}
+
 struct ShuffleSource<'a> {
     key: String,
     database: &'a str,
     bare: Option<&'a str>,
+    aliases: HashSet<String>,
 }
 
+#[allow(dead_code)]
 fn collect_stmt_table_names<'a>(
     stmt: &'a SelectStmt,
     cte_names: &HashSet<String>,
     active: &'a str,
     out: &mut Vec<ShuffleSource<'a>>,
 ) -> std::result::Result<(), (u16, String)> {
+    let mut non_physical = HashSet::new();
+    collect_stmt_table_names_with_qualifiers(stmt, cte_names, active, out, &mut non_physical)
+}
+
+fn collect_stmt_table_names_with_qualifiers<'a>(
+    stmt: &'a SelectStmt,
+    cte_names: &HashSet<String>,
+    active: &'a str,
+    out: &mut Vec<ShuffleSource<'a>>,
+    non_physical_qualifiers: &mut HashSet<String>,
+) -> std::result::Result<(), (u16, String)> {
     let mut local_ctes = cte_names.clone();
     for cte in &stmt.ctes {
-        collect_stmt_table_names(&cte.query, &local_ctes, active, out)?;
-        local_ctes.insert(cte.name.to_ascii_lowercase());
+        collect_stmt_table_names_with_qualifiers(
+            &cte.query,
+            &local_ctes,
+            active,
+            out,
+            non_physical_qualifiers,
+        )?;
+        let cname = cte.name.to_ascii_lowercase();
+        non_physical_qualifiers.insert(cname.clone());
+        local_ctes.insert(cname);
     }
-    let sources = std::iter::once((&stmt.from, stmt.from_raw_name.as_deref()))
-        .chain(stmt.joins.iter().map(|j| (&j.table, j.table_raw_name.as_deref())));
-    for (tref, raw) in sources {
+    let sources = std::iter::once((
+        &stmt.from,
+        stmt.from_raw_name.as_deref(),
+        stmt.from_alias.as_deref(),
+    ))
+    .chain(
+        stmt.joins
+            .iter()
+            .map(|j| (&j.table, j.table_raw_name.as_deref(), j.alias.as_deref())),
+    );
+    for (tref, raw, alias) in sources {
         if let TableRef::Subquery(sub) = tref {
-            collect_stmt_table_names(sub, &local_ctes, active, out)?;
+            if let Some(a) = alias
+                && !a.trim().is_empty()
+            {
+                non_physical_qualifiers.insert(a.trim().to_ascii_lowercase());
+            }
+            collect_stmt_table_names_with_qualifiers(
+                sub,
+                &local_ctes,
+                active,
+                out,
+                non_physical_qualifiers,
+            )?;
             continue;
         }
         let key = table_ref_canonical_name(tref);
-        if key.is_empty() || key == "__dual__"
-            || crate::query::namespace::references_cte(raw, &local_ctes)
-        {
+        if key.is_empty() || key == "__dual__" {
+            continue;
+        }
+        if crate::query::namespace::references_cte(raw, &local_ctes) {
+            if let Some(a) = alias
+                && !a.trim().is_empty()
+            {
+                non_physical_qualifiers.insert(a.trim().to_ascii_lowercase());
+            }
             continue;
         }
         let (database, bare) = match raw {
@@ -1975,16 +2257,68 @@ fn collect_stmt_table_names<'a>(
             }
             _ => ("default", None),
         };
-        if let Some(previous) = out.iter().find(|s| s.key == key) {
+        let mut src_aliases = HashSet::new();
+        if let Some(a) = alias
+            && !a.trim().is_empty()
+        {
+            src_aliases.insert(a.trim().to_ascii_lowercase());
+        } else {
+            if let Some(b) = bare
+                && !b.trim().is_empty()
+            {
+                src_aliases.insert(b.trim().to_ascii_lowercase());
+            }
+            src_aliases.insert(key.to_ascii_lowercase());
+        }
+        if let Some(previous) = out.iter_mut().find(|s| s.key == key) {
             // Never merge two different namespaces under one canonical key.
             if !previous.database.eq_ignore_ascii_case(database) {
                 return Err((404, format!("table '{key}' not found in both databases")));
             }
+            previous.aliases.extend(src_aliases);
         } else {
-            out.push(ShuffleSource { key, database, bare });
+            out.push(ShuffleSource {
+                key,
+                database,
+                bare,
+                aliases: src_aliases,
+            });
         }
     }
     Ok(())
+}
+
+/// Return true only when no CTE/subquery is present and every other physical table in the join
+/// is a default-database built-in table whose `shuffle_known_table_cols` list does not contain
+/// `raw_name` or `extra_col`.
+fn other_tables_cannot_own_bare(
+    src_key: &str,
+    raw_name: &str,
+    extra_col: &str,
+    physical_tables: &[ShuffleSource<'_>],
+    non_physical_qualifiers: &HashSet<String>,
+) -> bool {
+    if !non_physical_qualifiers.is_empty() {
+        return false;
+    }
+    for other in physical_tables {
+        if other.key == src_key {
+            continue;
+        }
+        if !other.database.eq_ignore_ascii_case("default") {
+            return false;
+        }
+        let Some(known) = crate::query::executor::shuffle_table_known_cols(&other.key) else {
+            return false;
+        };
+        if known
+            .iter()
+            .any(|&c| c.eq_ignore_ascii_case(raw_name) || c.eq_ignore_ascii_case(extra_col))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn stmt_has_wildcard(stmt: &SelectStmt) -> bool {
@@ -2016,52 +2350,120 @@ fn stmt_has_wildcard(stmt: &SelectStmt) -> bool {
     stmt.set_ops.iter().any(|(_, s)| stmt_has_wildcard(s))
 }
 
-fn push_col_ident(raw: &str, out: &mut Vec<String>) {
+#[derive(Debug, Clone)]
+struct ColUse {
+    qualifier: Option<String>,
+    name: String,
+    bare_select_alias: bool,
+}
+
+fn push_col_use_item(
+    qualifier: Option<String>,
+    name: String,
+    bare_select_alias: bool,
+    out: &mut Vec<ColUse>,
+) {
+    if name.is_empty() || name == "*" {
+        return;
+    }
+    if let Some(existing) = out
+        .iter_mut()
+        .find(|u| u.qualifier == qualifier && u.name.eq_ignore_ascii_case(&name))
+    {
+        if !bare_select_alias {
+            existing.bare_select_alias = false;
+        }
+        return;
+    }
+    out.push(ColUse {
+        qualifier,
+        name,
+        bare_select_alias,
+    });
+}
+
+fn push_col_use(
+    raw: &str,
+    lambda_params: &HashSet<String>,
+    select_aliases: Option<&HashSet<String>>,
+    out: &mut Vec<ColUse>,
+) {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "*" {
         return;
     }
-    if trimmed
-        .split('.')
-        .any(|seg| seg.eq_ignore_ascii_case("attributes"))
-        && !out.iter().any(|x| x.eq_ignore_ascii_case("attributes"))
-    {
-        out.push("attributes".to_string());
+    let segs: Vec<&str> = trimmed.split('.').collect();
+    if lambda_params.contains(&segs[0].to_ascii_lowercase()) {
+        return;
     }
-    let bare = trimmed
-        .rsplit_once('.')
-        .map(|(_, c)| c)
-        .unwrap_or(trimmed);
-    if !bare.is_empty() && bare != "*" && !out.iter().any(|x| x.eq_ignore_ascii_case(bare)) {
-        out.push(bare.to_string());
+    if segs.len() == 1 {
+        let is_alias = select_aliases.is_some_and(|al| al.contains(&segs[0].to_ascii_lowercase()));
+        push_col_use_item(None, segs[0].to_string(), is_alias, out);
+        return;
+    }
+    if segs[0].eq_ignore_ascii_case("attributes") {
+        push_col_use_item(None, "attributes".to_string(), false, out);
+    } else if segs[1].eq_ignore_ascii_case("attributes") {
+        push_col_use_item(
+            Some(segs[0].to_ascii_lowercase()),
+            "attributes".to_string(),
+            false,
+            out,
+        );
+    } else if segs.iter().any(|s| s.eq_ignore_ascii_case("attributes")) {
+        push_col_use_item(None, "attributes".to_string(), false, out);
+    }
+    let bare = *segs.last().unwrap_or(&"");
+    if !bare.is_empty() && bare != "*" {
+        let qualifier = if (segs.len() == 2 && !segs[0].eq_ignore_ascii_case("attributes"))
+            || (segs.len() == 3 && segs[1].eq_ignore_ascii_case("attributes"))
+        {
+            Some(segs[0].to_ascii_lowercase())
+        } else {
+            None
+        };
+        push_col_use_item(qualifier, bare.to_string(), false, out);
     }
 }
 
-fn collect_expr_col_names(expr: &Expr, out: &mut Vec<String>) {
+fn collect_expr_col_uses(
+    expr: &Expr,
+    lambda_params: &HashSet<String>,
+    select_aliases: Option<&HashSet<String>>,
+    out: &mut Vec<ColUse>,
+) {
     match expr {
-        Expr::Column(c) => push_col_ident(c, out),
-        Expr::JsonExtract { column, .. } => push_col_ident(column, out),
+        Expr::Column(c) => push_col_use(c, lambda_params, select_aliases, out),
+        Expr::JsonExtract { column, .. } => {
+            push_col_use(column, lambda_params, select_aliases, out);
+        }
         Expr::Binary { left, right, .. } => {
-            collect_expr_col_names(left, out);
-            collect_expr_col_names(right, out);
+            collect_expr_col_uses(left, lambda_params, select_aliases, out);
+            collect_expr_col_uses(right, lambda_params, select_aliases, out);
         }
         Expr::Not(x)
         | Expr::UnaryNeg(x)
         | Expr::Cast { expr: x, .. }
         | Expr::IsNull { expr: x, .. }
-        | Expr::CountDistinct(x) => collect_expr_col_names(x, out),
-        Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
-            collect_expr_col_names(expr, out);
+        | Expr::CountDistinct(x) => {
+            collect_expr_col_uses(x, lambda_params, select_aliases, out);
         }
-        Expr::InSubquery { expr, .. } | Expr::NotInSubquery { expr, .. } => {
-            collect_expr_col_names(expr, out);
+        Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
+            collect_expr_col_uses(expr, lambda_params, select_aliases, out);
+        }
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            collect_expr_col_uses(expr, lambda_params, select_aliases, out);
+            collect_stmt_col_uses(subquery, out);
+        }
+        Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
+            collect_stmt_col_uses(subquery, out);
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            collect_expr_col_names(expr, out);
-            collect_expr_col_names(low, out);
-            collect_expr_col_names(high, out);
+            collect_expr_col_uses(expr, lambda_params, select_aliases, out);
+            collect_expr_col_uses(low, lambda_params, select_aliases, out);
+            collect_expr_col_uses(high, lambda_params, select_aliases, out);
         }
         Expr::Case {
             operand,
@@ -2069,20 +2471,27 @@ fn collect_expr_col_names(expr: &Expr, out: &mut Vec<String>) {
             else_expr,
         } => {
             if let Some(op) = operand {
-                collect_expr_col_names(op, out);
+                collect_expr_col_uses(op, lambda_params, select_aliases, out);
             }
             for (c, v) in branches {
-                collect_expr_col_names(c, out);
-                collect_expr_col_names(v, out);
+                collect_expr_col_uses(c, lambda_params, select_aliases, out);
+                collect_expr_col_uses(v, lambda_params, select_aliases, out);
             }
             if let Some(e) = else_expr {
-                collect_expr_col_names(e, out);
+                collect_expr_col_uses(e, lambda_params, select_aliases, out);
             }
         }
         Expr::Function { args, .. } => {
             for a in args {
-                collect_expr_col_names(a, out);
+                collect_expr_col_uses(a, lambda_params, select_aliases, out);
             }
+        }
+        Expr::Lambda { params, body } => {
+            let mut inner_params = lambda_params.clone();
+            for p in params {
+                inner_params.insert(p.to_ascii_lowercase());
+            }
+            collect_expr_col_uses(body, &inner_params, select_aliases, out);
         }
         Expr::Window {
             args,
@@ -2092,18 +2501,18 @@ fn collect_expr_col_names(expr: &Expr, out: &mut Vec<String>) {
             ..
         } => {
             for a in args {
-                collect_expr_col_names(a, out);
+                collect_expr_col_uses(a, lambda_params, select_aliases, out);
             }
             for p in partition_by {
-                push_col_ident(p, out);
+                push_col_use(p, lambda_params, select_aliases, out);
             }
             for pe in partition_by_exprs {
-                collect_expr_col_names(pe, out);
+                collect_expr_col_uses(pe, lambda_params, select_aliases, out);
             }
             for ob in order_by {
-                push_col_ident(&ob.column, out);
+                push_col_use(&ob.column, lambda_params, select_aliases, out);
                 if let Some(ref e) = ob.expr {
-                    collect_expr_col_names(e, out);
+                    collect_expr_col_uses(e, lambda_params, select_aliases, out);
                 }
             }
         }
@@ -2111,57 +2520,93 @@ fn collect_expr_col_names(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
-fn collect_stmt_col_names(stmt: &SelectStmt, out: &mut Vec<String>) {
-    for cte in &stmt.ctes {
-        collect_stmt_col_names(&cte.query, out);
-    }
+fn collect_stmt_col_uses(stmt: &SelectStmt, out: &mut Vec<ColUse>) {
+    let no_lambda = HashSet::new();
+    let mut select_aliases = HashSet::new();
     for p in &stmt.projections {
-        if let SelectItem::Expr { expr, .. } = p {
-            collect_expr_col_names(expr, out);
+        if let SelectItem::Expr {
+            alias: Some(a), ..
+        } = p
+        {
+            select_aliases.insert(a.to_ascii_lowercase());
+        }
+    }
+    let alias_opt = if select_aliases.is_empty() {
+        None
+    } else {
+        Some(&select_aliases)
+    };
+    for cte in &stmt.ctes {
+        collect_stmt_col_uses(&cte.query, out);
+    }
+    let mut prior_aliases = HashSet::new();
+    for p in &stmt.projections {
+        if let SelectItem::Expr { expr, alias } = p {
+            let pa = if prior_aliases.is_empty() {
+                None
+            } else {
+                Some(&prior_aliases)
+            };
+            collect_expr_col_uses(expr, &no_lambda, pa, out);
+            if let Some(a) = alias {
+                prior_aliases.insert(a.to_ascii_lowercase());
+            }
         }
     }
     if let Some(ref w) = stmt.where_clause {
-        collect_expr_col_names(w, out);
+        collect_expr_col_uses(w, &no_lambda, alias_opt, out);
     }
     for jc in &stmt.joins {
         if let Some(ref on) = jc.on {
-            collect_expr_col_names(on, out);
+            collect_expr_col_uses(on, &no_lambda, None, out);
         }
         for uc in &jc.using_cols {
-            push_col_ident(uc, out);
+            push_col_use(uc, &no_lambda, None, out);
         }
         if let TableRef::Subquery(sub) = &jc.table {
-            collect_stmt_col_names(sub, out);
+            collect_stmt_col_uses(sub, out);
         }
     }
     for aj in &stmt.array_joins {
-        collect_expr_col_names(&aj.expr, out);
+        collect_expr_col_uses(&aj.expr, &no_lambda, None, out);
     }
     if let TableRef::Subquery(sub) = &stmt.from {
-        collect_stmt_col_names(sub, out);
+        collect_stmt_col_uses(sub, out);
     }
     for g in &stmt.group_by {
-        push_col_ident(g, out);
+        push_col_use(g, &no_lambda, alias_opt, out);
     }
     for ge in &stmt.group_by_exprs {
-        collect_expr_col_names(ge, out);
+        collect_expr_col_uses(ge, &no_lambda, alias_opt, out);
     }
     if let Some(ref h) = stmt.having {
-        collect_expr_col_names(h, out);
+        collect_expr_col_uses(h, &no_lambda, alias_opt, out);
     }
     for ob in &stmt.order_by {
-        push_col_ident(&ob.column, out);
         if let Some(ref e) = ob.expr {
-            collect_expr_col_names(e, out);
+            collect_expr_col_uses(e, &no_lambda, alias_opt, out);
+        } else {
+            push_col_use(&ob.column, &no_lambda, alias_opt, out);
         }
     }
     if let Some((_, ref by_exprs)) = stmt.limit_by {
         for e in by_exprs {
-            collect_expr_col_names(e, out);
+            collect_expr_col_uses(e, &no_lambda, alias_opt, out);
         }
     }
     for (_, s) in &stmt.set_ops {
-        collect_stmt_col_names(s, out);
+        collect_stmt_col_uses(s, out);
+    }
+}
+
+#[allow(dead_code)]
+fn collect_stmt_col_names(stmt: &SelectStmt, out: &mut Vec<String>) {
+    let mut uses = Vec::new();
+    collect_stmt_col_uses(stmt, &mut uses);
+    for u in uses {
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&u.name)) {
+            out.push(u.name);
+        }
     }
 }
 
@@ -2359,10 +2804,11 @@ fn sparse_row_col_present(vals: &[JsonValue], ncols: usize, ci: usize) -> bool {
     }
 }
 
-fn qualify_sparse_row_with_alias(
+fn qualify_sparse_row_with_alias_skip(
     cols: &[String],
     vals: &[JsonValue],
     alias: Option<&str>,
+    skip_bare: &HashSet<String>,
 ) -> BTreeMap<String, JsonValue> {
     let mut m = BTreeMap::new();
     let ncols = cols.len();
@@ -2372,7 +2818,9 @@ fn qualify_sparse_row_with_alias(
             continue;
         }
         let v = &vals[ci];
-        m.insert(c.clone(), v.clone());
+        if pfx.is_none() || !skip_bare.contains(&c.to_ascii_lowercase()) {
+            m.insert(c.clone(), v.clone());
+        }
         if let Some(ref p) = pfx {
             let mut qk = String::with_capacity(p.len() + c.len());
             qk.push_str(p);
@@ -2383,15 +2831,17 @@ fn qualify_sparse_row_with_alias(
     m
 }
 
-fn merge_sparse_qualified_pair(
+fn merge_sparse_qualified_pair_skip(
     left_cols: &[String],
     left_vals: &[JsonValue],
     left_alias: Option<&str>,
     right_cols: &[String],
     right_vals: &[JsonValue],
     right_alias: Option<&str>,
+    right_skip_bare: &HashSet<String>,
 ) -> BTreeMap<String, JsonValue> {
-    let mut out = qualify_sparse_row_with_alias(left_cols, left_vals, left_alias);
+    let empty = HashSet::new();
+    let mut out = qualify_sparse_row_with_alias_skip(left_cols, left_vals, left_alias, &empty);
     let r_ncols = right_cols.len();
     let r_pfx = right_alias.map(|a| format!("{a}."));
     for (ci, c) in right_cols.iter().enumerate() {
@@ -2399,7 +2849,9 @@ fn merge_sparse_qualified_pair(
             continue;
         }
         let v = &right_vals[ci];
-        out.entry(c.clone()).or_insert_with(|| v.clone());
+        if r_pfx.is_none() || !right_skip_bare.contains(&c.to_ascii_lowercase()) {
+            out.entry(c.clone()).or_insert_with(|| v.clone());
+        }
         if let Some(ref p) = r_pfx {
             let mut qk = String::with_capacity(p.len() + c.len());
             qk.push_str(p);
@@ -2410,15 +2862,18 @@ fn merge_sparse_qualified_pair(
     out
 }
 
-fn merge_rowmaps_with_right_alias(
+fn merge_rowmaps_with_right_alias_skip(
     left: &BTreeMap<String, JsonValue>,
     right: &BTreeMap<String, JsonValue>,
     right_alias: Option<&str>,
+    right_skip_bare: &HashSet<String>,
 ) -> BTreeMap<String, JsonValue> {
     let mut out = left.clone();
     let r_pfx = right_alias.map(|a| format!("{a}."));
     for (k, v) in right {
-        out.entry(k.clone()).or_insert_with(|| v.clone());
+        if r_pfx.is_none() || !right_skip_bare.contains(&k.to_ascii_lowercase()) {
+            out.entry(k.clone()).or_insert_with(|| v.clone());
+        }
         if let Some(ref p) = r_pfx {
             let mut qk = String::with_capacity(p.len() + k.len());
             qk.push_str(p);
@@ -2429,13 +2884,17 @@ fn merge_rowmaps_with_right_alias(
     out
 }
 
-fn qualify_rowmap_with_alias(
+fn qualify_rowmap_with_alias_skip(
     row: &BTreeMap<String, JsonValue>,
     alias: Option<&str>,
+    skip_bare: &HashSet<String>,
 ) -> BTreeMap<String, JsonValue> {
-    let mut q = row.clone();
-    if let Some(al) = alias {
-        for (k, v) in row {
+    let mut q = BTreeMap::new();
+    for (k, v) in row {
+        if alias.is_none() || !skip_bare.contains(&k.to_ascii_lowercase()) {
+            q.insert(k.clone(), v.clone());
+        }
+        if let Some(al) = alias {
             q.insert(format!("{al}.{k}"), v.clone());
         }
     }
@@ -2961,6 +3420,8 @@ struct ShuffleJoinNullPad<'a> {
     left_cols: &'a [String],
     left_alias: Option<&'a str>,
     right_cols: &'a [String],
+    left_extra_cols: &'a HashSet<String>,
+    right_extra_cols: &'a HashSet<String>,
 }
 
 fn execute_repartitioned_rowmap_join(
@@ -3007,7 +3468,11 @@ fn execute_repartitioned_rowmap_join(
                     qk.push_str(c);
                     l.insert(qk, JsonValue::Null);
                 }
-                l.entry(c.clone()).or_insert(JsonValue::Null);
+                if r_alias_pfx.is_none()
+                    || !pad.right_extra_cols.contains(&c.to_ascii_lowercase())
+                {
+                    l.entry(c.clone()).or_insert(JsonValue::Null);
+                }
             }
         }
         l
@@ -3021,11 +3486,47 @@ fn execute_repartitioned_rowmap_join(
                     qk.push_str(c);
                     q.entry(qk).or_insert(JsonValue::Null);
                 }
-                q.entry(c.clone()).or_insert(JsonValue::Null);
+                if l_alias_pfx.is_none()
+                    || !pad.left_extra_cols.contains(&c.to_ascii_lowercase())
+                {
+                    q.entry(c.clone()).or_insert(JsonValue::Null);
+                }
             }
         }
         q
     };
+    fn lookup_left_cell<'a>(
+        lr: &'a BTreeMap<String, JsonValue>,
+        l_col: &str,
+    ) -> Option<&'a JsonValue> {
+        if let Some(v) = lr.get(l_col) {
+            return Some(v);
+        }
+        if let Some((al, bare)) = l_col.split_once('.') {
+            if let Some(canon) = crate::query::executor::canonical_span_alias_target(bare)
+                && let Some(v) = lr.get(&format!("{al}.{canon}"))
+            {
+                return Some(v);
+            }
+        } else if let Some(canon) = crate::query::executor::canonical_span_alias_target(l_col)
+            && let Some(v) = lr.get(canon)
+        {
+            return Some(v);
+        }
+        None
+    }
+    fn lookup_right_cell<'a>(
+        rr: &'a BTreeMap<String, JsonValue>,
+        r_col: &str,
+        r_bare: &str,
+    ) -> Option<&'a JsonValue> {
+        rr.get(r_bare)
+            .or_else(|| rr.get(r_col))
+            .or_else(|| {
+                crate::query::executor::canonical_span_alias_target(r_bare)
+                    .and_then(|canon| rr.get(canon))
+            })
+    }
 
     if let Some(ref on_cond) = jc.on
         && let Some(grace_kind) = join_kind.to_grace_join_type()
@@ -3155,9 +3656,7 @@ fn execute_repartitioned_rowmap_join(
                     }
                     let mut key = Vec::with_capacity(oriented.len());
                     for (_, r_col, r_bare, is_tid) in &oriented {
-                        let cell = rr
-                            .get(r_bare)
-                            .or_else(|| rr.get(r_col))
+                        let cell = lookup_right_cell(&rr, r_col, r_bare)
                             .map(|v| normalize_shuffle_key_cell(v, *is_tid))
                             .unwrap_or(JsonValue::Null);
                         key.push(cell);
@@ -3174,8 +3673,7 @@ fn execute_repartitioned_rowmap_join(
                     }
                     let mut key = Vec::with_capacity(oriented.len());
                     for (l_col, _, _, is_tid) in &oriented {
-                        let cell = lr
-                            .get(l_col)
+                        let cell = lookup_left_cell(&lr, l_col)
                             .map(|v| normalize_shuffle_key_cell(v, *is_tid))
                             .unwrap_or(JsonValue::Null);
                         key.push(cell);
@@ -3198,8 +3696,14 @@ fn execute_repartitioned_rowmap_join(
                             if residual_err.is_some() {
                                 return false;
                             }
-                            let merged = merge_sparse_qualified_pair(
-                                &left_cols, lv, None, &right_cols, rv, r_alias,
+                            let merged = merge_sparse_qualified_pair_skip(
+                                &left_cols,
+                                lv,
+                                None,
+                                &right_cols,
+                                rv,
+                                r_alias,
+                                pad.right_extra_cols,
                             );
                             for p in &residuals {
                                 match eval_expr_bool_row_checked(p, &merged) {
@@ -3220,24 +3724,32 @@ fn execute_repartitioned_rowmap_join(
                             }
                             match (l_opt, r_opt) {
                                 (Some(lv), Some(rv)) => {
-                                    let row = merge_sparse_qualified_pair(
-                                        &left_cols, lv, None, &right_cols, rv, r_alias,
+                                    let row = merge_sparse_qualified_pair_skip(
+                                        &left_cols,
+                                        lv,
+                                        None,
+                                        &right_cols,
+                                        rv,
+                                        r_alias,
+                                        pad.right_extra_cols,
                                     );
                                     mem.record_row_db(&row)?;
                                     out_rows.push(row);
                                 }
                                 (Some(lv), None) => {
-                                    let row = pad_unmatched_left(qualify_sparse_row_with_alias(
-                                        &left_cols, lv, None,
+                                    let empty = HashSet::new();
+                                    let row = pad_unmatched_left(qualify_sparse_row_with_alias_skip(
+                                        &left_cols, lv, None, &empty,
                                     ));
                                     mem.record_row_db(&row)?;
                                     out_rows.push(row);
                                 }
                                 (None, Some(rv)) => {
-                                    let row = pad_unmatched_right(qualify_sparse_row_with_alias(
+                                    let row = pad_unmatched_right(qualify_sparse_row_with_alias_skip(
                                         &right_cols,
                                         rv,
                                         r_alias,
+                                        pad.right_extra_cols,
                                     ));
                                     mem.record_row_db(&row)?;
                                     out_rows.push(row);
@@ -3286,9 +3798,7 @@ fn execute_repartitioned_rowmap_join(
                 }
                 let mut raw_key = Vec::with_capacity(oriented.len());
                 for (_, r_col, r_bare, is_tid) in &oriented {
-                    let cell = rr
-                        .get(r_bare)
-                        .or_else(|| rr.get(r_col))
+                    let cell = lookup_right_cell(&rr, r_col, r_bare)
                         .map(|v| normalize_shuffle_key_cell(v, *is_tid))
                         .unwrap_or(JsonValue::Null);
                     raw_key.push(cell);
@@ -3307,8 +3817,7 @@ fn execute_repartitioned_rowmap_join(
                 }
                 let mut raw_key = Vec::with_capacity(oriented.len());
                 for (l_col, _, _, is_tid) in &oriented {
-                    let cell = lr
-                        .get(l_col)
+                    let cell = lookup_left_cell(&lr, l_col)
                         .map(|v| normalize_shuffle_key_cell(v, *is_tid))
                         .unwrap_or(JsonValue::Null);
                     raw_key.push(cell);
@@ -3351,7 +3860,11 @@ fn execute_repartitioned_rowmap_join(
                             if (ri & 1023) == 0 {
                                 pmem.check_db()?;
                             }
-                            let row = pad_unmatched_right(qualify_rowmap_with_alias(rr, r_alias));
+                            let row = pad_unmatched_right(qualify_rowmap_with_alias_skip(
+                                rr,
+                                r_alias,
+                                pad.right_extra_cols,
+                            ));
                             pmem.record_row_db(&row)?;
                             out.push(row);
                         }
@@ -3385,7 +3898,12 @@ fn execute_repartitioned_rowmap_join(
                             if (pairs_tried & 1023) == 0 {
                                 pmem.check_db()?;
                             }
-                            let merged = merge_rowmaps_with_right_alias(lrow, &rp[ri].1, r_alias);
+                            let merged = merge_rowmaps_with_right_alias_skip(
+                                lrow,
+                                &rp[ri].1,
+                                r_alias,
+                                pad.right_extra_cols,
+                            );
                             let mut passed = true;
                             for p in residuals_ref {
                                 match eval_expr_bool_row_checked(p, &merged) {
@@ -3430,7 +3948,11 @@ fn execute_repartitioned_rowmap_join(
                             pmem.check_db()?;
                         }
                         if !r_matched[ri] {
-                            let row = pad_unmatched_right(qualify_rowmap_with_alias(rr, r_alias));
+                            let row = pad_unmatched_right(qualify_rowmap_with_alias_skip(
+                                rr,
+                                r_alias,
+                                pad.right_extra_cols,
+                            ));
                             pmem.record_row_db(&row)?;
                             out.push(row);
                         }
@@ -3507,7 +4029,11 @@ fn execute_repartitioned_rowmap_join(
                     if (ri & 1023) == 0 {
                         mem.check()?;
                     }
-                    let row = pad_unmatched_right(qualify_rowmap_with_alias(&rr, r_alias));
+                    let row = pad_unmatched_right(qualify_rowmap_with_alias_skip(
+                        &rr,
+                        r_alias,
+                        pad.right_extra_cols,
+                    ));
                     mem.record_row(&row)?;
                     out_rows.push(row);
                 }
@@ -3542,7 +4068,8 @@ fn execute_repartitioned_rowmap_join(
             if (pairs_tried & 1023) == 0 {
                 mem.check()?;
             }
-            let merged = merge_rowmaps_with_right_alias(l, r, r_alias);
+            let merged =
+                merge_rowmaps_with_right_alias_skip(l, r, r_alias, pad.right_extra_cols);
             let ok = match &jc.on {
                 Some(cond) => eval_expr_bool_row_checked(cond, &merged)
                     .map_err(|e| (e.http_status(), e.to_string()))?,
@@ -3567,7 +4094,11 @@ fn execute_repartitioned_rowmap_join(
                 mem.check()?;
             }
             if !right_matched[ri] {
-                let row = pad_unmatched_right(qualify_rowmap_with_alias(r, r_alias));
+                let row = pad_unmatched_right(qualify_rowmap_with_alias_skip(
+                    r,
+                    r_alias,
+                    pad.right_extra_cols,
+                ));
                 mem.record_row(&row)?;
                 out.push(row);
             }
@@ -3598,10 +4129,28 @@ pub fn execute_multiway_shuffle_select(
     start: Instant,
     qctx: Option<&QueryExecutionContext>,
 ) -> std::result::Result<QueryResult, (u16, String)> {
+    let empty_extra = HashMap::new();
+    execute_multiway_shuffle_select_with_extra(sel, tables, &empty_extra, join_cfg, start, qctx)
+}
+
+fn execute_multiway_shuffle_select_with_extra(
+    sel: &SelectStmt,
+    tables: &ShuffleTableMap,
+    extra_cols_by_table: &HashMap<String, HashSet<String>>,
+    join_cfg: &ShuffleJoinConfig,
+    start: Instant,
+    qctx: Option<&QueryExecutionContext>,
+) -> std::result::Result<QueryResult, (u16, String)> {
     let mut local_tables: ShuffleTableMap = tables.clone();
     for cte in &sel.ctes {
-        let cte_res =
-            execute_multiway_shuffle_select(&cte.query, &local_tables, join_cfg, start, qctx)?;
+        let cte_res = execute_multiway_shuffle_select_with_extra(
+            &cte.query,
+            &local_tables,
+            extra_cols_by_table,
+            join_cfg,
+            start,
+            qctx,
+        )?;
         let rows: Vec<BTreeMap<String, JsonValue>> = cte_res
             .rows
             .into_iter()
@@ -3613,14 +4162,23 @@ pub fn execute_multiway_shuffle_select(
                 m
             })
             .collect();
-        local_tables.insert(crate::query::namespace::cte_key(&cte.name), (cte_res.columns, rows));
+        local_tables.insert(
+            crate::query::namespace::cte_key(&cte.name),
+            (cte_res.columns, rows),
+        );
     }
 
     let resolve_tref = |tref: &TableRef, raw: Option<&str>, tmap: &ShuffleTableMap|
      -> std::result::Result<ShuffleTableData, (u16, String)> {
         if let TableRef::Subquery(sub) = tref {
-            let sub_res =
-                execute_multiway_shuffle_select(sub, tmap, join_cfg, start, qctx)?;
+            let sub_res = execute_multiway_shuffle_select_with_extra(
+                sub,
+                tmap,
+                extra_cols_by_table,
+                join_cfg,
+                start,
+                qctx,
+            )?;
             let rows: Vec<BTreeMap<String, JsonValue>> = sub_res
                 .rows
                 .into_iter()
@@ -3648,10 +4206,29 @@ pub fn execute_multiway_shuffle_select(
             })
     };
 
+    let lookup_extra_cols =
+        |tref: &TableRef, raw: Option<&str>, tmap: &ShuffleTableMap| -> HashSet<String> {
+            if matches!(tref, TableRef::Subquery(_)) {
+                return HashSet::new();
+            }
+            if let Some(name) = raw.filter(|name| !name.contains('.'))
+                && tmap.contains_key(&crate::query::namespace::cte_key(name))
+            {
+                return HashSet::new();
+            }
+            let key = table_ref_canonical_name(tref);
+            extra_cols_by_table
+                .get(&key)
+                .or_else(|| extra_cols_by_table.get(&key.to_ascii_lowercase()))
+                .cloned()
+                .unwrap_or_default()
+        };
+
     let (mut default_cols, mut source_rows) =
         resolve_tref(&sel.from, sel.from_raw_name.as_deref(), &local_tables)?;
+    let has_joins = !sel.joins.is_empty();
     let left_alias = sel.from_alias.clone().or_else(|| {
-        if sel.joins.is_empty() {
+        if !has_joins {
             None
         } else {
             let n = table_ref_canonical_name(&sel.from);
@@ -3662,20 +4239,40 @@ pub fn execute_multiway_shuffle_select(
             }
         }
     });
+    let left_extra = if has_joins {
+        lookup_extra_cols(&sel.from, sel.from_raw_name.as_deref(), &local_tables)
+    } else {
+        HashSet::new()
+    };
+    let mut accumulated_left_extra: HashSet<String> = left_extra.clone();
+
     if let Some(ref alias) = left_alias {
         for r in &mut source_rows {
-            let pairs: Vec<(String, JsonValue)> = r
-                .iter()
-                .map(|(k, v)| (format!("{alias}.{k}"), v.clone()))
-                .collect();
-            for (k, v) in pairs {
-                r.entry(k).or_insert(v);
+            if left_extra.is_empty() {
+                let pairs: Vec<(String, JsonValue)> = r
+                    .iter()
+                    .map(|(k, v)| (format!("{alias}.{k}"), v.clone()))
+                    .collect();
+                for (k, v) in pairs {
+                    r.entry(k).or_insert(v);
+                }
+            } else {
+                let orig = std::mem::take(r);
+                for (k, v) in orig {
+                    if !k.contains('.') && left_extra.contains(&k.to_ascii_lowercase()) {
+                        r.insert(format!("{alias}.{k}"), v);
+                    } else {
+                        r.insert(format!("{alias}.{k}"), v.clone());
+                        r.insert(k, v);
+                    }
+                }
             }
         }
     }
 
     for jc in &sel.joins {
         let (r_cols, r_rows) = resolve_tref(&jc.table, jc.table_raw_name.as_deref(), &local_tables)?;
+        let right_extra = lookup_extra_cols(&jc.table, jc.table_raw_name.as_deref(), &local_tables);
         let l_pad_cols = default_cols.clone();
         for c in &r_cols {
             if !default_cols.contains(c) {
@@ -3716,10 +4313,13 @@ pub fn execute_multiway_shuffle_select(
             left_cols: &l_pad_cols,
             left_alias: left_alias.as_deref(),
             right_cols: &r_cols,
+            left_extra_cols: &accumulated_left_extra,
+            right_extra_cols: &right_extra,
         };
         let (joined, _metrics) =
             execute_repartitioned_rowmap_join(source_rows, r_rows, &eff_jc, join_cfg, qctx, &pad)?;
         source_rows = joined;
+        accumulated_left_extra.extend(right_extra);
     }
 
     finish_shuffled_select(sel.clone(), default_cols, source_rows, start, qctx)
@@ -7431,5 +8031,213 @@ mod tests {
         sort_rows(&mut r_rows_out);
         assert_eq!(b_rows, r_rows_out);
         assert_eq!(b_rows.len(), 40); // 20 matching keys * 2 occurrences across 2000 spans
+    }
+
+
+    #[test]
+    fn shuffle_extra_columns_scoped_by_qualifier() {
+        use crate::query::ast::Statement;
+        use crate::query::parser::parse_query;
+        use std::sync::Mutex;
+
+        let ex = ShuffleExchange::new(vec![vec!["http://127.0.0.1:1".into()]]);
+        let empty_ipc = encode_rows_to_arrow_ipc(&["user_id".into()], &[]).unwrap();
+
+        let run_capture = |sql: &str| -> Vec<JsonValue> {
+            let Statement::Select(sel) = parse_query(sql).unwrap() else {
+                panic!("expected SELECT");
+            };
+            let captured: Mutex<Vec<JsonValue>> = Mutex::new(Vec::new());
+            let fetcher = |_shard: usize,
+                           body: &[u8],
+                           _excl: Option<&str>,
+                           _bytes: &AtomicU64,
+                           _cap: u64|
+             -> std::result::Result<Vec<u8>, (u16, String)> {
+                let doc = json::parse(std::str::from_utf8(body).unwrap()).unwrap();
+                captured.lock().unwrap().push(doc);
+                Ok(empty_ipc.clone())
+            };
+            let _ = ex
+                .execute_join_shuffle_query_with_fetcher(&sel, Instant::now(), &fetcher)
+                .unwrap();
+            captured.into_inner().unwrap()
+        };
+
+        let spans_extra = |reqs: &[JsonValue]| -> Vec<String> {
+            reqs.iter()
+                .find(|r| r.get("table").and_then(|v| v.as_str()) == Some("spans"))
+                .and_then(|r| r.get("extra_columns"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Qualified to another table (`d.embedding`) must NOT request `embedding` from `spans`.
+        let reqs_qual = run_capture(
+            "SELECT d.embedding FROM docs d JOIN spans s ON d.k = s.user_id",
+        );
+        assert!(
+            !spans_extra(&reqs_qual)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("embedding")),
+            "d.embedding must not send embedding to spans: {reqs_qual:?}"
+        );
+
+        // With a custom table (`docs`) in the join, bare `embedding` and bare `output` must NOT
+        // request extra columns from `spans`.
+        let reqs_bare_custom = run_capture(
+            "SELECT embedding, output FROM docs d JOIN spans s ON d.k = s.user_id",
+        );
+        assert!(
+            !spans_extra(&reqs_bare_custom)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("embedding") || c.eq_ignore_ascii_case("output_text")),
+            "bare embedding/output with custom table must not send extra_columns to spans: {reqs_bare_custom:?}"
+        );
+
+        // When every other table is built-in without `embedding` (`memories`), bare `embedding`
+        // MUST request `embedding` in `extra_columns` from `spans`.
+        let reqs_bare_builtin = run_capture(
+            "SELECT embedding FROM memories m JOIN spans s ON m.user_id = s.user_id",
+        );
+        assert!(
+            spans_extra(&reqs_bare_builtin)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("embedding")),
+            "bare embedding with built-in memories must send embedding in extra_columns to spans: {reqs_bare_builtin:?}"
+        );
+
+        // Lambda parameters are excluded while outer column references inside lambda bodies are collected.
+        let reqs_lambda = run_capture(
+            "SELECT arrayExists(embedding -> embedding > 0, s.tags), arrayExists(x -> x = s.input_text, s.tags) FROM spans s JOIN memories m ON s.user_id = m.user_id",
+        );
+        let lambda_extra = spans_extra(&reqs_lambda);
+        assert!(
+            lambda_extra.iter().any(|c| c.eq_ignore_ascii_case("input_text")),
+            "lambda body column reference must send input_text to spans: {reqs_lambda:?}"
+        );
+        assert!(
+            !lambda_extra.iter().any(|c| c.eq_ignore_ascii_case("embedding")),
+            "lambda parameter name must not send embedding to spans: {reqs_lambda:?}"
+        );
+
+        // Bare ORDER BY name equal to a SELECT alias is not treated as a column use.
+        let reqs_alias = run_capture(
+            "SELECT s.cost_usd AS embedding FROM spans s JOIN memories m ON s.user_id = m.user_id ORDER BY embedding",
+        );
+        assert!(
+            !spans_extra(&reqs_alias)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("embedding")),
+            "bare ORDER BY select alias must not send embedding to spans: {reqs_alias:?}"
+        );
+
+        // CTE qualifier must send `embedding` to underlying `spans`.
+        let reqs_cte = run_capture(
+            "WITH c AS (SELECT * FROM spans) SELECT c.embedding FROM c JOIN memories m ON c.user_id = m.user_id",
+        );
+        assert!(
+            spans_extra(&reqs_cte)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("embedding")),
+            "CTE qualifier must send embedding to spans: {reqs_cte:?}"
+        );
+
+        let spans_cols = |reqs: &[JsonValue]| -> Vec<String> {
+            reqs.iter()
+                .find(|r| r.get("table").and_then(|v| v.as_str()) == Some("spans"))
+                .and_then(|r| r.get("columns"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Base column referenced inside HAVING aggregate with same name as SELECT alias must be fetched in `columns`.
+        let reqs_having = run_capture(
+            "SELECT s.user_id, sum(s.input_tokens + s.output_tokens) AS total_tokens FROM spans s JOIN memories m ON s.user_id = m.user_id GROUP BY s.user_id HAVING sum(total_tokens) > 100",
+        );
+        assert!(
+            spans_cols(&reqs_having)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("total_tokens")),
+            "HAVING sum(total_tokens) must retain total_tokens in columns: {reqs_having:?}"
+        );
+
+        // Compound ORDER BY expression with same name as SELECT alias must fetch base column in `columns`.
+        let reqs_ord_expr = run_capture(
+            "SELECT s.cost_usd AS duration_ms FROM spans s JOIN memories m ON s.user_id = m.user_id ORDER BY duration_ms + 1",
+        );
+        assert!(
+            spans_cols(&reqs_ord_expr)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("duration_ms")),
+            "ORDER BY duration_ms + 1 must retain duration_ms in columns: {reqs_ord_expr:?}"
+        );
+
+        // Bare name matching a SELECT alias in WHERE must NOT request an extra column from `spans`.
+        let reqs_where_alias = run_capture(
+            "SELECT s.span_id, s.model AS input_text FROM spans s JOIN memories m ON s.user_id = m.user_id WHERE input_text = 'm1'",
+        );
+        assert!(
+            !spans_extra(&reqs_where_alias)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("input_text")),
+            "bare WHERE select alias must not send input_text in extra_columns: {reqs_where_alias:?}"
+        );
+
+        // Qualified `d.output` must NOT send `output_text` to `spans` in `extra_columns`.
+        let reqs_doc_out = run_capture(
+            "SELECT d.output, s.name FROM docs d JOIN spans s ON d.k = s.user_id",
+        );
+        assert!(
+            !spans_extra(&reqs_doc_out)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("output_text") || c.eq_ignore_ascii_case("output")),
+            "d.output must not send output_text in extra_columns to spans: {reqs_doc_out:?}"
+        );
+
+        // Qualified `s.output` MUST send `output_text` to `spans` in `extra_columns`.
+        let reqs_span_out = run_capture(
+            "SELECT s.output, d.output FROM docs d JOIN spans s ON d.k = s.user_id",
+        );
+        assert!(
+            spans_extra(&reqs_span_out)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("output_text")),
+            "s.output must send output_text in extra_columns to spans: {reqs_span_out:?}"
+        );
+    }
+
+    #[test]
+    fn shuffle_arrow_ipc_roundtrips_column_flags() {
+        let cols = vec![
+            "span_id".to_string(),
+            "service_name".to_string(),
+            "input_text".to_string(),
+        ];
+        let rows = vec![vec![
+            JsonValue::String("s1".into()),
+            JsonValue::String("api".into()),
+            JsonValue::String("hello".into()),
+        ]];
+        let extra = HashSet::from(["input_text".to_string()]);
+        let hidden = HashSet::from(["input_text".to_string()]);
+        let ipc =
+            encode_rows_to_arrow_ipc_with_col_flags(&cols, &rows, &extra, &hidden).unwrap();
+        let (dec_cols, dec_rows, dec_extra, dec_hidden) =
+            decode_arrow_ipc_to_rows_with_col_flags_bounded(&ipc, 100, 1024 * 1024).unwrap();
+        assert_eq!(dec_cols, cols);
+        assert_eq!(dec_rows, rows);
+        assert_eq!(dec_extra, extra);
+        assert_eq!(dec_hidden, hidden);
     }
 }

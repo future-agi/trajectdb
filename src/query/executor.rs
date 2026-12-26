@@ -128363,6 +128363,184 @@ fn shuffle_known_table_cols(tref: &TableRef) -> Option<&'static [&'static str]> 
     }
 }
 
+/// Built-in row keys present in row materializers but omitted from `shuffle_known_table_cols`
+/// so coordinator shuffle scans can request them explicitly via `extra_columns` without
+/// changing `shuffle_known_table_cols` (used by DML binding and type coercion) or inflating
+/// unscoped wildcard payloads.
+fn shuffle_row_only_cols(tref: &TableRef) -> Option<&'static [&'static str]> {
+    match tref {
+        TableRef::Spans => Some(&[
+            "input_text",
+            "embedding",
+            "service_name",
+            "ttft_ms",
+            "guardrail_triggered",
+            "guardrail_policy",
+            "cache_hit",
+            "fallback_used",
+        ]),
+        TableRef::Traces | TableRef::ExperimentNamed { .. } => Some(&[
+            "attributes",
+            "critical_path_ms",
+            "dataset_item_id",
+            "pass",
+        ]),
+        TableRef::Scores => Some(&[
+            "created_at",
+            "version_ns",
+            "project_id",
+            "session_id",
+            "target_type",
+            "custom_eval_config_id",
+            "annotator_id",
+            "_version",
+            "is_deleted",
+        ]),
+        TableRef::Memories => Some(&["recorded_ns"]),
+        TableRef::MediaTracks => Some(&["start_ns"]),
+        TableRef::ComputerActions => Some(&[
+            "span_id",
+            "button",
+            "key_combo",
+            "target_selector",
+            "before_media_id",
+            "after_media_id",
+            "audio_media_id",
+            "latency_ms",
+            "succeeded",
+        ]),
+        TableRef::VoiceSessions => Some(&[
+            "conversation_id",
+            "transport",
+            "direction",
+            "pipeline_arch",
+            "channels",
+            "stt_provider",
+            "llm_model",
+            "tts_provider",
+            "voice_id",
+            "language",
+            "user_talk_ms",
+            "agent_talk_ms",
+            "talk_to_listen_ratio",
+            "overlap_ms",
+            "longest_dead_air_ms",
+            "packet_loss_pct",
+            "jitter_ms",
+            "rtt_ms",
+            "mos_score",
+            "snr_db",
+            "hangup_reason",
+            "total_cost_usd",
+        ]),
+        _ => None,
+    }
+}
+
+fn shuffle_row_only_col_for_ref(tref: &TableRef, name: &str) -> Option<&'static str> {
+    if matches!(tref, TableRef::Spans) && name.eq_ignore_ascii_case("output") {
+        return Some("output_text");
+    }
+    let row_only = shuffle_row_only_cols(tref)?;
+    if let Some(&col) = row_only.iter().find(|&&c| c.eq_ignore_ascii_case(name)) {
+        return Some(col);
+    }
+    let known_has = shuffle_known_table_cols(tref)
+        .is_some_and(|known| known.iter().any(|&c| c.eq_ignore_ascii_case(name)));
+    if !known_has
+        && let Some(canon) = canonical_span_alias(name)
+        && let Some(&col) = row_only.iter().find(|&&c| c.eq_ignore_ascii_case(canon))
+    {
+        return Some(col);
+    }
+    None
+}
+
+fn shuffle_extra_col_for_ref(tref: &TableRef, name: &str) -> Option<&'static str> {
+    if let Some(col) = shuffle_row_only_col_for_ref(tref, name) {
+        return Some(col);
+    }
+    if matches!(tref, TableRef::Spans) && name.eq_ignore_ascii_case("output_text") {
+        return Some("output_text");
+    }
+    None
+}
+
+/// Resolve a requested column (or span alias) against a default-database built-in table's
+/// row-only shuffle column list.
+pub(crate) fn shuffle_row_only_col(table: &str, name: &str) -> Option<&'static str> {
+    shuffle_row_only_col_for_ref(&parse_shuffle_table_ref(table), name)
+}
+
+/// Return the fixed `shuffle_known_table_cols` list for a default-database built-in table,
+/// or `None` for custom tables, views, or entity tables without a fixed list.
+pub(crate) fn shuffle_table_known_cols(table: &str) -> Option<&'static [&'static str]> {
+    shuffle_known_table_cols(&parse_shuffle_table_ref(table))
+}
+
+/// Resolve a span alias (`id` -> `span_id`, `end_user_id` -> `user_id`, etc.) to its canonical
+/// row key.
+pub(crate) fn canonical_span_alias_target(bare: &str) -> Option<&'static str> {
+    canonical_span_alias(bare)
+}
+
+pub(crate) struct ShuffleTableScanResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<JsonValue>>,
+    pub extra_only_cols: HashSet<String>,
+    pub hidden_wildcard_cols: HashSet<String>,
+}
+
+/// Names present in `shuffle_known_table_cols` that no materialized row actually populates;
+/// skipping them when explicitly requested prevents NULL cells from shadowing another joined
+/// table's bare column.
+fn shuffle_phantom_old_col(tref: &TableRef, col: &str) -> bool {
+    match tref {
+        TableRef::Traces | TableRef::ExperimentNamed { .. } => {
+            col.eq_ignore_ascii_case("avg_score")
+                || col.eq_ignore_ascii_case("pass_rate")
+                || col.eq_ignore_ascii_case("score_count")
+        }
+        TableRef::ComputerActions => {
+            col.eq_ignore_ascii_case("element_text")
+                || col.eq_ignore_ascii_case("success")
+                || col.eq_ignore_ascii_case("screenshot_hash")
+        }
+        TableRef::VoiceSessions => {
+            col.eq_ignore_ascii_case("agent_name") || col.eq_ignore_ascii_case("model")
+        }
+        _ => false,
+    }
+}
+
+fn shuffle_select_item(tref: &TableRef, col: &str) -> SelectItem {
+    if matches!(tref, TableRef::Traces | TableRef::ExperimentNamed { .. })
+        && matches!(
+            col.to_ascii_lowercase().as_str(),
+            "project_id"
+                | "org_id"
+                | "workspace_id"
+                | "environment"
+                | "prompt_name"
+                | "prompt_version"
+                | "trace_name"
+        )
+    {
+        return SelectItem::Expr {
+            expr: Expr::JsonExtract {
+                column: "attributes".to_string(),
+                path: col.to_string(),
+                source_column: SubscriptSource::default(),
+            },
+            alias: Some(col.to_string()),
+        };
+    }
+    SelectItem::Expr {
+        expr: Expr::Column(col.to_string()),
+        alias: None,
+    }
+}
+
 /// Shard-side table extractor for `POST /api/v1/internal/shuffle` (`mode: "table_scan"`).
 /// Reuses TrajectDB's full RBAC, tenant RLS, and `.tdv` live-row masking while pruning to only
 /// columns valid for the requested table!
@@ -128382,6 +128560,43 @@ pub fn extract_shuffle_table_rows_with_exclude(
     active_role: Option<&str>,
     exclude_migrated_ring: Option<Arc<RebalanceExcludeFilter>>,
 ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>)> {
+    extract_shuffle_table_rows_with_exclude_and_extra(
+        db,
+        table_name,
+        requested_cols,
+        None,
+        active_role,
+        exclude_migrated_ring,
+    )
+}
+
+pub(crate) fn extract_shuffle_table_rows_with_exclude_and_extra(
+    db: &TrajectDb,
+    table_name: &str,
+    requested_cols: Option<&[String]>,
+    extra_cols: Option<&[String]>,
+    active_role: Option<&str>,
+    exclude_migrated_ring: Option<Arc<RebalanceExcludeFilter>>,
+) -> Result<(Vec<String>, Vec<Vec<JsonValue>>)> {
+    let scan = extract_shuffle_table_rows_with_exclude_and_extra_meta(
+        db,
+        table_name,
+        requested_cols,
+        extra_cols,
+        active_role,
+        exclude_migrated_ring,
+    )?;
+    Ok((scan.columns, scan.rows))
+}
+
+pub(crate) fn extract_shuffle_table_rows_with_exclude_and_extra_meta(
+    db: &TrajectDb,
+    table_name: &str,
+    requested_cols: Option<&[String]>,
+    extra_cols: Option<&[String]>,
+    active_role: Option<&str>,
+    exclude_migrated_ring: Option<Arc<RebalanceExcludeFilter>>,
+) -> Result<ShuffleTableScanResult> {
     // Shuffle RPCs carry a single source rather than a SQL statement, so they
     // do not pass through execute_statement_with_ctx. Bind before projecting.
     let tref = if table_name.starts_with("system.") || table_name.starts_with("dataset:")
@@ -128398,19 +128613,47 @@ pub fn extract_shuffle_table_rows_with_exclude(
             parse_shuffle_table_ref(bare)
         }
     };
+    let exts = match &tref {
+        TableRef::Spans => db.builtin_table_extensions("spans"),
+        TableRef::Scores => db.builtin_table_extensions("scores"),
+        _ => Vec::new(),
+    };
+    let mut extra_only_cols: HashSet<String> = HashSet::new();
+    let mut hidden_wildcard_cols: HashSet<String> = HashSet::new();
     let projections: Vec<SelectItem> = match (shuffle_known_table_cols(&tref), requested_cols) {
         (Some(known), Some(req)) if !req.is_empty() => {
             let mut matched: Vec<SelectItem> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
+            let mut push_col = |col: &str| -> bool {
+                if seen.insert(col.to_ascii_lowercase()) {
+                    matched.push(shuffle_select_item(&tref, col));
+                    true
+                } else {
+                    false
+                }
+            };
             for rc in req {
-                let rl = rc.to_ascii_lowercase();
-                if let Some(&kcol) = known.iter().find(|&&k| k.eq_ignore_ascii_case(&rl))
-                    && seen.insert(kcol.to_string())
+                if let Some(&kcol) = known.iter().find(|&&k| k.eq_ignore_ascii_case(rc)) {
+                    if !shuffle_phantom_old_col(&tref, kcol) {
+                        push_col(kcol);
+                    }
+                } else if let Some(ext) = exts.iter().find(|e| e.name.eq_ignore_ascii_case(rc)) {
+                    push_col(&ext.name);
+                } else if !rc.eq_ignore_ascii_case("output")
+                    && let Some(canon) = canonical_span_alias(rc)
+                    && let Some(&kcol) = known.iter().find(|&&k| k.eq_ignore_ascii_case(canon))
+                    && !shuffle_phantom_old_col(&tref, kcol)
                 {
-                    matched.push(SelectItem::Expr {
-                        expr: Expr::Column(kcol.to_string()),
-                        alias: None,
-                    });
+                    push_col(kcol);
+                }
+            }
+            if let Some(extras) = extra_cols {
+                for ec in extras {
+                    if let Some(col) = shuffle_extra_col_for_ref(&tref, ec)
+                        && push_col(col)
+                    {
+                        extra_only_cols.insert(col.to_ascii_lowercase());
+                    }
                 }
             }
             if matched.is_empty() {
@@ -128419,13 +128662,38 @@ pub fn extract_shuffle_table_rows_with_exclude(
                 matched
             }
         }
-        (Some(known), _) => known
-            .iter()
-            .map(|&k| SelectItem::Expr {
-                expr: Expr::Column(k.to_string()),
-                alias: None,
-            })
-            .collect(),
+        (Some(known), _) => {
+            let mut matched: Vec<SelectItem> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut push_col = |col: &str| -> bool {
+                if seen.insert(col.to_ascii_lowercase()) {
+                    matched.push(shuffle_select_item(&tref, col));
+                    true
+                } else {
+                    false
+                }
+            };
+            for &k in known {
+                push_col(k);
+            }
+            for ext in &exts {
+                push_col(&ext.name);
+            }
+            if let Some(extras) = extra_cols {
+                for ec in extras {
+                    if let Some(col) = shuffle_extra_col_for_ref(&tref, ec)
+                        && push_col(col)
+                    {
+                        let low = col.to_ascii_lowercase();
+                        extra_only_cols.insert(low.clone());
+                        if !(matches!(tref, TableRef::Spans) && low == "embedding") {
+                            hidden_wildcard_cols.insert(low);
+                        }
+                    }
+                }
+            }
+            matched
+        }
         (None, _) => vec![SelectItem::Wildcard],
     };
 
@@ -128439,7 +128707,7 @@ pub fn extract_shuffle_table_rows_with_exclude(
         from_alias: None,
         from_column_aliases: Vec::new(),
         time_travel: None,
-            branch: None,
+        branch: None,
         joins: Vec::new(),
         array_joins: Vec::new(),
         sample: None,
@@ -128474,7 +128742,12 @@ pub fn extract_shuffle_table_rows_with_exclude(
         &qctx,
         0,
     )?;
-    Ok((res.columns, res.rows))
+    Ok(ShuffleTableScanResult {
+        columns: res.columns,
+        rows: res.rows,
+        extra_only_cols,
+        hidden_wildcard_cols,
+    })
 }
 
 /// Shard-side un-filtered entity accumulator extractor for `POST /api/v1/internal/shuffle`
@@ -152830,6 +153103,148 @@ mod tests {
             pre_check_ddl_authorization_at_level(&db, &explain_select, None, l3, None).unwrap(),
             DdlPreCheckOutcome::Proceed,
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shuffle_column_lists_cover_span_and_trace_rows() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("input".into(), JsonValue::String("hello".into()));
+        attrs.insert("service_name".into(), JsonValue::String("api".into()));
+        attrs.insert("project_id".into(), JsonValue::String("p1".into()));
+        attrs.insert("ttft_ms".into(), JsonValue::Float(12.5));
+        attrs.insert("guardrail_triggered".into(), JsonValue::Bool(false));
+        attrs.insert("guardrail_policy".into(), JsonValue::String("pol".into()));
+        attrs.insert("cache_hit".into(), JsonValue::Bool(true));
+        attrs.insert("fallback_used".into(), JsonValue::Bool(false));
+        let tid = TraceId::new_random();
+        let sp = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: "op1".into(),
+            kind: SpanKind::Llm,
+            model: "m1".into(),
+            user_id: "u1".into(),
+            start_ns: 1_000_000_000,
+            end_ns: 3_000_000_000,
+            embedding: Some(vec![0.5, 0.25]),
+            attributes: attrs,
+            ..Span::default()
+        };
+        let sc = crate::model::eval::EvalScore {
+            score_id: "s1".into(),
+            trace_id: tid,
+            span_id: None,
+            name: "pass".into(),
+            value_num: Some(1.0),
+            value_bool: Some(true),
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: String::new(),
+            created_ns: 1_000_000_000,
+            version_ns: 1_000_000_000,
+        };
+
+        let span_row = span_to_row(&sp);
+        let span_known = shuffle_known_table_cols(&TableRef::Spans).unwrap();
+        let span_extra = shuffle_row_only_cols(&TableRef::Spans).unwrap();
+        for key in span_row.keys() {
+            if key.starts_with("__tdb_") {
+                continue;
+            }
+            assert!(
+                span_known.iter().any(|c| c.eq_ignore_ascii_case(key))
+                    || span_extra.iter().any(|c| c.eq_ignore_ascii_case(key)),
+                "span_to_row key `{key}` missing from shuffle lists"
+            );
+        }
+
+        let trace_row = trace_to_row(tid, vec![sp], &[sc], &[]);
+        let trace_known = shuffle_known_table_cols(&TableRef::Traces).unwrap();
+        let trace_extra = shuffle_row_only_cols(&TableRef::Traces).unwrap();
+        for key in trace_row.keys() {
+            if key.starts_with("__tdb_") || key.starts_with("scores.") {
+                continue;
+            }
+            assert!(
+                trace_known.iter().any(|c| c.eq_ignore_ascii_case(key))
+                    || trace_extra.iter().any(|c| c.eq_ignore_ascii_case(key)),
+                "trace_to_row key `{key}` missing from shuffle lists"
+            );
+        }
+    }
+
+    #[test]
+    fn single_node_join_having_select_alias_and_short_col_list() {
+        let sql_cnt = "SELECT s.model, count(sc.score_id) AS cnt FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id GROUP BY s.model HAVING cnt > 5";
+        let crate::query::ast::Statement::Select(sel_cnt) =
+            crate::query::parser::parse_query(sql_cnt).unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        let cols = collect_alias_referenced_cols(&sel_cnt, "s")
+            .expect("HAVING cnt > 5 must preserve short alias column list");
+        assert!(
+            cols.iter().any(|c| c.eq_ignore_ascii_case("model"))
+                && cols.iter().any(|c| c.eq_ignore_ascii_case("trace_id"))
+                && cols.len() == 2,
+            "expected short column list [model, trace_id], got {cols:?}"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_having_avg_score_{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mut cfg = crate::engine::DbConfig::new(dir.clone());
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "op".into(),
+            kind: SpanKind::Llm,
+            model: "gpt-test".into(),
+            user_id: "u1".into(),
+            start_ns: 1_000_000_000,
+            end_ns: 2_000_000_000,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        })
+        .unwrap();
+        db.put_score(crate::model::eval::EvalScore {
+            score_id: "sc_1".into(),
+            trace_id: tid,
+            span_id: Some(sid),
+            name: "quality".into(),
+            value_num: Some(0.9),
+            value_bool: Some(true),
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: "ok".into(),
+            created_ns: 1_000_000_000,
+            version_ns: 1_000_000_000,
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        let res = db
+            .query("SELECT s.model, avg(sc.score) AS avg_score FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id GROUP BY s.model HAVING avg_score > 0.5")
+            .unwrap();
+        assert_eq!(res.rows.len(), 1, "expected 1 row for HAVING avg_score > 0.5");
+        assert_eq!(res.rows[0][0], JsonValue::String("gpt-test".into()));
+        assert_eq!(res.rows[0][1].as_f64(), Some(0.9));
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
