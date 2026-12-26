@@ -6527,21 +6527,26 @@ impl TrajectDb {
 
         // Check replay boundaries before advancing the next LSN. A legacy WAL
         // can start below the mounted watermark and later grow beyond it.
-        let is_lsn_gated_record = |rt: WalRecordType| {
-            matches!(
-                rt,
-                WalRecordType::Span
-                    | WalRecordType::GdprPurgeUser
-                    | WalRecordType::GdprPurgeTrace
-                    | WalRecordType::RebalancePruneSpans
-                    | WalRecordType::SpanDelete
-            )
+        let is_lsn_gated_record = |e: &WalEntry| match e.record_type {
+            WalRecordType::Span
+            | WalRecordType::GdprPurgeUser
+            | WalRecordType::RebalancePruneSpans
+            | WalRecordType::SpanDelete => true,
+            WalRecordType::GdprPurgeTrace => {
+                // Branch-only trace purge records modify only local branch overlays (not main
+                // segments or remote manifests) and replay regardless of `flushed_lsn`.
+                !decode_gdpr_wal_payload(&e.payload)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|purge| purge.branch_only)
+            }
+            _ => false,
         };
         if !read_only && !wal_entries.is_empty() {
             let wal_max_lsn = wal.last_lsn();
             if wal_max_lsn < columnar.flushed_lsn
                 && let Some(reused) = wal_entries.iter().find(|e| {
-                    is_lsn_gated_record(e.record_type) && e.lsn <= columnar.flushed_lsn
+                    is_lsn_gated_record(e) && e.lsn <= columnar.flushed_lsn
                 })
             {
                 return Err(DbError::Corruption(format!(
@@ -6558,7 +6563,7 @@ impl TrajectDb {
                     .find(|e| e.record_type == WalRecordType::FlushMarker)
                 && marker.lsn < local_manifest_flushed_lsn
                 && let Some(reused) = wal_entries.iter().find(|e| {
-                    is_lsn_gated_record(e.record_type)
+                    is_lsn_gated_record(e)
                         && e.lsn > marker.lsn && e.lsn <= local_manifest_flushed_lsn
                 })
             {
@@ -6697,7 +6702,7 @@ impl TrajectDb {
             if object_store_manifest_mounted
                 && columnar.flushed_lsn > local_manifest_flushed_lsn
                 && let Some(reused) = wal_entries.iter().find(|e| {
-                    is_lsn_gated_record(e.record_type)
+                    is_lsn_gated_record(e)
                         && e.lsn > local_manifest_flushed_lsn
                         && e.lsn <= columnar.flushed_lsn
                         && !(e.record_type == WalRecordType::Span
@@ -6956,6 +6961,7 @@ impl TrajectDb {
         let has_rollups_at_open = has_rollup_views.load(Ordering::Acquire);
         let raft_apply_level_path = storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE);
         let replay_apply_level = load_replay_apply_level(&storage_root);
+        let belongs_to_shard = replay_apply_level.is_some() || raft_checkpoint.get().is_some();
         rollup_engine.set_shard_apply_level(replay_apply_level);
         let allow_replay_eqver = replay_apply_level
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE);
@@ -7008,11 +7014,22 @@ impl TrajectDb {
                         None => false,
                     },
                     WalRecordType::GdprPurgeTrace => match decode_gdpr_wal_payload(&entry.payload)? {
-                        Some(purge) if !purge.branch_only => {
-                            let (tid, _) = TraceId::parse_lossless(purge.target);
-                            !tid.is_zero() && columnar.tape_cut_covered_by_trace_purge(tid, entry.lsn)
+                        Some(purge) => {
+                            if purge.trace_linked_media_erase {
+                                return Err(DbError::Corruption(
+                                    "trace-linked media erase marker is invalid on GdprPurgeTrace WAL record"
+                                        .into(),
+                                ));
+                            }
+                            if !purge.branch_only {
+                                let (tid, _) = TraceId::parse_lossless(purge.target);
+                                !tid.is_zero()
+                                    && columnar.tape_cut_covered_by_trace_purge(tid, entry.lsn)
+                            } else {
+                                false
+                            }
                         }
-                        _ => false,
+                        None => false,
                     },
                     WalRecordType::SpanDelete => match SpanDelete::decode_tape_target(&entry.payload)? {
                         Some(TapeSpanDelete::User(uid)) => {
@@ -7068,6 +7085,12 @@ impl TrajectDb {
                     WalRecordType::GdprPurgeTrace => {
                         let purge = decode_gdpr_wal_payload(&entry.payload)?
                             .ok_or_else(|| DbError::Corruption("invalid archived purge record".into()))?;
+                        if purge.trace_linked_media_erase {
+                            return Err(DbError::Corruption(
+                                "trace-linked media erase marker is invalid on GdprPurgeTrace WAL record"
+                                    .into(),
+                            ));
+                        }
                         if purge.branch_only {
                             continue;
                         }
@@ -7501,11 +7524,18 @@ impl TrajectDb {
                     if entry.lsn > erasure_watermark {
                         mv_replay_invalidated_spans = true;
                     }
-                    let planned_media_keys = purge
-                        .plan
-                        .as_ref()
-                        .map(|p| merkle_purge::collect_planned_media_keys(&p.tombstones))
-                        .unwrap_or_default();
+                    let erase_trace_linked_media = purge.plan.is_some()
+                        && !uid.is_empty()
+                        && (purge.trace_linked_media_erase || !belongs_to_shard);
+                    let planned_media_keys = if erase_trace_linked_media {
+                        purge
+                            .plan
+                            .as_ref()
+                            .map(|p| merkle_purge::collect_planned_media_keys(&p.tombstones))
+                            .unwrap_or_default()
+                    } else {
+                        HashSet::new()
+                    };
                     let empty_spans = HashSet::new();
                     let extra_links = (!planned_media_keys.is_empty()).then_some(
                         merkle_purge::MerkleExtraLinks {
@@ -7665,6 +7695,12 @@ impl TrajectDb {
                     let Some(mut purge) = decode_gdpr_wal_payload(&entry.payload)? else {
                         continue;
                     };
+                    if purge.trace_linked_media_erase {
+                        return Err(DbError::Corruption(
+                            "trace-linked media erase marker is invalid on GdprPurgeTrace WAL record"
+                                .into(),
+                        ));
+                    }
                     if purge.branch_only {
                         let (tid, _) = TraceId::parse_lossless(purge.target);
                         if !tid.is_zero() && purge.floor != Some(0) {
@@ -14411,6 +14447,27 @@ impl TrajectDb {
     pub(crate) fn multi_raft_apply_level_below(&self, level: u32) -> bool {
         let cur = self.multi_raft_active_apply_level.load(Ordering::Acquire);
         cur > 0 && cur < level
+    }
+
+    /// Return `true` when this database belongs to a Multi-Raft shard (persisted shard apply-level
+    /// state, active Multi-Raft group, replica guard, Raft checkpoint, or active apply-level scope).
+    #[inline]
+    pub(crate) fn belongs_to_shard(&self) -> bool {
+        self.raft_apply_level.load(Ordering::Acquire) != u32::MAX
+            || self.multi_raft_active_apply_level.load(Ordering::Acquire) > 0
+            || self.multi_raft_replica_guard.load(Ordering::Acquire)
+            || self.raft_checkpoint.get().is_some()
+            || crate::cluster::apply_level::in_scoped_apply_level()
+    }
+
+    /// Return `true` when this database has persisted or active Multi-Raft shard apply-level state
+    /// strictly below `level` (so direct offline statements on a stopped replica folder stay
+    /// compatible with the shard's active level).
+    #[inline]
+    pub(crate) fn shard_apply_level_below(&self, level: u32) -> bool {
+        let persisted = self.raft_apply_level.load(Ordering::Acquire);
+        let active = self.multi_raft_active_apply_level.load(Ordering::Acquire);
+        (persisted != u32::MAX && persisted < level) || (active > 0 && active < level)
     }
 
     /// Active apply level advertised on HTTP `/health` (`APPLY_LEVEL_MAX` on standalone nodes, or
@@ -23954,11 +24011,18 @@ impl TrajectDb {
                     WalRecordType::GdprPurgeUser => {
                         let uid = purge.target;
                         let target = PurgeTarget::legacy_user(uid);
-                        let planned_media_keys = purge
-                            .plan
-                            .as_ref()
-                            .map(|p| merkle_purge::collect_planned_media_keys(&p.tombstones))
-                            .unwrap_or_default();
+                        let erase_trace_linked_media = purge.plan.is_some()
+                            && !uid.is_empty()
+                            && (purge.trace_linked_media_erase || !self.belongs_to_shard());
+                        let planned_media_keys = if erase_trace_linked_media {
+                            purge
+                                .plan
+                                .as_ref()
+                                .map(|p| merkle_purge::collect_planned_media_keys(&p.tombstones))
+                                .unwrap_or_default()
+                        } else {
+                            HashSet::new()
+                        };
                         let empty_spans = HashSet::new();
                         let extra_links = (!planned_media_keys.is_empty()).then_some(
                             merkle_purge::MerkleExtraLinks {
@@ -24004,6 +24068,12 @@ impl TrajectDb {
                         purge.replay(&mut db.eval_lsm, &target, None, false)?;
                     }
                     WalRecordType::GdprPurgeTrace => {
+                        if purge.trace_linked_media_erase {
+                            return Err(DbError::Corruption(
+                                "trace-linked media erase marker is invalid on GdprPurgeTrace WAL record"
+                                    .into(),
+                            ));
+                        }
                         let tid = TraceId::parse_flexible(purge.target)?;
                         if purge.branch_only {
                             if purge.floor != Some(0) && !tid.is_zero() {
@@ -24157,6 +24227,14 @@ impl TrajectDb {
             && !crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE,
             );
+        let erase_trace_linked_media = include_trace_linked
+            && !user_id.is_empty()
+            && !crate::cluster::apply_level::legacy_gdpr_trace_linked_media_byte_erasure_active()
+            && (crate::cluster::apply_level::in_scoped_apply_level()
+                || matches!(overlay_request, BranchOverlayEraseRequest::Restore(_))
+                || !self.shard_apply_level_below(
+                    crate::cluster::apply_level::LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE,
+                ));
         let branch_markers: Vec<BranchOverlayEraseWalMarker> = if force_legacy_empty
             || user_id.is_empty()
         {
@@ -24236,9 +24314,15 @@ impl TrajectDb {
         let mut mv_score_deletes: Vec<(String, u64)> = Vec::new();
         let needs_trace_links =
             include_trace_linked && db.eval_lsm.has_trace_linked_purge_candidates()?;
-        let (remote_removed, plan, eval_plan, merkle_links, has_checkpoint_ext, _purge_lsn) = if !needs_trace_links
-            && score_bound == 0
-        {
+        let (
+            remote_removed,
+            plan,
+            eval_plan,
+            merkle_links,
+            has_checkpoint_ext,
+            planned_media_keys,
+            _purge_lsn,
+        ) = if !needs_trace_links && score_bound == 0 {
             // Fast path when no span-link lookup is required before WAL commit (below
             // `LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`, legacy empty-user erasure replay, or when no
             // live score/trace-linked Eval LSM candidate exists). Committing `GdprPurgeUser`
@@ -24250,11 +24334,20 @@ impl TrajectDb {
                 PurgeVersion::Erase(ver),
                 false,
             )?;
+            let planned_media_keys = if erase_trace_linked_media {
+                merkle_purge::collect_planned_media_keys(&eval_plan.tombstones)
+            } else {
+                HashSet::new()
+            };
+            let write_trace_linked_media_marker = erase_trace_linked_media
+                && self.belongs_to_shard()
+                && !planned_media_keys.is_empty();
             let wal_payload = encode_gdpr_wal_payload(
                 ver,
                 user_id,
                 &eval_plan.tombstones,
                 &branch_markers,
+                write_trace_linked_media_marker,
             )?;
             self.begin_span_view_rebuild(&db)?;
             // Preserve deferred cold purge on read failure when no span-link lookup is needed.
@@ -24296,7 +24389,15 @@ impl TrajectDb {
                 wan_feed_on.then_some(&mut wan_targets),
                 wan_oidc_col.as_deref(),
             )?;
-            (remote_removed, plan, eval_plan, None, false, purge_lsn)
+            (
+                remote_removed,
+                plan,
+                eval_plan,
+                None,
+                false,
+                planned_media_keys,
+                purge_lsn,
+            )
         } else {
             let mem_spans = db.span_memtable.snapshot_all();
             for sp in &mem_spans {
@@ -24435,11 +24536,20 @@ impl TrajectDb {
                 .iter()
                 .map(DatasetSnapshot::encode_bin)
                 .collect();
+            let planned_media_keys = if erase_trace_linked_media {
+                merkle_purge::collect_planned_media_keys(&eval_plan.tombstones)
+            } else {
+                HashSet::new()
+            };
+            let write_trace_linked_media_marker = erase_trace_linked_media
+                && self.belongs_to_shard()
+                && !planned_media_keys.is_empty();
             let wal_payload = encode_gdpr_wal_payload(
                 ver,
                 user_id,
                 &logged_tombstones,
                 &branch_markers,
+                write_trace_linked_media_marker,
             )?;
             self.begin_span_view_rebuild(&db)?;
             // Commit all WAL frames in ONE atomic write+sync ordered
@@ -24477,7 +24587,15 @@ impl TrajectDb {
                 lsm_deleted = db.eval_lsm.apply_purge(score_tombstones)?;
                 mv_score_deletes = score_keys;
             }
-            (remote_removed, plan, eval_plan, merkle_links, has_checkpoint_ext, purge_lsn)
+            (
+                remote_removed,
+                plan,
+                eval_plan,
+                merkle_links,
+                has_checkpoint_ext,
+                planned_media_keys,
+                purge_lsn,
+            )
         };
         // Persist `.tivf` purge exclusions durably BEFORE mutating segments/memtable so a crash
         // before `.tivf` compaction finishes can never resurrect deleted vectors.
@@ -24488,7 +24606,6 @@ impl TrajectDb {
             db.config.resolved_key_ring().as_ref(),
         )?;
         append_osp_secondary_exclusions(&db.config, &ivf_excluded_ids)?;
-        let planned_media_keys = merkle_purge::collect_planned_media_keys(&eval_plan.tombstones);
         let empty_spans = HashSet::new();
         let extra_links = match merkle_links.as_ref() {
             Some(l) => Some(merkle_purge::MerkleExtraLinks {
@@ -24539,8 +24656,7 @@ impl TrajectDb {
             } else {
                 (0, 0)
             };
-        let mem_removed =
-            db.span_memtable.retain_active(|s| !target.matches(s)) + branch_spans_removed;
+        let mem_removed = db.span_memtable.retain_active(|s| !target.matches(s));
         lsm_deleted += branch_evals_removed;
         let (segs_rewritten, seg_removed) =
             soft_delete_user_segments_inner(&mut db, plan, |sid| {
@@ -24642,11 +24758,12 @@ impl TrajectDb {
             );
         }
 
+        let total_spans_removed = mem_removed + seg_removed + branch_spans_removed;
         let mut m = BTreeMap::new();
         m.insert("user_id".into(), JsonValue::String(user_id.into()));
         m.insert(
             "spans_purged".into(),
-            JsonValue::Int((mem_removed + seg_removed) as i64),
+            JsonValue::Int(total_spans_removed as i64),
         );
         m.insert(
             "segments_rewritten".into(),
@@ -24685,10 +24802,7 @@ impl TrajectDb {
             current_audit_actor(),
             user_id,
             "gdpr.delete",
-            format!(
-                "user_id={user_id},spans={},lsm={lsm_deleted}",
-                mem_removed + seg_removed
-            ),
+            format!("user_id={user_id},spans={total_spans_removed},lsm={lsm_deleted}"),
             audit_outcome,
         );
         rebuild_res?;
@@ -25441,27 +25555,15 @@ impl TrajectDb {
         result
     }
 
-    /// Erase trace overlay spans, overlay evals, and trace-matching tombstones strictly within
-    /// `overlay_scope` without touching `main` spans or Eval LSM, recording a branch-only
-    /// `GdprPurgeTrace` WAL marker whenever the branch catalog has been used (`catalog_seq > 0`)
-    /// so WAL replay, WAL followers, and erasure-ledger restore preserve the branch erasure.
-    pub(crate) fn erase_trace_branch_overlays_scoped(
-        &self,
-        trace_id: &TraceId,
-        overlay_scope: &BranchOverlayEraseScope,
-    ) -> Result<(usize, usize)> {
-        self.erase_trace_branch_overlays_scoped_inner(trace_id, overlay_scope, false)
-    }
-
     /// Scoped branch-overlay erasure for requests whose `main` spans belong to another tenant:
-    /// runs [`Self::erase_trace_branch_overlays_scoped`] and emits an explicit audit entry
-    /// recording the erased branch row counts whenever any branch rows were removed.
+    /// erases caller-namespace branch overlays without touching `main`, enforces audit intent
+    /// before mutating, and emits an explicit audit entry whenever any branch rows were removed.
     pub(crate) fn erase_foreign_main_branch_overlays_scoped(
         &self,
         trace_id: &TraceId,
         overlay_scope: &BranchOverlayEraseScope,
     ) -> Result<(usize, usize)> {
-        self.erase_trace_branch_overlays_scoped_inner(trace_id, overlay_scope, true)
+        self.erase_trace_branch_overlays_scoped_inner(trace_id, overlay_scope, true, true)
     }
 
     fn erase_trace_branch_overlays_scoped_inner(
@@ -25469,12 +25571,19 @@ impl TrajectDb {
         trace_id: &TraceId,
         overlay_scope: &BranchOverlayEraseScope,
         emit_foreign_main_audit: bool,
+        require_intent: bool,
     ) -> Result<(usize, usize)> {
         if trace_id.is_zero()
             || crate::cluster::apply_level::legacy_gdpr_branch_overlay_erasure_active()
             || !overlay_scope.allows_any()
         {
             return Ok((0, 0));
+        }
+        if self.branches.catalog_seq_if_used()?.is_none() {
+            return Ok((0, 0));
+        }
+        if require_intent {
+            self.require_audit_intent(None, "trace.purge")?;
         }
         self.ensure_writable()?;
         let (spans_removed, evals_removed) = {
@@ -25491,7 +25600,8 @@ impl TrajectDb {
                 branch_only: true,
             };
             let ver = now_unix_nanos().max(1);
-            let wal_payload = encode_gdpr_wal_payload(ver, &trace_id.to_hex(), &[], &[marker])?;
+            let wal_payload =
+                encode_gdpr_wal_payload(ver, &trace_id.to_hex(), &[], &[marker], false)?;
             let _ = db
                 .wal
                 .append_records_atomic(&[(WalRecordType::GdprPurgeTrace, wal_payload.as_slice())], true)?;
@@ -25549,7 +25659,8 @@ impl TrajectDb {
             return Ok((0, 0));
         }
         let ver = now_unix_nanos().max(1);
-        let wal_payload = encode_gdpr_wal_payload(ver, &trace_id.to_hex(), &[], &local_markers)?;
+        let wal_payload =
+            encode_gdpr_wal_payload(ver, &trace_id.to_hex(), &[], &local_markers, false)?;
         let _ = db
             .wal
             .append_records_atomic(&[(WalRecordType::GdprPurgeTrace, wal_payload.as_slice())], true)?;
@@ -25591,8 +25702,13 @@ impl TrajectDb {
                 if let Some(qc) = qctx {
                     qc.check()?;
                 }
-                let (branch_spans_removed, branch_evals_removed) =
-                    self.erase_trace_branch_overlays_scoped(trace_id, overlay_scope)?;
+                let (branch_spans_removed, branch_evals_removed) = self
+                    .erase_trace_branch_overlays_scoped_inner(
+                        trace_id,
+                        overlay_scope,
+                        false,
+                        false,
+                    )?;
                 let mut m = BTreeMap::new();
                 m.insert("trace_id".into(), JsonValue::String(trace_id.to_hex()));
                 m.insert(
@@ -25824,6 +25940,7 @@ impl TrajectDb {
             &hex,
             &logged_tombstones,
             &branch_markers,
+            false,
         )?;
         let retry = self.mv_catalog.span_rebuild_pending();
         let wan_feed_on = snapshot_keys.is_none() && self.wan_feed_enabled();
@@ -25921,8 +26038,7 @@ impl TrajectDb {
             };
         let mem_removed = db
             .span_memtable
-            .retain_active_for_traces(&tset, |s| s.trace_id != *trace_id)
-            + branch_spans_removed;
+            .retain_active_for_traces(&tset, |s| s.trace_id != *trace_id);
         lsm_deleted += branch_evals_removed;
         let (segs_rewritten, seg_removed) =
             soft_delete_traces_segments_inner(&mut db, &tset, |sid| {
@@ -26014,7 +26130,7 @@ impl TrajectDb {
         m.insert("trace_id".into(), JsonValue::String(hex));
         m.insert(
             "spans_purged".into(),
-            JsonValue::Int((mem_removed + seg_removed) as i64),
+            JsonValue::Int((mem_removed + seg_removed + branch_spans_removed) as i64),
         );
         m.insert(
             "segments_rewritten".into(),
@@ -31625,8 +31741,9 @@ impl TrajectDb {
                         // keys) keep exact `dev` semantics on the follower. A V3 record carrying
                         // extended/checkpoint tombstones enables level-2 semantics self-contained.
                         let target = PurgeTarget::legacy_user(uid);
+                        let had_v3_plan = purge.plan.is_some();
                         let include_trace_linked =
-                            purge.include_trace_linked && purge.plan.is_some() && !uid.is_empty();
+                            purge.include_trace_linked && had_v3_plan && !uid.is_empty();
                         let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
                         record_ivf_exclusions_durable(
                             &db.config.data_dir,
@@ -31668,11 +31785,18 @@ impl TrajectDb {
                             )?;
                         }
                         let ver = purge.floor.unwrap_or_else(now_unix_nanos);
-                        let planned_media_keys = purge
-                            .plan
-                            .as_ref()
-                            .map(|p| merkle_purge::collect_planned_media_keys(&p.tombstones))
-                            .unwrap_or_default();
+                        let erase_trace_linked_media = had_v3_plan
+                            && !uid.is_empty()
+                            && (purge.trace_linked_media_erase || !self.belongs_to_shard());
+                        let planned_media_keys = if erase_trace_linked_media {
+                            purge
+                                .plan
+                                .as_ref()
+                                .map(|p| merkle_purge::collect_planned_media_keys(&p.tombstones))
+                                .unwrap_or_default()
+                        } else {
+                            HashSet::new()
+                        };
                         let empty_spans = HashSet::new();
                         let extra_links = (!planned_media_keys.is_empty()).then_some(
                             merkle_purge::MerkleExtraLinks {
@@ -31730,9 +31854,14 @@ impl TrajectDb {
                     }
                 }
                 WalRecordType::GdprPurgeTrace => {
-                    if let Some(mut purge) = decode_gdpr_wal_payload(&entry.payload)?
-                        && let Ok(tid) = TraceId::parse_flexible(purge.target)
-                    {
+                    if let Some(mut purge) = decode_gdpr_wal_payload(&entry.payload)? {
+                        if purge.trace_linked_media_erase {
+                            return Err(DbError::Corruption(
+                                "trace-linked media erase marker is invalid on GdprPurgeTrace WAL record"
+                                    .into(),
+                            ));
+                        }
+                        if let Ok(tid) = TraceId::parse_flexible(purge.target) {
                         if purge.branch_only {
                             if purge.floor != Some(0) && !tid.is_zero() {
                                 let local_branch_markers = remap_branch_overlay_markers_to_local(
@@ -31749,6 +31878,7 @@ impl TrajectDb {
                                         purge.target,
                                         &[],
                                         &local_branch_markers,
+                                        false,
                                     )?;
                                     db.wal.append(WalRecordType::GdprPurgeTrace, &payload)?;
                                     db.wal.sync_pending()?;
@@ -31857,6 +31987,7 @@ impl TrajectDb {
                             }
                             deleted_scores = true;
                             applied += 1;
+                        }
                         }
                     }
                 }
@@ -46905,6 +47036,7 @@ const BRANCH_OVERLAY_ERASE_WAL_MARKER_PREFIX: &str = "branch_overlay_erase:";
 const BRANCH_OVERLAY_ERASE_WAL_MARKER_V2_PREFIX: &str = "branch_overlay_erase:v2:";
 const BRANCH_OVERLAY_ERASE_ONLY_WAL_MARKER_PREFIX: &str = "branch_overlay_erase_only:";
 const BRANCH_OVERLAY_ERASE_ONLY_WAL_MARKER_V2_PREFIX: &str = "branch_overlay_erase_only:v2:";
+const TRACE_LINKED_MEDIA_ERASE_WAL_MARKER: &str = "trace_linked_media_erase:v1";
 
 /// Authorized branch catalog tenant namespaces for branch overlay erasure during `DELETE USER`,
 /// `PURGE TRACE`, and `DELETE /api/v1/traces/{id}`.
@@ -47114,6 +47246,7 @@ fn encode_gdpr_wal_payload(
     target: &str,
     keys: &[(String, u64)],
     branch_markers: &[BranchOverlayEraseWalMarker],
+    trace_linked_media_erase: bool,
 ) -> Result<Vec<u8>> {
     use crate::codec::varint::encode_u64;
     let mut out = Vec::new();
@@ -47140,6 +47273,11 @@ fn encode_gdpr_wal_payload(
         encode_u64(encoded.len() as u64, &mut out);
         out.extend_from_slice(encoded.as_bytes());
     }
+    if trace_linked_media_erase {
+        encode_u64(0, &mut out);
+        encode_u64(TRACE_LINKED_MEDIA_ERASE_WAL_MARKER.len() as u64, &mut out);
+        out.extend_from_slice(TRACE_LINKED_MEDIA_ERASE_WAL_MARKER.as_bytes());
+    }
     Ok(out)
 }
 
@@ -47151,6 +47289,7 @@ struct GdprWal<'a> {
     include_trace_linked: bool,
     branch_overlay_markers: Vec<BranchOverlayEraseWalMarker>,
     branch_only: bool,
+    trace_linked_media_erase: bool,
 }
 
 impl GdprWal<'_> {
@@ -47174,8 +47313,13 @@ impl GdprWal<'_> {
                 Vec::with_capacity(plan.tombstones.len() + ext_tombstones.len());
             combined.extend(plan.tombstones.iter().cloned());
             combined.extend(ext_tombstones.iter().cloned());
-            let payload =
-                encode_gdpr_wal_payload(floor, self.target, &combined, local_branch_markers)?;
+            let payload = encode_gdpr_wal_payload(
+                floor,
+                self.target,
+                &combined,
+                local_branch_markers,
+                self.trace_linked_media_erase,
+            )?;
             return db.wal.append(entry.record_type, &payload);
         }
         // Only in-order apply can safely derive successors for a legacy V1/V2 leader.
@@ -47185,7 +47329,7 @@ impl GdprWal<'_> {
         let plan =
             db.eval_lsm
                 .plan_purge_with_scope(target, PurgeVersion::Erase(floor), false)?;
-        let payload = encode_gdpr_wal_payload(floor, self.target, &plan.tombstones, &[])?;
+        let payload = encode_gdpr_wal_payload(floor, self.target, &plan.tombstones, &[], false)?;
         let purge_lsn = db.wal.append(entry.record_type, &payload)?;
         self.plan = Some(plan);
         Ok(purge_lsn)
@@ -47255,12 +47399,18 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
         let mut tombstones = Vec::new();
         let mut ext_tombstones = Vec::new();
         let mut branch_overlay_markers = Vec::new();
+        let mut trace_linked_media_erase = false;
         while pos < data.len() {
             let version = floor
                 .checked_add(read_u64(data, &mut pos)?)
                 .ok_or_else(invalid)?;
             let key = read_str(data, &mut pos)?;
-            if let Some(marker) = decode_branch_overlay_erase_marker(key)? {
+            if key == TRACE_LINKED_MEDIA_ERASE_WAL_MARKER {
+                if version != floor || trace_linked_media_erase {
+                    return Err(invalid());
+                }
+                trace_linked_media_erase = true;
+            } else if let Some(marker) = decode_branch_overlay_erase_marker(key)? {
                 if version != floor {
                     return Err(invalid());
                 }
@@ -47277,7 +47427,10 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
         let all_branch_only =
             !branch_overlay_markers.is_empty() && branch_overlay_markers.iter().all(|m| m.branch_only);
         if any_branch_only
-            && (!all_branch_only || !tombstones.is_empty() || !ext_tombstones.is_empty())
+            && (!all_branch_only
+                || !tombstones.is_empty()
+                || !ext_tombstones.is_empty()
+                || trace_linked_media_erase)
         {
             return Err(invalid());
         }
@@ -47293,6 +47446,7 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
             include_trace_linked,
             branch_overlay_markers,
             branch_only: all_branch_only,
+            trace_linked_media_erase,
         }));
     }
     // Keep skipping undecodable legacy records. A malformed V3 key list above
@@ -47313,6 +47467,7 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
         include_trace_linked: false,
         branch_overlay_markers: Vec::new(),
         branch_only: false,
+        trace_linked_media_erase: false,
     }))
 }
 
@@ -53504,6 +53659,7 @@ struct ShreddedKeyRecord {
     memtables_zeroized: bool,
     query_cache_invalidated: bool,
     audit_chain_tip: [u8; 32],
+    raft_apply: Option<(u32, u64, u32)>,
 }
 
 impl ShreddedKeyRecord {
@@ -53559,6 +53715,16 @@ impl ShreddedKeyRecord {
             "audit_chain_tip".into(),
             JsonValue::String(crate::codec::base64::hex_encode(&self.audit_chain_tip)),
         );
+        if let Some((shard_id, log_index, step)) = self.raft_apply {
+            m.insert(
+                "raft_apply".into(),
+                JsonValue::Array(vec![
+                    JsonValue::Int(i64::from(shard_id)),
+                    JsonValue::Int(log_index.min(i64::MAX as u64) as i64),
+                    JsonValue::Int(i64::from(step)),
+                ]),
+            );
+        }
         JsonValue::Object(m)
     }
 
@@ -53624,6 +53790,22 @@ impl ShreddedKeyRecord {
         let audit_chain_tip = decode_hex_32(tip_hex).ok_or_else(|| {
             DbError::Corruption("shredded key record invalid audit_chain_tip hex".into())
         })?;
+        let raft_apply = v
+            .get("raft_apply")
+            .and_then(JsonValue::as_array)
+            .filter(|arr| arr.len() == 3)
+            .and_then(|arr| {
+                let strict_u64 = |elem: &JsonValue| match elem {
+                    JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
+                    #[cfg(feature = "full")]
+                    JsonValue::UInt(u) => Some(*u),
+                    _ => None,
+                };
+                let shard_id = u32::try_from(strict_u64(&arr[0])?).ok()?;
+                let log_index = strict_u64(&arr[1])?;
+                let step = u32::try_from(strict_u64(&arr[2])?).ok()?;
+                Some((shard_id, log_index, step))
+            });
         Ok(Self {
             pending: v.get("pending").and_then(JsonValue::as_bool).unwrap_or(false),
             key_name,
@@ -53636,6 +53818,7 @@ impl ShreddedKeyRecord {
             memtables_zeroized,
             query_cache_invalidated,
             audit_chain_tip,
+            raft_apply,
         })
     }
 }
@@ -81753,7 +81936,7 @@ mod tests {
                     branch_only: false,
                 };
                 let payload =
-                    encode_gdpr_wal_payload(now_unix_nanos().max(1), "alice", &[], &[marker])
+                    encode_gdpr_wal_payload(now_unix_nanos().max(1), "alice", &[], &[marker], false)
                         .unwrap();
                 let mut inner = db.inner.write().unwrap();
                 inner.wal.append(WalRecordType::GdprPurgeUser, &payload).unwrap();
@@ -83601,5 +83784,1389 @@ mod tests {
             drop(db);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn delete_user_trace_linked_media_bytes_gated_at_level_3_live_crash_follower_and_stateless() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE,
+        };
+        use crate::multimodal::{MediaAsset, MediaTrack};
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+        fn copy_dir_recursive(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let ty = entry.file_type().unwrap();
+                let to = dst.join(entry.file_name());
+                if ty.is_dir() {
+                    copy_dir_recursive(&entry.path(), &to);
+                } else {
+                    fs::copy(entry.path(), to).unwrap();
+                }
+            }
+        }
+
+        let make_track = |track_id: &str, trace_id: TraceId, user_id: &str, now: u64| MediaTrack {
+            track_id: track_id.into(),
+            trace_id,
+            session_id: String::new(),
+            user_id: user_id.into(),
+            track_name: "mic".into(),
+            modality: "AUDIO".into(),
+            codec: "pcm16".into(),
+            sample_rate_hz: Some(16_000),
+            channels: Some(1),
+            width: None,
+            height: None,
+            fps: None,
+            start_ns: now,
+            total_duration_ms: 0,
+            raw_bytes_total: 0,
+            stored_bytes_total: 0,
+            dedup_chunks: 0,
+            silence_chunks: 0,
+            delta_chunks: 0,
+            chunks: Vec::new(),
+            last_keyframe_hash: None,
+            last_keyframe_dhash: None,
+            attributes: BTreeMap::new(),
+        };
+
+        let seed_store = |db: &TrajectDb, now: u64| {
+            let tid = TraceId::new_random();
+            db.ingest_spans(vec![Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "alice_only".into(),
+                user_id: "alice".into(),
+                start_ns: now,
+                end_ns: now + 1000,
+                ..Span::default()
+            }])
+            .unwrap();
+            db.create_media_track(make_track("call-7", tid, "", now))
+                .unwrap();
+            db.media_acl()
+                .grant_owner("media_track:call-7", "tenant_a")
+                .unwrap();
+            let (unattr_chunk, _) = db
+                .append_media_chunk_scoped(
+                    "call-7",
+                    0,
+                    100,
+                    b"audio-unattributed-call-7-bytes",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let unattr_asset = db
+                .put_media_blob_scoped(
+                    b"image-unattributed-trace-linked-bytes",
+                    MediaAsset {
+                        asset_id: "img-unattr-7".into(),
+                        trace_id: tid,
+                        span_id: None,
+                        user_id: String::new(),
+                        step_index: 0,
+                        timestamp_ns: now,
+                        modality: crate::MediaModality::Screenshot,
+                        mime_type: "image/png".into(),
+                        blob_hash: Hash256::ZERO,
+                        byte_len: 0,
+                        width: Some(2),
+                        height: Some(2),
+                        duration_ms: None,
+                        sample_rate_hz: None,
+                        fps: None,
+                        codec: String::new(),
+                        transcript: String::new(),
+                        caption: String::new(),
+                        storage_tier: "hot".into(),
+                        attributes: BTreeMap::new(),
+                    },
+                    &["tenant_a".into()],
+                )
+                .unwrap();
+            db.create_media_track(make_track("explicit-alice", tid, "alice", now))
+                .unwrap();
+            db.media_acl()
+                .grant_owner("media_track:explicit-alice", "tenant_a")
+                .unwrap();
+            let (explicit_chunk, _) = db
+                .append_media_chunk_scoped(
+                    "explicit-alice",
+                    0,
+                    100,
+                    b"audio-explicit-alice-bytes",
+                    None,
+                    None,
+                )
+                .unwrap();
+            (
+                tid,
+                unattr_chunk.blob_hash,
+                unattr_asset.blob_hash,
+                explicit_chunk.blob_hash,
+            )
+        };
+
+        #[derive(Clone, Copy)]
+        enum ExecMode {
+            ShardMigration,
+            UnstampedRaftEntry,
+            ScopedRaft,
+            StandaloneDirect,
+        }
+        let run_case = |label: &str, shard_level: Option<u32>, mode: ExecMode| {
+            let base = std::env::temp_dir().join(format!(
+                "tdb_media_lvl_gate_{label}_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let dir_live = base.join("live");
+            let dir_crash = base.join("crash");
+            let dir_follower = base.join("follower");
+            let _ = fs::remove_dir_all(&base);
+            let now = now_unix_nanos();
+
+            let (unattr_chunk, unattr_asset, explicit_chunk) = {
+                let db = TrajectDb::open(DbConfig::new(&dir_live)).unwrap();
+                if let Some(lvl) = shard_level {
+                    db.note_raft_apply_level(0, lvl).unwrap();
+                }
+                let (_, uc, ua, ec) = seed_store(&db, now);
+                (uc, ua, ec)
+            };
+            copy_dir_recursive(&dir_live, &dir_crash);
+            copy_dir_recursive(&dir_live, &dir_follower);
+
+            let expect_erased = match mode {
+                ExecMode::ShardMigration | ExecMode::UnstampedRaftEntry => false,
+                ExecMode::ScopedRaft => {
+                    shard_level.is_some_and(|lvl| lvl >= LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE)
+                }
+                ExecMode::StandaloneDirect => true,
+            };
+            let expect_marker = matches!(mode, ExecMode::ScopedRaft)
+                && shard_level.is_some_and(|lvl| lvl >= LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
+
+            // 1. Live path + inspect emitted GdprPurgeUser WAL record.
+            let purge_entry = {
+                let db = TrajectDb::open(DbConfig::new(&dir_live)).unwrap();
+                let lsn_before = db.inner.read().unwrap().wal.last_lsn();
+                match mode {
+                    ExecMode::ShardMigration => {
+                        let _apply = ReplicatedApplyGuard::enter(0);
+                        db.delete_user_data("alice").unwrap();
+                    }
+                    ExecMode::UnstampedRaftEntry => {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                            db.delete_user_data("alice").unwrap();
+                        });
+                    }
+                    ExecMode::ScopedRaft => {
+                        let lvl = shard_level.unwrap();
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                            0,
+                            u64::from(lvl),
+                            || {
+                                let _scope = ApplyLevelScope::enter(lvl);
+                                db.delete_user_data("alice").unwrap();
+                            },
+                        );
+                    }
+                    ExecMode::StandaloneDirect => {
+                        db.delete_user_data("alice").unwrap();
+                    }
+                }
+                db.vacuum().unwrap();
+
+                assert_eq!(
+                    db.get_media_blob(unattr_chunk).is_err(),
+                    expect_erased,
+                    "{label} live: unattributed track chunk erasure mismatch"
+                );
+                assert_eq!(
+                    db.get_media_blob(unattr_asset).is_err(),
+                    expect_erased,
+                    "{label} live: unattributed asset blob erasure mismatch"
+                );
+                assert_eq!(
+                    db.media_acl().has_entry("media_track:call-7"),
+                    !expect_erased,
+                    "{label} live: media_track:call-7 ACL state mismatch"
+                );
+                assert_eq!(
+                    db.media_acl().has_entry(&unattr_asset.to_hex()),
+                    !expect_erased,
+                    "{label} live: unattributed asset ACL state mismatch"
+                );
+                assert!(
+                    db.get_media_blob(explicit_chunk).is_err(),
+                    "{label} live: explicit user_id==alice track chunk must always be erased"
+                );
+                assert!(
+                    !db.media_acl().has_entry("media_track:explicit-alice"),
+                    "{label} live: explicit user_id==alice track ACL must always be revoked"
+                );
+
+                let entries: Vec<_> = db
+                    .wal_entries_since(lsn_before, 1000)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+                    .collect();
+                assert_eq!(entries.len(), 1, "{label}: expected 1 GdprPurgeUser WAL record");
+                let decoded = decode_gdpr_wal_payload(&entries[0].payload)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    decoded.trace_linked_media_erase, expect_marker,
+                    "{label}: trace_linked_media_erase WAL marker mismatch"
+                );
+                entries.into_iter().next().unwrap()
+            };
+
+            // 2. Crash recovery between WAL append and Merkle/ACL erasure.
+            {
+                let db_pre = TrajectDb::open(DbConfig::new(&dir_crash)).unwrap();
+                {
+                    let mut inner = db_pre.inner.write().unwrap();
+                    inner
+                        .wal
+                        .append_records_atomic(
+                            &[(WalRecordType::GdprPurgeUser, purge_entry.payload.as_slice())],
+                            true,
+                        )
+                        .unwrap();
+                }
+                drop(db_pre);
+
+                let reopened = TrajectDb::open(DbConfig::new(&dir_crash)).unwrap();
+                reopened.vacuum().unwrap();
+                assert_eq!(
+                    reopened.get_media_blob(unattr_chunk).is_err(),
+                    expect_erased,
+                    "{label} crash replay: unattributed track chunk erasure mismatch"
+                );
+                assert_eq!(
+                    reopened.get_media_blob(unattr_asset).is_err(),
+                    expect_erased,
+                    "{label} crash replay: unattributed asset blob erasure mismatch"
+                );
+                assert_eq!(
+                    reopened.media_acl().has_entry("media_track:call-7"),
+                    !expect_erased,
+                    "{label} crash replay: media_track:call-7 ACL state mismatch"
+                );
+                assert_eq!(
+                    reopened.media_acl().has_entry(&unattr_asset.to_hex()),
+                    !expect_erased,
+                    "{label} crash replay: unattributed asset ACL state mismatch"
+                );
+                assert!(
+                    reopened.get_media_blob(explicit_chunk).is_err(),
+                    "{label} crash replay: explicit user_id==alice track chunk must always be erased"
+                );
+                assert!(
+                    !reopened.media_acl().has_entry("media_track:explicit-alice"),
+                    "{label} crash replay: explicit user_id==alice track ACL must always be revoked"
+                );
+            }
+
+            // 3. WAL-shipping follower applying the leader's GdprPurgeUser record.
+            {
+                let follower = TrajectDb::open(DbConfig::new(&dir_follower)).unwrap();
+                follower
+                    .apply_replicated_wal_entries(vec![purge_entry])
+                    .unwrap();
+                follower.vacuum().unwrap();
+                assert_eq!(
+                    follower.get_media_blob(unattr_chunk).is_err(),
+                    expect_erased,
+                    "{label} follower: unattributed track chunk erasure mismatch"
+                );
+                assert_eq!(
+                    follower.get_media_blob(unattr_asset).is_err(),
+                    expect_erased,
+                    "{label} follower: unattributed asset blob erasure mismatch"
+                );
+                assert_eq!(
+                    follower.media_acl().has_entry("media_track:call-7"),
+                    !expect_erased,
+                    "{label} follower: media_track:call-7 ACL state mismatch"
+                );
+                assert_eq!(
+                    follower.media_acl().has_entry(&unattr_asset.to_hex()),
+                    !expect_erased,
+                    "{label} follower: unattributed asset ACL state mismatch"
+                );
+                assert!(
+                    follower.get_media_blob(explicit_chunk).is_err(),
+                    "{label} follower: explicit user_id==alice track chunk must always be erased"
+                );
+            }
+
+            let _ = fs::remove_dir_all(&base);
+        };
+
+        run_case("shard_migration", Some(1), ExecMode::ShardMigration);
+        run_case("shard_unstamped_raft", Some(1), ExecMode::UnstampedRaftEntry);
+        run_case("shard_l1", Some(1), ExecMode::ScopedRaft);
+        run_case("shard_l2", Some(2), ExecMode::ScopedRaft);
+        run_case("shard_l3", Some(3), ExecMode::ScopedRaft);
+        run_case("standalone_direct", None, ExecMode::StandaloneDirect);
+
+        // 4. Stateless S3 redrive path (`redrive_pending_stateless_purges`).
+        for (label, shard_level, expect_erased) in [
+            ("stateless_l2", Some(2u32), false),
+            ("stateless_l3", Some(3u32), true),
+            ("stateless_standalone", None, true),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_media_lvl_gate_{label}_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let cfg = DbConfig::new(&dir).with_stateless_s3(
+                store,
+                crate::storage::stateless_ingest::StatelessS3Config::new(
+                    label,
+                    dir.join("stateless_cache"),
+                ),
+            );
+            let db = TrajectDb::open(cfg).unwrap();
+            if let Some(lvl) = shard_level {
+                db.note_raft_apply_level(0, lvl).unwrap();
+            }
+            let now = now_unix_nanos();
+            let (_, unattr_chunk, unattr_asset, explicit_chunk) = seed_store(&db, now);
+            db.flush().unwrap();
+
+            FAIL_NEXT_STATELESS_POST_COMMIT.set(true);
+            let err = if let Some(lvl) = shard_level {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    u64::from(lvl),
+                    || {
+                        let _scope = ApplyLevelScope::enter(lvl);
+                        db.delete_user_data("alice")
+                    },
+                )
+            } else {
+                db.delete_user_data("alice")
+            };
+            assert!(
+                err.is_err(),
+                "{label}: injected stateless post-commit fault must fail first attempt"
+            );
+            {
+                let mut inner = db.inner.write().unwrap();
+                assert!(
+                    !inner.pending_stateless_purges.is_empty(),
+                    "{label}: pending_stateless_purges must retain WAL record for redrive"
+                );
+                db.redrive_pending_stateless_purges(&mut inner).unwrap();
+            }
+            assert_eq!(
+                db.media_acl().has_entry("media_track:call-7"),
+                !expect_erased,
+                "{label} stateless redrive: media_track:call-7 ACL state mismatch"
+            );
+            assert_eq!(
+                db.media_acl().has_entry(&unattr_asset.to_hex()),
+                !expect_erased,
+                "{label} stateless redrive: unattributed asset ACL state mismatch"
+            );
+            assert!(
+                !db.media_acl().has_entry("media_track:explicit-alice"),
+                "{label} stateless redrive: explicit alice track ACL must always be revoked"
+            );
+            assert_eq!(
+                db.get_media_blob(unattr_chunk).is_err(),
+                expect_erased,
+                "{label} stateless redrive: unattributed chunk bytes erasure mismatch"
+            );
+            assert_eq!(
+                db.get_media_blob(unattr_asset).is_err(),
+                expect_erased,
+                "{label} stateless redrive: unattributed asset bytes erasure mismatch"
+            );
+            assert!(
+                db.get_media_blob(explicit_chunk).is_err(),
+                "{label} stateless redrive: explicit alice track chunk must always be erased"
+            );
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 5. Direct DELETE USER on a folder with shard state:
+        //    - level 2 WITH media: no keys passed, no marker written, unattributed bytes/ACLs stay;
+        //    - level 2 WITHOUT media: no marker written;
+        //    - level 3 WITHOUT media: no marker written;
+        //    - level 3 WITH media (including empty-ID Rust API asset): marker written, bytes & ACLs
+        //      erased live AND after crash/reopen!
+        {
+            // (a) Level-2 shard folder, direct DELETE USER WITHOUT media -> no new field.
+            let dir_l2_nomedia = std::env::temp_dir().join(format!(
+                "tdb_media_direct_l2_nomedia_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let _ = fs::remove_dir_all(&dir_l2_nomedia);
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir_l2_nomedia)).unwrap();
+                db.note_raft_apply_level(0, 2).unwrap();
+                db.ingest_spans(vec![Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: "s".into(),
+                    user_id: "alice".into(),
+                    start_ns: now_unix_nanos(),
+                    end_ns: now_unix_nanos() + 100,
+                    ..Span::default()
+                }])
+                .unwrap();
+                let lsn_before = db.inner.read().unwrap().wal.last_lsn();
+                db.delete_user_data("alice").unwrap();
+                let entries: Vec<_> = db
+                    .wal_entries_since(lsn_before, 1000)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+                    .collect();
+                assert_eq!(entries.len(), 1);
+                let decoded = decode_gdpr_wal_payload(&entries[0].payload).unwrap().unwrap();
+                assert!(
+                    !decoded.trace_linked_media_erase,
+                    "direct DELETE USER without media on level-2 shard folder must emit no new marker"
+                );
+            }
+            let _ = fs::remove_dir_all(&dir_l2_nomedia);
+
+            // (b) Level-3 shard folder, direct DELETE USER WITHOUT media -> no new field.
+            let dir_l3_nomedia = std::env::temp_dir().join(format!(
+                "tdb_media_direct_l3_nomedia_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let _ = fs::remove_dir_all(&dir_l3_nomedia);
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir_l3_nomedia)).unwrap();
+                db.note_raft_apply_level(0, 3).unwrap();
+                db.ingest_spans(vec![Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: "s".into(),
+                    user_id: "alice".into(),
+                    start_ns: now_unix_nanos(),
+                    end_ns: now_unix_nanos() + 100,
+                    ..Span::default()
+                }])
+                .unwrap();
+                let lsn_before = db.inner.read().unwrap().wal.last_lsn();
+                db.delete_user_data("alice").unwrap();
+                let entries: Vec<_> = db
+                    .wal_entries_since(lsn_before, 1000)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+                    .collect();
+                assert_eq!(entries.len(), 1);
+                let decoded = decode_gdpr_wal_payload(&entries[0].payload).unwrap().unwrap();
+                assert!(
+                    !decoded.trace_linked_media_erase,
+                    "DELETE USER without 10:/20: media keys must not emit trace_linked_media_erase marker"
+                );
+            }
+            let _ = fs::remove_dir_all(&dir_l3_nomedia);
+
+            // (c) Level-2 shard folder, direct DELETE USER WITH media -> no keys, no marker, bytes stay.
+            let dir_l2_media = std::env::temp_dir().join(format!(
+                "tdb_media_direct_l2_media_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let _ = fs::remove_dir_all(&dir_l2_media);
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir_l2_media)).unwrap();
+                db.note_raft_apply_level(0, 2).unwrap();
+                let now = now_unix_nanos();
+                let (_, uc, ua, _) = seed_store(&db, now);
+                let lsn_before = db.inner.read().unwrap().wal.last_lsn();
+                db.delete_user_data("alice").unwrap();
+                db.vacuum().unwrap();
+                assert!(db.get_media_blob(uc).is_ok());
+                assert!(db.get_media_blob(ua).is_ok());
+                assert!(db.media_acl().has_entry("media_track:call-7"));
+                assert!(db.media_acl().has_entry(&ua.to_hex()));
+                let entries: Vec<_> = db
+                    .wal_entries_since(lsn_before, 1000)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+                    .collect();
+                assert_eq!(entries.len(), 1);
+                let decoded = decode_gdpr_wal_payload(&entries[0].payload).unwrap().unwrap();
+                assert!(
+                    !decoded.trace_linked_media_erase,
+                    "direct DELETE USER on level-2 shard folder must not emit marker"
+                );
+            }
+            let _ = fs::remove_dir_all(&dir_l2_media);
+
+            // (d) Level-3 shard folder, direct DELETE USER WITH media (plus empty-ID Rust API asset)
+            //     -> writes marker, erases bytes & ACLs live AND after crash/reopen!
+            let base = std::env::temp_dir().join(format!(
+                "tdb_media_direct_l3_media_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let dir_live = base.join("live");
+            let dir_crash = base.join("crash");
+            let _ = fs::remove_dir_all(&base);
+            let now = now_unix_nanos();
+            let (unattr_chunk, unattr_asset, empty_id_asset) = {
+                let db = TrajectDb::open(DbConfig::new(&dir_live)).unwrap();
+                db.note_raft_apply_level(0, 3).unwrap();
+                let (tid, uc, ua, _) = seed_store(&db, now);
+                // Asset with an empty asset_id written via Rust API (Point 5: stored key comparison).
+                let eia = db
+                    .put_media_blob_scoped(
+                        b"empty-id-rust-api-asset-bytes",
+                        MediaAsset {
+                            asset_id: String::new(),
+                            trace_id: tid,
+                            span_id: None,
+                            user_id: String::new(),
+                            step_index: 0,
+                            timestamp_ns: now,
+                            modality: crate::MediaModality::Screenshot,
+                            mime_type: "image/png".into(),
+                            blob_hash: Hash256::ZERO,
+                            byte_len: 0,
+                            width: Some(1),
+                            height: Some(1),
+                            duration_ms: None,
+                            sample_rate_hz: None,
+                            fps: None,
+                            codec: String::new(),
+                            transcript: String::new(),
+                            caption: String::new(),
+                            storage_tier: "hot".into(),
+                            attributes: BTreeMap::new(),
+                        },
+                        &["tenant_a".into()],
+                    )
+                    .unwrap();
+                db.flush().unwrap();
+                (uc, ua, eia.blob_hash)
+            };
+            copy_dir_recursive(&dir_live, &dir_crash);
+            let purge_entry = {
+                let db = TrajectDb::open(DbConfig::new(&dir_live)).unwrap();
+                let lsn_before = db.inner.read().unwrap().wal.last_lsn();
+                db.delete_user_data("alice").unwrap();
+                db.vacuum().unwrap();
+                assert!(db.get_media_blob(unattr_chunk).is_err());
+                assert!(db.get_media_blob(unattr_asset).is_err());
+                assert!(db.get_media_blob(empty_id_asset).is_err());
+                assert!(!db.media_acl().has_entry("media_track:call-7"));
+                assert!(!db.media_acl().has_entry(&unattr_asset.to_hex()));
+                assert!(!db.media_acl().has_entry(&empty_id_asset.to_hex()));
+                let entries: Vec<_> = db
+                    .wal_entries_since(lsn_before, 1000)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+                    .collect();
+                assert_eq!(entries.len(), 1);
+                let decoded = decode_gdpr_wal_payload(&entries[0].payload).unwrap().unwrap();
+                assert!(
+                    decoded.trace_linked_media_erase,
+                    "direct DELETE USER with media on level-3 shard folder must emit trace_linked_media_erase marker"
+                );
+                entries.into_iter().next().unwrap()
+            };
+            {
+                let db_pre = TrajectDb::open(DbConfig::new(&dir_crash)).unwrap();
+                {
+                    let mut inner = db_pre.inner.write().unwrap();
+                    inner
+                        .wal
+                        .append_records_atomic(
+                            &[(WalRecordType::GdprPurgeUser, purge_entry.payload.as_slice())],
+                            true,
+                        )
+                        .unwrap();
+                }
+                drop(db_pre);
+                let reopened = TrajectDb::open(DbConfig::new(&dir_crash)).unwrap();
+                reopened.vacuum().unwrap();
+                assert!(reopened.get_media_blob(unattr_chunk).is_err());
+                assert!(reopened.get_media_blob(unattr_asset).is_err());
+                assert!(reopened.get_media_blob(empty_id_asset).is_err());
+                assert!(!reopened.media_acl().has_entry("media_track:call-7"));
+                assert!(!reopened.media_acl().has_entry(&unattr_asset.to_hex()));
+                assert!(!reopened.media_acl().has_entry(&empty_id_asset.to_hex()));
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // 6. Unmarked record of a level-2 shard on a follower with an ordinary (non-shard) folder
+        //    vs a follower with shard state, PLUS legacy V2 GdprPurgeUser on an ordinary follower:
+        //    - Unmarked level-2 V3 record on ordinary follower: bytes & ACLs go (listed in record).
+        //    - Unmarked level-2 V3 record on shard-state follower: bytes & ACLs stay.
+        //    - Legacy V2 record (`had_v3_plan == false`) on ordinary follower: unattributed bytes &
+        //      ACLs stay while explicit `user_id == "alice"` is erased.
+        {
+            let base = std::env::temp_dir().join(format!(
+                "tdb_media_follower_ordinary_vs_shard_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let dir_l2_leader = base.join("l2_leader");
+            let dir_ordinary_l2 = base.join("ordinary_follower_l2");
+            let dir_shard_l2 = base.join("shard_follower_l2");
+            let dir_ordinary_v2 = base.join("ordinary_follower_v2");
+            let _ = fs::remove_dir_all(&base);
+            let now = now_unix_nanos();
+
+            let l2_leader = TrajectDb::open(DbConfig::new(&dir_l2_leader)).unwrap();
+            l2_leader.note_raft_apply_level(0, 2).unwrap();
+            let (tid, _, _, _) = seed_store(&l2_leader, now);
+
+            let seed_same_trace = |db: &TrajectDb| {
+                db.ingest_spans(vec![Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: "alice_only".into(),
+                    user_id: "alice".into(),
+                    start_ns: now,
+                    end_ns: now + 1000,
+                    ..Span::default()
+                }])
+                .unwrap();
+                db.create_media_track(make_track("call-7", tid, "", now))
+                    .unwrap();
+                db.media_acl()
+                    .grant_owner("media_track:call-7", "tenant_a")
+                    .unwrap();
+                let (uc, _) = db
+                    .append_media_chunk_scoped(
+                        "call-7",
+                        0,
+                        100,
+                        b"audio-unattributed-call-7-bytes",
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let ua = db
+                    .put_media_blob_scoped(
+                        b"image-unattributed-trace-linked-bytes",
+                        MediaAsset {
+                            asset_id: "img-unattr-7".into(),
+                            trace_id: tid,
+                            span_id: None,
+                            user_id: String::new(),
+                            step_index: 0,
+                            timestamp_ns: now,
+                            modality: crate::MediaModality::Screenshot,
+                            mime_type: "image/png".into(),
+                            blob_hash: Hash256::ZERO,
+                            byte_len: 0,
+                            width: Some(2),
+                            height: Some(2),
+                            duration_ms: None,
+                            sample_rate_hz: None,
+                            fps: None,
+                            codec: String::new(),
+                            transcript: String::new(),
+                            caption: String::new(),
+                            storage_tier: "hot".into(),
+                            attributes: BTreeMap::new(),
+                        },
+                        &["tenant_a".into()],
+                    )
+                    .unwrap();
+                db.create_media_track(make_track("explicit-alice", tid, "alice", now))
+                    .unwrap();
+                db.media_acl()
+                    .grant_owner("media_track:explicit-alice", "tenant_a")
+                    .unwrap();
+                let (ec, _) = db
+                    .append_media_chunk_scoped(
+                        "explicit-alice",
+                        0,
+                        100,
+                        b"audio-explicit-alice-bytes",
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                (uc.blob_hash, ua.blob_hash, ec.blob_hash)
+            };
+
+            let ordinary_l2 = TrajectDb::open(DbConfig::new(&dir_ordinary_l2)).unwrap();
+            let shard_l2 = TrajectDb::open(DbConfig::new(&dir_shard_l2)).unwrap();
+            shard_l2.note_raft_apply_level(0, 2).unwrap();
+            let ordinary_v2 = TrajectDb::open(DbConfig::new(&dir_ordinary_v2)).unwrap();
+            let (uc_ord, ua_ord, ec_ord) = seed_same_trace(&ordinary_l2);
+            let (uc_sh, ua_sh, ec_sh) = seed_same_trace(&shard_l2);
+            let (uc_v2, ua_v2, ec_v2) = seed_same_trace(&ordinary_v2);
+
+            let lsn_before = l2_leader.inner.read().unwrap().wal.last_lsn();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 2, || {
+                let _scope = ApplyLevelScope::enter(2);
+                l2_leader.delete_user_data("alice").unwrap();
+            });
+            let l2_entries: Vec<_> = l2_leader
+                .wal_entries_since(lsn_before, 1000)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+                .collect();
+            assert_eq!(l2_entries.len(), 1);
+            assert!(
+                !decode_gdpr_wal_payload(&l2_entries[0].payload)
+                    .unwrap()
+                    .unwrap()
+                    .trace_linked_media_erase
+            );
+
+            // Ordinary (non-shard) follower erases bytes & ACLs listed in unmarked V3 record.
+            assert!(!ordinary_l2.belongs_to_shard());
+            ordinary_l2
+                .apply_replicated_wal_entries(l2_entries.clone())
+                .unwrap();
+            ordinary_l2.vacuum().unwrap();
+            assert!(ordinary_l2.get_media_blob(uc_ord).is_err());
+            assert!(ordinary_l2.get_media_blob(ua_ord).is_err());
+            assert!(!ordinary_l2.media_acl().has_entry("media_track:call-7"));
+            assert!(!ordinary_l2.media_acl().has_entry(&ua_ord.to_hex()));
+            assert!(ordinary_l2.get_media_blob(ec_ord).is_err());
+
+            // Shard-state follower keeps unattributed bytes & ACLs on unmarked V3 record.
+            assert!(shard_l2.belongs_to_shard());
+            shard_l2.apply_replicated_wal_entries(l2_entries).unwrap();
+            shard_l2.vacuum().unwrap();
+            assert!(shard_l2.get_media_blob(uc_sh).is_ok());
+            assert!(shard_l2.get_media_blob(ua_sh).is_ok());
+            assert!(shard_l2.media_acl().has_entry("media_track:call-7"));
+            assert!(shard_l2.media_acl().has_entry(&ua_sh.to_hex()));
+            assert!(shard_l2.get_media_blob(ec_sh).is_err());
+
+            // Legacy V2 record (`had_v3_plan == false`) on ordinary follower keeps unattributed media.
+            let mut v2_payload = Vec::new();
+            v2_payload.extend_from_slice(b"V2\0");
+            v2_payload.extend_from_slice(&(now + 10_000).to_le_bytes());
+            v2_payload.extend_from_slice(b"alice");
+            let next_lsn = ordinary_v2.inner.read().unwrap().wal.last_lsn() + 1;
+            assert!(!ordinary_v2.belongs_to_shard());
+            ordinary_v2
+                .apply_replicated_wal_entries(vec![WalEntry {
+                    lsn: next_lsn,
+                    record_type: WalRecordType::GdprPurgeUser,
+                    payload: v2_payload,
+                }])
+                .unwrap();
+            ordinary_v2.vacuum().unwrap();
+            assert!(ordinary_v2.get_media_blob(uc_v2).is_ok());
+            assert!(ordinary_v2.get_media_blob(ua_v2).is_ok());
+            assert!(ordinary_v2.media_acl().has_entry("media_track:call-7"));
+            assert!(ordinary_v2.media_acl().has_entry(&ua_v2.to_hex()));
+            assert!(ordinary_v2.get_media_blob(ec_v2).is_err());
+            assert!(!ordinary_v2.media_acl().has_entry("media_track:explicit-alice"));
+
+            drop(l2_leader);
+            drop(ordinary_l2);
+            drop(shard_l2);
+            drop(ordinary_v2);
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // 7. `DELETE USER ''` at level 1, in a migration on a shard folder, in a real unstamped
+        //    Raft entry (without a level scope), AND in a migration on one server:
+        //    matches `v1.13.2` (`user == ""`) so unattributed asset & track bytes and ACL entries
+        //    are erased live, after reopen, and on a WAL follower.
+        #[derive(Clone, Copy)]
+        enum EmptyUserMode {
+            ScopedLevel1,
+            ShardMigration,
+            UnstampedRaftEntry,
+            SingleServerMigration,
+        }
+        for (label, shard_lvl, empty_mode) in [
+            ("empty_user_l1", Some(1u32), EmptyUserMode::ScopedLevel1),
+            ("empty_user_shard_migration", Some(1u32), EmptyUserMode::ShardMigration),
+            ("empty_user_unstamped_raft", Some(1u32), EmptyUserMode::UnstampedRaftEntry),
+            ("empty_user_single_migration", None, EmptyUserMode::SingleServerMigration),
+        ] {
+            let base = std::env::temp_dir().join(format!(
+                "tdb_media_{label}_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let dir_live = base.join("live");
+            let dir_crash = base.join("crash");
+            let dir_follower = base.join("follower");
+            let _ = fs::remove_dir_all(&base);
+            let now = now_unix_nanos();
+
+            let (unattr_chunk, unattr_asset) = {
+                let db = TrajectDb::open(DbConfig::new(&dir_live)).unwrap();
+                if let Some(lvl) = shard_lvl {
+                    db.note_raft_apply_level(0, lvl).unwrap();
+                }
+                let (_, uc, ua, _) = seed_store(&db, now);
+                (uc, ua)
+            };
+            copy_dir_recursive(&dir_live, &dir_crash);
+            copy_dir_recursive(&dir_live, &dir_follower);
+
+            let purge_entry = {
+                let db = TrajectDb::open(DbConfig::new(&dir_live)).unwrap();
+                let lsn_before = db.inner.read().unwrap().wal.last_lsn();
+                match empty_mode {
+                    EmptyUserMode::ShardMigration | EmptyUserMode::SingleServerMigration => {
+                        db.query_in_session_replicated_apply("DELETE USER ''", None, "mig-empty")
+                            .unwrap();
+                    }
+                    EmptyUserMode::UnstampedRaftEntry => {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                            db.delete_user_data("").unwrap();
+                        });
+                    }
+                    EmptyUserMode::ScopedLevel1 => {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                            let _scope = ApplyLevelScope::enter(1);
+                            db.delete_user_data("").unwrap();
+                        });
+                    }
+                }
+                db.vacuum().unwrap();
+                assert!(
+                    db.get_media_blob(unattr_chunk).is_err(),
+                    "{label} live: DELETE USER '' must erase unattributed track chunk bytes"
+                );
+                assert!(
+                    db.get_media_blob(unattr_asset).is_err(),
+                    "{label} live: DELETE USER '' must erase unattributed asset bytes"
+                );
+                assert!(
+                    !db.media_acl().has_entry("media_track:call-7"),
+                    "{label} live: DELETE USER '' must revoke media_track:call-7 ACL"
+                );
+                assert!(
+                    !db.media_acl().has_entry(&unattr_asset.to_hex()),
+                    "{label} live: DELETE USER '' must revoke unattributed asset ACL"
+                );
+                let entries: Vec<_> = db
+                    .wal_entries_since(lsn_before, 1000)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+                    .collect();
+                assert_eq!(entries.len(), 1);
+                let decoded = decode_gdpr_wal_payload(&entries[0].payload).unwrap().unwrap();
+                assert!(!decoded.trace_linked_media_erase);
+                entries.into_iter().next().unwrap()
+            };
+
+            // Reopen after crash between WAL append and Merkle/ACL erasure.
+            {
+                let db_pre = TrajectDb::open(DbConfig::new(&dir_crash)).unwrap();
+                {
+                    let mut inner = db_pre.inner.write().unwrap();
+                    inner
+                        .wal
+                        .append_records_atomic(
+                            &[(WalRecordType::GdprPurgeUser, purge_entry.payload.as_slice())],
+                            true,
+                        )
+                        .unwrap();
+                }
+                drop(db_pre);
+                let reopened = TrajectDb::open(DbConfig::new(&dir_crash)).unwrap();
+                reopened.vacuum().unwrap();
+                assert!(reopened.get_media_blob(unattr_chunk).is_err());
+                assert!(reopened.get_media_blob(unattr_asset).is_err());
+                assert!(!reopened.media_acl().has_entry("media_track:call-7"));
+                assert!(!reopened.media_acl().has_entry(&unattr_asset.to_hex()));
+            }
+
+            // WAL follower applying the DELETE USER '' entry.
+            {
+                let follower = TrajectDb::open(DbConfig::new(&dir_follower)).unwrap();
+                follower
+                    .apply_replicated_wal_entries(vec![purge_entry])
+                    .unwrap();
+                follower.vacuum().unwrap();
+                assert!(follower.get_media_blob(unattr_chunk).is_err());
+                assert!(follower.get_media_blob(unattr_asset).is_err());
+                assert!(!follower.media_acl().has_entry("media_track:call-7"));
+                assert!(!follower.media_acl().has_entry(&unattr_asset.to_hex()));
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // 8. Alice and Bob shared trace T in EXACT required order (at level 3 AND on one server):
+        //    1. bob's span on T, FLUSH.
+        //    2. alice's span on T, and an image and a track on T without a user, with access entries.
+        //    3. DELETE USER 'alice'.
+        //    4. DELETE FROM spans WHERE user_id = 'bob'.
+        //    5. Close without a flush, reopen -> BOTH access entries & bytes are still there!
+        for (label, shard_l3) in [
+            ("alice_bob_shared_l3", true),
+            ("alice_bob_shared_standalone", false),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_media_{label}_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let now = now_unix_nanos();
+            let (shared_asset_hash, shared_chunk_hash) = {
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                if shard_l3 {
+                    db.note_raft_apply_level(0, 3).unwrap();
+                }
+                let tid = TraceId::new_random();
+                // Step 1: bob's span on T, FLUSH.
+                db.ingest_spans(vec![Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: "shared_bob".into(),
+                    user_id: "bob".into(),
+                    start_ns: now,
+                    end_ns: now + 100,
+                    ..Span::default()
+                }])
+                .unwrap();
+                db.flush().unwrap();
+
+                // Step 2: alice's span on T, and an image and a track on T without a user, with ACLs.
+                db.ingest_spans(vec![Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: "shared_alice".into(),
+                    user_id: "alice".into(),
+                    start_ns: now + 10,
+                    end_ns: now + 110,
+                    ..Span::default()
+                }])
+                .unwrap();
+                let asset = db
+                    .put_media_blob_scoped(
+                        b"shared-trace-unattributed-image",
+                        MediaAsset {
+                            asset_id: "img-shared".into(),
+                            trace_id: tid,
+                            span_id: None,
+                            user_id: String::new(),
+                            step_index: 0,
+                            timestamp_ns: now + 20,
+                            modality: crate::MediaModality::Screenshot,
+                            mime_type: "image/png".into(),
+                            blob_hash: Hash256::ZERO,
+                            byte_len: 0,
+                            width: Some(2),
+                            height: Some(2),
+                            duration_ms: None,
+                            sample_rate_hz: None,
+                            fps: None,
+                            codec: String::new(),
+                            transcript: String::new(),
+                            caption: String::new(),
+                            storage_tier: "hot".into(),
+                            attributes: BTreeMap::new(),
+                        },
+                        &["tenant_shared".into()],
+                    )
+                    .unwrap();
+                db.create_media_track(make_track("shared-trk", tid, "", now + 20))
+                    .unwrap();
+                db.media_acl()
+                    .grant_owner("media_track:shared-trk", "tenant_shared")
+                    .unwrap();
+                let (chunk, _) = db
+                    .append_media_chunk_scoped(
+                        "shared-trk",
+                        0,
+                        100,
+                        b"shared-trace-unattributed-track-audio",
+                        None,
+                        None,
+                    )
+                    .unwrap();
+
+                // Step 3: DELETE USER 'alice'.
+                if shard_l3 {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 3, || {
+                        let _scope = ApplyLevelScope::enter(3);
+                        db.delete_user_data("alice").unwrap();
+                    });
+                } else {
+                    db.delete_user_data("alice").unwrap();
+                }
+                assert!(db.media_acl().has_entry(&asset.blob_hash.to_hex()));
+                assert!(db.media_acl().has_entry("media_track:shared-trk"));
+
+                // Step 4: DELETE FROM spans WHERE user_id = 'bob'.
+                db.query("DELETE FROM spans WHERE user_id = 'bob'").unwrap();
+                // Step 5: Close without a flush.
+                (asset.blob_hash, chunk.blob_hash)
+            };
+
+            let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            reopened.vacuum().unwrap();
+            assert!(
+                reopened.media_acl().has_entry(&shared_asset_hash.to_hex()),
+                "{label}: shared-trace image ACL must remain after bob span deletion and crash reopen"
+            );
+            assert!(
+                reopened.media_acl().has_entry("media_track:shared-trk"),
+                "{label}: shared-trace track ACL must remain after bob span deletion and crash reopen"
+            );
+            assert!(reopened.get_media_blob(shared_asset_hash).is_ok());
+            assert!(reopened.get_media_blob(shared_chunk_hash).is_ok());
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 9. Single-server migration with `DELETE USER 'alice'`, alice's span not flushed,
+        //    stop without a flush, reopen: unattributed media row, bytes, and ACL entries stay!
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_media_single_server_migration_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let now = now_unix_nanos();
+            let (unattr_chunk, unattr_asset) = {
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                let (_, uc, ua, _) = seed_store(&db, now);
+                // Alice's span is NOT flushed; run migration DELETE USER 'alice' and stop without flush.
+                db.query_in_session_replicated_apply(
+                    "DELETE USER 'alice'",
+                    None,
+                    "single-server-mig-1",
+                )
+                .unwrap();
+                (uc, ua)
+            };
+            let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            reopened.vacuum().unwrap();
+            assert!(
+                reopened.get_media_track("call-7").is_ok(),
+                "single-server migration reopen: unattributed media track row must remain"
+            );
+            assert!(
+                reopened.get_media_blob(unattr_chunk).is_ok(),
+                "single-server migration reopen: unattributed track chunk bytes must remain"
+            );
+            assert!(
+                reopened.media_acl().has_entry("media_track:call-7"),
+                "single-server migration reopen: media_track:call-7 ACL must remain"
+            );
+            assert!(
+                reopened.get_media_blob(unattr_asset).is_ok(),
+                "single-server migration reopen: unattributed asset bytes must remain"
+            );
+            assert!(
+                reopened.media_acl().has_entry(&unattr_asset.to_hex()),
+                "single-server migration reopen: unattributed asset ACL must remain"
+            );
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 10. Reject trace_linked_media_erase marker on GdprPurgeTrace WAL record on open AND on
+        //     WAL-shipping follower (with both a valid trace ID and empty/unparseable targets).
+        let bad_dir = std::env::temp_dir().join(format!(
+            "tdb_media_marker_bad_trace_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&bad_dir);
+        {
+            let db = TrajectDb::open(DbConfig::new(&bad_dir)).unwrap();
+            let valid_tid_hex = TraceId::new_random().to_hex();
+            for bad_target in [valid_tid_hex.as_str(), "", "not-a-valid-trace-id"] {
+                let bad_payload = encode_gdpr_wal_payload(
+                    now_unix_nanos().max(1),
+                    bad_target,
+                    &[],
+                    &[],
+                    true,
+                )
+                .unwrap();
+                let next_lsn = db.inner.read().unwrap().wal.last_lsn() + 1;
+                let follower_err = db
+                    .apply_replicated_wal_entries(vec![WalEntry {
+                        lsn: next_lsn,
+                        record_type: WalRecordType::GdprPurgeTrace,
+                        payload: bad_payload,
+                    }])
+                    .err();
+                assert!(
+                    matches!(follower_err, Some(DbError::Corruption(ref m)) if m.contains("trace-linked media erase marker is invalid on GdprPurgeTrace")),
+                    "follower must reject trace_linked_media_erase marker on GdprPurgeTrace for target '{bad_target}': {follower_err:?}"
+                );
+            }
+            let bad_payload = encode_gdpr_wal_payload(
+                now_unix_nanos().max(1),
+                &valid_tid_hex,
+                &[],
+                &[],
+                true,
+            )
+            .unwrap();
+            {
+                let mut inner = db.inner.write().unwrap();
+                inner
+                    .wal
+                    .append_records_atomic(
+                        &[(WalRecordType::GdprPurgeTrace, bad_payload.as_slice())],
+                        true,
+                    )
+                    .unwrap();
+            }
+        }
+        let open_err = TrajectDb::open(DbConfig::new(&bad_dir)).err();
+        assert!(
+            matches!(open_err, Some(DbError::Corruption(ref m)) if m.contains("trace-linked media erase marker is invalid on GdprPurgeTrace")),
+            "open must reject trace_linked_media_erase marker on GdprPurgeTrace: {open_err:?}"
+        );
+        let _ = fs::remove_dir_all(&bad_dir);
+
+        // 11. Restoring a backup taken at apply level 2 (and without shard state) using
+        //     `restore_from_backup_with_erasure_ledger` after `DELETE USER 'alice'` at level 3
+        //     must erase unattributed image & track bytes and both ACL entries, and keep them
+        //     erased after reopening the restored folder a second time.
+        for (label, with_shard_state) in [
+            ("restore_l2_backup_after_l3_erasure_shard", true),
+            ("restore_backup_after_erasure_no_shard", false),
+        ] {
+            let base = std::env::temp_dir().join(format!(
+                "tdb_media_{label}_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let live_dir = base.join("live");
+            let backup_dir = base.join("backup");
+            let restore_dir = base.join("restored");
+            let _ = fs::remove_dir_all(&base);
+            let master_cfg = |path: &Path| {
+                let mut cfg = DbConfig::new(path);
+                cfg.key_ring = Some(KeyRing::new(1, [0x39; 32]));
+                cfg
+            };
+            let now = now_unix_nanos();
+
+            let (unattr_chunk, unattr_asset, explicit_chunk) = {
+                let db = TrajectDb::open(master_cfg(&live_dir)).unwrap();
+                if with_shard_state {
+                    db.note_raft_apply_level(0, 2).unwrap();
+                }
+                let (_, uc, ua, ec) = seed_store(&db, now);
+                db.backup_to(&backup_dir).unwrap();
+                if with_shard_state {
+                    db.note_raft_apply_level(0, 3).unwrap();
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 3, || {
+                        let _scope = ApplyLevelScope::enter(3);
+                        db.delete_user_data("alice").unwrap();
+                    });
+                } else {
+                    db.delete_user_data("alice").unwrap();
+                }
+                (uc, ua, ec)
+            };
+
+            let report = TrajectDb::restore_from_backup_with_erasure_ledger(
+                &backup_dir,
+                &live_dir,
+                master_cfg(&restore_dir),
+            )
+            .unwrap();
+            assert!(report.erasure_history_checked);
+            assert_eq!(report.user_erasures_reapplied, 1);
+
+            for open_round in 1..=2 {
+                let restored = TrajectDb::open(master_cfg(&restore_dir)).unwrap();
+                assert!(
+                    restored.get_media_blob(unattr_chunk).is_err(),
+                    "{label} open#{open_round}: unattributed track chunk bytes must be erased after ledger restore"
+                );
+                assert!(
+                    restored.get_media_blob(unattr_asset).is_err(),
+                    "{label} open#{open_round}: unattributed asset bytes must be erased after ledger restore"
+                );
+                assert!(
+                    restored.get_media_blob(explicit_chunk).is_err(),
+                    "{label} open#{open_round}: explicit track chunk bytes must be erased after ledger restore"
+                );
+                assert!(
+                    !restored.media_acl().has_entry("media_track:call-7"),
+                    "{label} open#{open_round}: unattributed track ACL must be revoked after ledger restore"
+                );
+                assert!(
+                    !restored.media_acl().has_entry(&unattr_asset.to_hex()),
+                    "{label} open#{open_round}: unattributed asset ACL must be revoked after ledger restore"
+                );
+                assert!(
+                    !restored.media_acl().has_entry("media_track:explicit-alice"),
+                    "{label} open#{open_round}: explicit track ACL must be revoked after ledger restore"
+                );
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn foreign_main_branch_overlay_erase_requires_audit_intent() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_foreign_branch_audit_intent_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let tid = TraceId::new_random();
+        db.query("CREATE BRANCH alt").unwrap();
+        db.query(&format!(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id) VALUES ('{}', '{}', 'br', 'bob')",
+            tid.to_hex(),
+            SpanId::new_random().to_hex(),
+        ))
+        .unwrap();
+
+        let count_intents = || -> usize {
+            db.audit_logger()
+                .query_logs(1000, Some("mutation.intent"))
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.resource == "trace.purge")
+                .count()
+        };
+
+        let before = count_intents();
+        let (removed, _) = db
+            .erase_foreign_main_branch_overlays_scoped(&tid, &BranchOverlayEraseScope::All)
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(
+            count_intents(),
+            before + 1,
+            "erase_foreign_main_branch_overlays_scoped must emit mutation.intent trace.purge"
+        );
+
+        // `purge_trace_branch_overlays_only` must emit exactly one intent (no double-logging).
+        let tid2 = TraceId::new_random();
+        db.query(&format!(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id) VALUES ('{}', '{}', 'br2', 'bob')",
+            tid2.to_hex(),
+            SpanId::new_random().to_hex(),
+        ))
+        .unwrap();
+        let before2 = count_intents();
+        let _ = db
+            .purge_trace_branch_overlays_only(&tid2, None, &BranchOverlayEraseScope::All)
+            .unwrap();
+        assert_eq!(
+            count_intents(),
+            before2 + 1,
+            "purge_trace_branch_overlays_only must emit exactly one mutation.intent trace.purge"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn object_store_primary_open_allows_branch_only_trace_purge_in_wal() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+        let base = std::env::temp_dir().join(format!(
+            "tdb_osp_branch_only_purge_wal_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("writer_a");
+        let dir_b = base.join("writer_b");
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+
+        let make_cfg = |dir: &Path| {
+            let mut cfg = DbConfig::new(dir);
+            cfg.cold_store = Some(Arc::clone(&store));
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = "osp-branch-only".into();
+            cfg
+        };
+
+        // Writer A ingests and flushes to establish a mounted remote manifest at LSN >= 1.
+        let tid_br = TraceId::new_random();
+        {
+            let db_a = TrajectDb::open(make_cfg(&dir_a)).unwrap();
+            db_a.ingest_spans(vec![Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "seed".into(),
+                user_id: "alice".into(),
+                start_ns: now_unix_nanos(),
+                end_ns: now_unix_nanos() + 100,
+                ..Span::default()
+            }])
+            .unwrap();
+            db_a.flush().unwrap();
+            // Create a branch and execute a branch-only trace purge (writes a local WAL record
+            // without flushing or updating the remote manifest).
+            db_a.query("CREATE BRANCH alt").unwrap();
+            db_a.query(&format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id) VALUES ('{}', '{}', 'br', 'bob')",
+                tid_br.to_hex(),
+                SpanId::new_random().to_hex(),
+            ))
+            .unwrap();
+            let (removed, _) = db_a
+                .erase_foreign_main_branch_overlays_scoped(&tid_br, &BranchOverlayEraseScope::All)
+                .unwrap();
+            assert_eq!(removed, 1);
+        }
+
+        // Writer B advances the shared remote manifest `flushed_lsn` strictly past Writer A's
+        // local manifest `flushed_lsn` (and past Writer A's local branch-only purge LSN).
+        {
+            let db_b = TrajectDb::open(make_cfg(&dir_b)).unwrap();
+            for i in 0..5u64 {
+                db_b.ingest_spans(vec![Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: format!("b_{i}"),
+                    user_id: "bob".into(),
+                    start_ns: now_unix_nanos() + i,
+                    end_ns: now_unix_nanos() + i + 100,
+                    ..Span::default()
+                }])
+                .unwrap();
+            }
+            db_b.flush().unwrap();
+        }
+
+        // Reopening Writer A mounts Writer B's newer remote manifest (`flushed_lsn > local_manifest_flushed_lsn`)
+        // while Writer A's local WAL holds the branch-only `GdprPurgeTrace` record in that window.
+        // Open MUST succeed instead of rejecting the branch-only purge as an unuploaded span record.
+        let reopened_a = TrajectDb::open(make_cfg(&dir_a))
+            .expect("OSP open must not count branch-only GdprPurgeTrace as needing remote upload coverage");
+        drop(reopened_a);
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -45,6 +45,7 @@
 //! - [`LEVEL_DML_SEARCH_PREDICATE_REFUSAL`]: refusing `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY` predicates directly in `DELETE`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE / UPDATE`.
 //! - [`LEVEL_EXPR_TO_SQL_LIKE_REGEX`]: preserving `LIKE`/`ILIKE`/regex operators in `expr_to_sql` for stored view and column definitions.
 //! - [`LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`]: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}`.
+//! - [`LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE`]: trace-linked media byte and ACL erasure on `DELETE USER`.
 //! - [`LEVEL_ICEBERG_GZIP_METADATA`]: unified Iceberg metadata selection and gzip metadata decoding (below level 3, metadata selection and errors are exactly those of `v1.13.2`).
 //! - [`LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS`]: clamping Iceberg `last-updated-ms` and server-generated `snapshot-log` timestamps monotonically from the replicated Raft entry timestamp (`purge_floor_ns`) rather than replica local clocks.
 //! - [`LEVEL_ICEBERG_STAGED_COMMIT`]: Iceberg REST `commit_table_updates` staged-commit skipping, explicit `parent-snapshot-id` mismatch skipping, and `remove-snapshots` `snapshot-log` trimming when a Multi-Raft log entry carries `X-TrajectDB-Iceberg-Commit-Rules: 3` (or higher).
@@ -840,6 +841,14 @@ pub const LEVEL_VECTOR_WIDTH_MISMATCH_ERROR: u32 = 3;
 /// touching branch overlays so rolling upgrades never diverge.
 pub const LEVEL_GDPR_BRANCH_OVERLAY_ERASURE: u32 = 3;
 
+/// First level at which Multi-Raft apply erases Merkle payload bytes and media ACL entries for
+/// trace-linked media assets and media tracks with an empty `user_id` during `DELETE USER`,
+/// matching direct single-node execution. Below it (including level-2 clusters running `v1.13.2`),
+/// replicated apply matches media bytes and ACL entries strictly by `user_id == id` so
+/// mixed-version rolling upgrades stay deterministic across replicas. Migrations on a single
+/// server keep `v1.13.2` live behaviour (leaving row, bytes, and access entries intact).
+pub const LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE: u32 = 3;
+
 /// First level at which span fallback pre-filtering evaluates row policies before caller `WHERE`
 /// conjuncts (and isolates unread-policy or last-write-wins pre-filter evaluations in a probe
 /// context). Below it (including level 1 and level 2 clusters running `v1.13.2`), replicated apply
@@ -1533,6 +1542,17 @@ pub(crate) fn legacy_vector_width_mismatch_active() -> bool {
 pub(crate) fn legacy_gdpr_branch_overlay_erasure_active() -> bool {
     !apply_semantics_at_least(LEVEL_GDPR_BRANCH_OVERLAY_ERASURE)
         || WORKER_LEGACY_GDPR_BRANCH_OVERLAY_ERASURE.with(Cell::get)
+}
+
+/// Returns `true` when `DELETE USER` must preserve `v1.13.2` media payload and media ACL matching
+/// (`user_id == id` only, without erasing bytes or ACL entries for trace-linked media rows whose
+/// `user_id` is empty). Direct single-node statements and Multi-Raft entries at or above
+/// [`LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE`] pass `planned_media_keys` to erase unattributed
+/// trace-linked media bytes and ACLs; migrations on a single server keep `v1.13.2` live behaviour
+/// because `include_trace_linked` stays off.
+#[inline]
+pub(crate) fn legacy_gdpr_trace_linked_media_byte_erasure_active() -> bool {
+    !apply_semantics_at_least(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE)
 }
 
 /// Returns `true` when existing voice session authorization must check only the first live match
@@ -4093,5 +4113,19 @@ mod tests {
             });
         }
         assert!(helper_checked_standalone_mig.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn gdpr_trace_linked_media_byte_erasure_gate_uses_level_3() {
+        assert_eq!(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE, 3);
+        assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
+        for legacy_lvl in [1u32, LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(legacy_gdpr_trace_linked_media_byte_erasure_active());
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
+            assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
+        }
     }
 }

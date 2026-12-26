@@ -1763,3 +1763,173 @@ fn a_failed_rebuild_removes_runs_left_by_a_killed_one() -> Result<()> {
     let reopened = dir.open()?;
     check_views(&reopened, false)
 }
+
+#[test]
+fn branch_only_erasure_does_not_rebuild_span_views_or_drop_retention_history() -> Result<()> {
+    let tid_alice = "00000000000000000000000000000001";
+    let sid_alice = "0000000000000001";
+    let tid_carol = "00000000000000000000000000000002";
+    let sid_carol_br = "0000000000000002";
+    let sid_carol_main = "0000000000000003";
+
+    for (label, erase_sql) in [
+        ("delete_user", "DELETE USER 'carol'".to_string()),
+        ("purge_trace", format!("PURGE TRACE '{tid_carol}'")),
+    ] {
+        // 1. Branch-only erasure must NOT populate a view created without POPULATE, also across reopen.
+        {
+            let dir = TestDir::new();
+            {
+                let db = dir.open()?;
+                db.query(&format!(
+                    "INSERT INTO spans (trace_id, span_id, name, user_id) VALUES ('{tid_alice}', '{sid_alice}', 'old', 'alice')"
+                ))?;
+                db.query("FLUSH")?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW usage_mv ENGINE = AggregatingMergeTree ORDER BY user_id AS SELECT user_id, count() AS n FROM spans GROUP BY user_id",
+                )?;
+                db.query("CREATE BRANCH alt")?;
+                db.query(&format!(
+                    "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id) VALUES ('{tid_carol}', '{sid_carol_br}', 'draft', 'carol')"
+                ))?;
+                let res = db.query(&erase_sql)?;
+                let purged_col = res
+                    .columns
+                    .iter()
+                    .position(|c| c == "spans_purged")
+                    .expect("spans_purged column");
+                assert_eq!(
+                    res.rows[0][purged_col].as_i64(),
+                    Some(1),
+                    "{label}: spans_purged must report the removed branch row"
+                );
+                assert!(
+                    db.query("SELECT user_id FROM spans BRANCH 'alt' WHERE user_id = 'carol'")?
+                        .rows
+                        .is_empty(),
+                    "{label}: branch row must be gone"
+                );
+                assert!(
+                    !dir.0.join("span_views.pending").exists(),
+                    "{label}: span_views.pending must not exist"
+                );
+                assert!(
+                    db.query("SELECT * FROM usage_mv")?.rows.is_empty(),
+                    "{label}: usage_mv must remain empty after branch-only erasure"
+                );
+            }
+            let reopened = dir.open()?;
+            assert!(
+                reopened.query("SELECT * FROM usage_mv")?.rows.is_empty(),
+                "{label}: usage_mv must remain empty after reopen"
+            );
+        }
+
+        // 2. Branch-only erasure must preserve aggregate history of expired spans, also across reopen.
+        {
+            let dir = TestDir::new();
+            {
+                let db = dir.open()?;
+                seed(&db)?;
+                db.flush()?;
+                db.set_retention_policy(RetentionPolicy {
+                    warm_after_secs: None,
+                    cold_after_secs: None,
+                    tape_after_secs: None,
+                    expire_after_secs: Some(60),
+                    ..RetentionPolicy::default()
+                })?;
+                let ret = db.apply_retention(None, None, Some(1_760_007_240_000_000_000))?;
+                assert_eq!(ret.get("expired").and_then(JsonValue::as_i64), Some(1));
+                assert!(db.query("SELECT user_id FROM spans")?.rows.is_empty());
+                assert_eq!(db.query("SELECT * FROM per_user")?.rows.len(), 2);
+                assert_eq!(
+                    db.query_rollup_view("usage_buckets", "", None, None)?.rows.len(),
+                    2
+                );
+
+                db.query("CREATE BRANCH alt")?;
+                db.query(&format!(
+                    "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id) VALUES ('{tid_carol}', '{sid_carol_br}', 'draft', 'carol')"
+                ))?;
+                let res = db.query(&erase_sql)?;
+                let purged_col = res
+                    .columns
+                    .iter()
+                    .position(|c| c == "spans_purged")
+                    .expect("spans_purged column");
+                assert_eq!(res.rows[0][purged_col].as_i64(), Some(1));
+                assert_eq!(
+                    db.query("SELECT * FROM per_user")?.rows.len(),
+                    2,
+                    "{label}: per_user must keep expired aggregate history"
+                );
+                assert_eq!(
+                    db.query_rollup_view("usage_buckets", "", None, None)?.rows.len(),
+                    2,
+                    "{label}: usage_buckets must keep expired aggregate history"
+                );
+                db.mv_catalog().flush()?;
+            }
+            let reopened = dir.open()?;
+            assert_eq!(
+                reopened.query("SELECT * FROM per_user")?.rows.len(),
+                2,
+                "{label}: per_user must keep 2 rows after reopen"
+            );
+            assert_eq!(
+                reopened
+                    .query_rollup_view("usage_buckets", "", None, None)?
+                    .rows
+                    .len(),
+                2,
+                "{label}: usage_buckets must keep 2 rows after reopen"
+            );
+        }
+
+        // 3. Control: when carol ALSO has a row on main (inserted after view creation),
+        //    erasure reports 2 purged spans and DOES rebuild usage_mv to exactly `alice, 1`.
+        {
+            let dir = TestDir::new();
+            let db = dir.open()?;
+            db.query(&format!(
+                "INSERT INTO spans (trace_id, span_id, name, user_id) VALUES ('{tid_alice}', '{sid_alice}', 'old', 'alice')"
+            ))?;
+            db.query("FLUSH")?;
+            db.query(
+                "CREATE MATERIALIZED VIEW usage_mv ENGINE = AggregatingMergeTree ORDER BY user_id AS SELECT user_id, count() AS n FROM spans GROUP BY user_id",
+            )?;
+            db.query(&format!(
+                "INSERT INTO spans (trace_id, span_id, name, user_id) VALUES ('{tid_carol}', '{sid_carol_main}', 'live_main', 'carol')"
+            ))?;
+            let before_rows = db.query("SELECT user_id, n FROM usage_mv ORDER BY user_id")?.rows;
+            assert_eq!(
+                before_rows,
+                vec![vec![JsonValue::String("carol".into()), JsonValue::Int(1)]],
+                "{label} control: usage_mv must show carol=1 before erasure"
+            );
+            db.query("CREATE BRANCH alt")?;
+            db.query(&format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id) VALUES ('{tid_carol}', '{sid_carol_br}', 'draft', 'carol')"
+            ))?;
+            let res = db.query(&erase_sql)?;
+            let purged_col = res
+                .columns
+                .iter()
+                .position(|c| c == "spans_purged")
+                .expect("spans_purged column");
+            assert_eq!(
+                res.rows[0][purged_col].as_i64(),
+                Some(2),
+                "{label} control: spans_purged must report both main and branch rows"
+            );
+            let after_rows = db.query("SELECT user_id, n FROM usage_mv ORDER BY user_id")?.rows;
+            assert_eq!(
+                after_rows,
+                vec![vec![JsonValue::String("alice".into()), JsonValue::Int(1)]],
+                "{label} control: removing main row must rebuild usage_mv to exactly alice=1"
+            );
+        }
+    }
+    Ok(())
+}

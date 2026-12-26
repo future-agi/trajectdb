@@ -3412,3 +3412,403 @@ fn test_multiraft_row_policy_refusals_record_across_replicas_and_survive_restart
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_branch_only_trace_delete_does_not_rebuild_views_across_snapshot_replica() {
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::model::span::Span;
+
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_shard_with_router("branch_only_delete_no_view_rebuild");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+    let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+    let f1_idx = followers[0];
+    let f2_idx = followers[1];
+
+    // 1. Cut off follower f2. Through Raft log, write a trace on main, then create usage_mv
+    //    (without POPULATE).
+    nodes[f2_idx].set_partitioned(true);
+
+    let tid_main = TraceId::new_random();
+    let seed = router
+        .propose_span_batch_quorum(
+            0,
+            vec![Span {
+                trace_id: tid_main,
+                span_id: SpanId::new_random(),
+                name: "main_seed".into(),
+                user_id: "alice".into(),
+                ..Span::default()
+            }],
+            Duration::from_secs(5),
+        )
+        .expect("propose main span");
+    let wait_two = |target: u64| {
+        let dl = Instant::now() + Duration::from_secs(6);
+        while nodes[leader_idx].shard_status(0).unwrap().last_applied < target
+            || nodes[f1_idx].shard_status(0).unwrap().last_applied < target
+        {
+            assert!(Instant::now() < dl, "leader/f1 lagged behind {target}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_two(seed.index);
+    for &idx in &[leader_idx, f1_idx] {
+        dbs[idx].flush().unwrap();
+    }
+
+    let create_mv = router
+        .propose_ddl_quorum(
+            0,
+            "CREATE MATERIALIZED VIEW usage_mv ENGINE = AggregatingMergeTree ORDER BY user_id AS SELECT user_id, count() AS n FROM spans GROUP BY user_id".to_string(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("propose CREATE MATERIALIZED VIEW usage_mv");
+    wait_two(create_mv.index);
+
+    // 2. On leader and f1, write a second trace ONLY on a branch.
+    let tid_branch_only = TraceId::new_random();
+    for &idx in &[leader_idx, f1_idx] {
+        dbs[idx].query("CREATE BRANCH alt").unwrap();
+        dbs[idx]
+            .query(&format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id) VALUES ('{}', '{}', 'draft', 'carol')",
+                tid_branch_only.to_hex(),
+                SpanId::new_random().to_hex(),
+            ))
+            .unwrap();
+    }
+
+    // 3. Take a snapshot on leader and let f2 install it. View must be empty on all three.
+    let snap_idx = nodes[leader_idx]
+        .force_compact_snapshot(0)
+        .expect("compact snapshot");
+    assert!(snap_idx >= create_mv.index);
+    nodes[f2_idx].set_partitioned(false);
+    let snap_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = nodes[f2_idx].shard_status(0).unwrap();
+        if st.last_applied >= create_mv.index && st.snapshot_index >= snap_idx {
+            break;
+        }
+        assert!(Instant::now() < snap_dl, "f2 did not install snapshot: {st:?}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            db.query("SELECT * FROM usage_mv").unwrap().rows.is_empty(),
+            "replica {i}: usage_mv must be empty before erasure"
+        );
+    }
+
+    // 4. As the first erasure, send DELETE /api/v1/traces/{tid_branch_only}.
+    //    The branch row is gone on leader/f1 and usage_mv stays empty on all three replicas.
+    let del = router
+        .propose_local_http_write_quorum(
+            0,
+            "DELETE".into(),
+            format!("/api/v1/traces/{}", tid_branch_only.to_hex()),
+            String::new(),
+            b"",
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("propose DELETE on branch-only trace");
+    assert_eq!(del.http_status, Some(200));
+    wait_all_replicas_applied(&nodes, del.index, Duration::from_secs(8));
+
+    for &idx in &[leader_idx, f1_idx] {
+        assert!(
+            dbs[idx]
+                .query("SELECT user_id FROM spans BRANCH 'alt' WHERE user_id = 'carol'")
+                .unwrap()
+                .rows
+                .is_empty(),
+            "replica {idx}: branch row must be erased"
+        );
+    }
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            db.query("SELECT * FROM usage_mv").unwrap().rows.is_empty(),
+            "replica {i}: branch-only DELETE must not rebuild usage_mv over main"
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_delete_user_unattributed_media_bytes_level2_vs_level3() {
+    use std::collections::HashSet;
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::model::ids::{Hash256, SpanId, TraceId};
+    use trajectdb::model::span::Span;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let run_cluster_at_level = |target_level: u32| {
+        let dir = make_temp_dir(&format!("delete_user_media_lvl{target_level}"));
+        let mut nodes = Vec::new();
+        for node_id in 1..=3u64 {
+            let mut cfg = MultiRaftNodeConfig::new(
+                node_id,
+                "127.0.0.1:0",
+                dir.join(format!("node_{node_id}")),
+            );
+            cfg.heartbeat_ms = 35;
+            cfg.election_timeout_ms = 260;
+            nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+        }
+        let mut dbs = Vec::new();
+        for node in &nodes {
+            let peers = peer_map_for(&nodes, node.node_id());
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(
+                    dir.join(format!("db_n{}_s0", node.node_id())),
+                ))
+                .expect("open db"),
+            );
+            let mut scfg = ShardRaftConfig::new(
+                0,
+                node.node_id(),
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("node_{}/shard_0", node.node_id())),
+                db.clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 260;
+            scfg.apply_level_max_override = Some(target_level);
+            node.add_shard_with_config(scfg).expect("add shard 0");
+            dbs.push(db);
+        }
+
+        let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+        let tracker = Arc::new(ShardLeaderTracker::new());
+        let endpoints: Vec<ShardReplicaEndpoint> = nodes
+            .iter()
+            .map(|n| ShardReplicaEndpoint {
+                node_id: n.node_id(),
+                shard_id: 0,
+                http_addr: String::new(),
+                raft_addr: n.addr().to_string(),
+            })
+            .collect();
+        tracker.register_shard(0, endpoints);
+        let transport = Arc::new(MultiRaftTransport::new(None, "localhost"));
+        let router = ShardLeaderRouter::new(tracker, transport);
+        let _ = router.discover_leader(0);
+
+        let settle_dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            let statuses: Vec<ShardGroupStatus> = nodes
+                .iter()
+                .map(|n| n.shard_status(0).expect("status"))
+                .collect();
+            let lc = statuses
+                .iter()
+                .find(|s| s.role == RaftRole::Leader)
+                .map(|s| s.commit_index);
+            if let Some(lc) = lc
+                && lc > 0
+                && statuses
+                    .iter()
+                    .all(|s| s.apply_level == target_level && s.last_applied >= lc)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < settle_dl,
+                "shard did not settle at apply level {target_level}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let key_a = "k-mr-media-admin-a-01234567";
+        let key_b = "k-mr-media-admin-b-01234567";
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        for db in &dbs {
+            for (role, key, proj) in [
+                ("admin_a", key_a, "tenant_a"),
+                ("admin_b", key_b, "tenant_b"),
+            ] {
+                db.create_role(RoleDef {
+                    role_name: role.into(),
+                    is_superuser: false,
+                    can_write: true,
+                    can_admin: true,
+                    allowed_tables: HashSet::from(["*".into()]),
+                    api_key: Some(key.into()),
+                    created_ns: now_ns,
+                })
+                .unwrap();
+                db.create_policy(RlsPolicy {
+                    policy_name: format!("p_{role}"),
+                    table_name: "spans".into(),
+                    role_name: role.into(),
+                    filter_column: "project_id".into(),
+                    filter_value: proj.into(),
+                    created_ns: now_ns,
+                })
+                .unwrap();
+            }
+        }
+
+        let tid_alice = TraceId::new_random();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("project_id".into(), JsonValue::String("tenant_a".into()));
+        let sp_res = router
+            .propose_span_batch_quorum(
+                0,
+                vec![Span {
+                    trace_id: tid_alice,
+                    span_id: SpanId::new_random(),
+                    name: "alice_call".into(),
+                    user_id: "alice".into(),
+                    attributes: attrs,
+                    ..Span::default()
+                }],
+                Duration::from_secs(5),
+            )
+            .expect("seed alice span");
+        wait_all_replicas_applied(&nodes, sp_res.index, Duration::from_secs(8));
+
+        // Admin A creates unattributed media track `call-7` (no user_id) linked only to alice's trace.
+        let hdr_a = BTreeMap::from([
+            ("authorization".into(), format!("Bearer {key_a}")),
+            ("content-type".into(), "application/json".into()),
+        ]);
+        let track_body = format!(
+            r#"{{"track_id":"call-7","trace_id":"{}","track_name":"mic","modality":"AUDIO","codec":"pcm16","sample_rate_hz":16000,"channels":1}}"#,
+            tid_alice.to_hex()
+        );
+        let trk_res = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/media/tracks".into(),
+                String::new(),
+                track_body.as_bytes(),
+                hdr_a.clone(),
+                Some(key_a.into()),
+                Duration::from_secs(5),
+            )
+            .expect("create track call-7");
+        assert!(
+            matches!(trk_res.http_status, Some(200 | 201)),
+            "level {target_level}: create track failed: {trk_res:?}"
+        );
+        wait_all_replicas_applied(&nodes, trk_res.index, Duration::from_secs(8));
+
+        let chunk_res = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/media/tracks/call-7/chunks".into(),
+                String::new(),
+                br#"{"start_ms":0,"end_ms":100,"data_b64":"Y2x1c3Rlci11bmF0dHJpYnV0ZWQtYXVkaW8tY2h1bms="}"#,
+                hdr_a.clone(),
+                Some(key_a.into()),
+                Duration::from_secs(5),
+            )
+            .expect("append audio chunk");
+        assert!(
+            matches!(chunk_res.http_status, Some(200 | 201)),
+            "level {target_level}: append chunk failed: {chunk_res:?}"
+        );
+        wait_all_replicas_applied(&nodes, chunk_res.index, Duration::from_secs(8));
+        let chunk_bytes = trajectdb::codec::base64::base64_decode(
+            chunk_res.http_body_b64.as_deref().unwrap_or(""),
+        )
+        .unwrap();
+        let chunk_json =
+            trajectdb::codec::json::parse(std::str::from_utf8(&chunk_bytes).unwrap()).unwrap();
+        let chunk_hash_hex = chunk_json
+            .get("blob_hash")
+            .and_then(JsonValue::as_str)
+            .expect("blob_hash in chunk reply")
+            .to_string();
+        let chunk_hash = Hash256::from_hex(&chunk_hash_hex).unwrap();
+
+        // Run DELETE USER 'alice' as superuser (no auth header) through Raft at `target_level`.
+        let del_res = router
+            .propose_ddl_quorum(0, "DELETE USER 'alice'".to_string(), None, Duration::from_secs(5))
+            .expect("propose DELETE USER alice");
+        wait_all_replicas_applied(&nodes, del_res.index, Duration::from_secs(8));
+
+        let expect_erased = target_level >= 3;
+        for (i, db) in dbs.iter().enumerate() {
+            db.vacuum().unwrap();
+            assert_eq!(
+                db.get_media_blob(chunk_hash).is_err(),
+                expect_erased,
+                "level {target_level} replica {i}: unattributed chunk bytes erasure mismatch"
+            );
+            assert_eq!(
+                db.media_acl().has_entry("media_track:call-7"),
+                !expect_erased,
+                "level {target_level} replica {i}: media_track:call-7 ACL state mismatch"
+            );
+        }
+
+        // Another customer (Admin B) attempts to store a track with the same ID `call-7`.
+        let tid_b = TraceId::new_random();
+        let hdr_b = BTreeMap::from([
+            ("authorization".into(), format!("Bearer {key_b}")),
+            ("content-type".into(), "application/json".into()),
+        ]);
+        let track_body_b = format!(
+            r#"{{"track_id":"call-7","trace_id":"{}","track_name":"mic","modality":"AUDIO","codec":"pcm16","sample_rate_hz":16000,"channels":1}}"#,
+            tid_b.to_hex()
+        );
+        let b_res = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/media/tracks".into(),
+                String::new(),
+                track_body_b.as_bytes(),
+                hdr_b,
+                Some(key_b.into()),
+                Duration::from_secs(5),
+            )
+            .expect("propose admin_b track call-7");
+        wait_all_replicas_applied(&nodes, b_res.index, Duration::from_secs(8));
+        if expect_erased {
+            assert!(
+                matches!(b_res.http_status, Some(200 | 201)),
+                "level 3: admin_b must be allowed to create call-7 after level-3 erasure, got {b_res:?}"
+            );
+        } else {
+            assert_eq!(
+                b_res.http_status,
+                Some(403),
+                "level 2: admin_b must receive 403 cross-tenant overwrite rejected matching v1.13.2, got {b_res:?}"
+            );
+            let body_bytes = trajectdb::codec::base64::base64_decode(
+                b_res.http_body_b64.as_deref().unwrap_or(""),
+            )
+            .unwrap_or_default();
+            let body_str = String::from_utf8_lossy(&body_bytes);
+            assert!(
+                body_str.contains("cross-tenant overwrite rejected"),
+                "level 2: expected cross-tenant overwrite rejected message, got: {body_str}"
+            );
+        }
+
+        for n in &nodes {
+            n.stop();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+
+    run_cluster_at_level(2);
+    run_cluster_at_level(3);
+}
