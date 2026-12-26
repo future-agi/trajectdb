@@ -62,6 +62,7 @@
 //! - [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`]: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
 //! - [`LEVEL_ROLLUP_BUDGET_AND_VALIDATION`]: rollup duplicate/empty `GROUP BY` validation and per-tenant view quotas.
 //! - [`LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`]: blocking custom-table extra-column predicate pushdown for `SELECT` projection aliases.
+//! - [`LEVEL_SPAN_MERGE_LONG_VALUES`]: hydrating stored long attribute values during partial span merges before re-ingest.
 //! - [`LEVEL_SPAN_PATH_TOP_N`]: dotted-path span top-N ordering.
 //! - [`LEVEL_SPAN_POLICY_BEFORE_PREFILTER`]: evaluating span row policies before caller `WHERE` pre-filter conjuncts.
 //! - [`LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`]: treating only written SQL ordinals (`Expr::Ordinal`) as 1-based projection positions in `ORDER BY`/`GROUP BY` and clearing derived-table `ORDER BY` column names when substituted with expressions.
@@ -941,6 +942,12 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// a `WHERE` identifier matches an outer `SELECT` projection alias. Below this level (levels 1 and
 /// 2), replicated apply keeps the v1.13.2 predicate pushdown behaviour.
 pub const LEVEL_SELECT_ALIAS_PRED_PUSHDOWN: u32 = 3;
+
+/// First level at which Multi-Raft apply hydrates stored internal CDC blob pointers copied from
+/// earlier span parts during a partial span merge before re-ingesting the merged row. Below this
+/// level (levels 1 and 2), replicated apply preserves the v1.13.2 behaviour so rolling upgrades
+/// apply identically across replicas.
+pub const LEVEL_SPAN_MERGE_LONG_VALUES: u32 = 3;
 
 /// First level at which Multi-Raft apply preserves `LIKE`, `ILIKE`, `NOT LIKE`, `NOT ILIKE`,
 /// `~`, `~*`, `!~`, and `!~*` operators in `expr_to_sql` (used for stored view and column default
