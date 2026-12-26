@@ -7547,6 +7547,16 @@ pub(crate) struct MountedPurgeOutcome {
     pub(crate) old_remotes: Vec<RemoteSegmentHandle>,
 }
 
+/// Typed outcome of [`ColumnarStore::purge_mounted_segments_for_retention`].
+pub(crate) enum RetentionPurgeOutcome {
+    /// Segment replacements and any shared-manifest update committed cleanly.
+    Committed(MountedPurgeOutcome),
+    /// A target remote segment was no longer listed on the latest shared manifest; local staging
+    /// files and any replacement objects uploaded by this attempt were cleaned up and nothing was
+    /// committed.
+    ListChanged,
+}
+
 /// Output of [`ColumnarStore::replace_segment`]: the newly committed segment and any
 /// `(remote_key, remote_store)` handle read from the replaced segment prior to the swap.
 pub struct ReplacedSegment {
@@ -8922,6 +8932,7 @@ impl ColumnarStore {
                                     &added_cat_inputs,
                                     self.flushed_lsn.max(seg.zonemap.max_lsn),
                                     16,
+                                    false,
                                 ) {
                                     for k in &uploaded_keys {
                                         let _ = store.delete(k);
@@ -11148,14 +11159,20 @@ impl ColumnarStore {
         before_commit: impl FnOnce(&mut S) -> Result<()>,
         remote_committed: &mut bool,
     ) -> Result<(usize, usize)> {
-        let outcome = self.purge_mounted_segments_inner(
+        match self.purge_mounted_segments_inner(
             state,
             prepare,
             before_commit,
             remote_committed,
             false,
-        )?;
-        Ok((outcome.rewritten, outcome.removed_rows))
+        )? {
+            RetentionPurgeOutcome::Committed(outcome) => {
+                Ok((outcome.rewritten, outcome.removed_rows))
+            }
+            RetentionPurgeOutcome::ListChanged => Err(DbError::Storage(
+                "unexpected manifest list change during non-retention purge".into(),
+            )),
+        }
     }
 
     /// Retention variant of [`Self::purge_mounted_segments_with_progress`]: also processes
@@ -11168,7 +11185,7 @@ impl ColumnarStore {
         prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
         before_commit: impl FnOnce(&mut S) -> Result<()>,
         remote_committed: &mut bool,
-    ) -> Result<MountedPurgeOutcome> {
+    ) -> Result<RetentionPurgeOutcome> {
         self.purge_mounted_segments_inner(
             state,
             prepare,
@@ -11185,7 +11202,7 @@ impl ColumnarStore {
         before_commit: impl FnOnce(&mut S) -> Result<()>,
         remote_committed: &mut bool,
         for_retention: bool,
-    ) -> Result<MountedPurgeOutcome> {
+    ) -> Result<RetentionPurgeOutcome> {
         let mut replacements: HashMap<usize, Option<Arc<ColumnarSegment>>> = HashMap::new();
         let mut created_paths: Vec<PathBuf> = Vec::new();
         let mut old_remote_records: Vec<(usize, String, Arc<dyn ObjectStore>)> = Vec::new();
@@ -11274,7 +11291,12 @@ impl ColumnarStore {
                         .push((idx, rkey, store));
                 }
 
-                let remote_sync_res: Result<()> = (|| {
+                enum RemoteSyncOutcome {
+                    Proceed,
+                    ListChanged,
+                }
+                let require_listed = for_retention && self.remote_manifest_prefix.is_some();
+                let remote_sync_res: Result<RemoteSyncOutcome> = (|| {
                     for (prefix, records) in by_prefix {
                         if prefix.is_empty() {
                             if self.remote_manifest_prefix.is_some() {
@@ -11309,14 +11331,23 @@ impl ColumnarStore {
                             .into_iter()
                             .map(|s| s.object_key)
                             .collect();
-                        let references_any = records
-                            .iter()
-                            .any(|(_, rkey, _)| active_remote_keys.contains(rkey));
-                        if !references_any && self.remote_manifest_prefix.is_none() {
-                            for (_, rkey, s) in records {
-                                old_remote_to_delete.push((rkey, s));
+                        if require_listed {
+                            if !records
+                                .iter()
+                                .all(|(_, rkey, _)| active_remote_keys.contains(rkey))
+                            {
+                                return Ok(RemoteSyncOutcome::ListChanged);
                             }
-                            continue;
+                        } else {
+                            let references_any = records
+                                .iter()
+                                .any(|(_, rkey, _)| active_remote_keys.contains(rkey));
+                            if !references_any && self.remote_manifest_prefix.is_none() {
+                                for (_, rkey, s) in records {
+                                    old_remote_to_delete.push((rkey, s));
+                                }
+                                continue;
+                            }
                         }
 
                         let mut remove_keys: Vec<String> = Vec::with_capacity(records.len());
@@ -11382,14 +11413,24 @@ impl ColumnarStore {
                         crate::fault_hooks::crash_point(
                             "purge_mounted_before_remote_manifest_commit",
                         );
-                        catalog.replace_segments_cas_with_catalog_v3(
+                        let cas_outcome = catalog.replace_segments_cas_with_catalog_v3(
                             self.remote_manifest_writer_id.as_deref(),
                             &remove_keys,
                             &added_entries,
                             &added_cat_inputs,
                             self.flushed_lsn,
                             16,
+                            require_listed,
                         )?;
+                        if matches!(
+                            cas_outcome,
+                            crate::storage::compactor::ReplaceSegmentsCasOutcome::ListChanged
+                        ) {
+                            for k in uploaded_keys_for_cleanup {
+                                let _ = store.delete(&k);
+                            }
+                            return Ok(RemoteSyncOutcome::ListChanged);
+                        }
                         // The purged remote rows are gone from the active manifest now, even if
                         // a later prefix or the local MANIFEST commit fails.
                         *remote_committed = true;
@@ -11423,15 +11464,25 @@ impl ColumnarStore {
                             old_remote_to_delete.push((rkey, s));
                         }
                     }
-                    Ok(())
+                    Ok(RemoteSyncOutcome::Proceed)
                 })();
 
-                if let Err(e) = remote_sync_res {
-                    for p in created_paths {
-                        let _ = fs::remove_file(&p);
-                        let _ = fs::remove_file(tidx_path_for_segment(&p));
+                match remote_sync_res {
+                    Ok(RemoteSyncOutcome::Proceed) => {}
+                    Ok(RemoteSyncOutcome::ListChanged) => {
+                        for p in created_paths {
+                            let _ = fs::remove_file(&p);
+                            let _ = fs::remove_file(tidx_path_for_segment(&p));
+                        }
+                        return Ok(RetentionPurgeOutcome::ListChanged);
                     }
-                    return Err(e);
+                    Err(e) => {
+                        for p in created_paths {
+                            let _ = fs::remove_file(&p);
+                            let _ = fs::remove_file(tidx_path_for_segment(&p));
+                        }
+                        return Err(e);
+                    }
                 }
             }
 
@@ -11557,19 +11608,19 @@ impl ColumnarStore {
             } else if self.key_ring.is_some() {
                 let _ = fs::remove_file(self.dir.join("catalog.zidx"));
             }
-            return Ok(MountedPurgeOutcome {
+            return Ok(RetentionPurgeOutcome::Committed(MountedPurgeOutcome {
                 rewritten,
                 removed_rows,
                 pairs,
                 old_remotes: returned_old_remotes,
-            });
+            }));
         }
-        Ok(MountedPurgeOutcome {
+        Ok(RetentionPurgeOutcome::Committed(MountedPurgeOutcome {
             rewritten,
             removed_rows,
             pairs: Vec::new(),
             old_remotes: Vec::new(),
-        })
+        }))
     }
 
     /// Remove an offloaded/expired segment from the active manifest and delete its local hot copy
