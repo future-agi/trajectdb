@@ -818,7 +818,11 @@ fn coord_group_keys_column_name_reuse_trace_id_and_deep_alias_chain_match_single
         let fast_tid = next_trace();
         for (i, dur_ms) in [201u64, 202, 203].iter().enumerate() {
             let start_ns = base_ts + u64::from(target_shard) * hour_ns + (i as u64) * 10 * sec_ns;
-            let sp = seed_span(&fast_tid, span_num, "m1", start_ns, *dur_ms);
+            let mut sp = seed_span(&fast_tid, span_num, if i == 2 { "m1b" } else { "m1" }, start_ns, *dur_ms);
+            // Bucket total_tokens % 10 == 3 (sum across spans in bucket has sum % 10 != 3).
+            sp.input_tokens = 10 + u64::from(target_shard) * 10;
+            sp.output_tokens = 3;
+            sp.cost_usd = 0.0125 * (i as f64 + 1.0) + f64::from(target_shard) * 0.005;
             shard_dbs[target_shard as usize]
                 .ingest_spans(vec![sp.clone()])
                 .unwrap();
@@ -830,7 +834,11 @@ fn coord_group_keys_column_name_reuse_trace_id_and_deep_alias_chain_match_single
         for (i, dur_ms) in [1501u64, 1502].iter().enumerate() {
             let start_ns =
                 base_ts + u64::from(target_shard) * hour_ns + (100 + (i as u64) * 35) * sec_ns;
-            let sp = seed_span(&slow_tid, span_num, "m2", start_ns, *dur_ms);
+            let mut sp = seed_span(&slow_tid, span_num, "m2", start_ns, *dur_ms);
+            // Bucket total_tokens % 10 == 7 (sum across 6 spans = 6*27 = 162 -> 162 % 10 == 2 != 7).
+            sp.input_tokens = 20 + u64::from(target_shard) * 10;
+            sp.output_tokens = 7;
+            sp.cost_usd = 0.04 * (i as f64 + 1.0) + f64::from(target_shard) * 0.01;
             shard_dbs[target_shard as usize]
                 .ingest_spans(vec![sp.clone()])
                 .unwrap();
@@ -902,20 +910,144 @@ fn coord_group_keys_column_name_reuse_trace_id_and_deep_alias_chain_match_single
     );
     assert_eq!(r_tid_nolim, r_tid_lim);
 
-    // 5. 25-step transitive aggregate-alias chain (must NOT hit depth limit or return NULL):
+    // 5. Direct GROUP BY trace_id with avg/uniq/p95 and alias arithmetic, with & without LIMIT:
+    let r_tid_avg = assert_matches_gt(
+        "SELECT trace_id, avg(latency_ms) AS a, a / 1000 AS secs          FROM spans GROUP BY trace_id ORDER BY trace_id",
+    );
+    assert_eq!(r_tid_avg.len(), 6);
+    assert!(
+        r_tid_avg.iter().all(|r| r[2].as_f64().is_some_and(|v| v > 0.0)),
+        "a / 1000 must be non-NULL positive seconds for every trace: {r_tid_avg:?}"
+    );
+
+    let r_tid_stats_nolim = assert_matches_gt(
+        "SELECT trace_id, avg(latency_ms) AS a, uniq(model) AS u, p95(latency_ms) AS p          FROM spans GROUP BY trace_id ORDER BY p DESC, trace_id ASC",
+    );
+    assert_eq!(r_tid_stats_nolim.len(), 6);
+    let r_tid_stats_lim = assert_matches_gt(
+        "SELECT trace_id, avg(latency_ms) AS a, uniq(model) AS u, p95(latency_ms) AS p          FROM spans GROUP BY trace_id ORDER BY p DESC, trace_id ASC LIMIT 4",
+    );
+    assert_eq!(r_tid_stats_lim.len(), 4);
+    assert_eq!(r_tid_stats_lim.as_slice(), &r_tid_stats_nolim[..4]);
+
+    // 6. Aliased `model AS trace_id` must NOT use the trace_id direct path; shards must merge:
+    let r_model_as_tid = assert_matches_gt(
+        "SELECT model AS trace_id, count(*) AS cnt FROM spans GROUP BY trace_id ORDER BY trace_id",
+    );
+    assert_eq!(
+        r_model_as_tid.len(),
+        3,
+        "model AS trace_id must merge across all 3 shards into 3 models: {r_model_as_tid:?}"
+    );
+
+    // 7. GROUP BY key subexpressions win over later aggregate aliases of the same column name:
+    let r_tok_key = assert_matches_gt(
+        "SELECT total_tokens % 10 AS d, sum(total_tokens) AS total_tokens,          toString(total_tokens % 10) AS ds FROM spans GROUP BY d ORDER BY d",
+    );
+    assert_eq!(r_tok_key.len(), 2);
+    assert_eq!(r_tok_key[0][0], JsonValue::Int(3));
+    assert_eq!(r_tok_key[0][2], JsonValue::String("3".into()));
+    assert_eq!(r_tok_key[1][0], JsonValue::Int(7));
+    assert_eq!(r_tok_key[1][2], JsonValue::String("7".into()));
+
+    let r_fmt_hour = assert_matches_gt(
+        "SELECT toStartOfHour(start_ns) AS hour, min(start_ns) AS start_ns,          formatDateTime(toStartOfHour(start_ns), '%H:00') AS h          FROM spans GROUP BY hour ORDER BY hour",
+    );
+    assert_eq!(r_fmt_hour.len(), 3);
+
+    // 8. Total standing BEFORE a GROUP BY key with the same column name (with Dremel avg):
+    let r_agg_before_key = assert_matches_gt(
+        "SELECT min(start_ns) AS start_ns, toStartOfHour(start_ns) AS hour,          formatDateTime(toStartOfHour(start_ns), '%H:00') AS h, avg(latency_ms) AS avg_lat          FROM spans GROUP BY hour ORDER BY hour",
+    );
+    assert_eq!(r_agg_before_key.len(), 3);
+
+    // 9. Lambda parameter shadowing an earlier aggregate alias (`n -> n * 2` beside `count(*) AS n`):
+    let r_lambda = assert_matches_gt(
+        "SELECT model, count(*) AS n, arrayMap(n -> n * 2, [1, 2]) AS arr          FROM spans GROUP BY model ORDER BY model",
+    );
+    assert_eq!(r_lambda.len(), 3);
+    assert_eq!(
+        r_lambda[0][2],
+        JsonValue::Array(vec![JsonValue::Int(2), JsonValue::Int(4)])
+    );
+
+    // 10. Non-agg redefinition clears an earlier aggregate alias:
+    let r_redef = assert_matches_gt(
+        "SELECT model, count(*) AS x, x * 2 AS d, 1 AS x, d + x AS both          FROM spans GROUP BY model ORDER BY model",
+    );
+    assert_eq!(r_redef.len(), 3);
+
+    // 11. `sum(cost_usd) AS cost_usd, cost_usd * 1000 AS milli` with GROUP BY model, and quoted alias:
+    let r_cost_milli = assert_matches_gt(
+        "SELECT model, sum(cost_usd) AS cost_usd, cost_usd * 1000 AS milli          FROM spans GROUP BY model ORDER BY model",
+    );
+    assert_eq!(r_cost_milli.len(), 3);
+    assert!(
+        r_cost_milli.iter().all(|r| r[2].as_f64().is_some_and(|v| v > 0.0)),
+        "milli must equal sum(cost_usd) * 1000: {r_cost_milli:?}"
+    );
+
+    let q_quoted_alias =
+        r#"SELECT model, sum(cost_usd) AS "total cost", avg(latency_ms) AS avg_lat FROM spans GROUP BY model ORDER BY model"#;
+    let gt_quoted = gt_db.query(q_quoted_alias).unwrap();
+    let (st_q, body_q) = post_sql_json(&coord_addr, q_quoted_alias);
+    assert_eq!(st_q, 200, "quoted alias HTTP {st_q}: {body_q}");
+    let (cols_q, rows_q) = parse_cols_and_rows(&body_q);
+    assert_eq!(cols_q, gt_quoted.columns);
+    assert_eq!(cols_q[1], "total cost");
+    assert_eq!(rows_q, gt_quoted.rows);
+
+    assert_matches_gt(
+        r#"SELECT model, sum(cost_usd) AS "total cost", "total cost" * 1000 AS milli FROM spans GROUP BY model ORDER BY model"#,
+    );
+
+    // 12. 25-step transitive aggregate-alias chains with HAVING (both `+ 1` and `round(a * 1.01 + 1, 4)`):
     let mut chain_items = vec!["count(*) AS a0".to_string()];
     for i in 1..=25 {
         chain_items.push(format!("a{} + 1 AS a{i}", i - 1));
     }
-    let q_deep = format!("SELECT {} FROM spans", chain_items.join(", "));
+    let q_deep = format!("SELECT {} FROM spans HAVING a25 > 0", chain_items.join(", "));
     let r_deep = assert_matches_gt(&q_deep);
     assert_eq!(r_deep.len(), 1);
     assert_eq!(r_deep[0][0], JsonValue::Int(15));
     assert_eq!(
         r_deep[0][25],
         JsonValue::Int(40),
-        "25-step alias chain must evaluate to 15 + 25 = 40 without hitting depth limit"
+        "25-step alias chain with HAVING must evaluate to 15 + 25 = 40"
     );
+
+    let q_deep_empty = format!(
+        "SELECT {} FROM spans HAVING a25 > 1000",
+        chain_items.join(", ")
+    );
+    let r_deep_empty = assert_matches_gt(&q_deep_empty);
+    assert!(r_deep_empty.is_empty());
+
+    let mut round_items = vec!["model".to_string(), "count(*) AS a0".to_string()];
+    for i in 1..=25 {
+        round_items.push(format!("round(a{} * 1.01 + 1, 4) AS a{i}", i - 1));
+    }
+    let q_round_having = format!(
+        "SELECT {} FROM spans GROUP BY model HAVING a25 > 0 ORDER BY model",
+        round_items.join(", ")
+    );
+    let r_round_having = assert_matches_gt(&q_round_having);
+    assert_eq!(
+        r_round_having.len(),
+        3,
+        "25-step round() chain with HAVING must return all 3 models"
+    );
+
+    let mut round_ungrouped = vec!["count(*) AS a0".to_string()];
+    for i in 1..=25 {
+        round_ungrouped.push(format!("round(a{} * 1.01 + 1, 4) AS a{i}", i - 1));
+    }
+    let q_round_ungrouped = format!(
+        "SELECT {} FROM spans HAVING a25 > 0",
+        round_ungrouped.join(", ")
+    );
+    let r_round_ungrouped = assert_matches_gt(&q_round_ungrouped);
+    assert_eq!(r_round_ungrouped.len(), 1);
 
     coord.stop();
     for srv in shard_srvs {

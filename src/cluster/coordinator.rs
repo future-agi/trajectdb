@@ -17703,6 +17703,27 @@ fn execute_scatter_gather_sql(
 /// using one shared coordinator `now_ns` timestamp. Returns `None` when the statement is not a
 /// `SELECT` or set operation, targets single-shard metadata or a pinned `trace_id`, contains no
 /// foldable clock call, or when the folded text fails to parse back to a `SELECT` or set operation.
+/// Fast ASCII pre-scan for `now` (covers `now`/`now64`), `today`, or `yesterday` before parsing.
+fn sql_may_contain_clock_call(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let n = bytes.len();
+    for i in 0..n {
+        if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            continue;
+        }
+        let matched = match bytes[i].to_ascii_lowercase() {
+            b'n' => i + 3 <= n && bytes[i..i + 3].eq_ignore_ascii_case(b"now"),
+            b't' => i + 5 <= n && bytes[i..i + 5].eq_ignore_ascii_case(b"today"),
+            b'y' => i + 9 <= n && bytes[i..i + 9].eq_ignore_ascii_case(b"yesterday"),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
 fn fold_statement_clock(
     sql: &str,
     dialect: crate::query::lexer::SqlDialect,
@@ -17710,6 +17731,10 @@ fn fold_statement_clock(
 ) -> Option<String> {
     use crate::query::ast::Statement;
     const DAY_NS: i64 = 86_400_000_000_000;
+
+    if !sql_may_contain_clock_call(sql) {
+        return None;
+    }
 
     let orig_stmt = crate::query::parser::parse_query_with_dialect(sql, dialect).ok()?;
     if !matches!(orig_stmt, Statement::Select(_) | Statement::SetOp { .. }) {
@@ -18708,7 +18733,8 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             None
         } else {
             let gb_flags = simple_gb_info.as_ref().map(|(flags, _)| flags.as_slice());
-            let (agg_dep_projs, _) = projection_agg_dependencies(sel);
+            let agg_analysis = projection_agg_dependencies(sel);
+            let agg_dep_projs = agg_analysis.is_agg_dep;
             let mut all_simple_or_non_agg = true;
             let mut has_real_agg = false;
             let col_kinds: Vec<DremelAggKind> = sel
@@ -28191,26 +28217,29 @@ fn having_expr_supported_strict(e: &crate::query::ast::Expr, allow_mv_state: boo
 /// Returns true if `e` contains ANY aggregate or `*State` function known to the SQL engine.
 /// Consulting `executor::is_known_agg_function` + `executor::is_mv_state_function` guarantees
 /// fail-closed behavior: no aggregate can silently fall through to raw per-shard concatenation.
+fn is_any_agg_fn_name(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    crate::query::executor::is_known_agg_function(up.as_str())
+        || crate::query::executor::is_mv_state_function(up.as_str())
+        || crate::query::executor::is_internal_dremel_agg_function(up.as_str())
+        || is_dremel_leaf_agg_name(up.as_str())
+        || matches!(
+            up.as_str(),
+            "HLL_SKETCH"
+                | "DDSKETCH"
+                | "PERCENTILE"
+                | "TOPK_COUNTS"
+                | "EXACT_DISTINCT_SET"
+                | "WEIGHTED_PAIRS"
+        )
+}
+
 fn expr_contains_any_agg(e: &crate::query::ast::Expr) -> bool {
     use crate::query::ast::Expr;
     match e {
         Expr::CountDistinct(_) | Expr::Window { .. } => true,
         Expr::Function { name, args } => {
-            let up = name.to_ascii_uppercase();
-            crate::query::executor::is_known_agg_function(up.as_str())
-                || crate::query::executor::is_mv_state_function(up.as_str())
-                || crate::query::executor::is_internal_dremel_agg_function(up.as_str())
-                || is_dremel_leaf_agg_name(up.as_str())
-                || matches!(
-                    up.as_str(),
-                    "HLL_SKETCH"
-                        | "DDSKETCH"
-                        | "PERCENTILE"
-                        | "TOPK_COUNTS"
-                        | "EXACT_DISTINCT_SET"
-                        | "WEIGHTED_PAIRS"
-                )
-                || args.iter().any(expr_contains_any_agg)
+            is_any_agg_fn_name(name.as_str()) || args.iter().any(expr_contains_any_agg)
         }
         Expr::Binary { left, right, .. } => {
             expr_contains_any_agg(left) || expr_contains_any_agg(right)
@@ -28561,28 +28590,128 @@ fn is_trace_colocated_join(sel: &crate::query::ast::SelectStmt) -> bool {
         })
 }
 
-/// Returns `true` when a `GROUP BY trace_id ... LIMIT K` query on a trace-partitioned table has
-/// strictly disjoint groups across shards and can safely push `LIMIT (offset + limit)` to shards!
+/// Resolve `GROUP BY` ordinals and SELECT aliases the same way single-node execution does.
+fn resolve_group_by_exprs_for_coord(
+    sel: &crate::query::ast::SelectStmt,
+) -> Vec<crate::query::ast::Expr> {
+    use crate::query::ast::{Expr, SelectItem};
+    let raw_exprs: Vec<Expr> = if !sel.group_by_exprs.is_empty() {
+        sel.group_by_exprs.clone()
+    } else {
+        sel.group_by
+            .iter()
+            .map(|g| {
+                if let Some((col, path)) = g.split_once("->") {
+                    Expr::JsonExtract {
+                        column: col.to_string(),
+                        path: path.trim_matches('\'').trim_matches('"').to_string(),
+                        source_column: Default::default(),
+                    }
+                } else {
+                    Expr::Column(g.clone())
+                }
+            })
+            .collect()
+    };
+    raw_exprs
+        .into_iter()
+        .map(|e| match &e {
+            Expr::Ordinal(ord) if *ord >= 1 => {
+                if let Some(SelectItem::Expr { expr, .. }) = sel.projections.get(*ord - 1) {
+                    return expr.clone();
+                }
+                e
+            }
+            Expr::Column(name) => {
+                for p in &sel.projections {
+                    if let SelectItem::Expr {
+                        expr,
+                        alias: Some(al),
+                    } = p
+                        && al.eq_ignore_ascii_case(name)
+                    {
+                        return expr.clone();
+                    }
+                }
+                e
+            }
+            _ => e,
+        })
+        .collect()
+}
+
+/// Returns `true` only when `e` references the real `trace_id` column of the FROM table
+/// (unqualified `trace_id` or `<table_or_alias>.trace_id`), never a different column aliased
+/// `AS trace_id` or a nested attribute path.
+fn expr_is_real_trace_id_col(
+    e: &crate::query::ast::Expr,
+    sel: &crate::query::ast::SelectStmt,
+) -> bool {
+    let crate::query::ast::Expr::Column(c) = e else {
+        return false;
+    };
+    let Some((qual, col)) = c.rsplit_once('.') else {
+        return c.eq_ignore_ascii_case("trace_id");
+    };
+    if !col.eq_ignore_ascii_case("trace_id") {
+        return false;
+    }
+    if sel
+        .from_alias
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case(qual))
+    {
+        return true;
+    }
+    if sel.from_raw_name.as_deref().is_some_and(|raw| {
+        raw.eq_ignore_ascii_case(qual)
+            || crate::query::namespace::split_name(raw, "default")
+                .1
+                .eq_ignore_ascii_case(qual)
+    }) {
+        return true;
+    }
+    matches!(
+        (&sel.from, qual.to_ascii_lowercase().as_str()),
+        (crate::query::ast::TableRef::Spans, "spans")
+            | (crate::query::ast::TableRef::Scores, "scores")
+            | (crate::query::ast::TableRef::Traces, "traces")
+    )
+}
+
+/// Returns `true` when a `GROUP BY trace_id` query (with or without `LIMIT`) on a trace-partitioned
+/// table has strictly disjoint groups across shards and can be forwarded directly to each shard
+/// (pushing `LIMIT (offset + limit)` when a `LIMIT` is present) so the coordinator only sorts and cuts.
 fn is_trace_colocated_group_by_topk(sel: &crate::query::ast::SelectStmt) -> bool {
-    use crate::query::ast::Expr;
-    if sel.limit.is_none()
-        || sel.limit_by.is_some()
+    use crate::query::ast::{Expr, SelectItem};
+    if sel.limit_by.is_some()
         || !sel.joins.is_empty()
         || !sel.ctes.is_empty()
         || sel.distinct
         || sel.with_rollup
+        || select_has_any_subquery(sel)
         || !is_trace_partitioned_table(&sel.from, sel.from_raw_name.as_deref())
     {
         return false;
     }
-    let has_tid_gb = sel.group_by.iter().any(|g| {
-        g.rsplit('.')
-            .next()
-            .unwrap_or(g)
-            .eq_ignore_ascii_case("trace_id")
-    }) || sel.group_by_exprs.iter().any(|e| {
-        matches!(e, Expr::Column(c) if c.rsplit('.').next().unwrap_or(c).eq_ignore_ascii_case("trace_id"))
-    });
+    if sel.where_clause.as_ref().is_some_and(expr_has_unmergeable_agg)
+        || sel.having.as_ref().is_some_and(expr_has_unmergeable_agg)
+        || sel.group_by_exprs.iter().any(expr_has_unmergeable_agg)
+        || sel
+            .order_by
+            .iter()
+            .any(|ob| ob.expr.as_ref().is_some_and(expr_has_unmergeable_agg))
+        || sel.projections.iter().any(|p| match p {
+            SelectItem::Expr { expr, .. } => expr_has_unmergeable_agg(expr),
+            _ => false,
+        })
+    {
+        return false;
+    }
+    let resolved_gbs = resolve_group_by_exprs_for_coord(sel);
+    let has_tid_gb = resolved_gbs
+        .iter()
+        .any(|e| expr_is_real_trace_id_col(e, sel));
     if !has_tid_gb {
         return false;
     }
@@ -28593,10 +28722,35 @@ fn is_trace_colocated_group_by_topk(sel: &crate::query::ast::SelectStmt) -> bool
             .iter()
             .filter_map(projection_output_name)
             .collect();
+        let proj_expr_sqls: Vec<String> = sel
+            .projections
+            .iter()
+            .filter_map(|p| match p {
+                SelectItem::Expr { expr, .. } => {
+                    format_expr_sql(expr).map(|s| s.to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
         for ob in &sel.order_by {
             let ok_ord = matches!(&ob.expr, Some(Expr::Ordinal(ord)) if *ord >= 1 && *ord <= sel.projections.len());
             let ok_name = proj_names.iter().any(|c| c.eq_ignore_ascii_case(&ob.column));
-            if !ok_ord && !ok_name {
+            let ok_bare = sel.projections.iter().any(|p| {
+                matches!(
+                    p,
+                    SelectItem::Expr {
+                        expr: Expr::Column(c),
+                        alias: None,
+                    } if c.rsplit('.').next() == Some(ob.column.as_str())
+                )
+            });
+            let ok_expr = ob
+                .expr
+                .as_ref()
+                .and_then(format_expr_sql)
+                .map(|s| s.to_ascii_lowercase())
+                .is_some_and(|s| proj_expr_sqls.iter().any(|pe| pe == &s));
+            if !ok_ord && !ok_name && !ok_bare && !ok_expr {
                 return false;
             }
         }
@@ -28619,6 +28773,12 @@ fn select_has_unmergeable_cross_shard_ops_ex(
     {
         return true;
     }
+    // Every trace lives completely on one shard, so eligible `GROUP BY trace_id` queries run
+    // directly on shards (no Dremel rewrite); only unmergeable ops (checked inside
+    // `is_trace_colocated_group_by_topk`) and disallowed `*State` calls must be refused.
+    if is_trace_colocated_group_by_topk(sel) {
+        return !allow_mv_state && select_contains_mv_state(sel);
+    }
     if let Some(ref hav) = sel.having
         && !having_expr_supported_strict(hav, allow_mv_state)
     {
@@ -28638,7 +28798,7 @@ fn select_has_unmergeable_cross_shard_ops_ex(
     if sel.having.is_some() && has_star {
         return true;
     }
-    let (agg_dep_projs, prior_agg_aliases) = projection_agg_dependencies(sel);
+    let agg_analysis = projection_agg_dependencies(sel);
     let mut projected_names: Vec<String> = Vec::new();
     let mut projected_expr_sqls: Vec<String> = Vec::new();
     for (idx, p) in sel.projections.iter().enumerate() {
@@ -28652,11 +28812,13 @@ fn select_has_unmergeable_cross_shard_ops_ex(
             if expr_has_unmergeable_agg(expr) {
                 return true;
             }
-            if agg_dep_projs[idx]
+            if agg_analysis.is_agg_dep[idx]
                 && !dremel_expr_supported_with_agg_aliases(
                     expr,
                     allow_mv_state,
-                    &prior_agg_aliases[idx],
+                    &agg_analysis.agg_aliases,
+                    idx,
+                    &agg_analysis.gb_keys,
                 )
             {
                 return true;
@@ -28751,15 +28913,22 @@ fn select_has_unmergeable_cross_shard_ops_ex(
 }
 
 fn dremel_expr_supported_ex(e: &crate::query::ast::Expr, allow_mv_state: bool) -> bool {
-    dremel_expr_supported_with_agg_aliases(e, allow_mv_state, &HashSet::new())
+    let empty_aliases = AggAliasMap::default();
+    let empty_keys = GroupKeyMatcher::default();
+    dremel_expr_supported_with_agg_aliases(e, allow_mv_state, &empty_aliases, 0, &empty_keys)
 }
 
 fn dremel_expr_supported_with_agg_aliases(
     e: &crate::query::ast::Expr,
     allow_mv_state: bool,
-    agg_aliases: &HashSet<String>,
+    agg_aliases: &AggAliasMap,
+    before_idx: usize,
+    gb_keys: &GroupKeyMatcher,
 ) -> bool {
     use crate::query::ast::{BinOp, Expr};
+    if gb_keys.matches(e) {
+        return true;
+    }
     match e {
         Expr::Literal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => true,
         Expr::CountDistinct(inner) => {
@@ -28769,10 +28938,18 @@ fn dremel_expr_supported_with_agg_aliases(
             if is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state) {
                 args.iter()
                     .all(|a| !expr_contains_any_agg(a) && format_expr_sql(a).is_some())
-            } else if expr_contains_any_agg(e) || expr_references_agg_alias(e, agg_aliases) {
+            } else if expr_contains_any_agg(e)
+                || expr_references_agg_alias(e, agg_aliases, before_idx, gb_keys)
+            {
                 is_dremel_post_scalar_fn(name.as_str())
                     && args.iter().all(|a| {
-                        dremel_expr_supported_with_agg_aliases(a, allow_mv_state, agg_aliases)
+                        dremel_expr_supported_with_agg_aliases(
+                            a,
+                            allow_mv_state,
+                            agg_aliases,
+                            before_idx,
+                            gb_keys,
+                        )
                     })
                     && post_scalar_args_supported(name.as_str(), args)
             } else {
@@ -28783,7 +28960,13 @@ fn dremel_expr_supported_with_agg_aliases(
             // A date shift resolves its date and interval operands after the merge.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
                 return shift.operands().into_iter().all(|a| {
-                    dremel_expr_supported_with_agg_aliases(a, allow_mv_state, agg_aliases)
+                    dremel_expr_supported_with_agg_aliases(
+                        a,
+                        allow_mv_state,
+                        agg_aliases,
+                        before_idx,
+                        gb_keys,
+                    )
                 });
             }
             matches!(
@@ -28810,23 +28993,54 @@ fn dremel_expr_supported_with_agg_aliases(
                     | BinOp::IRegex
                     | BinOp::NotRegex
                     | BinOp::NotIRegex
-            ) && dremel_expr_supported_with_agg_aliases(left, allow_mv_state, agg_aliases)
-                && dremel_expr_supported_with_agg_aliases(right, allow_mv_state, agg_aliases)
+            ) && dremel_expr_supported_with_agg_aliases(
+                left,
+                allow_mv_state,
+                agg_aliases,
+                before_idx,
+                gb_keys,
+            ) && dremel_expr_supported_with_agg_aliases(
+                right,
+                allow_mv_state,
+                agg_aliases,
+                before_idx,
+                gb_keys,
+            )
         }
         Expr::UnaryNeg(x)
         | Expr::Not(x)
         | Expr::Cast { expr: x, .. }
         | Expr::IsNull { expr: x, .. }
         | Expr::InList { expr: x, .. }
-        | Expr::NotInList { expr: x, .. } => {
-            dremel_expr_supported_with_agg_aliases(x, allow_mv_state, agg_aliases)
-        }
+        | Expr::NotInList { expr: x, .. } => dremel_expr_supported_with_agg_aliases(
+            x,
+            allow_mv_state,
+            agg_aliases,
+            before_idx,
+            gb_keys,
+        ),
         Expr::Between {
             expr, low, high, ..
         } => {
-            dremel_expr_supported_with_agg_aliases(expr, allow_mv_state, agg_aliases)
-                && dremel_expr_supported_with_agg_aliases(low, allow_mv_state, agg_aliases)
-                && dremel_expr_supported_with_agg_aliases(high, allow_mv_state, agg_aliases)
+            dremel_expr_supported_with_agg_aliases(
+                expr,
+                allow_mv_state,
+                agg_aliases,
+                before_idx,
+                gb_keys,
+            ) && dremel_expr_supported_with_agg_aliases(
+                low,
+                allow_mv_state,
+                agg_aliases,
+                before_idx,
+                gb_keys,
+            ) && dremel_expr_supported_with_agg_aliases(
+                high,
+                allow_mv_state,
+                agg_aliases,
+                before_idx,
+                gb_keys,
+            )
         }
         Expr::Case {
             operand,
@@ -28834,12 +29048,35 @@ fn dremel_expr_supported_with_agg_aliases(
             else_expr,
         } => {
             operand.as_deref().is_none_or(|o| {
-                dremel_expr_supported_with_agg_aliases(o, allow_mv_state, agg_aliases)
+                dremel_expr_supported_with_agg_aliases(
+                    o,
+                    allow_mv_state,
+                    agg_aliases,
+                    before_idx,
+                    gb_keys,
+                )
             }) && branches.iter().all(|(c, v)| {
-                dremel_expr_supported_with_agg_aliases(c, allow_mv_state, agg_aliases)
-                    && dremel_expr_supported_with_agg_aliases(v, allow_mv_state, agg_aliases)
+                dremel_expr_supported_with_agg_aliases(
+                    c,
+                    allow_mv_state,
+                    agg_aliases,
+                    before_idx,
+                    gb_keys,
+                ) && dremel_expr_supported_with_agg_aliases(
+                    v,
+                    allow_mv_state,
+                    agg_aliases,
+                    before_idx,
+                    gb_keys,
+                )
             }) && else_expr.as_deref().is_none_or(|el| {
-                dremel_expr_supported_with_agg_aliases(el, allow_mv_state, agg_aliases)
+                dremel_expr_supported_with_agg_aliases(
+                    el,
+                    allow_mv_state,
+                    agg_aliases,
+                    before_idx,
+                    gb_keys,
+                )
             })
         }
         _ => false,
@@ -31396,7 +31633,6 @@ fn push_or_reuse_map_item(
 fn register_dremel_leaf_agg(
     expr: &crate::query::ast::Expr,
     col_name: String,
-    alias_opt: Option<&str>,
     map_items: &mut Vec<String>,
     map_kinds: &mut Vec<DremelAggKind>,
     map_dedup: &mut HashMap<String, usize>,
@@ -32451,11 +32687,7 @@ fn register_dremel_leaf_agg(
                     "MAXSTATE" | "MAXIFSTATE" | "MAXSTATEIF" => (DremelAggKind::Max, false),
                     _ => (DremelAggKind::MvStateMerge, false),
                 };
-                let sql_item = if let Some(al) = alias_opt {
-                    format!("{expr_sql} AS {al}")
-                } else {
-                    format!("{expr_sql} AS __tdb_st_{seq}")
-                };
+                let sql_item = format!("{expr_sql} AS __tdb_st_{seq}");
                 let map_idx = push_or_reuse_map_item(
                     format!("mvst:{agg_key}"),
                     sql_item,
@@ -33020,11 +33252,7 @@ fn register_dremel_leaf_agg(
                     }
                     _ => format!("leaf:{}", normalize_agg_key(name, args)?),
                 };
-                let sql_item = if let Some(al) = alias_opt {
-                    format!("{expr_sql} AS {al}")
-                } else {
-                    format!("{expr_sql} AS __tdb_agg_{seq}")
-                };
+                let sql_item = format!("{expr_sql} AS __tdb_agg_{seq}");
                 let map_idx = push_or_reuse_map_item(
                     dedup_key,
                     sql_item,
@@ -33085,7 +33313,6 @@ fn collect_dremel_expr_leaves(
                 register_dremel_leaf_agg(
                     e,
                     key,
-                    None,
                     map_items,
                     map_kinds,
                     map_dedup,
@@ -33103,7 +33330,6 @@ fn collect_dremel_expr_leaves(
                 register_dremel_leaf_agg(
                     e,
                     key,
-                    None,
                     map_items,
                     map_kinds,
                     map_dedup,
@@ -33495,108 +33721,134 @@ fn expr_contains_array_join(e: &crate::query::ast::Expr) -> bool {
     }
 }
 
-fn expr_is_trace_id_col(e: &crate::query::ast::Expr) -> bool {
-    matches!(
-        e,
-        crate::query::ast::Expr::Column(c)
-            if c.rsplit('.').next().unwrap_or(c).eq_ignore_ascii_case("trace_id")
-    )
+#[derive(Debug, Default, Clone)]
+struct GroupKeyMatcher {
+    keys: HashSet<String>,
+    has_compound: bool,
 }
 
-/// Returns `true` when `sel` groups by `trace_id` on a trace-partitioned table (or trace-colocated
-/// join) without `WITH ROLLUP`. Every trace lives completely on one shard, so shards can compute
-/// aggregate-alias expressions directly with or without `LIMIT`.
-fn is_trace_colocated_group_by(sel: &crate::query::ast::SelectStmt) -> bool {
-    use crate::query::ast::{Expr, SelectItem};
-    if sel.with_rollup
-        || !is_trace_partitioned_table(&sel.from, sel.from_raw_name.as_deref())
-        || (!sel.joins.is_empty() && !is_trace_colocated_join(sel))
-    {
-        return false;
+impl GroupKeyMatcher {
+    fn from_select(sel: &crate::query::ast::SelectStmt) -> Self {
+        use crate::query::ast::{Expr, SelectItem};
+        let mut out = Self::default();
+        for ge in resolve_group_by_exprs_for_coord(sel) {
+            if expr_contains_any_agg(&ge) {
+                continue;
+            }
+            if let Some(ck) = canonical_expr_key(&ge) {
+                if !matches!(ge, Expr::Column(_)) {
+                    out.has_compound = true;
+                }
+                out.keys.insert(ck);
+            }
+        }
+        for proj in &sel.projections {
+            if let SelectItem::Expr { expr, .. } = proj
+                && !expr_contains_any_agg(expr)
+                && expr_contains_array_join(expr)
+                && let Some(ck) = canonical_expr_key(expr)
+            {
+                out.has_compound = true;
+                out.keys.insert(ck);
+            }
+        }
+        out
     }
-    let raw_gbs: Vec<Expr> = if !sel.group_by_exprs.is_empty() {
-        sel.group_by_exprs.clone()
-    } else {
-        sel.group_by
-            .iter()
-            .map(|g| Expr::Column(g.clone()))
-            .collect()
-    };
-    raw_gbs.iter().any(|ge| {
-        if expr_is_trace_id_col(ge) {
-            return true;
+
+    fn matches(&self, e: &crate::query::ast::Expr) -> bool {
+        if self.keys.is_empty() {
+            return false;
         }
-        match ge {
-            Expr::Ordinal(ord) if *ord >= 1 => matches!(
-                sel.projections.get(*ord - 1),
-                Some(SelectItem::Expr { expr, .. }) if expr_is_trace_id_col(expr)
-            ),
-            Expr::Column(name) => sel.projections.iter().any(|p| {
-                matches!(
-                    p,
-                    SelectItem::Expr {
-                        expr,
-                        alias: Some(al),
-                    } if al.eq_ignore_ascii_case(name) && expr_is_trace_id_col(expr)
-                )
-            }),
-            _ => false,
+        if !self.has_compound && !matches!(e, crate::query::ast::Expr::Column(_)) {
+            return false;
         }
-    })
+        canonical_expr_key(e).is_some_and(|ck| self.keys.contains(&ck))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum AggAliasEntry {
+    /// Alias defined once as aggregate-dependent at this projection index.
+    Once(usize),
+    /// Alias defined or cleared multiple times: sorted `(proj_idx, is_agg_dep)` history.
+    History(Vec<(usize, bool)>),
+}
+
+/// Compact O(N) map from exact-spelled SELECT alias name to its aggregate-dependency definitions.
+#[derive(Debug, Default, Clone)]
+struct AggAliasMap {
+    defs: HashMap<String, AggAliasEntry>,
+}
+
+impl AggAliasMap {
+    fn record(&mut self, name: String, proj_idx: usize, is_agg_dep: bool) {
+        match self.defs.get_mut(&name) {
+            None => {
+                if is_agg_dep {
+                    self.defs.insert(name, AggAliasEntry::Once(proj_idx));
+                }
+            }
+            Some(entry) => match entry {
+                AggAliasEntry::Once(prev) => {
+                    let prev_idx = *prev;
+                    *entry = AggAliasEntry::History(vec![(prev_idx, true), (proj_idx, is_agg_dep)]);
+                }
+                AggAliasEntry::History(hist) => {
+                    hist.push((proj_idx, is_agg_dep));
+                }
+            },
+        }
+    }
+
+    fn is_agg_before(&self, name: &str, before_idx: usize) -> bool {
+        match self.defs.get(name) {
+            None => false,
+            Some(AggAliasEntry::Once(def_idx)) => *def_idx < before_idx,
+            Some(AggAliasEntry::History(hist)) => {
+                let pos = hist.partition_point(|&(idx, _)| idx < before_idx);
+                pos > 0 && hist[pos - 1].1
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.defs.is_empty()
+    }
+}
+
+struct ProjectionAggAnalysis {
+    is_agg_dep: Vec<bool>,
+    agg_aliases: AggAliasMap,
+    gb_keys: GroupKeyMatcher,
 }
 
 /// Compute which SELECT projections depend on an aggregate — either directly
 /// (`expr_contains_any_agg`) or transitively through aggregate-dependent aliases appearing earlier
-/// in the SELECT list — along with the per-projection set of earlier aggregate-dependent aliases.
-///
-/// Rules (matching single-node left-to-right evaluation):
-/// 1. `GROUP BY` keys (decided using `expr_contains_any_agg` alone) are never marked alias-dependent.
-/// 2. Only aliases defined earlier in the SELECT list count (single left-to-right pass).
-/// 3. For `GROUP BY trace_id` on a trace-partitioned table or trace-colocated join, no alias
-///    marking is applied because every trace is complete on one shard.
-fn projection_agg_dependencies(
-    sel: &crate::query::ast::SelectStmt,
-) -> (Vec<bool>, Vec<HashSet<String>>) {
+/// in the SELECT list — using a single O(N) exact-spelling alias map and GROUP BY key matching.
+fn projection_agg_dependencies(sel: &crate::query::ast::SelectStmt) -> ProjectionAggAnalysis {
     use crate::query::ast::SelectItem;
     let n = sel.projections.len();
     let mut is_agg_dep = vec![false; n];
-    let mut prior_agg_aliases: Vec<HashSet<String>> = vec![HashSet::new(); n];
+    let gb_keys = GroupKeyMatcher::from_select(sel);
+    let mut agg_aliases = AggAliasMap::default();
 
-    // Rule 3: trace-colocated GROUP BY trace_id — mark only direct aggregates.
-    if is_trace_colocated_group_by(sel) {
-        for (idx, proj) in sel.projections.iter().enumerate() {
-            if let SelectItem::Expr { expr, .. } = proj
-                && expr_contains_any_agg(expr)
-            {
-                is_agg_dep[idx] = true;
-            }
-        }
-        return (is_agg_dep, prior_agg_aliases);
-    }
-
-    // Rule 1: identify GROUP BY keys first using `expr_contains_any_agg` alone.
-    let base_keys = group_key_projections(sel)
-        .map(|(keys, _)| keys)
-        .unwrap_or_else(|| vec![false; n]);
-
-    // Rule 2: single left-to-right pass so only earlier aliases in SELECT count.
-    let mut seen_agg_aliases = HashSet::new();
     for (idx, proj) in sel.projections.iter().enumerate() {
-        prior_agg_aliases[idx] = seen_agg_aliases.clone();
         let SelectItem::Expr { expr, .. } = proj else {
             continue;
         };
-        if expr_contains_any_agg(expr)
-            || (!base_keys[idx] && expr_references_agg_alias(expr, &seen_agg_aliases))
-        {
-            is_agg_dep[idx] = true;
-            if let Some(name) = projection_output_name(proj) {
-                seen_agg_aliases.insert(name.to_ascii_lowercase());
-            }
+        let dep = expr_contains_any_agg(expr)
+            || expr_references_agg_alias(expr, &agg_aliases, idx, &gb_keys);
+        is_agg_dep[idx] = dep;
+        if let Some(name) = projection_output_name(proj) {
+            agg_aliases.record(name, idx, dep);
         }
     }
 
-    (is_agg_dep, prior_agg_aliases)
+    ProjectionAggAnalysis {
+        is_agg_dep,
+        agg_aliases,
+        gb_keys,
+    }
 }
 
 /// Classify which projections of `sel` are `GROUP BY` keys (`true`) versus non-key expressions
@@ -33708,61 +33960,131 @@ fn group_key_projections(sel: &crate::query::ast::SelectStmt) -> Option<(Vec<boo
     Some((is_key, all_gb_matched))
 }
 
-fn expr_references_agg_alias(e: &crate::query::ast::Expr, agg_aliases: &HashSet<String>) -> bool {
-    use crate::query::ast::Expr;
+fn expr_references_agg_alias(
+    e: &crate::query::ast::Expr,
+    agg_aliases: &AggAliasMap,
+    before_idx: usize,
+    gb_keys: &GroupKeyMatcher,
+) -> bool {
     if agg_aliases.is_empty() {
         return false;
     }
+    let mut bound_params: Vec<&str> = Vec::new();
+    expr_references_agg_alias_inner(e, agg_aliases, before_idx, gb_keys, &mut bound_params)
+}
+
+fn expr_references_agg_alias_inner<'a>(
+    e: &'a crate::query::ast::Expr,
+    agg_aliases: &AggAliasMap,
+    before_idx: usize,
+    gb_keys: &GroupKeyMatcher,
+    bound_params: &mut Vec<&'a str>,
+) -> bool {
+    use crate::query::ast::Expr;
+    if gb_keys.matches(e) {
+        return false;
+    }
     match e {
-        Expr::Column(c) => agg_aliases.contains(&c.to_ascii_lowercase()),
+        Expr::Column(c) => {
+            if bound_params.contains(&c.as_str()) {
+                return false;
+            }
+            agg_aliases.is_agg_before(c.as_str(), before_idx)
+        }
+        Expr::CountDistinct(_) => false,
         Expr::Function { name, args } => {
+            if is_any_agg_fn_name(name.as_str()) {
+                return false;
+            }
             let skip_first = matches!(name.as_str(), "DATEADD" | "DATE_ADD")
                 && post_scalar_args_supported(name.as_str(), args);
-            args.iter()
-                .skip(usize::from(skip_first))
-                .any(|a| expr_references_agg_alias(a, agg_aliases))
+            args.iter().skip(usize::from(skip_first)).any(|a| {
+                expr_references_agg_alias_inner(a, agg_aliases, before_idx, gb_keys, bound_params)
+            })
+        }
+        Expr::Lambda { params, body } => {
+            let prev_len = bound_params.len();
+            for p in params {
+                bound_params.push(p.as_str());
+            }
+            let hit = expr_references_agg_alias_inner(
+                body,
+                agg_aliases,
+                before_idx,
+                gb_keys,
+                bound_params,
+            );
+            bound_params.truncate(prev_len);
+            hit
         }
         Expr::Binary { left, op, right } => {
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
-                return shift
-                    .operands()
-                    .into_iter()
-                    .any(|a| expr_references_agg_alias(a, agg_aliases));
+                return shift.operands().into_iter().any(|a| {
+                    expr_references_agg_alias_inner(
+                        a,
+                        agg_aliases,
+                        before_idx,
+                        gb_keys,
+                        bound_params,
+                    )
+                });
             }
-            expr_references_agg_alias(left, agg_aliases)
-                || expr_references_agg_alias(right, agg_aliases)
+            expr_references_agg_alias_inner(left, agg_aliases, before_idx, gb_keys, bound_params)
+                || expr_references_agg_alias_inner(
+                    right,
+                    agg_aliases,
+                    before_idx,
+                    gb_keys,
+                    bound_params,
+                )
         }
         Expr::UnaryNeg(x)
         | Expr::Not(x)
         | Expr::Cast { expr: x, .. }
-        | Expr::IsNull { expr: x, .. }
-        | Expr::CountDistinct(x)
-        | Expr::Lambda { body: x, .. } => expr_references_agg_alias(x, agg_aliases),
+        | Expr::IsNull { expr: x, .. } => {
+            expr_references_agg_alias_inner(x, agg_aliases, before_idx, gb_keys, bound_params)
+        }
         Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
-            expr_references_agg_alias(expr, agg_aliases)
+            expr_references_agg_alias_inner(expr, agg_aliases, before_idx, gb_keys, bound_params)
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            expr_references_agg_alias(expr, agg_aliases)
-                || expr_references_agg_alias(low, agg_aliases)
-                || expr_references_agg_alias(high, agg_aliases)
+            expr_references_agg_alias_inner(expr, agg_aliases, before_idx, gb_keys, bound_params)
+                || expr_references_agg_alias_inner(
+                    low,
+                    agg_aliases,
+                    before_idx,
+                    gb_keys,
+                    bound_params,
+                )
+                || expr_references_agg_alias_inner(
+                    high,
+                    agg_aliases,
+                    before_idx,
+                    gb_keys,
+                    bound_params,
+                )
         }
         Expr::Case {
             operand,
             branches,
             else_expr,
         } => {
-            operand
-                .as_deref()
-                .is_some_and(|o| expr_references_agg_alias(o, agg_aliases))
-                || branches.iter().any(|(c, v)| {
-                    expr_references_agg_alias(c, agg_aliases)
-                        || expr_references_agg_alias(v, agg_aliases)
-                })
-                || else_expr
-                    .as_deref()
-                    .is_some_and(|el| expr_references_agg_alias(el, agg_aliases))
+            operand.as_deref().is_some_and(|o| {
+                expr_references_agg_alias_inner(o, agg_aliases, before_idx, gb_keys, bound_params)
+            }) || branches.iter().any(|(c, v)| {
+                expr_references_agg_alias_inner(c, agg_aliases, before_idx, gb_keys, bound_params)
+                    || expr_references_agg_alias_inner(
+                        v,
+                        agg_aliases,
+                        before_idx,
+                        gb_keys,
+                        bound_params,
+                    )
+            }) || else_expr.as_deref().is_some_and(|el| {
+                expr_references_agg_alias_inner(el, agg_aliases, before_idx, gb_keys, bound_params)
+            })
         }
         _ => false,
     }
@@ -33851,7 +34173,9 @@ fn post_expr_needs_shard_eval(
 fn ship_dremel_post_expr_args(
     e: &crate::query::ast::Expr,
     resolved_names: &HashSet<String>,
-    agg_aliases: &HashSet<String>,
+    agg_aliases: &AggAliasMap,
+    before_idx: usize,
+    gb_keys: &GroupKeyMatcher,
     map_items: &mut Vec<String>,
     map_kinds: &mut Vec<DremelAggKind>,
     group_key_map: &mut Vec<(String, usize)>,
@@ -33859,6 +34183,9 @@ fn ship_dremel_post_expr_args(
     allow_mv_state: bool,
 ) -> Option<()> {
     use crate::query::ast::Expr;
+    if gb_keys.matches(e) {
+        return Some(());
+    }
     let ship_one = |target: &Expr,
                     map_items: &mut Vec<String>,
                     map_kinds: &mut Vec<DremelAggKind>,
@@ -33899,7 +34226,7 @@ fn ship_dremel_post_expr_args(
                 return Some(());
             }
             if !expr_contains_any_agg(e)
-                && !expr_references_agg_alias(e, agg_aliases)
+                && !expr_references_agg_alias(e, agg_aliases, before_idx, gb_keys)
                 && !expr_contains_array_join(e)
             {
                 if post_expr_needs_shard_eval(e, resolved_names, group_key_map) {
@@ -33907,7 +34234,7 @@ fn ship_dremel_post_expr_args(
                 }
                 return Some(());
             }
-            if expr_references_agg_alias(e, agg_aliases)
+            if expr_references_agg_alias(e, agg_aliases, before_idx, gb_keys)
                 && (!is_dremel_post_scalar_fn(name.as_str())
                     || !post_scalar_args_supported(name.as_str(), args))
             {
@@ -33920,6 +34247,8 @@ fn ship_dremel_post_expr_args(
                     a,
                     resolved_names,
                     agg_aliases,
+                    before_idx,
+                    gb_keys,
                     map_items,
                     map_kinds,
                     group_key_map,
@@ -33936,6 +34265,8 @@ fn ship_dremel_post_expr_args(
                         a,
                         resolved_names,
                         agg_aliases,
+                        before_idx,
+                        gb_keys,
                         map_items,
                         map_kinds,
                         group_key_map,
@@ -33949,6 +34280,8 @@ fn ship_dremel_post_expr_args(
                 left,
                 resolved_names,
                 agg_aliases,
+                before_idx,
+                gb_keys,
                 map_items,
                 map_kinds,
                 group_key_map,
@@ -33959,6 +34292,8 @@ fn ship_dremel_post_expr_args(
                 right,
                 resolved_names,
                 agg_aliases,
+                before_idx,
+                gb_keys,
                 map_items,
                 map_kinds,
                 group_key_map,
@@ -33973,6 +34308,8 @@ fn ship_dremel_post_expr_args(
             x,
             resolved_names,
             agg_aliases,
+            before_idx,
+            gb_keys,
             map_items,
             map_kinds,
             group_key_map,
@@ -33983,6 +34320,8 @@ fn ship_dremel_post_expr_args(
             expr,
             resolved_names,
             agg_aliases,
+            before_idx,
+            gb_keys,
             map_items,
             map_kinds,
             group_key_map,
@@ -33996,6 +34335,8 @@ fn ship_dremel_post_expr_args(
                 expr,
                 resolved_names,
                 agg_aliases,
+                before_idx,
+                gb_keys,
                 map_items,
                 map_kinds,
                 group_key_map,
@@ -34006,6 +34347,8 @@ fn ship_dremel_post_expr_args(
                 low,
                 resolved_names,
                 agg_aliases,
+                before_idx,
+                gb_keys,
                 map_items,
                 map_kinds,
                 group_key_map,
@@ -34016,6 +34359,8 @@ fn ship_dremel_post_expr_args(
                 high,
                 resolved_names,
                 agg_aliases,
+                before_idx,
+                gb_keys,
                 map_items,
                 map_kinds,
                 group_key_map,
@@ -34033,6 +34378,8 @@ fn ship_dremel_post_expr_args(
                     op,
                     resolved_names,
                     agg_aliases,
+                    before_idx,
+                    gb_keys,
                     map_items,
                     map_kinds,
                     group_key_map,
@@ -34045,6 +34392,8 @@ fn ship_dremel_post_expr_args(
                     c,
                     resolved_names,
                     agg_aliases,
+                    before_idx,
+                    gb_keys,
                     map_items,
                     map_kinds,
                     group_key_map,
@@ -34055,6 +34404,8 @@ fn ship_dremel_post_expr_args(
                     v,
                     resolved_names,
                     agg_aliases,
+                    before_idx,
+                    gb_keys,
                     map_items,
                     map_kinds,
                     group_key_map,
@@ -34067,6 +34418,8 @@ fn ship_dremel_post_expr_args(
                     el,
                     resolved_names,
                     agg_aliases,
+                    before_idx,
+                    gb_keys,
                     map_items,
                     map_kinds,
                     group_key_map,
@@ -34138,7 +34491,8 @@ fn build_dremel_plan_with_dialect_full(
     } else {
         false
     };
-    let (agg_dep_projs, prior_agg_aliases) = projection_agg_dependencies(sel);
+    let agg_analysis = projection_agg_dependencies(sel);
+    let agg_dep_projs = &agg_analysis.is_agg_dep;
     let has_any_agg_proj = agg_dep_projs.iter().any(|&b| b);
     let needs_dremel = sel.having.is_some()
         || has_unprojected_gb
@@ -34198,7 +34552,6 @@ fn build_dremel_plan_with_dialect_full(
         if let Some(spec) = register_dremel_leaf_agg(
             expr,
             col_name.clone(),
-            alias.as_deref(),
             &mut map_items,
             &mut map_kinds,
             &mut map_dedup,
@@ -34221,7 +34574,9 @@ fn build_dremel_plan_with_dialect_full(
             if !dremel_expr_supported_with_agg_aliases(
                 expr,
                 allow_mv_state,
-                &prior_agg_aliases[proj_idx],
+                &agg_analysis.agg_aliases,
+                proj_idx,
+                &agg_analysis.gb_keys,
             ) {
                 return None;
             }
@@ -34245,19 +34600,21 @@ fn build_dremel_plan_with_dialect_full(
         } else {
             let expr_sql = format_expr_sql_with_dialect(expr, sql_dialect)?;
             let map_idx = map_items.len();
-            if let Some(al) = alias {
-                map_items.push(format!("{expr_sql} AS {}", format_sql_ident(al)));
-                group_key_map.push((al.to_ascii_lowercase(), map_idx));
-            } else {
-                map_items.push(expr_sql.clone());
-            }
-            if let Some(ck) = canonical_expr_key(expr) {
-                group_key_map.push((ck, map_idx));
-            }
             let is_group_key = dremel_gb_keys
                 .as_ref()
                 .is_none_or(|keys| keys.get(proj_idx).copied().unwrap_or(true));
+            if let Some(al) = alias {
+                map_items.push(format!("{expr_sql} AS {}", format_sql_ident(al)));
+                if is_group_key {
+                    group_key_map.push((al.to_ascii_lowercase(), map_idx));
+                }
+            } else {
+                map_items.push(expr_sql.clone());
+            }
             if is_group_key {
+                if let Some(ck) = canonical_expr_key(expr) {
+                    group_key_map.push((ck, map_idx));
+                }
                 projected_gb_sqls.push(expr_sql.to_ascii_lowercase());
                 map_kinds.push(DremelAggKind::GroupKey);
             } else {
@@ -34337,16 +34694,15 @@ fn build_dremel_plan_with_dialect_full(
         .iter()
         .any(|sp| matches!(sp, FinalColSpec::PostExpr { .. }));
     if has_post_expr {
-        let resolved_names: HashSet<String> = final_specs
-            .iter()
-            .map(|sp| sp.name().to_ascii_lowercase())
-            .collect();
+        let mut resolved_names: HashSet<String> = HashSet::with_capacity(final_specs.len());
         for (idx, sp) in final_specs.iter().enumerate() {
             if let FinalColSpec::PostExpr { expr, .. } = sp {
                 ship_dremel_post_expr_args(
                     expr,
                     &resolved_names,
-                    &prior_agg_aliases[idx],
+                    &agg_analysis.agg_aliases,
+                    idx,
+                    &agg_analysis.gb_keys,
                     &mut map_items,
                     &mut map_kinds,
                     &mut group_key_map,
@@ -34354,6 +34710,7 @@ fn build_dremel_plan_with_dialect_full(
                     allow_mv_state,
                 )?;
             }
+            resolved_names.insert(sp.name().to_ascii_lowercase());
         }
     }
 
@@ -37201,11 +37558,6 @@ fn materialize_inline_partition<'a>(
                         acc_buf.push(DremelAcc::Cell(JsonValue::Null));
                     }
                 }
-                if let Some(ref hav) = plan.having
-                    && !eval_dremel_having(hav, &acc_buf, plan)
-                {
-                    continue;
-                }
                 let mut vals = Vec::with_capacity(plan.final_specs.len());
                 for (idx, sp) in plan.final_specs.iter().enumerate() {
                     if has_post_expr {
@@ -37221,6 +37573,11 @@ fn materialize_inline_partition<'a>(
                         0,
                     );
                     vals.push(val);
+                }
+                if let Some(ref hav) = plan.having
+                    && !eval_dremel_having(hav, &acc_buf, plan, Some(&vals))
+                {
+                    continue;
                 }
                 out.push(vals);
             }
@@ -37544,11 +37901,6 @@ fn finalize_dremel_groups(
         if plan.mem_budget.is_exceeded() {
             return Vec::new();
         }
-        if let Some(ref hav) = plan.having
-            && !eval_dremel_having(hav, &acc, plan)
-        {
-            continue;
-        }
         let mut vals: Vec<JsonValue> = Vec::with_capacity(plan.final_specs.len());
         for (idx, sp) in plan.final_specs.iter().enumerate() {
             if plan.mem_budget.is_exceeded() {
@@ -37567,6 +37919,11 @@ fn finalize_dremel_groups(
                 0,
             );
             vals.push(val);
+        }
+        if let Some(ref hav) = plan.having
+            && !eval_dremel_having(hav, &acc, plan, Some(&vals))
+        {
+            continue;
         }
         out_rows.push(vals);
     }
@@ -38782,6 +39139,19 @@ fn eval_having_val_guarded(
     if depth > 64 {
         return JsonValue::Null;
     }
+    if !matches!(e, Expr::Literal(_) | Expr::Column(_) | Expr::CountDistinct(_))
+        && !matches!(
+            e,
+            Expr::Function { name, .. } if is_dremel_leaf_agg_name_ex(name.as_str(), plan.allow_mv_state)
+        )
+        && let Some(ck) = canonical_expr_key(e)
+        && let Some((_, mi)) = plan.group_key_map.iter().find(|(k, mi)| {
+            k == &ck && matches!(plan.map_kinds.get(*mi), Some(DremelAggKind::GroupKey))
+        })
+        && let Some(a) = acc.get(*mi)
+    {
+        return a.as_cell().clone();
+    }
     match e {
         Expr::Literal(lit) => match lit {
             Literal::Null => JsonValue::Null,
@@ -38792,16 +39162,34 @@ fn eval_having_val_guarded(
             Literal::Str(s) => JsonValue::String(s.clone()),
         },
         Expr::Column(c) => {
-            if let Some(prev_vals) = computed
-                && let Some((idx, _)) = plan
+            if let Some(prev_vals) = computed {
+                if let Some((idx, _)) = plan
+                    .final_specs
+                    .iter()
+                    .enumerate()
+                    .take(prev_vals.len())
+                    .rev()
+                    .find(|(_, sp)| sp.name() == c)
+                {
+                    return prev_vals[idx].clone();
+                }
+                let low = c.to_ascii_lowercase();
+                if let Some((_, mi)) = plan.group_key_map.iter().find(|(k, _)| k == &low)
+                    && let Some(a) = acc.get(*mi)
+                {
+                    return a.as_cell().clone();
+                }
+                if let Some((idx, _)) = plan
                     .final_specs
                     .iter()
                     .enumerate()
                     .take(prev_vals.len())
                     .rev()
                     .find(|(_, sp)| sp.name().eq_ignore_ascii_case(c))
-            {
-                return prev_vals[idx].clone();
+                {
+                    return prev_vals[idx].clone();
+                }
+                return JsonValue::Null;
             }
             if let Some((idx, sp)) = plan
                 .final_specs
@@ -39510,9 +39898,10 @@ fn eval_dremel_having(
     e: &crate::query::ast::Expr,
     acc: &[DremelAcc],
     plan: &DremelPlan,
+    computed: Option<&[JsonValue]>,
 ) -> bool {
     let mut active = std::collections::HashSet::new();
-    json_val_is_truthy(&eval_having_val_guarded(e, acc, plan, &mut active, None, 0))
+    json_val_is_truthy(&eval_having_val_guarded(e, acc, plan, &mut active, computed, 0))
 }
 
 // ── Derived-Table Subquery Engine (`SELECT ... FROM (<inner SELECT>) [AS alias]`) ───────────
@@ -57720,6 +58109,14 @@ mod route_fence_cutover_tests {
             .is_none()
         );
 
+        // Fast-path ASCII pre-scan skips statements with no clock keywords before parsing.
+        assert!(!sql_may_contain_clock_call("SELECT model, count(*) FROM spans GROUP BY model"));
+        assert!(!sql_may_contain_clock_call("SELECT unknown, known_col FROM spans"));
+        assert!(sql_may_contain_clock_call("SELECT NOW() FROM spans"));
+        assert!(sql_may_contain_clock_call("SELECT now64(3) FROM spans"));
+        assert!(sql_may_contain_clock_call("SELECT Today() FROM spans"));
+        assert!(sql_may_contain_clock_call("SELECT YESTERDAY() FROM spans"));
+
         // validate_coordinator_multi_shard_sql accepts HAVING max(start_ns) < now().
         assert!(
             validate_coordinator_multi_shard_sql(
@@ -57832,8 +58229,8 @@ mod route_fence_cutover_tests {
             "validator must refuse unsupported scalar over transitive agg alias"
         );
 
-        // Rule 1 + Rule 2: GROUP BY keys and earlier projections must NOT be marked agg-dependent
-        // when a later aggregate reuses the base column name (`sum(latency_ms) AS latency_ms`).
+        // GROUP BY keys and earlier non-key projections must NOT be marked agg-dependent when an
+        // aggregate reuses the base column name (both when the aggregate comes after AND before).
         for sql_ok in [
             "SELECT CASE WHEN latency_ms > 1000 THEN 'slow' ELSE 'fast' END AS bucket,              sum(latency_ms) AS latency_ms FROM spans              GROUP BY CASE WHEN latency_ms > 1000 THEN 'slow' ELSE 'fast' END",
             "SELECT CASE WHEN latency_ms > 1000 THEN 'slow' ELSE 'fast' END AS bucket,              sum(latency_ms) AS latency_ms FROM spans GROUP BY bucket",
@@ -57842,10 +58239,11 @@ mod route_fence_cutover_tests {
             "SELECT toStartOfHour(start_ns) AS hour, min(start_ns) AS start_ns, count(*) AS n              FROM spans GROUP BY hour",
         ] {
             let sel = parse_select(sql_ok);
-            let (deps, _) = projection_agg_dependencies(&sel);
+            let analysis = projection_agg_dependencies(&sel);
             assert!(
-                !deps[0],
-                "projection 0 must NOT be marked agg-dependent for `{sql_ok}`: {deps:?}"
+                !analysis.is_agg_dep[0],
+                "projection 0 must NOT be marked agg-dependent for `{sql_ok}`: {:?}",
+                analysis.is_agg_dep
             );
             assert!(
                 validate_coordinator_multi_shard_sql(sql_ok).is_ok(),
@@ -57853,24 +58251,155 @@ mod route_fence_cutover_tests {
             );
         }
 
-        // Rule 3: GROUP BY trace_id on trace-partitioned tables and trace-colocated joins marks no
-        // alias dependencies so shards evaluate `dateDiff('second', t0, t1)` directly.
+        // Aggregate standing BEFORE a GROUP BY key reusing the same column name: only key-before-
+        // alias matching keeps the key unmarked.
+        let sql_agg_before_key = "SELECT min(start_ns) AS start_ns, toStartOfHour(start_ns) AS hour,              formatDateTime(toStartOfHour(start_ns), '%H:00') AS h FROM spans GROUP BY hour";
+        let agg_before_key = projection_agg_dependencies(&parse_select(sql_agg_before_key));
+        assert_eq!(agg_before_key.is_agg_dep, vec![true, false, false]);
+        assert!(validate_coordinator_multi_shard_sql(sql_agg_before_key).is_ok());
+
+        // Non-key expression standing BEFORE an aggregate reusing the same column name: only
+        // left-to-right alias order keeps projection 1 unmarked.
+        let sql_nonkey_before_agg = "SELECT model, toDateTime(start_ns) AS ts, min(start_ns) AS start_ns              FROM spans GROUP BY model";
+        let nonkey_before_agg = projection_agg_dependencies(&parse_select(sql_nonkey_before_agg));
+        assert_eq!(nonkey_before_agg.is_agg_dep, vec![false, false, true]);
+        assert!(validate_coordinator_multi_shard_sql(sql_nonkey_before_agg).is_ok());
+
+        // Subexpression equal to a GROUP BY key stays unmarked even after an aggregate alias with
+        // the same base column name.
+        let sql_subexpr_key = "SELECT total_tokens % 10 AS d, sum(total_tokens) AS total_tokens,              toString(total_tokens % 10) AS ds FROM spans GROUP BY d";
+        assert_eq!(
+            projection_agg_dependencies(&parse_select(sql_subexpr_key)).is_agg_dep,
+            vec![false, true, false]
+        );
+        let sql_fmt_hour = "SELECT toStartOfHour(start_ns) AS hour, min(start_ns) AS start_ns,              formatDateTime(toStartOfHour(start_ns), '%H:00') AS h FROM spans GROUP BY hour";
+        assert_eq!(
+            projection_agg_dependencies(&parse_select(sql_fmt_hour)).is_agg_dep,
+            vec![false, true, false]
+        );
+        assert!(validate_coordinator_multi_shard_sql(sql_fmt_hour).is_ok());
+
+        // Single alias map semantics: non-agg redefinition clears the alias, exact spelling is
+        // enforced, aggregate arguments are skipped, and lambda parameters shadow outer aliases.
+        let sql_clear = "SELECT model, count(*) AS x, 1 AS x, toDateTime(x) AS dt FROM spans GROUP BY model";
+        assert_eq!(
+            projection_agg_dependencies(&parse_select(sql_clear)).is_agg_dep,
+            vec![false, true, false, false]
+        );
+        assert!(validate_coordinator_multi_shard_sql(sql_clear).is_ok());
+
+        let sql_exact_case = "SELECT model, count(*) AS N, toDateTime(n) AS dt FROM spans GROUP BY model";
+        assert_eq!(
+            projection_agg_dependencies(&parse_select(sql_exact_case)).is_agg_dep,
+            vec![false, true, false]
+        );
+        assert!(validate_coordinator_multi_shard_sql(sql_exact_case).is_ok());
+
+        let sql_lambda_shadow =
+            "SELECT model, count(*) AS n, arrayMap(n -> n * 2, [1, 2]) AS arr FROM spans GROUP BY model";
+        assert_eq!(
+            projection_agg_dependencies(&parse_select(sql_lambda_shadow)).is_agg_dep,
+            vec![false, true, false]
+        );
+        assert!(validate_coordinator_multi_shard_sql(sql_lambda_shadow).is_ok());
+
+        let sql_agg_arg_skip =
+            "SELECT model, sum(latency_ms) AS latency_ms, countIf(latency_ms > 0) AS pos FROM spans GROUP BY model";
+        assert_eq!(
+            projection_agg_dependencies(&parse_select(sql_agg_arg_skip)).is_agg_dep,
+            vec![false, true, true]
+        );
+        assert!(validate_coordinator_multi_shard_sql(sql_agg_arg_skip).is_ok());
+
+        // Wide 10,000-alias chain must remain O(N) memory/time in `projection_agg_dependencies`.
+        let mut wide_sel = parse_select("SELECT count(*) AS a0 FROM spans");
+        wide_sel.projections.reserve(10_000);
+        for i in 1..=10_000usize {
+            wide_sel
+                .projections
+                .push(crate::query::ast::SelectItem::Expr {
+                    expr: crate::query::ast::Expr::Binary {
+                        left: Box::new(crate::query::ast::Expr::Column(format!("a{}", i - 1))),
+                        op: crate::query::ast::BinOp::Add,
+                        right: Box::new(crate::query::ast::Expr::Literal(
+                            crate::query::ast::Literal::Int(1),
+                        )),
+                    },
+                    alias: Some(format!("a{i}")),
+                });
+        }
+        let wide_analysis = projection_agg_dependencies(&wide_sel);
+        assert_eq!(wide_analysis.is_agg_dep.len(), 10_001);
+        assert!(wide_analysis.is_agg_dep.iter().all(|&b| b));
+
+        // Direct GROUP BY trace_id (with and without LIMIT) forwards as written when grouping by
+        // the real trace_id column without JOIN or LIMIT BY.
         for sql_tid in [
             "SELECT trace_id, min(start_ns) AS t0, max(end_ns) AS t1,              dateDiff('second', t0, t1) AS secs FROM spans GROUP BY trace_id ORDER BY t0 DESC LIMIT 20",
             "SELECT trace_id, min(start_ns) AS t0, max(end_ns) AS t1,              dateDiff('second', t0, t1) AS secs FROM spans GROUP BY trace_id ORDER BY t0 DESC",
-            "SELECT c.trace_id, min(c.start_ns) AS t0, max(p.end_ns) AS t1,              dateDiff('second', t0, t1) AS secs              FROM spans c JOIN spans p ON c.trace_id = p.trace_id GROUP BY c.trace_id",
+            "SELECT trace_id, avg(latency_ms) AS a, a / 1000 AS secs FROM spans GROUP BY trace_id",
+            "SELECT trace_id, avg(latency_ms) AS a, uniq(model) AS u, p95(latency_ms) AS p              FROM spans GROUP BY trace_id",
+            "SELECT trace_id, avg(latency_ms) AS a, uniq(model) AS u, p95(latency_ms) AS p              FROM spans GROUP BY trace_id ORDER BY p DESC LIMIT 10",
         ] {
-            let sel = parse_select(sql_tid);
-            let (deps, _) = projection_agg_dependencies(&sel);
-            assert!(
-                !deps[3],
-                "trace_id-grouped alias expr must stay unmarked for `{sql_tid}`: {deps:?}"
-            );
-            assert!(
-                validate_coordinator_multi_shard_sql(sql_tid).is_ok(),
-                "validator must accept trace_id-grouped `{sql_tid}`"
+            let plan = validate_coordinator_multi_shard_sql(sql_tid)
+                .unwrap_or_else(|e| panic!("validator must accept `{sql_tid}`: {e}"));
+            assert_eq!(
+                plan,
+                CoordinatorQueryPlanKind::ColocatedTraceGroupByTopK,
+                "real GROUP BY trace_id must forward directly for `{sql_tid}`"
             );
         }
+
+        // Aliased non-trace_id column (`model AS trace_id`), JOIN, and LIMIT BY must NOT use the
+        // direct trace_id forward path.
+        for sql_not_colocated in [
+            "SELECT model AS trace_id, count(*) AS cnt FROM spans GROUP BY trace_id",
+            "SELECT trace_id, count(*) AS cnt FROM spans GROUP BY trace_id LIMIT 1 BY trace_id",
+            "SELECT c.trace_id, count(*) AS cnt FROM spans c JOIN spans p ON c.trace_id = p.trace_id GROUP BY c.trace_id",
+        ] {
+            assert!(
+                !is_trace_colocated_group_by_topk(&parse_select(sql_not_colocated)),
+                "must NOT treat `{sql_not_colocated}` as direct trace_id forward"
+            );
+        }
+
+        // Aggregates always travel under generated `__tdb_agg_N` aliases in Dremel map SQL so
+        // quoted aliases and stored column names never collide or break shard parsing.
+        let sql_quoted_agg =
+            r#"SELECT model, sum(cost_usd) AS "total cost", avg(latency_ms) AS avg_lat FROM spans GROUP BY model"#;
+        let quoted_plan = build_dremel_plan(sql_quoted_agg, &parse_select(sql_quoted_agg))
+            .expect("quoted agg alias must plan");
+        assert!(
+            quoted_plan.map_sql.contains("__tdb_agg_"),
+            "Dremel map_sql must use generated aggregate alias: {}",
+            quoted_plan.map_sql
+        );
+        assert!(
+            !quoted_plan.map_sql.contains("total cost"),
+            "Dremel map_sql must not emit raw user aggregate alias: {}",
+            quoted_plan.map_sql
+        );
+        assert_eq!(quoted_plan.final_specs[1].name(), "total cost");
+        crate::query::parser::parse_query(&quoted_plan.map_sql)
+            .unwrap_or_else(|e| panic!("quoted agg map_sql must parse: {e}
+{}", quoted_plan.map_sql));
+
+        let sql_agg_before_key_dremel = "SELECT min(start_ns) AS start_ns, toStartOfHour(start_ns) AS hour,              avg(latency_ms) AS avg_lat FROM spans GROUP BY hour";
+        let before_key_plan =
+            build_dremel_plan(sql_agg_before_key_dremel, &parse_select(sql_agg_before_key_dremel))
+                .expect("agg before key must plan");
+        assert!(
+            before_key_plan.map_sql.contains("AS __tdb_agg_0"),
+            "leading aggregate must use generated alias so it does not shadow start_ns: {}",
+            before_key_plan.map_sql
+        );
+        crate::query::parser::parse_query(&before_key_plan.map_sql).unwrap_or_else(|e| {
+            panic!(
+                "agg-before-key map_sql must parse: {e}
+{}",
+                before_key_plan.map_sql
+            )
+        });
     }
 
     #[test]
