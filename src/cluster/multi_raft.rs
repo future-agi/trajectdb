@@ -25743,7 +25743,7 @@ fn find_matching_close_paren(
     None
 }
 
-fn is_single_quoted_literal(s: &str, dialect: crate::query::lexer::SqlDialect) -> bool {
+pub(crate) fn is_single_quoted_literal(s: &str, dialect: crate::query::lexer::SqlDialect) -> bool {
     let t = s.trim();
     t.starts_with('\'') && sql_quoted_span_end(t, 0, dialect) == Some((t.len(), true))
 }
@@ -25823,14 +25823,68 @@ pub(crate) fn rewrite_volatile_sql_calls_with_dialect(
         return sql.to_string();
     };
 
+    let rewritten = rewrite_sql_calls(&sql[rewrite_from..], dialect, |ident, inner| {
+        let low_ident = ident.to_ascii_lowercase();
+        if low_ident == "generateuuidv4" && inner.is_empty() {
+            let hex = TraceId::new_random().to_hex();
+            return Some(format!(
+                "'{}-{}-{}-{}-{}'",
+                &hex[0..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..32]
+            ));
+        }
+        if low_ident == "now" && (inner.is_empty() || is_single_quoted_literal(inner, dialect)) {
+            return Some((now_unix_nanos() as i64).to_string());
+        }
+        if low_ident == "now64" {
+            let mut parts = inner.splitn(2, ',');
+            let p0 = parts.next().map(str::trim).unwrap_or("");
+            let p1 = parts.next().map(str::trim);
+            let valid_tz = p1.is_none_or(|tz| is_single_quoted_literal(tz, dialect));
+            let prec_opt = if p0.is_empty() {
+                Some(9u32)
+            } else {
+                p0.parse::<u32>().ok().map(|p| p.min(9))
+            };
+            if valid_tz && let Some(prec) = prec_opt {
+                let step = 10i64.pow(9 - prec);
+                let ns = now_unix_nanos() as i64;
+                return Some(((ns / step) * step).to_string());
+            }
+        }
+        None
+    });
+    if rewrite_from == 0 {
+        rewritten
+    } else {
+        let mut out = String::with_capacity(rewrite_from + rewritten.len());
+        out.push_str(&sql[..rewrite_from]);
+        out.push_str(&rewritten);
+        out
+    }
+}
+
+/// Scan `sql` according to `dialect` (skipping quoted literals/identifiers, `--` line comments,
+/// `/* ... */` block comments, and dot-qualified calls) and invoke `on_call(ident, inner)` for
+/// each unqualified `ident(inner)` call. Returning `Some(replacement)` substitutes the entire
+/// call; returning `None` copies `ident` and continues scanning inside the parentheses.
+pub(crate) fn rewrite_sql_calls<F>(
+    sql: &str,
+    dialect: crate::query::lexer::SqlDialect,
+    mut on_call: F,
+) -> String
+where
+    F: FnMut(&str, &str) -> Option<String>,
+{
     let mut out = String::with_capacity(sql.len() + 64);
-    out.push_str(&sql[..rewrite_from]);
-    let s = &sql[rewrite_from..];
-    let bytes = s.as_bytes();
+    let bytes = sql.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if let Some((end, _)) = sql_quoted_span_end(s, i, dialect) {
-            out.push_str(&s[i..end]);
+        if let Some((end, _)) = sql_quoted_span_end(sql, i, dialect) {
+            out.push_str(&sql[i..end]);
             i = end;
             continue;
         }
@@ -25841,7 +25895,7 @@ pub(crate) fn rewrite_volatile_sql_calls_with_dialect(
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
-                out.push_str(&s[start..i]);
+                out.push_str(&sql[start..i]);
             }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
                 let start = i;
@@ -25852,7 +25906,7 @@ pub(crate) fn rewrite_volatile_sql_calls_with_dialect(
                 if i + 1 < bytes.len() {
                     i += 2;
                 }
-                out.push_str(&s[start..i]);
+                out.push_str(&sql[start..i]);
             }
             b if b.is_ascii_alphabetic() || b == b'_' => {
                 let prev_is_dot = i > 0 && bytes[i - 1] == b'.';
@@ -25860,7 +25914,7 @@ pub(crate) fn rewrite_volatile_sql_calls_with_dialect(
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                let ident = &s[start..i];
+                let ident = &sql[start..i];
                 let mut ws = i;
                 while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
                     ws += 1;
@@ -25868,57 +25922,20 @@ pub(crate) fn rewrite_volatile_sql_calls_with_dialect(
                 if !prev_is_dot
                     && ws < bytes.len()
                     && bytes[ws] == b'('
-                    && let Some(close_pos) = find_matching_close_paren(s, ws, dialect)
+                    && let Some(close_pos) = find_matching_close_paren(sql, ws, dialect)
                 {
-                    let inner = s[ws + 1..close_pos].trim();
-                    let low_ident = ident.to_ascii_lowercase();
-                    if low_ident == "generateuuidv4" && inner.is_empty() {
-                        let hex = TraceId::new_random().to_hex();
-                        out.push('\'');
-                        out.push_str(&hex[0..8]);
-                        out.push('-');
-                        out.push_str(&hex[8..12]);
-                        out.push('-');
-                        out.push_str(&hex[12..16]);
-                        out.push('-');
-                        out.push_str(&hex[16..20]);
-                        out.push('-');
-                        out.push_str(&hex[20..32]);
-                        out.push('\'');
+                    let inner = sql[ws + 1..close_pos].trim();
+                    if let Some(replacement) = on_call(ident, inner) {
+                        out.push_str(&replacement);
                         i = close_pos + 1;
                         continue;
-                    }
-                    if low_ident == "now"
-                        && (inner.is_empty() || is_single_quoted_literal(inner, dialect))
-                    {
-                        out.push_str(&(now_unix_nanos() as i64).to_string());
-                        i = close_pos + 1;
-                        continue;
-                    }
-                    if low_ident == "now64" {
-                        let mut parts = inner.splitn(2, ',');
-                        let p0 = parts.next().map(str::trim).unwrap_or("");
-                        let p1 = parts.next().map(str::trim);
-                        let valid_tz = p1.is_none_or(|tz| is_single_quoted_literal(tz, dialect));
-                        let prec_opt = if p0.is_empty() {
-                            Some(9u32)
-                        } else {
-                            p0.parse::<u32>().ok().map(|p| p.min(9))
-                        };
-                        if valid_tz && let Some(prec) = prec_opt {
-                            let step = 10i64.pow(9 - prec);
-                            let ns = now_unix_nanos() as i64;
-                            out.push_str(&((ns / step) * step).to_string());
-                            i = close_pos + 1;
-                            continue;
-                        }
                     }
                 }
                 out.push_str(ident);
             }
             _ => {
                 // Safe UTF-8 char boundary copy.
-                let ch = s[i..].chars().next().unwrap();
+                let ch = sql[i..].chars().next().unwrap();
                 out.push(ch);
                 i += ch.len_utf8();
             }
