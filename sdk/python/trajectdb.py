@@ -17,6 +17,7 @@ Features:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import contextvars
@@ -26,6 +27,7 @@ import email.utils
 import functools
 import http.client
 import importlib.metadata
+import inspect
 import io
 import json
 import logging
@@ -2732,6 +2734,11 @@ class TrajectClient:
             rec["status"] = "ERROR"
             rec["status_message"] = str(exc)
             raise
+        except asyncio.CancelledError as exc:
+            # CancelledError derives from BaseException, and usually carries no message.
+            rec["status"] = "ERROR"
+            rec["status_message"] = str(exc) or "CancelledError"
+            raise
         finally:
             rec["end_ns"] = time.time_ns()
             try:
@@ -2762,6 +2769,22 @@ class TrajectClient:
 
     def trace_agent(self, agent_name: str, experiment_id: str = ""):
         def decorator(fn: Callable):
+            if inspect.iscoroutinefunction(fn):
+
+                @functools.wraps(fn)
+                async def async_wrapper(*args, **kwargs):
+                    with self.span(
+                        f"invoke_agent {agent_name}",
+                        kind="AGENT",
+                        agent_name=agent_name,
+                        experiment_id=experiment_id,
+                    ) as sp:
+                        res = await fn(*args, **kwargs)
+                        sp["output_text"] = str(res)
+                        return res
+
+                return async_wrapper
+
             @functools.wraps(fn)
             def wrapper(*args, **kwargs):
                 with self.span(
@@ -2780,6 +2803,18 @@ class TrajectClient:
 
     def trace_tool(self, tool_name: str):
         def decorator(fn: Callable):
+            if inspect.iscoroutinefunction(fn):
+
+                @functools.wraps(fn)
+                async def async_wrapper(*args, **kwargs):
+                    with self.span(f"execute_tool {tool_name}", kind="TOOL", tool_name=tool_name) as sp:
+                        sp["tool_args"] = json.dumps({"args": list(args), "kwargs": kwargs}, default=str)
+                        res = await fn(*args, **kwargs)
+                        sp["tool_result"] = str(res)
+                        return res
+
+                return async_wrapper
+
             @functools.wraps(fn)
             def wrapper(*args, **kwargs):
                 with self.span(f"execute_tool {tool_name}", kind="TOOL", tool_name=tool_name) as sp:
