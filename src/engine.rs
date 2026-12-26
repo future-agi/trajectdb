@@ -4324,13 +4324,15 @@ pub struct TrajectDb {
     /// Shared/exclusive flush barrier coordinating parallel off-`DbInner` memtable appends with
     /// exclusive flush/drain/purge operations.
     /// When nesting these locks, acquire them in this order:
-    /// `otlp_dedup_locks[ascending]` (never nested with `dedup_import_lock`) ->
+    /// `merkle_generation` -> `otlp_dedup_locks[ascending]` (never nested with `dedup_import_lock`) ->
     /// `dedup_import_lock` -> `tde_transition_lock` -> `s3_publish_lock` -> `mv_erasure_gate` ->
     /// the materialized-view source gate of the table written (`mv_catalog.source_write`, which
-    /// a POPULATE cut takes exclusively) -> `merkle_generation` -> `memtable_flush_gate` ->
+    /// a POPULATE cut takes exclusively) -> `memtable_flush_gate` ->
     /// `self.inner` -> `span_memtable` (`flushing` -> `stripes[0..N]`) -> `bg_flush_state` /
-    /// `auth_cache`. A writer waiting for a source gate behind a waiting cut must hold none of
-    /// the locks after it.
+    /// `auth_cache`. `restore_from_tape` takes `merkle_generation` before `dedup_import_lock`;
+    /// nothing may wait for `merkle_generation` while holding any lock in this list (local scrubs
+    /// acquire it with none held, and `VACUUM` only uses `try_write`). A writer waiting for a
+    /// source gate behind a waiting cut must hold none of the locks after it.
     /// Known exception: the LWW tombstone phase takes the spans source gate and then this gate
     /// for writing, and only afterwards feeds rollup views through `rollup_ingest_guard`, a
     /// read of `tde_transition_lock`. `rotate_encryption_key` holds `tde_transition_lock` for
@@ -17687,7 +17689,7 @@ impl TrajectDb {
             }
             if !mark_lww_unreconciled
                 && !batch_seen.is_empty()
-                && segments_contain_any_span_id(&db.columnar.segments, &batch_seen)
+                && segments_contain_any_span_id(&db.columnar.segments, &batch_seen, false)
             {
                 mark_lww_unreconciled = true;
             }
@@ -22471,6 +22473,10 @@ impl TrajectDb {
             .merkle_generation
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _dedup_guard = self
+            .dedup_import_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
         // Keep the flush gate exclusive while syncing dependent span views.
         // The MV catalog is a leaf lock and must be entered outside db.inner.
@@ -22500,6 +22506,11 @@ impl TrajectDb {
         db.merkle.flush_solid_staging()?;
         db.merkle.sync_local_only()?;
 
+        // Apply pre-mount span-overlap detection and post-purge identical mounted-segment
+        // acceptance only outside a replicated cluster log entry (at every apply level, cluster
+        // entries preserve the existing apply rules).
+        let new_rules = crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+            && !crate::cluster::apply_level::in_scoped_apply_level();
         let segments_only = db.merkle.requires_segment_only_restore()?;
         let allow_chunk_merge = !segments_only && db.merkle.lww_repacked()?;
         let (restore_res, any_chunk_written, _written_files, merge_chunks) =
@@ -22525,23 +22536,33 @@ impl TrajectDb {
                     // proof that *every row* is still live on tape, even rows with
                     // only shared hashes or no hashes at all. An exact offload is
                     // itself a live root, even if its local inventory was lost.
-                    // A segment already mounted locally at the same path with
-                    // identical bytes is left untouched (preserving its local
-                    // deletion vector), so repeat or partial restores after a
-                    // purge do not fail on it.
+                    // Outside a cluster log entry, a segment already mounted locally
+                    // at the same path with identical bytes is left untouched
+                    // (preserving its local deletion vector), so repeat or partial
+                    // restores after a purge do not fail on it.
                     let sid = seg.zonemap.segment_id;
-                    if let Some(mounted) = db
+                    let mut matching_mounted = db
                         .columnar
                         .segments
                         .iter()
-                        .find(|s| s.zonemap.segment_id == sid)
-                    {
-                        let same_local_bytes = mounted.remote_key.is_none()
-                            && mounted.path.file_name().and_then(|n| n.to_str())
-                                == name.strip_prefix("segments/")
-                            && mounted.path == data_dir.join(name)
-                            && fs::read(&mounted.path).is_ok_and(|live| live == bytes);
-                        if same_local_bytes {
+                        .filter(|s| s.zonemap.segment_id == sid)
+                        .peekable();
+                    if matching_mounted.peek().is_some() {
+                        if !new_rules {
+                            return Err(DbError::Storage(format!(
+                                "cannot verify live tape offload for segment {sid} after purge"
+                            )));
+                        }
+                        let expected_path = data_dir.join(name);
+                        let expected_fname = name.strip_prefix("segments/");
+                        let all_same_local = matching_mounted.all(|mounted| {
+                            mounted.remote_key.is_none()
+                                && mounted.path.file_name().and_then(|n| n.to_str())
+                                    == expected_fname
+                                && mounted.path == expected_path
+                        });
+                        if all_same_local && fs::read(&expected_path).is_ok_and(|live| live == bytes)
+                        {
                             return Ok(());
                         }
                         return Err(DbError::Storage(format!(
@@ -22600,7 +22621,7 @@ impl TrajectDb {
             } else {
                 false
             };
-            let reopen_res = MerkleDagStore::open_with_keyring(&chunks_dir, kr);
+            let reopen_res = MerkleDagStore::open_with_keyring(&chunks_dir, kr.clone());
             let mut reopened_merkle = match reopen_res {
                 Ok(store) => store
                     .with_profile(db.config.compression_profile)
@@ -22711,49 +22732,62 @@ impl TrajectDb {
                 }
             }
         }
+        // Outside a cluster log entry, decide span overlap once for the entire tape after
+        // flushing and before mounting the first segment so a stop mid-restore never leaves a
+        // duplicate segment mounted without `lww_unreconciled` on disk.
+        let dedup_already_durable = db.lww_read_dedup_needed.load(Ordering::Acquire)
+            && db.lww_unreconciled_path.is_file()
+            && !lww_reconciled_marker_path(&db).exists();
+        if new_rules
+            && !restored_tseg_paths.is_empty()
+            && !dedup_already_durable
+            && tape_restore_has_span_overlap(&db, &restored_tseg_paths, kr.as_ref())?
+        {
+            let was_on = db.lww_read_dedup_needed.load(Ordering::Acquire);
+            set_lww_dedup_needed_durable(&db);
+            if !db.lww_unreconciled_path.is_file() {
+                if !was_on {
+                    db.lww_read_dedup_needed.store(false, Ordering::Release);
+                }
+                return Err(DbError::Storage(format!(
+                    "failed to persist LWW deduplication marker '{}'",
+                    db.lww_unreconciled_path.display()
+                )));
+            }
+        }
         let pre_register_flushed_lsn = db.columnar.flushed_lsn;
         db.merkle.invalidate_visibility();
         let mut restored_tape_ids = Vec::new();
 
         // Re-register every restored .tseg segment in active ColumnarStore & mark Hot
         let now = now_unix_nanos();
-        for (name, full) in &restored_tseg_paths {
+        for (idx, (name, full)) in restored_tseg_paths.iter().enumerate() {
+            if idx == 0 {
+                crate::fault_hooks::crash_point("tape_restore_before_register_segment");
+            }
             let sid = db.columnar.register_restored_segment(full)?;
+            if idx == 0 {
+                crate::fault_hooks::crash_point("tape_restore_after_first_register_segment");
+            }
             // Fast-forward WAL immediately after each registered segment so even a partial
             // failure on a later segment cannot leave `wal.next_lsn <= columnar.flushed_lsn`.
             let cur_flushed = db.columnar.flushed_lsn;
             db.wal.fast_forward_lsn(cur_flushed);
             // A restored segment (even a plain one without LWW attrs) can hold older
-            // versions of keys whose newer LWW version sits locally, or duplicate plain
-            // spans already mounted in another segment, and a persisted `lww_reconciled`
-            // would skip the open-time derive. Switch dedup on per segment, before a
-            // later entry can fail.
-            let dedup_already_durable = db.lww_read_dedup_needed.load(Ordering::Acquire)
-                && db.lww_unreconciled_path.exists()
-                && !lww_reconciled_marker_path(&db).exists();
-            if !dedup_already_durable {
-                let restored_seg = db
-                    .columnar
-                    .segments
-                    .iter()
-                    .find(|s| s.zonemap.segment_id == sid);
-                let needs_dedup = match restored_seg {
-                    None => true,
-                    Some(seg) => {
-                        db.memtable_has_lww_attrs()
-                            || db.has_active_lww_tombstones()
-                            || store_may_hold_lww_rows(&db.columnar)
-                            || seg.zonemap.may_have_duplicate_span_ids
-                            || restored_segment_shares_live_span_id(
-                                seg,
-                                &db.columnar.segments,
-                                &db.span_memtable,
-                            )
-                    }
-                };
-                if needs_dedup {
-                    set_lww_dedup_needed_durable(&db);
-                }
+            // versions of keys whose newer LWW version sits locally, and a persisted
+            // `lww_reconciled` would skip the open-time derive. Switch dedup on per
+            // segment, before a later entry can fail.
+            let restored_missing = !db
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == sid);
+            if restored_missing
+                || db.memtable_has_lww_attrs()
+                || db.has_active_lww_tombstones()
+                || store_may_hold_lww_rows(&db.columnar)
+            {
+                set_lww_dedup_needed_durable(&db);
             }
             if let Some(rec) = db.tier_manager.records.get_mut(&sid) {
                 if rec.tier == StorageTier::ArchiveTape {
@@ -42550,6 +42584,8 @@ impl TrajectDb {
             let has_pending = db.columnar.has_pending_cold();
             break (segs, ids, has_pending, merkle, use_wo);
         };
+        #[cfg(test)]
+        self.pause_maintenance("lww_files_read");
 
         // Phase 3: Off-lock single-pass segment probe (zero DB lock held, ZERO O(N²) rescans!).
         // For each segment: Bloom pre-filter across batch IDs -> read projected `(trace_id, span_id)`
@@ -46736,10 +46772,15 @@ fn segments_contain_span_id(
 }
 
 /// Batch variant of [`segments_contain_span_id`]: projects each candidate segment's
-/// `(TRACE_ID, SPAN_ID)` columns at most once per ingest batch instead of once per span.
+/// `(TRACE_ID, SPAN_ID)` columns at most once per batch instead of once per span.
+///
+/// When `read_cold_remote` is `true`, a cold object-store segment with a dual-Bloom hit reads its
+/// two ID columns instead of returning `true` conservatively; unreadable segments still count as
+/// an overlap.
 fn segments_contain_any_span_id(
     segments: &[Arc<ColumnarSegment>],
     candidates: &HashSet<(TraceId, SpanId)>,
+    read_cold_remote: bool,
 ) -> bool {
     if candidates.is_empty() || segments.is_empty() {
         return false;
@@ -46751,6 +46792,9 @@ fn segments_contain_any_span_id(
         if seg.live_row_count() == 0 {
             continue;
         }
+        if read_cold_remote && seg.verify_legacy_crc_before_prune().is_err() {
+            return true;
+        }
         let mut bloom_hit = false;
         for (tid, sid) in candidates {
             if seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid) {
@@ -46761,16 +46805,25 @@ fn segments_contain_any_span_id(
         if !bloom_hit {
             continue;
         }
-        if seg.is_cold_remote() || !seg.path.exists() {
+        if seg.is_cold_remote() {
+            if !read_cold_remote {
+                return true;
+            }
+        } else if !seg.path.exists() {
             return true;
         }
         match seg.read_projected_columns(id_mask) {
             Ok(proj) => {
-                if let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) {
-                    for (i, (&t, &s)) in tids.iter().zip(sids.iter()).enumerate() {
-                        if !seg.is_row_deleted(i) && candidates.contains(&(t, s)) {
-                            return true;
-                        }
+                let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) else {
+                    return true;
+                };
+                let expected = seg.zonemap.row_count as usize;
+                if tids.len() != expected || sids.len() != expected {
+                    return true;
+                }
+                for (i, (&t, &s)) in tids.iter().zip(sids.iter()).enumerate() {
+                    if !seg.is_row_deleted(i) && candidates.contains(&(t, s)) {
+                        return true;
                     }
                 }
             }
@@ -46780,51 +46833,100 @@ fn segments_contain_any_span_id(
     false
 }
 
-/// Returns `true` when `restored` shares any live `(trace_id, span_id)` with another mounted
-/// segment or the span memtable (or when its live IDs cannot be read safely).
-fn restored_segment_shares_live_span_id(
-    restored: &ColumnarSegment,
-    all_segments: &[Arc<ColumnarSegment>],
-    span_memtable: &StripedSpanMemTable,
-) -> bool {
-    if restored.live_row_count() == 0 {
-        return false;
-    }
-    let others: Vec<Arc<ColumnarSegment>> = all_segments
-        .iter()
-        .filter(|s| s.zonemap.segment_id != restored.zonemap.segment_id && s.live_row_count() > 0)
-        .cloned()
-        .collect();
-    let check_memtable = !span_memtable.is_empty();
-    if others.is_empty() && !check_memtable {
-        return false;
-    }
-    if restored.is_cold_remote() || !restored.path.exists() {
-        return true;
-    }
+/// Check once per tape, after flushing and before mounting any segment, whether any live
+/// `(trace_id, span_id)` appears twice across the tape's `.tseg` files (including files already
+/// mounted locally) or overlaps with any other mounted segment (or pending detached cold segment).
+fn tape_restore_has_span_overlap(
+    db: &DbInner,
+    restored_tseg_paths: &[(String, PathBuf)],
+    key_ring: Option<&crate::crypto::aead::KeyRing>,
+) -> Result<bool> {
     let mut id_mask = crate::storage::columnar_seg::ColMask::default();
     id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
     id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
-    let proj = match restored.read_projected_columns(id_mask) {
-        Ok(proj) => proj,
-        Err(_) => return true,
+
+    let mut tape_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+    let mut tape_mounted_indices: HashSet<usize> = HashSet::new();
+    let mut seen_tape_paths: HashSet<&Path> = HashSet::with_capacity(restored_tseg_paths.len());
+
+    let mut collect_live_ids = |seg: &ColumnarSegment| -> bool {
+        if seg.live_row_count() == 0 {
+            return false;
+        }
+        if !seg.is_cold_remote() && !seg.path.exists() {
+            return true;
+        }
+        let proj = match seg.read_projected_columns(id_mask) {
+            Ok(proj) => proj,
+            Err(_) => return true,
+        };
+        let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) else {
+            return true;
+        };
+        let expected = seg.zonemap.row_count as usize;
+        if tids.len() != expected || sids.len() != expected {
+            return true;
+        }
+        for (i, (&t, &s)) in tids.iter().zip(sids.iter()).enumerate() {
+            if seg.is_row_deleted(i) {
+                continue;
+            }
+            if !tape_ids.insert((t, s)) {
+                return true;
+            }
+        }
+        false
     };
-    let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) else {
-        return true;
-    };
-    let mut restored_ids = HashSet::with_capacity(restored.live_row_count() as usize);
-    for (i, (&t, &s)) in tids.iter().zip(sids.iter()).enumerate() {
-        if restored.is_row_deleted(i) {
+
+    for (_name, full) in restored_tseg_paths {
+        if !seen_tape_paths.insert(full.as_path()) {
             continue;
         }
-        if check_memtable && span_memtable.contains_span_id(&t, &s) {
-            return true;
+        if let Some((idx, seg)) = db
+            .columnar
+            .segments
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.remote_key.is_none() && s.path == *full)
+        {
+            tape_mounted_indices.insert(idx);
+            if collect_live_ids(seg) {
+                return Ok(true);
+            }
+            continue;
         }
-        if !restored_ids.insert((t, s)) {
-            return true;
+        let seg = ColumnarSegment::open_footer_only_with_options(full, key_ring.cloned(), false)?;
+        let sid = seg.zonemap.segment_id;
+        if let Some(pos) = db
+            .columnar
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == sid)
+            && db.columnar.segments[pos].remote_key.is_some()
+        {
+            // `register_restored_segment` replaces this cold remote mount in-place with `full`.
+            tape_mounted_indices.insert(pos);
+        }
+        if collect_live_ids(&seg) {
+            return Ok(true);
         }
     }
-    segments_contain_any_span_id(&others, &restored_ids)
+
+    if tape_ids.is_empty() {
+        return Ok(false);
+    }
+    if db.columnar.has_pending_cold() {
+        return Ok(true);
+    }
+    let other_mounted: Vec<Arc<ColumnarSegment>> = db
+        .columnar
+        .segments
+        .iter()
+        .enumerate()
+        .filter(|(idx, s)| !tape_mounted_indices.contains(idx) && s.live_row_count() > 0)
+        .map(|(_, s)| s.clone())
+        .collect();
+    Ok(segments_contain_any_span_id(&other_mounted, &tape_ids, true))
 }
 
 /// Durably write an LWW marker file: write and fsync the file through one handle, then fsync the
@@ -85987,5 +86089,357 @@ mod tests {
             .expect("OSP open must not count branch-only GdprPurgeTrace as needing remote upload coverage");
         drop(reopened_a);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_from_tape_raft_apply_entry_keeps_legacy_across_levels_and_single_server_repairs() {
+        let make_cfg = |root: &Path| {
+            let mut c = DbConfig::new(root.join("data"));
+            c.copy_allowed_dir = Some(root.to_path_buf());
+            c.auto_sketch_embeddings = false;
+            c.async_secondary_indexing = false;
+            c
+        };
+        let make_span = |user: &str, name: &str, out: &str, offset: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            user_id: user.into(),
+            output_text: out.into(),
+            start_ns: 1_700_000_000_000_000_000 + offset,
+            end_ns: 1_700_000_000_000_000_100 + offset,
+            ..Span::default()
+        };
+
+        // Under ApplyLevelScope 1, 2, and 3 inside a Raft apply entry:
+        // (1) overlapping plain span counts 2 (exact prior-release behavior),
+        // (2) repeating the same RESTORE on one server outside an entry repairs it to count 1,
+        // (3) post-purge repeat restore of an already-mounted segment is refused.
+        for level in [1u32, 2u32, 3u32] {
+            let root = std::env::temp_dir().join(format!(
+                "tdb_tape_raft_lvl_{level}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&root).unwrap();
+            let db = TrajectDb::open(make_cfg(&root)).unwrap();
+            let span = make_span("bob", "op_raft", "payload", 1);
+            db.ingest_span(span.clone()).unwrap();
+            let tape = root.join("raft_overlap.ttape");
+            db.archive_to_tape(&tape, None, true).unwrap();
+            db.ingest_span(span.clone()).unwrap();
+            db.query("FLUSH").unwrap();
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                u64::from(level),
+                || {
+                    let _apply = ReplicatedApplyGuard::enter(0);
+                    let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                    db.restore_from_tape(&tape).unwrap();
+                },
+            );
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(2),
+                "inside Raft apply entry at level {level}, overlapping restore must count 2"
+            );
+            assert!(
+                !root.join("data/lww_unreconciled").exists(),
+                "inside Raft apply entry at level {level}, dedup must remain off"
+            );
+
+            // Repeat the exact same RESTORE on one server (outside any Raft entry): must detect
+            // overlap from the already-mounted tape segment against the other mounted segment and
+            // repair the old double count to 1 (also across reopen).
+            db.restore_from_tape(&tape).unwrap();
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(1),
+                "repeat restore on one server must repair prior double count (level={level})"
+            );
+            assert!(root.join("data/lww_unreconciled").is_file());
+            drop(db);
+
+            let reopened = TrajectDb::open(make_cfg(&root)).unwrap();
+            assert_eq!(
+                reopened.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(1),
+                "repaired count must stay 1 after reopen (level={level})"
+            );
+            drop(reopened);
+            let _ = fs::remove_dir_all(&root);
+
+            // Post-purge repeat restore inside a Raft apply entry at level 1, 2, 3 must be refused.
+            let root_p = std::env::temp_dir().join(format!(
+                "tdb_tape_raft_purge_lvl_{level}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&root_p).unwrap();
+            let db_p = TrajectDb::open(make_cfg(&root_p)).unwrap();
+            let bob = make_span("bob", "bob_op", "bob retained", 1);
+            db_p.ingest_span(bob).unwrap();
+            let tape_p = root_p.join("raft_purge.ttape");
+            db_p.archive_to_tape(&tape_p, None, true).unwrap();
+            let alice = make_span("alice", "alice_op", "alice purged", 2);
+            db_p.ingest_span(alice).unwrap();
+            db_p.delete_user_data("alice").unwrap();
+            db_p.vacuum().unwrap();
+            assert!(root_p.join("data/chunks/repacked").exists());
+            db_p.restore_from_tape(&tape_p).unwrap();
+
+            let err = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                u64::from(level),
+                || {
+                    let _apply = ReplicatedApplyGuard::enter(0);
+                    let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                    db_p.restore_from_tape(&tape_p)
+                },
+            );
+            assert!(
+                err.is_err(),
+                "inside Raft apply entry at level {level}, repeat restore after purge must be refused"
+            );
+            drop(db_p);
+            let _ = fs::remove_dir_all(&root_p);
+        }
+
+        // Single-server migration (`ReplicatedApplyGuard` with NO Raft entry / `ApplyLevelScope`)
+        // must use the single-server rule and yield count 1.
+        let root_m = std::env::temp_dir().join(format!(
+            "tdb_tape_mig_single_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root_m).unwrap();
+        let db_m = TrajectDb::open(make_cfg(&root_m)).unwrap();
+        let span_m = make_span("bob", "mig_op", "mig payload", 1);
+        db_m.ingest_span(span_m.clone()).unwrap();
+        let tape_m = root_m.join("mig_overlap.ttape");
+        db_m.archive_to_tape(&tape_m, None, true).unwrap();
+        db_m.ingest_span(span_m).unwrap();
+        db_m.query("FLUSH").unwrap();
+        {
+            let _mig = ReplicatedApplyGuard::enter(0);
+            db_m.restore_from_tape(&tape_m).unwrap();
+        }
+        assert_eq!(
+            db_m.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(1),
+            "single-server migration outside Raft entry must count 1"
+        );
+        assert!(root_m.join("data/lww_unreconciled").is_file());
+        drop(db_m);
+        let _ = fs::remove_dir_all(&root_m);
+    }
+
+    #[test]
+    fn restore_from_tape_detects_intra_tape_overlap_unreadable_bucket_and_duplicate_segment_id() {
+        use crate::storage::object_store::{LocalFsObjectStore, ObjectStore};
+        use crate::storage::tiering::{
+            RetentionPolicy, read_and_verify_tape_archive, write_tape_archive,
+        };
+
+        let make_cfg = |root: &Path| {
+            let mut c = DbConfig::new(root.join("data"));
+            c.copy_allowed_dir = Some(root.to_path_buf());
+            c.auto_sketch_embeddings = false;
+            c.async_secondary_indexing = false;
+            c
+        };
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let mk = |tid, sid, name: &str, off: u64| Span {
+            trace_id: tid,
+            span_id: sid,
+            name: name.into(),
+            user_id: "bob".into(),
+            start_ns: base_ns + off,
+            end_ns: base_ns + off + 100,
+            ..Span::default()
+        };
+
+        // 1. Two `.tseg` files on one tape sharing a `(trace_id, span_id)` restored into an empty
+        // store must detect the overlap before mounting either segment and persist `lww_unreconciled`.
+        {
+            let root = std::env::temp_dir().join(format!(
+                "tdb_tape_intra_{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&root).unwrap();
+            let t = TraceId::new_random();
+            let s = SpanId::new_random();
+            let mut seg_entries = Vec::new();
+            let src = root.join("src");
+            let src_db = TrajectDb::open(make_cfg(&src)).unwrap();
+            for idx in 1..=2u64 {
+                src_db
+                    .ingest_span(mk(t, s, &format!("copy_{idx}"), idx))
+                    .unwrap();
+                src_db.query("FLUSH").unwrap();
+            }
+            drop(src_db);
+            let mut seg_paths: Vec<PathBuf> = fs::read_dir(src.join("data/segments"))
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tseg"))
+                .collect();
+            seg_paths.sort();
+            assert_eq!(seg_paths.len(), 2);
+            for seg_path in seg_paths {
+                let fname = seg_path.file_name().unwrap().to_string_lossy();
+                seg_entries.push((format!("segments/{fname}"), fs::read(&seg_path).unwrap()));
+            }
+            let dst = root.join("dst");
+            fs::create_dir_all(&dst).unwrap();
+            let combined = dst.join("intra_overlap.ttape");
+            write_tape_archive(&combined, &seg_entries).unwrap();
+
+            let db = TrajectDb::open(make_cfg(&dst)).unwrap();
+            db.restore_from_tape(&combined).unwrap();
+            assert!(dst.join("data/lww_unreconciled").is_file());
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(1)
+            );
+            drop(db);
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 2. A mounted bucket segment with a Bloom hit whose remote object is unreadable must
+        // count as an overlap and switch dedup ON.
+        {
+            let root = std::env::temp_dir().join(format!(
+                "tdb_tape_unreadable_bucket_{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&root).unwrap();
+            let bucket_dir = root.join("bucket");
+            let cold_store: Arc<dyn ObjectStore> =
+                Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
+            let mut cfg = make_cfg(&root);
+            cfg.cold_store = Some(cold_store.clone());
+            let db = TrajectDb::open(cfg).unwrap();
+
+            let t1 = TraceId::new_random();
+            let t2 = TraceId::new_random();
+            let s1 = SpanId::new_random();
+            let s2 = SpanId::new_random();
+            db.ingest_span(mk(t1, s1, "tape_span", 1)).unwrap();
+            let tape = root.join("t.ttape");
+            db.archive_to_tape(&tape, None, true).unwrap();
+
+            db.ingest_spans(vec![mk(t1, s2, "cold_a", 2), mk(t2, s1, "cold_b", 3)])
+                .unwrap();
+            db.query("FLUSH").unwrap();
+            db.set_retention_policy(RetentionPolicy {
+                policy_id: "cold_1h".into(),
+                warm_after_secs: Some(60),
+                cold_after_secs: Some(3_600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: base_ns,
+            })
+            .unwrap();
+            db.apply_retention(None, None, Some(base_ns + 7_200 * 1_000_000_000))
+                .unwrap();
+            assert!(!root.join("data/lww_unreconciled").exists());
+            drop(db);
+
+            // Reopen with cold_store so the cold segment has no local mmap and reads from the bucket.
+            let mut cfg2 = make_cfg(&root);
+            cfg2.cold_store = Some(cold_store);
+            let db = TrajectDb::open(cfg2).unwrap();
+            assert!(!root.join("data/lww_unreconciled").exists());
+
+            // Remove the object from the backing bucket directory so reading the two ID columns
+            // on the deterministic dual-Bloom hit fails.
+            for entry in fs::read_dir(&bucket_dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+            db.restore_from_tape(&tape).unwrap();
+            assert!(
+                root.join("data/lww_unreconciled").is_file(),
+                "unreadable bucket segment on Bloom hit must count as overlap"
+            );
+            drop(db);
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 3. Duplicate `segment_id` mounted at a second path:
+        //    - post-purge check must reject (not trust `.find()` on the first entry alone),
+        //    - pre-loop overlap check must still compare against the second mounted entry.
+        {
+            let root = std::env::temp_dir().join(format!(
+                "tdb_tape_dup_sid_{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&root).unwrap();
+            let db = TrajectDb::open(make_cfg(&root)).unwrap();
+            let shared_t = TraceId::new_random();
+            let shared_s = SpanId::new_random();
+            db.ingest_span(mk(shared_t, shared_s, "seg_one", 1)).unwrap();
+            let tape = root.join("seg1.ttape");
+            db.archive_to_tape(&tape, None, true).unwrap();
+
+            let alice = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "alice_op".into(),
+                user_id: "alice".into(),
+                output_text: "alice payload".into(),
+                start_ns: base_ns + 2,
+                end_ns: base_ns + 102,
+                ..Span::default()
+            };
+            db.ingest_span(alice).unwrap();
+            db.delete_user_data("alice").unwrap();
+            db.vacuum().unwrap();
+            assert!(root.join("data/chunks/repacked").exists());
+            db.restore_from_tape(&tape).unwrap();
+
+            // Construct a second local `.tseg` with the exact same `segment_id` at an alias path
+            // holding the same `(shared_t, shared_s)` span, and mount it alongside the first.
+            let (_, entries) = read_and_verify_tape_archive(&tape).unwrap();
+            let (_, seg_bytes) = entries
+                .into_iter()
+                .find(|(n, _)| n.starts_with("segments/") && n.ends_with(".tseg"))
+                .unwrap();
+            let alias_path = root.join("data/segments/seg_alias_dup_sid.tseg");
+            fs::write(&alias_path, &seg_bytes).unwrap();
+            let alias_seg = Arc::new(
+                ColumnarSegment::open_footer_only_with_options(&alias_path, None, false).unwrap(),
+            );
+            {
+                let mut inner = db.inner.write().unwrap();
+                inner.columnar.segments.push(alias_seg);
+                // Overlap check must see `alias_seg` in `other_mounted` (matched by exact path,
+                // not naive `segment_id` exclusion) and report overlap!
+                let seg_rel = format!(
+                    "segments/{}",
+                    inner.columnar.segments[0]
+                        .path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                );
+                let paths = vec![(seg_rel, inner.columnar.segments[0].path.clone())];
+                assert!(
+                    tape_restore_has_span_overlap(&inner, &paths, None).unwrap(),
+                    "duplicate segment_id at another path must still be checked for overlap"
+                );
+            }
+            assert!(
+                db.restore_from_tape(&tape).is_err(),
+                "post-purge verification must reject when a second mounted segment with the same segment_id has a different path"
+            );
+            drop(db);
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }
