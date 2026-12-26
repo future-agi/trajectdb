@@ -360,7 +360,7 @@ fn test_exact_values_and_kill_query() {
     // 7. End-to-end KILL QUERY on a heavy sliding quantileExactWeighted window query
     db.query("CREATE TABLE ev_kill (ts Int64, amount Float64) ENGINE = MergeTree ORDER BY ts")
         .unwrap();
-    for chunk in 0..10 {
+    for chunk in 0..30 {
         let vals: Vec<String> = (0..300)
             .map(|i| {
                 let id = chunk * 300 + i + 1;
@@ -377,7 +377,7 @@ fn test_exact_values_and_kill_query() {
     let handle = std::thread::spawn(move || {
         started_bg.store(true, Ordering::Release);
         db_bg.query(
-            "SELECT ts, quantileExactWeighted(0.5)(amount, 1) OVER (ORDER BY ts ROWS BETWEEN 2500 PRECEDING AND CURRENT ROW) FROM ev_kill LIMIT 5",
+            "SELECT ts, quantileExactWeighted(0.5)(amount, 1) OVER (ORDER BY ts ROWS BETWEEN 7500 PRECEDING AND CURRENT ROW) FROM ev_kill LIMIT 5",
         )
     });
 

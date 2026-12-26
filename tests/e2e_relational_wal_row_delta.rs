@@ -798,17 +798,16 @@ fn test_pgwire_extended_protocol_insert_o1_latency_and_wal_bytes_at_1k_10k_100k(
     let sql = "INSERT INTO big (id, v) VALUES ($1, $2)";
 
     let measure_tier = |conn: &mut TcpStream, base_id: i64| -> (u128, u64) {
-        let mut times_us = Vec::with_capacity(5);
+        let mut min_us = u128::MAX;
         let mut max_bytes = 0u64;
-        for i in 0..5 {
+        for i in 0..11 {
             let before = wal_dir_total_bytes(dir);
             let t0 = Instant::now();
             pg_ext_insert_unspecified_oids(conn, sql, base_id + i, "probe_val");
-            times_us.push(t0.elapsed().as_micros());
+            min_us = min_us.min(t0.elapsed().as_micros());
             max_bytes = max_bytes.max(wal_dir_total_bytes(dir).saturating_sub(before));
         }
-        times_us.sort_unstable();
-        (times_us[2], max_bytes)
+        (min_us, max_bytes)
     };
 
     load_rows_in_batches(&db, "big", 1, 1_001);

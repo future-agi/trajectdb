@@ -1218,6 +1218,11 @@ fn test_cross_group_mtls_and_allowlist_sender_rejected() {
         st_before_attach, 503,
         "mTLS append_entries before first add_shard must return 503, got {st_before_attach}: {body_before_attach}"
     );
+    assert!(
+        body_before_attach.contains("\"processed\":false")
+            && body_before_attach.contains("\"reason\":\"unavailable\""),
+        "pre-attach 503 body must include processed=false and reason=unavailable, got: {body_before_attach}"
+    );
 
     let db0 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db0"))).unwrap());
     let db1 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db1"))).unwrap());

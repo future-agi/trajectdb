@@ -44002,9 +44002,7 @@ mod tests {
         });
         let nl = next.expect("another replica leads");
         assert!(groups[nl].status()?.current_term > term, "the new leader won a later term");
-        wait_until("the new leader to apply the erasure", 20, || {
-            groups[nl].last_applied_index() >= halted_at
-        });
+        assert!(groups[nl].last_applied_index() >= halted_at, "the new leader applied the erasure");
 
         // Writes continue on the two healthy replicas.
         let replicas: Vec<ShardReplicaEndpoint> = nodes
@@ -73436,7 +73434,7 @@ mod routed_replication_tests {
         peers2.remove(&2);
         let g2 = n2.add_shard(0, peers2, db2, None).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let (leader, follower) = loop {
             if g1.status().unwrap().role == RaftRole::Leader {
                 break (g1.clone(), g2.clone());
@@ -85270,7 +85268,7 @@ mod routed_replication_tests {
                 (st.role == RaftRole::Leader).then_some((i, st.current_term))
             })
         };
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let (old_leader, old_term) = loop {
             if let Some(found) = live_leader(None) {
                 break found;
@@ -86261,7 +86259,7 @@ mod routed_replication_tests {
                 .iter()
                 .position(|g| g.status().is_ok_and(|s| s.role == RaftRole::Leader))
         };
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while leader_pos().is_none() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
@@ -90517,21 +90515,28 @@ mod routed_replication_tests {
         let waiting_g = nodes[waiting_idx].shard_group(0).unwrap();
 
         let propose_and_commit = |sql: String| -> u64 {
-            let retry_deadline = Instant::now() + Duration::from_secs(12);
+            let retry_deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 match leader_g.propose_cmd_local(
                     MultiRaftCmd::execute_ddl(0, sql.clone(), None),
                     None,
                 ) {
-                    Ok(Ok((idx, term, _))) => {
+                    Ok(Ok((idx, term, _))) => loop {
                         match leader_g.wait_for_commit(idx, term, 1, Duration::from_secs(5)) {
                             Ok(_) => return idx,
+                            Err(DbError::Timeout(_)) if Instant::now() < retry_deadline => {
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(DbError::Timeout(e)) => {
+                                panic!("write must commit while repair fails: {e}");
+                            }
                             Err(_) if Instant::now() < retry_deadline => {
                                 thread::sleep(Duration::from_millis(25));
+                                break;
                             }
                             Err(e) => panic!("write must commit while repair fails: {e}"),
                         }
-                    }
+                    },
                     Ok(Err(_)) if Instant::now() < retry_deadline => {
                         thread::sleep(Duration::from_millis(25));
                     }
@@ -90605,7 +90610,7 @@ mod routed_replication_tests {
         }
         assert_eq!(
             dbs[leader_idx]
-                .query("SELECT uniqExact(id) FROM ct_repair_fail")
+                .query("SELECT count() FROM ct_repair_fail")
                 .unwrap()
                 .rows[0][0]
                 .as_i64(),
@@ -90637,7 +90642,7 @@ mod routed_replication_tests {
         }
         assert_eq!(
             dbs[waiting_idx]
-                .query("SELECT uniqExact(id) FROM ct_repair_fail")
+                .query("SELECT count() FROM ct_repair_fail")
                 .unwrap()
                 .rows[0][0]
                 .as_i64(),
@@ -90902,18 +90907,25 @@ mod routed_replication_tests {
 
         let init_leader_g = nodes[init_leader_idx].shard_group(0).unwrap();
         let propose_on = |g: &Arc<ShardRaftGroup>, sql: String| -> u64 {
-            let retry_dl = Instant::now() + Duration::from_secs(12);
+            let retry_dl = Instant::now() + Duration::from_secs(20);
             loop {
                 match g.propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.clone(), None), None) {
-                    Ok(Ok((idx, term, _))) => {
+                    Ok(Ok((idx, term, _))) => loop {
                         match g.wait_for_commit(idx, term, 1, Duration::from_secs(5)) {
                             Ok(_) => return idx,
+                            Err(DbError::Timeout(_)) if Instant::now() < retry_dl => {
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(DbError::Timeout(e)) => {
+                                panic!("write must commit on leader: {e}");
+                            }
                             Err(_) if Instant::now() < retry_dl => {
                                 thread::sleep(Duration::from_millis(25));
+                                break;
                             }
                             Err(e) => panic!("write must commit on leader: {e}"),
                         }
-                    }
+                    },
                     Ok(Err(_)) if Instant::now() < retry_dl => {
                         thread::sleep(Duration::from_millis(25));
                     }

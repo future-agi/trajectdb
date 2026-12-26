@@ -6,11 +6,15 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::ports::{
+    ManagedChild, reserve_bound_ports, retry_on_addr_in_use, wait_ready_or_addr_in_use,
+};
 
 use trajectdb::cluster::multi_raft::MultiRaftCmd;
 use trajectdb::codec::base64::base64_decode;
@@ -28,48 +32,6 @@ fn make_temp_dir(label: &str) -> PathBuf {
     ));
     fs::create_dir_all(&dir).expect("create temp test dir");
     dir
-}
-
-fn free_local_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
-}
-
-struct ChildGuard {
-    child: Option<Child>,
-}
-
-impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child: Some(child) }
-    }
-
-    /// Exit status of the child if it has already exited. Never blocks.
-    fn try_wait(&mut self) -> Option<ExitStatus> {
-        self.child.as_mut().and_then(|c| c.try_wait().ok().flatten())
-    }
-}
-
-/// Panics with the exit status and captured stderr of `child` if it has already exited. A server
-/// this test launched must stay up for the whole test, so an early exit is the failure to report.
-fn panic_if_exited(child: &mut ChildGuard, label: &str, stderr_path: &Path) {
-    if let Some(status) = child.try_wait() {
-        let stderr = fs::read_to_string(stderr_path)
-            .unwrap_or_else(|e| format!("<cannot read {}: {e}>", stderr_path.display()));
-        panic!(
-            "{label} exited ({status}) before the cluster was healthy; stderr ({}):\n{stderr}",
-            stderr_path.display()
-        );
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
 }
 
 fn http_request(
@@ -566,118 +528,112 @@ fn run_multiraft_score_tombstones(mode: &str) {
         .expect("write keys");
     }
 
-    let http_addrs: Vec<String> = (0..3)
-        .map(|_| format!("127.0.0.1:{}", free_local_port()))
-        .collect();
-    let raft_addrs: Vec<String> = (0..3)
-        .map(|_| format!("127.0.0.1:{}", free_local_port()))
-        .collect();
-    let coord_addr = format!("127.0.0.1:{}", free_local_port());
+    let (children, http_addrs, raft_addrs, coord_addr) =
+        retry_on_addr_in_use(4, &format!("score_tombstones_{mode}"), |attempt| {
+            let attempt_dir = dir.join(format!("try{attempt}"));
+            fs::create_dir_all(&attempt_dir).expect("create attempt dir");
+            let bound = reserve_bound_ports(7);
+            let http_addrs: Vec<String> = (0..3)
+                .map(|i| format!("127.0.0.1:{}", bound[i].0))
+                .collect();
+            let raft_addrs: Vec<String> = (3..6)
+                .map(|i| format!("127.0.0.1:{}", bound[i].0))
+                .collect();
+            let coord_addr = format!("127.0.0.1:{}", bound[6].0);
 
-    let peers_spec = format!(
-        "1={},2={},3={}",
-        raft_addrs[0], raft_addrs[1], raft_addrs[2]
-    );
-    let multi_raft_shards_spec = format!(
-        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
-        http_addrs[0],
-        raft_addrs[0],
-        http_addrs[1],
-        raft_addrs[1],
-        http_addrs[2],
-        raft_addrs[2]
-    );
+            let peers_spec = format!(
+                "1={},2={},3={}",
+                raft_addrs[0], raft_addrs[1], raft_addrs[2]
+            );
+            let multi_raft_shards_spec = format!(
+                "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+                http_addrs[0],
+                raft_addrs[0],
+                http_addrs[1],
+                raft_addrs[1],
+                http_addrs[2],
+                raft_addrs[2]
+            );
 
-    let mut shard_procs = Vec::new();
-    let mut shard_stderr_paths = Vec::new();
-    for idx in 0..3usize {
-        let node_id = (idx + 1) as u64;
-        let data_dir = dir.join(format!("s0_n{node_id}"));
-        let mut cmd = Command::new(bin);
-        cmd.args([
-            "serve",
-            "--data",
-            data_dir.to_str().unwrap(),
-            "--bind",
-            &http_addrs[idx],
-            "--workers",
-            "4",
-            "--drain-secs",
-            "0",
-            "--scrub-interval-secs",
-            "0",
-            "--multi-raft-shard-id",
-            "0",
-            "--multi-raft-node-id",
-            &node_id.to_string(),
-            "--multi-raft-bind",
-            &raft_addrs[idx],
-            "--multi-raft-peers",
-            &peers_spec,
-            "--multi-raft-heartbeat-ms",
-            "30",
-            "--multi-raft-election-timeout-ms",
-            "180",
-        ]);
-        if mode != "noauth" {
-            cmd.args(["--api-keys-file", keys_file.to_str().unwrap()]);
-        }
-        // Stderr goes to a file (not a pipe, which could fill and block the child), so a child
-        // that exits early can be reported with its error.
-        let stderr_path = dir.join(format!("s0_n{node_id}.stderr"));
-        let stderr_file = fs::File::create(&stderr_path).expect("create shard stderr file");
-        shard_procs.push(ChildGuard::new(
-            cmd.stdout(Stdio::null())
-                .stderr(Stdio::from(stderr_file))
-                .spawn()
-                .expect("spawn serve"),
-        ));
-        shard_stderr_paths.push(stderr_path);
-    }
-
-    let mut coord_cmd = Command::new(bin);
-    coord_cmd.args([
-        "coordinator",
-        "--bind",
-        &coord_addr,
-        "--workers",
-        "8",
-        "--drain-secs",
-        "0",
-        "--multi-raft-shards",
-        &multi_raft_shards_spec,
-    ]);
-    if mode != "noauth" {
-        coord_cmd.args(["--api-keys-file", keys_file.to_str().unwrap()]);
-    }
-    let coord_stderr_path = dir.join("coordinator.stderr");
-    let coord_stderr_file =
-        fs::File::create(&coord_stderr_path).expect("create coordinator stderr file");
-    let mut coord_proc = ChildGuard::new(
-        coord_cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(coord_stderr_file))
-            .spawn()
-            .expect("spawn coordinator"),
-    );
-
-    wait_until(Duration::from_secs(12), "cluster healthy", || {
-        let healthy = http_addrs
-            .iter()
-            .all(|a| http_request(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
-            && http_request(&coord_addr, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200);
-        if !healthy {
-            // A child that has exited can never become healthy: report its exit status and
-            // stderr now instead of the bare timeout.
-            for (idx, (child, stderr_path)) in
-                shard_procs.iter_mut().zip(&shard_stderr_paths).enumerate()
-            {
-                panic_if_exited(child, &format!("shard 0 node {}", idx + 1), stderr_path);
+            let mut shard_cmds = Vec::with_capacity(3);
+            for idx in 0..3usize {
+                let node_id = (idx + 1) as u64;
+                let data_dir = attempt_dir.join(format!("s0_n{node_id}"));
+                let mut cmd = Command::new(bin);
+                cmd.args([
+                    "serve",
+                    "--data",
+                    data_dir.to_str().unwrap(),
+                    "--bind",
+                    &http_addrs[idx],
+                    "--workers",
+                    "4",
+                    "--drain-secs",
+                    "0",
+                    "--scrub-interval-secs",
+                    "0",
+                    "--multi-raft-shard-id",
+                    "0",
+                    "--multi-raft-node-id",
+                    &node_id.to_string(),
+                    "--multi-raft-bind",
+                    &raft_addrs[idx],
+                    "--multi-raft-peers",
+                    &peers_spec,
+                    "--multi-raft-heartbeat-ms",
+                    "30",
+                    "--multi-raft-election-timeout-ms",
+                    "180",
+                ]);
+                if mode != "noauth" {
+                    cmd.args(["--api-keys-file", keys_file.to_str().unwrap()]);
+                }
+                let stderr_path = attempt_dir.join(format!("s0_n{node_id}.stderr"));
+                shard_cmds.push((format!("shard 0 node {node_id}"), cmd, stderr_path));
             }
-            panic_if_exited(&mut coord_proc, "coordinator", &coord_stderr_path);
-        }
-        healthy
-    });
+
+            let mut coord_cmd = Command::new(bin);
+            coord_cmd.args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--workers",
+                "8",
+                "--drain-secs",
+                "0",
+                "--multi-raft-shards",
+                &multi_raft_shards_spec,
+            ]);
+            if mode != "noauth" {
+                coord_cmd.args(["--api-keys-file", keys_file.to_str().unwrap()]);
+            }
+            let coord_stderr_path = attempt_dir.join("coordinator.stderr");
+
+            drop(bound);
+            let mut children = Vec::with_capacity(4);
+            for (label, mut cmd, stderr_path) in shard_cmds {
+                children.push(
+                    ManagedChild::spawn(label, &mut cmd, stderr_path).expect("spawn serve"),
+                );
+            }
+            children.push(
+                ManagedChild::spawn("coordinator", &mut coord_cmd, coord_stderr_path)
+                    .expect("spawn coordinator"),
+            );
+
+            wait_ready_or_addr_in_use(
+                Duration::from_secs(12),
+                "cluster healthy",
+                &mut children,
+                || {
+                    http_addrs.iter().all(|a| {
+                        http_request(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+                    }) && http_request(&coord_addr, "GET", "/health", &[], None)
+                        .is_ok_and(|(c, _)| c == 200)
+                },
+            )?;
+            Ok((children, http_addrs, raft_addrs, coord_addr))
+        });
     wait_until(Duration::from_secs(10), "leader elected", || {
         raft_addrs.iter().any(|ra| {
             http_request(ra, "GET", "/raft/group/0/status", &[], None)
@@ -714,6 +670,7 @@ fn run_multiraft_score_tombstones(mode: &str) {
     run_score_tombstone_suite(&coord_addr, auth_hdr, tenant_extra, &http_addrs, read_auth);
     assert_all_replicas_score_state(&http_addrs, read_auth);
 
+    drop(children);
     let _ = fs::remove_dir_all(&dir);
 }
 
