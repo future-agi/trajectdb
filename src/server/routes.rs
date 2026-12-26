@@ -6676,7 +6676,7 @@ fn apply_span_builtin_extensions(db: &TrajectDb, raw_json: &JsonValue, sp: &mut 
     apply_span_builtin_extensions_with_exts(&exts, raw_json, sp);
 }
 
-fn apply_span_builtin_extensions_with_exts(
+pub(crate) fn apply_span_builtin_extensions_with_exts(
     exts: &[crate::engine::BuiltinColumnExtension],
     raw_json: &JsonValue,
     sp: &mut Span,
@@ -27050,9 +27050,17 @@ fn exec_manage_branch_json(
     }
 }
 
-fn resolve_request_branch_opt(req: &HttpRequest, body_val: Option<&JsonValue>) -> Option<String> {
+pub(crate) fn resolve_request_branch_opt(
+    req: &HttpRequest,
+    body_val: Option<&JsonValue>,
+) -> Option<String> {
     parse_query_param(&req.query, "branch")
-        .or_else(|| req.headers.get("x-trajectdb-branch").cloned())
+        .or_else(|| {
+            req.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-branch"))
+                .map(|(_, v)| v.clone())
+        })
         .or_else(|| {
             body_val
                 .and_then(|v| v.get("branch").or_else(|| v.get("branch_name")))

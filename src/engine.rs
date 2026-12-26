@@ -16126,15 +16126,7 @@ impl TrajectDb {
 
         // RT4-P0-2: Reject untrusted external spans forging internal FastCDC blob pointer prefixes
         // (`__tdb_cdc__:` / `__tdb_cdc_json__:`) so callers cannot read another tenant's Merkle blobs!
-        for sp in &spans {
-            for av in sp.attributes.values() {
-                if attr_contains_forged_cdc_prefix(av) {
-                    return Err(DbError::InvalidArgument(
-                        "span attribute uses reserved internal FastCDC blob pointer prefix".into(),
-                    ));
-                }
-            }
-        }
+        reject_reserved_cdc_attr_prefix(&spans)?;
 
         struct ActiveWriterGuard<'a>(&'a AtomicUsize);
         impl Drop for ActiveWriterGuard<'_> {
@@ -40751,15 +40743,7 @@ impl TrajectDb {
         }
         self.refuse_span_write_without_master_key()?;
         self.enforce_geo_residency_for_spans(&spans)?;
-        for sp in &spans {
-            for av in sp.attributes.values() {
-                if attr_contains_forged_cdc_prefix(av) {
-                    return Err(DbError::InvalidArgument(
-                        "span attribute uses reserved internal FastCDC blob pointer prefix".into(),
-                    ));
-                }
-            }
-        }
+        reject_reserved_cdc_attr_prefix(&spans)?;
         // Replicated Multi-Raft apply always stays append-only (matching `POST /api/v1/spans/batch`
         // and `MultiRaftCmd::IngestSpanBatch`) because local segment layout, cold/tape tiering,
         // compaction merges, and per-node PII redaction / auto-cost settings are node-local.
@@ -54109,6 +54093,20 @@ fn attr_contains_forged_cdc_prefix(v: &JsonValue) -> bool {
     }
 }
 
+/// Reject any span whose attributes start with an internal FastCDC blob pointer prefix.
+pub(crate) fn reject_reserved_cdc_attr_prefix(spans: &[Span]) -> Result<()> {
+    for sp in spans {
+        for av in sp.attributes.values() {
+            if attr_contains_forged_cdc_prefix(av) {
+                return Err(DbError::InvalidArgument(
+                    "span attribute uses reserved internal FastCDC blob pointer prefix".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stored SQL template and originating listener dialect flags recorded at `PREPARE` time.
 #[derive(Debug, Clone)]
 pub struct PreparedStatementEntry {
@@ -58443,6 +58441,9 @@ impl TrajectDb {
                 None,
             )?;
             return Ok(live_ids);
+        }
+        if !crate::cluster::apply_level::in_scoped_apply_level() {
+            reject_reserved_cdc_attr_prefix(&spans)?;
         }
         if !crate::cluster::apply_level::legacy_spans_clear_epoch_active() {
             let clear_epoch = self.write_epoch_for_current_apply();

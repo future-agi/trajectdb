@@ -16401,6 +16401,23 @@ impl ShardRaftGroup {
                             .flatten()
                     },
                 )?;
+                {
+                    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(kms_level);
+                    crate::query::executor::pre_check_branch_span_cdc_prefix_batch(
+                        &self.db,
+                        std::slice::from_ref(&stmt),
+                        crate::query::lexer::SqlDialect::Standard,
+                        "default",
+                        caller_role.as_deref(),
+                        None,
+                        |name| {
+                            self.db
+                                .get_prepared_statement_with_dialect(caller_role.as_deref(), name)
+                                .ok()
+                                .flatten()
+                        },
+                    )?;
+                }
                 let mut ddl_branch_ops = Vec::new();
                 let mut ddl_sim_prepared = HashMap::new();
                 if let Err(e) = self.db.extract_branch_ops_from_statement(
@@ -16913,6 +16930,13 @@ impl ShardRaftGroup {
                 {
                     pre_check_apply_level = Some(effective_level);
                 }
+                pre_check_http_write_branch_cdc_prefix(
+                    &self.db,
+                    &auth_req,
+                    verified.resolved_role.as_deref(),
+                    verified.is_superuser,
+                    effective_level,
+                )?;
                 let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
                 if method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/admin/migrations/record"
@@ -28988,6 +29012,327 @@ fn pre_check_http_write_search_predicates(
             .ok()
             .flatten()
     })
+}
+
+fn pre_check_json_span_body_cdc_prefix(
+    db: &TrajectDb,
+    body: &[u8],
+    require_branch_req: Option<&HttpRequest>,
+) -> Result<()> {
+    let Ok(body_str) = std::str::from_utf8(body) else {
+        return Ok(());
+    };
+    let Ok(val) = json::parse(body_str) else {
+        return Ok(());
+    };
+    if let Some(req) = require_branch_req {
+        let targets_branch = crate::server::routes::resolve_request_branch_opt(req, Some(&val))
+            .is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH);
+        if !targets_branch {
+            return Ok(());
+        }
+    }
+    let span_exts = db.builtin_table_extensions("spans");
+    let mut spans = Vec::new();
+    let mut push_item = |item: &JsonValue| {
+        if let Ok(mut s) = Span::from_json(item) {
+            crate::server::routes::apply_span_builtin_extensions_with_exts(
+                &span_exts, item, &mut s,
+            );
+            spans.push(s);
+        }
+    };
+    match &val {
+        JsonValue::Array(arr) => {
+            for item in arr {
+                push_item(item);
+            }
+        }
+        JsonValue::Object(obj) => {
+            if let Some(JsonValue::Array(arr)) = obj.get("spans") {
+                for item in arr {
+                    push_item(item);
+                }
+            } else {
+                push_item(&val);
+            }
+        }
+        _ => {}
+    }
+    crate::engine::reject_reserved_cdc_attr_prefix(&spans)
+}
+
+fn pre_check_mcp_write_spans_cdc_prefix(db: &TrajectDb, args: &JsonValue) -> Result<()> {
+    let span_exts = db.builtin_table_extensions("spans");
+    let mut spans = Vec::new();
+    let mut push_item = |item: &JsonValue| {
+        if let Ok(mut s) = Span::from_json(item) {
+            crate::server::routes::apply_span_builtin_extensions_with_exts(
+                &span_exts, item, &mut s,
+            );
+            spans.push(s);
+        }
+    };
+    if let Some(arr) = args.get("spans").and_then(|v| v.as_array()) {
+        for item in arr {
+            push_item(item);
+        }
+    } else if let Some(single) = args.get("span") {
+        push_item(single);
+    }
+    crate::engine::reject_reserved_cdc_attr_prefix(&spans)
+}
+
+struct HttpSqlBranchCdcOpts<'a> {
+    dialect: crate::query::lexer::SqlDialect,
+    active_db: &'a str,
+    resolved_role: Option<&'a str>,
+    is_superuser: bool,
+    request_branch: Option<&'a str>,
+    apply_level: u32,
+}
+
+fn pre_check_sql_texts_branch_cdc_prefix(
+    db: &TrajectDb,
+    texts: &[String],
+    opts: &HttpSqlBranchCdcOpts<'_>,
+) -> Result<()> {
+    let may_have_insert_or_exec = |t: &String| {
+        let b = t.as_bytes();
+        b.windows(6).any(|w| w.eq_ignore_ascii_case(b"insert"))
+            || b.windows(7).any(|w| w.eq_ignore_ascii_case(b"execute"))
+    };
+    if !texts.iter().any(may_have_insert_or_exec) {
+        return Ok(());
+    }
+    let mut batch_stmts = Vec::new();
+    for text in texts {
+        match crate::query::parser::parse_query_with_dialect(text, opts.dialect) {
+            Ok(stmt) => batch_stmts.push(stmt),
+            Err(_) => {
+                let pieces =
+                    crate::storage::migrations::split_migration_sql_at(opts.apply_level, text)
+                        .unwrap_or_else(|_| crate::storage::migrations::split_sql_statements(text));
+                for piece in pieces {
+                    if let Ok(stmt) =
+                        crate::query::parser::parse_query_with_dialect(&piece, opts.dialect)
+                    {
+                        batch_stmts.push(stmt);
+                    }
+                }
+            }
+        }
+    }
+    crate::query::executor::pre_check_branch_span_cdc_prefix_batch(
+        db,
+        &batch_stmts,
+        opts.dialect,
+        opts.active_db,
+        opts.resolved_role,
+        opts.request_branch,
+        |name| {
+            db.get_prepared_statement_with_dialect(opts.resolved_role, name)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    if opts.is_superuser && opts.resolved_role.is_some() {
+                        db.get_prepared_statement_with_dialect(None, name)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    }
+                })
+        },
+    )
+}
+
+/// Pre-check a replicated HTTP or MCP write before it is appended to the Raft log, refusing any
+/// branch span write whose attributes start with a reserved internal FastCDC blob pointer prefix.
+/// Runs at every apply level so leaders refuse new writes before the log while preserving existing
+/// apply semantics for previously committed entries.
+fn pre_check_http_write_branch_cdc_prefix(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    resolved_role: Option<&str>,
+    is_superuser: bool,
+    apply_level: u32,
+) -> Result<()> {
+    if crate::engine::in_replicated_apply() || current_raft_apply_entry().is_some() {
+        return Ok(());
+    }
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return Ok(());
+    }
+    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+    let trimmed = req.path.trim_end_matches('/');
+
+    // Direct branch span write: POST /api/v1/branches/<name>/spans
+    let segs: Vec<&str> = trimmed
+        .strip_prefix('/')
+        .unwrap_or(trimmed)
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.len() == 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "branches"
+        && segs[4] == "spans"
+    {
+        return pre_check_json_span_body_cdc_prefix(db, &req.body, None);
+    }
+
+    // Native span ingest targeting a non-main branch: POST /api/v1/spans, /api/v1/spans/batch
+    if matches!(trimmed, "/api/v1/spans" | "/api/v1/spans/batch") {
+        let header_or_query_branch = crate::server::routes::resolve_request_branch_opt(req, None);
+        let may_have_body_branch = header_or_query_branch.is_some()
+            || req.body.windows(6).any(|w| w == b"branch")
+            || req.body.windows(2).any(|w| w == b"\\u");
+        if may_have_body_branch {
+            return pre_check_json_span_body_cdc_prefix(db, &req.body, Some(req));
+        }
+        return Ok(());
+    }
+
+    // OTLP ingest targeting a non-main branch: POST /v1/traces
+    if trimmed == "/v1/traces" {
+        let targets_branch = crate::server::routes::resolve_request_branch_opt(req, None)
+            .is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH);
+        if !targets_branch {
+            return Ok(());
+        }
+        let content_encoding = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, v)| v.as_str());
+        let body_cow: std::borrow::Cow<'_, [u8]> = if let Some(ce) = content_encoding {
+            match crate::server::http::decompress_http_request_body(
+                &req.body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            ) {
+                Ok(decompressed) => std::borrow::Cow::Owned(decompressed),
+                Err(_) => return Ok(()),
+            }
+        } else {
+            std::borrow::Cow::Borrowed(&req.body)
+        };
+        let body_bytes = body_cow.as_ref();
+        let parsed_spans = if req.is_otlp_protobuf() {
+            crate::ingest::otlp::parse_otlp_protobuf(body_bytes).ok()
+        } else {
+            std::str::from_utf8(body_bytes)
+                .ok()
+                .and_then(|s| crate::ingest::otlp::parse_otlp_json(s).ok())
+        };
+        if let Some(spans) = parsed_spans {
+            crate::engine::reject_reserved_cdc_attr_prefix(&spans)?;
+        }
+        return Ok(());
+    }
+
+    // MCP tool calls: manage_branch write_spans and trajectdb_query_sql
+    if trimmed == "/mcp" {
+        let Ok(body_text) = std::str::from_utf8(&req.body) else {
+            return Ok(());
+        };
+        let Ok(val) = json::parse(body_text) else {
+            return Ok(());
+        };
+        if val.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
+            return Ok(());
+        }
+        let Some(params) = val.get("params") else {
+            return Ok(());
+        };
+        let tool = params.get("name").and_then(|v| v.as_str());
+        let Some(args) = params.get("arguments") else {
+            return Ok(());
+        };
+        if tool == Some("manage_branch")
+            && args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("write_spans"))
+        {
+            return pre_check_mcp_write_spans_cdc_prefix(db, args);
+        }
+        if tool == Some("trajectdb_query_sql")
+            && let Some(sql) = args
+                .get("query")
+                .or_else(|| args.get("sql"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let dialect = if req.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                    && v.trim().eq_ignore_ascii_case("clickhouse")
+            }) {
+                crate::query::lexer::SqlDialect::ClickHouse
+            } else {
+                crate::query::lexer::SqlDialect::Standard
+            };
+            let texts = [sql.to_string()];
+            let opts = HttpSqlBranchCdcOpts {
+                dialect,
+                active_db: "default",
+                resolved_role,
+                is_superuser,
+                request_branch: None,
+                apply_level,
+            };
+            return pre_check_sql_texts_branch_cdc_prefix(db, &texts, &opts);
+        }
+        return Ok(());
+    }
+
+    // SQL endpoints: /api/v1/query, ClickHouse /, and migrations (record & rollback)
+    let (texts, dialect, request_branch) = if req.path == "/" {
+        let legacy_param_binding =
+            apply_level < crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING;
+        let sql_opt = match crate::server::routes::clickhouse_http_substituted_sql(
+            req,
+            legacy_param_binding,
+        ) {
+            Some(Ok(s)) => Some(s),
+            _ => crate::server::routes::clickhouse_http_handler_sql(req),
+        };
+        let req_br = crate::server::routes::resolve_request_branch_opt(req, None);
+        (
+            sql_opt.into_iter().collect::<Vec<_>>(),
+            crate::query::lexer::SqlDialect::ClickHouse,
+            req_br,
+        )
+    } else {
+        let (texts, dialect) = replicated_http_write_sql_texts(db, req, apply_level)?;
+        let req_br = if trimmed == "/api/v1/query" {
+            let parsed_body = std::str::from_utf8(&req.body)
+                .ok()
+                .and_then(|s| json::parse(s).ok());
+            crate::server::routes::resolve_request_branch_opt(req, parsed_body.as_ref())
+        } else {
+            None
+        };
+        (texts, dialect, req_br)
+    };
+    if texts.is_empty() {
+        return Ok(());
+    }
+    let active_db = crate::server::routes::resolve_clickhouse_http_database(req)
+        .map(|(d, _)| d)
+        .unwrap_or_else(|_| "default".to_string());
+    let opts = HttpSqlBranchCdcOpts {
+        dialect,
+        active_db: &active_db,
+        resolved_role,
+        is_superuser,
+        request_branch: request_branch.as_deref(),
+        apply_level,
+    };
+    pre_check_sql_texts_branch_cdc_prefix(db, &texts, &opts)
 }
 
 /// `Some(true)` when ClickHouse SQL `text` gives a different statement under the current
@@ -46153,6 +46498,386 @@ mod tests {
         assert!(
             log_idx() > before,
             "subquery form must advance the Raft log index"
+        );
+
+        drop(leader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_refuses_branch_span_reserved_cdc_prefix_before_log() {
+        fn expect_cdc_refusal<T: std::fmt::Debug>(res: Result<T>, what: &str) {
+            match res {
+                Err(DbError::InvalidArgument(m))
+                    if m.contains("reserved internal FastCDC blob pointer prefix") => {}
+                other => panic!("{what} must be refused for reserved FastCDC prefix: {other:?}"),
+            }
+        }
+
+        let token = "branch-cdc-leader-token";
+        let (dir, db, leader) =
+            elected_leader_with_admin_key("leader_refuses_branch_cdc_prefix", token);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = 2;
+        }
+        assert_eq!(leader.effective_apply_level_snapshot(), 2);
+
+        let blob = db
+            .put_blob_fastcdc(b"stored attribute text payload for leader pre-check")
+            .unwrap();
+        let hash_hex = blob.blob_hash.to_hex();
+        let cdc_str = format!("__tdb_cdc__:{hash_hex}");
+        let cdc_json = format!("__tdb_cdc_json__:{hash_hex}");
+        db.create_branch("exp", None, "default", "").unwrap();
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let span_json = |val: &str| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"x","start_ns":1760000000000000000,"attributes":{{"x":"{val}"}}}}"#
+            )
+        };
+        let span_str = span_json(&cdc_str);
+        let span_json_pref = span_json(&cdc_json);
+        let otlp_body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid}","spanId":"{sid}","name":"x","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"x","value":{{"stringValue":"{cdc_str}"}}}}]}}]}}]}}]}}"#
+        );
+
+        let http_post_opts = |path: &str, query: &str, extra_hdrs: &[(&str, &str)], body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            for (k, v) in extra_hdrs {
+                headers.insert((*k).to_string(), (*v).to_string());
+            }
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(token.to_string()),
+                principal: None,
+            }
+        };
+
+        let sql_branch = format!(
+            "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', '{cdc_str}'))"
+        );
+        let sql_plain = format!(
+            "INSERT INTO spans (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', '{cdc_str}'))"
+        );
+        let sql_concat = format!(
+            "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', concat('__tdb_', 'cdc__:{hash_hex}')))"
+        );
+        let sql_meta_concat = format!(
+            "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, metadata) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, concat('{{\"x\":\"__tdb_', 'cdc__:{hash_hex}\"}}'))"
+        );
+
+        db.prepare_statement_as_role_with_dialect(
+            "p_branch_cdc_param",
+            &format!(
+                "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', $1))"
+            ),
+            None,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+        )
+        .unwrap();
+        db.prepare_statement_as_role_with_dialect(
+            "p_branch_cdc_concat",
+            &sql_concat,
+            None,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+        )
+        .unwrap();
+
+        let query_json = |sql: &str| {
+            JsonValue::Object(BTreeMap::from([("query".into(), JsonValue::String(sql.into()))]))
+                .to_canonical_string()
+        };
+        let mcp_sql_body = |sql: &str| {
+            JsonValue::Object(BTreeMap::from([
+                ("jsonrpc".into(), JsonValue::String("2.0".into())),
+                ("id".into(), JsonValue::Int(1)),
+                ("method".into(), JsonValue::String("tools/call".into())),
+                (
+                    "params".into(),
+                    JsonValue::Object(BTreeMap::from([
+                        ("name".into(), JsonValue::String("trajectdb_query_sql".into())),
+                        (
+                            "arguments".into(),
+                            JsonValue::Object(BTreeMap::from([(
+                                "query".into(),
+                                JsonValue::String(sql.into()),
+                            )])),
+                        ),
+                    ])),
+                ),
+            ]))
+            .to_canonical_string()
+        };
+
+        let log_idx = || leader.runtime.lock().unwrap().node.last_log_index();
+        let before = log_idx();
+
+        // 1. REST /api/v1/branches/<name>/spans (both reserved prefixes)
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                admin_http_post(token, "/api/v1/branches/exp/spans", &span_str),
+                None,
+            ),
+            "REST branch str prefix",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                admin_http_post(token, "/api/v1/branches/exp/spans", &span_json_pref),
+                None,
+            ),
+            "REST branch json prefix",
+        );
+
+        // 2. /api/v1/spans and /api/v1/spans/batch with ?branch=, header, and body branch
+        for path in ["/api/v1/spans", "/api/v1/spans/batch"] {
+            expect_cdc_refusal(
+                leader.propose_cmd_local(http_post_opts(path, "branch=exp", &[], &span_str), None),
+                &format!("{path} ?branch="),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    http_post_opts(path, "", &[("x-trajectdb-branch", "exp")], &span_str),
+                    None,
+                ),
+                &format!("{path} header"),
+            );
+        }
+        let body_branch = format!(r#"{{"branch":"exp","spans":[{span_str}]}}"#);
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/api/v1/spans", &body_branch), None),
+            "/api/v1/spans body branch",
+        );
+
+        // 3. OTLP /v1/traces with ?branch= and with header
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                http_post_opts("/v1/traces", "branch=exp", &[], &otlp_body),
+                None,
+            ),
+            "OTLP ?branch=",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                http_post_opts("/v1/traces", "", &[("x-trajectdb-branch", "exp")], &otlp_body),
+                None,
+            ),
+            "OTLP header",
+        );
+
+        // 4. MCP manage_branch write_spans (spans array & single span) and trajectdb_query_sql
+        let mcp_arr = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"manage_branch","arguments":{{"action":"write_spans","branch":"exp","spans":[{span_str}]}}}}}}"#
+        );
+        let mcp_one = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"manage_branch","arguments":{{"action":"write_spans","branch":"exp","span":{span_str}}}}}}}"#
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/mcp", &mcp_arr), None),
+            "MCP write_spans array",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/mcp", &mcp_one), None),
+            "MCP write_spans single",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/mcp", &mcp_sql_body(&sql_branch)), None),
+            "MCP SQL literal",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/mcp", &mcp_sql_body(&sql_concat)), None),
+            "MCP SQL concat",
+        );
+
+        // 5. SQL via /api/v1/query, ClickHouse /, concat, EXECUTE, EXPLAIN ANALYZE
+        let exec_param = format!("EXECUTE p_branch_cdc_param('{cdc_str}')");
+        let exec_concat = "EXECUTE p_branch_cdc_concat".to_string();
+        let explain_ins = format!("EXPLAIN ANALYZE {sql_branch}");
+        let explain_concat = format!("EXPLAIN ANALYZE {sql_concat}");
+        let explain_exec = "EXPLAIN ANALYZE EXECUTE p_branch_cdc_concat".to_string();
+        for (label, sql) in [
+            ("query literal", sql_branch.as_str()),
+            ("query concat", sql_concat.as_str()),
+            ("query metadata concat", sql_meta_concat.as_str()),
+            ("query EXECUTE param", exec_param.as_str()),
+            ("query EXECUTE concat", exec_concat.as_str()),
+            ("query EXPLAIN ANALYZE literal", explain_ins.as_str()),
+            ("query EXPLAIN ANALYZE concat", explain_concat.as_str()),
+            ("query EXPLAIN ANALYZE EXECUTE", explain_exec.as_str()),
+        ] {
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    admin_http_post(token, "/api/v1/query", &query_json(sql)),
+                    None,
+                ),
+                label,
+            );
+        }
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                http_post_opts("/api/v1/query", "branch=exp", &[], &query_json(&sql_plain)),
+                None,
+            ),
+            "query ?branch=",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                http_post_opts(
+                    "/api/v1/query",
+                    "",
+                    &[("x-trajectdb-branch", "exp")],
+                    &query_json(&sql_plain),
+                ),
+                None,
+            ),
+            "query header",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/", &sql_branch), None),
+            "ClickHouse POST / literal",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/", &sql_concat), None),
+            "ClickHouse POST / concat",
+        );
+
+        // 6. Migrations (statements, sql, in-batch PREPARE + EXECUTE, rollback)
+        let mig_stmts = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("m_cdc_1".into())),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![JsonValue::String(sql_concat.clone())]),
+            ),
+        ]))
+        .to_canonical_string();
+        let mig_sql = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("m_cdc_2".into())),
+            (
+                "sql".into(),
+                JsonValue::String(format!(
+                    "CREATE TABLE m_cdc_t (id Int64) ENGINE = MergeTree ORDER BY id; {sql_branch}"
+                )),
+            ),
+        ]))
+        .to_canonical_string();
+        let mig_prep_exec = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("m_cdc_3".into())),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String(format!("PREPARE p_mig_cdc AS {sql_concat}")),
+                    JsonValue::String("EXECUTE p_mig_cdc".into()),
+                ]),
+            ),
+        ]))
+        .to_canonical_string();
+        let mig_rollback = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("m_cdc_1".into())),
+            (
+                "inverse_sqls".into(),
+                JsonValue::Array(vec![JsonValue::String(sql_branch.clone())]),
+            ),
+        ]))
+        .to_canonical_string();
+        for (label, path, body) in [
+            ("migration statements", "/api/v1/admin/migrations/record", mig_stmts.as_str()),
+            ("migration sql", "/api/v1/admin/migrations/record", mig_sql.as_str()),
+            ("migration PREPARE+EXECUTE", "/api/v1/admin/migrations/record", mig_prep_exec.as_str()),
+            ("migration rollback", "/api/v1/admin/migrations/rollback", mig_rollback.as_str()),
+        ] {
+            expect_cdc_refusal(
+                leader.propose_cmd_local(admin_http_post(token, path, body), None),
+                label,
+            );
+        }
+
+        // 7. ExecuteDdl (literal, concat, EXECUTE, EXPLAIN ANALYZE)
+        for (label, sql) in [
+            ("ExecuteDdl literal", sql_branch.as_str()),
+            ("ExecuteDdl concat", sql_concat.as_str()),
+            ("ExecuteDdl EXECUTE param", exec_param.as_str()),
+            ("ExecuteDdl EXECUTE concat", exec_concat.as_str()),
+            ("ExecuteDdl EXPLAIN ANALYZE", explain_ins.as_str()),
+            ("ExecuteDdl EXPLAIN ANALYZE EXECUTE", explain_exec.as_str()),
+        ] {
+            expect_cdc_refusal(
+                leader.propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.into(), None), None),
+                label,
+            );
+        }
+
+        // Direct pre-check of a migration with a reserved-prefix `down` statement refuses too.
+        let mig_down_body = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("m_cdc_down".into())),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![JsonValue::String(
+                    "CREATE TABLE m_cdc_down_t (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+                )]),
+            ),
+            (
+                "down".into(),
+                JsonValue::Array(vec![JsonValue::String(sql_concat.clone())]),
+            ),
+        ]))
+        .to_canonical_string();
+        let down_req = post_req("/api/v1/admin/migrations/record", "", &[], &mig_down_body);
+        expect_cdc_refusal(
+            pre_check_http_write_branch_cdc_prefix(&db, &down_req, None, true, 2),
+            "migration down pre-check",
+        );
+
+        // Apply level 1 also refuses before the log (every apply level refuses new writes).
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = 1;
+        }
+        assert_eq!(leader.effective_apply_level_snapshot(), 1);
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                admin_http_post(token, "/api/v1/branches/exp/spans", &span_str),
+                None,
+            ),
+            "level 1 REST branch write",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql_concat.clone(), None), None),
+            "level 1 ExecuteDdl concat",
+        );
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = 2;
+        }
+
+        // Last log index MUST remain unchanged across all refused writes!
+        assert_eq!(
+            log_idx(),
+            before,
+            "refused branch writes must never append to the Raft log"
+        );
+
+        // Control: interior prefix (not at start) IS accepted and advances the Raft log.
+        let ok_body = span_json(&format!("interior {cdc_str} value"));
+        leader
+            .propose_cmd_local(
+                admin_http_post(token, "/api/v1/branches/exp/spans", &ok_body),
+                None,
+            )
+            .expect("interior prefix write must be accepted by leader")
+            .expect("interior prefix write must commit to local log");
+        assert!(
+            log_idx() > before,
+            "accepted branch write must advance the Raft log index"
         );
 
         drop(leader);
