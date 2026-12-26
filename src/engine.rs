@@ -23041,39 +23041,6 @@ impl TrajectDb {
                 rec.updated_ns = now;
             }
         }
-        let mut mixed_segment_swaps: Vec<(u64, u64, StorageTier)> = Vec::new();
-        for mr in mixed_rewrites {
-            let (old_sid, keep_spans, kept_tier, min_lsn, max_lsn) = (mr.old_sid, mr.keep_spans, mr.kept_tier, mr.min_lsn, mr.max_lsn);
-            let db_ref = &mut *db;
-            let (new_sid, fname, min_s, max_s, fsz, rcnt) = {
-                let new_seg = db_ref.columnar.flush_spans_with_merkle(
-                    &keep_spans,
-                    min_lsn,
-                    max_lsn,
-                    Some(&db_ref.merkle),
-                )?;
-                let fname = new_seg
-                    .path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("seg.tseg")
-                    .to_string();
-                (
-                    new_seg.zonemap.segment_id,
-                    fname,
-                    new_seg.zonemap.min_start_ns,
-                    new_seg.zonemap.max_start_ns,
-                    new_seg.file_size_bytes,
-                    new_seg.zonemap.row_count,
-                )
-            };
-            db_ref.tier_manager.register_hot_segment(new_sid, fname, min_s, max_s, fsz, rcnt);
-            if let Some(rec) = db_ref.tier_manager.records.get_mut(&new_sid) {
-                rec.tier = kept_tier;
-                rec.updated_ns = now;
-            }
-            mixed_segment_swaps.push((old_sid, new_sid, kept_tier));
-        }
         for sid in &all_expire_sids {
             if let Some(rec) = db.tier_manager.records.get_mut(sid) {
                 rec.tier = StorageTier::Expired;
@@ -23106,11 +23073,96 @@ impl TrajectDb {
                 moved_tape += 1;
             }
         }
-        for (old_sid, new_sid, _kept_tier) in mixed_segment_swaps {
-            let _ = db.columnar.remove_segment_by_id_ex(old_sid, true)?;
-            db.tier_manager.records.remove(&old_sid);
-            propagate_ivf_coverage_across_compaction(&db, &[old_sid], &[new_sid]);
+        let mut mixed_replaced = false;
+        let mut cold_delete_err: Option<DbError> = None;
+        for mr in mixed_rewrites {
+            let MixedRetentionRewrite {
+                old_sid,
+                keep_spans,
+                kept_tier,
+                min_lsn,
+                max_lsn,
+                ..
+            } = mr;
+            let db_ref = &mut *db;
+            let replaced = match db_ref.columnar.replace_segment(
+                old_sid,
+                &keep_spans,
+                min_lsn,
+                max_lsn,
+                Some(&db_ref.merkle),
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Some(del_err) = cold_delete_err {
+                        eprintln!(
+                            "[trajectdb] warning: earlier expired remote segment delete also failed: {del_err}"
+                        );
+                    }
+                    if mixed_replaced
+                        && let Err(save_err) = db_ref.tier_manager.save()
+                    {
+                        eprintln!(
+                            "[trajectdb] warning: failed to save tier manifest after retention rewrite: {save_err}"
+                        );
+                    }
+                    if moved_warm > 0 || moved_cold > 0 || moved_tape > 0 || expired > 0 {
+                        db_ref.data_generation.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if expired > 0 {
+                        self.mv_catalog.invalidate_span_coverage();
+                    }
+                    return Err(e);
+                }
+            };
+            let new_seg = &replaced.segment;
+            let new_sid = new_seg.zonemap.segment_id;
+            let fname = new_seg
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("seg.tseg")
+                .to_string();
+            db_ref.tier_manager.register_hot_segment(
+                new_sid,
+                fname,
+                new_seg.zonemap.min_start_ns,
+                new_seg.zonemap.max_start_ns,
+                new_seg.file_size_bytes,
+                new_seg.zonemap.row_count,
+            );
+            if let Some(rec) = db_ref.tier_manager.records.get_mut(&new_sid) {
+                rec.tier = kept_tier;
+                rec.updated_ns = now;
+            }
+            db_ref.tier_manager.records.remove(&old_sid);
+            propagate_ivf_coverage_across_compaction(db_ref, &[old_sid], &[new_sid]);
+            mixed_replaced = true;
             expired += 1;
+            if !db_ref.columnar.follows_remote_manifest()
+                && let Some((rkey, store)) = replaced.old_remote
+            {
+                if let Err(err) = store.delete(&rkey) {
+                    if cold_delete_err.is_none() {
+                        cold_delete_err = Some(err);
+                    } else {
+                        eprintln!(
+                            "[trajectdb] warning: failed to delete expired remote segment '{rkey}': {err}"
+                        );
+                    }
+                } else {
+                    let _ = store.delete(
+                        &crate::storage::fst_index::tidx_key_for_segment_key(&rkey),
+                    );
+                }
+            }
+        }
+        if mixed_replaced
+            && let Err(err) = db.tier_manager.save()
+        {
+            eprintln!(
+                "[trajectdb] warning: failed to save tier manifest after retention rewrite: {err}"
+            );
         }
         for (sid, drop_rows, _) in mixed_pinned_soft_deletes {
             if !drop_rows.is_empty() {
@@ -23180,7 +23232,6 @@ impl TrajectDb {
             self.mv_catalog.invalidate_span_coverage();
         }
         drop(db);
-        retention_rebuild_res?;
 
         // Clean up any stale cold objects or tape archives whose segments were purged/compacted mid-flight!
         if let Some(stale_tp) = stale_tape_path {
@@ -23195,6 +23246,19 @@ impl TrajectDb {
                 let _ = store.delete(&stale_key);
             }
         }
+
+        let final_res = match (retention_rebuild_res, cold_delete_err) {
+            (Err(rebuild_err), Some(del_err)) => {
+                eprintln!(
+                    "[trajectdb] warning: expired remote segment delete also failed: {del_err}"
+                );
+                Err(rebuild_err)
+            }
+            (Err(rebuild_err), None) => Err(rebuild_err),
+            (Ok(()), Some(del_err)) => Err(del_err),
+            (Ok(()), None) => Ok(()),
+        };
+        final_res?;
 
         let mut m = BTreeMap::new();
         m.insert("policy_id".into(), JsonValue::String(policy.policy_id));
@@ -67582,7 +67646,7 @@ where
         // Drop our local Arc clone BEFORE replacing or removing `old_id` so `mark_unlink_on_drop()`
         // unlinks both the old `.tseg` and old `.tdv` immediately on drop.
         drop(seg);
-        let new_seg_id_opt = if !live_spans.is_empty() {
+        let (new_seg_id_opt, old_remote) = if !live_spans.is_empty() {
             let replaced = db.columnar.replace_segment(
                 old_id,
                 &live_spans,
@@ -67611,14 +67675,29 @@ where
             {
                 rec.tier = prev_tier;
             }
-            Some(new_id)
+            (Some(new_id), replaced.old_remote)
         } else {
             db.columnar.remove_segment_by_id(old_id)?;
-            None
+            (None, None)
         };
         db.tier_manager.records.remove(&old_id);
         let added_slice = new_seg_id_opt.as_slice();
         propagate_ivf_coverage_across_compaction(db, &[old_id], added_slice);
+        if !db.columnar.follows_remote_manifest()
+            && let Some((rkey, store)) = old_remote
+        {
+            if let Err(err) = store.delete(&rkey) {
+                eprintln!(
+                    "[trajectdb] warning: failed to delete replaced remote segment '{rkey}': {err}"
+                );
+            }
+            let tidx_key = crate::storage::fst_index::tidx_key_for_segment_key(&rkey);
+            if let Err(err) = store.delete(&tidx_key) {
+                eprintln!(
+                    "[trajectdb] warning: failed to delete replaced remote segment index '{tidx_key}': {err}"
+                );
+            }
+        }
         reclaimed += 1;
     }
     Ok(reclaimed)

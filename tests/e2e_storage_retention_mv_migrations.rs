@@ -5,19 +5,22 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::crypto::aead::KeyRing;
 use trajectdb::engine::TrajectDb;
+use trajectdb::error::{DbError, Result};
 use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::security::{RlsPolicy, RoleDef};
 use trajectdb::server::http::HttpRequest;
 use trajectdb::server::routes::handle_request;
 use trajectdb::storage::migrations::{split_sql_statements, split_sql_statements_checked};
+use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
 use trajectdb::storage::tiering::{RetentionPolicy, RetentionRule};
 use trajectdb::DbConfig;
 
@@ -2287,4 +2290,409 @@ fn custom_table_mv_reconcile_reversed_order_by_segment_no_repeat_inflation() {
         );
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+
+struct FailDeleteStore {
+    inner: Arc<InMemoryObjectStore>,
+    fail_delete: AtomicBool,
+}
+
+impl FailDeleteStore {
+    fn new(inner: Arc<InMemoryObjectStore>, fail_delete: bool) -> Self {
+        Self {
+            inner,
+            fail_delete: AtomicBool::new(fail_delete),
+        }
+    }
+}
+
+impl ObjectStore for FailDeleteStore {
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        self.inner.put(key, data)
+    }
+    fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+        self.inner.put_if_none_match(key, data)
+    }
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        self.inner.get(key)
+    }
+    fn head_size(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.head_size(key)
+    }
+    fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.last_modified_secs(key)
+    }
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, start, end_inclusive)
+    }
+    fn exists(&self, key: &str) -> Result<bool> {
+        self.inner.exists(key)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        if self.fail_delete.load(Ordering::Acquire) {
+            return Err(DbError::Storage(format!(
+                "simulated 403 AccessDenied on DELETE {key}"
+            )));
+        }
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+fn make_unversioned_retention_span(user_id: &str, idx: u64, start_ns: u64) -> Span {
+    let sp = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        user_id: user_id.into(),
+        name: format!("ret_{user_id}_{idx}"),
+        start_ns,
+        end_ns: start_ns + 500,
+        ..Span::default()
+    };
+    assert!(
+        !sp.attributes.contains_key("_version"),
+        "retention test spans must not carry _version"
+    );
+    sp
+}
+
+fn retention_keep_policy(now: u64) -> RetentionPolicy {
+    RetentionPolicy {
+        policy_id: "default_retention".into(),
+        warm_after_secs: None,
+        cold_after_secs: None,
+        tape_after_secs: None,
+        expire_after_secs: Some(86_400),
+        keep_eval_scores_forever: true,
+        rules: vec![RetentionRule {
+            rule_id: "keep_user".into(),
+            match_field: "user_id".into(),
+            match_value: Some("keep".into()),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: None,
+            never_expire: true,
+        }],
+        created_ns: now,
+    }
+}
+
+fn count_tseg_files(dir: &Path) -> usize {
+    fs::read_dir(dir.join("segments"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("tseg"))
+        .count()
+}
+
+fn query_user_count(db: &TrajectDb, user_id: &str) -> i64 {
+    db.query(&format!(
+        "SELECT count() FROM spans WHERE user_id = '{user_id}'"
+    ))
+    .unwrap()
+    .rows[0][0]
+        .as_i64()
+        .unwrap()
+}
+
+fn ingest_two_mixed_retention_segments(db: &TrajectDb, start_ns: u64) {
+    for batch in 0..2u64 {
+        let mut spans = Vec::with_capacity(10);
+        for i in 0..5u64 {
+            spans.push(make_unversioned_retention_span(
+                "keep",
+                batch * 10 + i,
+                start_ns + (batch * 10 + i) * 1_000,
+            ));
+        }
+        for i in 0..5u64 {
+            spans.push(make_unversioned_retention_span(
+                "old",
+                batch * 10 + 5 + i,
+                start_ns + (batch * 10 + 5 + i) * 1_000,
+            ));
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+    }
+}
+
+fn assert_dir_create_io_error(err: &DbError, label: &str) {
+    assert!(
+        matches!(
+            err,
+            DbError::Io(io_err)
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::IsADirectory | std::io::ErrorKind::PermissionDenied
+                )
+        ),
+        "{label}: expected IsADirectory/PermissionDenied I/O error, got {err:?}"
+    );
+}
+
+fn run_retention_tier_manifest_error_scenario(apply_level: Option<u32>) {
+    let label = match apply_level {
+        Some(lvl) => format!("ret_tier_err_lvl{lvl}"),
+        None => "ret_tier_err_direct".to_string(),
+    };
+    let dir = temp_dir(&label);
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.auto_sketch_embeddings = false;
+
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    ingest_two_mixed_retention_segments(&db, old_ns);
+    assert_eq!(count_tseg_files(&dir), 2);
+    assert!(!dir.join("lww_unreconciled").exists());
+    db.set_retention_policy(retention_keep_policy(now)).unwrap();
+
+    // Block `TIER_MANIFEST.json.tmp` writes by creating a directory at that path.
+    let tier_tmp = dir.join("TIER_MANIFEST.json.tmp");
+    fs::create_dir(&tier_tmp).unwrap();
+
+    for attempt in 1..=2 {
+        let _scope = apply_level.map(ApplyLevelScope::enter);
+        let err = db
+            .apply_retention(None, None, Some(now))
+            .expect_err("apply_retention must fail while TIER_MANIFEST.json.tmp is a directory");
+        assert_dir_create_io_error(&err, &format!("{label} attempt {attempt}"));
+        assert_eq!(
+            query_user_count(&db, "keep"),
+            10,
+            "{label} attempt {attempt}: failed retention must not duplicate kept spans"
+        );
+        assert_eq!(
+            query_user_count(&db, "old"),
+            10,
+            "{label} attempt {attempt}: failed retention must leave old spans intact"
+        );
+        assert_eq!(
+            count_tseg_files(&dir),
+            2,
+            "{label} attempt {attempt}: failed retention must leave exactly 2 .tseg files"
+        );
+    }
+
+    // Remove the blocking directory and run retention cleanly.
+    fs::remove_dir(&tier_tmp).unwrap();
+    {
+        let _scope = apply_level.map(ApplyLevelScope::enter);
+        let rep = db.apply_retention(None, None, Some(now)).unwrap();
+        assert_eq!(
+            rep.get("expired").and_then(JsonValue::as_i64),
+            Some(2),
+            "{label}: expected expired=2, got {rep:?}"
+        );
+    }
+    assert_eq!(query_user_count(&db, "keep"), 10, "{label} post-run keep");
+    assert_eq!(query_user_count(&db, "old"), 0, "{label} post-run old");
+    assert_eq!(count_tseg_files(&dir), 2, "{label} post-run .tseg count");
+    drop(db);
+
+    let reopened = TrajectDb::open(cfg).unwrap();
+    assert!(
+        !dir.join("lww_unreconciled").exists(),
+        "{label}: store must remain unmarked so duplicates are not hidden by LWW dedup"
+    );
+    assert_eq!(query_user_count(&reopened, "keep"), 10, "{label} reopen keep");
+    assert_eq!(query_user_count(&reopened, "old"), 0, "{label} reopen old");
+    assert_eq!(count_tseg_files(&dir), 2, "{label} reopen .tseg count");
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn apply_retention_tier_manifest_error_does_not_duplicate_kept_spans() {
+    run_retention_tier_manifest_error_scenario(None);
+    for level in 1..=3 {
+        run_retention_tier_manifest_error_scenario(Some(level));
+    }
+}
+
+fn setup_two_cold_mixed_segments(
+    label: &str,
+    now: u64,
+) -> (PathBuf, DbConfig, Arc<InMemoryObjectStore>, Arc<FailDeleteStore>, TrajectDb, Vec<String>) {
+    let dir = temp_dir(label);
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let store = Arc::new(FailDeleteStore::new(Arc::clone(&mem), false));
+
+    let mut cfg = DbConfig::new(&dir);
+    cfg.cold_store = Some(Arc::clone(&store) as Arc<dyn ObjectStore>);
+    cfg.enable_query_cache = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.auto_sketch_embeddings = false;
+
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    ingest_two_mixed_retention_segments(&db, old_ns);
+    assert_eq!(count_tseg_files(&dir), 2);
+    assert!(!dir.join("lww_unreconciled").exists());
+
+    // Tier both segments to the attached cold store first.
+    db.set_retention_policy(RetentionPolicy {
+        policy_id: "tier_to_cold".into(),
+        warm_after_secs: None,
+        cold_after_secs: Some(60),
+        tape_after_secs: None,
+        expire_after_secs: None,
+        keep_eval_scores_forever: true,
+        rules: Vec::new(),
+        created_ns: now,
+    })
+    .unwrap();
+    let cold_rep = db.apply_retention(None, None, Some(now)).unwrap();
+    assert_eq!(
+        cold_rep.get("moved_cold").and_then(JsonValue::as_i64),
+        Some(2),
+        "{label}: expected both segments tiered to cold, got {cold_rep:?}"
+    );
+    let cold_keys = mem.list("cold/").unwrap();
+    assert_eq!(
+        cold_keys.len(),
+        2,
+        "{label}: expected 2 cold objects in object store, got {cold_keys:?}"
+    );
+    assert_eq!(count_tseg_files(&dir), 0);
+    assert_eq!(query_user_count(&db, "keep"), 10);
+    assert_eq!(query_user_count(&db, "old"), 10);
+
+    // Install the expiry + keep-rule policy.
+    db.set_retention_policy(retention_keep_policy(now)).unwrap();
+    (dir, cfg, mem, store, db, cold_keys)
+}
+
+#[test]
+fn apply_retention_cold_segments_delete_error_and_manifest_guards() {
+    let now = now_unix_nanos();
+
+    // 1. Cold delete fails: returns error, completes all segment replacements without duplicating
+    //    kept spans (10 keep, 0 old), and persists cleanly across reopen.
+    {
+        let (dir, cfg, mem, store, db, cold_keys) =
+            setup_two_cold_mixed_segments("ret_cold_del_err", now);
+        store.fail_delete.store(true, Ordering::Release);
+        let err = db
+            .apply_retention(None, None, Some(now))
+            .expect_err("apply_retention must report cold object delete failure");
+        assert!(
+            err.to_string().contains("simulated 403 AccessDenied"),
+            "unexpected cold delete error: {err:?}"
+        );
+        assert_eq!(
+            query_user_count(&db, "keep"),
+            10,
+            "cold delete error must not leave kept spans duplicated"
+        );
+        assert_eq!(
+            query_user_count(&db, "old"),
+            0,
+            "cold delete error must not stop rewriting subsequent expired segments"
+        );
+        assert_eq!(count_tseg_files(&dir), 2);
+        for key in &cold_keys {
+            assert!(
+                mem.exists(key).unwrap(),
+                "failed delete must leave cold object {key} in backing store"
+            );
+        }
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert!(!dir.join("lww_unreconciled").exists());
+        assert_eq!(query_user_count(&reopened, "keep"), 10);
+        assert_eq!(query_user_count(&reopened, "old"), 0);
+        assert_eq!(count_tseg_files(&dir), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 2. Guard: a healthy run deletes both old cold objects.
+    {
+        let (dir, cfg, mem, _store, db, cold_keys) =
+            setup_two_cold_mixed_segments("ret_cold_good", now);
+        let rep = db.apply_retention(None, None, Some(now)).unwrap();
+        assert_eq!(
+            rep.get("expired").and_then(JsonValue::as_i64),
+            Some(2),
+            "expected expired=2 on healthy cold retention, got {rep:?}"
+        );
+        for key in &cold_keys {
+            assert!(
+                !mem.exists(key).unwrap(),
+                "healthy retention must delete replaced cold object {key}"
+            );
+        }
+        assert_eq!(query_user_count(&db, "keep"), 10);
+        assert_eq!(query_user_count(&db, "old"), 0);
+        assert_eq!(count_tseg_files(&dir), 2);
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert!(!dir.join("lww_unreconciled").exists());
+        assert_eq!(query_user_count(&reopened, "keep"), 10);
+        assert_eq!(query_user_count(&reopened, "old"), 0);
+        assert_eq!(count_tseg_files(&dir), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 3. Guard: if `segments/MANIFEST.tmp` is a directory, MANIFEST swap fails immediately and
+    //    both old cold objects stay untouched in the bucket with no unlisted local `.tseg` left.
+    {
+        let (dir, cfg, mem, _store, db, cold_keys) =
+            setup_two_cold_mixed_segments("ret_cold_manifest_block", now);
+        let manifest_tmp = dir.join("segments").join("MANIFEST.tmp");
+        fs::create_dir(&manifest_tmp).unwrap();
+
+        let err = db
+            .apply_retention(None, None, Some(now))
+            .expect_err("apply_retention must fail when segments/MANIFEST.tmp is a directory");
+        assert_dir_create_io_error(&err, "ret_cold_manifest_block");
+        for key in &cold_keys {
+            assert!(
+                mem.exists(key).unwrap(),
+                "failed MANIFEST swap must keep old cold object {key} intact"
+            );
+        }
+        assert_eq!(query_user_count(&db, "keep"), 10);
+        assert_eq!(query_user_count(&db, "old"), 10);
+        assert_eq!(
+            count_tseg_files(&dir),
+            0,
+            "failed MANIFEST swap must clean up unlisted replacement .tseg"
+        );
+
+        // Once unblocked, retention completes cleanly and deletes both old cold objects.
+        fs::remove_dir(&manifest_tmp).unwrap();
+        let rep = db.apply_retention(None, None, Some(now)).unwrap();
+        assert_eq!(rep.get("expired").and_then(JsonValue::as_i64), Some(2));
+        for key in &cold_keys {
+            assert!(
+                !mem.exists(key).unwrap(),
+                "recovered retention must delete replaced cold object {key}"
+            );
+        }
+        assert_eq!(query_user_count(&db, "keep"), 10);
+        assert_eq!(query_user_count(&db, "old"), 0);
+        assert_eq!(count_tseg_files(&dir), 2);
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert!(!dir.join("lww_unreconciled").exists());
+        assert_eq!(query_user_count(&reopened, "keep"), 10);
+        assert_eq!(query_user_count(&reopened, "old"), 0);
+        assert_eq!(count_tseg_files(&dir), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -9775,14 +9775,13 @@ impl ColumnarStore {
             self.compression_profile,
         )?;
         let old_seg = Arc::clone(&self.segments[old_pos]);
-        let new_path = seg.path.clone();
+        let new_drop_guard = Arc::clone(&seg.drop_guard);
         if let Err(e) = self.swap_segments(vec![seg], &[old_segment_id], max_lsn) {
-            let _ = fs::remove_file(&new_path);
-            let _ = fs::remove_file(tidx_path_for_segment(&new_path));
-            let _ = fs::remove_file(tdv_path_for_segment(&new_path));
-            let _ = fs::remove_file(staged_tdv_path_for_segment(&new_path));
+            new_drop_guard.unlink_on_drop.store(true, Ordering::Release);
+            drop(new_drop_guard);
             return Err(e);
         }
+        drop(new_drop_guard);
         // `swap_segments` skips `mark_unlink_on_drop()` for cold-remote segments; retire any
         // local sidecars (such as `.tdv`) on the replaced segment unconditionally once committed.
         old_seg.mark_unlink_on_drop();
@@ -14115,6 +14114,10 @@ mod tests {
         assert!(
             !tidx_path_for_segment(&failed_new_tseg).exists(),
             "failed replace_segment must delete unlisted replacement .tidx"
+        );
+        assert!(
+            !is_active_segment_guard(&dir, "seg_00000002.tseg"),
+            "failed replace_segment must release the replacement drop guard after unlinking"
         );
         assert!(old_path.exists(), "existing segment file must remain intact");
         assert_eq!(store.segments.len(), 1);

@@ -1802,6 +1802,9 @@ fn archive_to_tape_crash_after_manifest_keeps_live_spans_and_one_segment() {
     assert_archive_to_tape_crash_recovery("hot_merge_after_manifest_before_tdv_activate", true);
 }
 
+/// Guards the failed-swap clean-up in `ColumnarStore::replace_segment`: when `MANIFEST` commit
+/// fails, the unlisted replacement `.tseg` is cleaned up and the original segment and tier
+/// records stay intact.
 #[test]
 fn archive_to_tape_manifest_swap_error_preserves_segment_and_tier_records() {
     let dir = std::env::temp_dir().join(format!(
@@ -1885,4 +1888,384 @@ fn archive_to_tape_manifest_swap_error_preserves_segment_and_tier_records() {
     assert_eq!(count_tseg_files(&dir), 1);
     drop(reopened);
     fs::remove_dir_all(dir).unwrap();
+}
+
+
+const APPLY_RETENTION_CRASH_DIR_ENV: &str = "TRAJECTDB_APPLY_RETENTION_CRASH_DIR";
+
+fn unversioned_span_at(start_ns: u64, user_id: &str, name: &str) -> Span {
+    let sp = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        user_id: user_id.into(),
+        name: name.into(),
+        start_ns,
+        end_ns: start_ns + 500,
+        ..Span::default()
+    };
+    assert!(
+        !sp.attributes.contains_key("_version"),
+        "test spans must not carry _version"
+    );
+    sp
+}
+
+#[test]
+fn apply_retention_crash_child() {
+    let Some(dir) = std::env::var_os(APPLY_RETENTION_CRASH_DIR_ENV) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let db = TrajectDb::open(archive_crash_config(&dir)).expect("open retention crash child db");
+    match db.query("APPLY RETENTION") {
+        Ok(_) => panic!("armed apply_retention crash point was not reached (query succeeded)"),
+        Err(err) => {
+            panic!("armed apply_retention crash point was not reached (query error: {err:?})")
+        }
+    }
+}
+
+fn run_apply_retention_crash_child(dir: &std::path::Path, point: &str) {
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::apply_retention_crash_child"),
+        None => "apply_retention_crash_child".to_string(),
+    };
+    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env(APPLY_RETENTION_CRASH_DIR_ENV, dir)
+        .env(crate::fault_hooks::ABORT_AT_ENV, point)
+        .output()
+        .expect("spawn apply_retention crash child");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains(&format!("crash point '{point}' reached")),
+        "child must abort at '{point}'; status={:?}, stderr={stderr}",
+        out.status
+    );
+}
+
+fn assert_apply_retention_crash_recovery(point: &str, expect_rewritten_segment: bool) {
+    use crate::storage::tiering::{RetentionPolicy, RetentionRule};
+
+    let dir = std::env::temp_dir().join(format!(
+        "apply-retention-crash-{point}-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let cfg = archive_crash_config(&dir);
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        let mut spans = Vec::with_capacity(10);
+        for i in 0..5u64 {
+            spans.push(unversioned_span_at(
+                old_ns + i * 1_000,
+                "keep",
+                &format!("keep_{i}"),
+            ));
+        }
+        for i in 0..5u64 {
+            spans.push(unversioned_span_at(
+                old_ns + (5 + i) * 1_000,
+                "old",
+                &format!("old_{i}"),
+            ));
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+        assert!(!dir.join("lww_unreconciled").exists());
+        assert_eq!(count_tseg_files(&dir), 1);
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "default_retention".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![RetentionRule {
+                rule_id: "keep_user".into(),
+                match_field: "user_id".into(),
+                match_value: Some("keep".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: None,
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .unwrap();
+    }
+
+    run_apply_retention_crash_child(&dir, point);
+
+    // Reopen must sweep any unlisted segment, replay logged expiry if needed, and keep 5 `keep`
+    // spans, 0 `old` spans, and 1 `.tseg` file.
+    let reopened = TrajectDb::open(cfg.clone()).unwrap();
+    assert!(
+        !dir.join("lww_unreconciled").exists(),
+        "store must stay unmarked so any duplicated rows are not hidden by LWW dedup"
+    );
+    assert_eq!(
+        count(&reopened),
+        5,
+        "reopen after retention crash at {point} must keep 5 spans without duplication"
+    );
+    let keep_count = reopened
+        .query("SELECT count() FROM spans WHERE user_id = 'keep'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let old_count = reopened
+        .query("SELECT count() FROM spans WHERE user_id = 'old'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(keep_count, 5);
+    assert_eq!(old_count, 0);
+    assert_eq!(
+        count_tseg_files(&dir),
+        1,
+        "reopen after retention crash at {point} must leave exactly 1 .tseg file"
+    );
+    {
+        let inner = reopened.inner.read().unwrap();
+        assert_eq!(inner.columnar.segments.len(), 1);
+        if expect_rewritten_segment {
+            assert_eq!(inner.columnar.segments[0].zonemap.segment_id, 2);
+            assert_eq!(inner.columnar.segments[0].deleted_row_count(), 0);
+            assert!(
+                inner.tier_manager.records.contains_key(&2),
+                "startup must register replacement segment in tier_manager"
+            );
+        } else {
+            assert_eq!(inner.columnar.segments[0].zonemap.segment_id, 1);
+            assert_eq!(inner.columnar.segments[0].deleted_row_count(), 5);
+        }
+    }
+
+    // A follow-up APPLY RETENTION must succeed cleanly and keep 5 `keep`, 0 `old`, 1 `.tseg`.
+    reopened.query("APPLY RETENTION").unwrap();
+    assert_eq!(count(&reopened), 5);
+    assert_eq!(count_tseg_files(&dir), 1);
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn apply_retention_crash_before_manifest_keeps_live_spans_and_one_segment() {
+    assert_apply_retention_crash_recovery("hot_merge_after_tdv_before_manifest", false);
+}
+
+#[test]
+fn apply_retention_crash_after_manifest_keeps_live_spans_and_one_segment() {
+    assert_apply_retention_crash_recovery("hot_merge_after_manifest_before_tdv_activate", true);
+}
+
+#[test]
+fn reclaim_tdv_deletes_old_remote_and_respects_remote_manifest() {
+    use crate::storage::fst_index::tidx_key_for_segment_key;
+    use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use std::sync::atomic::AtomicBool;
+
+    struct ToggleFailDeleteStore {
+        inner: Arc<InMemoryObjectStore>,
+        fail_delete: AtomicBool,
+    }
+
+    impl ObjectStore for ToggleFailDeleteStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            if self.fail_delete.load(Ordering::Acquire) {
+                return Err(DbError::Storage(format!("simulated delete error for {key}")));
+            }
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    // 1. Standalone store (`!follows_remote_manifest()`): a segment with both local file and
+    //    stale remote copy (as after a crash inside `mark_segment_cold`) has its remote object
+    //    and `.tidx` deleted after `reclaim_tdv_segments_matching` replaces the segment.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "reclaim-old-remote-del-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let store = Arc::new(ToggleFailDeleteStore {
+            inner: Arc::clone(&mem),
+            fail_delete: AtomicBool::new(false),
+        });
+        let mut cfg = archive_crash_config(&dir);
+        cfg.cold_store = Some(Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let db = TrajectDb::open(cfg).unwrap();
+        let spans: Vec<Span> = (0..10u64)
+            .map(|i| unversioned_span(i + 1, if i == 0 { "drop" } else { "keep" }, &format!("sp_{i}")))
+            .collect();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+
+        let rkey = "cold/test-node/segments/seg_00000001.tseg".to_string();
+        let tidx_key = tidx_key_for_segment_key(&rkey);
+        {
+            let mut inner = db.inner.write().unwrap();
+            assert!(!inner.columnar.follows_remote_manifest());
+            let local_path = inner.columnar.segments[0].path.clone();
+            let local_bytes = fs::read(&local_path).unwrap();
+            store.put(&rkey, &local_bytes).unwrap();
+            store.put(&tidx_key, b"dummy-tidx").unwrap();
+            inner
+                .columnar
+                .mark_segment_cold(1, rkey.clone(), Arc::clone(&store) as Arc<dyn ObjectStore>)
+                .unwrap();
+            // Restore local `.tseg` to simulate a crash inside `mark_segment_cold` after
+            // `commit_manifest` and before unlinking the local file.
+            fs::write(&local_path, &local_bytes).unwrap();
+            assert!(!inner.columnar.segments[0].is_cold_remote());
+        }
+        db.query("DELETE FROM spans WHERE user_id = 'drop'").unwrap();
+        let tape = dir.join("reclaim_remote.ttape");
+        db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape)))
+            .unwrap();
+        assert_eq!(count(&db), 9);
+        assert_eq!(count_tseg_files(&dir), 1);
+        assert!(
+            !mem.exists(&rkey).unwrap(),
+            "reclaim_tdv_segments_matching must delete replaced old remote .tseg"
+        );
+        assert!(
+            !mem.exists(&tidx_key).unwrap(),
+            "reclaim_tdv_segments_matching must delete replaced old remote .tidx"
+        );
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // 2. Delete error in `reclaim_tdv_segments_matching` is logged only and does not fail reclaim.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "reclaim-old-remote-err-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let store = Arc::new(ToggleFailDeleteStore {
+            inner: Arc::clone(&mem),
+            fail_delete: AtomicBool::new(true),
+        });
+        let mut cfg = archive_crash_config(&dir);
+        cfg.cold_store = Some(Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let db = TrajectDb::open(cfg).unwrap();
+        let spans: Vec<Span> = (0..10u64)
+            .map(|i| unversioned_span(i + 1, if i == 0 { "drop" } else { "keep" }, &format!("sp_{i}")))
+            .collect();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+
+        let rkey = "cold/test-node/segments/seg_00000001.tseg".to_string();
+        let tidx_key = tidx_key_for_segment_key(&rkey);
+        {
+            let mut inner = db.inner.write().unwrap();
+            let local_path = inner.columnar.segments[0].path.clone();
+            let local_bytes = fs::read(&local_path).unwrap();
+            store.put(&rkey, &local_bytes).unwrap();
+            store.put(&tidx_key, b"dummy-tidx").unwrap();
+            inner
+                .columnar
+                .mark_segment_cold(1, rkey.clone(), Arc::clone(&store) as Arc<dyn ObjectStore>)
+                .unwrap();
+            fs::write(&local_path, &local_bytes).unwrap();
+            assert!(!inner.columnar.segments[0].is_cold_remote());
+        }
+        db.query("DELETE FROM spans WHERE user_id = 'drop'").unwrap();
+        let tape = dir.join("reclaim_remote_err.ttape");
+        db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape)))
+            .unwrap();
+        assert_eq!(count(&db), 9);
+        assert_eq!(count_tseg_files(&dir), 1);
+        assert!(mem.exists(&rkey).unwrap());
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // 3. Store following a remote manifest (`follows_remote_manifest() == true`): `old_remote`
+    //    and its `.tidx` must NOT be deleted directly.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "reclaim-old-remote-manifest-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let store = Arc::new(ToggleFailDeleteStore {
+            inner: Arc::clone(&mem),
+            fail_delete: AtomicBool::new(false),
+        });
+        let mut cfg = archive_crash_config(&dir);
+        cfg.cold_store = Some(Arc::clone(&store) as Arc<dyn ObjectStore>);
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = "reclaim_remote_guard".into();
+        let db = TrajectDb::open(cfg).unwrap();
+        let spans: Vec<Span> = (0..10u64)
+            .map(|i| unversioned_span(i + 1, if i == 0 { "drop" } else { "keep" }, &format!("sp_{i}")))
+            .collect();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+
+        let (rkey, tidx_key) = {
+            let inner = db.inner.read().unwrap();
+            assert!(inner.columnar.follows_remote_manifest());
+            let seg = &inner.columnar.segments[0];
+            let rkey = seg.remote_key.clone().expect("object_store_primary remote key");
+            let tidx_key = tidx_key_for_segment_key(&rkey);
+            // Ensure local `.tseg` exists alongside remote copy so `!seg.is_cold_remote()`.
+            if !seg.path.exists() {
+                let bytes = store.get(&rkey).unwrap();
+                fs::write(&seg.path, bytes).unwrap();
+            }
+            if !store.exists(&tidx_key).unwrap() {
+                store.put(&tidx_key, b"dummy-tidx").unwrap();
+            }
+            assert!(!seg.is_cold_remote());
+            (rkey, tidx_key)
+        };
+        db.query("DELETE FROM spans WHERE user_id = 'drop'").unwrap();
+        let tape = dir.join("reclaim_remote_manifest.ttape");
+        db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape)))
+            .unwrap();
+        assert_eq!(count(&db), 9);
+        assert!(
+            mem.exists(&rkey).unwrap(),
+            "reclaim_tdv_segments_matching must NOT delete old remote .tseg when follows_remote_manifest() is true"
+        );
+        assert!(
+            mem.exists(&tidx_key).unwrap(),
+            "reclaim_tdv_segments_matching must NOT delete old remote .tidx when follows_remote_manifest() is true"
+        );
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
