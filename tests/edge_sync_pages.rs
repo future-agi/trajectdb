@@ -1,4 +1,4 @@
-//! TRA-258. Native coverage of the new cursor, byte bounds and manifest contract.
+//! Native coverage of the new cursor, byte bounds and manifest contract.
 use trajectdb::edge::{EdgeSpan, EdgeSpanMeta, EdgeSyncDelta, EdgeSyncManifest, TrajectEdgeDb};
 
 #[test]

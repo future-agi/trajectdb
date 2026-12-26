@@ -1,6 +1,6 @@
 """Keep the README and getting-started pages registered with the first-run docs runner.
 
-tests/e2e_tra173_175_docs_ci.rs runs scripts/check_docs_snippets.py in the CI
+tests/e2e_docs_ci.rs runs scripts/check_docs_snippets.py in the CI
 Rust suite, and the runner executes only the pages listed in its PAGES. CI also
 runs ``python3 -m unittest discover -s studio``, which collects this module, so
 dropping one of these pages from PAGES fails CI instead of silently leaving its
