@@ -592,17 +592,22 @@ pub struct ManifestCatalog {
 }
 
 impl ManifestCatalog {
+    pub fn normalize_prefix(prefix: &str) -> String {
+        let clean = prefix.trim_matches('/');
+        if clean.is_empty() {
+            "trajectdb".into()
+        } else {
+            clean.to_string()
+        }
+    }
+
     pub fn new(store: Arc<dyn ObjectStore>, prefix: impl Into<String>) -> Self {
-        let clean = prefix.into().trim_matches('/').to_string();
+        let raw = prefix.into();
         Self {
             raft_publish: None,
             span_dedup_needed: None,
             store,
-            prefix: if clean.is_empty() {
-                "trajectdb".into()
-            } else {
-                clean
-            },
+            prefix: Self::normalize_prefix(&raw),
             key_ring: None,
             reader_grace_ns: 0,
         }

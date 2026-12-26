@@ -1811,6 +1811,10 @@ impl ColumnarSegment {
         self.drop_guard.unlink_on_drop.store(true, Ordering::Release);
     }
 
+    pub(crate) fn has_remote_store(&self) -> bool {
+        self.remote_store.is_some()
+    }
+
     pub(crate) fn remote_handle(&self) -> Option<(String, Arc<dyn ObjectStore>)> {
         self.remote_key.clone().zip(self.remote_store.clone())
     }
@@ -7527,6 +7531,22 @@ pub struct HotCompactionReport {
 /// `(remote_key, remote_store)` handle for a segment backed by an object store.
 pub type RemoteSegmentHandle = (String, Arc<dyn ObjectStore>);
 
+/// Replaced or removed segment identity returned by [`ColumnarStore::purge_mounted_segments_for_retention`].
+pub(crate) struct PurgedSegmentPair {
+    pub(crate) old_segment_id: u64,
+    pub(crate) old_path: PathBuf,
+    pub(crate) new_segment: Option<Arc<ColumnarSegment>>,
+}
+
+/// Output of [`ColumnarStore::purge_mounted_segments_for_retention`]: rewrite counts, retired/new
+/// segment pairs, and retired remote object handles to delete outside locks.
+pub(crate) struct MountedPurgeOutcome {
+    pub(crate) rewritten: usize,
+    pub(crate) removed_rows: usize,
+    pub(crate) pairs: Vec<PurgedSegmentPair>,
+    pub(crate) old_remotes: Vec<RemoteSegmentHandle>,
+}
+
 /// Output of [`ColumnarStore::replace_segment`]: the newly committed segment and any
 /// `(remote_key, remote_store)` handle read from the replaced segment prior to the swap.
 pub struct ReplacedSegment {
@@ -11114,10 +11134,48 @@ impl ColumnarStore {
     pub(crate) fn purge_mounted_segments_with_progress<S>(
         &mut self,
         state: &mut S,
-        mut prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
+        prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
         before_commit: impl FnOnce(&mut S) -> Result<()>,
         remote_committed: &mut bool,
     ) -> Result<(usize, usize)> {
+        let outcome = self.purge_mounted_segments_inner(
+            state,
+            prepare,
+            before_commit,
+            remote_committed,
+            false,
+        )?;
+        Ok((outcome.rewritten, outcome.removed_rows))
+    }
+
+    /// Retention variant of [`Self::purge_mounted_segments_with_progress`]: also processes
+    /// manifest-backed segments that have a local copy on disk or zero live rows, unconditionally
+    /// schedules local unlink on drop for retired segments, and returns replaced/removed file pairs
+    /// plus retired remote object handles for deferred deletion outside the DB write lock.
+    pub(crate) fn purge_mounted_segments_for_retention<S>(
+        &mut self,
+        state: &mut S,
+        prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
+        before_commit: impl FnOnce(&mut S) -> Result<()>,
+        remote_committed: &mut bool,
+    ) -> Result<MountedPurgeOutcome> {
+        self.purge_mounted_segments_inner(
+            state,
+            prepare,
+            before_commit,
+            remote_committed,
+            true,
+        )
+    }
+
+    fn purge_mounted_segments_inner<S>(
+        &mut self,
+        state: &mut S,
+        mut prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
+        before_commit: impl FnOnce(&mut S) -> Result<()>,
+        remote_committed: &mut bool,
+        for_retention: bool,
+    ) -> Result<MountedPurgeOutcome> {
         let mut replacements: HashMap<usize, Option<Arc<ColumnarSegment>>> = HashMap::new();
         let mut created_paths: Vec<PathBuf> = Vec::new();
         let mut old_remote_records: Vec<(usize, String, Arc<dyn ObjectStore>)> = Vec::new();
@@ -11133,7 +11191,7 @@ impl ColumnarStore {
                 }
                 rewritten += 1;
                 removed_rows += dropped;
-                if seg.is_cold_remote()
+                if (for_retention || seg.is_cold_remote())
                     && let (Some(rkey), Some(store)) = (&seg.remote_key, &seg.remote_store)
                 {
                     old_remote_records.push((idx, rkey.clone(), store.clone()));
@@ -11311,6 +11369,9 @@ impl ColumnarStore {
 
                         // Atomically CAS-commit the new `ObjectStoreManifest` BEFORE touching local
                         // MANIFEST or deleting the purged old remote segment!
+                        crate::fault_hooks::crash_point(
+                            "purge_mounted_before_remote_manifest_commit",
+                        );
                         catalog.replace_segments_cas_with_catalog_v3(
                             self.remote_manifest_writer_id.as_deref(),
                             &remove_keys,
@@ -11322,6 +11383,9 @@ impl ColumnarStore {
                         // The purged remote rows are gone from the active manifest now, even if
                         // a later prefix or the local MANIFEST commit fails.
                         *remote_committed = true;
+                        crate::fault_hooks::crash_point(
+                            "purge_mounted_after_remote_manifest_commit",
+                        );
 
                         // Transition each uploaded replacement segment to remote-backed so local
                         // MANIFEST records `cold_seg=...` and temp local `.tseg` is cleaned up!
@@ -11383,24 +11447,63 @@ impl ColumnarStore {
             drop(staged_refs);
             let old_segs = std::mem::take(&mut self.segments);
             let mut final_segs = Vec::with_capacity(final_cap);
+            let mut removed_old_sids: Vec<u64> = Vec::with_capacity(replacements.len());
+            let mut newly_inserted_segs: Vec<Arc<ColumnarSegment>> = Vec::new();
+            let mut pairs: Vec<PurgedSegmentPair> = Vec::with_capacity(replacements.len());
             for (idx, seg) in old_segs.into_iter().enumerate() {
                 match replacements.remove(&idx) {
                     None => final_segs.push(seg),
                     Some(Some(new_seg)) => {
-                        self.record_catalog_remove(seg.zonemap.segment_id);
-                        self.record_catalog_insert(&new_seg.zonemap);
-                        if !seg.is_cold_remote() {
+                        let old_sid = seg.zonemap.segment_id;
+                        let old_path = seg.path.clone();
+                        removed_old_sids.push(old_sid);
+                        if for_retention || !seg.is_cold_remote() {
                             seg.mark_unlink_on_drop();
                         }
+                        if for_retention {
+                            pairs.push(PurgedSegmentPair {
+                                old_segment_id: old_sid,
+                                old_path,
+                                new_segment: Some(Arc::clone(&new_seg)),
+                            });
+                        }
+                        newly_inserted_segs.push(Arc::clone(&new_seg));
                         final_segs.push(new_seg);
                     }
                     Some(None) => {
-                        self.record_catalog_remove(seg.zonemap.segment_id);
-                        if !seg.is_cold_remote() {
+                        let old_sid = seg.zonemap.segment_id;
+                        let old_path = seg.path.clone();
+                        removed_old_sids.push(old_sid);
+                        if for_retention || !seg.is_cold_remote() {
                             seg.mark_unlink_on_drop();
+                        }
+                        if for_retention {
+                            pairs.push(PurgedSegmentPair {
+                                old_segment_id: old_sid,
+                                old_path,
+                                new_segment: None,
+                            });
                         }
                     }
                 }
+            }
+            let surviving_ids: HashSet<u64> = final_segs
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect();
+            for old_sid in removed_old_sids {
+                if !surviving_ids.contains(&old_sid) {
+                    self.record_catalog_remove(old_sid);
+                } else {
+                    for s in &final_segs {
+                        if s.zonemap.segment_id == old_sid {
+                            self.record_catalog_insert(&s.zonemap);
+                        }
+                    }
+                }
+            }
+            for seg in &newly_inserted_segs {
+                self.record_catalog_insert(&seg.zonemap);
             }
             self.segments = final_segs;
             self.next_segment_id = next_id;
@@ -11409,10 +11512,15 @@ impl ColumnarStore {
                 let _ = fs::remove_file(&local_p);
                 let _ = fs::remove_file(tidx_path_for_segment(&local_p));
             }
-            for (rkey, store) in old_remote_to_delete {
-                let _ = store.delete(&rkey);
-                let _ = store.delete(&tidx_key_for_segment_key(&rkey));
-            }
+            let returned_old_remotes = if for_retention {
+                old_remote_to_delete
+            } else {
+                for (rkey, store) in old_remote_to_delete {
+                    let _ = store.delete(&rkey);
+                    let _ = store.delete(&tidx_key_for_segment_key(&rkey));
+                }
+                Vec::new()
+            };
             if let Some(ref cat) = self.lazy_catalog {
                 let live_ids: HashSet<u64> = self
                     .segments
@@ -11439,8 +11547,19 @@ impl ColumnarStore {
             } else if self.key_ring.is_some() {
                 let _ = fs::remove_file(self.dir.join("catalog.zidx"));
             }
+            return Ok(MountedPurgeOutcome {
+                rewritten,
+                removed_rows,
+                pairs,
+                old_remotes: returned_old_remotes,
+            });
         }
-        Ok((rewritten, removed_rows))
+        Ok(MountedPurgeOutcome {
+            rewritten,
+            removed_rows,
+            pairs: Vec::new(),
+            old_remotes: Vec::new(),
+        })
     }
 
     /// Remove an offloaded/expired segment from the active manifest and delete its local hot copy

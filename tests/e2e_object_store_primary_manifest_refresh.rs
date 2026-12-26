@@ -1382,6 +1382,10 @@ fn apply_retention_compacted_duplicate_segment_id_expiry_by_file_across_apply_le
                 .unwrap_or_else(|e| panic!("{label}: apply_retention failed: {e}"))
         };
 
+        let old_comp_key = comp_rep
+            .output_key
+            .clone()
+            .expect("compacted output key");
         if matches!(apply_level, None | Some(3)) {
             assert_eq!(
                 rep.get("expired").and_then(JsonValue::as_i64),
@@ -1398,6 +1402,10 @@ fn apply_retention_compacted_duplicate_segment_id_expiry_by_file_across_apply_le
                 1,
                 "{label}: only the fresh span must remain"
             );
+            assert!(
+                !store.exists(&old_comp_key).expect("check old compacted key"),
+                "{label}: expired compacted object must be deleted"
+            );
             let fresh_tid = trace_hex(3, 0);
             assert_eq!(
                 count_rows(
@@ -1407,12 +1415,724 @@ fn apply_retention_compacted_duplicate_segment_id_expiry_by_file_across_apply_le
                 1,
                 "{label}: fresh span trace must survive retention"
             );
+            drop(writer);
+
+            let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+            assert_eq!(
+                count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+                1,
+                "{label}: reopened store must keep only the fresh span"
+            );
+            assert_eq!(
+                count_rows(
+                    &reopened,
+                    &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{fresh_tid}'")
+                ),
+                1,
+                "{label}: reopened store must retain fresh trace"
+            );
+
+            let reader_dir = TempDir::new(&format!("ret-dup-reader-{label}"));
+            let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+            assert_eq!(
+                count_rows(&reader, "SELECT COUNT(*) FROM spans"),
+                1,
+                "{label}: reader must see only the fresh span"
+            );
         } else {
             assert_eq!(
                 rep.get("expired_spans").and_then(JsonValue::as_i64),
                 Some(3),
                 "{label}: below level 3 numeric segment_id logs all 3 spans across both files: {rep:?}"
             );
+            drop(writer);
+
+            let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+            assert_eq!(
+                count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+                0,
+                "{label}: below level 3 replay removes all 3 logged spans without startup error"
+            );
         }
     }
+}
+
+
+fn make_user_spans(batch: u64, count: u64, base_ns: u64, user_id: &str) -> Vec<Span> {
+    let mut spans = make_spans(batch, count, base_ns);
+    for sp in &mut spans {
+        sp.user_id = user_id.to_string();
+    }
+    spans
+}
+
+fn open_primary_writer(
+    dir: &Path,
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    primary: bool,
+) -> TrajectDb {
+    let mut cfg = DbConfig::new(dir).with_manifest_poll_interval_ms(60_000);
+    cfg.cold_store = Some(Arc::clone(store));
+    cfg.object_store_primary = primary;
+    cfg.object_store_prefix = prefix.to_string();
+    TrajectDb::open(cfg).expect("open writer")
+}
+
+fn open_primary_reader(dir: &Path, store: &Arc<dyn ObjectStore>, prefix: &str) -> TrajectDb {
+    let mut cfg = DbConfig::new(dir).with_manifest_poll_interval_ms(60_000);
+    cfg.read_only = true;
+    cfg.cold_store = Some(Arc::clone(store));
+    cfg.object_store_prefix = prefix.to_string();
+    TrajectDb::open(cfg).expect("open reader")
+}
+
+#[test]
+fn apply_retention_object_store_primary_retires_expired_manifest_segments() {
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let fresh_ns = now.saturating_sub(60 * 1_000_000_000);
+
+    let cases = [
+        ("basic", "primary-retention/basic", false, false),
+        ("empty_prefix", "", false, false),
+        ("local_copy_restored", "primary-retention/local-copy", true, false),
+        ("primary_off_during_run", "primary-retention/primary-off", false, true),
+    ];
+
+    for (label, prefix, restore_local_copy, primary_off_during_run) in cases {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let writer_dir = TempDir::new(&format!("ret-osp-1-writer-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-osp-1-reader-{label}"));
+
+        let mut writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        writer
+            .ingest_spans(make_spans(1, 1, old_ns))
+            .expect("ingest old span");
+        writer.flush().expect("flush old span");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+        let first_segs = catalog
+            .load_latest()
+            .expect("load manifest after first flush")
+            .expect("manifest exists")
+            .all_segments(store.as_ref())
+            .expect("all_segments after first flush");
+        assert_eq!(first_segs.len(), 1, "{label}: expected 1 initial segment");
+        let old_entry = first_segs[0].clone();
+
+        writer
+            .ingest_spans(make_spans(2, 1, fresh_ns))
+            .expect("ingest fresh span");
+        writer.flush().expect("flush fresh span");
+
+        let local_copy_path = writer_dir
+            .path()
+            .join("segments")
+            .join(&old_entry.filename);
+        if restore_local_copy {
+            let old_bytes = store
+                .get(&old_entry.object_key)
+                .expect("read old segment bytes for local copy");
+            fs::write(&local_copy_path, old_bytes).expect("restore local segment copy");
+            assert!(local_copy_path.exists(), "{label}: local copy must exist");
+        }
+
+        if primary_off_during_run {
+            drop(writer);
+            writer = open_primary_writer(writer_dir.path(), &store, prefix, false);
+        }
+
+        writer
+            .set_retention_policy(RetentionPolicy {
+                policy_id: "expire_1d".into(),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(86_400),
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: now,
+            })
+            .expect("set retention policy");
+
+        let rep = writer
+            .apply_retention(None, None, Some(now))
+            .unwrap_or_else(|e| panic!("{label}: apply_retention failed: {e}"));
+        assert_eq!(
+            rep.get("expired").and_then(JsonValue::as_i64),
+            Some(1),
+            "{label}: expected expired=1: {rep:?}"
+        );
+        assert_eq!(
+            rep.get("expired_spans").and_then(JsonValue::as_i64),
+            Some(1),
+            "{label}: expected expired_spans=1: {rep:?}"
+        );
+        assert!(
+            !store
+                .exists(&old_entry.object_key)
+                .expect("check expired object deleted"),
+            "{label}: expired remote object must be deleted"
+        );
+        if restore_local_copy {
+            assert!(
+                !local_copy_path.exists(),
+                "{label}: restored local segment copy must be unlinked"
+            );
+        }
+
+        let after_segs = catalog
+            .load_latest()
+            .expect("load latest manifest after retention")
+            .expect("manifest exists after retention")
+            .all_segments(store.as_ref())
+            .expect("all_segments after retention");
+        assert_eq!(
+            after_segs.len(),
+            1,
+            "{label}: remote manifest must list only the surviving segment"
+        );
+        assert!(
+            after_segs.iter().all(|s| s.object_key != old_entry.object_key),
+            "{label}: remote manifest must retire the expired segment"
+        );
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+            1,
+            "{label}: reopened writer must see 1 surviving row"
+        );
+        let fresh_tid = trace_hex(2, 0);
+        assert_eq!(
+            count_rows(
+                &reopened,
+                &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{fresh_tid}'")
+            ),
+            1,
+            "{label}: reopened writer must retain fresh trace"
+        );
+
+        let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans"),
+            1,
+            "{label}: reader must see 1 surviving row"
+        );
+    }
+}
+
+#[test]
+fn apply_retention_object_store_primary_mixed_segment_rewrites_manifest_across_levels() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::storage::tiering::{RetentionPolicy, RetentionRule};
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    for apply_level in [None, Some(1u32), Some(2u32), Some(3u32)] {
+        let label = match apply_level {
+            None => "direct".to_string(),
+            Some(lvl) => format!("level-{lvl}"),
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("primary-retention-mixed/{label}");
+        let writer_dir = TempDir::new(&format!("ret-osp-2-writer-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-osp-2-reader-{label}"));
+
+        let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        let mut mixed = make_user_spans(1, 5, old_ns, "keep");
+        mixed.extend(make_user_spans(2, 5, old_ns + 10_000, "old"));
+        writer.ingest_spans(mixed).expect("ingest mixed spans");
+        writer.flush().expect("flush mixed segment");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), &prefix);
+        let old_segs = catalog
+            .load_latest()
+            .expect("load initial manifest")
+            .expect("manifest exists")
+            .all_segments(store.as_ref())
+            .expect("all_segments");
+        assert_eq!(old_segs.len(), 1, "{label}: expected 1 initial segment");
+        let old_key = old_segs[0].object_key.clone();
+
+        writer
+            .set_retention_policy(RetentionPolicy {
+                policy_id: "expire_1d_keep".into(),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(86_400),
+                keep_eval_scores_forever: true,
+                rules: vec![RetentionRule {
+                    rule_id: "keep_user".into(),
+                    match_field: "user_id".into(),
+                    match_value: Some("keep".into()),
+                    warm_after_secs: None,
+                    cold_after_secs: None,
+                    tape_after_secs: None,
+                    expire_after_secs: None,
+                    never_expire: true,
+                }],
+                created_ns: now,
+            })
+            .expect("set retention policy");
+
+        {
+            let _scope = apply_level.map(ApplyLevelScope::enter);
+            writer
+                .apply_retention(None, None, Some(now))
+                .unwrap_or_else(|e| panic!("{label}: apply_retention failed: {e}"));
+        }
+        writer
+            .flush()
+            .unwrap_or_else(|e| panic!("{label}: post-retention flush failed: {e}"));
+
+        assert!(
+            !store.exists(&old_key).expect("check old mixed object deleted"),
+            "{label}: replaced mixed object must be deleted"
+        );
+        let after_segs = catalog
+            .load_latest()
+            .expect("load post-retention manifest")
+            .expect("manifest exists")
+            .all_segments(store.as_ref())
+            .expect("all_segments");
+        assert_eq!(after_segs.len(), 1, "{label}: expected 1 replacement segment");
+        assert_ne!(
+            after_segs[0].object_key, old_key,
+            "{label}: manifest must reference replacement segment"
+        );
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+            5,
+            "{label}: reader must see 5 kept spans"
+        );
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+            0,
+            "{label}: reader must see 0 expired spans"
+        );
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+            5,
+            "{label}: reopened writer must see 5 kept spans"
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+            0,
+            "{label}: reopened writer must see 0 expired spans"
+        );
+    }
+}
+
+#[test]
+fn apply_retention_object_store_primary_put_failure_returns_storage_and_retries() {
+    use trajectdb::storage::tiering::{RetentionPolicy, RetentionRule};
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    for with_mixed in [true, false] {
+        let label = if with_mixed {
+            "mixed_and_full"
+        } else {
+            "full_only"
+        };
+        let toggle = Arc::new(TogglePutFailStore::new());
+        let store: Arc<dyn ObjectStore> = toggle.clone();
+        let prefix = format!("primary-retention-put-fail/{label}");
+        let writer_dir = TempDir::new(&format!("ret-osp-3-writer-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-osp-3-reader-{label}"));
+
+        let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        if with_mixed {
+            let mut mixed = make_user_spans(1, 5, old_ns, "keep");
+            mixed.extend(make_user_spans(2, 5, old_ns + 10_000, "old"));
+            writer.ingest_spans(mixed).expect("ingest mixed spans");
+            writer.flush().expect("flush mixed segment");
+        }
+        writer
+            .ingest_spans(make_user_spans(3, 2, old_ns + 20_000, "old"))
+            .expect("ingest fully expired spans");
+        writer.flush().expect("flush fully expired segment");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), &prefix);
+        let before_manifest = catalog
+            .load_latest()
+            .expect("load manifest before failure")
+            .expect("manifest exists");
+        let before_keys: Vec<String> = before_manifest
+            .all_segments(store.as_ref())
+            .expect("all_segments before failure")
+            .into_iter()
+            .map(|s| s.object_key)
+            .collect();
+        let expected_before_rows = if with_mixed { 12 } else { 2 };
+
+        writer
+            .set_retention_policy(RetentionPolicy {
+                policy_id: "expire_1d_fail_put".into(),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(86_400),
+                keep_eval_scores_forever: true,
+                rules: vec![RetentionRule {
+                    rule_id: "keep_user".into(),
+                    match_field: "user_id".into(),
+                    match_value: Some("keep".into()),
+                    warm_after_secs: None,
+                    cold_after_secs: None,
+                    tape_after_secs: None,
+                    expire_after_secs: None,
+                    never_expire: true,
+                }],
+                created_ns: now,
+            })
+            .expect("set retention policy");
+
+        toggle.set_fail_puts(true);
+        let err = writer
+            .apply_retention(None, None, Some(now))
+            .expect_err("retention must fail when object-store PUTs fail");
+        assert!(
+            matches!(err, DbError::Storage(_)),
+            "{label}: expected DbError::Storage, got {err:?}"
+        );
+
+        let after_fail_manifest = catalog
+            .load_latest()
+            .expect("load manifest after failed retention")
+            .expect("manifest exists");
+        assert_eq!(
+            after_fail_manifest.epoch, before_manifest.epoch,
+            "{label}: failed retention must not advance manifest epoch"
+        );
+        for key in &before_keys {
+            assert!(
+                store.exists(key).expect("check original object exists"),
+                "{label}: original object '{key}' must remain after failed retention"
+            );
+        }
+        assert_eq!(
+            count_rows(&writer, "SELECT COUNT(*) FROM spans"),
+            expected_before_rows,
+            "{label}: failed retention must leave rows unchanged"
+        );
+
+        toggle.set_fail_puts(false);
+        writer
+            .apply_retention(None, None, Some(now))
+            .unwrap_or_else(|e| panic!("{label}: retry after restoring PUTs failed: {e}"));
+        writer.flush().expect("post-retry flush");
+
+        for key in &before_keys {
+            assert!(
+                !store.exists(key).expect("check expired object deleted after retry"),
+                "{label}: old object '{key}' must be deleted after retry"
+            );
+        }
+
+        let expected_keep = if with_mixed { 5 } else { 0 };
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+            expected_keep,
+            "{label}: reader keep count mismatch"
+        );
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+            0,
+            "{label}: reader old count mismatch"
+        );
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+            expected_keep,
+            "{label}: reopened keep count mismatch"
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+            0,
+            "{label}: reopened old count mismatch"
+        );
+    }
+}
+
+#[test]
+fn apply_retention_object_store_primary_branch_pinned_then_dropped_removes_all_artifacts() {
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "primary-retention-branch/pin-drop";
+    let writer_dir = TempDir::new("ret-osp-5-writer");
+    let reader_dir = TempDir::new("ret-osp-5-reader");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    let mut old_spans = make_spans(1, 1, old_ns);
+    old_spans[0]
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("t-pin".into()));
+    writer.ingest_spans(old_spans).expect("ingest old span");
+    writer.flush().expect("flush old span");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let segs_before = catalog
+        .load_latest()
+        .expect("load initial manifest")
+        .expect("manifest exists")
+        .all_segments(store.as_ref())
+        .expect("all_segments");
+    assert_eq!(segs_before.len(), 1);
+    let old_entry = segs_before[0].clone();
+    let seg_placeholder = writer_dir
+        .path()
+        .join("segments")
+        .join(&old_entry.filename);
+    let tdv_path = tdv_path_for_segment(&seg_placeholder);
+
+    writer
+        .create_branch("pin_old", None, "t-pin", "pin expired segment")
+        .expect("create branch");
+    writer
+        .set_retention_policy(RetentionPolicy {
+            policy_id: "expire_1d_branch".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: now,
+        })
+        .expect("set retention policy");
+
+    writer
+        .apply_retention(None, None, Some(now))
+        .expect("first retention while branch pinned");
+    assert!(
+        tdv_path.exists(),
+        "branch-pinned retention must create .tdv at {}",
+        tdv_path.display()
+    );
+    assert!(
+        store.exists(&old_entry.object_key).expect("check pinned object"),
+        "branch-pinned segment remote object must stay present"
+    );
+    assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans"), 0);
+
+    writer
+        .drop_branch("pin_old", "t-pin")
+        .expect("drop branch");
+
+    let rep2 = writer
+        .apply_retention(None, None, Some(now))
+        .expect("second retention after branch drop");
+    assert_eq!(
+        rep2.get("expired").and_then(JsonValue::as_i64),
+        Some(0),
+        "reclaiming zero-live segment must not double-count expired: {rep2:?}"
+    );
+    assert_eq!(
+        rep2.get("expired_spans").and_then(JsonValue::as_i64),
+        Some(0),
+        "reclaiming zero-live segment must not log expired spans again: {rep2:?}"
+    );
+
+    let segs_after = catalog
+        .load_latest()
+        .expect("load manifest after second retention")
+        .expect("manifest exists")
+        .all_segments(store.as_ref())
+        .expect("all_segments after second retention");
+    assert!(
+        segs_after.iter().all(|s| s.object_key != old_entry.object_key),
+        "manifest must retire the zero-live segment after branch drop"
+    );
+    assert!(
+        !store
+            .exists(&old_entry.object_key)
+            .expect("check remote object deleted"),
+        "remote object must be deleted after branch drop"
+    );
+    assert!(
+        !tdv_path.exists(),
+        ".tdv sidecar must be unlinked after branch drop at {}",
+        tdv_path.display()
+    );
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans"), 0);
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans"), 0);
+}
+
+struct FailManifestReadsStore {
+    inner: InMemoryObjectStore,
+}
+
+impl FailManifestReadsStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryObjectStore::new(),
+        }
+    }
+
+    fn reject_if_manifest(key: &str) -> trajectdb::Result<()> {
+        if key.contains("/manifests/") {
+            return Err(DbError::Storage(format!(
+                "unexpected manifest access on plain cold tier: {key}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl ObjectStore for FailManifestReadsStore {
+    fn uri_root(&self) -> trajectdb::Result<Option<String>> {
+        self.inner.uri_root()
+    }
+    fn put(&self, key: &str, bytes: &[u8]) -> trajectdb::Result<()> {
+        Self::reject_if_manifest(key)?;
+        self.inner.put(key, bytes)
+    }
+    fn put_if_none_match(&self, key: &str, bytes: &[u8]) -> trajectdb::Result<bool> {
+        Self::reject_if_manifest(key)?;
+        self.inner.put_if_none_match(key, bytes)
+    }
+    fn get(&self, key: &str) -> trajectdb::Result<Vec<u8>> {
+        Self::reject_if_manifest(key)?;
+        self.inner.get(key)
+    }
+    fn head_size(&self, key: &str) -> trajectdb::Result<Option<u64>> {
+        Self::reject_if_manifest(key)?;
+        self.inner.head_size(key)
+    }
+    fn last_modified_secs(&self, key: &str) -> trajectdb::Result<Option<u64>> {
+        Self::reject_if_manifest(key)?;
+        self.inner.last_modified_secs(key)
+    }
+    fn get_range(&self, key: &str, start: u64, end: u64) -> trajectdb::Result<Vec<u8>> {
+        Self::reject_if_manifest(key)?;
+        self.inner.get_range(key, start, end)
+    }
+    fn exists(&self, key: &str) -> trajectdb::Result<bool> {
+        Self::reject_if_manifest(key)?;
+        self.inner.exists(key)
+    }
+    fn delete(&self, key: &str) -> trajectdb::Result<()> {
+        Self::reject_if_manifest(key)?;
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> trajectdb::Result<Vec<String>> {
+        Self::reject_if_manifest(prefix)?;
+        self.inner.list(prefix)
+    }
+}
+
+#[test]
+fn apply_retention_plain_cold_tier_succeeds_when_manifest_reads_fail() {
+    use trajectdb::storage::tiering::{RetentionPolicy, RetentionRule};
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let store: Arc<dyn ObjectStore> = Arc::new(FailManifestReadsStore::new());
+    let dir = TempDir::new("ret-plain-cold-guard");
+
+    let mut cfg = DbConfig::new(dir.path()).with_manifest_poll_interval_ms(60_000);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = false;
+    let db = TrajectDb::open(cfg.clone()).expect("open plain cold tier db");
+
+    let mut mixed = make_user_spans(1, 5, old_ns, "keep");
+    mixed.extend(make_user_spans(2, 5, old_ns + 10_000, "old"));
+    db.ingest_spans(mixed).expect("ingest mixed cold spans");
+    db.flush().expect("flush mixed segment");
+    db.ingest_spans(make_user_spans(3, 2, old_ns + 20_000, "old"))
+        .expect("ingest expired cold spans");
+    db.flush().expect("flush expired segment");
+
+    db.set_retention_policy(RetentionPolicy {
+        policy_id: "to_cold".into(),
+        warm_after_secs: None,
+        cold_after_secs: Some(60),
+        tape_after_secs: None,
+        expire_after_secs: None,
+        keep_eval_scores_forever: true,
+        rules: Vec::new(),
+        created_ns: now,
+    })
+    .expect("set cold tier policy");
+    db.apply_retention(None, None, Some(now))
+        .expect("offload segments to plain cold tier");
+    assert_eq!(
+        store.list("cold/").expect("list cold objects").len(),
+        2,
+        "expected 2 offloaded plain cold objects"
+    );
+
+    db.set_retention_policy(RetentionPolicy {
+        policy_id: "expire_plain_cold".into(),
+        warm_after_secs: None,
+        cold_after_secs: None,
+        tape_after_secs: None,
+        expire_after_secs: Some(86_400),
+        keep_eval_scores_forever: true,
+        rules: vec![RetentionRule {
+            rule_id: "keep_user".into(),
+            match_field: "user_id".into(),
+            match_value: Some("keep".into()),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: None,
+            never_expire: true,
+        }],
+        created_ns: now,
+    })
+    .expect("set expiry policy");
+
+    db.apply_retention(None, None, Some(now))
+        .expect("plain cold tier retention must succeed without touching /manifests/");
+    assert_eq!(
+        count_rows(&db, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+        5
+    );
+    assert_eq!(
+        count_rows(&db, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+        0
+    );
+    assert!(
+        store.list("cold/").expect("list cold objects after expiry").is_empty(),
+        "plain cold objects must be removed after expiry"
+    );
+    drop(db);
+
+    let reopened = TrajectDb::open(cfg).expect("reopen plain cold tier db");
+    assert_eq!(
+        count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+        5
+    );
+    assert_eq!(
+        count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+        0
+    );
 }

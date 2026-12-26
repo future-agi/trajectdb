@@ -3467,3 +3467,173 @@ fn apply_retention_branch_pinned_and_phase0_duplicate_id_files_by_path_at_level_
     drop(reopened);
     fs::remove_dir_all(dir).unwrap();
 }
+
+
+const APPLY_RETENTION_OSP_CRASH_DIR_ENV: &str = "TRAJECTDB_TEST_APPLY_RETENTION_OSP_CRASH_DIR";
+const APPLY_RETENTION_OSP_CRASH_STORE_ENV: &str = "TRAJECTDB_TEST_APPLY_RETENTION_OSP_CRASH_STORE";
+
+fn osp_retention_crash_config(dir: &std::path::Path, store_dir: &std::path::Path) -> DbConfig {
+    let mut cfg = archive_crash_config(dir);
+    cfg.manifest_poll_interval_ms = 60_000;
+    cfg.cold_store = Some(Arc::new(
+        crate::storage::object_store::LocalFsObjectStore::new(store_dir)
+            .expect("open LocalFsObjectStore"),
+    ));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = "retention-osp-crash".to_string();
+    cfg
+}
+
+#[test]
+fn apply_retention_osp_crash_child() {
+    let (Some(dir), Some(store_dir)) = (
+        std::env::var_os(APPLY_RETENTION_OSP_CRASH_DIR_ENV),
+        std::env::var_os(APPLY_RETENTION_OSP_CRASH_STORE_ENV),
+    ) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let store_dir = PathBuf::from(store_dir);
+    let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir))
+        .expect("open osp retention crash child db");
+    match db.query("APPLY RETENTION") {
+        Ok(_) => panic!("armed osp apply_retention crash point was not reached (query succeeded)"),
+        Err(err) => {
+            panic!("armed osp apply_retention crash point was not reached (query error: {err:?})")
+        }
+    }
+}
+
+fn run_apply_retention_osp_crash_child(
+    dir: &std::path::Path,
+    store_dir: &std::path::Path,
+    point: &str,
+) {
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::apply_retention_osp_crash_child"),
+        None => "apply_retention_osp_crash_child".to_string(),
+    };
+    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env(APPLY_RETENTION_OSP_CRASH_DIR_ENV, dir)
+        .env(APPLY_RETENTION_OSP_CRASH_STORE_ENV, store_dir)
+        .env(crate::fault_hooks::ABORT_AT_ENV, point)
+        .output()
+        .expect("spawn osp apply_retention crash child");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains(&format!("crash point '{point}' reached")),
+        "child must abort at '{point}'; status={:?}, stderr={stderr}",
+        out.status
+    );
+}
+
+fn assert_apply_retention_osp_crash_recovery(point: &str) {
+    use crate::storage::tiering::{RetentionPolicy, RetentionRule};
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("ret-osp-crash-{point}-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("ret-osp-store-{point}-{nonce}"));
+    let reader_dir = std::env::temp_dir().join(format!("ret-osp-reader-{point}-{nonce}"));
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    {
+        let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+        let mut spans = Vec::with_capacity(10);
+        for i in 0..5u64 {
+            spans.push(unversioned_span_at(
+                old_ns + i * 1_000,
+                "keep",
+                &format!("keep_{i}"),
+            ));
+        }
+        for i in 0..5u64 {
+            spans.push(unversioned_span_at(
+                old_ns + (5 + i) * 1_000,
+                "old",
+                &format!("old_{i}"),
+            ));
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "default_retention".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![RetentionRule {
+                rule_id: "keep_user".into(),
+                match_field: "user_id".into(),
+                match_value: Some("keep".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: None,
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .unwrap();
+    }
+
+    run_apply_retention_osp_crash_child(&dir, &store_dir, point);
+
+    let reopened = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir))
+        .unwrap_or_else(|e| panic!("reopen after crash at {point} failed: {e}"));
+    let keep_count = reopened
+        .query("SELECT count() FROM spans WHERE user_id = 'keep'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let old_count = reopened
+        .query("SELECT count() FROM spans WHERE user_id = 'old'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(keep_count, 5, "reopen after {point} must keep 5 spans");
+    assert_eq!(old_count, 0, "reopen after {point} must remove 5 old spans");
+
+    let mut rcfg = osp_retention_crash_config(&reader_dir, &store_dir);
+    rcfg.read_only = true;
+    rcfg.object_store_primary = false;
+    let reader = TrajectDb::open(rcfg)
+        .unwrap_or_else(|e| panic!("reader open after {point} failed: {e}"));
+    let r_keep = reader
+        .query("SELECT count() FROM spans WHERE user_id = 'keep'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let r_old = reader
+        .query("SELECT count() FROM spans WHERE user_id = 'old'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(r_keep, 5, "reader after {point} must see 5 kept spans");
+    assert_eq!(r_old, 0, "reader after {point} must see 0 expired spans");
+    drop(reader);
+
+    reopened.query("APPLY RETENTION").unwrap();
+    assert_eq!(count(&reopened), 5);
+    drop(reopened);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&reader_dir);
+}
+
+#[test]
+fn apply_retention_osp_crash_before_remote_manifest_keeps_five_and_zero() {
+    assert_apply_retention_osp_crash_recovery("purge_mounted_before_remote_manifest_commit");
+}
+
+#[test]
+fn apply_retention_osp_crash_after_remote_manifest_keeps_five_and_zero() {
+    assert_apply_retention_osp_crash_recovery("purge_mounted_after_remote_manifest_commit");
+}
