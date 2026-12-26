@@ -2004,6 +2004,8 @@ pub(crate) struct DbInner {
     pub lww_read_dedup_needed: AtomicBool,
     #[cfg(test)]
     pub(crate) vector_live_trace_reads: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) vector_live_lists_asked: AtomicUsize,
     pub lww_unreconciled_path: PathBuf,
     pub pii_redactions_total: u64,
     pub recovery_report: WalRecoveryReport,
@@ -9338,6 +9340,8 @@ impl TrajectDb {
                 lww_read_dedup_needed: AtomicBool::new(lww_read_dedup_init),
                 #[cfg(test)]
                 vector_live_trace_reads: AtomicUsize::new(0),
+                #[cfg(test)]
+                vector_live_lists_asked: AtomicUsize::new(0),
                 lww_unreconciled_path,
                 pii_redactions_total: 0,
                 recovery_report,
@@ -20419,6 +20423,14 @@ impl TrajectDb {
                     idx.vector.insert(asset.trace_id, sid, &emb);
                     if asset.span_id.is_some() {
                         idx.linked_vector_ids.insert((asset.trace_id, sid));
+                    } else {
+                        record_own_multimodal_vector_tenants(
+                            &mut idx.multimodal_vector_tenants,
+                            asset.trace_id,
+                            asset.span_id,
+                            sid,
+                            Vec::new(),
+                        );
                     }
                 }
                 idx.dirty = true;
@@ -20602,6 +20614,14 @@ impl TrajectDb {
                     idx.vector.insert(action.trace_id, sid, &emb);
                     if action.span_id.is_some() {
                         idx.linked_vector_ids.insert((action.trace_id, sid));
+                    } else {
+                        record_own_multimodal_vector_tenants(
+                            &mut idx.multimodal_vector_tenants,
+                            action.trace_id,
+                            action.span_id,
+                            sid,
+                            Vec::new(),
+                        );
                     }
                 }
                 idx.dirty = true;
@@ -20786,12 +20806,13 @@ impl TrajectDb {
                 {
                     idx_ref.linked_vector_ids.insert((turn.trace_id, sid));
                 }
-                let tags = extract_multimodal_tenant_tags(&turn.attributes);
-                if !tags.is_empty() {
-                    idx_ref
-                        .multimodal_vector_tenants
-                        .insert((turn.trace_id, sid), tags);
-                }
+                record_own_multimodal_vector_tenants(
+                    &mut idx_ref.multimodal_vector_tenants,
+                    turn.trace_id,
+                    turn.span_id,
+                    sid,
+                    extract_multimodal_tenant_tags(&turn.attributes),
+                );
                 idx_ref.dirty = true;
             } else if insert_res == MultimodalVectorInsert::Skipped
                 && db.config.auto_sketch_embeddings
@@ -20802,12 +20823,13 @@ impl TrajectDb {
                 if turn.span_id.is_some() {
                     idx_ref.linked_vector_ids.insert((turn.trace_id, sid));
                 }
-                let tags = extract_multimodal_tenant_tags(&turn.attributes);
-                if !tags.is_empty() {
-                    idx_ref
-                        .multimodal_vector_tenants
-                        .insert((turn.trace_id, sid), tags);
-                }
+                record_own_multimodal_vector_tenants(
+                    &mut idx_ref.multimodal_vector_tenants,
+                    turn.trace_id,
+                    turn.span_id,
+                    sid,
+                    extract_multimodal_tenant_tags(&turn.attributes),
+                );
                 idx_ref.dirty = true;
             }
         }
@@ -21356,12 +21378,13 @@ impl TrajectDb {
                     idx_ref.vector.insert(track.trace_id, sid, &emb);
                     idx_ref.dirty = true;
                 }
-                let tags = extract_multimodal_tenant_tags(&track.attributes);
-                if !tags.is_empty() {
-                    idx_ref
-                        .multimodal_vector_tenants
-                        .insert((track.trace_id, sid), tags);
-                }
+                record_own_multimodal_vector_tenants(
+                    &mut idx_ref.multimodal_vector_tenants,
+                    track.trace_id,
+                    None,
+                    sid,
+                    extract_multimodal_tenant_tags(&track.attributes),
+                );
             }
         }
 
@@ -25115,6 +25138,10 @@ impl TrajectDb {
         db.wal
             .append_batch(WalRecordType::RebalancePruneAux, &wal_payloads)?;
         let deleted = purge_trace_aux_in_eval_lsm(&mut db.eval_lsm, &target_set, ver, false)?;
+        if let Ok(mut idx) = db.indexes.write() {
+            idx.multimodal_vector_tenants
+                .retain(|(tid, _), _| !target_set.contains(tid));
+        }
         if deleted > 0 {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
@@ -31152,12 +31179,13 @@ impl TrajectDb {
                                 {
                                     idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
                                 }
-                                let tags = extract_multimodal_tenant_tags(&vt.attributes);
-                                if !tags.is_empty() {
-                                    idx_ref
-                                        .multimodal_vector_tenants
-                                        .insert((vt.trace_id, sid), tags);
-                                }
+                                record_own_multimodal_vector_tenants(
+                                    &mut idx_ref.multimodal_vector_tenants,
+                                    vt.trace_id,
+                                    vt.span_id,
+                                    sid,
+                                    extract_multimodal_tenant_tags(&vt.attributes),
+                                );
                                 idx_ref.dirty = true;
                             } else if insert_res == MultimodalVectorInsert::Skipped
                                 && db.config.auto_sketch_embeddings
@@ -31168,12 +31196,13 @@ impl TrajectDb {
                                 if vt.span_id.is_some() {
                                     idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
                                 }
-                                let tags = extract_multimodal_tenant_tags(&vt.attributes);
-                                if !tags.is_empty() {
-                                    idx_ref
-                                        .multimodal_vector_tenants
-                                        .insert((vt.trace_id, sid), tags);
-                                }
+                                record_own_multimodal_vector_tenants(
+                                    &mut idx_ref.multimodal_vector_tenants,
+                                    vt.trace_id,
+                                    vt.span_id,
+                                    sid,
+                                    extract_multimodal_tenant_tags(&vt.attributes),
+                                );
                                 idx_ref.dirty = true;
                             }
                         }
@@ -31227,12 +31256,13 @@ impl TrajectDb {
                                     "chunk",
                                     &format!("{tid}:{}", chunk.chunk_index),
                                 );
-                                let tags = extract_multimodal_tenant_tags(&track.attributes);
-                                if !tags.is_empty() {
-                                    idx_ref
-                                        .multimodal_vector_tenants
-                                        .insert((track.trace_id, sid), tags);
-                                }
+                                record_own_multimodal_vector_tenants(
+                                    &mut idx_ref.multimodal_vector_tenants,
+                                    track.trace_id,
+                                    None,
+                                    sid,
+                                    extract_multimodal_tenant_tags(&track.attributes),
+                                );
                                 idx_ref.dirty = true;
                             }
                         }
@@ -34186,6 +34216,10 @@ impl TrajectDb {
         let mut cache: HashMap<(TraceId, SpanId), CachedVectorVerdict> = HashMap::new();
 
         loop {
+            #[cfg(test)]
+            if let Ok(db) = self.inner.read() {
+                db.vector_live_lists_asked.fetch_add(1, Ordering::Relaxed);
+            }
             let raw_hits = fetch(ask)?;
             let returned = raw_hits.len();
             let mut accepted: Vec<VectorHit> = Vec::with_capacity(k.min(returned));
@@ -34398,6 +34432,22 @@ impl TrajectDb {
         self.inner
             .read()
             .map(|db| db.eval_lsm.media_track_index_scans.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vector_live_lists_asked(&self) -> usize {
+        self.inner
+            .read()
+            .map(|db| db.vector_live_lists_asked.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_record_ids_calls(&self) -> usize {
+        self.inner
+            .read()
+            .map(|db| db.eval_lsm.live_record_ids_calls.load(Ordering::Relaxed))
             .unwrap_or(0)
     }
 
@@ -34788,12 +34838,16 @@ impl TrajectDb {
                         });
                     }
                     HitCheckOutcome::Gone | HitCheckOutcome::OtherTenant => {}
-                    HitCheckOutcome::Unknown { read_err: Some(e) } => {
+                    HitCheckOutcome::Unknown {
+                        span_read_err: Some(e),
+                    } => {
                         if in_initial_window {
                             return Err(e);
                         }
                     }
-                    HitCheckOutcome::Unknown { read_err: None } => {}
+                    HitCheckOutcome::Unknown {
+                        span_read_err: None,
+                    } => {}
                 }
                 if out.len() >= limit {
                     break;
@@ -49798,11 +49852,45 @@ fn prune_secondary_indexes_for_erasure(
                     if excluded_traces.contains(&vt.trace_id)
                         || removed_pairs.contains(&(vt.trace_id, sid))
                     {
-                        let tags = extract_multimodal_tenant_tags(&vt.attributes);
-                        if !tags.is_empty() {
-                            idx.multimodal_vector_tenants
-                                .insert((vt.trace_id, sid), tags);
-                        }
+                        record_own_multimodal_vector_tenants(
+                            &mut idx.multimodal_vector_tenants,
+                            vt.trace_id,
+                            vt.span_id,
+                            sid,
+                            extract_multimodal_tenant_tags(&vt.attributes),
+                        );
+                    }
+                }
+                for asset in &surviving_media {
+                    let sid = asset
+                        .span_id
+                        .unwrap_or_else(|| synthetic_multimodal_span_id("media", &asset.asset_id));
+                    if excluded_traces.contains(&asset.trace_id)
+                        || removed_pairs.contains(&(asset.trace_id, sid))
+                    {
+                        record_own_multimodal_vector_tenants(
+                            &mut idx.multimodal_vector_tenants,
+                            asset.trace_id,
+                            asset.span_id,
+                            sid,
+                            Vec::new(),
+                        );
+                    }
+                }
+                for act in &surviving_actions {
+                    let sid = act
+                        .span_id
+                        .unwrap_or_else(|| synthetic_multimodal_span_id("action", &act.action_id));
+                    if excluded_traces.contains(&act.trace_id)
+                        || removed_pairs.contains(&(act.trace_id, sid))
+                    {
+                        record_own_multimodal_vector_tenants(
+                            &mut idx.multimodal_vector_tenants,
+                            act.trace_id,
+                            act.span_id,
+                            sid,
+                            Vec::new(),
+                        );
                     }
                 }
                 for (trace_id, track_id, chunk) in &surviving_chunks {
@@ -49814,11 +49902,13 @@ fn prune_secondary_indexes_for_erasure(
                         || removed_pairs.contains(&(*trace_id, sid)))
                         && let Ok(Some(track)) = db.eval_lsm.get_media_track_meta(track_id)
                     {
-                        let tags = extract_multimodal_tenant_tags(&track.attributes);
-                        if !tags.is_empty() {
-                            idx.multimodal_vector_tenants
-                                .insert((*trace_id, sid), tags);
-                        }
+                        record_own_multimodal_vector_tenants(
+                            &mut idx.multimodal_vector_tenants,
+                            *trace_id,
+                            None,
+                            sid,
+                            extract_multimodal_tenant_tags(&track.attributes),
+                        );
                     }
                 }
                 db.indexer.fulltext_full.store(
@@ -49941,28 +50031,78 @@ fn prune_secondary_indexes_for_erasure(
         || ivf_arc.deleted_count() > 0)
 }
 
+/// Record a span-less multimodal record in `multimodal_vector_tenants` (including an empty tag
+/// list for untagged records so tenant-scoped vector searches classify them as `OtherTenant`
+/// rather than `Gone`). Records naming a `span_id` never write an entry.
+fn record_own_multimodal_vector_tenants(
+    out: &mut HashMap<(TraceId, SpanId), Vec<String>>,
+    trace_id: TraceId,
+    span_id: Option<SpanId>,
+    sid: SpanId,
+    tags: Vec<String>,
+) {
+    if span_id.is_none() {
+        out.insert((trace_id, sid), tags);
+    }
+}
+
 fn collect_multimodal_vector_tenants(
     eval_lsm: &EvalLsmStore,
     out: &mut HashMap<(TraceId, SpanId), Vec<String>>,
 ) -> Result<()> {
     for vt in eval_lsm.all_voice_turns()? {
-        let tags = extract_multimodal_tenant_tags(&vt.attributes);
-        if !tags.is_empty() {
-            let sid = vt
-                .span_id
-                .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
-            out.insert((vt.trace_id, sid), tags);
-        }
+        let sid = synthetic_multimodal_span_id("voice", &vt.turn_id);
+        record_own_multimodal_vector_tenants(
+            out,
+            vt.trace_id,
+            vt.span_id,
+            sid,
+            extract_multimodal_tenant_tags(&vt.attributes),
+        );
     }
     for track in eval_lsm.all_media_tracks()? {
         let tags = extract_multimodal_tenant_tags(&track.attributes);
-        if !tags.is_empty() {
-            for chunk in &track.chunks {
-                let sid = synthetic_multimodal_span_id(
-                    "chunk",
-                    &format!("{}:{}", track.track_id, chunk.chunk_index),
+        for chunk in &track.chunks {
+            let sid = synthetic_multimodal_span_id(
+                "chunk",
+                &format!("{}:{}", track.track_id, chunk.chunk_index),
+            );
+            record_own_multimodal_vector_tenants(
+                out,
+                track.trace_id,
+                None,
+                sid,
+                tags.clone(),
+            );
+        }
+    }
+    if let Ok(rows) = eval_lsm.scan_prefix(crate::storage::eval_lsm::LsmNamespace::MediaAsset, "") {
+        for (_, b) in rows {
+            if let Ok(asset) = MediaAsset::decode_bin(&b) {
+                let sid = synthetic_multimodal_span_id("media", &asset.asset_id);
+                record_own_multimodal_vector_tenants(
+                    out,
+                    asset.trace_id,
+                    asset.span_id,
+                    sid,
+                    Vec::new(),
                 );
-                out.insert((track.trace_id, sid), tags.clone());
+            }
+        }
+    }
+    if let Ok(rows) =
+        eval_lsm.scan_prefix(crate::storage::eval_lsm::LsmNamespace::ComputerAction, "")
+    {
+        for (_, b) in rows {
+            if let Ok(act) = ComputerAction::decode_bin(&b) {
+                let sid = synthetic_multimodal_span_id("action", &act.action_id);
+                record_own_multimodal_vector_tenants(
+                    out,
+                    act.trace_id,
+                    act.span_id,
+                    sid,
+                    Vec::new(),
+                );
             }
         }
     }
@@ -52102,7 +52242,7 @@ enum HitCheckOutcome {
     LiveTimedOut,
     OtherTenant,
     Gone,
-    Unknown { read_err: Option<DbError> },
+    Unknown { span_read_err: Option<DbError> },
 }
 
 enum TraceReadState {
@@ -52330,50 +52470,43 @@ impl DbInner {
 
         let mut results: Vec<Option<HitCheckOutcome>> = (0..pairs.len()).map(|_| None).collect();
         let mut unresolved_no_span: Vec<usize> = Vec::new();
-        let mut unresolved_untenanted_span: Vec<(usize, Span)> = Vec::new();
 
         for (i, &(tid, sid)) in pairs.iter().enumerate() {
             match &trace_rows[&tid] {
                 TraceReadState::TimedOut => {
-                    results[i] = Some(HitCheckOutcome::Unknown { read_err: None });
+                    results[i] = Some(HitCheckOutcome::Unknown {
+                        span_read_err: None,
+                    });
                 }
                 TraceReadState::TenantHalfRead(e) => {
                     results[i] = Some(HitCheckOutcome::Unknown {
-                        read_err: Some(e.clone_class()),
+                        span_read_err: Some(e.clone_class()),
                     });
                 }
                 TraceReadState::Loaded { spans, .. } => {
                     if let Some(wt) = want_t {
-                        let mut first_span: Option<&Span> = None;
-                        let mut span_has_tenant = false;
+                        let mut first_span = false;
                         let mut matched_span: Option<&Span> = None;
                         for sp in spans.iter().filter(|sp| sp.span_id == sid) {
-                            if first_span.is_none() {
-                                first_span = Some(sp);
-                            }
+                            first_span = true;
                             for key in VECTOR_TENANT_KEYS {
                                 if let Some(val) = sp
                                     .attributes
                                     .get(key)
                                     .and_then(crate::model::span::tenant_value)
+                                    && val.as_ref() == wt
+                                    && matched_span.is_none()
                                 {
-                                    span_has_tenant = true;
-                                    if val.as_ref() == wt && matched_span.is_none() {
-                                        matched_span = Some(sp);
-                                    }
+                                    matched_span = Some(sp);
                                 }
                             }
                         }
-                        if let Some(first) = first_span {
-                            if span_has_tenant {
-                                if let Some(sp) = matched_span {
-                                    results[i] =
-                                        Some(HitCheckOutcome::LiveSpan(Box::new(sp.clone())));
-                                } else {
-                                    results[i] = Some(HitCheckOutcome::OtherTenant);
-                                }
+                        if first_span {
+                            if let Some(sp) = matched_span {
+                                results[i] =
+                                    Some(HitCheckOutcome::LiveSpan(Box::new(sp.clone())));
                             } else {
-                                unresolved_untenanted_span.push((i, first.clone()));
+                                results[i] = Some(HitCheckOutcome::OtherTenant);
                             }
                         } else {
                             unresolved_no_span.push(i);
@@ -52387,26 +52520,14 @@ impl DbInner {
             }
         }
 
-        let mut need_mm_check: Vec<(usize, Option<Span>)> = Vec::new();
+        let mut need_mm_check: Vec<usize> = Vec::new();
         let mut synth_ids_current = true;
-        if !unresolved_no_span.is_empty() || !unresolved_untenanted_span.is_empty() {
+        if !unresolved_no_span.is_empty() {
             let idx_guard = self.indexes.read();
             if let Ok(idx) = &idx_guard {
                 synth_ids_current = idx.multimodal_synth_ids_current;
             }
             if let Some(wt) = want_t {
-                for (i, sp) in unresolved_untenanted_span {
-                    let names_want = idx_guard.as_ref().ok().is_some_and(|idx| {
-                        idx.multimodal_vector_tenants
-                            .get(&pairs[i])
-                            .is_some_and(|tags| tags.iter().any(|t| t == wt))
-                    });
-                    if names_want {
-                        need_mm_check.push((i, Some(sp)));
-                    } else {
-                        results[i] = Some(HitCheckOutcome::OtherTenant);
-                    }
-                }
                 for i in unresolved_no_span {
                     let mm_entry = idx_guard
                         .as_ref()
@@ -52419,12 +52540,12 @@ impl DbInner {
                     };
                     match mm_entry {
                         Some(tags) if tags.iter().any(|t| t == wt) => {
-                            need_mm_check.push((i, None));
+                            need_mm_check.push(i);
                         }
                         Some(_) => {
                             if let Some(e) = trace_err {
                                 results[i] = Some(HitCheckOutcome::Unknown {
-                                    read_err: Some(e.clone_class()),
+                                    span_read_err: Some(e.clone_class()),
                                 });
                             } else {
                                 results[i] = Some(HitCheckOutcome::OtherTenant);
@@ -52433,10 +52554,12 @@ impl DbInner {
                         None => {
                             if let Some(e) = trace_err {
                                 results[i] = Some(HitCheckOutcome::Unknown {
-                                    read_err: Some(e.clone_class()),
+                                    span_read_err: Some(e.clone_class()),
                                 });
                             } else if has_pending_store {
-                                results[i] = Some(HitCheckOutcome::Unknown { read_err: None });
+                                results[i] = Some(HitCheckOutcome::Unknown {
+                                    span_read_err: None,
+                                });
                             } else {
                                 results[i] = Some(HitCheckOutcome::Gone);
                             }
@@ -52444,64 +52567,63 @@ impl DbInner {
                     }
                 }
             } else {
-                for i in unresolved_no_span {
-                    need_mm_check.push((i, None));
-                }
+                need_mm_check = unresolved_no_span;
             }
             drop(idx_guard);
         }
 
         if !need_mm_check.is_empty() {
             let mut mm_order: Vec<TraceId> = Vec::new();
-            let mut by_trace: HashMap<TraceId, Vec<(usize, Option<Span>)>> = HashMap::new();
-            for item in need_mm_check {
-                let tid = pairs[item.0].0;
+            let mut by_trace: HashMap<TraceId, Vec<usize>> = HashMap::new();
+            for i in need_mm_check {
+                let tid = pairs[i].0;
                 by_trace
                     .entry(tid)
                     .or_insert_with(|| {
                         mm_order.push(tid);
                         Vec::new()
                     })
-                    .push(item);
+                    .push(i);
             }
 
+            let own_only = want_t.is_some();
+            let mm_synth_ids_current = synth_ids_current || own_only;
             for tid in mm_order {
                 let items = by_trace.remove(&tid).unwrap_or_default();
                 let wanted_sids: HashSet<SpanId> =
-                    items.iter().map(|&(i, _)| pairs[i].1).collect();
-                let mm = self
-                    .eval_lsm
-                    .live_record_ids(tid, &wanted_sids, synth_ids_current, mm_budget);
+                    items.iter().map(|&i| pairs[i].1).collect();
+                let mm = self.eval_lsm.live_record_ids(
+                    tid,
+                    &wanted_sids,
+                    mm_synth_ids_current,
+                    own_only,
+                    mm_budget,
+                );
                 let trace_err = match &trace_rows[&tid] {
                     TraceReadState::Loaded { err, .. } => err.as_ref(),
                     _ => None,
                 };
-                for (i, maybe_untenanted_span) in items {
+                for i in items {
                     let sid = pairs[i].1;
                     let live_mm = mm.found_ids.contains(&sid)
-                        || (maybe_untenanted_span.is_none()
-                            && !synth_ids_current
-                            && mm.has_spanless_record);
+                        || (!mm_synth_ids_current && mm.has_spanless_record);
                     if live_mm {
-                        results[i] = Some(match maybe_untenanted_span {
-                            Some(sp) => HitCheckOutcome::LiveSpan(Box::new(sp)),
-                            None => HitCheckOutcome::LiveMultimodal,
-                        });
-                    } else if mm.timed_out {
-                        let any_err = trace_err.or(mm.first_read_err.as_ref());
-                        if want_t.is_none() && any_err.is_none() && !has_pending_store {
-                            results[i] = Some(HitCheckOutcome::LiveTimedOut);
-                        } else {
-                            results[i] = Some(HitCheckOutcome::Unknown {
-                                read_err: any_err.map(DbError::clone_class),
-                            });
-                        }
-                    } else if let Some(e) = trace_err.or(mm.first_read_err.as_ref()) {
+                        results[i] = Some(HitCheckOutcome::LiveMultimodal);
+                    } else if mm.timed_out
+                        && want_t.is_none()
+                        && trace_err.is_none()
+                        && !mm.read_failed
+                        && !has_pending_store
+                    {
+                        results[i] = Some(HitCheckOutcome::LiveTimedOut);
+                    } else if mm.timed_out
+                        || trace_err.is_some()
+                        || mm.read_failed
+                        || has_pending_store
+                    {
                         results[i] = Some(HitCheckOutcome::Unknown {
-                            read_err: Some(e.clone_class()),
+                            span_read_err: trace_err.map(DbError::clone_class),
                         });
-                    } else if has_pending_store {
-                        results[i] = Some(HitCheckOutcome::Unknown { read_err: None });
                     } else {
                         results[i] = Some(HitCheckOutcome::Gone);
                     }

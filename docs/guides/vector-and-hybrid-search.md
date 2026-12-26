@@ -244,10 +244,11 @@ The query fuses every filtered row instead, as described above, when:
 In-memory vector and hybrid search verify that each returned hit still has a live span row or multimodal record, with these known limits:
 
 - Text-only hybrid search (`HYBRID SEARCH` / `POST /api/v1/search/hybrid`) examines only the `3 × limit` nearest vectors (at least 20) from the in-memory graph before checking live rows.
-- A span whose row no longer exists is still shown if its `span_id` is also the `span_id` of a living multimodal record in the same trace.
+- Without `tenant_id`, a span whose row no longer exists is still shown if its `span_id` is also the `span_id` of a living multimodal record in the same trace. With `tenant_id`, a record that names a span is found only through that span's row; a voice turn or chunk that names no span is found by its own tags.
 - A media track that was removed and created again under the same `track_id` can still show hits for earlier chunks with the same chunk numbers.
 - Media chunks inserted through the Rust API with gaps in their chunk numbers can be hidden because chunk liveness checks advance sequentially in steps of 1,000 and stop at the first missing boundary.
-- On a read-only replica or with very many uploaded record files, the multimodal chunk check can reach its time limit (`min(5 s, max_query_ms)`), reporting `degraded_reason = "rows_unreadable"`.
+- After a start, after a media track was deleted, and on a read-only replica after new files arrived, the first searches build an index of all media tracks. With many uploaded record files or very many tracks this can take longer than the limit (`min(5 s, max_query_ms)`). Until it is built, a search can take that long and can show hits whose row no longer exists; it reports `rows_unreadable`.
+- Hybrid search has no such field. It leaves out a voice turn, media asset, action or chunk whose record file cannot be read, and does not say so. If a span file among the first `limit` entries cannot be read, the request fails.
 
 ## Not supported
 

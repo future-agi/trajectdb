@@ -2283,8 +2283,49 @@ impl RoleIndex {
 pub(crate) struct LiveRecordCheck {
     pub found_ids: HashSet<SpanId>,
     pub has_spanless_record: bool,
-    pub first_read_err: Option<DbError>,
+    pub read_failed: bool,
     pub timed_out: bool,
+}
+
+#[derive(Default)]
+struct MediaTrackTraceIndex {
+    by_track: HashMap<String, (u64, TraceId)>,
+    by_trace: HashMap<TraceId, BTreeSet<String>>,
+}
+
+impl MediaTrackTraceIndex {
+    fn insert(&mut self, track_id: String, version_ns: u64, trace_id: TraceId) {
+        if let Some((prev_ver, prev_tid)) = self.by_track.get_mut(&track_id) {
+            if version_ns < *prev_ver {
+                return;
+            }
+            if *prev_tid == trace_id {
+                *prev_ver = version_ns;
+                return;
+            }
+            let old_tid = *prev_tid;
+            *prev_ver = version_ns;
+            *prev_tid = trace_id;
+            if let Some(set) = self.by_trace.get_mut(&old_tid) {
+                set.remove(&track_id);
+                if set.is_empty() {
+                    self.by_trace.remove(&old_tid);
+                }
+            }
+            self.by_trace.entry(trace_id).or_default().insert(track_id);
+        } else {
+            self.by_track
+                .insert(track_id.clone(), (version_ns, trace_id));
+            self.by_trace.entry(trace_id).or_default().insert(track_id);
+        }
+    }
+
+    fn tracks_for(&self, trace_id: TraceId) -> Vec<String> {
+        self.by_trace
+            .get(&trace_id)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
 }
 
 pub struct EvalLsmStore {
@@ -2330,13 +2371,15 @@ pub struct EvalLsmStore {
     /// Lazily-populated O(1) secondary index mapping `session_id -> { "{trace_hex}:{session_id}" }`
     /// so voice session authorization avoids full-namespace scans and record decoding.
     voice_session_index: RwLock<Option<HashMap<String, BTreeSet<String>>>>,
-    /// Lazily-populated map of live `MediaTrack` records (`track_id -> (version_ns, trace_id)`)
-    /// so vector/hybrid liveness checks resolve a trace's tracks without scanning all tracks on
-    /// every query. Invalidated on track delete, corrupt decode, and `mount_remote_ssts` (not on
-    /// `invalidate_inventory_cache`, which compaction calls).
-    media_track_trace_index: RwLock<Option<HashMap<String, (u64, TraceId)>>>,
+    /// Lazily-populated index of live `MediaTrack` records (`track_id -> (version_ns, trace_id)`
+    /// and `trace_id -> BTreeSet<track_id>`) so vector/hybrid liveness checks resolve a trace's
+    /// tracks without scanning all tracks on every query. Invalidated on track delete, corrupt
+    /// decode, and `mount_remote_ssts` (not on `invalidate_inventory_cache`, which compaction calls).
+    media_track_trace_index: RwLock<Option<MediaTrackTraceIndex>>,
     #[cfg(test)]
     pub(crate) media_track_index_scans: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) live_record_ids_calls: std::sync::atomic::AtomicUsize,
     /// Generation-guarded exact entity inventory counts across all namespaces (`TRA-377`).
     inventory_cache: Arc<RwLock<Option<(u64, EvalInventoryCounts)>>>,
     inventory_gen: Arc<AtomicU64>,
@@ -2474,6 +2517,8 @@ impl EvalLsmStore {
             media_track_trace_index: RwLock::new(None),
             #[cfg(test)]
             media_track_index_scans: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            live_record_ids_calls: std::sync::atomic::AtomicUsize::new(0),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
             inventory_gen: Arc::new(AtomicU64::new(0)),
             shard_ownership: ShardKeyOwnership {
@@ -3209,12 +3254,7 @@ impl EvalLsmStore {
             {
                 match MediaTrack::decode_bin(&payload) {
                     Ok(t) => {
-                        let keep_existing = idx
-                            .get(key)
-                            .is_some_and(|&(prev_ver, _)| version_ns < prev_ver);
-                        if !keep_existing {
-                            idx.insert(key.to_string(), (version_ns, t.trace_id));
-                        }
+                        idx.insert(key.to_string(), version_ns, t.trace_id);
                     }
                     Err(_) => {
                         *slot = None;
@@ -3695,11 +3735,14 @@ impl EvalLsmStore {
 
     /// Preserve the physical keys and winning versions for erasure, including snapshot imports
     /// and media whose stored version need not equal a timestamp in the decoded payload.
+    /// When `deadline` is given and reached before an SST that must be read, returns `Ok(None)`
+    /// without returning partial entries (a later file could still carry a newer delete marker).
     fn merged_prefix(
         &self,
         full_prefix: String,
         score_filter: Option<&EvalScoreFilter>,
-    ) -> Result<BTreeMap<String, LsmEntry>> {
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<BTreeMap<String, LsmEntry>>> {
         let mut merged: BTreeMap<String, LsmEntry> = BTreeMap::new();
 
         // Read SSTables (oldest to newest; version_ns resolves LWW accurately)
@@ -3718,6 +3761,9 @@ impl EvalLsmStore {
             {
                 continue;
             }
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Ok(None);
+            }
             for (k, entry) in read_sst_prefix(sst, &full_prefix, self.key_ring.as_ref())? {
                 if k.starts_with(&full_prefix) {
                     match merged.get(&k) {
@@ -3730,7 +3776,7 @@ impl EvalLsmStore {
             }
         }
 
-        // Overlay active memtable
+        // Overlay active memtable (in-memory only, no clock check)
         for (k, entry) in self.memtable.range(full_prefix.clone()..) {
             if !k.starts_with(&full_prefix) {
                 break;
@@ -3745,7 +3791,7 @@ impl EvalLsmStore {
             }
         }
 
-        Ok(merged)
+        Ok(Some(merged))
     }
 
     /// One page of [`Self::merged_prefix`] (without a score filter): the winning revision of
@@ -3956,22 +4002,45 @@ impl EvalLsmStore {
         Ok((page, more))
     }
 
+    #[allow(clippy::type_complexity)]
+    fn scan_prefix_until(
+        &self,
+        ns: LsmNamespace,
+        key_prefix: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<Vec<(String, Vec<u8>)>>> {
+        let Some(merged) =
+            self.merged_prefix(Self::composite_key(ns, key_prefix), None, deadline)?
+        else {
+            return Ok(None);
+        };
+        let ns_strip = format!("{}:", ns as u8);
+        Ok(Some(
+            merged
+                .into_iter()
+                .filter(|(_, e)| !e.deleted)
+                .map(|(k, e)| (k.strip_prefix(&ns_strip).unwrap_or(&k).to_string(), e.payload))
+                .collect(),
+        ))
+    }
+
     /// Scan all live (non-tombstoned, latest-version) entries in a namespace with optional prefix,
     /// using per-SST block indexes to skip non-overlapping blocks without decompressing the entire SST!
-    fn scan_prefix(&self, ns: LsmNamespace, key_prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let merged = self.merged_prefix(Self::composite_key(ns, key_prefix), None)?;
-        let ns_strip = format!("{}:", ns as u8);
-        Ok(merged
-            .into_iter()
-            .filter(|(_, e)| !e.deleted)
-            .map(|(k, e)| (k.strip_prefix(&ns_strip).unwrap_or(&k).to_string(), e.payload))
-            .collect())
+    pub(crate) fn scan_prefix(
+        &self,
+        ns: LsmNamespace,
+        key_prefix: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        Ok(self
+            .scan_prefix_until(ns, key_prefix, None)?
+            .unwrap_or_default())
     }
 
     // Snapshot imports can assign an LSM version different from event time.
     // Preserve both in the existing purge scan, without point-reading each SST.
     pub(crate) fn media_assets_for_purge(&self) -> Result<Vec<(MediaAsset, u64)>> {
-        self.merged_prefix(Self::composite_key(LsmNamespace::MediaAsset, ""), None)?
+        self.merged_prefix(Self::composite_key(LsmNamespace::MediaAsset, ""), None, None)?
+            .unwrap_or_default()
             .into_values()
             .filter(|e| !e.deleted)
             .map(|e| Ok((MediaAsset::decode_bin(&e.payload)?, e.version_ns)))
@@ -4042,7 +4111,7 @@ impl EvalLsmStore {
             ..Default::default()
         };
         let prefix = format!("{SCORE_NS_PREFIX}{}:", tid.to_hex());
-        for (key, entry) in self.merged_prefix(prefix, Some(&filter))? {
+        for (key, entry) in self.merged_prefix(prefix, Some(&filter), None)?.unwrap_or_default() {
             if !entry.deleted {
                 let ver = version.for_entry(&key, &entry, self.memtable.get(&key));
                 keys.push((key, ver));
@@ -4075,14 +4144,15 @@ impl EvalLsmStore {
             LsmNamespace::PlanGraph,
         ] {
             if self
-                .merged_prefix(Self::composite_key(ns, ""), None)?
+                .merged_prefix(Self::composite_key(ns, ""), None, None)?
+                .unwrap_or_default()
                 .values()
                 .any(|e| !e.deleted)
             {
                 return Ok(true);
             }
         }
-        for (_, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None)? {
+        for (_, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None, None)?.unwrap_or_default() {
             if entry.deleted {
                 continue;
             }
@@ -4103,7 +4173,7 @@ impl EvalLsmStore {
             LsmNamespace::VoiceTurn,
             LsmNamespace::MediaTrack,
         ] {
-            for (_, entry) in self.merged_prefix(Self::composite_key(ns, ""), None)? {
+            for (_, entry) in self.merged_prefix(Self::composite_key(ns, ""), None, None)?.unwrap_or_default() {
                 if entry.deleted {
                     continue;
                 }
@@ -4183,7 +4253,7 @@ impl EvalLsmStore {
             ]
         };
         for &ns in namespaces {
-            for (key, entry) in self.merged_prefix(Self::composite_key(ns, ""), None)? {
+            for (key, entry) in self.merged_prefix(Self::composite_key(ns, ""), None, None)?.unwrap_or_default() {
                 if entry.deleted {
                     continue;
                 }
@@ -4246,7 +4316,7 @@ impl EvalLsmStore {
         version: PurgeVersion<'_>,
         rewrites: &mut Vec<DatasetSnapshotRewrite>,
     ) -> Result<()> {
-        for (key, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None)? {
+        for (key, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None, None)?.unwrap_or_default() {
             if entry.deleted {
                 continue;
             }
@@ -4368,15 +4438,22 @@ impl EvalLsmStore {
 
     /// Check which of `wanted_ids` belong to live multimodal records of `trace_id` without
     /// scanning the entire store. Stops as soon as all wanted IDs are found (or, while
-    /// `synth_ids_current` is false, as soon as any record without `span_id` is seen).
-    /// Only time spent inside this call is charged against `budget`.
+    /// `synth_ids_current` is false and `own_only` is false, as soon as any record without
+    /// `span_id` is seen). When `own_only` is true (tenant-scoped search), records naming a
+    /// `span_id` are ignored, `has_spanless_record` is not set, and only own synthetic IDs of
+    /// span-less records count. Only time spent inside this call is charged against `budget`.
     pub(crate) fn live_record_ids(
         &self,
         trace_id: TraceId,
         wanted_ids: &HashSet<SpanId>,
         synth_ids_current: bool,
+        own_only: bool,
         budget: &mut std::time::Duration,
     ) -> LiveRecordCheck {
+        #[cfg(test)]
+        self.live_record_ids_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
         let mut out = LiveRecordCheck::default();
         if wanted_ids.is_empty() {
             return out;
@@ -4396,157 +4473,92 @@ impl EvalLsmStore {
         let prefix = format!("{}:", trace_id.to_hex());
 
         // 1. Voice turns, media assets, and computer actions via trace-prefix reads.
-        if std::time::Instant::now() >= deadline {
-            out.timed_out = true;
-            *budget = budget.saturating_sub(start.elapsed());
-            return out;
-        }
-        match self.scan_prefix(LsmNamespace::VoiceTurn, &prefix) {
-            Ok(rows) => {
-                for (_, b) in rows {
-                    match VoiceTurn::decode_bin(&b) {
-                        Ok(v) if v.trace_id == trace_id => {
-                            if let Some(sid) = v.span_id {
-                                if wanted_ids.contains(&sid) {
-                                    out.found_ids.insert(sid);
+        type RecordDecoder = fn(&[u8]) -> Result<(TraceId, Option<SpanId>, String)>;
+        let scan_namespace = |ns: LsmNamespace,
+                              kind: &'static str,
+                              decode: RecordDecoder,
+                              out: &mut LiveRecordCheck| {
+            match self.scan_prefix_until(ns, &prefix, Some(deadline)) {
+                Ok(Some(rows)) => {
+                    for (_, b) in rows {
+                        match decode(&b) {
+                            Ok((rec_tid, rec_span_id, rec_id)) if rec_tid == trace_id => {
+                                if own_only {
+                                    if rec_span_id.is_none() {
+                                        let synth = crate::engine::synthetic_multimodal_span_id(
+                                            kind, &rec_id,
+                                        );
+                                        if wanted_ids.contains(&synth) {
+                                            out.found_ids.insert(synth);
+                                        }
+                                    }
+                                } else {
+                                    if let Some(sid) = rec_span_id {
+                                        if wanted_ids.contains(&sid) {
+                                            out.found_ids.insert(sid);
+                                        }
+                                    } else {
+                                        out.has_spanless_record = true;
+                                    }
+                                    let synth = crate::engine::synthetic_multimodal_span_id(
+                                        kind, &rec_id,
+                                    );
+                                    if wanted_ids.contains(&synth) {
+                                        out.found_ids.insert(synth);
+                                    }
                                 }
-                            } else {
-                                out.has_spanless_record = true;
                             }
-                            let synth =
-                                crate::engine::synthetic_multimodal_span_id("voice", &v.turn_id);
-                            if wanted_ids.contains(&synth) {
-                                out.found_ids.insert(synth);
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            if out.first_read_err.is_none() {
-                                out.first_read_err = Some(e);
+                            Ok(_) => {}
+                            Err(_) => {
+                                out.read_failed = true;
                             }
                         }
                     }
                 }
-            }
-            Err(e) => {
-                if out.first_read_err.is_none() {
-                    out.first_read_err = Some(e);
+                Ok(None) => {
+                    out.timed_out = true;
+                }
+                Err(_) => {
+                    out.read_failed = true;
                 }
             }
-        }
-        if done(&out) {
-            *budget = budget.saturating_sub(start.elapsed());
-            return out;
+        };
+
+        for (ns, kind, decode) in [
+            (
+                LsmNamespace::VoiceTurn,
+                "voice",
+                (|b: &[u8]| VoiceTurn::decode_bin(b).map(|v| (v.trace_id, v.span_id, v.turn_id)))
+                    as RecordDecoder,
+            ),
+            (
+                LsmNamespace::MediaAsset,
+                "media",
+                (|b: &[u8]| MediaAsset::decode_bin(b).map(|a| (a.trace_id, a.span_id, a.asset_id)))
+                    as RecordDecoder,
+            ),
+            (
+                LsmNamespace::ComputerAction,
+                "action",
+                (|b: &[u8]| {
+                    ComputerAction::decode_bin(b).map(|a| (a.trace_id, a.span_id, a.action_id))
+                }) as RecordDecoder,
+            ),
+        ] {
+            scan_namespace(ns, kind, decode, &mut out);
+            if out.timed_out || done(&out) {
+                *budget = budget.saturating_sub(start.elapsed());
+                return out;
+            }
         }
 
-        if std::time::Instant::now() >= deadline {
-            out.timed_out = true;
-            *budget = budget.saturating_sub(start.elapsed());
-            return out;
-        }
-        match self.scan_prefix(LsmNamespace::MediaAsset, &prefix) {
-            Ok(rows) => {
-                for (_, b) in rows {
-                    match MediaAsset::decode_bin(&b) {
-                        Ok(a) if a.trace_id == trace_id => {
-                            if let Some(sid) = a.span_id {
-                                if wanted_ids.contains(&sid) {
-                                    out.found_ids.insert(sid);
-                                }
-                            } else {
-                                out.has_spanless_record = true;
-                            }
-                            let synth =
-                                crate::engine::synthetic_multimodal_span_id("media", &a.asset_id);
-                            if wanted_ids.contains(&synth) {
-                                out.found_ids.insert(synth);
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            if out.first_read_err.is_none() {
-                                out.first_read_err = Some(e);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                if out.first_read_err.is_none() {
-                    out.first_read_err = Some(e);
-                }
-            }
-        }
-        if done(&out) {
-            *budget = budget.saturating_sub(start.elapsed());
-            return out;
-        }
-
-        if std::time::Instant::now() >= deadline {
-            out.timed_out = true;
-            *budget = budget.saturating_sub(start.elapsed());
-            return out;
-        }
-        match self.scan_prefix(LsmNamespace::ComputerAction, &prefix) {
-            Ok(rows) => {
-                for (_, b) in rows {
-                    match ComputerAction::decode_bin(&b) {
-                        Ok(a) if a.trace_id == trace_id => {
-                            if let Some(sid) = a.span_id {
-                                if wanted_ids.contains(&sid) {
-                                    out.found_ids.insert(sid);
-                                }
-                            } else {
-                                out.has_spanless_record = true;
-                            }
-                            let synth =
-                                crate::engine::synthetic_multimodal_span_id("action", &a.action_id);
-                            if wanted_ids.contains(&synth) {
-                                out.found_ids.insert(synth);
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            if out.first_read_err.is_none() {
-                                out.first_read_err = Some(e);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                if out.first_read_err.is_none() {
-                    out.first_read_err = Some(e);
-                }
-            }
-        }
-        if done(&out) {
-            *budget = budget.saturating_sub(start.elapsed());
-            return out;
-        }
-
-        // 2. Chunks via lazy in-memory track index (`track_id -> (version_ns, trace_id)`).
-        if std::time::Instant::now() >= deadline {
-            out.timed_out = true;
-            *budget = budget.saturating_sub(start.elapsed());
-            return out;
-        }
-        // Release the read guard before computing or taking write().
+        // 2. Chunks via lazy in-memory track index (`track_id -> (version_ns, trace_id)` and
+        // `trace_id -> BTreeSet<track_id>`). Release read guard before building or taking write().
         let cached_tracks: Option<Vec<String>> = self
             .media_track_trace_index
             .read()
             .ok()
-            .and_then(|g| {
-                g.as_ref().map(|map| {
-                    let mut tracks: Vec<String> = map
-                        .iter()
-                        .filter(|&(_, &(_, tid))| tid == trace_id)
-                        .map(|(track_id, _)| track_id.clone())
-                        .collect();
-                    tracks.sort();
-                    tracks
-                })
-            });
+            .and_then(|g| g.as_ref().map(|idx| idx.tracks_for(trace_id)));
 
         let tracks = match cached_tracks {
             Some(tracks) => tracks,
@@ -4559,11 +4571,6 @@ impl EvalLsmStore {
                 let mut build_failed = false;
 
                 for sst in &self.ssts {
-                    if std::time::Instant::now() >= deadline {
-                        out.timed_out = true;
-                        build_failed = true;
-                        break;
-                    }
                     if !sst.max_key.is_empty() && sst.max_key.as_str() < full_prefix.as_str() {
                         continue;
                     }
@@ -4572,6 +4579,11 @@ impl EvalLsmStore {
                         && sst.min_key.as_str() > full_prefix.as_str()
                     {
                         continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        out.timed_out = true;
+                        build_failed = true;
+                        break;
                     }
                     match read_sst_prefix(sst, &full_prefix, self.key_ring.as_ref()) {
                         Ok(entries) => {
@@ -4595,10 +4607,8 @@ impl EvalLsmStore {
                                                 (entry.version_ns, Some(t.trace_id)),
                                             );
                                         }
-                                        Err(e) => {
-                                            if out.first_read_err.is_none() {
-                                                out.first_read_err = Some(e);
-                                            }
+                                        Err(_) => {
+                                            out.read_failed = true;
                                             build_failed = true;
                                             break;
                                         }
@@ -4609,10 +4619,8 @@ impl EvalLsmStore {
                                 break;
                             }
                         }
-                        Err(e) => {
-                            if out.first_read_err.is_none() {
-                                out.first_read_err = Some(e);
-                            }
+                        Err(_) => {
+                            out.read_failed = true;
                             build_failed = true;
                             break;
                         }
@@ -4620,38 +4628,31 @@ impl EvalLsmStore {
                 }
 
                 if !build_failed {
-                    if std::time::Instant::now() >= deadline {
-                        out.timed_out = true;
-                        build_failed = true;
-                    } else {
-                        for (k, entry) in self.memtable.range(full_prefix.clone()..) {
-                            if !k.starts_with(&full_prefix) {
-                                break;
-                            }
-                            let track_id = &k[full_prefix.len()..];
-                            if merged
-                                .get(track_id)
-                                .is_some_and(|&(prev_v, _)| prev_v > entry.version_ns)
-                            {
-                                continue;
-                            }
-                            if entry.deleted {
-                                merged.insert(track_id.to_string(), (entry.version_ns, None));
-                            } else {
-                                match MediaTrack::decode_bin(&entry.payload) {
-                                    Ok(t) => {
-                                        merged.insert(
-                                            track_id.to_string(),
-                                            (entry.version_ns, Some(t.trace_id)),
-                                        );
-                                    }
-                                    Err(e) => {
-                                        if out.first_read_err.is_none() {
-                                            out.first_read_err = Some(e);
-                                        }
-                                        build_failed = true;
-                                        break;
-                                    }
+                    for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+                        if !k.starts_with(&full_prefix) {
+                            break;
+                        }
+                        let track_id = &k[full_prefix.len()..];
+                        if merged
+                            .get(track_id)
+                            .is_some_and(|&(prev_v, _)| prev_v > entry.version_ns)
+                        {
+                            continue;
+                        }
+                        if entry.deleted {
+                            merged.insert(track_id.to_string(), (entry.version_ns, None));
+                        } else {
+                            match MediaTrack::decode_bin(&entry.payload) {
+                                Ok(t) => {
+                                    merged.insert(
+                                        track_id.to_string(),
+                                        (entry.version_ns, Some(t.trace_id)),
+                                    );
+                                }
+                                Err(_) => {
+                                    out.read_failed = true;
+                                    build_failed = true;
+                                    break;
                                 }
                             }
                         }
@@ -4663,20 +4664,15 @@ impl EvalLsmStore {
                     return out;
                 }
 
-                let live_map: HashMap<String, (u64, TraceId)> = merged
-                    .into_iter()
-                    .filter_map(|(track_id, (ver, tid_opt))| {
-                        tid_opt.map(|tid| (track_id, (ver, tid)))
-                    })
-                    .collect();
-                let mut matched: Vec<String> = live_map
-                    .iter()
-                    .filter(|&(_, &(_, tid))| tid == trace_id)
-                    .map(|(track_id, _)| track_id.clone())
-                    .collect();
-                matched.sort();
+                let mut index = MediaTrackTraceIndex::default();
+                for (track_id, (ver, tid_opt)) in merged {
+                    if let Some(tid) = tid_opt {
+                        index.insert(track_id, ver, tid);
+                    }
+                }
+                let matched = index.tracks_for(trace_id);
                 if let Ok(mut wg) = self.media_track_trace_index.write() {
-                    *wg = Some(live_map);
+                    *wg = Some(index);
                 }
                 matched
             }
@@ -4704,10 +4700,8 @@ impl EvalLsmStore {
                         return out;
                     }
                     Ok(None) => {}
-                    Err(e) => {
-                        if out.first_read_err.is_none() {
-                            out.first_read_err = Some(e);
-                        }
+                    Err(_) => {
+                        out.read_failed = true;
                     }
                 }
             }
@@ -4730,6 +4724,10 @@ impl EvalLsmStore {
                         &format!("{track_id}:{n}"),
                     );
                     if wanted_ids.contains(&sid) && !out.found_ids.contains(&sid) {
+                        if std::time::Instant::now() >= deadline {
+                            out.timed_out = true;
+                            break;
+                        }
                         match self.get_exact_entry(
                             LsmNamespace::MediaChunk,
                             &format!("{track_id}:{n:010}"),
@@ -4741,15 +4739,13 @@ impl EvalLsmStore {
                                 }
                             }
                             Ok(None) => {}
-                            Err(e) => {
-                                if out.first_read_err.is_none() {
-                                    out.first_read_err = Some(e);
-                                }
+                            Err(_) => {
+                                out.read_failed = true;
                             }
                         }
                     }
                 }
-                if out.found_ids.len() == wanted_ids.len() {
+                if out.timed_out || out.found_ids.len() == wanted_ids.len() {
                     break;
                 }
                 if std::time::Instant::now() >= deadline {
@@ -4765,10 +4761,8 @@ impl EvalLsmStore {
                             next_active.push((track_id, end_n));
                         }
                         Ok(None) => {}
-                        Err(e) => {
-                            if out.first_read_err.is_none() {
-                                out.first_read_err = Some(e);
-                            }
+                        Err(_) => {
+                            out.read_failed = true;
                         }
                     }
                 }
@@ -4976,7 +4970,7 @@ impl EvalLsmStore {
         version: PurgeVersion<'_>,
         keys: &mut Vec<(String, u64)>,
     ) -> Result<()> {
-        for (key, entry) in self.merged_prefix(TRACK_NS_PREFIX.to_owned(), None)? {
+        for (key, entry) in self.merged_prefix(TRACK_NS_PREFIX.to_owned(), None, None)?.unwrap_or_default() {
             if entry.deleted {
                 continue;
             }
@@ -4987,7 +4981,7 @@ impl EvalLsmStore {
             let mut prefix = Self::composite_key(LsmNamespace::MediaChunk, &track.track_id);
             prefix.push(':');
             let prefix_len = prefix.len();
-            for (chunk, child) in self.merged_prefix(prefix, None)? {
+            for (chunk, child) in self.merged_prefix(prefix, None, None)?.unwrap_or_default() {
                 // Track IDs may themselves contain colons. Only delete direct children.
                 if !child.deleted && !chunk[prefix_len..].contains(':') {
                     let ver = version.for_entry(&chunk, &child, self.memtable.get(&chunk));
@@ -6334,7 +6328,7 @@ impl EvalLsmStore {
             return Ok(Vec::new());
         };
         let full_prefix = format!("{SCORE_NS_PREFIX}{}:", tid.to_hex());
-        let merged = self.merged_prefix(full_prefix, Some(filter))?;
+        let merged = self.merged_prefix(full_prefix, Some(filter), None)?.unwrap_or_default();
         let mut out = Vec::new();
         for (_, entry) in merged {
             if entry.deleted {
@@ -7658,7 +7652,7 @@ impl EvalLsmStore {
         {
             return Ok(f(idx));
         }
-        let merged = self.merged_prefix(Self::composite_key(LsmNamespace::Role, ""), None)?;
+        let merged = self.merged_prefix(Self::composite_key(LsmNamespace::Role, ""), None, None)?.unwrap_or_default();
         let ns_strip = format!("{}:", LsmNamespace::Role as u8);
         let mut idx = RoleIndex::default();
         for (ck, entry) in merged {
@@ -7741,7 +7735,7 @@ impl EvalLsmStore {
         {
             return Ok(f(idx));
         }
-        let merged = self.merged_prefix(Self::composite_key(LsmNamespace::RlsPolicy, ""), None)?;
+        let merged = self.merged_prefix(Self::composite_key(LsmNamespace::RlsPolicy, ""), None, None)?.unwrap_or_default();
         let ns_strip = format!("{}:", LsmNamespace::RlsPolicy as u8);
         let mut idx = PolicyRoleIndex::default();
         for (ck, entry) in merged {
@@ -8426,7 +8420,8 @@ impl EvalLsmStore {
             return Ok(out);
         }
         Ok(self
-            .merged_prefix(prefix.clone(), None)?
+            .merged_prefix(prefix.clone(), None, None)?
+            .unwrap_or_default()
             .into_iter()
             .filter(|(_, e)| !(e.deleted && ns == LsmNamespace::Score))
             .map(|(k, e)| KeyedSnapshotRow {
@@ -17008,7 +17003,7 @@ mod tests {
             lsm.ssts[0].min_key
         );
 
-        let expected = lsm.merged_prefix(prefix.clone(), None).unwrap();
+        let expected = lsm.merged_prefix(prefix.clone(), None, None).unwrap().unwrap();
         assert_eq!(
             expected.get(&format!("{prefix}ut_k")).unwrap().payload,
             b"fresh_k"

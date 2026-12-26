@@ -1956,6 +1956,11 @@ fn ivf_search_returns_updated_span_new_vector_until_next_build() {
         true,
     )])
     .unwrap();
+    assert_eq!(
+        db.stats().unwrap().vector_nodes,
+        1,
+        "after deleting the updated span, only k_sid should remain in HNSW"
+    );
     let (hits, _) = db.search_vector_ivf(&new_vec, 10, 0, None).unwrap();
     assert!(
         hits.iter().all(|h| h.span_id != x_sid),

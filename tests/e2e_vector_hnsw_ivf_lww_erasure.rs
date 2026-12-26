@@ -6302,6 +6302,23 @@ fn turn_tenant_cannot_see_foreign_span() {
         hits_untagged_a.is_empty(),
         "KeptExisting turn must not stamp its tenant tag onto an untagged span's kept vector, got {hits_untagged_a:?}"
     );
+
+    db.flush().unwrap();
+    drop(db);
+
+    let mut cfg_reopen = DbConfig::new(tmp.path());
+    cfg_reopen.async_secondary_indexing = false;
+    cfg_reopen.vector_dim = 128;
+    let db_reopen = TrajectDb::open(cfg_reopen).unwrap();
+    let hits_untagged_a_reopen = db_reopen
+        .search_vector_index(&emb_s5, 10, 16, Some("a"), false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert!(
+        hits_untagged_a_reopen.is_empty(),
+        "after flush and reopen, linked turn must not stamp its tenant tag onto an untagged span, got {hits_untagged_a_reopen:?}"
+    );
 }
 
 #[test]
@@ -7958,6 +7975,12 @@ fn object_store_primary_erasure_never_returns_erased_span_across_hard_stops() {
             assert!(
                 hits.contains(&s_k.to_hex()),
                 "{label}: kept span K must be found after two hard stops: {txt}"
+            );
+        } else {
+            // TRA-1033: without fulltext.tidx the 2D vector partition is not reloaded on reopen.
+            assert!(
+                hits.is_empty(),
+                "{label}: expected empty hits without fulltext.tidx (TRA-1033), got: {txt}"
             );
         }
     }
