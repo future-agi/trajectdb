@@ -1078,3 +1078,517 @@ fn an_encrypted_erasure_rebuild_spills_encrypted_runs() {
     db.ingest_spans(vec![span(0, 1, 2.0)]).unwrap();
     assert_eq!(totals(&db), (197_608, 395_216.0, 2.0));
 }
+
+thread_local! {
+    /// Runs once on the backup thread right after `backup_to` flushes and before
+    /// it acquires the snapshot locks.
+    static AFTER_BACKUP_FLUSH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct AfterBackupFlushGuard;
+
+impl Drop for AfterBackupFlushGuard {
+    fn drop(&mut self) {
+        AFTER_BACKUP_FLUSH.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+fn on_after_backup_flush(f: impl FnOnce() + 'static) -> AfterBackupFlushGuard {
+    AFTER_BACKUP_FLUSH.with_borrow_mut(|slot| *slot = Some(Box::new(f)));
+    AfterBackupFlushGuard
+}
+
+pub(super) fn run_after_backup_flush() {
+    if let Some(hook) = AFTER_BACKUP_FLUSH.with_borrow_mut(Option::take) {
+        hook();
+    }
+}
+
+fn span_at(i: u64, version: i64, cost: f64, start_ns: u64) -> Span {
+    let mut sp = span(i, version, cost);
+    sp.start_ns = start_ns;
+    sp.end_ns = start_ns + 10_000;
+    sp
+}
+
+fn backup_view_def(name: &str) -> RollupViewDef {
+    RollupViewDef {
+        name: name.into(),
+        tenant_id: String::new(),
+        time_bucket_ns: 60_000_000_000,
+        group_by_fields: vec!["model".into()],
+        where_filters: Vec::new(),
+        metrics: vec![
+            RollupMetricSpec::count(),
+            RollupMetricSpec::sum("cost_usd"),
+        ],
+        max_groups_per_view: crate::streaming::incremental_mv::DEFAULT_MAX_GROUPS_PER_VIEW,
+        created_ns: 0,
+    }
+}
+
+fn backup_view_totals(db: &TrajectDb, name: &str) -> Result<(u64, f64)> {
+    let res = db.query_rollup_view(name, "", None, None)?;
+    let c = res.columns.iter().position(|col| col == "count").unwrap();
+    let s = res
+        .columns
+        .iter()
+        .position(|col| col == "sum_cost_usd")
+        .unwrap();
+    let count = res.rows.iter().filter_map(|r| r[c].as_u64()).sum();
+    let sum = res.rows.iter().filter_map(|r| r[s].as_f64()).sum();
+    Ok((count, sum))
+}
+
+type SaveHandleSlot = Arc<Mutex<Option<std::thread::JoinHandle<bool>>>>;
+
+fn spawn_rollup_save_and_wait(
+    db: Arc<TrajectDb>,
+    watermark: Option<u64>,
+    slot: SaveHandleSlot,
+) {
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let guard = db.rollup_ingest_guard().expect("rollup ingest guard");
+        let saved = db.persist_rollup_snapshot_at(&guard, watermark);
+        let _ = done_tx.send(saved);
+        saved
+    });
+    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+    let _ = done_rx.recv_timeout(Duration::from_secs(1));
+}
+
+#[test]
+fn backup_keeps_rollup_snapshot_and_watermark_aligned_on_restore() {
+    let root = Directory::new("backup_watermark_align");
+    let data = root.0.join("db");
+    let backup = root.0.join("bkp");
+    let restored = root.0.join("restored");
+
+    let mut cfg = DbConfig::new(&data);
+    cfg.copy_allowed_dir = Some(root.0.clone());
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+    db.create_rollup_view(backup_view_def("per_min")).unwrap();
+    db.ingest_spans((0..10).map(|i| span(i, 1, 2.0)).collect())
+        .unwrap();
+
+    let last_lsn = Arc::new(AtomicU64::new(0));
+    let save_handle: SaveHandleSlot =
+        Arc::new(Mutex::new(None));
+
+    let db_flush = Arc::clone(&db);
+    let lsn_flush = Arc::clone(&last_lsn);
+    let _flush_guard = on_after_backup_flush(move || {
+        db_flush
+            .ingest_spans((10..15).map(|i| span(i, 1, 2.0)).collect())
+            .unwrap();
+        let lsn = db_flush.inner.read().unwrap().wal.last_lsn();
+        assert!(lsn > 0, "WAL LSN must advance after ingesting 5 spans");
+        lsn_flush.store(lsn, Ordering::Release);
+    });
+
+    let db_cap = Arc::clone(&db);
+    let lsn_cap = Arc::clone(&last_lsn);
+    let slot_cap = Arc::clone(&save_handle);
+    let mut fired = false;
+    let _cap_guard = crate::storage::backup::on_after_capture_file(move |rel| {
+        if !fired && rel == "streaming/incremental_mvs.timv" {
+            fired = true;
+            let lsn = lsn_cap.load(Ordering::Acquire);
+            assert!(lsn > 0, "after_flush hook must run before capture loop");
+            spawn_rollup_save_and_wait(Arc::clone(&db_cap), Some(lsn), Arc::clone(&slot_cap));
+        }
+    });
+
+    db.backup_to(&backup).unwrap();
+    drop(_cap_guard);
+    drop(_flush_guard);
+
+    let handle = save_handle
+        .lock()
+        .unwrap()
+        .take()
+        .expect("capture hook must trigger rollup save after incremental_mvs.timv");
+    assert!(handle.join().unwrap(), "concurrent rollup save must succeed");
+
+    TrajectDb::verify_backup(&backup).unwrap();
+    TrajectDb::restore_from_backup(&backup, &restored).unwrap();
+    let restored_db = TrajectDb::open(DbConfig::new(&restored)).unwrap();
+    assert_eq!(
+        restored_db
+            .query("SELECT COUNT(*) FROM spans")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(15)
+    );
+    let (count, sum) = backup_view_totals(&restored_db, "per_min").unwrap();
+    assert_eq!(count, 15);
+    assert!((sum - 30.0).abs() < 1e-9, "expected sum 30.0, got {sum}");
+}
+
+#[test]
+fn backup_keeps_rollup_snapshot_consistent_when_save_writes_record_run_after_listing() {
+    let root = Directory::new("backup_new_record_run");
+    let data = root.0.join("db");
+    let backup = root.0.join("bkp");
+    let restored = root.0.join("restored");
+
+    let mut cfg = DbConfig::new(&data);
+    cfg.copy_allowed_dir = Some(root.0.clone());
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+    db.create_rollup_view(backup_view_def("per_min"))
+        .unwrap();
+    let t0 = BASE_NS + 1_000;
+    let t_prev = t0 - 60_000_000_000;
+    db.ingest_spans((0..10).map(|i| span_at(i, 1, 2.0, t0)).collect())
+        .unwrap();
+
+    let save_handle: SaveHandleSlot =
+        Arc::new(Mutex::new(None));
+
+    let db_flush = Arc::clone(&db);
+    let _flush_guard = on_after_backup_flush(move || {
+        db_flush
+            .ingest_spans((0..10).map(|i| span_at(i, 2, 3.0, t_prev)).collect())
+            .unwrap();
+    });
+
+    let db_list = Arc::clone(&db);
+    let slot_list = Arc::clone(&save_handle);
+    let _list_guard = crate::storage::backup::on_after_listing(move || {
+        spawn_rollup_save_and_wait(Arc::clone(&db_list), None, Arc::clone(&slot_list));
+    });
+
+    db.backup_to(&backup).unwrap();
+    drop(_list_guard);
+    drop(_flush_guard);
+
+    let handle = save_handle
+        .lock()
+        .unwrap()
+        .take()
+        .expect("listing hook must trigger rollup save");
+    assert!(handle.join().unwrap(), "concurrent rollup save must succeed");
+
+    TrajectDb::verify_backup(&backup).unwrap();
+    TrajectDb::restore_from_backup(&backup, &restored).unwrap();
+    let restored_db = TrajectDb::open(DbConfig::new(&restored)).unwrap();
+    let (count, sum) =
+        backup_view_totals(&restored_db, "per_min").expect("restored rollup view must be readable");
+    assert_eq!(count, 10);
+    assert!((sum - 30.0).abs() < 1e-9, "expected sum 30.0, got {sum}");
+}
+
+#[test]
+fn backup_succeeds_when_concurrent_rollup_save_merges_and_removes_listed_run() {
+    let root = Directory::new("backup_removed_record_run");
+    let data = root.0.join("db");
+    let backup = root.0.join("bkp");
+    let restored = root.0.join("restored");
+
+    let mut cfg = DbConfig::new(&data);
+    cfg.copy_allowed_dir = Some(root.0.clone());
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+    db.create_rollup_view(backup_view_def("per_min"))
+        .unwrap();
+    let t0 = BASE_NS + 1_000;
+    let t_prev = t0 - 60_000_000_000;
+    let t_earlier = t0 - 120_000_000_000;
+    db.ingest_spans((0..10).map(|i| span_at(i, 1, 2.0, t0)).collect())
+        .unwrap();
+    // Round 1 + FLUSH before the backup spills a record run to disk so the
+    // second save merges and removes that listed run file.
+    db.ingest_spans((0..10).map(|i| span_at(i, 2, 3.0, t_prev)).collect())
+        .unwrap();
+    db.flush().unwrap();
+
+    let runs_dir = data.join("streaming").join("incremental_mvs.runs");
+    let initial_runs = std::fs::read_dir(&runs_dir)
+        .expect("runs directory must exist after first earlier-bucket round and flush")
+        .filter_map(|e| e.ok())
+        .count();
+    assert!(
+        initial_runs >= 1,
+        "expected at least one record run file before backup"
+    );
+
+    let save_handle: SaveHandleSlot =
+        Arc::new(Mutex::new(None));
+
+    let db_flush = Arc::clone(&db);
+    let _flush_guard = on_after_backup_flush(move || {
+        db_flush
+            .ingest_spans((0..10).map(|i| span_at(i, 3, 4.0, t_earlier)).collect())
+            .unwrap();
+    });
+
+    let db_list = Arc::clone(&db);
+    let slot_list = Arc::clone(&save_handle);
+    let _list_guard = crate::storage::backup::on_after_listing(move || {
+        spawn_rollup_save_and_wait(Arc::clone(&db_list), None, Arc::clone(&slot_list));
+    });
+
+    db.backup_to(&backup)
+        .expect("backup must succeed when a concurrent rollup save replaces listed run files");
+    drop(_list_guard);
+    drop(_flush_guard);
+
+    let handle = save_handle
+        .lock()
+        .unwrap()
+        .take()
+        .expect("listing hook must trigger rollup save");
+    assert!(handle.join().unwrap(), "concurrent rollup save must succeed");
+
+    TrajectDb::verify_backup(&backup).unwrap();
+    TrajectDb::restore_from_backup(&backup, &restored).unwrap();
+    let restored_db = TrajectDb::open(DbConfig::new(&restored)).unwrap();
+    let (count, sum) =
+        backup_view_totals(&restored_db, "per_min").expect("restored rollup view must be readable");
+    assert_eq!(count, 10);
+    assert!((sum - 40.0).abs() < 1e-9, "expected sum 40.0, got {sum}");
+}
+
+#[test]
+fn backup_under_replicated_apply_guard_beside_filling_view_finishes_within_timeout() {
+    let root = Directory::new("backup_replicated_filling");
+    let data = root.0.join("db");
+    let bkp_mid = root.0.join("bkp_mid");
+    let restored_mid = root.0.join("restored_mid");
+    let restored_end = root.0.join("restored_end");
+
+    let mut cfg = DbConfig::new(&data);
+    cfg.copy_allowed_dir = Some(root.0.clone());
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+    for batch in [0..100u64, 100..200] {
+        db.ingest_spans(batch.map(|i| span(i, 1, 2.0)).collect())
+            .unwrap();
+        db.flush().unwrap();
+    }
+    db.ingest_spans((200..250).map(|i| span(i, 1, 2.0)).collect())
+        .unwrap();
+
+    let (cut_released, resume) = pause_next_create(&db);
+    {
+        let _apply = ReplicatedApplyGuard::enter(0);
+        db.create_rollup_view(backup_view_def("per_min"))
+            .unwrap();
+    }
+    cut_released
+        .recv_timeout(Duration::from_secs(60))
+        .expect("replicated CREATE ROLLUP VIEW background fill reached pause");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let db_bk = Arc::clone(&db);
+    let bkp_root = root.0.clone();
+    let bkp_mid_c = bkp_mid.clone();
+    let worker = std::thread::spawn(move || {
+        // Backup under ReplicatedApplyGuard while the background fill is paused mid-fill.
+        {
+            let _apply = ReplicatedApplyGuard::enter(0);
+            db_bk
+                .backup_to(&bkp_mid_c)
+                .expect("replicated backup while view is filling must succeed");
+        }
+        // Resume the paused fill and start another replicated fill while running backups
+        // under ReplicatedApplyGuard.
+        resume.send(()).unwrap();
+        {
+            let _apply = ReplicatedApplyGuard::enter(0);
+            db_bk
+                .create_rollup_view(backup_view_def("per_min_2"))
+                .unwrap();
+        }
+        for i in 0..5u64 {
+            let _apply = ReplicatedApplyGuard::enter(0);
+            db_bk
+                .backup_to(bkp_root.join(format!("bkp_rep_{i}")))
+                .expect("replicated backup beside active filling view must succeed");
+        }
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("replicated backup beside filling view must finish within 60s");
+    worker.join().unwrap();
+    db.wait_for_pending_rollup_backfills();
+
+    assert_eq!(backup_view_totals(&db, "per_min").unwrap(), (250, 500.0));
+    assert_eq!(backup_view_totals(&db, "per_min_2").unwrap(), (250, 500.0));
+
+    TrajectDb::verify_backup(&bkp_mid).unwrap();
+    TrajectDb::restore_from_backup(&bkp_mid, &restored_mid).unwrap();
+    let r_mid = TrajectDb::open(DbConfig::new(&restored_mid)).unwrap();
+    assert_eq!(backup_view_totals(&r_mid, "per_min").unwrap(), (250, 500.0));
+
+    let bkp_last = root.0.join("bkp_rep_4");
+    TrajectDb::verify_backup(&bkp_last).unwrap();
+    TrajectDb::restore_from_backup(&bkp_last, &restored_end).unwrap();
+    let r_end = TrajectDb::open(DbConfig::new(&restored_end)).unwrap();
+    assert_eq!(backup_view_totals(&r_end, "per_min").unwrap(), (250, 500.0));
+    assert_eq!(backup_view_totals(&r_end, "per_min_2").unwrap(), (250, 500.0));
+}
+
+#[test]
+fn backup_does_not_deadlock_with_paused_rollup_saves_and_view_snapshot() {
+    let root = Directory::new("backup_save_lock_order");
+    let data = root.0.join("db");
+    let backup = root.0.join("bkp");
+
+    let mut cfg = DbConfig::new(&data);
+    cfg.copy_allowed_dir = Some(root.0.clone());
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+    db.create_rollup_view(backup_view_def("per_min")).unwrap();
+    db.ingest_spans((0..4).map(|i| span(i, 1, 2.0)).collect())
+        .unwrap();
+    db.flush().unwrap();
+
+    let (hook_returned_tx, hook_returned_rx) = mpsc::channel();
+    let (rw_for_p_tx, rw_for_p_rx) = mpsc::channel();
+    let (p_done_tx, p_done_rx) = mpsc::channel();
+    let (s_done_tx, s_done_rx) = mpsc::channel();
+    let (b_done_tx, b_done_rx) = mpsc::channel();
+    let (rw_done_tx, rw_done_rx) = mpsc::channel();
+    let (p_handle_tx, p_handle_rx) = mpsc::channel();
+    let (s_handle_tx, s_handle_rx) = mpsc::channel();
+
+    let db_b = Arc::clone(&db);
+    let backup_b = backup.clone();
+    let b_handle = std::thread::spawn(move || {
+        let db_hook = Arc::clone(&db_b);
+        let _flush_guard = on_after_backup_flush(move || {
+            let (p_paused_tx, p_paused_rx) = mpsc::channel();
+            let (p_go_tx, p_go_rx) = mpsc::channel();
+
+            // (a) Start P: hold rollup_engine save_lock, signal, wait for hook return,
+            // wait 1 second (and let the concurrent span insert + SELECT complete while
+            // saves are paused), then acquire mv_catalog io_lock via with_view_snapshot.
+            let db_p = Arc::clone(&db_hook);
+            let p_done = p_done_tx.clone();
+            let p_handle = std::thread::spawn(move || {
+                let res = db_p.rollup_engine.with_saves_paused(|| {
+                    let _ = p_paused_tx.send(());
+                    let _ = p_go_rx.recv();
+                    std::thread::sleep(Duration::from_secs(1));
+                    let _ = rw_for_p_rx.recv_timeout(Duration::from_secs(5));
+                    db_p.mv_catalog.with_view_snapshot(|_| Ok(()))
+                });
+                let ok = matches!(res, Ok(Ok(())));
+                let _ = p_done.send(ok);
+                ok
+            });
+            let _ = p_handle_tx.send(p_handle);
+            p_paused_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("publish thread P must acquire rollup_engine save_lock");
+
+            // (b) Start S: persist_rollup_snapshot_at takes rollup_save_lock and waits
+            // on rollup_engine save_lock (held by P). Return once rollup_save_lock is held.
+            let db_s = Arc::clone(&db_hook);
+            let s_done = s_done_tx.clone();
+            let s_handle = std::thread::spawn(move || {
+                let guard = db_s.rollup_ingest_guard().expect("rollup ingest guard");
+                let saved = db_s.persist_rollup_snapshot_at(&guard, None);
+                let _ = s_done.send(saved);
+                saved
+            });
+            let _ = s_handle_tx.send(s_handle);
+
+            let lock_deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match db_hook.rollup_save_lock.try_lock() {
+                    Err(std::sync::TryLockError::WouldBlock) => break,
+                    Ok(guard) => drop(guard),
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        panic!("rollup_save_lock poisoned");
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < lock_deadline,
+                    "timed out waiting for save thread S to acquire rollup_save_lock"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            let _ = p_go_tx.send(());
+            let _ = hook_returned_tx.send(());
+        });
+
+        let res = db_b.backup_to(&backup_b);
+        drop(_flush_guard);
+        let _ = b_done_tx.send(res.is_ok());
+        res
+    });
+
+    // (d) Meanwhile, while B waits on rollup_save_lock, S holds rollup_save_lock waiting on
+    // save_lock, and P sleeps 1s holding save_lock, one small span insert and one SELECT
+    // must return without stalling behind the running save.
+    hook_returned_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("backup hook must return once S holds rollup_save_lock");
+    let db_rw = Arc::clone(&db);
+    let rw_handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        db_rw
+            .ingest_spans(vec![span(99, 1, 2.0)])
+            .expect("small span insert during backup wait must succeed");
+        let count = db_rw
+            .query("SELECT COUNT(*) FROM spans")
+            .expect("SELECT during backup wait must succeed")
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert!(count >= 5, "expected at least 5 spans, got {count}");
+        let _ = rw_for_p_tx.send(());
+        let _ = rw_done_tx.send(());
+    });
+
+    // (e) All three (P, S, backup B) and the concurrent insert/SELECT must end within a
+    // time limit.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let remaining = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .unwrap_or_default()
+    };
+
+    rw_done_rx
+        .recv_timeout(remaining())
+        .expect("small span insert and SELECT must return while backup waits for rollup save");
+    assert!(
+        p_done_rx
+            .recv_timeout(remaining())
+            .expect("publish thread P must finish within timeout (no lock-order cycle)"),
+        "publish thread P must succeed"
+    );
+    assert!(
+        s_done_rx
+            .recv_timeout(remaining())
+            .expect("save thread S must finish within timeout (no lock-order cycle)"),
+        "save thread S must succeed"
+    );
+    assert!(
+        b_done_rx
+            .recv_timeout(remaining())
+            .expect("backup thread B must finish within timeout (no lock-order cycle)"),
+        "backup thread B must succeed"
+    );
+
+    rw_handle.join().expect("rw worker panicked");
+    p_handle_rx.recv().unwrap().join().expect("P panicked");
+    s_handle_rx.recv().unwrap().join().expect("S panicked");
+    b_handle
+        .join()
+        .expect("B panicked")
+        .expect("backup_to failed");
+
+    TrajectDb::verify_backup(&backup).unwrap();
+}

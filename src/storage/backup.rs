@@ -1140,6 +1140,11 @@ fn pin_is_append_only(path: &Path) -> bool {
 }
 
 #[cfg(test)]
+type ListingHook = Box<dyn FnOnce()>;
+#[cfg(test)]
+type CaptureFileHook = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
 thread_local! {
     static FORCE_HARD_LINK_ERROR: std::cell::Cell<Option<std::io::ErrorKind>> =
         const { std::cell::Cell::new(None) };
@@ -1147,6 +1152,50 @@ thread_local! {
     /// unlink would remove them.
     static VANISH_AFTER_LISTING: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Runs once on the capturing thread after the file list is collected and
+    /// before files are pinned.
+    static AFTER_LISTING_HOOK: std::cell::RefCell<Option<ListingHook>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs on the capturing thread after each file is pinned in the capture
+    /// loop, receiving its relative path.
+    static AFTER_CAPTURE_FILE_HOOK: std::cell::RefCell<Option<CaptureFileHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct BackupCaptureHookGuard {
+    clear_listing: bool,
+    clear_capture: bool,
+}
+
+#[cfg(test)]
+impl Drop for BackupCaptureHookGuard {
+    fn drop(&mut self) {
+        if self.clear_listing {
+            AFTER_LISTING_HOOK.with_borrow_mut(|slot| *slot = None);
+        }
+        if self.clear_capture {
+            AFTER_CAPTURE_FILE_HOOK.with_borrow_mut(|slot| *slot = None);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn on_after_listing(f: impl FnOnce() + 'static) -> BackupCaptureHookGuard {
+    AFTER_LISTING_HOOK.with_borrow_mut(|slot| *slot = Some(Box::new(f)));
+    BackupCaptureHookGuard {
+        clear_listing: true,
+        clear_capture: false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn on_after_capture_file(f: impl FnMut(&str) + 'static) -> BackupCaptureHookGuard {
+    AFTER_CAPTURE_FILE_HOOK.with_borrow_mut(|slot| *slot = Some(Box::new(f)));
+    BackupCaptureHookGuard {
+        clear_listing: false,
+        clear_capture: true,
+    }
 }
 
 fn try_hard_link_pin(source: &Path, pin: &Path) -> std::io::Result<()> {
@@ -1395,6 +1444,10 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
             let _ = fs::remove_file(src.join(rel));
         }
     });
+    #[cfg(test)]
+    if let Some(hook) = AFTER_LISTING_HOOK.with_borrow_mut(Option::take) {
+        hook();
+    }
     let pins = if online {
         let root = src.join(format!(".backup-pins-{}.tmp", crate::model::ids::SpanId::new_random().to_hex()));
         fs::create_dir(&root)?;
@@ -1426,6 +1479,20 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
             (CapturedSource::Path(path), len)
         };
         captured.push(CapturedFile { rel, source, len });
+        #[cfg(test)]
+        {
+            let mut hook = AFTER_CAPTURE_FILE_HOOK.with_borrow_mut(Option::take);
+            if let Some(f) = hook.as_mut() {
+                if let Some(entry) = captured.last() {
+                    f(&entry.rel);
+                }
+                AFTER_CAPTURE_FILE_HOOK.with_borrow_mut(|slot| {
+                    if slot.is_none() {
+                        *slot = hook;
+                    }
+                });
+            }
+        }
     }
     Ok(BackupSnapshot {
         dst: dst.to_path_buf(),
