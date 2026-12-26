@@ -8751,7 +8751,7 @@ impl TrajectDb {
                 }
             }
             if !rollup_replay_spans.is_empty() {
-                let mut matched = rollup_engine.ingest_batch_counted(&rollup_replay_spans)?;
+                let mut matched = rollup_engine.ingest_batch_counted_replay(&rollup_replay_spans)?;
                 if has_global_rollup_views.load(Ordering::Acquire) {
                     let tagged: Vec<Span> = rollup_replay_spans
                         .iter()
@@ -8759,7 +8759,7 @@ impl TrajectDb {
                         .cloned()
                         .collect();
                     if !tagged.is_empty() {
-                        matched += rollup_engine.ingest_batch_global(&tagged)?;
+                        matched += rollup_engine.ingest_batch_global_replay(&tagged)?;
                     }
                 }
                 if matched > 0 {

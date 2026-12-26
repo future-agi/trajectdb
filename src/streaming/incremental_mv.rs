@@ -2341,6 +2341,46 @@ impl CompiledRollupView {
         true
     }
 
+    fn incoming_cost_input_hash(
+        &self,
+        span: &Span,
+        bucket_start_ns: u64,
+        where_reads_cost: bool,
+        key_scratch: &mut Vec<u8>,
+    ) -> Option<u64> {
+        if matches!(
+            span.cost_provenance,
+            crate::model::span::CostProvenance::AutoEstimated
+                | crate::model::span::CostProvenance::OmittedLevel2
+        ) {
+            Some(self.omitted_view_input_hash(span, bucket_start_ns, where_reads_cost, key_scratch))
+        } else {
+            None
+        }
+    }
+
+    fn row_matches_live_seen(
+        &self,
+        st: &ViewMutableState,
+        span: &Span,
+        bucket_start_ns: u64,
+        prev: &RollupSeenRecord,
+        incoming_input_hash: Option<u64>,
+        key_scratch: &mut Vec<u8>,
+    ) -> bool {
+        span.lww_version() == prev.version
+            && !span.is_lww_deleted()
+            && !prev.is_deleted
+            && self.preview_matches_seen(st, span, bucket_start_ns, prev, key_scratch)
+            && (!self.reads_cost_usd()
+                || !crate::model::span::view_cost_provenance_needs_independence_check(
+                    prev.cost_provenance,
+                    prev.pricing_hash,
+                    span.cost_provenance,
+                    incoming_input_hash.unwrap_or(0),
+                ))
+    }
+
     #[inline(always)]
     fn ingest_one_locked(
         &self,
@@ -2362,15 +2402,8 @@ impl CompiledRollupView {
         // contribution a second time.
         let mut replaced_bucket: Option<u64> = None;
         let where_reads_cost = self.where_reads_cost_usd();
-        let incoming_input_hash = if matches!(
-            span.cost_provenance,
-            crate::model::span::CostProvenance::AutoEstimated
-                | crate::model::span::CostProvenance::OmittedLevel2
-        ) {
-            Some(self.omitted_view_input_hash(span, bucket_start_ns, where_reads_cost, key_scratch))
-        } else {
-            None
-        };
+        let incoming_input_hash =
+            self.incoming_cost_input_hash(span, bucket_start_ns, where_reads_cost, key_scratch);
         if let Some(ref lk) = lww_key
             && let Some(prev) = st.seen.get(lk).cloned()
         {
@@ -2388,18 +2421,14 @@ impl CompiledRollupView {
             if in_ver == prev.version && in_del && prev.is_deleted {
                 return;
             }
-            if in_ver == prev.version
-                && !in_del
-                && !prev.is_deleted
-                && self.preview_matches_seen(st, span, bucket_start_ns, &prev, key_scratch)
-                && (!self.reads_cost_usd()
-                    || !crate::model::span::view_cost_provenance_needs_independence_check(
-                        prev.cost_provenance,
-                        prev.pricing_hash,
-                        span.cost_provenance,
-                        incoming_input_hash.unwrap_or(0),
-                    ))
-            {
+            if self.row_matches_live_seen(
+                st,
+                span,
+                bucket_start_ns,
+                &prev,
+                incoming_input_hash,
+                key_scratch,
+            ) {
                 return;
             }
             replaced_bucket = Some(prev.bucket_start_ns.max(prev.reclaim_bucket_ns));
@@ -2739,8 +2768,8 @@ impl CompiledRollupView {
     /// Ingest `spans`, reading the run records they need before taking the state write lock.
     /// Returns whether the view's hot records crossed a multiple of
     /// [`ROLLUP_RECORD_SPILL_THRESHOLD`], so the caller should save early.
-    fn ingest_slice(&self, spans: &[&Span], kr: Option<&KeyRing>) -> Result<bool> {
-        self.ingest_slice_with_budget(spans, kr, RollupBudgetMode::for_current_thread())
+    fn ingest_slice(&self, spans: &[&Span], kr: Option<&KeyRing>, replay: bool) -> Result<bool> {
+        self.ingest_slice_with_budget(spans, kr, RollupBudgetMode::for_current_thread(), replay)
     }
 
     fn ingest_slice_with_budget(
@@ -2748,6 +2777,7 @@ impl CompiledRollupView {
         spans: &[&Span],
         kr: Option<&KeyRing>,
         budget_mode: RollupBudgetMode,
+        replay: bool,
     ) -> Result<bool> {
         let mut prefetched = None;
         {
@@ -2785,7 +2815,75 @@ impl CompiledRollupView {
             _ => self.resolve_records_locked(&mut st, spans.iter().copied(), kr),
         }
         let mut scratch = Vec::with_capacity(64);
-        for &sp in spans {
+        let mut skip: Vec<bool> = Vec::new();
+        if replay
+            && spans.len() > 1
+            && crate::cluster::apply_level::equal_version_span_replace_active()
+        {
+            enum ReplayMatchState {
+                Pending(Vec<usize>),
+                Matched,
+            }
+            let where_reads_cost = self.where_reads_cost_usd();
+            let mut by_key: HashMap<Vec<u8>, ReplayMatchState> = HashMap::new();
+            for (idx, &sp) in spans.iter().enumerate() {
+                if !is_trackable(sp) || sp.is_lww_deleted() {
+                    continue;
+                }
+                let lk = encode_rollup_lww_key(sp);
+                let Some(prev) = st.seen.get(&lk) else {
+                    continue;
+                };
+                if prev.is_deleted || sp.lww_version() != prev.version {
+                    continue;
+                }
+                if matches!(by_key.get(&lk), Some(ReplayMatchState::Matched)) {
+                    continue;
+                }
+                let bucket_start_ns =
+                    (sp.start_ns / self.def.time_bucket_ns) * self.def.time_bucket_ns;
+                let incoming_input_hash = self.incoming_cost_input_hash(
+                    sp,
+                    bucket_start_ns,
+                    where_reads_cost,
+                    &mut scratch,
+                );
+                if self.row_matches_live_seen(
+                    &st,
+                    sp,
+                    bucket_start_ns,
+                    prev,
+                    incoming_input_hash,
+                    &mut scratch,
+                ) {
+                    if let Some(ReplayMatchState::Pending(earlier)) =
+                        by_key.insert(lk, ReplayMatchState::Matched)
+                    {
+                        if skip.is_empty() {
+                            skip.resize(spans.len(), false);
+                        }
+                        for i in earlier {
+                            skip[i] = true;
+                        }
+                    }
+                } else {
+                    match by_key.entry(lk) {
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            if let ReplayMatchState::Pending(v) = e.get_mut() {
+                                v.push(idx);
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(ReplayMatchState::Pending(vec![idx]));
+                        }
+                    }
+                }
+            }
+        }
+        for (idx, &sp) in spans.iter().enumerate() {
+            if skip.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
             self.ingest_one_locked(&mut st, sp, &mut scratch, budget_mode);
         }
         // Ask once per threshold crossed, so a failing save is not retried on every batch.
@@ -3549,6 +3647,7 @@ impl IncrementalRollupEngine {
             &spans,
             kr.as_ref(),
             budget_mode,
+            false,
         )?);
         Ok(())
     }
@@ -4054,7 +4153,7 @@ impl IncrementalRollupEngine {
         };
         let kr = self.record_key_ring();
         for view in &views {
-            self.note_spill_request(view.ingest_slice(&[span], kr.as_ref())?);
+            self.note_spill_request(view.ingest_slice(&[span], kr.as_ref(), false)?);
         }
         Ok(())
     }
@@ -4075,6 +4174,16 @@ impl IncrementalRollupEngine {
     /// Same as [`Self::ingest_batch`], returning the total number of span-view applications
     /// (`0` when no registered rollup view matches any span's tenant).
     pub fn ingest_batch_counted(&self, spans: &[Span]) -> Result<usize> {
+        self.ingest_batch_counted_inner(spans, false)
+    }
+
+    /// Open-time WAL replay variant of [`Self::ingest_batch_counted`], skipping earlier
+    /// equal-version live parts that precede the row already saved in a view's seen record.
+    pub(crate) fn ingest_batch_counted_replay(&self, spans: &[Span]) -> Result<usize> {
+        self.ingest_batch_counted_inner(spans, true)
+    }
+
+    fn ingest_batch_counted_inner(&self, spans: &[Span], replay: bool) -> Result<usize> {
         if spans.is_empty() {
             return Ok(0);
         }
@@ -4104,7 +4213,12 @@ impl IncrementalRollupEngine {
         let kr = self.record_key_ring();
         for (view, sp_list) in matched {
             applied += sp_list.len();
-            self.note_spill_request(view.ingest_slice_with_budget(&sp_list, kr.as_ref(), self.budget_mode())?);
+            self.note_spill_request(view.ingest_slice_with_budget(
+                &sp_list,
+                kr.as_ref(),
+                self.budget_mode(),
+                replay,
+            )?);
         }
         Ok(applied)
     }
@@ -4116,6 +4230,15 @@ impl IncrementalRollupEngine {
     /// Note: if the caller also invokes [`Self::ingest_batch`] on the same spans, pass only spans
     /// with `!span.routing_tenant().is_empty()` here so unscoped spans are not counted twice.
     pub fn ingest_batch_global(&self, spans: &[Span]) -> Result<usize> {
+        self.ingest_batch_global_inner(spans, false)
+    }
+
+    /// Open-time WAL replay variant of [`Self::ingest_batch_global`].
+    pub(crate) fn ingest_batch_global_replay(&self, spans: &[Span]) -> Result<usize> {
+        self.ingest_batch_global_inner(spans, true)
+    }
+
+    fn ingest_batch_global_inner(&self, spans: &[Span], replay: bool) -> Result<usize> {
         if spans.is_empty() {
             return Ok(0);
         }
@@ -4132,7 +4255,12 @@ impl IncrementalRollupEngine {
         let span_refs: Vec<&Span> = spans.iter().collect();
         let kr = self.record_key_ring();
         for view in &global_views {
-            self.note_spill_request(view.ingest_slice_with_budget(&span_refs, kr.as_ref(), self.budget_mode())?);
+            self.note_spill_request(view.ingest_slice_with_budget(
+                &span_refs,
+                kr.as_ref(),
+                self.budget_mode(),
+                replay,
+            )?);
         }
         Ok(spans.len())
     }
@@ -6680,6 +6808,121 @@ mod record_store_tests {
             .unwrap();
         saver.join().unwrap().unwrap();
         assert_ne!(std::fs::read(dir.snapshot()).unwrap(), before);
+    }
+    fn two_part_hll_view_def(name: &str) -> RollupViewDef {
+        RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: 60 * SEC,
+            group_by_fields: Vec::new(),
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::count(), RollupMetricSpec::uniq_hll("user_id")],
+            max_groups_per_view: 100,
+            created_ns: 0,
+        }
+    }
+
+    fn two_part_hll_spans(span_hex: &str, user_id: &str) -> (Span, Span) {
+        let tid = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+        let sid = SpanId::from_hex(span_hex).unwrap();
+        let start_ns = 1_760_000_000_000_000_000u64;
+        let part1 = Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "chat".into(),
+            start_ns,
+            ..Span::default()
+        };
+        let part2 = Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "chat".into(),
+            start_ns,
+            end_ns: start_ns + 2 * SEC,
+            user_id: user_id.into(),
+            ..Span::default()
+        };
+        (part1, part2)
+    }
+
+    #[test]
+    fn replay_two_part_span_hll_with_records_in_run_files_stays_readable() {
+        let dir = TempDir::new("replay_two_part_runs");
+        let eng = engine_with(two_part_hll_view_def("v"));
+        let (part1, part2) = two_part_hll_spans("00f067aa0ba902b7", "u1");
+        eng.ingest_batch(std::slice::from_ref(&part1)).unwrap();
+        eng.ingest_batch(std::slice::from_ref(&part2)).unwrap();
+        let qr = eng.query_rollup("v", "", None, &[]).unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0].count("count"), Some(1));
+        assert_eq!(qr.rows[0].uniq("uniq_user_id"), Some(1));
+
+        // Force all per-span seen records into on-disk run files (inline budget = 0).
+        eng.save_snapshot_with_caps(&dir.snapshot(), None, MAX_SNAPSHOT_PAYLOAD_BYTES, 0)
+            .unwrap();
+        let runs_dir = rollup_record_runs_dir(&dir.snapshot());
+        assert_eq!(run_files(&runs_dir).len(), 1, "records moved to a run file");
+        assert_eq!(view(&eng, "v").state.read().unwrap().seen.hot_len(), 0);
+
+        let reloaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert_eq!(view(&reloaded, "v").state.read().unwrap().seen.hot_len(), 0);
+        assert!(view(&reloaded, "v").state.read().unwrap().seen.has_runs());
+
+        reloaded
+            .ingest_batch_counted_replay(&[part1, part2])
+            .unwrap();
+        let qr = reloaded.query_rollup("v", "", None, &[]).unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0].count("count"), Some(1));
+        assert_eq!(qr.rows[0].uniq("uniq_user_id"), Some(1));
+
+        // Also cover the global replay path with a tenant-tagged two-part span in run files.
+        let (mut tagged1, mut tagged2) = two_part_hll_spans("00f067aa0ba902b8", "u2");
+        tagged1.attributes.insert(
+            "tenant_id".into(),
+            crate::codec::json::JsonValue::String("tenant_a".into()),
+        );
+        tagged2.attributes.insert(
+            "tenant_id".into(),
+            crate::codec::json::JsonValue::String("tenant_a".into()),
+        );
+        reloaded.ingest_batch_global(std::slice::from_ref(&tagged1)).unwrap();
+        reloaded.ingest_batch_global(std::slice::from_ref(&tagged2)).unwrap();
+        reloaded
+            .save_snapshot_with_caps(&dir.snapshot(), None, MAX_SNAPSHOT_PAYLOAD_BYTES, 0)
+            .unwrap();
+        let reloaded2 = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        reloaded2
+            .ingest_batch_global_replay(&[tagged1, tagged2])
+            .unwrap();
+        let qr2 = reloaded2.query_rollup("v", "", None, &[]).unwrap();
+        assert_eq!(qr2.rows.len(), 1);
+        assert_eq!(qr2.rows[0].count("count"), Some(2));
+        assert_eq!(qr2.rows[0].uniq("uniq_user_id"), Some(2));
+    }
+
+    #[test]
+    fn replay_two_part_span_hll_under_legacy_eqver_guard_keeps_first_part() {
+        let dir = TempDir::new("replay_two_part_legacy");
+        let _guard = crate::cluster::apply_level::LegacyEqverViewReplayGuard::enter(true);
+        let eng = engine_with(two_part_hll_view_def("v"));
+        let (part1, part2) = two_part_hll_spans("00f067aa0ba902b7", "u1");
+        eng.ingest_batch(std::slice::from_ref(&part1)).unwrap();
+        eng.ingest_batch(std::slice::from_ref(&part2)).unwrap();
+        let qr = eng.query_rollup("v", "", None, &[]).unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0].count("count"), Some(1));
+        assert_eq!(qr.rows[0].uniq("uniq_user_id"), Some(0));
+
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        let reloaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        reloaded
+            .ingest_batch_counted_replay(&[part1, part2])
+            .unwrap();
+        let qr = reloaded.query_rollup("v", "", None, &[]).unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0].count("count"), Some(1));
+        assert_eq!(qr.rows[0].uniq("uniq_user_id"), Some(0));
     }
 }
 

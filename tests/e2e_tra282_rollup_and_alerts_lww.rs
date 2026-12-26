@@ -219,6 +219,282 @@ fn tra282_rollup_lww_state_survives_reopen_without_flush() {
     );
 }
 
+const TWO_PART_START_NS: u64 = 1_760_000_000_000_000_000;
+
+fn make_two_part_span(
+    span_hex: &str,
+    status: SpanStatus,
+    end_ns: u64,
+    user_id: &str,
+    cost_usd: f64,
+) -> Span {
+    Span {
+        trace_id: TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
+        span_id: SpanId::from_hex(span_hex).unwrap(),
+        name: "chat".into(),
+        status,
+        user_id: user_id.into(),
+        start_ns: TWO_PART_START_NS,
+        end_ns,
+        cost_usd,
+        ..Default::default()
+    }
+}
+
+fn query_rollup_count_uniq(db: &TrajectDb, view: &str) -> (i64, i64) {
+    let qr = db
+        .query(&format!("SELECT count, uniq_user_id FROM rollup('{view}')"))
+        .expect("query rollup");
+    assert_eq!(qr.rows.len(), 1, "expected 1 row in rollup('{view}'), got {:?}", qr.rows);
+    (
+        qr.rows[0][0].as_i64().unwrap(),
+        qr.rows[0][1].as_i64().unwrap(),
+    )
+}
+
+#[test]
+fn rollup_two_part_span_hll_survives_reopen_without_flush() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_hll");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)")
+            .expect("create v");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 0.0);
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "u1",
+            0.0,
+        );
+        db.ingest_spans(vec![part1]).expect("part1");
+        db.ingest_spans(vec![part2]).expect("part2");
+        assert_eq!(query_rollup_count_uniq(&db, "v"), (1, 1));
+        db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+            .expect("create other");
+        // Drop without flush.
+    }
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("first reopen");
+        assert_eq!(query_rollup_count_uniq(&db, "v"), (1, 1));
+        // Drop without flush a second time.
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("second reopen");
+    assert_eq!(query_rollup_count_uniq(&db, "v"), (1, 1));
+}
+
+#[test]
+fn rollup_two_part_span_hll_survives_periodic_checkpoint_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_64");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)")
+            .expect("create v");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 0.0);
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "u1",
+            0.0,
+        );
+        db.ingest_spans(vec![part1]).expect("part1");
+        db.ingest_spans(vec![part2]).expect("part2");
+        // 62 more spans without user_id, one per batch, reach the 64-batch snapshot checkpoint.
+        for i in 0..62u64 {
+            let sid_hex = format!("{:016x}", 0x1000 + i);
+            db.ingest_spans(vec![make_two_part_span(
+                &sid_hex,
+                SpanStatus::Unset,
+                0,
+                "",
+                0.0,
+            )])
+            .expect("extra span batch");
+        }
+        assert_eq!(query_rollup_count_uniq(&db, "v"), (63, 1));
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    assert_eq!(query_rollup_count_uniq(&db, "v"), (63, 1));
+}
+
+#[test]
+fn rollup_two_part_span_error_filter_max_duration_survives_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_err");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s WHERE status = 'ERROR' METRICS COUNT, MAX(duration_ms)")
+            .expect("create error view");
+        let part1 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Ok,
+            TWO_PART_START_NS,
+            "",
+            0.0,
+        );
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Error,
+            TWO_PART_START_NS + 2_000_000_000,
+            "",
+            0.0,
+        );
+        db.ingest_spans(vec![part1]).expect("part1 ok");
+        db.ingest_spans(vec![part2]).expect("part2 error");
+        let qr = db
+            .query("SELECT count, max_duration_ms FROM rollup('v')")
+            .expect("read error view before reopen");
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+        assert!((qr.rows[0][1].as_f64().unwrap() - 2000.0).abs() < 1e-9);
+        db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+            .expect("create other");
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    let qr = db
+        .query("SELECT count, max_duration_ms FROM rollup('v')")
+        .expect("read error view after reopen");
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+    assert!((qr.rows[0][1].as_f64().unwrap() - 2000.0).abs() < 1e-9);
+}
+
+#[test]
+fn rollup_max_cost_created_after_two_part_span_survives_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_backfill");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 0.0);
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "",
+            0.5,
+        );
+        db.ingest_spans(vec![part1]).expect("part1 cost 0");
+        db.ingest_spans(vec![part2]).expect("part2 cost 0.5");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS MAX(cost_usd)")
+            .expect("create max cost view after ingest");
+        let qr = db
+            .query("SELECT max_cost_usd FROM rollup('v')")
+            .expect("read max cost before reopen");
+        assert_eq!(qr.rows.len(), 1);
+        assert!((qr.rows[0][0].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    let qr = db
+        .query("SELECT max_cost_usd FROM rollup('v')")
+        .expect("read max cost after reopen");
+    assert_eq!(qr.rows.len(), 1);
+    assert!((qr.rows[0][0].as_f64().unwrap() - 0.5).abs() < 1e-9);
+}
+
+#[test]
+fn rollup_two_part_span_saved_before_second_part_survives_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_save_before");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)")
+            .expect("create v");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 0.0);
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "u1",
+            0.0,
+        );
+        db.ingest_spans(vec![part1]).expect("part1");
+        db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+            .expect("create other before part2");
+        db.ingest_spans(vec![part2]).expect("part2");
+        assert_eq!(query_rollup_count_uniq(&db, "v"), (1, 1));
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    assert_eq!(query_rollup_count_uniq(&db, "v"), (1, 1));
+}
+
+#[test]
+fn rollup_max_cost_value_change_still_refuses_before_and_after_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_refuse");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS MAX(cost_usd)")
+            .expect("create max cost view");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 5.0);
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "",
+            1.0,
+        );
+        db.ingest_spans(vec![part1]).expect("part1 cost 5");
+        db.ingest_spans(vec![part2]).expect("part2 cost 1");
+        let err_before = db
+            .query("SELECT * FROM rollup('v')")
+            .expect_err("value change must refuse reads before reopen");
+        assert!(
+            err_before.to_string().contains("non-retractable"),
+            "unexpected error before reopen: {err_before}"
+        );
+        db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+            .expect("create other");
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    let err_after = db
+        .query("SELECT * FROM rollup('v')")
+        .expect_err("value change must still refuse reads after reopen");
+    assert!(
+        err_after.to_string().contains("non-retractable"),
+        "unexpected error after reopen: {err_after}"
+    );
+}
+
+#[test]
+fn rollup_two_part_span_min_max_ddsketch_attr_survives_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_min_max_q");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query(
+            "CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, MIN(score) AS min_score, MAX(score) AS max_score, DDSKETCH(score) AS q_score",
+        )
+        .expect("create metric attr view");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 0.0);
+        let mut part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "",
+            0.0,
+        );
+        part2
+            .attributes
+            .insert("score".into(), JsonValue::Float(42.5));
+        db.ingest_spans(vec![part1]).expect("part1 without score");
+        db.ingest_spans(vec![part2]).expect("part2 with score");
+        let qr = db
+            .query("SELECT count, min_score, max_score FROM rollup('v')")
+            .expect("read before reopen");
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+        assert!((qr.rows[0][1].as_f64().unwrap() - 42.5).abs() < 1e-9);
+        assert!((qr.rows[0][2].as_f64().unwrap() - 42.5).abs() < 1e-9);
+        db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+            .expect("create other");
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    let qr = db
+        .query("SELECT count, min_score, max_score FROM rollup('v')")
+        .expect("read after reopen");
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+    assert!((qr.rows[0][1].as_f64().unwrap() - 42.5).abs() < 1e-9);
+    assert!((qr.rows[0][2].as_f64().unwrap() - 42.5).abs() < 1e-9);
+    assert!(db.query("SELECT * FROM rollup('v')").is_ok());
+}
+
 fn make_plain_span(span_hex: &str, cost: f64) -> Span {
     let mut sp = make_lww_span(span_hex, cost, 1, false);
     sp.attributes.clear();
