@@ -28,7 +28,7 @@ pub(super) fn backfill(
         return Ok(count);
     }
     let mut snapshot = QueryScratch::new(ctx);
-    let (segments, memory, merkle) = {
+    let (segments, memory, merkle, write_order) = {
         let db = db
             .inner
             .read()
@@ -41,11 +41,21 @@ pub(super) fn backfill(
             db.columnar.segments.clone(),
             db.snapshot_all_memtable(),
             db.merkle.read_handle(),
+            db.columnar.write_order(),
         )
     };
     drop(cut);
+    type SourceOrder = (u8, u64, u64);
+    let seg_source_order = |seg: &ColumnarSegment| -> SourceOrder {
+        if write_order {
+            (0, seg.zonemap.max_lsn, seg.zonemap.segment_id)
+        } else {
+            (0, 0, seg.zonemap.segment_id)
+        }
+    };
+    const MEM_SOURCE_ORDER: SourceOrder = (1, 0, 0);
     let mut ranks = HashMap::new();
-    let mut index = |span: &Span, source: u64, pos: usize| -> Result<()> {
+    let mut index = |span: &Span, source: SourceOrder, pos: usize| -> Result<()> {
         ctx.check()?;
         if span.trace_id.is_zero() && span.span_id.is_zero() {
             return Ok(());
@@ -69,15 +79,16 @@ pub(super) fn backfill(
         Ok(())
     };
     for seg in &segments {
+        let source = seg_source_order(seg);
         seg.visit_query_rows(ctx, (None, None), None, |pos, sp| {
-            index(&sp, seg.zonemap.segment_id, pos)?;
+            index(&sp, source, pos)?;
             Ok(true)
         })?;
     }
     for (pos, sp) in memory.iter().enumerate() {
-        index(sp, u64::MAX, pos)?;
+        index(sp, MEM_SOURCE_ORDER, pos)?;
     }
-    let mut fold = |mut sp: Span, source: u64, pos: usize| -> Result<()> {
+    let mut fold = |mut sp: Span, source: SourceOrder, pos: usize| -> Result<()> {
         ctx.check()?;
         if !(sp.trace_id.is_zero() && sp.span_id.is_zero())
             && ranks
@@ -99,15 +110,16 @@ pub(super) fn backfill(
         Ok(())
     };
     for seg in &segments {
+        let source = seg_source_order(seg);
         seg.visit_query_rows(ctx, (None, None), None, |pos, sp| {
-            fold(sp, seg.zonemap.segment_id, pos)?;
+            fold(sp, source, pos)?;
             Ok(true)
         })?;
     }
     for (pos, sp) in memory.into_iter().enumerate() {
         let mut row = QueryScratch::new(ctx);
         row.reserve(span_memory_bytes(&sp))?;
-        fold((*sp).clone(), u64::MAX, pos)?;
+        fold((*sp).clone(), MEM_SOURCE_ORDER, pos)?;
     }
     Ok(count)
 }
