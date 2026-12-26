@@ -171,7 +171,7 @@ use crate::storage::relations::{
     StagedTableOverlay, TransactionState, TxDeleteEntry, TxDelta, TxInsertEntry, TxRowKey,
     TxUpdateEntry, UserTable, UserTableDeltaOp, UserTableWalRecord,
 };
-use crate::storage::scrubber::{scrub_directory_with_keyring_cancellable, ScrubReport};
+use crate::storage::scrubber::{scrub_directory_with_keyring_cancellable_until, ScrubReport};
 use crate::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
 use crate::storage::tiering::{
     restore_tape_archive_checked_with_keyring_and_merge, write_tape_archive_with_hashes, RetentionPolicy,
@@ -10691,6 +10691,26 @@ impl TrajectDb {
     /// while preventing concurrent `compact()` / `vacuum()` / `flush()` from unlinking active files
     /// mid-verification.
     pub fn check_spans_integrity(&self) -> Result<Vec<TableCheckPartReport>> {
+        self.check_spans_integrity_with_deadline(None, None)
+    }
+
+    pub(crate) fn check_spans_integrity_with_deadline(
+        &self,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<TableCheckPartReport>> {
+        let check_stop = || -> Result<()> {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(DbError::QueryCancelled("query cancelled".into()));
+            }
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Err(DbError::Timeout(
+                    "CHECK TABLE spans exceeded query deadline".into(),
+                ));
+            }
+            Ok(())
+        };
+        check_stop()?;
         let db = self
             .inner
             .read()
@@ -10722,6 +10742,7 @@ impl TrajectDb {
                 .collect();
             entries.sort();
             for p in entries {
+                check_stop()?;
                 let fname = p
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -10807,6 +10828,7 @@ impl TrajectDb {
         }
 
         // 2. Check secondary fulltext index (indexes/fulltext.tidx) if present
+        check_stop()?;
         let ft_path = storage_root.join("indexes").join("fulltext.tidx");
         if ft_path.is_file() {
             let bytes = fs::metadata(&ft_path).map(|m| m.len()).unwrap_or(0);
@@ -10848,6 +10870,7 @@ impl TrajectDb {
             }
             wal_paths.sort();
             for wp in wal_paths {
+                check_stop()?;
                 let fname = wp
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -10908,7 +10931,16 @@ impl TrajectDb {
                 })
                 .unwrap_or(0)
         };
-        match verify_span_chunk_refs_with_handle(&local_segs, &mem_spans, &merkle_handle, false, None) {
+        check_stop()?;
+        match verify_span_chunk_refs_with_handle(
+            &local_segs,
+            &mem_spans,
+            &merkle_handle,
+            false,
+            None,
+            cancel,
+            deadline,
+        ) {
             Ok((checked, missing_count, errors)) => {
                 if missing_count == 0 {
                     if checked > 0 {
@@ -10935,6 +10967,7 @@ impl TrajectDb {
                     });
                 }
             }
+            Err(e @ (DbError::Timeout(_) | DbError::QueryCancelled(_))) => return Err(e),
             Err(e) => {
                 reports.push(TableCheckPartReport {
                     part_name: "chunks/pack_*.pak".to_string(),
@@ -11047,6 +11080,8 @@ impl TrajectDb {
             &merkle_handle,
             true,
             Some(&self.readyz_row_groups_decoded),
+            None,
+            None,
         ) {
             Ok((_, 0, _)) => None,
             Ok((_, _, errors)) => Some(format!(
@@ -36777,21 +36812,44 @@ impl TrajectDb {
     }
 
     pub fn verify_integrity(&self) -> Result<ScrubReport> {
-        Ok(self.verify_integrity_cancellable(None)?.unwrap_or_default())
+        Ok(self
+            .verify_integrity_cancellable(None, None)?
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn verify_integrity_for_query(
+        &self,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<ScrubReport> {
+        match self.verify_integrity_cancellable(cancel, deadline)? {
+            Some(rep) => Ok(rep),
+            None => Err(DbError::QueryCancelled("query cancelled".into())),
+        }
     }
 
     fn verify_integrity_cancellable(
         &self,
         cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
     ) -> Result<Option<ScrubReport>> {
         let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
-        if is_cancelled() {
+        let deadline_exceeded = || deadline.is_some_and(|dl| Instant::now() >= dl);
+        let check_stop = || -> Result<bool> {
+            if deadline_exceeded() {
+                return Err(DbError::Timeout(
+                    "integrity verification exceeded query deadline".into(),
+                ));
+            }
+            Ok(is_cancelled())
+        };
+        if check_stop()? {
             return Ok(None);
         }
         // Flush takes the publication lock used by VACUUM. Finish it before
         // taking the generation guard, and never nest another flush under it.
         self.flush()?;
-        if is_cancelled() {
+        if check_stop()? {
             return Ok(None);
         }
         // Hold one local Merkle generation through the file scan and the
@@ -36825,9 +36883,19 @@ impl TrajectDb {
                 quarantined,
             )
         };
-        let (mut rep, cancelled) =
-            scrub_directory_with_keyring_cancellable(&data_dir, keyring.clone(), cancel);
-        if cancelled || is_cancelled() {
+        let (mut rep, stopped) = scrub_directory_with_keyring_cancellable_until(
+            &data_dir,
+            keyring.clone(),
+            cancel,
+            deadline,
+        );
+        if stopped {
+            if check_stop()? {
+                return Ok(None);
+            }
+            return Ok(None);
+        }
+        if check_stop()? {
             return Ok(None);
         }
         for (pack_id, detail) in merkle_quarantined {
@@ -36858,7 +36926,7 @@ impl TrajectDb {
                     rep.corruptions_found.push(format!("fulltext.tidx: {err}"));
                 }
             }
-            if is_cancelled() {
+            if check_stop()? {
                 return Ok(None);
             }
             let thnsw = data_dir.join("indexes").join("vectors.thnsw");
@@ -36873,12 +36941,15 @@ impl TrajectDb {
                     rep.corruptions_found.push(format!("vectors.thnsw: {err}"));
                 }
             }
-            if is_cancelled() {
+            if check_stop()? {
                 return Ok(None);
             }
             let idx_dir = data_dir.join("indexes");
             if let Ok(entries) = fs::read_dir(&idx_dir) {
                 for entry in entries.flatten() {
+                    if check_stop()? {
+                        return Ok(None);
+                    }
                     let fname = entry.file_name().to_string_lossy().to_string();
                     if parse_vector_partition_filename(&fname).is_some() {
                         let p = entry.path();
@@ -36895,7 +36966,7 @@ impl TrajectDb {
                     }
                 }
             }
-            if is_cancelled() {
+            if check_stop()? {
                 return Ok(None);
             }
             let idelta = ivf_delta_path(&data_dir);
@@ -36914,7 +36985,7 @@ impl TrajectDb {
         drop(generation);
         // In S3-primary mode, ALSO verify remote manifest & segment footer integrity (lock-free!)
         if let Some((store, prefix)) = remote_ctx {
-            if is_cancelled() {
+            if check_stop()? {
                 return Ok(None);
             }
             let catalog = crate::storage::compactor::ManifestCatalog::new(store.clone(), &prefix);
@@ -36923,7 +36994,7 @@ impl TrajectDb {
                     match manifest.all_segments(store.as_ref()) {
                         Ok(segs) => {
                             for entry in segs {
-                                if is_cancelled() {
+                                if check_stop()? {
                                     return Ok(None);
                                 }
                                 rep.segments_checked += 1;
@@ -36960,15 +37031,18 @@ impl TrajectDb {
         // In stateless-S3 mode, verify every active S3 segment (.tseg) and sidecar (.tidx)
         // listed in the stateless manifest (full-file CRC32C + AEAD verification).
         if let Some(s3_eng) = self.stateless_s3() {
-            let (checked, mut errs, s3_cancelled) =
-                s3_eng.scrub_active_segments(keyring.as_ref(), cancel);
-            if s3_cancelled || is_cancelled() {
+            let (checked, mut errs, s3_stopped) =
+                s3_eng.scrub_active_segments(keyring.as_ref(), cancel, deadline);
+            if s3_stopped {
+                if check_stop()? {
+                    return Ok(None);
+                }
                 return Ok(None);
             }
             rep.segments_checked += checked;
             rep.corruptions_found.append(&mut errs);
         }
-        if is_cancelled() {
+        if check_stop()? {
             return Ok(None);
         }
         if let Ok(db) = self.inner.read() {
@@ -37001,7 +37075,7 @@ impl TrajectDb {
                     elapsed += step;
                     if elapsed >= interval {
                         elapsed = std::time::Duration::ZERO;
-                        if let Ok(Some(rep)) = db.verify_integrity_cancellable(Some(&shutdown))
+                        if let Ok(Some(rep)) = db.verify_integrity_cancellable(Some(&shutdown), None)
                             && !rep.corruptions_found.is_empty()
                         {
                             eprintln!(
@@ -61076,7 +61150,21 @@ fn verify_span_chunk_refs_with_handle(
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
     fail_fast: bool,
     readyz_counter: Option<&AtomicU64>,
+    cancel: Option<&AtomicBool>,
+    deadline: Option<Instant>,
 ) -> Result<(u64, u64, Vec<String>)> {
+    let check_stop = || -> Result<()> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(DbError::QueryCancelled("query cancelled".into()));
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(DbError::Timeout(
+                "CHECK TABLE spans exceeded query deadline".into(),
+            ));
+        }
+        Ok(())
+    };
+    check_stop()?;
     let mut checked_chunks: HashSet<Hash256> = HashSet::new();
     let mut checked_heads: HashSet<Hash256> = HashSet::new();
     let mut checked_manifests: HashSet<Hash256> = HashSet::new();
@@ -61212,10 +61300,12 @@ fn verify_span_chunk_refs_with_handle(
     };
 
     for seg in segments {
+        check_stop()?;
         let mut keep_going = true;
         seg.for_each_row_group_filtered(
             |_| true,
             |batch| {
+                check_stop()?;
                 if let Some(counter) = readyz_counter {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
@@ -62397,7 +62487,15 @@ impl TrajectDb {
     /// Sign the node's compliance report. Without a measurement policy and
     /// challenge, this report cannot attest to the hardware.
     pub fn verify_compliance(&self) -> Result<ComplianceEvidenceBundle> {
-        self.build_compliance_report(None)
+        self.build_compliance_report(None, None, None)
+    }
+
+    pub(crate) fn verify_compliance_for_query(
+        &self,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<ComplianceEvidenceBundle> {
+        self.build_compliance_report(None, cancel, deadline)
     }
 
     /// Verify the attached quote using a platform-specific public key pinned
@@ -62409,13 +62507,23 @@ impl TrajectDb {
         policy: &TeeMeasurementPolicy,
         expected_nonce: &[u8],
     ) -> Result<ComplianceEvidenceBundle> {
-        self.build_compliance_report(Some((policy, expected_nonce)))
+        self.build_compliance_report(Some((policy, expected_nonce)), None, None)
     }
 
     fn build_compliance_report(
         &self,
         hardware: Option<(&TeeMeasurementPolicy, &[u8])>,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
     ) -> Result<ComplianceEvidenceBundle> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(DbError::QueryCancelled("query cancelled".into()));
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(DbError::Timeout(
+                "compliance verification exceeded query deadline".into(),
+            ));
+        }
         let post_report = run_power_on_crypto_self_tests()?;
         let pq_sk = self.ensure_attestation_pq_key()?;
 
@@ -62490,7 +62598,7 @@ impl TrajectDb {
 
         // Verify on-disk storage integrity (`.tseg`, `.pak`, `.tsst`, indexes) so tampered or
         // bit-rotted segments CANNOT pass `VERIFY COMPLIANCE`.
-        let integrity_report = self.verify_integrity()?;
+        let integrity_report = self.verify_integrity_for_query(cancel, deadline)?;
         if !integrity_report.corruptions_found.is_empty() {
             return Err(DbError::Corruption(format!(
                 "storage integrity verification failed ({} corruption(s), first: {}); refusing to attest compliance",
@@ -70287,7 +70395,7 @@ mod tests {
         db.flush()?;
 
         let bg = db
-            .verify_integrity_cancellable(Some(&AtomicBool::new(false)))?
+            .verify_integrity_cancellable(Some(&AtomicBool::new(false)), None)?
             .expect("uncancelled pass returns a report");
         let offline = db.verify_integrity()?;
         assert!(bg.segments_checked > 0, "{bg:?}");

@@ -1486,8 +1486,20 @@ const CATALOG_CHANGE_NOT_APPLIED_MSG: &str =
 const LEADER_CATALOG_NOT_CURRENT_MSG: &str = "leader catalog state is not current";
 /// Text of the refusal a leader returns when all per-server leader-local read slots are busy.
 const LEADER_LOCAL_READ_SATURATED_MSG: &str = "too many concurrent leader-local reads; retry";
+/// Upper bound on the JSON wrapper fields around `http_body_b64` in a propose reply.
+const PROPOSE_RECEIPT_ENVELOPE_BYTES: usize = 1024;
 /// Maximum concurrent leader-local read proposals per server (half of the 8 propose workers).
 const MAX_CONCURRENT_LEADER_LOCAL_READS: usize = 4;
+
+/// Returns `true` when `raw_len` bytes, once base64-encoded inside a propose receipt JSON
+/// envelope, fit within [`MAX_RPC_BODY_BYTES`].
+fn leader_local_body_fits_rpc_limit(raw_len: usize) -> bool {
+    raw_len
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(PROPOSE_RECEIPT_ENVELOPE_BYTES)
+        <= MAX_RPC_BODY_BYTES
+}
 /// Active leader-local read proposals currently executing on this server.
 static ACTIVE_LEADER_LOCAL_READS: AtomicUsize = AtomicUsize::new(0);
 
@@ -8080,13 +8092,17 @@ fn resolve_default_dict_name<'a>(name: &'a str, active_db: &str) -> Option<&'a s
     }
 }
 
-/// Returns `true` when `pre_check_ddl_authorization` should evaluate the statement under the
-/// shard's active apply level (`ANALYZE TABLE` and `LISTEN`, directly or under `EXPLAIN*`).
-/// Other admin checks such as `KILL QUERY`, `SHOW PROCESSES`, and `SHOW QUERIES` stay at the
-/// leader's normal authorization rules so level-1 shards never disable RLS-bound admin checks.
+/// Returns `true` when `sql`'s first whitespace-delimited keyword is `INSERT`, matching
+/// `sql_catalog_effect` so large `INSERT` payloads are never re-parsed during read detection.
+fn sql_starts_with_insert(sql: &str) -> bool {
+    sql.split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("insert"))
+}
+
 /// Parse the SQL text that `handle_request_with_principal` will execute for an HTTP SQL request
 /// (`POST /api/v1/query`, `GET /api/v1/query`, or ClickHouse `POST`/`GET /`), without entering
-/// an `ApplyLevelScope`.
+/// an `ApplyLevelScope`. Skips parsing statements whose first word is `INSERT`.
 fn extract_leader_local_sql_stmt(req: &HttpRequest) -> Option<crate::query::ast::Statement> {
     let method = req.method.to_ascii_uppercase();
     let norm_path = req.path.trim_end_matches('/');
@@ -8094,7 +8110,7 @@ fn extract_leader_local_sql_stmt(req: &HttpRequest) -> Option<crate::query::ast:
         let (_, prepared) = crate::server::routes::clickhouse_http_request_sql(req)?;
         let sql = prepared?;
         let trimmed = sql.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || sql_starts_with_insert(trimmed) {
             return None;
         }
         return crate::query::parser::parse_query_with_dialect(
@@ -8105,6 +8121,9 @@ fn extract_leader_local_sql_stmt(req: &HttpRequest) -> Option<crate::query::ast:
     }
     if method == "POST" && norm_path == "/api/v1/query" {
         let s = std::str::from_utf8(&req.body).ok()?;
+        if sql_starts_with_insert(s) {
+            return None;
+        }
         let mut sql = match json::parse(s) {
             Ok(v) => v
                 .get("query")
@@ -8114,7 +8133,7 @@ fn extract_leader_local_sql_stmt(req: &HttpRequest) -> Option<crate::query::ast:
                 .to_string(),
             Err(_) => s.trim().to_string(),
         };
-        if sql.is_empty() {
+        if sql.is_empty() || sql_starts_with_insert(&sql) {
             return None;
         }
         let clickhouse_dialect = req.headers.iter().any(|(k, v)| {
@@ -8143,7 +8162,7 @@ fn extract_leader_local_sql_stmt(req: &HttpRequest) -> Option<crate::query::ast:
         let raw = crate::server::routes::parse_query_param(&req.query, "query")
             .or_else(|| crate::server::routes::parse_query_param(&req.query, "sql"))?;
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || sql_starts_with_insert(trimmed) {
             return None;
         }
         let dialect = if req.headers.iter().any(|(k, v)| {
@@ -8159,6 +8178,10 @@ fn extract_leader_local_sql_stmt(req: &HttpRequest) -> Option<crate::query::ast:
     None
 }
 
+/// Returns `true` when `pre_check_ddl_authorization` should evaluate the statement under the
+/// shard's active apply level (`ANALYZE TABLE` and `LISTEN`, directly or under `EXPLAIN*`).
+/// Other admin checks such as `KILL QUERY`, `SHOW PROCESSES`, and `SHOW QUERIES` stay at the
+/// leader's normal authorization rules so level-1 shards never disable RLS-bound admin checks.
 fn stmt_uses_shard_level_for_ddl_auth(stmt: &crate::query::ast::Statement) -> bool {
     let mut cur = stmt;
     for _ in 0..=crate::query::executor::MAX_PREPARED_ANALYZE_UNWRAP_DEPTH {
@@ -15167,7 +15190,8 @@ impl ShardRaftGroup {
 
     /// Wait until this node is the current leader with current catalog reads (applied no-op,
     /// applied catalog changes, active catalog read lease) and valid fencing term, at most
-    /// until `deadline`. Called while the proposal still holds its `catalog_order` guard.
+    /// until `deadline`. Called after the proposal has released its `catalog_order` guards so
+    /// waiting on a slow follower never stalls SQL writes.
     fn wait_leader_catalog_reads_current(
         &self,
         expected_fencing_term: Option<u64>,
@@ -15398,9 +15422,23 @@ impl ShardRaftGroup {
                             Statement::ExplainAnalyze(inner) => cur = inner,
                             Statement::ExecutePrepared { name, .. } => {
                                 if self.db.get_prepared_statement(active_role, name)?.is_none() {
-                                    return Err(DbError::NotFound(format!(
-                                        "prepared statement '{name}' not found"
-                                    )));
+                                    let is_superuser = match active_role {
+                                        Some(rn) => self
+                                            .db
+                                            .inner
+                                            .read()
+                                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                                            .get_role_effective(rn)?
+                                            .is_some_and(|r| r.is_superuser),
+                                        None => false,
+                                    };
+                                    let found_fallback = is_superuser
+                                        && self.db.get_prepared_statement(None, name)?.is_some();
+                                    if !found_fallback {
+                                        return Err(DbError::NotFound(format!(
+                                            "prepared statement '{name}' not found"
+                                        )));
+                                    }
                                 }
                                 break;
                             }
@@ -16966,26 +17004,33 @@ impl ShardRaftGroup {
                 }
                 // Execute non-mutating SQL statements, RL mining endpoints, and safe HTTP
                 // methods (`GET`/`HEAD`/`OPTIONS`) directly on the current leader without
-                // appending a Raft log entry.
+                // appending a Raft log entry. Check method and path before parsing SQL.
                 let norm_method = auth_req.method.to_ascii_uppercase();
                 let norm_path = auth_req.path.trim_end_matches('/');
-                let parsed_local_stmt = extract_leader_local_sql_stmt(&auth_req);
-                let run_on_leader_without_log = matches!(
-                    norm_method.as_str(),
-                    "GET" | "HEAD" | "OPTIONS"
-                ) || (norm_method == "POST"
-                    && matches!(
-                        norm_path,
-                        "/api/v1/rl/mine/dpo" | "/api/v1/rl/mine/grpo"
-                    ))
+                let is_safe_method = matches!(norm_method.as_str(), "GET" | "HEAD" | "OPTIONS");
+                let is_rl_mine = norm_method == "POST"
+                    && matches!(norm_path, "/api/v1/rl/mine/dpo" | "/api/v1/rl/mine/grpo");
+                let is_sql_endpoint = (norm_method == "POST" || norm_method == "GET")
+                    && (norm_path == "/api/v1/query" || auth_req.path == "/");
+                let parsed_local_stmt = if is_sql_endpoint {
+                    extract_leader_local_sql_stmt(&auth_req)
+                } else {
+                    None
+                };
+                let run_on_leader_without_log = is_safe_method
+                    || is_rl_mine
                     || (norm_method == "POST"
-                        && (norm_path == "/api/v1/query" || auth_req.path == "/")
+                        && is_sql_endpoint
                         && parsed_local_stmt
                             .as_ref()
                             .is_some_and(crate::query::executor::stmt_never_writes));
                 if run_on_leader_without_log {
-                    // (a) Wait while the catalog guards are still held until this leader's
-                    // catalog reads are current and its fencing term is valid.
+                    // (a) Release both catalog guards before waiting so a slow follower does
+                    // not stall SQL writes while this read waits for current catalog reads.
+                    drop(_catalog_shared);
+                    drop(_catalog_exclusive);
+                    // (b) Wait until this leader's catalog reads are current and its fencing
+                    // term is valid, then remember the term.
                     let leader_term = match self.wait_leader_catalog_reads_current(
                         expected_fencing_term,
                         catalog_deadline,
@@ -16993,9 +17038,6 @@ impl ShardRaftGroup {
                         Ok(term) => term,
                         Err(nl) => return Ok(LocalProposeResult::NotLeader(nl)),
                     };
-                    // (b) Release both catalog guards before executing the read.
-                    drop(_catalog_shared);
-                    drop(_catalog_exclusive);
                     // (c) Bound concurrent leader-local reads to half the propose worker pool.
                     let Some(_local_read_slot) = LeaderLocalReadSlotGuard::try_acquire() else {
                         return Err(DbError::ResourceExhausted(format!(
@@ -17026,12 +17068,14 @@ impl ShardRaftGroup {
                             verified,
                         );
                         // (e) Drain any streamed response to completion, propagating chunk
-                        // errors and enforcing MAX_RPC_BODY_BYTES.
+                        // errors and enforcing MAX_RPC_BODY_BYTES after base64 + JSON envelope.
                         let body = if let Some(stream) = resp.stream.take() {
                             let mut buf = Vec::new();
                             for chunk in stream {
                                 let bytes = chunk?;
-                                if buf.len().saturating_add(bytes.len()) > MAX_RPC_BODY_BYTES {
+                                if !leader_local_body_fits_rpc_limit(
+                                    buf.len().saturating_add(bytes.len()),
+                                ) {
                                     return Err(DbError::PayloadTooLarge(format!(
                                         "leader-local response exceeded {MAX_RPC_BODY_BYTES} byte RPC limit"
                                     )));
@@ -17040,7 +17084,7 @@ impl ShardRaftGroup {
                             }
                             buf
                         } else {
-                            if resp.body.len() > MAX_RPC_BODY_BYTES {
+                            if !leader_local_body_fits_rpc_limit(resp.body.len()) {
                                 return Err(DbError::PayloadTooLarge(format!(
                                     "leader-local response exceeded {MAX_RPC_BODY_BYTES} byte RPC limit"
                                 )));
@@ -42845,6 +42889,20 @@ mod tests {
         drop(leader);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_local_body_size_limit_accounts_for_base64_and_json_envelope() {
+        let max_b64_bytes = MAX_RPC_BODY_BYTES - PROPOSE_RECEIPT_ENVELOPE_BYTES;
+        let max_raw_bytes = (max_b64_bytes / 4) * 3;
+        assert!(leader_local_body_fits_rpc_limit(0));
+        assert!(leader_local_body_fits_rpc_limit(max_raw_bytes));
+        assert!(!leader_local_body_fits_rpc_limit(max_raw_bytes + 1));
+        assert!(!leader_local_body_fits_rpc_limit(MAX_RPC_BODY_BYTES));
+        assert!(sql_starts_with_insert("INSERT INTO t VALUES (1)"));
+        assert!(sql_starts_with_insert("  insert\tinto t values (1)"));
+        assert!(!sql_starts_with_insert("EXPLAIN INSERT INTO t VALUES (1)"));
+        assert!(!sql_starts_with_insert("SELECT 1"));
     }
 
     /// A refusal for a command a replica does not support, a 503 without a class (as an earlier

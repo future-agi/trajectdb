@@ -45,7 +45,7 @@ fn seed(db: &TrajectDb) {
 /// The pass the background scrubber runs when its interval elapses and shutdown is not set.
 fn background_pass(db: &TrajectDb) -> ScrubReport {
     let shutdown = AtomicBool::new(false);
-    db.verify_integrity_cancellable(Some(&shutdown))
+    db.verify_integrity_cancellable(Some(&shutdown), None)
         .unwrap()
         .expect("a pass with no shutdown signal must complete")
 }

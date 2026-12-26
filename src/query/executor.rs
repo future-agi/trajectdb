@@ -17314,7 +17314,7 @@ fn execute_statement_inner_body(
                             "CHECK TABLE spans requires admin privileges".into(),
                         ));
                     }
-                    db.check_spans_integrity()?
+                    db.check_spans_integrity_with_deadline(Some(&qctx.cancel), qctx.deadline)?
                 } else {
                     return Err(DbError::NotFound(format!("table '{table}' not found")));
                 };
@@ -17766,7 +17766,7 @@ fn execute_statement_inner_body(
             })
         }
         Statement::VerifyIntegrity => {
-            let rep = db.verify_integrity()?;
+            let rep = db.verify_integrity_for_query(Some(&qctx.cancel), qctx.deadline)?;
             Ok(QueryResult {
                 columns: vec![
                     "healthy".into(),
@@ -18969,7 +18969,7 @@ fn execute_statement_inner_body(
         | Statement::DropGeoResidencyPolicy { .. }
         | Statement::ShowGeoResidencyPolicies
         | Statement::ShowReplicationStatus) => {
-            execute_v111_admin_statement(db, stmt, active_role, start)
+            execute_v111_admin_statement(db, stmt, active_role, qctx, start)
         }
         Statement::PromoteDataset {
             dataset_name,
@@ -131024,6 +131024,7 @@ fn execute_v111_admin_statement(
     db: &TrajectDb,
     stmt: Statement,
     active_role: Option<&str>,
+    qctx: &QueryExecutionContext,
     start: Instant,
 ) -> Result<QueryResult> {
     match stmt {
@@ -131070,7 +131071,7 @@ fn execute_v111_admin_statement(
             })
         }
         Statement::VerifyCompliance => {
-            let bundle = db.verify_compliance()?;
+            let bundle = db.verify_compliance_for_query(Some(&qctx.cancel), qctx.deadline)?;
             let bundle_json = bundle.to_json();
             let extra = bundle.to_json_value();
             Ok(QueryResult {
@@ -153245,6 +153246,28 @@ mod tests {
                 "requires_intent `{sql}`"
             );
         }
+    }
+
+    #[test]
+    fn integrity_compliance_and_check_spans_respect_query_deadline() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_integrity_deadline_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        let mut expired = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
+        expired.deadline = Some(Instant::now() - Duration::from_millis(1));
+        for sql in ["VERIFY INTEGRITY", "VERIFY COMPLIANCE", "CHECK TABLE spans"] {
+            let stmt = crate::query::parser::parse_query(sql).unwrap();
+            let err = execute_statement_with_ctx(&db, stmt, None, "deadline_test", &expired)
+                .expect_err(&format!("{sql} must fail with Timeout on expired deadline"));
+            assert!(
+                matches!(err, DbError::Timeout(_)),
+                "{sql}: expected DbError::Timeout, got {err:?}"
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 #[cfg(test)]

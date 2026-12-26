@@ -135165,11 +135165,13 @@ pub(crate) fn scrub_custom_tables_dir(
         corruptions_found,
         &mut ignored_shredded,
         cancel,
+        None,
     )
 }
 
 /// Scrub every custom table under `data_dir/custom_tables/`, recognizing columns whose named
 /// encryption key is recorded as retired in the authenticated erasure ledger.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scrub_custom_tables_dir_with_shredded(
     data_dir: &Path,
     key_ring: Option<&KeyRing>,
@@ -135178,7 +135180,15 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
     corruptions_found: &mut Vec<String>,
     shredded_columns: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
+    deadline: Option<std::time::Instant>,
 ) -> bool {
+    let is_stopped = || {
+        cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire))
+            || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+    };
+    if is_stopped() {
+        return true;
+    }
     let custom_root = data_dir.join("custom_tables");
     let entries = match fs::read_dir(&custom_root) {
         Ok(rd) => rd,
@@ -135227,7 +135237,7 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
     root_items.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (fname, path) in root_items {
-        if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+        if is_stopped() {
             return true;
         }
         if fname.contains(".corrupt.") {
@@ -135320,7 +135330,7 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
 
         let schema_opt = schemas_by_table.get(&table_name);
         for (seg_id, seg_path) in ctsegs {
-            if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+            if is_stopped() {
                 return true;
             }
             *segments_checked += 1;

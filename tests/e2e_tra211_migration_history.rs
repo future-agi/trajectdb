@@ -751,6 +751,36 @@ fn http_get_with_headers(
     Some((status, body.to_string()))
 }
 
+/// Plain HTTP/1.1 POST with custom headers returning `(status, body)`.
+fn http_post_with_headers(
+    addr: &str,
+    path: &str,
+    content_type: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect(addr).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .ok()?;
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\n"
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let (head, resp_body) = raw.split_once("\r\n\r\n")?;
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, resp_body.to_string()))
+}
+
 /// Direct `POST /raft/group/0/propose` of `apply_local_http_write`.
 fn propose_direct_http(
     leader_raft_addr: &str,
@@ -2319,5 +2349,163 @@ fn fresh_multiraft_servers_answer_readonly_attestation_key_200() {
             "server {idx} fresh ?readonly=1 attestation-key expected 200: {body_q}"
         );
     }
+    assert_no_replica_apply_errors(&raft, 0);
+}
+
+#[test]
+fn superuser_admin_key_prepare_execute_ch_http_and_query_with_and_without_database_header() {
+    let (mut c, raft, leader) = spawn_three_node_multiraft_cluster("su_admin_exec");
+    let map = format!(
+        "0=1@{}|{}+2@{}|{}+3@{}|{}",
+        c.endpoints[0], raft[0], c.endpoints[1], raft[1], c.endpoints[2], raft[2]
+    );
+    let reads = format!("0={}|{}|{}", c.endpoints[0], c.endpoints[1], c.endpoints[2]);
+    c.start_coordinator(&["--multi-raft-shards", &map, "--shards", &reads]);
+    let coord_addr = c.coord.strip_prefix("http://").unwrap().to_string();
+
+    let admin_key = "pr325-admin-superuser-key";
+    let (st, body) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        &format!(r#"{{"query":"CREATE ROLE admin SUPERUSER WRITE API_KEY '{admin_key}'"}}"#),
+    )
+    .expect("CREATE ROLE admin");
+    assert_eq!(st, 200, "CREATE ROLE admin failed: {body}");
+
+    let (st, body) = http_post_with_headers(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"CREATE DATABASE analytics"}"#,
+        &[("Authorization", &format!("Bearer {admin_key}"))],
+    )
+    .expect("CREATE DATABASE analytics");
+    assert_eq!(st, 200, "CREATE DATABASE analytics failed: {body}");
+
+    let auth_header = format!("Bearer {admin_key}");
+    let auth_only = [("Authorization", auth_header.as_str())];
+    let auth_with_db_analytics = [
+        ("Authorization", auth_header.as_str()),
+        ("X-ClickHouse-Database", "analytics"),
+    ];
+    let auth_with_db_default = [
+        ("Authorization", auth_header.as_str()),
+        ("X-ClickHouse-Database", "default"),
+    ];
+
+    // 1. ClickHouse HTTP POST /: PREPARE and EXECUTE with admin superuser API key -> 200 each.
+    let (st, body) = http_post_with_headers(
+        &coord_addr,
+        "/",
+        "text/plain",
+        "PREPARE p_ch AS SELECT 1",
+        &auth_only,
+    )
+    .expect("POST / PREPARE p_ch");
+    assert_eq!(st, 200, "POST / PREPARE p_ch: {body}");
+    let (st, body) = http_post_with_headers(
+        &coord_addr,
+        "/",
+        "text/plain",
+        "EXECUTE p_ch",
+        &auth_only,
+    )
+    .expect("POST / EXECUTE p_ch");
+    assert_eq!(st, 200, "POST / EXECUTE p_ch: {body}");
+
+    // 2. POST /api/v1/query WITH X-ClickHouse-Database (both non-default and default) -> 200 each.
+    for (db_label, hdrs, name) in [
+        ("analytics", &auth_with_db_analytics[..], "p_db_analytics"),
+        ("default", &auth_with_db_default[..], "p_db_default"),
+    ] {
+        let (st, body) = http_post_with_headers(
+            &coord_addr,
+            "/api/v1/query",
+            "application/json",
+            &format!(r#"{{"query":"PREPARE {name} AS SELECT 1"}}"#),
+            hdrs,
+        )
+        .unwrap_or_else(|| panic!("POST /api/v1/query ({db_label}) PREPARE {name} failed"));
+        assert_eq!(st, 200, "POST /api/v1/query ({db_label}) PREPARE {name}: {body}");
+        let (st, body) = http_post_with_headers(
+            &coord_addr,
+            "/api/v1/query",
+            "application/json",
+            &format!(r#"{{"query":"EXECUTE {name}"}}"#),
+            hdrs,
+        )
+        .unwrap_or_else(|| panic!("POST /api/v1/query ({db_label}) EXECUTE {name} failed"));
+        assert_eq!(st, 200, "POST /api/v1/query ({db_label}) EXECUTE {name}: {body}");
+    }
+
+    // 3. POST /api/v1/query WITHOUT X-ClickHouse-Database -> 200 each.
+    let (st, body) = http_post_with_headers(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"PREPARE p_plain AS SELECT 1"}"#,
+        &auth_only,
+    )
+    .expect("POST /api/v1/query PREPARE p_plain");
+    assert_eq!(st, 200, "POST /api/v1/query PREPARE p_plain: {body}");
+    let (st, body) = http_post_with_headers(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"EXECUTE p_plain"}"#,
+        &auth_only,
+    )
+    .expect("POST /api/v1/query EXECUTE p_plain");
+    assert_eq!(st, 200, "POST /api/v1/query EXECUTE p_plain: {body}");
+
+    // 4. `EXECUTE nosuch` on all three ways: refused with not found and nothing appended to log.
+    let commit_before = raft_group_status(&leader, 0)
+        .get("commit_index")
+        .and_then(JsonValue::as_u64)
+        .unwrap();
+    let (st, body) = http_post_with_headers(
+        &coord_addr,
+        "/",
+        "text/plain",
+        "EXECUTE nosuch",
+        &auth_only,
+    )
+    .expect("POST / EXECUTE nosuch");
+    assert_eq!(st, 404, "POST / EXECUTE nosuch expected 404: {body}");
+    assert!(
+        body.contains("prepared statement 'nosuch' not found"),
+        "POST / EXECUTE nosuch body: {body}"
+    );
+
+    for (label, hdrs) in [
+        ("with X-ClickHouse-Database", &auth_with_db_analytics[..]),
+        ("without X-ClickHouse-Database", &auth_only[..]),
+    ] {
+        let (st, body) = http_post_with_headers(
+            &coord_addr,
+            "/api/v1/query",
+            "application/json",
+            r#"{"query":"EXECUTE nosuch"}"#,
+            hdrs,
+        )
+        .unwrap_or_else(|| panic!("POST /api/v1/query ({label}) EXECUTE nosuch failed"));
+        assert_eq!(
+            st, 404,
+            "POST /api/v1/query ({label}) EXECUTE nosuch expected 404: {body}"
+        );
+        assert!(
+            body.contains("prepared statement 'nosuch' not found"),
+            "POST /api/v1/query ({label}) EXECUTE nosuch body: {body}"
+        );
+    }
+
+    assert_eq!(
+        raft_group_status(&leader, 0)
+            .get("commit_index")
+            .and_then(JsonValue::as_u64),
+        Some(commit_before),
+        "EXECUTE nosuch must not append to the Raft log"
+    );
     assert_no_replica_apply_errors(&raft, 0);
 }
