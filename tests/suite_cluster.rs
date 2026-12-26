@@ -58,6 +58,8 @@ mod e2e_multiraft_analyze_table_rls;
 mod e2e_multiraft_apply_hydration_and_cold_halt;
 #[path = "e2e_multiraft_shard_snapshot_keyed_scope.rs"]
 mod e2e_multiraft_shard_snapshot_keyed_scope;
+#[path = "e2e_multiraft_statement_rights.rs"]
+mod e2e_multiraft_statement_rights;
 #[path = "e2e_pg_mirror_metadata_column_collision.rs"]
 mod e2e_pg_mirror_metadata_column_collision;
 #[path = "e2e_pg_mirror_pub_filters_and_ddl_recovery.rs"]
