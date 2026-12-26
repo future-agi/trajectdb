@@ -1246,12 +1246,9 @@ fn promote_large_dataset_sorted_chunk_and_memory_halving() -> Result<()> {
     assert_eq!(small_gate_calls, 0);
     assert!(matches!(out_small, DatasetOwnershipOutcome::Clean { has_own: true }));
 
-    // 3. Tight memory budget where a 64-trace chunk exceeds max_query_memory_bytes forces step
-    //    halving and still succeeds cleanly.
-    //    First flush so spans are read via LWW/memtable/segment accounting with predictable memory.
-    // Ingest an updated LWW span version so `Snapshot::winners` is active and reserves per-span
-    // scratch memory, forcing a 64-trace step to halve and succeed while a tiny budget that
-    // cannot fit even 1 trace refuses cleanly.
+    // 3. Tight memory budget under LWW resolution: ingest an updated `_version` span so
+    //    `Snapshot::winners` is active and reserves per-span scratch memory, forcing a 64-trace
+    //    step to halve and succeed while a tiny budget that cannot fit even 1 trace refuses cleanly.
     let mut sp0_v2 = Span {
         trace_id: items[0].source_trace_id.unwrap(),
         span_id: SpanId::new_random(),
@@ -1284,6 +1281,56 @@ fn promote_large_dataset_sorted_chunk_and_memory_halving() -> Result<()> {
         check_dataset_items_ownership_with_gate(&db, &items[..1], &policies, &qctx_tiny, || Ok(()))
             .expect_err("single trace exceeding memory budget must be refused");
     assert!(matches!(err, DbError::ResourceExhausted(_)), "got {err:?}");
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn promoted_snapshot_reply_falls_back_to_summary_on_budget_error() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_promote_reply_fallback_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(crate::DbConfig::new(&dir))?;
+    let tid = TraceId([0xe1; 16]);
+    let mut sp = Span {
+        trace_id: tid,
+        span_id: SpanId([1; 8]),
+        name: "own_span".into(),
+        ..Span::default()
+    };
+    sp.attributes
+        .insert("project_id".into(), JsonValue::String("proj_b".into()));
+    db.ingest_spans(vec![sp])?;
+    db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+    db.query_as_role("CREATE ROLE tenant_b WRITE API_KEY 'tb_key'", Some("owner_su"))?;
+    db.query_as_role(
+        "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        Some("owner_su"),
+    )?;
+    let policies = role_promote_scope(&db, Some("tenant_b"))?
+        .expect("tenant_b has span policy")
+        .policies;
+    let snap = db.promote_dataset_with_ids("summary_ds", [(tid, None)], "desc")?;
+    assert_eq!(snap.items.len(), 1);
+
+    // Expired deadline causes dataset_item_states to fail; reply must be to_summary_json()
+    // with the real item_count (1) and no `items` array (never `items: [], item_count: 0`).
+    let expired_qctx = QueryExecutionContext {
+        deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+        ..QueryExecutionContext::default()
+    };
+    let reply = promoted_snapshot_reply_json(&db, snap, &policies, &expired_qctx);
+    assert_eq!(reply.get("name").and_then(|v| v.as_str()), Some("summary_ds"));
+    assert_eq!(reply.get("version").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(reply.get("item_count").and_then(|v| v.as_i64()), Some(1));
+    assert!(
+        reply.get("items").is_none(),
+        "fallback summary reply must omit items instead of returning empty items: {reply:?}"
+    );
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);

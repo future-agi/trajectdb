@@ -7220,29 +7220,68 @@ pub(crate) fn promote_dataset_checked_single_server(
     ))
 }
 
-pub(crate) fn trim_promoted_snapshot_for_reply(
+/// Check explicit `trace_ids` submitted to `POST /api/v1/datasets/promote` against `policies`
+/// using `linked_rls::dataset_item_states`. Refuses with `PermissionDenied` if any trace has
+/// spans outside the caller's policies (`Foreign`); `Visible` and `Unknown` (no spans yet) pass.
+pub(crate) fn check_explicit_promote_trace_ids(
     db: &TrajectDb,
-    snap: &mut crate::model::eval::DatasetSnapshot,
+    tids: &[TraceId],
     policies: &[RlsPolicy],
     qctx: &QueryExecutionContext,
-) {
+) -> Result<()> {
+    if policies.is_empty() || tids.is_empty() {
+        return Ok(());
+    }
+    let probe_items: Vec<crate::model::eval::DatasetItem> = tids
+        .iter()
+        .map(|&tid| crate::model::eval::DatasetItem {
+            item_id: String::new(),
+            input: None,
+            expected: None,
+            source_trace_id: Some(tid),
+            source_span_id: None,
+            metadata: BTreeMap::new(),
+            tags: Vec::new(),
+        })
+        .collect();
+    let states = linked_rls::dataset_item_states(db, &probe_items, policies, qctx)?;
+    if states
+        .into_iter()
+        .any(|st| st == linked_rls::DatasetItemState::Foreign)
+    {
+        return Err(DbError::PermissionDenied(
+            "permission denied: one or more explicit trace_ids are outside caller row policies"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Format a direct single-server promoted dataset reply for `policies`. Retains only `Visible`
+/// items when item state lookup succeeds; if the lookup hits a memory or time limit, falls back
+/// to `to_summary_json()` with the real `item_count` and no `items` (matching apply level 3).
+pub(crate) fn promoted_snapshot_reply_json(
+    db: &TrajectDb,
+    mut snap: crate::model::eval::DatasetSnapshot,
+    policies: &[RlsPolicy],
+    qctx: &QueryExecutionContext,
+) -> JsonValue {
     if policies.is_empty()
         || snap.items.is_empty()
         || !crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY,
         )
     {
-        return;
+        return snap.to_json();
     }
     match linked_rls::dataset_item_states(db, &snap.items, policies, qctx) {
         Ok(states) => {
             let mut it = states.into_iter();
             snap.items
                 .retain(|_| it.next() == Some(linked_rls::DatasetItemState::Visible));
+            snap.to_json()
         }
-        Err(_) => {
-            snap.items.clear();
-        }
+        Err(_) => snap.to_summary_json(),
     }
 }
 
@@ -19285,7 +19324,7 @@ fn execute_statement_inner_body(
                 .map(TraceId::parse_lossless)
                 .collect();
             let replicated = in_replicated_apply_context();
-            let (mut snap, policies) = if !replicated {
+            let (snap, policies) = if !replicated {
                 promote_dataset_checked_single_server(
                     db,
                     &dataset_name,
@@ -19315,8 +19354,7 @@ fn execute_statement_inner_body(
                     snap.to_json()
                 }
             } else {
-                trim_promoted_snapshot_for_reply(db, &mut snap, &policies, qctx);
-                snap.to_json()
+                promoted_snapshot_reply_json(db, snap.clone(), &policies, qctx)
             };
             Ok(QueryResult {
                 columns: vec!["dataset".into(), "version".into(), "items".into()],

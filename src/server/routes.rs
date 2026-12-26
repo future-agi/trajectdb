@@ -15971,6 +15971,8 @@ fn handle_promote_dataset(
         }
     }
 
+    let explicit_tid_count = tids.len();
+
     if let Some(sel) = selector_sql {
         let upper = sel.to_ascii_uppercase();
         let sql = if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
@@ -16026,14 +16028,34 @@ fn handle_promote_dataset(
     let role = (!principal.is_superuser)
         .then_some(principal.resolved_role.as_deref())
         .flatten();
-    let (mut snap, policies) = match crate::query::executor::promote_dataset_checked_single_server(
+    if explicit_tid_count > 0 {
+        let explicit_tids: Vec<TraceId> = tids[..explicit_tid_count]
+            .iter()
+            .map(|(tid, _)| *tid)
+            .collect();
+        match crate::query::executor::role_promote_scope(db, role) {
+            Ok(Some(scope)) => {
+                if let Err(e) = crate::query::executor::check_explicit_promote_trace_ids(
+                    db,
+                    &explicit_tids,
+                    &scope.policies,
+                    &qctx,
+                ) {
+                    return db_err_to_http_resp(e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return db_err_to_http_resp(e),
+        }
+    }
+    let (snap, policies) = match crate::query::executor::promote_dataset_checked_single_server(
         db, name, &tids, desc, role, &qctx,
     ) {
         Ok(res) => res,
         Err(e) => return db_err_to_http_resp(e),
     };
-    crate::query::executor::trim_promoted_snapshot_for_reply(db, &mut snap, &policies, &qctx);
-    HttpResponse::json(201, snap.to_json().to_canonical_string())
+    let body = crate::query::executor::promoted_snapshot_reply_json(db, snap, &policies, &qctx);
+    HttpResponse::json(201, body.to_canonical_string())
 }
 
 fn handle_put_experiment(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
