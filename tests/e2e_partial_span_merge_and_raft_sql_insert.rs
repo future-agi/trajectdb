@@ -2170,3 +2170,478 @@ fn follower_keeps_mark_after_row_delete() {
         );
     }
 }
+
+#[test]
+fn late_delete_mark_survives_flushed_clear_and_erasure() {
+    for (label, erase_sql) in [
+        (
+            "purge_trace",
+            "PURGE TRACE 'b934567890abcdef1234567890abcdef'",
+        ),
+        ("delete_user", "DELETE USER 'bob'"),
+    ] {
+        let tid = "b934567890abcdef1234567890abcdef";
+        let sid = "b911222233334444";
+        let q = format!("SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'");
+
+        let make_full_v6 = || {
+            let mut full_v6 = Span {
+                trace_id: TraceId::parse_flexible(tid).unwrap(),
+                span_id: SpanId::parse_flexible(sid).unwrap(),
+                name: "full_v6".into(),
+                user_id: "bob".into(),
+                start_ns: 1_700_000_006_000_000_000,
+                end_ns: 1_700_000_007_000_000_000,
+                ..Span::default()
+            };
+            full_v6
+                .attributes
+                .insert("_version".into(), JsonValue::Int(6));
+            assert!(!full_v6.has_incomplete_partial_mask());
+            full_v6
+        };
+
+        // Non-crashed control: late delete 5 re-establishes mark 5 after full row 6 cleared it.
+        {
+            let live_dir = TempDirGuard::new(&format!("late_del_flushed_live_{label}"));
+            let db = TrajectDb::open(test_db_cfg(live_dir.path())).unwrap();
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"bob","is_deleted":true,"_version":5}}"#
+            ));
+            db.ingest_spans(vec![del5]).unwrap();
+            db.flush().unwrap();
+
+            db.ingest_spans(vec![make_full_v6()]).unwrap();
+            let late_del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"user_id":"alice","_version":5}}"#
+            ));
+            db.ingest_spans(vec![late_del5]).unwrap();
+            db.query(erase_sql).unwrap();
+
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_late","_version":3}}"#
+            ));
+            db.ingest_spans(vec![v3]).unwrap();
+            assert!(
+                db.query(&q).unwrap().rows.is_empty(),
+                "{label}: live store must hide version 3 after re-applied delete 5"
+            );
+        }
+
+        // Crash + reopen: must match the non-crashed store (no row).
+        let dir = TempDirGuard::new(&format!("late_del_flushed_crash_{label}"));
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"bob","is_deleted":true,"_version":5}}"#
+            ));
+            db.ingest_spans(vec![del5]).unwrap();
+            db.flush().unwrap();
+
+            db.ingest_spans(vec![make_full_v6()]).unwrap();
+            let late_del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"user_id":"alice","_version":5}}"#
+            ));
+            db.ingest_spans(vec![late_del5]).unwrap();
+            db.query(erase_sql).unwrap();
+            // Drop WITHOUT calling flush().
+        }
+
+        {
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_late","_version":3}}"#
+            ));
+            reopened.ingest_spans(vec![v3]).unwrap();
+            assert!(
+                reopened.query(&q).unwrap().rows.is_empty(),
+                "{label}: reopened store must keep late delete 5 mark after erased full row 6"
+            );
+            reopened.flush().unwrap();
+        }
+
+        {
+            let post_flush = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            assert!(
+                post_flush.query(&q).unwrap().rows.is_empty(),
+                "{label}: post-flush reopened store must keep version 3 hidden"
+            );
+        }
+    }
+}
+
+#[test]
+fn late_delete_mark_survives_unflushed_user_purge() {
+    let tid = "ba34567890abcdef1234567890abcdef";
+    let sid = "ba11222233334444";
+    let q = format!("SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'");
+
+    let make_full_v6_bob = || {
+        let mut full_v6 = Span {
+            trace_id: TraceId::parse_flexible(tid).unwrap(),
+            span_id: SpanId::parse_flexible(sid).unwrap(),
+            name: "full_v6_bob".into(),
+            user_id: "bob".into(),
+            start_ns: 1_700_000_006_000_000_000,
+            end_ns: 1_700_000_007_000_000_000,
+            ..Span::default()
+        };
+        full_v6
+            .attributes
+            .insert("_version".into(), JsonValue::Int(6));
+        assert!(!full_v6.has_incomplete_partial_mask());
+        full_v6
+    };
+
+    // Non-crashed control.
+    {
+        let live_dir = TempDirGuard::new("late_del_unflushed_live");
+        let db = TrajectDb::open(test_db_cfg(live_dir.path())).unwrap();
+        db.ingest_spans(vec![make_full_v6_bob()]).unwrap();
+        let del5_alice = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"user_id":"alice","_version":5}}"#
+        ));
+        db.ingest_spans(vec![del5_alice]).unwrap();
+        db.query("DELETE USER 'bob'").unwrap();
+
+        let v3 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_late","_version":3}}"#
+        ));
+        db.ingest_spans(vec![v3]).unwrap();
+        assert!(
+            db.query(&q).unwrap().rows.is_empty(),
+            "live store must hide version 3 behind unflushed late delete 5"
+        );
+    }
+
+    // Crash + reopen with nothing flushed.
+    let dir = TempDirGuard::new("late_del_unflushed_crash");
+    {
+        let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        db.ingest_spans(vec![make_full_v6_bob()]).unwrap();
+        let del5_alice = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"user_id":"alice","_version":5}}"#
+        ));
+        db.ingest_spans(vec![del5_alice]).unwrap();
+        db.query("DELETE USER 'bob'").unwrap();
+        // Drop WITHOUT calling flush().
+    }
+
+    {
+        let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        let v3 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_late","_version":3}}"#
+        ));
+        reopened.ingest_spans(vec![v3]).unwrap();
+        assert!(
+            reopened.query(&q).unwrap().rows.is_empty(),
+            "reopened store must keep unflushed late delete 5 mark after DELETE USER"
+        );
+        reopened.flush().unwrap();
+    }
+
+    {
+        let post_flush = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        assert!(
+            post_flush.query(&q).unwrap().rows.is_empty(),
+            "post-flush reopened store must keep version 3 hidden"
+        );
+    }
+}
+
+#[test]
+fn erased_full_row_behind_higher_partial_clears_mark() {
+    // 1. Delete 5, FLUSH, full row 6, JSON partial row 7, PURGE TRACE, crash, version 3 -> 1 row.
+    for use_lww in [false, true] {
+        let mode = if use_lww { "lww" } else { "plain" };
+        let dir = TempDirGuard::new(&format!("full_v6_partial_v7_purge_{mode}"));
+        let tid = "bb34567890abcdef1234567890abcdef";
+        let sid = "bb11222233334444";
+        let q = format!("SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'");
+
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+            ));
+            if use_lww {
+                db.ingest_spans_lww(vec![del5]).unwrap();
+            } else {
+                db.ingest_spans(vec![del5]).unwrap();
+            }
+            db.flush().unwrap();
+
+            let mut full_v6 = Span {
+                trace_id: TraceId::parse_flexible(tid).unwrap(),
+                span_id: SpanId::parse_flexible(sid).unwrap(),
+                name: "full_v6".into(),
+                start_ns: 1_700_000_006_000_000_000,
+                end_ns: 1_700_000_007_000_000_000,
+                ..Span::default()
+            };
+            full_v6
+                .attributes
+                .insert("_version".into(), JsonValue::Int(6));
+            assert!(!full_v6.has_incomplete_partial_mask());
+
+            let json_v7 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"partial_v7","_version":7}}"#
+            ));
+            assert!(json_v7.has_incomplete_partial_mask());
+
+            if use_lww {
+                db.ingest_spans_lww(vec![full_v6]).unwrap();
+                db.ingest_spans_lww(vec![json_v7]).unwrap();
+            } else {
+                db.ingest_spans(vec![full_v6]).unwrap();
+                db.ingest_spans(vec![json_v7]).unwrap();
+            }
+            db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            // Drop WITHOUT calling flush().
+        }
+
+        {
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_visible","_version":3}}"#
+            ));
+            if use_lww {
+                reopened.ingest_spans_lww(vec![v3]).unwrap();
+            } else {
+                reopened.ingest_spans(vec![v3]).unwrap();
+            }
+            let rows = reopened.query(&q).unwrap().rows;
+            assert_eq!(
+                rows.len(),
+                1,
+                "{mode}: full row 6 followed by partial row 7 must clear flushed delete 5 mark"
+            );
+            assert_eq!(rows[0][0].as_str(), Some("v3_visible"));
+        }
+    }
+
+    // 2. Delete 5 (alice), FLUSH, full row 6 (alice), JSON partial row 7 (bob), DELETE USER bob,
+    //    DELETE USER alice, crash, version 3 -> 1 row (dropped older part during promotion).
+    {
+        let dir = TempDirGuard::new("full_v6_partial_v7_user_purge_drop");
+        let tid = "bc34567890abcdef1234567890abcdef";
+        let sid = "bc11222233334444";
+        let q = format!("SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'");
+
+        {
+            let live_dir = TempDirGuard::new("full_v6_partial_v7_user_purge_drop_live");
+            let db = TrajectDb::open(test_db_cfg(live_dir.path())).unwrap();
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"alice","is_deleted":true,"_version":5}}"#
+            ));
+            db.ingest_spans(vec![del5]).unwrap();
+            db.flush().unwrap();
+            let mut full_v6 = Span {
+                trace_id: TraceId::parse_flexible(tid).unwrap(),
+                span_id: SpanId::parse_flexible(sid).unwrap(),
+                name: "full_v6_alice".into(),
+                user_id: "alice".into(),
+                start_ns: 1_700_000_006_000_000_000,
+                end_ns: 1_700_000_007_000_000_000,
+                ..Span::default()
+            };
+            full_v6
+                .attributes
+                .insert("_version".into(), JsonValue::Int(6));
+            let json_v7 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"bob","output":"partial_v7","_version":7}}"#
+            ));
+            db.ingest_spans(vec![full_v6]).unwrap();
+            db.ingest_spans(vec![json_v7]).unwrap();
+            db.query("DELETE USER 'bob'").unwrap();
+            db.query("DELETE USER 'alice'").unwrap();
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_live","_version":3}}"#
+            ));
+            db.ingest_spans(vec![v3]).unwrap();
+            assert_eq!(
+                db.query(&q).unwrap().rows.len(),
+                1,
+                "live store: full row 6 clears flushed delete 5 before user purges"
+            );
+        }
+
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"alice","is_deleted":true,"_version":5}}"#
+            ));
+            db.ingest_spans(vec![del5]).unwrap();
+            db.flush().unwrap();
+
+            let mut full_v6 = Span {
+                trace_id: TraceId::parse_flexible(tid).unwrap(),
+                span_id: SpanId::parse_flexible(sid).unwrap(),
+                name: "full_v6_alice".into(),
+                user_id: "alice".into(),
+                start_ns: 1_700_000_006_000_000_000,
+                end_ns: 1_700_000_007_000_000_000,
+                ..Span::default()
+            };
+            full_v6
+                .attributes
+                .insert("_version".into(), JsonValue::Int(6));
+            assert!(!full_v6.has_incomplete_partial_mask());
+
+            let json_v7 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"bob","output":"partial_v7","_version":7}}"#
+            ));
+            assert!(json_v7.has_incomplete_partial_mask());
+
+            db.ingest_spans(vec![full_v6]).unwrap();
+            db.ingest_spans(vec![json_v7]).unwrap();
+            db.query("DELETE USER 'bob'").unwrap();
+            db.query("DELETE USER 'alice'").unwrap();
+            // Drop WITHOUT calling flush().
+        }
+
+        {
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_after_drop","_version":3}}"#
+            ));
+            reopened.ingest_spans(vec![v3]).unwrap();
+            let rows = reopened.query(&q).unwrap().rows;
+            assert_eq!(
+                rows.len(),
+                1,
+                "full row 6 dropped during replay promotion must still clear flushed delete 5 mark"
+            );
+            assert_eq!(rows[0][0].as_str(), Some("v3_after_drop"));
+        }
+    }
+
+    // 3. Delete 5, FLUSH, full row 6, JSON partial row 7, late delete 5, PURGE TRACE, crash,
+    //    version 3 -> 0 rows (earlier partial row 7 must NOT drop later delete 5 at higher LSN).
+    {
+        let dir = TempDirGuard::new("partial_v7_keeps_later_del5");
+        let tid = "bd34567890abcdef1234567890abcdef";
+        let sid = "bd11222233334444";
+        let q = format!("SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'");
+
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+            ));
+            db.ingest_spans(vec![del5]).unwrap();
+            db.flush().unwrap();
+
+            let mut full_v6 = Span {
+                trace_id: TraceId::parse_flexible(tid).unwrap(),
+                span_id: SpanId::parse_flexible(sid).unwrap(),
+                name: "full_v6".into(),
+                start_ns: 1_700_000_006_000_000_000,
+                end_ns: 1_700_000_007_000_000_000,
+                ..Span::default()
+            };
+            full_v6
+                .attributes
+                .insert("_version".into(), JsonValue::Int(6));
+            assert!(!full_v6.has_incomplete_partial_mask());
+
+            let json_v7 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"partial_v7","_version":7}}"#
+            ));
+            assert!(json_v7.has_incomplete_partial_mask());
+
+            let late_del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+            ));
+
+            db.ingest_spans(vec![full_v6]).unwrap();
+            db.ingest_spans(vec![json_v7]).unwrap();
+            db.ingest_spans(vec![late_del5]).unwrap();
+            db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            // Drop WITHOUT calling flush().
+        }
+
+        {
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_hidden","_version":3}}"#
+            ));
+            reopened.ingest_spans(vec![v3]).unwrap();
+            assert!(
+                reopened.query(&q).unwrap().rows.is_empty(),
+                "erased partial row 7 must not drop a later delete 5 written at a higher LSN"
+            );
+        }
+    }
+
+    // 4. Full row 7, delete 5, non-winning full row 6, PURGE TRACE, crash, version 3 -> 1 row.
+    {
+        let dir = TempDirGuard::new("nonwinning_full_v6_clears_del5");
+        let tid = "be34567890abcdef1234567890abcdef";
+        let sid = "be11222233334444";
+        let q = format!("SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'");
+
+        let make_full = |ver: u64, name: &str| {
+            let mut sp = Span {
+                trace_id: TraceId::parse_flexible(tid).unwrap(),
+                span_id: SpanId::parse_flexible(sid).unwrap(),
+                name: name.into(),
+                start_ns: 1_700_000_000_000_000_000 + ver * 1_000_000_000,
+                end_ns: 1_700_000_001_000_000_000 + ver * 1_000_000_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("_version".into(), JsonValue::Int(ver as i64));
+            assert!(!sp.has_incomplete_partial_mask());
+            sp
+        };
+
+        {
+            let live_dir = TempDirGuard::new("nonwinning_full_v6_live");
+            let db = TrajectDb::open(test_db_cfg(live_dir.path())).unwrap();
+            db.ingest_spans(vec![make_full(7, "full_v7")]).unwrap();
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+            ));
+            db.ingest_spans(vec![del5]).unwrap();
+            db.ingest_spans(vec![make_full(6, "full_v6")]).unwrap();
+            db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_live","_version":3}}"#
+            ));
+            db.ingest_spans(vec![v3]).unwrap();
+            assert_eq!(
+                db.query(&q).unwrap().rows.len(),
+                1,
+                "live store: full row 6 clears earlier delete 5"
+            );
+        }
+
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            db.ingest_spans(vec![make_full(7, "full_v7")]).unwrap();
+            let del5 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+            ));
+            db.ingest_spans(vec![del5]).unwrap();
+            db.ingest_spans(vec![make_full(6, "full_v6")]).unwrap();
+            db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            // Drop WITHOUT calling flush().
+        }
+
+        {
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_reopened","_version":3}}"#
+            ));
+            reopened.ingest_spans(vec![v3]).unwrap();
+            let rows = reopened.query(&q).unwrap().rows;
+            assert_eq!(
+                rows.len(),
+                1,
+                "reopened store: non-winning full row 6 must clear earlier delete 5"
+            );
+            assert_eq!(rows[0][0].as_str(), Some("v3_reopened"));
+        }
+    }
+}
