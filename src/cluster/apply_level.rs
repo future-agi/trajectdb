@@ -47,6 +47,8 @@
 //! - [`LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`]: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}`.
 //! - [`LEVEL_ICEBERG_GZIP_METADATA`]: unified Iceberg metadata selection and gzip metadata decoding (below level 3, metadata selection and errors are exactly those of `v1.13.2`).
 //! - [`LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS`]: clamping Iceberg `last-updated-ms` and server-generated `snapshot-log` timestamps monotonically from the replicated Raft entry timestamp (`purge_floor_ns`) rather than replica local clocks.
+//! - [`LEVEL_ICEBERG_STAGED_COMMIT`]: Iceberg REST `commit_table_updates` staged-commit skipping, explicit `parent-snapshot-id` mismatch skipping, and `remove-snapshots` `snapshot-log` trimming when a Multi-Raft log entry carries `X-TrajectDB-Iceberg-Commit-Rules: 3` (or higher).
+//! - [`LEVEL_LAKE_READER_V3`]: updated external Parquet and Iceberg lake reader rules (Hive partition percent-decoding, Arrow `Map` decoding, literal `%2F`/`%5C` external locations and artifact URIs, unified `NNNNN-<uuid>.metadata.json` discovery, current schema selection and exact-first column lookup, `UInt64` join/predicate keys, delete-file pruning and per-row equality-delete key budgeting, and strict `AS OF TIMESTAMP` expired/off-branch `NotFound` resolution).
 //! - [`LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT`]: recursive `LowCardinality(Nullable(...))` nullability detection in the custom-table `LEFT JOIN` `COUNT(right.col)` fast path.
 //! - [`LEVEL_MERGE_COMBINATOR_CHECK`]: `*Merge` combinator state-kind validation on stored materialized view and inline `__ch_state__` partial states during replicated SQL DML.
 //! - [`LEVEL_MINMAX_SKIP_NAN`]: skipping `Float64` `NaN` in `MIN`/`MAX`/`argMin`/`argMax` accumulators.
@@ -711,6 +713,22 @@ pub const LEVEL_ARRAY_TEMPORAL_NORMALIZATION: u32 = 2;
 /// rolling upgrades never diverge.
 pub const LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT: u32 = 3;
 
+/// First level at which Multi-Raft apply activates the updated external Parquet and Iceberg lake
+/// reader rules: Hive partition percent-decoding, Arrow `Map` decoding, literal `%2F`/`%5C`
+/// external locations and artifact URIs, unified `NNNNN-<uuid>.metadata.json` discovery, current
+/// schema selection and exact-first column lookup, `UInt64` join/predicate keys, delete-file
+/// pruning and per-row equality-delete key budgeting, and strict `AS OF TIMESTAMP` expired/
+/// off-branch `NotFound` resolution. Below this level (levels 1 and 2), replicated apply preserves
+/// exact `v1.13.2` lake reader behavior.
+pub const LEVEL_LAKE_READER_V3: u32 = 3;
+
+/// First level at which Multi-Raft apply runs Iceberg REST `commit_table_updates` staged-commit
+/// skipping (`assert-table-uuid` without `assert-ref-snapshot-id` or `set-snapshot-ref`), explicit
+/// `parent-snapshot-id` mismatch skipping, and `remove-snapshots` `snapshot-log` trimming when the
+/// log entry also carries `X-TrajectDB-Iceberg-Commit-Rules: 3` (or higher). Below this level
+/// (levels 1 and 2) or without that header inside a log entry, replicated apply keeps exact
+/// `v1.13.2` commit behavior.
+pub const LEVEL_ICEBERG_STAGED_COMMIT: u32 = 3;
 /// First level at which the custom-table `LEFT JOIN` `COUNT(right.col)` fast path uses recursive
 /// `CustomColType::is_nullable()` so `LowCardinality(Nullable(...))` columns skip `NULL` values
 /// identically to plain `Nullable(...)`. Below it (including level 2 clusters running `v1.13.2`),
@@ -1016,6 +1034,7 @@ std::thread_local! {
     static WORKER_LEGACY_SELECT_ALIAS_PRED_PUSHDOWN: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_EXPR_TO_SQL_LIKE_REGEX: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_TUPLE_ELEMENT_OBJECT: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_LAKE_READER: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_LEFT_JOIN_LC_NULLABLE_COUNT: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_ICEBERG_GZIP_METADATA: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_ANALYZE_TABLE_SCOPED_ROLE: Cell<bool> = const { Cell::new(false) };
@@ -1127,6 +1146,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_select_alias_pred_pushdown: bool,
     legacy_expr_to_sql_like_regex: bool,
     legacy_tuple_element_object: bool,
+    legacy_lake_reader: bool,
     legacy_left_join_lc_nullable_count: bool,
     legacy_iceberg_gzip_metadata: bool,
     legacy_analyze_table_scoped_role: bool,
@@ -1176,6 +1196,7 @@ impl ApplyContextSnapshot {
             || self.legacy_select_alias_pred_pushdown
             || self.legacy_expr_to_sql_like_regex
             || self.legacy_tuple_element_object
+            || self.legacy_lake_reader
             || self.legacy_left_join_lc_nullable_count
             || self.legacy_iceberg_gzip_metadata
             || self.legacy_analyze_table_scoped_role
@@ -1444,6 +1465,15 @@ pub(crate) fn legacy_tuple_element_object_active() -> bool {
         || WORKER_LEGACY_TUPLE_ELEMENT_OBJECT.with(Cell::get)
 }
 
+/// Returns `true` when external Parquet/Iceberg lake readers and external table URI validation
+/// must keep pre-level-3 (`v1.13.2`) behavior on this thread or on a scoped worker executing on
+/// its behalf.
+#[inline]
+pub(crate) fn legacy_lake_reader_active() -> bool {
+    !apply_semantics_at_least_forwarded(LEVEL_LAKE_READER_V3)
+        || WORKER_LEGACY_LAKE_READER.with(Cell::get)
+}
+
 /// Returns `true` when the custom-table `LEFT JOIN` `COUNT(right.col)` fast path must preserve
 /// pre-level-3 nullability detection on this thread or on a scoped worker executing on its behalf.
 ///
@@ -1679,6 +1709,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_select_alias_pred_pushdown: legacy_select_alias_pred_pushdown_active(),
         legacy_expr_to_sql_like_regex: legacy_expr_to_sql_like_regex_active(),
         legacy_tuple_element_object: legacy_tuple_element_object_active(),
+        legacy_lake_reader: legacy_lake_reader_active(),
         legacy_left_join_lc_nullable_count: legacy_left_join_lc_nullable_count_active(),
         legacy_iceberg_gzip_metadata: legacy_iceberg_gzip_metadata_active(),
         legacy_analyze_table_scoped_role: legacy_analyze_table_scoped_role_active(),
@@ -1730,6 +1761,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_select_alias_pred_pushdown: bool,
         prev_expr_to_sql_like_regex: bool,
         prev_tuple_elem_obj: bool,
+        prev_lake_reader: bool,
         prev_left_join_lc_nullable: bool,
         prev_iceberg_gzip: bool,
         prev_analyze_table_scoped_role: bool,
@@ -1782,6 +1814,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
                 .with(|c| c.set(self.prev_select_alias_pred_pushdown));
             WORKER_LEGACY_EXPR_TO_SQL_LIKE_REGEX.with(|c| c.set(self.prev_expr_to_sql_like_regex));
             WORKER_LEGACY_TUPLE_ELEMENT_OBJECT.with(|c| c.set(self.prev_tuple_elem_obj));
+            WORKER_LEGACY_LAKE_READER.with(|c| c.set(self.prev_lake_reader));
             WORKER_LEGACY_LEFT_JOIN_LC_NULLABLE_COUNT.with(|c| c.set(self.prev_left_join_lc_nullable));
             WORKER_LEGACY_ICEBERG_GZIP_METADATA.with(|c| c.set(self.prev_iceberg_gzip));
             WORKER_LEGACY_ANALYZE_TABLE_SCOPED_ROLE
@@ -1860,6 +1893,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_expr_to_sql_like_regex)),
         prev_tuple_elem_obj: WORKER_LEGACY_TUPLE_ELEMENT_OBJECT
             .with(|c| c.replace(ctx.legacy_tuple_element_object)),
+        prev_lake_reader: WORKER_LEGACY_LAKE_READER
+            .with(|c| c.replace(ctx.legacy_lake_reader)),
         prev_left_join_lc_nullable: WORKER_LEGACY_LEFT_JOIN_LC_NULLABLE_COUNT
             .with(|c| c.replace(ctx.legacy_left_join_lc_nullable_count)),
         prev_iceberg_gzip: WORKER_LEGACY_ICEBERG_GZIP_METADATA
@@ -3328,6 +3363,100 @@ mod tests {
             helper_checked_mig.load(Ordering::SeqCst),
             "standalone migration check must execute on a ScopedWorkerPool helper thread"
         );
+    }
+
+    #[test]
+    fn worker_pool_forwards_legacy_lake_reader_and_standalone_migrate_uses_level_3() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        assert_eq!(LEVEL_LAKE_READER_V3, 3);
+        assert_eq!(LEVEL_ICEBERG_STAGED_COMMIT, 3);
+        assert!(!legacy_lake_reader_active());
+        assert!(apply_semantics_at_least_forwarded(LEVEL_ICEBERG_STAGED_COMMIT));
+
+        let caller_tid = std::thread::current().id();
+
+        // Standalone migrate enters `ReplicatedApplyScope` without a Raft entry / `ApplyLevelScope`
+        // and must stay on level-3 semantics (never downgraded by `replicated_apply_below`).
+        let helper_checked_migrate = AtomicBool::new(false);
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!legacy_lake_reader_active());
+            assert!(apply_semantics_at_least_forwarded(LEVEL_ICEBERG_STAGED_COMMIT));
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_lake_reader_active());
+                assert!(apply_semantics_at_least_forwarded(LEVEL_ICEBERG_STAGED_COMMIT));
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_migrate.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_migrate.load(Ordering::SeqCst));
+
+        // Multi-Raft levels 1 and 2 must activate legacy lake/Iceberg behavior and forward to workers.
+        for level in [1u32, 2u32] {
+            let helper_checked = AtomicBool::new(false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 40 + u64::from(level), || {
+                let _level = ApplyLevelScope::enter(level);
+                assert!(legacy_lake_reader_active());
+                assert!(!apply_semantics_at_least_forwarded(LEVEL_ICEBERG_STAGED_COMMIT));
+                let worker_ctx = capture_worker_apply_context();
+                let barrier = Barrier::new(2);
+                crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    assert!(legacy_lake_reader_active());
+                    assert!(!apply_semantics_at_least_forwarded(LEVEL_ICEBERG_STAGED_COMMIT));
+                    if std::thread::current().id() != caller_tid {
+                        helper_checked.store(true, Ordering::SeqCst);
+                    }
+                });
+                let worker_saw_legacy = std::thread::spawn(move || {
+                    with_worker_apply_context(worker_ctx, || {
+                        (
+                            legacy_lake_reader_active(),
+                            apply_semantics_at_least_forwarded(LEVEL_ICEBERG_STAGED_COMMIT),
+                        )
+                    })
+                })
+                .join()
+                .unwrap();
+                assert_eq!(worker_saw_legacy, (true, false));
+            });
+            assert!(helper_checked.load(Ordering::SeqCst));
+        }
+
+        // Multi-Raft level 3 must deactivate legacy lake/Iceberg behavior on caller and workers.
+        let helper_checked_l3 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 43, || {
+            let _level = ApplyLevelScope::enter(LEVEL_LAKE_READER_V3);
+            assert!(!legacy_lake_reader_active());
+            assert!(apply_semantics_at_least_forwarded(LEVEL_ICEBERG_STAGED_COMMIT));
+            let worker_ctx = capture_worker_apply_context();
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_lake_reader_active());
+                assert!(apply_semantics_at_least_forwarded(LEVEL_ICEBERG_STAGED_COMMIT));
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+            let worker_saw_l3 = std::thread::spawn(move || {
+                with_worker_apply_context(worker_ctx, || {
+                    (
+                        legacy_lake_reader_active(),
+                        apply_semantics_at_least_forwarded(LEVEL_ICEBERG_STAGED_COMMIT),
+                    )
+                })
+            })
+            .join()
+            .unwrap();
+            assert_eq!(worker_saw_l3, (false, true));
+        });
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
     }
 
     #[test]
