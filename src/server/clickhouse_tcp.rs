@@ -459,7 +459,7 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
                 "multi-raft replica rejects direct external writes; route writes through the coordinator / Raft leader".into(),
             ));
         }
-        let _audit = crate::engine::audit::AuditRequest::enter(principal);
+        let _audit = crate::engine::audit::AuditRequest::enter_with_db(&self.db, principal);
         self.db.query_in_clickhouse_database(
             sql,
             principal.resolved_role.as_deref(),
@@ -500,7 +500,7 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
                 "multi-raft replica rejects direct external writes; route writes through the coordinator / Raft leader".into(),
             ));
         }
-        let _audit = crate::engine::audit::AuditRequest::enter(principal);
+        let _audit = crate::engine::audit::AuditRequest::enter_with_db(&self.db, principal);
         self.db.query_in_clickhouse_database_cancellable(
             sql,
             principal.resolved_role.as_deref(),
@@ -542,7 +542,7 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
         principal: &AuthenticatedPrincipal,
         session_id: &str,
     ) -> crate::error::Result<usize> {
-        let _audit = crate::engine::audit::AuditRequest::enter(principal);
+        let _audit = crate::engine::audit::AuditRequest::enter_with_db(&self.db, principal);
         self.db.audited_statement(
             principal.resolved_role.as_deref(),
             Some(&principal.actor),

@@ -9,10 +9,81 @@ pub(crate) struct AuditLabels {
     tenant: String,
 }
 
+/// Connection-login rights snapshot used by lock-free control statements (`SHOW PROCESSLIST`,
+/// `KILL QUERY`) so they can enforce admin, superuser, and row-level security scope checks
+/// without waiting for the main database lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CallerControlRights {
+    pub(crate) role_name: Option<String>,
+    pub(crate) is_superuser: bool,
+    pub(crate) can_admin: bool,
+    /// `Some(true)` if the role has any RLS policy, `Some(false)` if verified unscoped, or
+    /// `None` if RLS binding was not available when entering the request scope.
+    pub(crate) is_rls_bound: Option<bool>,
+    /// Monotonic `TrajectDb::auth_epoch` observed when these login rights were captured.
+    pub(crate) auth_epoch: u64,
+}
+
+impl CallerControlRights {
+    pub(crate) fn from_principal(
+        principal: &AuthenticatedPrincipal,
+        is_rls_bound: Option<bool>,
+        auth_epoch: u64,
+    ) -> Self {
+        let inferred_rls_bound = if principal.is_superuser
+            || (principal.is_admin && principal.resolved_role.is_none())
+        {
+            Some(false)
+        } else if !principal.is_admin
+            || principal
+                .tenant_scopes
+                .iter()
+                .any(|s| s.starts_with("rls:"))
+        {
+            Some(true)
+        } else {
+            is_rls_bound
+        };
+        Self {
+            role_name: principal
+                .resolved_role
+                .as_ref()
+                .map(|r| r.trim().to_ascii_lowercase()),
+            is_superuser: principal.is_superuser,
+            can_admin: principal.is_admin,
+            is_rls_bound: inferred_rls_bound,
+            auth_epoch,
+        }
+    }
+}
+
 thread_local! {
     static LABELS: std::cell::RefCell<Option<AuditLabels>> = const { std::cell::RefCell::new(None) };
+    static CALLER_RIGHTS: std::cell::RefCell<Option<CallerControlRights>> = const { std::cell::RefCell::new(None) };
     static STATEMENT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PREPARED_RESOURCE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct CallerControlRightsGuard {
+    previous: Option<CallerControlRights>,
+}
+
+impl CallerControlRightsGuard {
+    pub(crate) fn enter(rights: Option<CallerControlRights>) -> Self {
+        Self {
+            previous: CALLER_RIGHTS.replace(rights),
+        }
+    }
+
+    pub(crate) fn current() -> Option<CallerControlRights> {
+        CALLER_RIGHTS.with_borrow(|r| r.clone())
+    }
+}
+
+impl Drop for CallerControlRightsGuard {
+    fn drop(&mut self) {
+        CALLER_RIGHTS.set(self.previous.take());
+    }
 }
 
 pub(crate) struct PreparedAuditGuard {
@@ -43,11 +114,20 @@ impl Drop for DepthGuard {
 
 pub(crate) struct AuditRequest {
     previous: Option<AuditLabels>,
+    _rights: CallerControlRightsGuard,
     _actor: AuditActorGuard,
 }
 
 impl AuditRequest {
-    pub(crate) fn enter(principal: &AuthenticatedPrincipal) -> Self {
+    pub(crate) fn enter_with_db(db: &TrajectDb, principal: &AuthenticatedPrincipal) -> Self {
+        let rights = db.login_control_rights_for_principal(principal);
+        Self::enter_with_rights(principal, rights)
+    }
+
+    fn enter_with_rights(
+        principal: &AuthenticatedPrincipal,
+        rights: CallerControlRights,
+    ) -> Self {
         let labels = AuditLabels {
             actor: principal.actor.clone(),
             role: principal
@@ -59,6 +139,7 @@ impl AuditRequest {
         };
         Self {
             previous: LABELS.replace(Some(labels)),
+            _rights: CallerControlRightsGuard::enter(Some(rights)),
             _actor: AuditActorGuard::enter(&principal.actor),
         }
     }

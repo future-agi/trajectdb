@@ -3134,6 +3134,9 @@ struct AuthLookupCache {
 mod role_cache_tests;
 
 #[cfg(test)]
+mod process_control_tests;
+
+#[cfg(test)]
 mod media_track_tests;
 
 #[cfg(test)]
@@ -4361,6 +4364,9 @@ pub struct TrajectDb {
     /// Indexed auth & RLS lookup cache, separate from `self.inner`.
     /// Lock order (when rebuilding): ALWAYS `self.inner` -> `self.auth_cache` (deadlock-free!).
     auth_cache: Arc<RwLock<AuthLookupCache>>,
+    /// Monotonic counter incremented on every RBAC, RLS, API-key, or auth-state mutation so
+    /// connection login snapshots cannot outlive role drops, revocations, or new RLS policies.
+    auth_epoch: Arc<AtomicU64>,
     /// Serializes off-lock S3 publish phases without ever blocking `self.inner` readers!
     s3_publish_lock: Arc<Mutex<()>>,
     /// Serializes use of the private local repack directory, not ordinary flushes.
@@ -9734,6 +9740,7 @@ impl TrajectDb {
             flush_rows_threshold,
             flush_bytes_threshold,
             auth_cache: Arc::new(RwLock::new(initial_auth_cache)),
+            auth_epoch: Arc::new(AtomicU64::new(1)),
             s3_publish_lock,
             repack_lock: Arc::new(Mutex::new(())),
             legacy_migration_failed_fp: Arc::new(AtomicU64::new(0)),
@@ -24748,7 +24755,12 @@ impl TrajectDb {
         let wan_oidc_col = wan_feed_on.then(|| self.configured_oidc_tenant_col()).flatten();
         if self.is_stateless_s3() {
             let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
+            let mut s3_step = 0usize;
             let removed = self.begin_span_erasure(&db, |span| {
+                if let Some(qc) = qctx {
+                    qc.check_cancel_or_periodic(s3_step)?;
+                }
+                s3_step = s3_step.wrapping_add(1);
                 if !rls_policies.is_empty() && !span_matches_rls_policies(span, rls_policies) {
                     return Ok(false);
                 }
@@ -24806,7 +24818,10 @@ impl TrajectDb {
             }
         };
         let mut mem_has_match = false;
-        for sp in db.snapshot_all_memtable() {
+        for (mem_idx, sp) in db.snapshot_all_memtable().into_iter().enumerate() {
+            if let Some(qc) = qctx {
+                qc.check_cancel_or_periodic(mem_idx)?;
+            }
             if !rls_policies.is_empty() && !span_matches_rls_policies(&sp, rls_policies) {
                 continue;
             }
@@ -24855,6 +24870,9 @@ impl TrajectDb {
                 wan_feed_on.then_some(&mut wan_targets),
                 wan_oidc_col.as_deref(),
             )?;
+            if let Some(qc) = qctx {
+                qc.check()?;
+            }
             log_span_delete(&mut db, &delete_user_selector(&simple_uid))?;
             record_ivf_exclusions_durable(
                 &db.config.data_dir,
@@ -24887,6 +24905,9 @@ impl TrajectDb {
                     wan_oidc_col.as_deref(),
                     &mut wan_targets,
                 )?;
+            }
+            if let Some(qc) = qctx {
+                qc.check()?;
             }
             let mut payload = [DELETE_TRACE; 17];
             payload[1..].copy_from_slice(&tid.0);
@@ -24932,6 +24953,9 @@ impl TrajectDb {
                 columnar.purge_mounted_segments_with_progress(
                     &mut plan,
                     |plan, seg| {
+                        if let Some(qc) = qctx {
+                            qc.check()?;
+                        }
                         let n = seg.zonemap.row_count as usize;
                         let live_before = seg.live_row_count();
                         if n == 0 || live_before == 0 {
@@ -24946,6 +24970,9 @@ impl TrajectDb {
                             let proj = seg.read_projected_columns(id_cm)?;
                             if let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) {
                                 for i in 0..n {
+                                    if let Some(qc) = qctx {
+                                        qc.check_cancel_or_periodic(i)?;
+                                    }
                                     if !seg.is_row_deleted(i) {
                                         plan.ids.insert(pack_ivf_id(tids[i], sids[i]));
                                     }
@@ -24978,6 +25005,11 @@ impl TrajectDb {
                         let mut kept = Vec::new();
                         let mut cold_removed = 0;
                         seg.visit_live_span_bytes(|idx, row| {
+                            #[cfg(test)]
+                            self.pause_maintenance("span_delete_first_pass");
+                            if let Some(qc) = qctx {
+                                qc.check_cancel_or_periodic(idx)?;
+                            }
                             if delete_all {
                                 plan.ids.insert(*span_row_id(row)?);
                                 if wan_feed_on {
@@ -25044,7 +25076,12 @@ impl TrajectDb {
                         }
                         Ok((kept, cold_removed))
                     },
-                    |plan| plan.persist(wal, config),
+                    |plan| {
+                        if let Some(qc) = qctx {
+                            qc.check()?;
+                        }
+                        plan.persist(wal, config)
+                    },
                     &mut remote_committed,
                 )
             };
@@ -26142,7 +26179,12 @@ impl TrajectDb {
 
     /// Rebuild `self.auth_cache` atomically while already holding `self.inner` (read or write),
     /// respecting strict lock ordering (`self.inner` -> `self.auth_cache`) so deadlocks are impossible!
+    pub(super) fn bump_auth_epoch(&self) {
+        self.auth_epoch.fetch_add(1, Ordering::Release);
+    }
+
     fn rebuild_auth_cache_locked(&self, db: &DbInner) {
+        self.bump_auth_epoch();
         let fresh = match (db.all_roles_effective(), db.all_policies_effective()) {
             (Ok(roles), Ok(policies)) => AuthLookupCache::build(
                 &db.config.api_keys,
@@ -26259,6 +26301,223 @@ impl TrajectDb {
             *guard = fresh;
         }
         Ok(out)
+    }
+
+    /// Maximum wait for rebuilding an invalidated auth cache before control statements return a
+    /// retryable busy error instead of stalling behind a long writer.
+    const PROCESS_CONTROL_AUTH_LOCK_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_millis(200);
+
+    fn with_auth_cache_bounded<T, F>(&self, max_wait: std::time::Duration, f: F) -> Result<T>
+    where
+        F: Fn(&AuthLookupCache) -> T,
+    {
+        {
+            let guard = self
+                .auth_cache
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if guard.valid {
+                return Ok(f(&guard));
+            }
+        }
+        let deadline = Instant::now() + max_wait;
+        loop {
+            {
+                let guard = self
+                    .auth_cache
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if guard.valid {
+                    return Ok(f(&guard));
+                }
+            }
+            match self.inner.try_read() {
+                Ok(db) => {
+                    {
+                        let guard = self
+                            .auth_cache
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        if guard.valid {
+                            return Ok(f(&guard));
+                        }
+                    }
+                    let roles = db.all_roles_effective()?;
+                    let policies = db.all_policies_effective()?;
+                    let fresh = AuthLookupCache::build(
+                        &db.config.api_keys,
+                        &roles,
+                        &policies,
+                        self.oidc.is_configured(),
+                        db.config.auth_required,
+                    );
+                    let out = f(&fresh);
+                    if let Ok(mut guard) = self.auth_cache.write() {
+                        *guard = fresh;
+                    }
+                    return Ok(out);
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    return Err(DbError::LockPoisoned(e.to_string()));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(DbError::unavailable(
+                            "server_busy",
+                            max_wait.as_millis() as u64,
+                            true,
+                            "busy, try again",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2).min(deadline - now));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resolve_login_control_rights(
+        &self,
+        role_name: Option<&str>,
+    ) -> Option<audit::CallerControlRights> {
+        // Capture auth_epoch BEFORE reading auth_cache so any concurrent RBAC/RLS update
+        // strictly advances the live epoch above this snapshot.
+        let epoch = self.auth_epoch.load(Ordering::Acquire);
+        let Some(role_name) = role_name else {
+            return Some(audit::CallerControlRights {
+                role_name: None,
+                is_superuser: true,
+                can_admin: true,
+                is_rls_bound: Some(false),
+                auth_epoch: epoch,
+            });
+        };
+        let low = role_name.trim().to_ascii_lowercase();
+        self.with_auth_cache_bounded(Self::PROCESS_CONTROL_AUTH_LOCK_TIMEOUT, |c| {
+            c.roles_by_name.get(&low).map(|r| audit::CallerControlRights {
+                role_name: Some(r.role_name.clone()),
+                is_superuser: r.is_superuser,
+                can_admin: r.can_admin,
+                is_rls_bound: Some(!r.rls_policies.is_empty()),
+                auth_epoch: epoch,
+            })
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub(crate) fn login_control_rights_for_principal(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> audit::CallerControlRights {
+        let epoch = self.auth_epoch.load(Ordering::Acquire);
+        let is_rls_bound = if principal.is_superuser
+            || (principal.is_admin && principal.resolved_role.is_none())
+        {
+            Some(false)
+        } else if !principal.is_admin
+            || principal
+                .tenant_scopes
+                .iter()
+                .any(|s| s.starts_with("rls:"))
+        {
+            Some(true)
+        } else if let Some(role) = principal.resolved_role.as_deref() {
+            let low = role.trim().to_ascii_lowercase();
+            self.auth_cache
+                .read()
+                .ok()
+                .filter(|guard| guard.valid)
+                .and_then(|guard| {
+                    guard
+                        .roles_by_name
+                        .get(&low)
+                        .map(|r| !r.rls_policies.is_empty())
+                })
+        } else {
+            None
+        };
+        audit::CallerControlRights::from_principal(principal, is_rls_bound, epoch)
+    }
+
+    /// Resolve admin, superuser, and RLS-binding rights for `SHOW PROCESSLIST` and `KILL QUERY`
+    /// without blocking on `self.inner`:
+    /// 1. Read the live lock-free `auth_cache` when valid.
+    /// 2. Otherwise attempt one non-blocking `self.inner.try_read()` to rebuild from live store
+    ///    state whenever the store is not write-locked.
+    /// 3. Only when `self.inner` is write-locked (`WouldBlock`), consult connection login rights
+    ///    if and only if their `auth_epoch` matches the current monotonic `auth_epoch`.
+    /// 4. Otherwise wait up to 200 ms for the store read lock and return `"busy, try again"`.
+    pub(crate) fn lookup_process_control_rights(
+        &self,
+        role_name: &str,
+    ) -> Result<Option<audit::CallerControlRights>> {
+        let low = role_name.trim().to_ascii_lowercase();
+        let make_rights = |r: &CachedRoleInfo, epoch: u64| audit::CallerControlRights {
+            role_name: Some(r.role_name.clone()),
+            is_superuser: r.is_superuser,
+            can_admin: r.can_admin,
+            is_rls_bound: Some(!r.rls_policies.is_empty()),
+            auth_epoch: epoch,
+        };
+        {
+            let epoch = self.auth_epoch.load(Ordering::Acquire);
+            let guard = self
+                .auth_cache
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if guard.valid {
+                return Ok(guard.roles_by_name.get(&low).map(|r| make_rights(r, epoch)));
+            }
+        }
+        match self.inner.try_read() {
+            Ok(db) => {
+                let epoch = self.auth_epoch.load(Ordering::Acquire);
+                {
+                    let guard = self
+                        .auth_cache
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    if guard.valid {
+                        return Ok(guard.roles_by_name.get(&low).map(|r| make_rights(r, epoch)));
+                    }
+                }
+                let roles = db.all_roles_effective()?;
+                let policies = db.all_policies_effective()?;
+                let fresh = AuthLookupCache::build(
+                    &db.config.api_keys,
+                    &roles,
+                    &policies,
+                    self.oidc.is_configured(),
+                    db.config.auth_required,
+                );
+                let out = fresh.roles_by_name.get(&low).map(|r| make_rights(r, epoch));
+                if let Ok(mut guard) = self.auth_cache.write() {
+                    *guard = fresh;
+                }
+                return Ok(out);
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Err(DbError::LockPoisoned(e.to_string()));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        let current_epoch = self.auth_epoch.load(Ordering::Acquire);
+        if let Some(rights) = audit::CallerControlRightsGuard::current()
+            && rights.auth_epoch == current_epoch
+            && rights
+                .role_name
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(&low))
+            && (rights.is_superuser || !rights.can_admin || rights.is_rls_bound.is_some())
+        {
+            return Ok(Some(rights));
+        }
+        self.with_auth_cache_bounded(Self::PROCESS_CONTROL_AUTH_LOCK_TIMEOUT, |c| {
+            let epoch = self.auth_epoch.load(Ordering::Acquire);
+            c.roles_by_name.get(&low).map(|r| make_rights(r, epoch))
+        })
     }
 
     fn lookup_cached_role_by_name(&self, role_name: &str) -> Result<Option<CachedRoleInfo>> {
@@ -26815,7 +27074,7 @@ impl TrajectDb {
             }
 
             let decision = self
-                .with_auth_cache(|cache| {
+                .with_auth_cache_bounded(Self::PROCESS_CONTROL_AUTH_LOCK_TIMEOUT, |cache| {
                     let auth_required = cache.requires_auth || cache.has_key_auth || oidc_on;
                     if let Some(kh) = supplied_hash {
                         if let Some(role) = cache.key_to_role.get(&kh)
@@ -27057,6 +27316,7 @@ impl TrajectDb {
 
                 // Reserve publication order before releasing the database. Cache
                 // growth and any one-time scope transition run outside its lock.
+                self.bump_auth_epoch();
                 let mut cache = self
                     .auth_cache
                     .write()
@@ -30180,6 +30440,7 @@ impl TrajectDb {
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         let role_def = db.eval_lsm.get_role(&policy.role_name)?;
         let role_pols = db.policies_for_role_effective(&policy.role_name)?;
+        self.bump_auth_epoch();
         let updated = self
             .auth_cache
             .write()
@@ -30877,6 +31138,7 @@ impl TrajectDb {
         let mut auth_dirty = false;
         let mut invalidate_roles = || -> Result<()> {
             if !auth_dirty {
+                self.bump_auth_epoch();
                 self.auth_cache
                     .write()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?
@@ -36647,15 +36909,6 @@ impl TrajectDb {
         let cache_cap = self.query_config.query_cache_capacity;
         let max_query_ms = self.query_config.max_query_ms;
         let max_query_memory_bytes = self.query_config.max_query_memory_bytes;
-        let session_has_tx = if self.active_tx_count.load(Ordering::Acquire) > 0 {
-            let db = self
-                .inner
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            db.active_txs.contains_key(session_id)
-        } else {
-            false
-        };
         // Parse AST BEFORE query-cache lookup so whitespace/comment `AS\nOF` time-travel
         // syntax and plain `SELECT * FROM <external_iceberg_table>` (including CTEs, subqueries,
         // JOINs, and SetOps) are ALWAYS excluded from BOTH lookup AND insertion (`[T2I-4]`).
@@ -36673,13 +36926,32 @@ impl TrajectDb {
                 return Err(err);
             }
         };
+        let is_process_control = matches!(
+            stmt,
+            crate::query::ast::Statement::ShowProcesses
+                | crate::query::ast::Statement::KillQuery { .. }
+        );
+        let session_has_tx =
+            if !is_process_control && self.active_tx_count.load(Ordering::Acquire) > 0 {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                db.active_txs.contains_key(session_id)
+            } else {
+                false
+            };
         let safe_sql: String = self
             .sql_audit_resource(crate::server::routes::format_safe_stmt_for_audit(&stmt, trimmed))
             .chars()
             .take(256)
             .collect();
         let mutating = audit::requires_intent(&stmt);
-        let sees_scan_counters = self.role_sees_scan_counters(effective_role.as_deref());
+        let sees_scan_counters = if is_process_control {
+            false
+        } else {
+            self.role_sees_scan_counters(effective_role.as_deref())
+        };
         let mut out = self.audited_statement(
             effective_role.as_deref(),
             active_actor,
@@ -36687,7 +36959,9 @@ impl TrajectDb {
             is_pure_select_stmt(&stmt),
             mutating,
             || {
-                if !matches!(stmt, crate::query::ast::Statement::RollbackTx { .. }) {
+                if !is_process_control
+                    && !matches!(stmt, crate::query::ast::Statement::RollbackTx { .. })
+                {
                     let is_write_stmt = !crate::query::executor::is_read_only_sql_stmt(&stmt)
                         || matches!(stmt, crate::query::ast::Statement::CommitTx { .. });
                     self.ensure_tx_session_usable(session_id, is_write_stmt)?;
@@ -36894,6 +37168,7 @@ impl TrajectDb {
                 let insert_published =
                     STATELESS_CUSTOM_INSERT_PUBLISHED.with(|published| published.replace(false));
                 if is_non_select_mutation
+                    && !is_process_control
                     && self.is_stateless_s3()
                     && !(insert_values && insert_published)
                 {
@@ -36910,7 +37185,12 @@ impl TrajectDb {
                     )));
                 }
 
-                if let Ok(db) = self.inner.read() {
+                let inner_guard = if is_process_control {
+                    self.inner.try_read().ok()
+                } else {
+                    self.inner.read().ok()
+                };
+                if let Some(db) = inner_guard {
                     if let Some(ck) = cache_key
                         && cache_cap > 0
                         && self.span_memtable.in_flight_inserts() == 0
@@ -38058,6 +38338,8 @@ impl TrajectDb {
         {
             return Ok(None);
         }
+        #[cfg(test)]
+        self.pause_maintenance("optimize_spans_final");
         let pre_seg_ids: HashSet<u64> = db
             .columnar
             .segments
@@ -39353,6 +39635,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         // Keyed snapshot entries include roles and RLS policies. Send auth readers to the store
         // until the cache is rebuilt, so a failed import never leaves stale grants.
+        self.bump_auth_epoch();
         self.auth_cache
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?
