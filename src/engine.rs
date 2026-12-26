@@ -6291,13 +6291,33 @@ impl TrajectDb {
         let mut vector_partitions: BTreeMap<usize, HnswIndex> = BTreeMap::new();
         let mut vector_partition_dims: HashMap<(TraceId, SpanId), usize> = HashMap::new();
         let mut skipped_explicit_dims: HashSet<usize> = HashSet::new();
-        if !need_full_rebuild && !config.disable_inmem_secondary_indexes && idx_dir.exists() {
+        let load_vector_partitions = !config.disable_inmem_secondary_indexes
+            && idx_dir.exists()
+            && if allow_large_legacy_vector {
+                // On read-only / object-store-primary starts (which never rebuild at open), load
+                // width partitions even when `need_full_rebuild` is set, provided `vectors.thnsw`
+                // exists on disk; without it, leftover width files may still hold erased vectors.
+                thnsw_path.exists()
+            } else {
+                !need_full_rebuild
+            };
+        if load_vector_partitions {
+            let partition_load_policy = if can_rebuild_vector {
+                VectorPartitionLoadPolicy::Strict
+            } else if active_master_kr.is_none() {
+                VectorPartitionLoadPolicy::SkipDamagedKeepGood
+            } else if need_full_rebuild {
+                VectorPartitionLoadPolicy::SkipAllErrorsKeepGood
+            } else {
+                VectorPartitionLoadPolicy::Strict
+            };
             match load_secondary_vector_partitions(
                 &idx_dir,
                 config.vector_dim,
                 config.compression_profile,
                 active_master_kr,
                 allow_large_legacy_vector,
+                partition_load_policy,
             ) {
                 Ok(Ok((parts, dims))) => {
                     vector_partitions = parts;
@@ -6346,7 +6366,9 @@ impl TrajectDb {
             || (need_full_rebuild && !config.object_store_primary && !read_only);
         let rebuild_stale_sketches_after_open =
             !sketches_current && !config.object_store_primary && !read_only;
-        let loaded_legacy_multimodal_ids = (fulltext.doc_count() > 0 || !vector.is_empty())
+        let loaded_legacy_multimodal_ids = (fulltext.doc_count() > 0
+            || !vector.is_empty()
+            || !vector_partitions.is_empty())
             && !multimodal_synth_id_stamp_matches(
                 &tidx_path,
                 &thnsw_path,
@@ -44891,12 +44913,20 @@ type LoadedVectorPartitions = (BTreeMap<usize, HnswIndex>, HashMap<(TraceId, Spa
 type LoadedVectorPartitionsInner =
     std::result::Result<LoadedVectorPartitions, (std::path::PathBuf, DbError)>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VectorPartitionLoadPolicy {
+    Strict,
+    SkipDamagedKeepGood,
+    SkipAllErrorsKeepGood,
+}
+
 fn load_secondary_vector_partitions(
     idx_dir: &Path,
     primary_dim: usize,
     compression_profile: crate::codec::compress::CompressionProfile,
     key_ring: Option<&KeyRing>,
     allow_large_legacy: bool,
+    policy: VectorPartitionLoadPolicy,
 ) -> Result<LoadedVectorPartitionsInner> {
     let mut parts = BTreeMap::new();
     let mut dims = HashMap::new();
@@ -44919,16 +44949,53 @@ fn load_secondary_vector_partitions(
             authenticate_secondary_vector_index(&path, key_ring)?;
             continue;
         }
-        let mut hnsw =
-            match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy)? {
-                Ok(hnsw) => hnsw,
-                Err(err) => {
-                    first_inner_err = Some((path, err));
-                    parts.clear();
-                    dims.clear();
-                    continue;
+        let mut hnsw = match policy {
+            VectorPartitionLoadPolicy::Strict => {
+                match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy)? {
+                    Ok(hnsw) => hnsw,
+                    Err(err) => {
+                        first_inner_err = Some((path, err));
+                        parts.clear();
+                        dims.clear();
+                        continue;
+                    }
                 }
-            };
+            }
+            VectorPartitionLoadPolicy::SkipDamagedKeepGood => {
+                match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy) {
+                    Ok(Ok(hnsw)) => hnsw,
+                    Ok(Err(err)) => {
+                        eprintln!(
+                            "[trajectdb] skipping damaged secondary vector partition {}: {err}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        if matches!(&err, DbError::Corruption(m) if m.contains("AEAD-encrypted")) {
+                            return Err(err);
+                        }
+                        eprintln!(
+                            "[trajectdb] skipping unreadable secondary vector partition {}: {err}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                }
+            }
+            VectorPartitionLoadPolicy::SkipAllErrorsKeepGood => {
+                match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy) {
+                    Ok(Ok(hnsw)) => hnsw,
+                    Ok(Err(err)) | Err(err) => {
+                        eprintln!(
+                            "[trajectdb] skipping damaged secondary vector partition {}: {err}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                }
+            }
+        };
         hnsw.set_compression_profile(compression_profile);
         if hnsw.dim() != dim || hnsw.is_empty() {
             continue;
