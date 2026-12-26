@@ -22,6 +22,37 @@ pub const DEFAULT_MAX_HEAVY_CONCURRENT_QUERIES: usize = 4;
 /// Generous default wait timeout before rejecting saturated read queries with HTTP 503 / CH code 202.
 pub const DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 
+thread_local! {
+    static QUERY_PERMIT_WAIT_DEADLINE: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scoped upper bound on query concurrency governor permit waits on the current thread.
+pub(crate) struct QueryPermitWaitDeadlineScope {
+    prev: Option<Instant>,
+}
+
+impl QueryPermitWaitDeadlineScope {
+    pub(crate) fn enter(deadline: Instant) -> Self {
+        let prev = QUERY_PERMIT_WAIT_DEADLINE.with(|cell| {
+            let old = cell.get();
+            let next = match old {
+                Some(existing) => existing.min(deadline),
+                None => deadline,
+            };
+            cell.set(Some(next));
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for QueryPermitWaitDeadlineScope {
+    fn drop(&mut self) {
+        QUERY_PERMIT_WAIT_DEADLINE.with(|cell| cell.set(self.prev));
+    }
+}
+
 /// Execution lane assigned to an incoming read query by [`QueryConcurrencyGovernor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryLane {
@@ -739,6 +770,10 @@ impl QueryConcurrencyGovernor {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Option<QueryPermit<'_>> {
+        let timeout = match QUERY_PERMIT_WAIT_DEADLINE.with(std::cell::Cell::get) {
+            Some(cap) => timeout.min(cap.saturating_duration_since(Instant::now())),
+            None => timeout,
+        };
         let class = WAIT_CLASS.get();
         let pool = wait_class_pool(class);
         let cancelled = || cancel.is_some_and(|flag| flag.load(AtomicOrdering::Acquire));

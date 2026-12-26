@@ -465,13 +465,55 @@ impl Default for QueryExecutionContext {
     }
 }
 
+thread_local! {
+    static QUERY_DEADLINE_CAP: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scoped upper bound on statement execution deadlines on the current thread.
+pub(crate) struct QueryDeadlineCapScope {
+    prev: Option<Instant>,
+}
+
+impl QueryDeadlineCapScope {
+    pub(crate) fn enter(deadline: Instant) -> Self {
+        let prev = QUERY_DEADLINE_CAP.with(|cell| {
+            let old = cell.get();
+            let next = match old {
+                Some(existing) => existing.min(deadline),
+                None => deadline,
+            };
+            cell.set(Some(next));
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for QueryDeadlineCapScope {
+    fn drop(&mut self) {
+        QUERY_DEADLINE_CAP.with(|cell| cell.set(self.prev));
+    }
+}
+
+pub(crate) fn clamp_query_deadline(deadline: Option<Instant>) -> Option<Instant> {
+    let cap = QUERY_DEADLINE_CAP.with(std::cell::Cell::get);
+    match (deadline, cap) {
+        (Some(d), Some(c)) => Some(d.min(c)),
+        (Some(d), None) => Some(d),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
 impl QueryExecutionContext {
     pub fn new(
         max_query_ms: Option<u64>,
         max_memory_bytes: usize,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Self {
-        let deadline = max_query_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let deadline =
+            clamp_query_deadline(max_query_ms.map(|ms| Instant::now() + Duration::from_millis(ms)));
         Self {
             deadline,
             cancel: cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
@@ -500,7 +542,8 @@ impl QueryExecutionContext {
     /// Anchor the execution deadline to a specific query start instant so lock waits
     /// before context creation are counted consistently with the overall query budget.
     pub fn with_start_deadline(mut self, start: Instant, max_query_ms: Option<u64>) -> Self {
-        self.deadline = max_query_ms.map(|ms| start + Duration::from_millis(ms));
+        self.deadline =
+            clamp_query_deadline(max_query_ms.map(|ms| start + Duration::from_millis(ms)));
         self
     }
 
@@ -131760,6 +131803,162 @@ pub fn is_read_only_sql_stmt(stmt: &Statement) -> bool {
     is_read_only_stmt(stmt)
 }
 
+/// Returns `true` iff executing `stmt` never mutates database state.
+///
+/// Matches [`is_read_only_stmt`], plus `SLICE VIDEO`, `MINE SCENARIOS`, `EXPORT LEROBOT`,
+/// `REHYDRATE TRAJECTORY`, and `EXPLAIN` / `EXPLAIN PLAN` / `EXPLAIN ESTIMATE` of any statement.
+/// `EXPLAIN ANALYZE` delegates to its inner statement. `EXECUTE` is excluded because the named
+/// prepared statement may be replaced by a write between checks.
+pub fn stmt_never_writes(s: &Statement) -> bool {
+    match s {
+        Statement::Select(_)
+        | Statement::BeginTx { .. }
+        | Statement::CommitTx { .. }
+        | Statement::RollbackTx { .. }
+        | Statement::Savepoint { .. }
+        | Statement::ReleaseSavepoint { .. }
+        | Statement::RollbackToSavepoint { .. }
+        | Statement::ShowIndexes
+        | Statement::ShowRoles
+        | Statement::SetRole { .. }
+        | Statement::ShowPolicies
+        | Statement::ShowEncryptionKeys
+        | Statement::ShowEncryptionStatus
+        | Statement::Listen { .. }
+        | Statement::ShowTriggers
+        | Statement::ShowTree { .. }
+        | Statement::ShowLineage
+        | Statement::ShowTimeline { .. }
+        | Statement::ShowTables
+        | Statement::ShowViews
+        | Statement::ShowTiers
+        | Statement::ShowQueries { .. }
+        | Statement::DescribeTable { .. }
+        | Statement::ShowDictionaries
+        | Statement::CheckTable { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::ShowDatabases
+        | Statement::UseDatabase { .. }
+        | Statement::ShowProcesses
+        | Statement::AnalyzeCache { .. }
+        | Statement::AnalyzeVoice { .. }
+        | Statement::SyncMultimodal { .. }
+        | Statement::DiffExperiments { .. }
+        | Statement::DiffTrajectories { .. }
+        | Statement::DiffTrajectoryFailureCluster { .. }
+        | Statement::AnalyzeKvCache { .. }
+        | Statement::DetectAgentLoops { .. }
+        | Statement::ScanMerklePii { .. }
+        | Statement::ScanMerklePatterns { .. }
+        | Statement::SearchMerkleBm25 { .. }
+        | Statement::DiscoverCausalForks { .. }
+        | Statement::SimulateKvRouting { .. }
+        | Statement::AnalyzeCohortRetention { .. }
+        | Statement::AnalyzeDrift { .. }
+        | Statement::DetectChangepoints { .. }
+        | Statement::AnalyzeCorrelation { .. }
+        | Statement::ShowExternalTables
+        | Statement::ShowBranches { .. }
+        | Statement::DiffBranch { .. }
+        | Statement::ShowContinuousAlerts { .. }
+        | Statement::ShowAlertHistory { .. }
+        | Statement::ShowRollupViews { .. }
+        | Statement::ShowStreamSources { .. }
+        | Statement::ShowCdcSinks { .. }
+        | Statement::ShowGeoResidencyPolicies
+        | Statement::ShowReplicationStatus
+        | Statement::ShowAttestationPublicKey
+        | Statement::ShowTrainingStreamStats { .. }
+        | Statement::Stats
+        | Statement::VerifyIntegrity
+        | Statement::VerifyCompliance
+        | Statement::ProveTrace { .. }
+        | Statement::ProveErasure { .. }
+        | Statement::VerifyProof { .. }
+        | Statement::AnalyzeCompaction { .. }
+        | Statement::ClusterFailures { .. }
+        | Statement::HybridSearch { .. }
+        | Statement::MineDpo { .. }
+        | Statement::MineGrpo { .. }
+        | Statement::RecallMemory { .. }
+        | Statement::SliceVideo { .. }
+        | Statement::MineScenarios { .. }
+        | Statement::ExportLeRobot { .. }
+        | Statement::RehydrateTrajectory { .. }
+        | Statement::Explain(_)
+        | Statement::ExplainEstimate(_) => true,
+        Statement::SetOp { left, right, .. } => stmt_never_writes(left) && stmt_never_writes(right),
+        Statement::ExplainAnalyze(inner) => stmt_never_writes(inner),
+        Statement::CreateTable { .. }
+        | Statement::CreateCustomTable { .. }
+        | Statement::AlterTable { .. }
+        | Statement::RenameTable { .. }
+        | Statement::TruncateTable { .. }
+        | Statement::DropTable { .. }
+        | Statement::InsertInto { .. }
+        | Statement::UpdateTable { .. }
+        | Statement::DeleteFrom { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::DropIndex { .. }
+        | Statement::AnalyzeTable { .. }
+        | Statement::CreateRole { .. }
+        | Statement::DropRole { .. }
+        | Statement::GrantRole { .. }
+        | Statement::RevokeRole { .. }
+        | Statement::CreatePolicy { .. }
+        | Statement::DropPolicy { .. }
+        | Statement::CreateEncryptionKey { .. }
+        | Statement::RotateEncryptionKey { .. }
+        | Statement::ShredEncryptionKey { .. }
+        | Statement::PrepareStmt { .. }
+        | Statement::ExecutePrepared { .. }
+        | Statement::DeallocatePrepared { .. }
+        | Statement::CopyTo { .. }
+        | Statement::CopyFrom { .. }
+        | Statement::Notify { .. }
+        | Statement::CreateTrigger { .. }
+        | Statement::DropTrigger { .. }
+        | Statement::RestorePitr { .. }
+        | Statement::CreateView { .. }
+        | Statement::CreateMaterializedView { .. }
+        | Statement::CreateClickHouseMv { .. }
+        | Statement::RefreshMaterializedView { .. }
+        | Statement::DropMaterializedView { .. }
+        | Statement::CreateDictionary { .. }
+        | Statement::DropDictionary { .. }
+        | Statement::ReloadDictionary { .. }
+        | Statement::ArchiveToTape { .. }
+        | Statement::RestoreFromTape { .. }
+        | Statement::ApplyRetention
+        | Statement::BackupTo { .. }
+        | Statement::DeleteUser { .. }
+        | Statement::PurgeTrace { .. }
+        | Statement::Vacuum
+        | Statement::VacuumTable { .. }
+        | Statement::OptimizeTable { .. }
+        | Statement::CreateDatabase { .. }
+        | Statement::DropDatabase { .. }
+        | Statement::KillQuery { .. }
+        | Statement::SystemCmd(_)
+        | Statement::CreateExternalTable { .. }
+        | Statement::DropExternalTable { .. }
+        | Statement::PromoteDataset { .. }
+        | Statement::Replay { .. }
+        | Statement::UpdateTrainingPriority { .. }
+        | Statement::CreateBranch { .. }
+        | Statement::MergeBranch { .. }
+        | Statement::DropBranch { .. }
+        | Statement::CreateContinuousAlert { .. }
+        | Statement::DropContinuousAlert { .. }
+        | Statement::CreateRollupView { .. }
+        | Statement::DropRollupView { .. }
+        | Statement::SetGeoResidencyPolicy { .. }
+        | Statement::DropGeoResidencyPolicy { .. }
+        | Statement::Flush
+        | Statement::Compact => false,
+    }
+}
+
 /// Returns `true` if `sql` is read-only (or unparseable and does NOT begin with a mutating SQL
 /// keyword, so genuine `SELECT` syntax errors return 400 rather than 503 on Multi-Raft replicas).
 pub fn is_read_only_sql_allow_parse_err(sql: &str) -> bool {
@@ -152833,6 +153032,201 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stmt_never_writes_covers_every_statement_variant_exhaustively() {
+        fn classify_without_wildcard(stmt: &Statement) -> bool {
+            match stmt {
+                Statement::Select(_)
+                | Statement::BeginTx { .. }
+                | Statement::CommitTx { .. }
+                | Statement::RollbackTx { .. }
+                | Statement::Savepoint { .. }
+                | Statement::ReleaseSavepoint { .. }
+                | Statement::RollbackToSavepoint { .. }
+                | Statement::ShowIndexes
+                | Statement::ShowRoles
+                | Statement::SetRole { .. }
+                | Statement::ShowPolicies
+                | Statement::ShowEncryptionKeys
+                | Statement::ShowEncryptionStatus
+                | Statement::Listen { .. }
+                | Statement::ShowTriggers
+                | Statement::ShowTree { .. }
+                | Statement::ShowLineage
+                | Statement::ShowTimeline { .. }
+                | Statement::ShowTables
+                | Statement::ShowViews
+                | Statement::ShowTiers
+                | Statement::ShowQueries { .. }
+                | Statement::DescribeTable { .. }
+                | Statement::ShowDictionaries
+                | Statement::CheckTable { .. }
+                | Statement::ShowCreate { .. }
+                | Statement::ShowDatabases
+                | Statement::UseDatabase { .. }
+                | Statement::ShowProcesses
+                | Statement::AnalyzeCache { .. }
+                | Statement::AnalyzeVoice { .. }
+                | Statement::SyncMultimodal { .. }
+                | Statement::DiffExperiments { .. }
+                | Statement::DiffTrajectories { .. }
+                | Statement::DiffTrajectoryFailureCluster { .. }
+                | Statement::AnalyzeKvCache { .. }
+                | Statement::DetectAgentLoops { .. }
+                | Statement::ScanMerklePii { .. }
+                | Statement::ScanMerklePatterns { .. }
+                | Statement::SearchMerkleBm25 { .. }
+                | Statement::DiscoverCausalForks { .. }
+                | Statement::SimulateKvRouting { .. }
+                | Statement::AnalyzeCohortRetention { .. }
+                | Statement::AnalyzeDrift { .. }
+                | Statement::DetectChangepoints { .. }
+                | Statement::AnalyzeCorrelation { .. }
+                | Statement::ShowExternalTables
+                | Statement::ShowBranches { .. }
+                | Statement::DiffBranch { .. }
+                | Statement::ShowContinuousAlerts { .. }
+                | Statement::ShowAlertHistory { .. }
+                | Statement::ShowRollupViews { .. }
+                | Statement::ShowStreamSources { .. }
+                | Statement::ShowCdcSinks { .. }
+                | Statement::ShowGeoResidencyPolicies
+                | Statement::ShowReplicationStatus
+                | Statement::ShowAttestationPublicKey
+                | Statement::ShowTrainingStreamStats { .. }
+                | Statement::Stats
+                | Statement::VerifyIntegrity
+                | Statement::VerifyCompliance
+                | Statement::ProveTrace { .. }
+                | Statement::ProveErasure { .. }
+                | Statement::VerifyProof { .. }
+                | Statement::AnalyzeCompaction { .. }
+                | Statement::ClusterFailures { .. }
+                | Statement::HybridSearch { .. }
+                | Statement::MineDpo { .. }
+                | Statement::MineGrpo { .. }
+                | Statement::RecallMemory { .. }
+                | Statement::SliceVideo { .. }
+                | Statement::MineScenarios { .. }
+                | Statement::ExportLeRobot { .. }
+                | Statement::RehydrateTrajectory { .. }
+                | Statement::Explain(_)
+                | Statement::ExplainEstimate(_) => true,
+                Statement::SetOp { left, right, .. } => {
+                    classify_without_wildcard(left) && classify_without_wildcard(right)
+                }
+                Statement::ExplainAnalyze(inner) => classify_without_wildcard(inner),
+                Statement::CreateTable { .. }
+                | Statement::CreateCustomTable { .. }
+                | Statement::AlterTable { .. }
+                | Statement::RenameTable { .. }
+                | Statement::TruncateTable { .. }
+                | Statement::DropTable { .. }
+                | Statement::InsertInto { .. }
+                | Statement::UpdateTable { .. }
+                | Statement::DeleteFrom { .. }
+                | Statement::CreateIndex { .. }
+                | Statement::DropIndex { .. }
+                | Statement::AnalyzeTable { .. }
+                | Statement::CreateRole { .. }
+                | Statement::DropRole { .. }
+                | Statement::GrantRole { .. }
+                | Statement::RevokeRole { .. }
+                | Statement::CreatePolicy { .. }
+                | Statement::DropPolicy { .. }
+                | Statement::CreateEncryptionKey { .. }
+                | Statement::RotateEncryptionKey { .. }
+                | Statement::ShredEncryptionKey { .. }
+                | Statement::PrepareStmt { .. }
+                | Statement::ExecutePrepared { .. }
+                | Statement::DeallocatePrepared { .. }
+                | Statement::CopyTo { .. }
+                | Statement::CopyFrom { .. }
+                | Statement::Notify { .. }
+                | Statement::CreateTrigger { .. }
+                | Statement::DropTrigger { .. }
+                | Statement::RestorePitr { .. }
+                | Statement::CreateView { .. }
+                | Statement::CreateMaterializedView { .. }
+                | Statement::CreateClickHouseMv { .. }
+                | Statement::RefreshMaterializedView { .. }
+                | Statement::DropMaterializedView { .. }
+                | Statement::CreateDictionary { .. }
+                | Statement::DropDictionary { .. }
+                | Statement::ReloadDictionary { .. }
+                | Statement::ArchiveToTape { .. }
+                | Statement::RestoreFromTape { .. }
+                | Statement::ApplyRetention
+                | Statement::BackupTo { .. }
+                | Statement::DeleteUser { .. }
+                | Statement::PurgeTrace { .. }
+                | Statement::Vacuum
+                | Statement::VacuumTable { .. }
+                | Statement::OptimizeTable { .. }
+                | Statement::CreateDatabase { .. }
+                | Statement::DropDatabase { .. }
+                | Statement::KillQuery { .. }
+                | Statement::SystemCmd(_)
+                | Statement::CreateExternalTable { .. }
+                | Statement::DropExternalTable { .. }
+                | Statement::PromoteDataset { .. }
+                | Statement::Replay { .. }
+                | Statement::UpdateTrainingPriority { .. }
+                | Statement::CreateBranch { .. }
+                | Statement::MergeBranch { .. }
+                | Statement::DropBranch { .. }
+                | Statement::CreateContinuousAlert { .. }
+                | Statement::DropContinuousAlert { .. }
+                | Statement::CreateRollupView { .. }
+                | Statement::DropRollupView { .. }
+                | Statement::SetGeoResidencyPolicy { .. }
+                | Statement::DropGeoResidencyPolicy { .. }
+                | Statement::Flush
+                | Statement::Compact => false,
+            }
+        }
+
+        let cases: &[(&str, bool, bool, bool)] = &[
+            // (sql, expected_never_writes, expected_is_read_only, expected_requires_intent)
+            ("SELECT 1", true, true, false),
+            ("USE default", true, true, false),
+            ("CHECK TABLE spans", true, true, false),
+            ("PROVE TRACE '0102030405060708090a0b0c0d0e0f10'", true, true, false),
+            ("VERIFY PROOF '{}'", true, true, false),
+            ("LISTEN 'ch'", true, true, false),
+            ("COMMIT", true, true, true),
+            ("SLICE VIDEO 'trk' FROM 0 TO 10", true, false, false),
+            ("MINE SCENARIOS", true, false, false),
+            ("EXPORT LEROBOT 'ep1'", true, false, false),
+            ("REHYDRATE TRAJECTORY '0102030405060708090a0b0c0d0e0f10'", true, false, false),
+            ("EXPLAIN INSERT INTO t VALUES (1)", true, false, false),
+            ("EXPLAIN PLAN DROP TABLE t", true, false, false),
+            ("EXPLAIN ESTIMATE ANALYZE TABLE spans", true, false, false),
+            ("EXPLAIN ANALYZE SELECT 1", true, true, false),
+            ("EXPLAIN ANALYZE SLICE VIDEO 'trk' FROM 0 TO 10", true, false, false),
+            ("EXPLAIN ANALYZE INSERT INTO t VALUES (1)", false, false, true),
+            ("EXPLAIN ANALYZE ANALYZE TABLE spans", false, false, true),
+            ("EXPLAIN ANALYZE EXECUTE nosuch", false, false, true),
+            ("EXECUTE nosuch", false, false, true),
+            ("INSERT INTO t VALUES (1)", false, false, true),
+            ("ANALYZE TABLE spans", false, false, true),
+            ("REPLAY '0102030405060708090a0b0c0d0e0f10' FROM STEP 0", false, false, true),
+            ("NOTIFY 'ch', 'hi'", false, false, true),
+        ];
+        for &(sql, exp_nw, exp_ro, exp_intent) in cases {
+            let stmt = crate::query::parser::parse_query(sql)
+                .unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+            assert_eq!(classify_without_wildcard(&stmt), exp_nw, "match `{sql}`");
+            assert_eq!(stmt_never_writes(&stmt), exp_nw, "stmt_never_writes `{sql}`");
+            assert_eq!(is_read_only_sql_stmt(&stmt), exp_ro, "is_read_only_sql_stmt `{sql}`");
+            assert_eq!(
+                crate::engine::audit::requires_intent(&stmt),
+                exp_intent,
+                "requires_intent `{sql}`"
+            );
+        }
     }
 }
 #[cfg(test)]
