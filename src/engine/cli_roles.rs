@@ -320,6 +320,49 @@ impl Plan {
     }
 }
 
+/// Remove in-memory `OidcScoped` roles from `ephemeral_roles` when the staged store already
+/// carries a non-superuser, non-admin record of the same name so writer role changes take effect
+/// on the next reader refresh.
+///
+/// - Stored role with `!is_superuser && !can_admin`: remove the ephemeral entry.
+/// - Stored role with `is_superuser || can_admin`: keep the ephemeral entry so active requests do
+///   not inherit elevated privileges.
+/// - No stored role (`Ok(None)`, including delete markers): keep the ephemeral entry because the
+///   writer's record may not have arrived yet.
+/// - Lookup error (`Err(_)`): remove all `OidcScoped` entries and stop inspecting so the refresh
+///   completes and the stored catalog decides.
+pub(super) fn prune_reader_ephemeral_oidc_roles(
+    ephemeral_roles: &mut HashMap<String, (GrantedRole, RoleOrigin)>,
+    staged: &EvalLsmStore,
+) {
+    let mut to_remove = Vec::new();
+    let mut drop_all_oidc = false;
+    for (name, (_, origin)) in ephemeral_roles.iter() {
+        if *origin != RoleOrigin::OidcScoped {
+            continue;
+        }
+        match staged.get_role_with_origin(name) {
+            Ok(Some((stored, _))) => {
+                if !stored.is_superuser && !stored.can_admin {
+                    to_remove.push(name.clone());
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                drop_all_oidc = true;
+                break;
+            }
+        }
+    }
+    if drop_all_oidc {
+        ephemeral_roles.retain(|_, (_, origin)| *origin != RoleOrigin::OidcScoped);
+    } else {
+        for name in to_remove {
+            ephemeral_roles.remove(&name);
+        }
+    }
+}
+
 impl TrajectDb {
     pub(super) fn plan_reader_roles(
         &self,
@@ -572,5 +615,30 @@ mod tests {
         assert!(oidc.contains("OIDC-scoped"), "{oidc}");
         assert!(!oidc.contains("DROP ROLE"), "{oidc}");
         assert!(!oidc.contains("created by SQL"), "{oidc}");
+    }
+
+    #[test]
+    fn prune_reader_ephemeral_oidc_roles_keeps_entry_on_delete_mark() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb-reader-oidc-prune-{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let mut staged = EvalLsmStore::open(&dir, 512 * 1024).unwrap();
+        staged.delete_role("oidc_viewer_abc", 100).unwrap();
+        let role = GrantedRole::from(RoleDef {
+            role_name: "oidc_viewer_abc".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        });
+        let mut ephemeral = HashMap::new();
+        ephemeral.insert("oidc_viewer_abc".into(), (role, RoleOrigin::OidcScoped));
+        prune_reader_ephemeral_oidc_roles(&mut ephemeral, &staged);
+        assert!(ephemeral.contains_key("oidc_viewer_abc"));
+        drop(staged);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

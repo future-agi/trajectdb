@@ -14908,6 +14908,7 @@ impl TrajectDb {
                         .inner
                         .write()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    cli_roles::prune_reader_ephemeral_oidc_roles(&mut db.ephemeral_roles, &staged);
                     let cli = self.plan_reader_roles(&db, &staged);
                     let latch_exists = self.storage_root.join("cli_auth_latched").exists();
                     let prev_lsm = std::mem::replace(&mut db.eval_lsm, staged);
@@ -15254,6 +15255,7 @@ impl TrajectDb {
                 // The new role catalog and CLI overlay must agree before either
                 // is installed. Publish the combined cache only once below.
                 if let Some(staged) = staged_ro_eval_lsm {
+                    cli_roles::prune_reader_ephemeral_oidc_roles(&mut db.ephemeral_roles, &staged);
                     let cli = self.plan_reader_roles(&db, &staged);
                     let latch_exists = self.storage_root.join("cli_auth_latched").exists();
                     db.eval_lsm = staged;
@@ -15265,6 +15267,11 @@ impl TrajectDb {
                         Err(error) => self.revoke_reader_cli_roles(&mut db, &error),
                     }
                 } else if eval_ssts_changed && self.read_only {
+                    let db_ref = &mut *db;
+                    cli_roles::prune_reader_ephemeral_oidc_roles(
+                        &mut db_ref.ephemeral_roles,
+                        &db_ref.eval_lsm,
+                    );
                     let cli = self.plan_reader_roles(&db, &db.eval_lsm);
                     let latch_exists = self.storage_root.join("cli_auth_latched").exists();
                     match cli {
