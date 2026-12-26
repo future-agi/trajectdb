@@ -926,3 +926,72 @@ fn custom_table_where_on_select_alias_with_default_extra_columns() {
         }
     });
 }
+
+#[test]
+fn dotted_attr_queries_do_not_prune_by_builtin_column_hints() {
+    with_uncached_db(|db| {
+        let builtin_tid = TraceId::from_hex("000000000000000000000000000000a1").unwrap();
+        let attr_tid = TraceId::from_hex("000000000000000000000000000000b2").unwrap();
+        let mut sp = Span {
+            trace_id: builtin_tid,
+            span_id: SpanId::new_random(),
+            name: "llm.call".into(),
+            model: "gpt-4o".into(),
+            cost_usd: 1.0,
+            start_ns: 1_790_000_000_000_000_000,
+            end_ns: 1_790_000_000_001_000_000,
+            ..Default::default()
+        };
+        sp.attributes
+            .insert("model".into(), JsonValue::String("claude-x".into()));
+        sp.attributes.insert(
+            "gen_ai.request.model".into(),
+            JsonValue::String("claude-x".into()),
+        );
+        sp.attributes.insert("cost".into(), JsonValue::Int(9));
+        sp.attributes
+            .insert("trace_id".into(), JsonValue::String(attr_tid.to_hex()));
+        db.ingest_spans(vec![sp]).unwrap();
+
+        let tid_sql = format!(
+            "SELECT count() FROM spans WHERE attrs_string.trace_id IN ('{}')",
+            attr_tid.to_hex()
+        );
+        for flush in [false, true] {
+            if flush {
+                db.flush().unwrap();
+            }
+            for sql in [
+                "SELECT count() FROM spans WHERE attrs_string.model = 'claude-x'",
+                "SELECT count() FROM spans WHERE spans.attrs_string.model = 'claude-x'",
+                "SELECT count() FROM spans WHERE attributes.model = 'claude-x'",
+                "SELECT count() FROM spans WHERE attributes.gen_ai.request.model = 'claude-x'",
+                "SELECT count() FROM spans WHERE attrs_number.cost > 5",
+                "SELECT count() FROM spans WHERE attrs_string.model LIKE '%claude%'",
+                tid_sql.as_str(),
+            ] {
+                assert_eq!(
+                    rows(db, sql),
+                    vec![vec![Int(1)]],
+                    "{sql} failed with flushed={flush}"
+                );
+            }
+            // Positive controls: built-in columns still evaluate against built-in fields.
+            assert_eq!(
+                rows(db, "SELECT count() FROM spans WHERE model = 'gpt-4o'"),
+                vec![vec![Int(1)]],
+                "built-in model hit failed with flushed={flush}"
+            );
+            assert_eq!(
+                rows(db, "SELECT count() FROM spans WHERE model = 'claude-x'"),
+                vec![vec![Int(0)]],
+                "built-in model miss failed with flushed={flush}"
+            );
+            assert_eq!(
+                rows(db, "SELECT count() FROM spans WHERE cost > 5"),
+                vec![vec![Int(0)]],
+                "built-in cost miss failed with flushed={flush}"
+            );
+        }
+    });
+}

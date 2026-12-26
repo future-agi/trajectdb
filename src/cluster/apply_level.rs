@@ -977,6 +977,14 @@ pub const LEVEL_VECTOR_RANK_READS_ROWS: u32 = 3;
 /// apply identically across every replica.
 pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 
+/// First level at which Multi-Raft apply suppresses built-in span column planner hints
+/// (zonemap/bloom equality and range hints, trigram bloom needles, and `trace_id` IN-list
+/// pruning) for dotted attribute names (`attributes.<key>`, `attrs_string.<key>`,
+/// `attrs_number.<key>`, `attrs_bool.<key>`). Below this level (levels 1 and 2, plus unstamped
+/// Multi-Raft entries), replicated apply keeps the v1.13.2 planner hint behaviour so entries
+/// committed under earlier builds produce identical results across mixed-version replicas.
+pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
+
 /// First level at which Multi-Raft apply uses a per-backup `.copy-<16 hex>.restore.tmp` staging
 /// filename and caps copied outside archived-tape basenames at 241 bytes (falling back to
 /// `<index>_archive.ttape`), matching single-node backups and standalone migrations. Below this
@@ -1057,6 +1065,7 @@ std::thread_local! {
     static WORKER_LEGACY_PRE_PROJECTION_LIMIT: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_DOTTED_ATTR_ROW_PATH: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -1169,6 +1178,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_pre_projection_limit: bool,
     legacy_iceberg_monotonic_timestamps: bool,
     legacy_sql_ordinal_and_alias_rules: bool,
+    legacy_dotted_attr_row_path: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -1219,6 +1229,7 @@ impl ApplyContextSnapshot {
             || self.legacy_pre_projection_limit
             || self.legacy_iceberg_monotonic_timestamps
             || self.legacy_sql_ordinal_and_alias_rules
+            || self.legacy_dotted_attr_row_path
     }
 }
 
@@ -1613,6 +1624,18 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
     !apply_semantics_at_least_forwarded(LEVEL_SPAN_PATH_TOP_N)
 }
 
+/// Returns `true` when dotted span attribute names (`attributes.<key>`, `attrs_string.<key>`,
+/// `attrs_number.<key>`, `attrs_bool.<key>`) must preserve pre-level-3 (`v1.13.2`) planner hint
+/// behaviour on this thread or on a scoped worker executing on its behalf.
+///
+/// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
+/// and Multi-Raft entries at or above [`LEVEL_DOTTED_ATTR_ROW_PATH`].
+#[inline]
+pub(crate) fn legacy_dotted_attr_row_path_active() -> bool {
+    !apply_semantics_at_least_forwarded(LEVEL_DOTTED_ATTR_ROW_PATH)
+        || WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(Cell::get)
+}
+
 /// Returns `true` when span fallback pre-filtering must keep pre-level-3 (`v1.13.2`) evaluation
 /// order on this thread or on a scoped worker executing on its behalf.
 ///
@@ -1761,6 +1784,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_pre_projection_limit: legacy_pre_projection_limit_active(),
         legacy_iceberg_monotonic_timestamps: legacy_iceberg_monotonic_timestamps_active(),
         legacy_sql_ordinal_and_alias_rules: legacy_sql_ordinal_and_alias_rules_active(),
+        legacy_dotted_attr_row_path: legacy_dotted_attr_row_path_active(),
     }
 }
 
@@ -1813,6 +1837,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_pre_proj_limit: bool,
         prev_iceberg_ts: bool,
         prev_sql_ordinal_alias: bool,
+        prev_dotted_attr_row_path: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1876,6 +1901,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS.with(|c| c.set(self.prev_iceberg_ts));
             WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES
                 .with(|c| c.set(self.prev_sql_ordinal_alias));
+            WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(|c| c.set(self.prev_dotted_attr_row_path));
         }
     }
     let _restore = Restore {
@@ -1966,6 +1992,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_iceberg_monotonic_timestamps)),
         prev_sql_ordinal_alias: WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES
             .with(|c| c.replace(ctx.legacy_sql_ordinal_and_alias_rules)),
+        prev_dotted_attr_row_path: WORKER_LEGACY_DOTTED_ATTR_ROW_PATH
+            .with(|c| c.replace(ctx.legacy_dotted_attr_row_path)),
     };
     f()
 }
@@ -4137,6 +4165,100 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
             assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
         }
+    }
+
+    #[test]
+    fn worker_pool_forwards_level3_dotted_attr_row_path_gate() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        assert_eq!(LEVEL_DOTTED_ATTR_ROW_PATH, 3);
+        assert!(!legacy_dotted_attr_row_path_active());
+
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+
+        // Unstamped Multi-Raft entry keeps legacy behavior on caller and pool helpers.
+        let unstamped_helper = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 60, || {
+            assert!(legacy_dotted_attr_row_path_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(legacy_dotted_attr_row_path_active());
+                if std::thread::current().id() != caller_tid {
+                    unstamped_helper.store(true, Ordering::SeqCst);
+                }
+            });
+            let morsel_barrier = Barrier::new(2);
+            let morsel_res = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                morsel_barrier.wait();
+                (std::thread::current().id(), legacy_dotted_attr_row_path_active())
+            });
+            assert!(morsel_res.iter().any(|&(tid, _)| tid != caller_tid));
+            assert!(morsel_res.iter().all(|&(_, active)| active));
+        });
+        assert!(unstamped_helper.load(Ordering::SeqCst));
+
+        // Explicit levels 1 and 2 keep legacy behavior across both pool types and snapshots.
+        for level in [1u32, LEVEL_DOTTED_ATTR_ROW_PATH - 1] {
+            let helper_checked = AtomicBool::new(false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 60 + u64::from(level), || {
+                let _level = ApplyLevelScope::enter(level);
+                assert!(legacy_dotted_attr_row_path_active());
+                let snap = capture_apply_context();
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    assert!(legacy_dotted_attr_row_path_active());
+                    if std::thread::current().id() != caller_tid {
+                        helper_checked.store(true, Ordering::SeqCst);
+                    }
+                });
+                let saw_legacy = std::thread::spawn(move || {
+                    with_apply_context(snap, legacy_dotted_attr_row_path_active)
+                })
+                .join()
+                .unwrap();
+                assert!(saw_legacy, "level={level} must preserve legacy dotted-attr flag");
+            });
+            assert!(
+                helper_checked.load(Ordering::SeqCst),
+                "level={level}: helper thread must run"
+            );
+        }
+
+        // Level 3 activates the updated behavior on caller and pool helpers.
+        let helper_checked_l3 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 63, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+            assert!(!legacy_dotted_attr_row_path_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_dotted_attr_row_path_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
+
+        // Standalone single-node migrations outside Multi-Raft run at level 3.
+        let helper_checked_mig = AtomicBool::new(false);
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!legacy_dotted_attr_row_path_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_dotted_attr_row_path_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_mig.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_mig.load(Ordering::SeqCst));
     }
 
     /// Names of the `LEVEL_*` constants with the value 3. Real constants start at column 0.
