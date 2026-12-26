@@ -14459,6 +14459,7 @@ impl ShardRaftGroup {
                 principal,
             )?;
         }
+        crate::server::routes::precheck_json_object_body_write(method, path, &req.body)?;
         if method == "POST" && path == "/api/v1/robotics/mcap" {
             crate::server::routes::precheck_robotics_mcap_request(&self.db, req, principal)?;
         }
@@ -16452,18 +16453,24 @@ impl ShardRaftGroup {
                 }
                 let mut spans = MultiRaftCmd::parse_spans_json(spans_json)?;
                 writes_spans = !spans.is_empty();
-                if self.db.is_pii_redaction_enabled() {
-                    let propose_level = self
-                        .runtime
-                        .lock()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                        .effective_apply_level();
-                    geo_pre_checked_level = Some(propose_level);
-                    {
+                if !spans.is_empty() {
+                    let (is_leader, propose_level) = {
+                        let rt = self
+                            .runtime
+                            .lock()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        (rt.node.role == RaftRole::Leader, rt.effective_apply_level())
+                    };
+                    if is_leader {
+                        geo_pre_checked_level = Some(propose_level);
                         let _level =
                             crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
                         self.db.enforce_geo_residency_for_spans(&spans)?;
+                    } else {
+                        geo_pre_checked_level = Some(0);
                     }
+                }
+                if self.db.is_pii_redaction_enabled() {
                     let mut redacted_any = false;
                     for sp in &mut spans {
                         if crate::model::pii::redact_span_pii(sp) > 0 {
@@ -16610,6 +16617,23 @@ impl ShardRaftGroup {
                 self.db
                     .custom_tables()
                     .materialize_row_defaults(&actual_table, &mut rows)?;
+                if !rows.is_empty() {
+                    let (is_leader, propose_level) = {
+                        let rt = self
+                            .runtime
+                            .lock()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        (rt.node.role == RaftRole::Leader, rt.effective_apply_level())
+                    };
+                    if is_leader {
+                        geo_pre_checked_level = Some(propose_level);
+                        let _level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
+                        self.db.enforce_geo_residency_for_maps(&rows)?;
+                    } else {
+                        geo_pre_checked_level = Some(0);
+                    }
+                }
                 let rows_arr = JsonValue::Array(rows.into_iter().map(JsonValue::Object).collect());
                 batch_needs_non_finite_float = rows_arr.needs_internal_encoding();
                 *rows_json = rows_arr.to_internal_string();

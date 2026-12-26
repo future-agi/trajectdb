@@ -743,6 +743,9 @@ impl QueryConcurrencyGovernor {
         let pool = wait_class_pool(class);
         let cancelled = || cancel.is_some_and(|flag| flag.load(AtomicOrdering::Acquire));
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if crate::cluster::multi_raft::current_raft_apply_entry().is_some() {
+            return Some(self.record_acquired(&mut guard, lane, pool));
+        }
         if cancelled() {
             return None;
         }
@@ -1774,5 +1777,55 @@ mod wait_class_tests {
             assert_eq!(st.pool_active, [0, 0]);
             assert_eq!(st.pool_waiting, [0, 0]);
         }
+    }
+
+    #[test]
+    fn query_governor_grants_permit_immediately_inside_raft_apply_entry_only() {
+        let gov = QueryConcurrencyGovernor::with_lanes(1, 1);
+        let held = gov
+            .try_acquire_lane(QueryLane::Heavy)
+            .expect("occupy the single query slot");
+
+        // Outside an entry, saturated governor rejects immediately on zero timeout.
+        assert!(gov.acquire_lane_timeout(QueryLane::Fast, Duration::ZERO).is_none());
+        assert!(gov.acquire_lane_timeout(QueryLane::Heavy, Duration::ZERO).is_none());
+
+        // A single-server migration sets ReplicatedApplyGuard without a Raft apply entry;
+        // it is NOT inside an entry and must still obey the query slot limit.
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(crate::engine::in_replicated_apply());
+            assert!(crate::cluster::multi_raft::current_raft_apply_entry().is_none());
+            assert!(gov.acquire_lane_timeout(QueryLane::Fast, Duration::ZERO).is_none());
+            assert!(gov.acquire_lane_timeout(QueryLane::Heavy, Duration::ZERO).is_none());
+        }
+
+        // Inside a Multi-Raft apply entry, permits are granted immediately on both lanes
+        // (even when saturated and even if a cancel flag is set), and release cleanly on drop.
+        let cancelled = AtomicBool::new(true);
+        let rejected_before = gov.snapshot().rejected_total;
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            let p_fast = gov
+                .acquire_lane_timeout_with_cancel(
+                    QueryLane::Fast,
+                    Duration::ZERO,
+                    Some(&cancelled),
+                )
+                .expect("fast permit must be granted immediately inside a Raft apply entry");
+            let p_heavy = gov
+                .acquire_lane_timeout_with_cancel(
+                    QueryLane::Heavy,
+                    Duration::ZERO,
+                    Some(&cancelled),
+                )
+                .expect("heavy permit must be granted immediately inside a Raft apply entry");
+            assert_eq!(gov.active(), 3);
+            drop(p_heavy);
+            drop(p_fast);
+        });
+        assert_eq!(gov.snapshot().rejected_total, rejected_before);
+        assert_eq!(gov.active(), 1);
+        drop(held);
+        assert_eq!(gov.active(), 0);
     }
 }

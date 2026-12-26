@@ -76,9 +76,9 @@ impl McapCompression {
             "" | "none" => Ok(Self::None),
             "lz4" => Ok(Self::Lz4),
             "zstd" => Ok(Self::Zstd),
-            other => Err(DbError::Codec(format!(
-                "MCAP unsupported chunk compression '{other}'"
-            ))),
+            _ => Err(DbError::Codec(
+                "MCAP unsupported chunk compression (expected none, lz4 or zstd)".into(),
+            )),
         }
     }
 }
@@ -1292,6 +1292,23 @@ pub(crate) fn mcap_bytes_require_spec_decode(data: &[u8]) -> bool {
 /// Read and strictly verify an **MCAP v0** binary file buffer (bounds-checked, cumulative zip-bomb
 /// safe, verifying leading/trailing magic, chunk IEEE CRC-32, `DataEnd` CRC-32, and `Footer`
 /// summary CRC-32). Permits spec-optional `crc == 0` ("CRC omitted") fields.
+fn is_zstd_oom_error(msg: &str) -> bool {
+    msg.ends_with("not enough memory")
+        || ((msg.starts_with("Zstd decoder init error: ")
+            || msg.starts_with("Zstd decode error: "))
+            && msg.ends_with("out of memory"))
+}
+
+/// Map malformed-input `read_mcap` errors (`Codec` and `Corruption`) to `InvalidArgument`
+/// while preserving zstd allocation failures as server faults.
+pub(crate) fn map_mcap_read_error(err: DbError) -> DbError {
+    match err {
+        DbError::Codec(m) => DbError::InvalidArgument(m),
+        DbError::Corruption(m) if !is_zstd_oom_error(&m) => DbError::InvalidArgument(m),
+        other => other,
+    }
+}
+
 pub fn read_mcap(data: &[u8]) -> Result<McapEpisode> {
     read_mcap_inner(data, false)
 }
@@ -2098,5 +2115,51 @@ mod tests {
             assert!(ep.chunks_read >= 1);
             assert_eq!(ep.topic_for_channel(c1), Some("/imu/data"));
         }
+    }
+
+    #[test]
+    fn test_mcap_error_mapping_and_zstd_oom_text() {
+        // Pin the std::io::Error Display text that zstd 0.14 produces for
+        // ZSTD_error_memory_allocation (io::ErrorKind::OutOfMemory) alongside libzstd's
+        // "Allocation error : not enough memory" suffix, so OOM stays a server fault (500).
+        let oom_io = std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+        assert_eq!(oom_io.to_string(), "out of memory");
+
+        for oom_msg in [
+            format!("Zstd decoder init error: {oom_io}"),
+            format!("Zstd decode error: {oom_io}"),
+            "Zstd decoder init error: Allocation error : not enough memory".to_string(),
+            "Zstd decode error: Allocation error : not enough memory".to_string(),
+        ] {
+            let mapped = map_mcap_read_error(DbError::Corruption(oom_msg.clone()));
+            assert!(
+                matches!(mapped, DbError::Corruption(ref s) if s == &oom_msg),
+                "zstd OOM must stay Corruption (500), got: {mapped:?}"
+            );
+            assert_eq!(mapped.http_status(), 500);
+        }
+
+        // Client-controlled zstd decode errors (corrupt bytes or excessive window) become 400.
+        let zstd_bad = zstd_decompress_bounded(b"not-a-zstd-frame", 1024).unwrap_err();
+        assert!(matches!(zstd_bad, DbError::Corruption(ref s) if s.starts_with("Zstd decode error: ")));
+        let mapped_bad = map_mcap_read_error(zstd_bad);
+        assert!(matches!(mapped_bad, DbError::InvalidArgument(_)));
+        assert_eq!(mapped_bad.http_status(), 400);
+
+        let window_err = map_mcap_read_error(DbError::Corruption(
+            "Zstd decode error: Frame requires too much memory for decoding".into(),
+        ));
+        assert!(matches!(window_err, DbError::InvalidArgument(_)));
+        assert_eq!(window_err.http_status(), 400);
+
+        // Unsupported compression must not echo the file-supplied name (e.g. "permission denied").
+        let comp_err = McapCompression::parse("permission denied").unwrap_err();
+        let mapped_comp = map_mcap_read_error(comp_err);
+        assert!(matches!(
+            mapped_comp,
+            DbError::InvalidArgument(ref s)
+                if s == "MCAP unsupported chunk compression (expected none, lz4 or zstd)"
+        ));
+        assert!(!mapped_comp.to_string().to_ascii_lowercase().contains("permission denied"));
     }
 }

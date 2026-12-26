@@ -59290,7 +59290,8 @@ impl TrajectDb {
         }
         // Fail-closed cross-region geo-residency enforcement BEFORE MCAP sensor/span persistence!
         self.enforce_geo_residency_for_tenants(&[tenant.to_string()])?;
-        let episode = crate::ingest::mcap::read_mcap(mcap_bytes)?;
+        let episode = crate::ingest::mcap::read_mcap(mcap_bytes)
+            .map_err(crate::ingest::mcap::map_mcap_read_error)?;
         // O(M) single pass to collect active channel IDs and per-channel frame counts.
         let mut active_channels: HashSet<u16> = HashSet::with_capacity(episode.channels.len());
         let mut channel_msg_counts: HashMap<u16, usize> =
@@ -59725,7 +59726,10 @@ impl TrajectDb {
 
     /// Validate and deploy (or upgrade) a fleet-wide edge flight-recorder [`TriggerPolicy`].
     pub fn deploy_flight_trigger_policy(&self, policy: TriggerPolicy) -> Result<JsonValue> {
-        policy.verify_integrity()?;
+        policy.verify_integrity().map_err(|e| match e {
+            DbError::Corruption(m) => DbError::InvalidArgument(m),
+            other => other,
+        })?;
         let pq_signature_present =
             policy.hybrid_pq_signature.is_some() || policy.signer_key_id.is_some();
         let signer_key_id = policy.signer_key_id.clone();
@@ -60309,7 +60313,11 @@ impl TrajectDb {
             raw_bytes,
             &ts_i64,
             33_333_333,
-        )?;
+        )
+        .map_err(|e| match e {
+            DbError::Codec(m) => DbError::InvalidArgument(m),
+            other => other,
+        })?;
         let gop_count = index.gops.len();
         let frame_count = index.total_frames();
         let width = index.metadata.width;
@@ -66244,7 +66252,10 @@ impl TrajectDb {
         Ok(())
     }
 
-    fn enforce_geo_residency_for_maps(&self, rows: &[BTreeMap<String, JsonValue>]) -> Result<()> {
+    pub(crate) fn enforce_geo_residency_for_maps(
+        &self,
+        rows: &[BTreeMap<String, JsonValue>],
+    ) -> Result<()> {
         if !self.geo_residency_enforcement_active() {
             return Ok(());
         }

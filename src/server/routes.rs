@@ -4503,34 +4503,86 @@ pub(crate) fn precheck_robotics_mcap_request(
     if db.geo_residency_enforcement_active() {
         db.enforce_geo_residency_for_tenants(&[eff_tenant])?;
     }
-    if let Ok(episode) = crate::ingest::mcap::read_mcap(&mcap_bytes) {
-        let mut active_channels: std::collections::HashSet<u16> =
-            std::collections::HashSet::with_capacity(episode.channels.len());
-        for m in &episode.messages {
-            active_channels.insert(m.channel_id);
-        }
-        let master_topic = match master_channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(ch) => Some(ch.to_string()),
-            None => episode
-                .channels
-                .values()
-                .find(|ch| active_channels.contains(&ch.id))
-                .or_else(|| episode.channels.values().next())
-                .map(|ch| ch.topic.clone()),
-        };
-        if let Some(topic) = master_topic {
-            let has_topic_msgs = episode
-                .channels
-                .values()
-                .any(|ch| ch.topic == topic && active_channels.contains(&ch.id));
-            if !has_topic_msgs {
-                return Err(crate::error::DbError::NotFound(format!(
-                    "master topic '{topic}' not found in MCAP episode"
-                )));
-            }
+    let episode = crate::ingest::mcap::read_mcap(&mcap_bytes)
+        .map_err(crate::ingest::mcap::map_mcap_read_error)?;
+    let mut active_channels: std::collections::HashSet<u16> =
+        std::collections::HashSet::with_capacity(episode.channels.len());
+    for m in &episode.messages {
+        active_channels.insert(m.channel_id);
+    }
+    let master_topic = match master_channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ch) => Some(ch.to_string()),
+        None => episode
+            .channels
+            .values()
+            .find(|ch| active_channels.contains(&ch.id))
+            .or_else(|| episode.channels.values().next())
+            .map(|ch| ch.topic.clone()),
+    };
+    if let Some(topic) = master_topic {
+        let has_topic_msgs = episode
+            .channels
+            .values()
+            .any(|ch| ch.topic == topic && active_channels.contains(&ch.id));
+        if !has_topic_msgs {
+            return Err(crate::error::DbError::NotFound(format!(
+                "master topic '{topic}' not found in MCAP episode"
+            )));
         }
     }
     Ok(())
+}
+
+fn validate_json_object_body_value(
+    val: &JsonValue,
+    allow_object_array: bool,
+) -> crate::error::Result<()> {
+    let valid = match val {
+        JsonValue::Object(_) => true,
+        JsonValue::Array(items) if allow_object_array => {
+            items.iter().all(|item| matches!(item, JsonValue::Object(_)))
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else if allow_object_array {
+        Err(crate::error::DbError::InvalidArgument(
+            "request body must be a JSON object or array of JSON objects".into(),
+        ))
+    } else {
+        Err(crate::error::DbError::InvalidArgument(
+            "request body must be a JSON object".into(),
+        ))
+    }
+}
+
+/// Leader-side pre-check rejecting non-object JSON payloads on structured write routes before
+/// they enter the Raft log.
+pub(crate) fn precheck_json_object_body_write(
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> crate::error::Result<()> {
+    if !method.eq_ignore_ascii_case("POST") {
+        return Ok(());
+    }
+    let allow_object_array = match path.trim_end_matches('/') {
+        "/api/v1/media/tracks"
+        | "/api/v1/voice/sessions"
+        | "/api/v1/computer-use"
+        | "/api/v1/robotics/frames"
+        | "/api/v1/robotics/plans" => false,
+        "/api/v1/voice/turns" => true,
+        _ => return Ok(()),
+    };
+    let Ok(s) = std::str::from_utf8(body) else {
+        return Ok(());
+    };
+    let Ok(val) = json::parse(s) else {
+        return Ok(());
+    };
+    validate_json_object_body_value(&val, allow_object_array)
 }
 
 /// Leader-side pre-check for `POST /api/v1/robotics/video/ingest` and
@@ -5239,6 +5291,11 @@ fn handle_put_computer_action(
     let Ok(val) = json::parse(s) else {
         return HttpResponse::error_json(400, "invalid json");
     };
+    if crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+        && let Err(e) = validate_json_object_body_value(&val, false)
+    {
+        return db_err_to_http_resp(e);
+    }
     if let Err((st, msg)) = validate_raw_json_rls_fields(&val, &preds, "computer_actions") {
         return HttpResponse::error_json(st, &msg);
     }
@@ -5572,6 +5629,11 @@ fn handle_put_sensor_frame(
     let Ok(val) = json::parse(s) else {
         return HttpResponse::error_json(400, "invalid json");
     };
+    if crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+        && let Err(e) = validate_json_object_body_value(&val, false)
+    {
+        return db_err_to_http_resp(e);
+    }
     if let Err((st, msg)) = validate_raw_json_rls_fields(&val, &preds, "sensor_frames") {
         return HttpResponse::error_json(st, &msg);
     }
@@ -5635,6 +5697,11 @@ fn handle_put_plan(
     let Ok(val) = json::parse(s) else {
         return HttpResponse::error_json(400, "invalid json");
     };
+    if crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+        && let Err(e) = validate_json_object_body_value(&val, false)
+    {
+        return db_err_to_http_resp(e);
+    }
     if let Err((st, msg)) = validate_raw_json_rls_fields(&val, &preds, "plan_graphs") {
         return HttpResponse::error_json(st, &msg);
     }
@@ -7268,6 +7335,11 @@ fn handle_put_voice_session(
         Ok(v) => v,
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
+    if crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+        && let Err(e) = validate_json_object_body_value(&val, false)
+    {
+        return db_err_to_http_resp(e);
+    }
     if let Err((st, msg)) = validate_raw_json_rls_fields(&val, &preds, "voice_sessions") {
         return HttpResponse::error_json(st, &msg);
     }
@@ -7321,6 +7393,11 @@ fn handle_put_voice_turn(
         Ok(v) => v,
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
+    if crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+        && let Err(e) = validate_json_object_body_value(&val, true)
+    {
+        return db_err_to_http_resp(e);
+    }
     let mut authorized_sessions: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut authorized_tracks: std::collections::HashSet<String> =
@@ -7422,6 +7499,11 @@ fn handle_create_media_track(
         Ok(v) => v,
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
+    if crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+        && let Err(e) = validate_json_object_body_value(&val, false)
+    {
+        return db_err_to_http_resp(e);
+    }
     if let Err((st, msg)) = validate_raw_json_rls_fields(&val, &preds, "media_tracks") {
         return HttpResponse::error_json(st, &msg);
     }
@@ -37440,6 +37522,77 @@ mod route_fence_http_tests {
 
         drop(stateless_db);
         drop(local_db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_server_migration_is_not_inside_raft_apply_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_routes_mig_not_entry_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let object_routes = [
+            "/api/v1/media/tracks",
+            "/api/v1/voice/sessions",
+            "/api/v1/computer-use",
+            "/api/v1/robotics/frames",
+            "/api/v1/robotics/plans",
+        ];
+        let post_json = |path: &str, body: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers,
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+        };
+
+        // Under a standalone migration guard (ReplicatedApplyGuard without a Raft apply entry),
+        // non-object JSON bodies are still rejected with 400.
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(crate::engine::in_replicated_apply());
+            assert!(crate::cluster::multi_raft::current_raft_apply_entry().is_none());
+            for path in object_routes {
+                let resp = post_json(path, "[]");
+                assert_eq!(
+                    resp.status, 400,
+                    "migration guard must still return 400 for non-object body on {path}: {}",
+                    String::from_utf8_lossy(&resp.body)
+                );
+            }
+            assert_eq!(post_json("/api/v1/voice/turns", "123").status, 400);
+            assert_eq!(post_json("/api/v1/voice/turns", "[1]").status, 400);
+            let empty_turns = post_json("/api/v1/voice/turns", "[]");
+            assert_eq!(empty_turns.status, 201);
+            assert_eq!(String::from_utf8_lossy(&empty_turns.body), "[]");
+        }
+
+        // Inside a real Multi-Raft apply entry, handlers never reject legacy non-object bodies.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+            for path in object_routes {
+                let resp = post_json(path, "[]");
+                assert_ne!(
+                    resp.status, 400,
+                    "inside a Raft apply entry {path} must not enforce the new object-body check: {}",
+                    String::from_utf8_lossy(&resp.body)
+                );
+            }
+            let turns_non_obj = post_json("/api/v1/voice/turns", "[1]");
+            assert_ne!(turns_non_obj.status, 400);
+        });
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

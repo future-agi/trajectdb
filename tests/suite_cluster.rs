@@ -18,6 +18,8 @@ mod dst_fault_injection;
 mod e2e_apply_level_2_adoption;
 #[path = "e2e_apply_level_3_rolling_upgrade.rs"]
 mod e2e_apply_level_3_rolling_upgrade;
+#[path = "e2e_client_input_4xx_and_apply_permits.rs"]
+mod e2e_client_input_4xx_and_apply_permits;
 #[path = "e2e_compaction_limits_and_apply_parity.rs"]
 mod e2e_compaction_limits_and_apply_parity;
 #[path = "e2e_multiraft_legacy_alter_action_index.rs"]
