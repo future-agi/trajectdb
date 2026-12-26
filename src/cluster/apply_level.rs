@@ -749,9 +749,10 @@ pub const LEVEL_GDPR_BRANCH_OVERLAY_ERASURE: u32 = 3;
 
 /// First level at which Multi-Raft apply erases Merkle payload bytes and media ACL entries for
 /// trace-linked media assets and media tracks with an empty `user_id` during `DELETE USER`,
-/// matching direct and standalone-migration execution. Below it (including level-2 clusters
-/// running `v1.13.2`), replicated apply matches media bytes and ACL entries strictly by
-/// `user_id == id` so mixed-version rolling upgrades stay deterministic across replicas.
+/// matching direct single-node execution. Below it (including level-2 clusters running `v1.13.2`),
+/// replicated apply matches media bytes and ACL entries strictly by `user_id == id` so
+/// mixed-version rolling upgrades stay deterministic across replicas. Migrations on a single
+/// server keep `v1.13.2` live behaviour (leaving row, bytes, and access entries intact).
 pub const LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE: u32 = 3;
 
 /// First level at which span fallback pre-filtering evaluates row policies before caller `WHERE`
@@ -914,7 +915,6 @@ std::thread_local! {
     static WORKER_LEGACY_VOICE_TELEMETRY_NULLS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_VECTOR_WIDTH_MISMATCH: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_GDPR_BRANCH_OVERLAY_ERASURE: Cell<bool> = const { Cell::new(false) };
-    static WORKER_LEGACY_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_VOICE_SESSION_ALL_MATCH_AUTH: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_BOOL_IDENTITY_LITERAL_FOLD: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_STRICT_TEMPORAL_TIMEZONE_ARG: Cell<bool> = const { Cell::new(false) };
@@ -1019,7 +1019,6 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_voice_telemetry_defaults: bool,
     legacy_vector_width_mismatch: bool,
     legacy_gdpr_branch_overlay_erasure: bool,
-    legacy_gdpr_trace_linked_media_byte_erasure: bool,
     legacy_voice_session_all_match_auth: bool,
     legacy_bool_identity_literal_fold: bool,
     legacy_strict_temporal_timezone_arg: bool,
@@ -1062,7 +1061,6 @@ impl ApplyContextSnapshot {
             || self.legacy_voice_telemetry_defaults
             || self.legacy_vector_width_mismatch
             || self.legacy_gdpr_branch_overlay_erasure
-            || self.legacy_gdpr_trace_linked_media_byte_erasure
             || self.legacy_voice_session_all_match_auth
             || self.legacy_bool_identity_literal_fold
             || self.legacy_strict_temporal_timezone_arg
@@ -1366,12 +1364,13 @@ pub(crate) fn legacy_gdpr_branch_overlay_erasure_active() -> bool {
 
 /// Returns `true` when `DELETE USER` must preserve `v1.13.2` media payload and media ACL matching
 /// (`user_id == id` only, without erasing bytes or ACL entries for trace-linked media rows whose
-/// `user_id` is empty). Direct statements, standalone migrations, and Multi-Raft entries at or
-/// above [`LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE`] erase trace-linked media bytes and ACLs.
+/// `user_id` is empty). Direct single-node statements and Multi-Raft entries at or above
+/// [`LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE`] pass `planned_media_keys` to erase unattributed
+/// trace-linked media bytes and ACLs; migrations on a single server keep `v1.13.2` live behaviour
+/// because `include_trace_linked` stays off.
 #[inline]
 pub(crate) fn legacy_gdpr_trace_linked_media_byte_erasure_active() -> bool {
     !apply_semantics_at_least(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE)
-        || WORKER_LEGACY_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE.with(Cell::get)
 }
 
 /// Returns `true` when existing voice session authorization must check only the first live match
@@ -1502,8 +1501,6 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_voice_telemetry_defaults: legacy_voice_telemetry_defaults_active(),
         legacy_vector_width_mismatch: legacy_vector_width_mismatch_active(),
         legacy_gdpr_branch_overlay_erasure: legacy_gdpr_branch_overlay_erasure_active(),
-        legacy_gdpr_trace_linked_media_byte_erasure:
-            legacy_gdpr_trace_linked_media_byte_erasure_active(),
         legacy_voice_session_all_match_auth: legacy_voice_session_all_match_auth_active(),
         legacy_bool_identity_literal_fold: legacy_bool_identity_literal_fold_active(),
         legacy_strict_temporal_timezone_arg: legacy_strict_temporal_timezone_arg_active(),
@@ -1548,7 +1545,6 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_voice_defaults: bool,
         prev_vector_width: bool,
         prev_gdpr_branch_overlay_erasure: bool,
-        prev_gdpr_trace_linked_media_byte_erasure: bool,
         prev_voice_session_all_match: bool,
         prev_bool_identity_fold: bool,
         prev_strict_temporal_tz: bool,
@@ -1596,8 +1592,6 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_VECTOR_WIDTH_MISMATCH.with(|c| c.set(self.prev_vector_width));
             WORKER_LEGACY_GDPR_BRANCH_OVERLAY_ERASURE
                 .with(|c| c.set(self.prev_gdpr_branch_overlay_erasure));
-            WORKER_LEGACY_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE
-                .with(|c| c.set(self.prev_gdpr_trace_linked_media_byte_erasure));
             WORKER_LEGACY_VOICE_SESSION_ALL_MATCH_AUTH
                 .with(|c| c.set(self.prev_voice_session_all_match));
             WORKER_LEGACY_BOOL_IDENTITY_LITERAL_FOLD
@@ -1670,9 +1664,6 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_vector_width_mismatch)),
         prev_gdpr_branch_overlay_erasure: WORKER_LEGACY_GDPR_BRANCH_OVERLAY_ERASURE
             .with(|c| c.replace(ctx.legacy_gdpr_branch_overlay_erasure)),
-        prev_gdpr_trace_linked_media_byte_erasure:
-            WORKER_LEGACY_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE
-                .with(|c| c.replace(ctx.legacy_gdpr_trace_linked_media_byte_erasure)),
         prev_voice_session_all_match: WORKER_LEGACY_VOICE_SESSION_ALL_MATCH_AUTH
             .with(|c| c.replace(ctx.legacy_voice_session_all_match_auth)),
         prev_bool_identity_fold: WORKER_LEGACY_BOOL_IDENTITY_LITERAL_FOLD
@@ -3562,103 +3553,16 @@ mod tests {
     }
 
     #[test]
-    fn gdpr_trace_linked_media_byte_erasure_gate_uses_level_3_and_propagates_to_workers() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Barrier;
-
+    fn gdpr_trace_linked_media_byte_erasure_gate_uses_level_3() {
         assert_eq!(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE, 3);
         assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
-        {
-            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
-            assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
-        }
-
-        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
-        let caller_tid = std::thread::current().id();
-
         for legacy_lvl in [1u32, LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE - 1] {
-            let helper_checked = AtomicBool::new(false);
-            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, u64::from(legacy_lvl), || {
-                let _level = ApplyLevelScope::enter(legacy_lvl);
-                assert!(legacy_gdpr_trace_linked_media_byte_erasure_active());
-                let snap = capture_apply_context();
-                assert!(snap.is_active());
-                let worker_ctx = capture_worker_apply_context();
-                let barrier = Barrier::new(2);
-                pool.run_scoped_limited(2, 2, |_| {
-                    barrier.wait();
-                    assert!(legacy_gdpr_trace_linked_media_byte_erasure_active());
-                    if std::thread::current().id() != caller_tid {
-                        helper_checked.store(true, Ordering::SeqCst);
-                    }
-                });
-                let worker_saw_snap = std::thread::spawn(move || {
-                    with_apply_context(snap, legacy_gdpr_trace_linked_media_byte_erasure_active)
-                })
-                .join()
-                .unwrap();
-                assert!(
-                    worker_saw_snap,
-                    "with_apply_context must preserve legacy trace-linked media byte erasure flag at level {legacy_lvl}"
-                );
-                let worker_saw_ctx = std::thread::spawn(move || {
-                    with_worker_apply_context(
-                        worker_ctx,
-                        legacy_gdpr_trace_linked_media_byte_erasure_active,
-                    )
-                })
-                .join()
-                .unwrap();
-                assert!(
-                    worker_saw_ctx,
-                    "with_worker_apply_context must preserve legacy trace-linked media byte erasure flag at level {legacy_lvl}"
-                );
-            });
-            assert!(
-                helper_checked.load(Ordering::SeqCst),
-                "regression test must execute on a ScopedWorkerPool helper thread at level {legacy_lvl}"
-            );
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(legacy_gdpr_trace_linked_media_byte_erasure_active());
         }
-
-        let helper_checked_l3 = AtomicBool::new(false);
-        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 34, || {
+        {
             let _level = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
             assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
-            let snap = capture_apply_context();
-            let worker_ctx = capture_worker_apply_context();
-            let barrier = Barrier::new(2);
-            pool.run_scoped_limited(2, 2, |_| {
-                barrier.wait();
-                assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
-                if std::thread::current().id() != caller_tid {
-                    helper_checked_l3.store(true, Ordering::SeqCst);
-                }
-            });
-            let worker_saw_snap = std::thread::spawn(move || {
-                with_apply_context(snap, legacy_gdpr_trace_linked_media_byte_erasure_active)
-            })
-            .join()
-            .unwrap();
-            assert!(
-                !worker_saw_snap,
-                "with_apply_context must clear legacy trace-linked media byte erasure flag at level 3"
-            );
-            let worker_saw_ctx = std::thread::spawn(move || {
-                with_worker_apply_context(
-                    worker_ctx,
-                    legacy_gdpr_trace_linked_media_byte_erasure_active,
-                )
-            })
-            .join()
-            .unwrap();
-            assert!(
-                !worker_saw_ctx,
-                "with_worker_apply_context must clear legacy trace-linked media byte erasure flag at level 3"
-            );
-        });
-        assert!(
-            helper_checked_l3.load(Ordering::SeqCst),
-            "regression test must execute on a ScopedWorkerPool helper thread at level 3"
-        );
+        }
     }
 }
