@@ -2251,8 +2251,8 @@ fn unflushed_late_delete_after_full_row_leaves_mark_unset() {
 }
 
 #[test]
-fn erased_full_row_behind_higher_partial_clears_mark() {
-    // 1a. Plain ingest_spans: delete 5, FLUSH, full row 6, JSON partial row 7, PURGE TRACE, crash -> 0 rows.
+fn erased_plain_rows_behind_higher_partial_keep_mark() {
+    // 1. Plain ingest_spans: delete 5, FLUSH, full row 6, JSON partial row 7, PURGE TRACE, crash -> 0 rows.
     // the log does not show how these rows were grouped
     {
         let dir = TempDirGuard::new("full_v6_partial_v7_purge_plain");
@@ -2292,48 +2292,8 @@ fn erased_full_row_behind_higher_partial_clears_mark() {
         }
     }
 
-    // 1b. ingest_spans_lww: delete 5, FLUSH, full row 6, JSON partial row 7, PURGE TRACE -> 1 row.
-    {
-        let tid = "bb34567890abcdef1234567890abcdef";
-        let sid = "bb22222233334444";
-        let q = format!("SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'");
-
-        run_with_and_without_restart(
-            "full_v6_partial_v7_purge_lww",
-            |db| {
-                let del5 = parse_span(&format!(
-                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
-                ));
-                db.ingest_spans_lww(vec![del5]).unwrap();
-                db.flush().unwrap();
-
-                let full_v6 = make_full_span(tid, sid, "full_v6", "", 6);
-                let json_v7 = parse_span(&format!(
-                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"partial_v7","_version":7}}"#
-                ));
-                assert!(json_v7.has_incomplete_partial_mask());
-                db.ingest_spans_lww(vec![full_v6]).unwrap();
-                db.ingest_spans_lww(vec![json_v7]).unwrap();
-                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
-            },
-            |db, phase| {
-                let v3 = parse_span(&format!(
-                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_visible","_version":3}}"#
-                ));
-                db.ingest_spans_lww(vec![v3]).unwrap();
-                let rows = db.query(&q).unwrap().rows;
-                assert_eq!(
-                    rows.len(),
-                    1,
-                    "lww/{phase}: merged write of partial row 7 over full row 6 clears flushed delete 5 mark"
-                );
-                assert_eq!(rows[0][0].as_str(), Some("v3_visible"));
-            },
-        );
-    }
-
-    // 2. Delete 5 (alice), FLUSH, full row 6 (alice), JSON partial row 7 (bob), DELETE USER bob,
-    //    DELETE USER alice, crash, version 3 -> 0 rows.
+    // 2. Plain ingest_spans: delete 5 (alice), FLUSH, full row 6 (alice), JSON partial row 7 (bob),
+    //    DELETE USER bob, DELETE USER alice, crash, version 3 -> 0 rows.
     // the log does not show how these rows were grouped
     {
         let dir = TempDirGuard::new("full_v6_partial_v7_user_purge_drop");
@@ -2374,7 +2334,8 @@ fn erased_full_row_behind_higher_partial_clears_mark() {
         }
     }
 
-    // 3. Delete 5, FLUSH, full row 6, JSON partial row 7, late delete 5, PURGE TRACE, version 3 -> 0 rows.
+    // 3. Plain ingest_spans: delete 5, FLUSH, full row 6, JSON partial row 7, late delete 5,
+    //    PURGE TRACE, version 3 -> 0 rows.
     {
         let tid = "bd34567890abcdef1234567890abcdef";
         let sid = "bd11222233334444";
@@ -2415,8 +2376,51 @@ fn erased_full_row_behind_higher_partial_clears_mark() {
             },
         );
     }
+}
 
-    // 4. Full row 7, delete 5, non-winning full row 6, PURGE TRACE, version 3 -> 1 row.
+#[test]
+fn erased_full_row_behind_higher_partial_clears_mark() {
+    // 1. ingest_spans_lww: delete 5, FLUSH, full row 6, JSON partial row 7, PURGE TRACE -> 1 row.
+    {
+        let tid = "bb34567890abcdef1234567890abcdef";
+        let sid = "bb22222233334444";
+        let q = format!("SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'");
+
+        run_with_and_without_restart(
+            "full_v6_partial_v7_purge_lww",
+            |db| {
+                let del5 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+                ));
+                db.ingest_spans_lww(vec![del5]).unwrap();
+                db.flush().unwrap();
+
+                let full_v6 = make_full_span(tid, sid, "full_v6", "", 6);
+                let json_v7 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"partial_v7","_version":7}}"#
+                ));
+                assert!(json_v7.has_incomplete_partial_mask());
+                db.ingest_spans_lww(vec![full_v6]).unwrap();
+                db.ingest_spans_lww(vec![json_v7]).unwrap();
+                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            },
+            |db, phase| {
+                let v3 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_visible","_version":3}}"#
+                ));
+                db.ingest_spans_lww(vec![v3]).unwrap();
+                let rows = db.query(&q).unwrap().rows;
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "lww/{phase}: merged write of partial row 7 over full row 6 clears flushed delete 5 mark"
+                );
+                assert_eq!(rows[0][0].as_str(), Some("v3_visible"));
+            },
+        );
+    }
+
+    // 2. Full row 7, delete 5, non-winning full row 6, PURGE TRACE, version 3 -> 1 row.
     {
         let tid = "be34567890abcdef1234567890abcdef";
         let sid = "be11222233334444";
@@ -2687,6 +2691,160 @@ fn replay_top_preserves_flushed_and_batched_mark_invariants() {
                 assert!(
                     db.query(&q).unwrap().rows.is_empty(),
                     "case6/{phase}: delete 5 after purged JSON 7 must set delete 5 mark"
+                );
+            },
+        );
+    }
+
+    // 7. JSON v1 without a user (with prompt), FLUSH; delete 5 (alice), FLUSH; delete 7 (alice);
+    //    JSON 8 (alice); DELETE USER 'alice'; late delete 4 (alice); full 6 (alice);
+    //    DELETE USER 'alice' -> 0 rows.
+    {
+        let tid = "c734567890abcdef1234567890abcdef";
+        let sid = "c711222233334444";
+        let q = format!(
+            "SELECT name, input_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+        let q_ft = format!(
+            "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND MATCHES 'prompt_old_row_c7'"
+        );
+
+        run_with_and_without_restart(
+            "replay_top_case7_late_del4_full6_below_del7",
+            |db| {
+                let v1 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"old_row","input":"prompt_old_row_c7","_version":1}}"#
+                ));
+                assert!(v1.has_incomplete_partial_mask());
+                db.ingest_spans(vec![v1]).unwrap();
+                db.flush().unwrap();
+
+                let del5 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"alice","is_deleted":true,"_version":5}}"#
+                ));
+                db.ingest_spans(vec![del5]).unwrap();
+                db.flush().unwrap();
+
+                let del7 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"alice","is_deleted":true,"_version":7}}"#
+                ));
+                let json8 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"alice","output":"partial_v8","_version":8}}"#
+                ));
+                assert!(json8.has_incomplete_partial_mask());
+                let del4 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"alice","is_deleted":true,"_version":4}}"#
+                ));
+                let full6 = make_full_span(tid, sid, "full_v6", "alice", 6);
+
+                db.ingest_spans(vec![del7]).unwrap();
+                db.ingest_spans(vec![json8]).unwrap();
+                db.query("DELETE USER 'alice'").unwrap();
+                db.ingest_spans(vec![del4]).unwrap();
+                db.ingest_spans(vec![full6]).unwrap();
+                db.query("DELETE USER 'alice'").unwrap();
+            },
+            |db, phase| {
+                assert!(
+                    db.query(&q).unwrap().rows.is_empty(),
+                    "case7/{phase}: full row 6 below earlier delete 7 must not clear flushed delete 5"
+                );
+                assert!(
+                    db.query(&q_ft).unwrap().rows.is_empty(),
+                    "case7/{phase}: fulltext index must keep flushed userless prompt hidden"
+                );
+            },
+        );
+    }
+
+    // 8. Delete 3, FLUSH, JSON 7, delete 6, PURGE TRACE, delete 3, full 5, PURGE TRACE,
+    //    version 3 -> 0 rows.
+    {
+        let tid = "c834567890abcdef1234567890abcdef";
+        let sid = "c811222233334444";
+        let q = format!("SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'");
+
+        run_with_and_without_restart(
+            "replay_top_case8_del3_json7_del6_purge_del3_full5",
+            |db| {
+                let del3 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":3}}"#
+                ));
+                db.ingest_spans(vec![del3]).unwrap();
+                db.flush().unwrap();
+
+                let json7 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"partial_v7","_version":7}}"#
+                ));
+                assert!(json7.has_incomplete_partial_mask());
+                let del6 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":6}}"#
+                ));
+                let del3_late = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":3}}"#
+                ));
+                let full5 = make_full_span(tid, sid, "full_v5", "", 5);
+
+                db.ingest_spans(vec![json7]).unwrap();
+                db.ingest_spans(vec![del6]).unwrap();
+                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+                db.ingest_spans(vec![del3_late]).unwrap();
+                db.ingest_spans(vec![full5]).unwrap();
+                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            },
+            |db, phase| {
+                let v3 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_hidden","_version":3}}"#
+                ));
+                db.ingest_spans(vec![v3]).unwrap();
+                assert!(
+                    db.query(&q).unwrap().rows.is_empty(),
+                    "case8/{phase}: full row 5 below earlier delete 6 must not clear flushed delete 3"
+                );
+            },
+        );
+    }
+
+    // 9. Delete 5, FLUSH, full 8, delete 7, PURGE TRACE, delete 4, full 6, PURGE TRACE,
+    //    version 3 -> 0 rows.
+    {
+        let tid = "c934567890abcdef1234567890abcdef";
+        let sid = "c911222233334444";
+        let q = format!("SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'");
+
+        run_with_and_without_restart(
+            "replay_top_case9_del5_full8_del7_purge_del4_full6",
+            |db| {
+                let del5 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+                ));
+                db.ingest_spans(vec![del5]).unwrap();
+                db.flush().unwrap();
+
+                let full8 = make_full_span(tid, sid, "full_v8", "", 8);
+                let del7 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":7}}"#
+                ));
+                let del4 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":4}}"#
+                ));
+                let full6 = make_full_span(tid, sid, "full_v6", "", 6);
+
+                db.ingest_spans(vec![full8]).unwrap();
+                db.ingest_spans(vec![del7]).unwrap();
+                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+                db.ingest_spans(vec![del4]).unwrap();
+                db.ingest_spans(vec![full6]).unwrap();
+                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            },
+            |db, phase| {
+                let v3 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_hidden","_version":3}}"#
+                ));
+                db.ingest_spans(vec![v3]).unwrap();
+                assert!(
+                    db.query(&q).unwrap().rows.is_empty(),
+                    "case9/{phase}: full row 6 below earlier delete 7 must not clear flushed delete 5"
                 );
             },
         );

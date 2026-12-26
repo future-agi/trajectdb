@@ -93339,8 +93339,7 @@ mod routed_replication_tests {
         // Case A: ApplyLocalHttpWrite (POST part 1, flush, POST delete with user_id) + DeleteByFilter(user_id).
         {
             let db_dir = root.join("case_a_db");
-            let raft_dir = root.join("case_a_raft");
-            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            let persist_dir = db_dir.join("multi_raft").join("shard_0");
             fs::create_dir_all(&persist_dir).unwrap();
             fs::write(
                 persist_dir.join(APPLY_LEVEL_STATE_FILE),
@@ -93370,7 +93369,7 @@ mod routed_replication_tests {
                     2,
                     "127.0.0.1:0",
                     HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
-                    &raft_dir,
+                    &db_dir,
                     db,
                 );
                 cfg.apply_level_max_override = Some(apply_level);
@@ -93487,8 +93486,7 @@ mod routed_replication_tests {
         // Case B: MultiRaftCmd::from_spans (v1, delete v5) + DeleteByFilter(trace_id), restart, v3 -> 0 rows.
         {
             let db_dir = root.join("case_b_db");
-            let raft_dir = root.join("case_b_raft");
-            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            let persist_dir = db_dir.join("multi_raft").join("shard_0");
             fs::create_dir_all(&persist_dir).unwrap();
             fs::write(
                 persist_dir.join(APPLY_LEVEL_STATE_FILE),
@@ -93518,7 +93516,7 @@ mod routed_replication_tests {
                     2,
                     "127.0.0.1:0",
                     HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
-                    &raft_dir,
+                    &db_dir,
                     db,
                 );
                 cfg.apply_level_max_override = Some(apply_level);
