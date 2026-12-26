@@ -37,6 +37,7 @@
 //! - [`LEVEL_AUDIO_CEIL_END_MS`]: ceiling audio chunk `end_ms` inference.
 //! - [`LEVEL_AUDIO_PCM_ALIASES`]: PCM16 audio codec alias ingestion.
 //! - [`LEVEL_BOOL_IDENTITY_LITERAL_FOLD`]: preserving boolean evaluation on `true AND <literal>` / `false OR <literal>` folds.
+//! - [`LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX`]: omitting attributes with reserved internal FastCDC blob pointer prefixes from branch overlay spans in `resolve_branch_view`.
 //! - [`LEVEL_COMPACTION_ID_CAP_512`]: enforcing the 512-byte compaction identifier cap during apply.
 //! - [`LEVEL_CUSTOM_TABLE_COLLISION_GUARD`]: enforcing the `default`-database custom-table `CREATE` collision guard against existing relational tables, regular views, snapshot materialized views, and incremental materialized views.
 //! - [`LEVEL_CUSTOM_UINT_MINMAX_FOLD`]: folding flushed segment zone maps together with memtable rows in the custom-table unsigned (`UInt8`/`UInt16`/`UInt32`/`UInt64`) `MIN`/`MAX` metadata fast path for results up to `i64::MAX`.
@@ -747,6 +748,12 @@ pub const LEVEL_VOICE_SESSION_ALL_MATCH_AUTH: u32 = 3;
 /// boolean result. Below it (levels 1 and 2), replicated apply keeps `v1.13.2` literal identity
 /// folding.
 pub const LEVEL_BOOL_IDENTITY_LITERAL_FOLD: u32 = 3;
+
+/// First level at which `resolve_branch_view` omits attributes carrying reserved internal FastCDC
+/// blob pointer prefixes (`__tdb_cdc__:` / `__tdb_cdc_json__:`) from branch overlay spans while
+/// leaving base `main` spans untouched. Below it (levels 1 and 2, including on scoped worker pool
+/// threads), replicated apply keeps `v1.13.2` overlay resolution behavior during rolling upgrades.
+pub const LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX: u32 = 3;
 
 /// First level at which Multi-Raft apply refuses non-UTC timezone arguments to temporal SQL
 /// functions (such as `formatDateTime`, `toDateTime`, `toHour`, and `date_trunc`). Below it
@@ -4134,5 +4141,57 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
             assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
         }
+    }
+
+    #[test]
+    fn branch_overlay_strip_cdc_prefix_gate_uses_level_3_and_forwards() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        assert_eq!(LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX, 3);
+        const { assert!(LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX <= APPLY_LEVEL_MAX); }
+        assert!(apply_semantics_at_least_forwarded(
+            LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX
+        ));
+
+        let caller_tid = std::thread::current().id();
+
+        for legacy_lvl in [1u32, 2u32] {
+            let helper_checked = AtomicBool::new(false);
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least_forwarded(
+                LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX
+            ));
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!apply_semantics_at_least_forwarded(
+                    LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX
+                ));
+                if std::thread::current().id() != caller_tid {
+                    helper_checked.store(true, Ordering::SeqCst);
+                }
+            });
+            assert!(helper_checked.load(Ordering::SeqCst));
+        }
+
+        let helper_checked_l3 = AtomicBool::new(false);
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX);
+            assert!(apply_semantics_at_least_forwarded(
+                LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX
+            ));
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(apply_semantics_at_least_forwarded(
+                    LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX
+                ));
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
     }
 }

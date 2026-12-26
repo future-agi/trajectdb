@@ -54133,7 +54133,7 @@ impl Drop for ZeroizingKey {
     }
 }
 
-fn attr_contains_forged_cdc_prefix(v: &JsonValue) -> bool {
+pub(crate) fn attr_contains_forged_cdc_prefix(v: &JsonValue) -> bool {
     match v {
         JsonValue::String(s) => {
             s.starts_with(ATTR_CDC_STR_PREFIX) || s.starts_with(ATTR_CDC_JSON_PREFIX)

@@ -102212,4 +102212,206 @@ mod routed_replication_tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Replicated `UPDATE t SET n = (SELECT count() FROM spans BRANCH 'exp' WHERE attributes.x LIKE '%a%') WHERE id = 1`
+    /// (`n = 7` before), applied twice on two servers configured via `apply_level.state`:
+    /// - At level 3 (`LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX`): overlay reserved-prefix attributes
+    ///   are omitted on read so `n` becomes `0` on both servers across both applies and nobody halts.
+    /// - At level 2: keeps `v1.13.2` semantics and halts both servers on the missing payload both
+    ///   before and after restart, leaving `n = 7`.
+    #[test]
+    fn level3_vs_level2_replicated_branch_overlay_cdc_prefix_update() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE,
+            LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX,
+        };
+
+        let dir = temp_dir("branch_overlay_cdc_update_l3_vs_l2");
+        let step5_sql = "UPDATE t SET n = (SELECT count() FROM spans BRANCH 'exp' WHERE attributes.x LIKE '%a%') WHERE id = 1";
+        let missing_hex = "1".repeat(64);
+        let tid = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736")?;
+
+        let open_replica = |level: u32, tag: &str, init_state: bool| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let db_dir = dir.join(format!("db_l{level}_{tag}"));
+            let raft_dir = dir.join(format!("raft_l{level}_{tag}"));
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            if init_state {
+                fs::create_dir_all(&persist_dir)?;
+                fs::write(
+                    persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(level),
+                )?;
+            }
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+            if init_state {
+                db.query("CREATE TABLE t (id Int64, n Int64) ENGINE = MergeTree ORDER BY id")?;
+                db.query("INSERT INTO t VALUES (1, 7)")?;
+                let known_str = db.put_blob_fastcdc(b"alpha-stored-text-payload")?;
+                let known_json = db.put_blob_fastcdc(br#"{"v":"alpha-stored-json-payload"}"#)?;
+                db.create_branch("exp", Some("main"), "default", "")?;
+
+                let mk_span = |sid_hex: &str, x_val: String| -> Span {
+                    let mut sp = Span {
+                        trace_id: tid,
+                        span_id: SpanId::from_hex(sid_hex).unwrap(),
+                        name: "ov".into(),
+                        start_ns: 1_760_000_000_000_000_000,
+                        end_ns: 1_760_000_001_000_000_000,
+                        ..Span::default()
+                    };
+                    sp.attributes
+                        .insert("project_id".into(), JsonValue::String("B".into()));
+                    sp.attributes.insert("x".into(), JsonValue::String(x_val));
+                    sp
+                };
+
+                db.branches.write_spans_to_branch(
+                    "exp",
+                    "default",
+                    vec![
+                        mk_span("00f067aa0ba902b7", format!("__tdb_cdc__:{missing_hex}")),
+                        mk_span(
+                            "00f067aa0ba902b8",
+                            format!("__tdb_cdc__:{}", known_str.blob_hash.to_hex()),
+                        ),
+                        mk_span(
+                            "00f067aa0ba902b9",
+                            format!("__tdb_cdc_json__:{}", known_json.blob_hash.to_hex()),
+                        ),
+                    ],
+                )?;
+            }
+
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:1".to_string());
+            let node_id = if tag == "srv_a" { 2u64 } else { 3u64 };
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                node_id,
+                format!("127.0.0.1:{node_id}"),
+                peers,
+                raft_dir,
+                Arc::clone(&db),
+            ))?;
+            assert_eq!(group.status()?.apply_level, level);
+            Ok((db, group))
+        };
+
+        let read_n = |db: &TrajectDb| -> i64 {
+            db.query("SELECT n FROM t WHERE id = 1")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap()
+        };
+
+        // 1. Level 3: n becomes 0 on both servers across both applies; nobody halts.
+        for tag in ["srv_a", "srv_b"] {
+            let level = LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX;
+            let (db, group) = open_replica(level, tag, true)?;
+            assert_eq!(read_n(&db), 7, "l3 {tag}: n must start at 7");
+
+            let entry1 = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(1, step5_sql.to_string(), None)
+                    .to_log_bytes(level),
+            };
+            append_commit_on_follower(&group, 0, 0, 1, vec![entry1]);
+            group.apply_committed()?;
+            assert!(
+                !group.runtime.lock().unwrap().apply_halted,
+                "l3 {tag}: first apply must not halt"
+            );
+            assert_eq!(group.last_applied_index(), 1, "l3 {tag}: first applied index");
+            assert_eq!(read_n(&db), 0, "l3 {tag}: n must become 0 after first apply");
+
+            // Rewind applied_index.state, restart server, and apply entry 1 a second time.
+            rewind_follower_applied_index(&group, 0);
+            drop(group);
+            drop(db);
+
+            let (db, group) = open_replica(level, tag, false)?;
+            heartbeat_commit_on_follower(&group, 1, 1);
+            group.apply_committed()?;
+            assert!(
+                !group.runtime.lock().unwrap().apply_halted,
+                "l3 {tag}: second apply must not halt"
+            );
+            assert_eq!(group.last_applied_index(), 1, "l3 {tag}: second applied index");
+            assert_eq!(read_n(&db), 0, "l3 {tag}: n must remain 0 after second apply");
+
+            // Confirm subsequent entries keep advancing normally.
+            let noop = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::Noop.to_log_bytes(level),
+            };
+            append_commit_on_follower(&group, 1, 1, 1, vec![noop]);
+            group.apply_committed()?;
+            assert_eq!(group.last_applied_index(), 2);
+            assert!(!group.runtime.lock().unwrap().apply_halted);
+
+            drop(group);
+            drop(db);
+        }
+
+        // 2. Level 2: behaves as in v1.13.2 (halts on missing text on both servers and after restart).
+        for tag in ["srv_a", "srv_b"] {
+            let level = 2u32;
+            let (db, group) = open_replica(level, tag, true)?;
+            assert_eq!(read_n(&db), 7, "l2 {tag}: n must start at 7");
+
+            let entry1 = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(1, step5_sql.to_string(), None)
+                    .to_log_bytes(level),
+            };
+            append_commit_on_follower(&group, 0, 0, 1, vec![entry1]);
+            let err1 = group
+                .apply_committed()
+                .expect_err("l2 must halt on missing payload");
+            match err1 {
+                DbError::Storage(msg) => {
+                    assert_eq!(msg, crate::engine::REPLICATED_HYDRATION_STORAGE_MSG);
+                }
+                other => panic!("l2 {tag} apply 1: expected sanitized Storage halt, got {other:?}"),
+            }
+            assert!(
+                group.runtime.lock().unwrap().apply_halted,
+                "l2 {tag}: first apply must set apply_halted"
+            );
+            assert_eq!(group.last_applied_index(), 0, "l2 {tag}: applied index stays 0");
+            assert_eq!(read_n(&db), 7, "l2 {tag}: n must remain 7 after halt");
+
+            // Restart server and apply entry 1 a second time: still halts.
+            drop(group);
+            drop(db);
+
+            let (db, group) = open_replica(level, tag, false)?;
+            heartbeat_commit_on_follower(&group, 1, 1);
+            let err2 = group
+                .apply_committed()
+                .expect_err("l2 must still halt after restart");
+            match err2 {
+                DbError::Storage(msg) => {
+                    assert_eq!(msg, crate::engine::REPLICATED_HYDRATION_STORAGE_MSG);
+                }
+                other => panic!("l2 {tag} apply 2: expected sanitized Storage halt, got {other:?}"),
+            }
+            assert!(
+                group.runtime.lock().unwrap().apply_halted,
+                "l2 {tag}: second apply must set apply_halted"
+            );
+            assert_eq!(group.last_applied_index(), 0, "l2 {tag}: applied index stays 0 after restart");
+            assert_eq!(read_n(&db), 7, "l2 {tag}: n must remain 7 after restart halt");
+
+            drop(group);
+            drop(db);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
