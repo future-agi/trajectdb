@@ -318,6 +318,11 @@ fn test_statement_rights_precheck_refuses_before_log_and_keeps_replicas_healthy(
             "only an admin may alter built-in table 'spans'",
         ),
         (
+            "case3_alter_spans_remove_ttl",
+            "ALTER TABLE spans REMOVE TTL",
+            "only an admin may alter built-in table 'spans'",
+        ),
+        (
             "case3_alter_spans_remove_ttl_plus_add_column",
             "ALTER TABLE spans REMOVE TTL, ADD COLUMN c Int64",
             "only an admin may alter built-in table 'spans'",
@@ -457,12 +462,14 @@ fn test_statement_rights_unchanged_writer_paths_and_follower_not_leader() {
 
     const WRITER_KEY: &str = "k-stmt-rights-writer-2";
     const OWNER_KEY: &str = "k-stmt-rights-owner-2";
+    const ADMIN_KEY: &str = "k-stmt-rights-admin-2";
 
     for sql in [
         format!("CREATE ROLE w WRITE API_KEY '{WRITER_KEY}'"),
         "GRANT WRITE ON * TO w".to_string(),
         format!("CREATE ROLE a WRITE API_KEY '{OWNER_KEY}'"),
         "GRANT WRITE ON * TO a".to_string(),
+        format!("CREATE ROLE adm SUPERUSER WRITE API_KEY '{ADMIN_KEY}'"),
         "CREATE DATABASE analytics".to_string(),
         "CREATE TABLE t_after (id Int64) ENGINE = MergeTree ORDER BY id".to_string(),
     ] {
@@ -566,17 +573,8 @@ fn test_statement_rights_unchanged_writer_paths_and_follower_not_leader() {
         );
     }
 
-    // 3. Unchanged: `ALTER TABLE spans REMOVE TTL` alone and `ALTER TABLE spans DELETE WHERE ...`
-    //    answer OK for `w`.
-    let ttl_receipt = router
-        .propose_ddl_quorum(
-            0,
-            "ALTER TABLE spans REMOVE TTL".into(),
-            Some("w".into()),
-            Duration::from_secs(5),
-        )
-        .expect("ALTER TABLE spans REMOVE TTL alone must keep answering OK");
-    wait_all_replicas_applied(&nodes, ttl_receipt.index, Duration::from_secs(5));
+    // 3. Unchanged: `ALTER TABLE spans DELETE WHERE ...` answers OK for `w`, and
+    //    `ALTER TABLE spans REMOVE TTL` still succeeds for an admin over both ExecuteDdl and HTTP.
     let del_receipt = router
         .propose_ddl_quorum(
             0,
@@ -586,6 +584,29 @@ fn test_statement_rights_unchanged_writer_paths_and_follower_not_leader() {
         )
         .expect("ALTER TABLE spans DELETE WHERE must keep answering OK");
     wait_all_replicas_applied(&nodes, del_receipt.index, Duration::from_secs(5));
+    let admin_ttl_ddl = router
+        .propose_ddl_quorum(
+            0,
+            "ALTER TABLE spans REMOVE TTL".into(),
+            Some("adm".into()),
+            Duration::from_secs(5),
+        )
+        .expect("admin ALTER TABLE spans REMOVE TTL (ExecuteDdl) must succeed");
+    wait_all_replicas_applied(&nodes, admin_ttl_ddl.index, Duration::from_secs(5));
+    let admin_ttl_http = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/query".into(),
+            String::new(),
+            &query_body("ALTER TABLE spans REMOVE TTL"),
+            BTreeMap::new(),
+            Some(ADMIN_KEY.into()),
+            Duration::from_secs(5),
+        )
+        .expect("admin ALTER TABLE spans REMOVE TTL (HTTP) must succeed");
+    assert_eq!(admin_ttl_http.http_status, Some(200));
+    wait_all_replicas_applied(&nodes, admin_ttl_http.index, Duration::from_secs(5));
 
     // 4. Unchanged: `DROP TABLE IF EXISTS MINE` drops `w`'s own table `mine`.
     let drop_mine_receipt = router
@@ -604,7 +625,11 @@ fn test_statement_rights_unchanged_writer_paths_and_follower_not_leader() {
         );
     }
 
-    // 5. Case 1 sent to a follower answers NotLeader rather than running the leader pre-check.
+    // 5. Case 1 sent to a follower is refused with NotLeader by the early leadership check
+    //    before pre-checking. The `leader_ready_for_catalog_check()` gate around
+    //    `pre_check_statement_rights` is for a server that loses leadership between that early
+    //    check and pre-check or has not yet applied an earlier schema change, not why a follower
+    //    answers NotLeader.
     let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
     let follower_idx = (0..3)
         .filter(|&i| i != leader_idx)

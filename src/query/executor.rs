@@ -5766,45 +5766,39 @@ pub(crate) fn pre_check_statement_rights(
                 && eff_db.eq_ignore_ascii_case("default")
                 && let Some(builtin_tbl) = normalize_builtin_extensible_table(table)
             {
-                let remove_ttl_only = !actions.is_empty()
-                    && actions
-                        .iter()
-                        .all(|a| matches!(a, AlterTableAction::RemoveTtl));
-                if !remove_ttl_only {
-                    let caller = resolve_caller_identity(db, active_role)?;
-                    for action in actions {
-                        match action {
-                            AlterTableAction::Update { .. }
-                            | AlterTableAction::DeleteWhere { .. } => {}
-                            AlterTableAction::AddColumn { .. }
-                            | AlterTableAction::DropColumn { .. }
-                            | AlterTableAction::ModifyColumn { .. }
-                            | AlterTableAction::RenameColumn { .. }
-                            | AlterTableAction::ClearColumn { .. } => {
-                                if !caller.is_admin {
-                                    return Err(DbError::PermissionDenied(format!(
-                                        "only an admin may alter built-in table '{builtin_tbl}'"
-                                    )));
-                                }
-                                db.check_builtin_schema_write_rbac(builtin_tbl, active_role)?;
+                let caller = resolve_caller_identity(db, active_role)?;
+                for action in actions {
+                    match action {
+                        AlterTableAction::Update { .. }
+                        | AlterTableAction::DeleteWhere { .. } => {}
+                        AlterTableAction::AddColumn { .. }
+                        | AlterTableAction::DropColumn { .. }
+                        | AlterTableAction::ModifyColumn { .. }
+                        | AlterTableAction::RenameColumn { .. }
+                        | AlterTableAction::ClearColumn { .. } => {
+                            if !caller.is_admin {
+                                return Err(DbError::PermissionDenied(format!(
+                                    "only an admin may alter built-in table '{builtin_tbl}'"
+                                )));
                             }
-                            AlterTableAction::AddIndex { .. }
-                            | AlterTableAction::DropIndex { .. }
-                            | AlterTableAction::MaterializeIndex { .. }
-                            | AlterTableAction::ClearIndex { .. }
-                            | AlterTableAction::AddProjection { .. }
-                            | AlterTableAction::DropProjection { .. }
-                            | AlterTableAction::MaterializeProjection { .. }
-                            | AlterTableAction::ClearProjection { .. }
-                            | AlterTableAction::ModifyTtl { .. }
-                            | AlterTableAction::RemoveTtl
-                            | AlterTableAction::ModifySetting { .. }
-                            | AlterTableAction::ModifyComment { .. } => {
-                                if !caller.is_admin {
-                                    return Err(DbError::PermissionDenied(format!(
-                                        "only an admin may alter built-in table '{builtin_tbl}'"
-                                    )));
-                                }
+                            db.check_builtin_schema_write_rbac(builtin_tbl, active_role)?;
+                        }
+                        AlterTableAction::AddIndex { .. }
+                        | AlterTableAction::DropIndex { .. }
+                        | AlterTableAction::MaterializeIndex { .. }
+                        | AlterTableAction::ClearIndex { .. }
+                        | AlterTableAction::AddProjection { .. }
+                        | AlterTableAction::DropProjection { .. }
+                        | AlterTableAction::MaterializeProjection { .. }
+                        | AlterTableAction::ClearProjection { .. }
+                        | AlterTableAction::ModifyTtl { .. }
+                        | AlterTableAction::RemoveTtl
+                        | AlterTableAction::ModifySetting { .. }
+                        | AlterTableAction::ModifyComment { .. } => {
+                            if !caller.is_admin {
+                                return Err(DbError::PermissionDenied(format!(
+                                    "only an admin may alter built-in table '{builtin_tbl}'"
+                                )));
                             }
                         }
                     }
