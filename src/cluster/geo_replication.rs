@@ -5615,9 +5615,14 @@ pub struct WanReplicationStream {
     /// by the engine while it holds an engine write/flush gate (which must not wait on `state`)
     /// and drained under `state` by [`WanReplicationStream::flush_staged_local_spans`].
     staged: Mutex<Vec<StagedLocalWanEvent>>,
+    /// Whether at least one peer region has been registered on this stream.
+    has_peers: AtomicBool,
     /// Count of local spans dropped before entering the outbound WAN log (missing/invalid tenant
     /// attributes or local write residency denial).
     enqueue_dropped_records: AtomicU64,
+    /// Count of edge-pushed span texts omitted from outbound WAN records (exceeded per-span/push
+    /// size budget or could not be read from local storage).
+    texts_not_sent: AtomicU64,
     /// Count of inbound records quarantined/skipped due to span tenant mismatch/ambiguity.
     inbound_records_quarantined: AtomicU64,
 }
@@ -5757,7 +5762,9 @@ impl WanReplicationStream {
                 residency_block_dedup: HashMap::new(),
             }),
             staged: Mutex::new(Vec::new()),
+            has_peers: AtomicBool::new(false),
             enqueue_dropped_records: AtomicU64::new(0),
+            texts_not_sent: AtomicU64::new(0),
             inbound_records_quarantined: AtomicU64::new(0),
         })
     }
@@ -5766,9 +5773,26 @@ impl WanReplicationStream {
         &self.local_region
     }
 
+    /// Returns `true` once at least one remote peer region is registered on this stream.
+    pub fn has_peers(&self) -> bool {
+        self.has_peers.load(AtomicOrdering::Acquire)
+    }
+
     /// Cumulative count of local spans dropped before entering the outbound WAN log.
     pub fn enqueue_dropped_records(&self) -> u64 {
         self.enqueue_dropped_records.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Cumulative count of edge-pushed span texts omitted from outbound WAN records.
+    pub fn texts_not_sent(&self) -> u64 {
+        self.texts_not_sent.load(AtomicOrdering::Relaxed)
+    }
+
+    pub(crate) fn record_texts_not_sent(&self, count: u64) {
+        if count > 0 {
+            self.texts_not_sent
+                .fetch_add(count, AtomicOrdering::Relaxed);
+        }
     }
 
     /// Cumulative count of inbound records quarantined/skipped on tenant mismatch or invalidity.
@@ -6490,6 +6514,7 @@ impl WanReplicationStream {
             eprintln!("[trajectdb] WAN peer '{peer_region}' needs a full resync but the cursor could not be persisted: {e}");
         }
         st.peers.insert(peer_region, p);
+        self.has_peers.store(true, AtomicOrdering::Release);
         Ok(())
     }
 
@@ -10103,6 +10128,11 @@ impl WanReplicationMesh {
 
     pub fn stream(&self) -> &Arc<WanReplicationStream> {
         &self.stream
+    }
+
+    /// Returns `true` when at least one remote peer region is registered on this mesh.
+    pub fn has_peers(&self) -> bool {
+        self.stream.has_peers()
     }
 
     /// Add a remote active-active peer region endpoint.

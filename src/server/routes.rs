@@ -25996,6 +25996,7 @@ fn handle_edge_sync_push_with_compat(
     };
     let mut ingested_spans: usize = 0;
     if !spans.is_empty() {
+        let _wan_edge_texts_guard = db.enter_wan_edge_pushed_texts_guard(&spans);
         let total_spans = spans.len();
         let mut span_iter = spans.into_iter();
         let mut cursor = 0usize;

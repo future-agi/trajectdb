@@ -16652,7 +16652,9 @@ impl TrajectDb {
             SpanWriteSource::Append | SpanWriteSource::Versioned
         ) && self.wan_feed_enabled()
         {
-            Some(prepared_spans.clone())
+            let mut outbound = prepared_spans.clone();
+            self.load_pushed_texts(&mut outbound);
+            Some(outbound)
         } else {
             None
         };
@@ -40343,6 +40345,69 @@ impl TrajectDb {
             && self.attached_wan_mesh().is_some()
     }
 
+    /// Activate a thread-local guard holding the server-interned text pointers of an in-flight
+    /// `POST /api/v1/edge/sync` push and its 96 MiB WAN outbound text budget. Only activates when
+    /// [`Self::wan_feed_enabled`] is true and at least one WAN peer is registered (`has_peers`);
+    /// `--wan-bind` without peers stays inert.
+    pub(crate) fn enter_wan_edge_pushed_texts_guard(
+        &self,
+        spans: &[Span],
+    ) -> WanEdgePushedTextsGuard {
+        if !self.wan_feed_enabled()
+            || !self
+                .attached_wan_mesh()
+                .is_some_and(|mesh| mesh.has_peers())
+        {
+            return WanEdgePushedTextsGuard {
+                prev: None,
+                active: false,
+            };
+        }
+        enter_wan_edge_pushed_texts_guard_inner(spans, MAX_WAN_EDGE_PUSH_TEXT_BYTES)
+    }
+
+    /// Populate edge-pushed blob/DAG texts into an outbound WAN copy of committed spans while a
+    /// [`WanEdgePushedTextsGuard`] is active on this thread.
+    ///
+    /// Takes only pointers belonging to the active push off each span, runs
+    /// [`Span::unmark_unloaded_texts`] on any remaining non-pushed pointers, then loads or
+    /// validates the pushed texts within the 15 MiB per-span JSON limit and the push's 96 MiB
+    /// budget (checking stored length before JSON length). Any text that does not fit or cannot be
+    /// read gets its pointer back and stays out while the push succeeds; refused prompts consume
+    /// the budget they were given because their DAG chain was walked.
+    fn load_pushed_texts(&self, spans: &mut [Span]) {
+        if spans.is_empty() {
+            return;
+        }
+        let any_matched = WAN_EDGE_PUSHED_TEXTS.with(|cell| {
+            let borrow = cell.borrow();
+            let Some(st) = borrow.as_ref() else {
+                return false;
+            };
+            spans.iter().any(|sp| {
+                sp.context_dag_head.is_some_and(|h| {
+                    st.contains(sp.trace_id, sp.span_id, EdgePushedTextField::Input, h)
+                }) || sp.output_blob_ref.is_some_and(|h| {
+                    st.contains(sp.trace_id, sp.span_id, EdgePushedTextField::Output, h)
+                }) || sp.tool_args_ref.is_some_and(|h| {
+                    st.contains(sp.trace_id, sp.span_id, EdgePushedTextField::ToolArgs, h)
+                }) || sp.tool_result_ref.is_some_and(|h| {
+                    st.contains(sp.trace_id, sp.span_id, EdgePushedTextField::ToolResult, h)
+                })
+            })
+        });
+        if !any_matched {
+            return;
+        }
+        let merkle_handle = self.inner.read().ok().map(|db| db.merkle.read_handle());
+        let batch_not_sent = load_pushed_texts_with_handle(spans, merkle_handle.as_ref());
+        if batch_not_sent > 0
+            && let Some(mesh) = self.attached_wan_mesh()
+        {
+            mesh.stream().record_texts_not_sent(batch_not_sent);
+        }
+    }
+
     /// Hold committed span writes (live versions and LWW tombstones) for the WAN stream. Called
     /// while the shared or exclusive `memtable_flush_gate` is held, so live writes, tombstones,
     /// and erasures linearize in exact commit order; it never waits on the stream state.
@@ -61466,6 +61531,388 @@ pub(crate) fn hydrate_attr_value(
     hydrate_attr_value_inner(v, merkle).map_err(map_replicated_hydration_error)
 }
 
+/// Maximum JSON byte size allowed for a single outbound WAN span carrying edge-pushed texts
+/// (fits inside `MAX_WAN_FRAME_BYTES` = 16 MiB uncompressed alongside record envelope metadata).
+const MAX_WAN_EDGE_SPAN_JSON_BYTES: usize = 15 * 1024 * 1024;
+/// Maximum cumulative text JSON bytes loaded across a single `POST /api/v1/edge/sync` push for
+/// outbound WAN replication.
+const MAX_WAN_EDGE_PUSH_TEXT_BYTES: usize = 96 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum EdgePushedTextField {
+    Input,
+    Output,
+    ToolArgs,
+    ToolResult,
+}
+
+struct WanEdgePushedTextsState {
+    keyed: HashSet<(TraceId, SpanId, EdgePushedTextField, Hash256)>,
+    unkeyed: HashSet<(EdgePushedTextField, Hash256)>,
+    remaining_budget: usize,
+    not_sent: u64,
+}
+
+impl WanEdgePushedTextsState {
+    fn contains(&self, tid: TraceId, sid: SpanId, field: EdgePushedTextField, h: Hash256) -> bool {
+        self.keyed.contains(&(tid, sid, field, h)) || self.unkeyed.contains(&(field, h))
+    }
+}
+
+thread_local! {
+    static WAN_EDGE_PUSHED_TEXTS: std::cell::RefCell<Option<WanEdgePushedTextsState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII thread-local guard holding server-interned text pointers from an active
+/// `POST /api/v1/edge/sync` push and its remaining WAN outbound text budget.
+pub(crate) struct WanEdgePushedTextsGuard {
+    prev: Option<WanEdgePushedTextsState>,
+    active: bool,
+}
+
+impl Drop for WanEdgePushedTextsGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let finished = WAN_EDGE_PUSHED_TEXTS.with(|cell| {
+            std::mem::replace(&mut *cell.borrow_mut(), self.prev.take())
+        });
+        if let Some(st) = finished
+            && st.not_sent > 0
+        {
+            eprintln!(
+                "[trajectdb] WAN replication omitted {} edge-pushed span text(s) exceeding size or budget limits (local push succeeded)",
+                st.not_sent
+            );
+        }
+    }
+}
+
+fn enter_wan_edge_pushed_texts_guard_inner(
+    spans: &[Span],
+    budget_bytes: usize,
+) -> WanEdgePushedTextsGuard {
+    let mut keyed = HashSet::new();
+    let mut unkeyed = HashSet::new();
+    for sp in spans {
+        let is_keyed = !sp.trace_id.is_zero() && !sp.span_id.is_zero();
+        let mut record = |field: EdgePushedTextField, ptr: Option<Hash256>| {
+            if let Some(h) = ptr {
+                if is_keyed {
+                    keyed.insert((sp.trace_id, sp.span_id, field, h));
+                } else {
+                    unkeyed.insert((field, h));
+                }
+            }
+        };
+        record(EdgePushedTextField::Input, sp.context_dag_head);
+        record(EdgePushedTextField::Output, sp.output_blob_ref);
+        record(EdgePushedTextField::ToolArgs, sp.tool_args_ref);
+        record(EdgePushedTextField::ToolResult, sp.tool_result_ref);
+    }
+    if keyed.is_empty() && unkeyed.is_empty() {
+        return WanEdgePushedTextsGuard {
+            prev: None,
+            active: false,
+        };
+    }
+    let state = WanEdgePushedTextsState {
+        keyed,
+        unkeyed,
+        remaining_budget: budget_bytes,
+        not_sent: 0,
+    };
+    let prev = WAN_EDGE_PUSHED_TEXTS.with(|cell| cell.borrow_mut().replace(state));
+    WanEdgePushedTextsGuard { prev, active: true }
+}
+
+fn json_escaped_str_len(s: &str) -> usize {
+    let mut len = 2usize; // opening and closing quotes
+    for ch in s.chars() {
+        len = len.saturating_add(match ch {
+            '"' | '\\' | '\x08' | '\x0C' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        });
+    }
+    len
+}
+
+fn input_messages_json_len_bounded(
+    msgs: &[crate::model::span::ChatMessage],
+    limit: usize,
+) -> Option<usize> {
+    // `,"input_messages":[` (19) + `]` (1) + commas between elements + each message JSON.
+    let mut total = 20usize.saturating_add(msgs.len().saturating_sub(1));
+    if total > limit {
+        return None;
+    }
+    let mut buf = String::new();
+    for m in msgs {
+        buf.clear();
+        m.to_json().write_compact(&mut buf);
+        total = total.saturating_add(buf.len());
+        if total > limit {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+fn take_pushed_ptr(
+    st: &WanEdgePushedTextsState,
+    tid: TraceId,
+    sid: SpanId,
+    field: EdgePushedTextField,
+    ptr: &mut Option<Hash256>,
+) -> Option<Hash256> {
+    let h = (*ptr)?;
+    if st.contains(tid, sid, field, h) {
+        *ptr = None;
+        Some(h)
+    } else {
+        None
+    }
+}
+
+fn load_pushed_texts_with_handle(
+    spans: &mut [Span],
+    merkle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+) -> u64 {
+    let mut batch_not_sent = 0u64;
+    WAN_EDGE_PUSHED_TEXTS.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(st) = borrow.as_mut() else {
+            return;
+        };
+        for sp in spans.iter_mut() {
+            let tid = sp.trace_id;
+            let sid = sp.span_id;
+            let pushed_output =
+                take_pushed_ptr(st, tid, sid, EdgePushedTextField::Output, &mut sp.output_blob_ref);
+            let pushed_tool_args = take_pushed_ptr(
+                st,
+                tid,
+                sid,
+                EdgePushedTextField::ToolArgs,
+                &mut sp.tool_args_ref,
+            );
+            let pushed_tool_result = take_pushed_ptr(
+                st,
+                tid,
+                sid,
+                EdgePushedTextField::ToolResult,
+                &mut sp.tool_result_ref,
+            );
+            let pushed_input = take_pushed_ptr(
+                st,
+                tid,
+                sid,
+                EdgePushedTextField::Input,
+                &mut sp.context_dag_head,
+            );
+
+            if pushed_output.is_none()
+                && pushed_tool_args.is_none()
+                && pushed_tool_result.is_none()
+                && pushed_input.is_none()
+            {
+                continue;
+            }
+
+            // Temporarily detach any text already loaded by merge hydration for pushed pointers so
+            // `unmark_unloaded_texts` only strips non-pushed pointers and `base_json_len` measures
+            // the span without pushed texts.
+            let pre_output = if pushed_output.is_some() {
+                std::mem::take(&mut sp.output_text)
+            } else {
+                String::new()
+            };
+            let pre_tool_args = if pushed_tool_args.is_some() {
+                std::mem::take(&mut sp.tool_args)
+            } else {
+                String::new()
+            };
+            let pre_tool_result = if pushed_tool_result.is_some() {
+                std::mem::take(&mut sp.tool_result)
+            } else {
+                String::new()
+            };
+            let pre_input = if pushed_input.is_some() {
+                std::mem::take(&mut sp.input_messages)
+            } else {
+                Vec::new()
+            };
+
+            sp.unmark_unloaded_texts();
+
+            let base_json_len = sp.to_internal_json().to_canonical_string().len();
+            let mut span_remaining = MAX_WAN_EDGE_SPAN_JSON_BYTES.saturating_sub(base_json_len);
+            let mut loaded_bits: u64 = 0;
+            let mut refused_bits: u64 = 0;
+
+            let mut load_blob_field = |pushed: Option<Hash256>,
+                                       preloaded: String,
+                                       key_overhead: usize,
+                                       bit: u64,
+                                       target_text: &mut String,
+                                       target_ptr: &mut Option<Hash256>| {
+                let Some(h) = pushed else {
+                    return;
+                };
+                let allowed = span_remaining.min(st.remaining_budget);
+                let min_overhead = key_overhead.saturating_add(2);
+                if allowed < min_overhead {
+                    *target_ptr = Some(h);
+                    refused_bits |= bit;
+                    st.not_sent = st.not_sent.saturating_add(1);
+                    batch_not_sent = batch_not_sent.saturating_add(1);
+                    return;
+                }
+                let max_raw = allowed - min_overhead;
+                let (text, read_raw_len) = if !preloaded.is_empty() {
+                    if preloaded.len() > max_raw {
+                        *target_ptr = Some(h);
+                        refused_bits |= bit;
+                        st.not_sent = st.not_sent.saturating_add(1);
+                        batch_not_sent = batch_not_sent.saturating_add(1);
+                        return;
+                    }
+                    let raw_len = preloaded.len();
+                    (preloaded, raw_len)
+                } else {
+                    let Some(mh) = merkle else {
+                        *target_ptr = Some(h);
+                        refused_bits |= bit;
+                        st.not_sent = st.not_sent.saturating_add(1);
+                        batch_not_sent = batch_not_sent.saturating_add(1);
+                        return;
+                    };
+                    match mh.read_blob_capped(h, max_raw) {
+                        Ok(bytes) => {
+                            let raw_len = bytes.len();
+                            let s = match String::from_utf8(bytes) {
+                                Ok(valid) => valid,
+                                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                            };
+                            (s, raw_len)
+                        }
+                        Err(_) => {
+                            *target_ptr = Some(h);
+                            refused_bits |= bit;
+                            st.not_sent = st.not_sent.saturating_add(1);
+                            batch_not_sent = batch_not_sent.saturating_add(1);
+                            return;
+                        }
+                    }
+                };
+                let json_len = key_overhead.saturating_add(json_escaped_str_len(&text));
+                if json_len <= allowed {
+                    *target_text = text;
+                    span_remaining -= json_len;
+                    st.remaining_budget -= json_len;
+                    loaded_bits |= bit;
+                } else {
+                    st.remaining_budget = st.remaining_budget.saturating_sub(read_raw_len);
+                    *target_ptr = Some(h);
+                    refused_bits |= bit;
+                    st.not_sent = st.not_sent.saturating_add(1);
+                    batch_not_sent = batch_not_sent.saturating_add(1);
+                }
+            };
+
+            // Key overheads in `Span::to_internal_json`:
+            // `,"output_text":` (15), `,"tool_args":` (13), `,"tool_result":` (15).
+            load_blob_field(
+                pushed_output,
+                pre_output,
+                15,
+                crate::model::span::PartialSpanMask::BIT_OUTPUT_TEXT,
+                &mut sp.output_text,
+                &mut sp.output_blob_ref,
+            );
+            load_blob_field(
+                pushed_tool_args,
+                pre_tool_args,
+                13,
+                crate::model::span::PartialSpanMask::BIT_TOOL_ARGS,
+                &mut sp.tool_args,
+                &mut sp.tool_args_ref,
+            );
+            load_blob_field(
+                pushed_tool_result,
+                pre_tool_result,
+                15,
+                crate::model::span::PartialSpanMask::BIT_TOOL_RESULT,
+                &mut sp.tool_result,
+                &mut sp.tool_result_ref,
+            );
+
+            if let Some(head) = pushed_input {
+                let allowed = span_remaining.min(st.remaining_budget);
+                const PROMPT_KEY_OVERHEAD: usize = 20; // `,"input_messages":[]`
+                if allowed < PROMPT_KEY_OVERHEAD {
+                    sp.context_dag_head = Some(head);
+                    refused_bits |= crate::model::span::PartialSpanMask::BIT_INPUT;
+                    st.not_sent = st.not_sent.saturating_add(1);
+                    batch_not_sent = batch_not_sent.saturating_add(1);
+                } else {
+                    let max_raw = allowed - PROMPT_KEY_OVERHEAD;
+                    let loaded_msgs = if !pre_input.is_empty() {
+                        Some(pre_input)
+                    } else {
+                        merkle.and_then(|mh| {
+                            mh.reconstruct_messages_bounded(head, max_raw)
+                                .ok()
+                                .flatten()
+                        })
+                    };
+                    let mut accepted = false;
+                    if let Some(msgs) = loaded_msgs
+                        && !msgs.is_empty()
+                        && let Some(json_len) = input_messages_json_len_bounded(&msgs, allowed)
+                    {
+                        sp.input_messages = msgs;
+                        span_remaining -= json_len;
+                        st.remaining_budget -= json_len;
+                        loaded_bits |= crate::model::span::PartialSpanMask::BIT_INPUT;
+                        accepted = true;
+                    }
+                    if !accepted {
+                        // A refused prompt uses up the budget it was given because its DAG chain
+                        // was walked.
+                        st.remaining_budget = st.remaining_budget.saturating_sub(allowed);
+                        sp.context_dag_head = Some(head);
+                        refused_bits |= crate::model::span::PartialSpanMask::BIT_INPUT;
+                        st.not_sent = st.not_sent.saturating_add(1);
+                        batch_not_sent = batch_not_sent.saturating_add(1);
+                    }
+                }
+            }
+
+            if loaded_bits != 0
+                && let Some(mut mask) = sp.partial_mask()
+            {
+                mask.present |= loaded_bits;
+                sp.set_partial_mask(Some(&mask));
+            }
+            if refused_bits != 0 {
+                let mut mask = sp
+                    .partial_mask()
+                    .unwrap_or_else(crate::model::span::PartialSpanMask::full);
+                let orig = mask.present;
+                mask.present &= !refused_bits;
+                if mask.present != orig {
+                    sp.set_partial_mask(Some(&mask));
+                }
+            }
+        }
+    });
+    batch_not_sent
+}
+
 fn hydrate_span_with_handle_inner(
     span: &mut Span,
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
@@ -66808,6 +67255,10 @@ impl TrajectDb {
             m.insert(
                 "enqueue_dropped_records".into(),
                 JsonValue::Int(mesh.stream().enqueue_dropped_records() as i64),
+            );
+            m.insert(
+                "texts_not_sent".into(),
+                JsonValue::Int(mesh.stream().texts_not_sent() as i64),
             );
             m.insert(
                 "inbound_records_quarantined".into(),
@@ -85951,5 +86402,150 @@ mod tests {
             .expect("OSP open must not count branch-only GdprPurgeTrace as needing remote upload coverage");
         drop(reopened_a);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wan_edge_pushed_texts_refused_prompt_consumes_budget_and_json_escape_cap_enforced() {
+        use crate::cluster::geo_replication::{
+            GeoResidencyRegistry, RegionId, WanAuthConfig, WanReplicationMesh, WanStreamConfig,
+        };
+        use crate::model::span::{ChatMessage, PartialSpanMask};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_wan_edge_pushed_texts_unit_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+
+        // 1. Mesh with --wan-bind only (no registered peers): has_peers() is false and guard stays inert.
+        let reg = Arc::new(GeoResidencyRegistry::new());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let mesh = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db),
+                Arc::clone(&reg),
+                WanStreamConfig::new(us),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        assert!(!mesh.has_peers(), "new mesh must report has_peers() == false");
+        db.attach_wan_mesh(Arc::clone(&mesh)).unwrap();
+
+        let (esc_blob_h, prompt_head_h, small_blob_h) = {
+            let mut g = db.inner.write().unwrap();
+            // 3 MiB of ASCII control byte 0x01: raw length fits 15 MiB easily, but JSON escaping
+            // expands each byte 6x (`\u0001`) to 18 MiB (> 15 MiB per-span JSON cap!).
+            let esc_bytes = vec![0x01u8; 3 * 1024 * 1024];
+            let esc_h = g.merkle.intern_blob(&esc_bytes).unwrap();
+            // Prompt chain of 16 messages x 1 MiB = 16 MiB (> 15 MiB per-span limit).
+            let mut parent = None;
+            for i in 1..=16u32 {
+                let msg = ChatMessage::new("user", "p".repeat(1024 * 1024));
+                parent = Some(g.merkle.intern_dag_node_for_message(&msg, parent, i).unwrap());
+            }
+            let small_h = g.merkle.intern_blob(b"tiny-ok").unwrap();
+            g.merkle.flush_batch(false).unwrap();
+            (esc_h, parent.unwrap(), small_h)
+        };
+
+        let mut inert_span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            output_blob_ref: Some(esc_blob_h),
+            ..Span::default()
+        };
+        {
+            let guard = db.enter_wan_edge_pushed_texts_guard(std::slice::from_ref(&inert_span));
+            assert!(!guard.active, "guard must stay inert without a registered peer");
+            db.load_pushed_texts(std::slice::from_mut(&mut inert_span));
+        }
+        assert_eq!(mesh.stream().texts_not_sent(), 0);
+
+        // Register a peer -> has_peers() becomes true.
+        mesh.stream().register_peer(eu).unwrap();
+        assert!(mesh.has_peers(), "mesh must report has_peers() == true after register_peer");
+
+        // 2. JSON-escape expansion check + unreadable pointer check.
+        let missing_h = Hash256(crate::crypto::blake3::hash(b"missing-never-stored"));
+        let mut mask_with_bits = PartialSpanMask::from_json_map(&BTreeMap::new());
+        mask_with_bits.present =
+            PartialSpanMask::BIT_OUTPUT_TEXT | PartialSpanMask::BIT_TOOL_ARGS;
+        let mut sp_esc = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            output_blob_ref: Some(esc_blob_h),
+            tool_args_ref: Some(missing_h),
+            tool_result_ref: Some(small_blob_h),
+            ..Span::default()
+        };
+        sp_esc.set_partial_mask(Some(&mask_with_bits));
+        {
+            let guard = db.enter_wan_edge_pushed_texts_guard(std::slice::from_ref(&sp_esc));
+            assert!(guard.active);
+            db.load_pushed_texts(std::slice::from_mut(&mut sp_esc));
+        }
+        // Oversized-after-escape output and missing tool_args get their pointers back and bits cleared;
+        // small tool_result succeeds and gets BIT_TOOL_RESULT set.
+        assert_eq!(sp_esc.output_blob_ref, Some(esc_blob_h));
+        assert!(sp_esc.output_text.is_empty());
+        assert_eq!(sp_esc.tool_args_ref, Some(missing_h));
+        assert!(sp_esc.tool_args.is_empty());
+        assert_eq!(sp_esc.tool_result_ref, None);
+        assert_eq!(sp_esc.tool_result, "tiny-ok");
+        let m = sp_esc.partial_mask().unwrap();
+        assert!(!m.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+        assert!(!m.has(PartialSpanMask::BIT_TOOL_ARGS));
+        assert!(m.has(PartialSpanMask::BIT_TOOL_RESULT));
+        assert_eq!(mesh.stream().texts_not_sent(), 2);
+
+        // 3. Refused prompt consumes the budget it was given because its chain was walked:
+        //    with a 16 MiB budget and a 16 MiB prompt (> 15 MiB span cap), the first refused prompt
+        //    consumes its ~15 MiB allowed share, leaving < 1.1 MiB remaining.
+        let mut sp_prompt = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            context_dag_head: Some(prompt_head_h),
+            context_depth: 16,
+            ..Span::default()
+        };
+        let mut sp_after = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            output_blob_ref: Some(small_blob_h),
+            ..Span::default()
+        };
+        let mh = db.inner.read().unwrap().merkle.read_handle();
+        let initial_budget = 16 * 1024 * 1024;
+        {
+            let _guard = enter_wan_edge_pushed_texts_guard_inner(
+                &[sp_prompt.clone(), sp_after.clone()],
+                initial_budget,
+            );
+            let mut batch = vec![sp_prompt.clone(), sp_after.clone()];
+            let not_sent = load_pushed_texts_with_handle(&mut batch, Some(&mh));
+            assert_eq!(not_sent, 1, "only the 16 MiB prompt should be refused");
+            sp_prompt = batch.remove(0);
+            sp_after = batch.remove(0);
+            let remaining = WAN_EDGE_PUSHED_TEXTS.with(|c| c.borrow().as_ref().unwrap().remaining_budget);
+            assert!(
+                remaining < 2 * 1024 * 1024,
+                "refused prompt must consume the ~15 MiB budget it was given, remaining={remaining}"
+            );
+        }
+        assert_eq!(sp_prompt.context_dag_head, Some(prompt_head_h));
+        assert!(sp_prompt.input_messages.is_empty());
+        assert_eq!(sp_after.output_blob_ref, None);
+        assert_eq!(sp_after.output_text, "tiny-ok");
+
+        mesh.shutdown();
+        let _ = db.detach_wan_mesh();
+        drop(mesh);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
