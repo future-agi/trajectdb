@@ -12078,6 +12078,7 @@ fn execute_statement_inner_body(
                                 session_id,
                                 action_qctx,
                             )?;
+                            fold_delete_where_at_level_3(&mut where_clause, &ctx);
                             let deleted =
                                 db.custom_tables().delete_where_fallible_in(&actual_name, Some(database), |row| {
                                     if !rls_policies.is_empty()
@@ -12286,6 +12287,7 @@ fn execute_statement_inner_body(
                                 session_id,
                                 action_qctx,
                             )?;
+                            fold_delete_where_at_level_3(&mut where_clause, &ctx);
                             let deleted = db.delete_spans_where_with_ctx(
                                 Some(&where_clause),
                                 &rls_policies,
@@ -12374,6 +12376,7 @@ fn execute_statement_inner_body(
                             session_id,
                             action_qctx,
                         )?;
+                        fold_delete_where_at_level_3(&mut where_clause, &ctx);
                         let deleted = db.delete_from_user_table_in(
                             session_id,
                             &table,
@@ -13482,6 +13485,7 @@ fn execute_statement_inner_body(
             if is_spans {
                 if let Some(w) = &mut where_clause {
                     coerce_numeric_predicates(w, &|col| numeric_builtin_column(&TableRef::Spans, col))?;
+                    fold_delete_where_at_level_3(w, &ctx);
                 }
                 let deleted = db.delete_spans_where_with_ctx_and_qctx(
                     where_clause.as_ref(),
@@ -13493,6 +13497,9 @@ fn execute_statement_inner_body(
                 return Ok(ok_status_res("DELETE", deleted as i64, start));
             }
             if let Some(actual_name) = custom_target {
+                if let Some(w) = &mut where_clause {
+                    fold_delete_where_at_level_3(w, &ctx);
+                }
                 qctx.check()?;
                 let deleted = db.custom_tables().delete_where_fallible_in(&actual_name, Some(database), |row| {
                     if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
@@ -13510,6 +13517,9 @@ fn execute_statement_inner_body(
                 db.bump_data_generation();
                 db.sync_catalog_to_stateless_s3()?;
                 return Ok(ok_status_res("DELETE", deleted as i64, start));
+            }
+            if let Some(w) = &mut where_clause {
+                fold_delete_where_at_level_3(w, &ctx);
             }
             let deleted = match db.delete_from_user_table_in(
                 session_id,
@@ -21430,10 +21440,6 @@ pub(crate) struct ComparisonSources {
     /// Precomputed `ScalarSubquery` keys whose projection is already Unix nanoseconds (so they
     /// stay `OperandScale::AlreadyUnixNs` and are not flattened into bare ambiguous integers).
     already_ns_scalar_subqueries: HashSet<String>,
-    /// Synthetic post-aggregation `__grp_<idx>` columns originating from a span attribute
-    /// (`attributes->'k'`, `attributes.k`, or a promoted span attribute column) so HAVING /
-    /// post-agg evaluation keeps span-attribute comparison rules across fast-path and spill.
-    span_attr_synth_cols: HashSet<String>,
 }
 
 impl ComparisonSources {
@@ -21713,32 +21719,9 @@ impl ComparisonSources {
         }
     }
 
-    fn bind_span_attr_synth_cols(&mut self, resolved_gb: &[Expr]) {
-        for (gi, ge) in resolved_gb.iter().enumerate() {
-            if is_span_attr_operand(ge, self) {
-                self.span_attr_synth_cols.insert(format!("__grp_{gi}"));
-            }
-        }
-    }
-
-    pub(crate) fn bind_span_attr_aliases(&mut self, projections: &[SelectItem]) {
-        for p in projections {
-            if let SelectItem::Expr {
-                expr,
-                alias: Some(alias),
-            } = p
-                && is_span_attr_operand(expr, self)
-            {
-                self.span_attr_synth_cols.insert(alias.to_ascii_lowercase());
-            }
-        }
-    }
-
     #[inline]
-    fn is_span_attr_synth(&self, name: &str) -> bool {
-        !self.span_attr_synth_cols.is_empty()
-            && (self.span_attr_synth_cols.contains(name)
-                || self.span_attr_synth_cols.contains(&name.to_ascii_lowercase()))
+    fn reads_spans(&self) -> bool {
+        self.bare_spans || !self.span_names.is_empty()
     }
 
     fn extra(&self, name: &str) -> bool {
@@ -28662,7 +28645,7 @@ fn is_heavy_span_col(col: &str) -> bool {
 
 /// Canonical multi-tenant / prompt / gateway attribute keys promoted to first-class virtual SQL columns
 /// on BOTH the fast columnar path (`ShreddedAttrBlock`) AND the full-row path (`span_to_row`)!
-pub(crate) fn is_promoted_span_attr(col: &str) -> bool {
+fn is_promoted_span_attr(col: &str) -> bool {
     let bare = col.rsplit('.').next().unwrap_or(col);
     matches!(
         bare.to_ascii_lowercase().as_str(),
@@ -31690,6 +31673,20 @@ fn enforce_dml_subquery_rbac_in_expr(
     role_name: &str,
 ) -> Result<()> {
     enforce_dml_subquery_rbac_in_expr_with_ctes(db, expr, role_name, &HashSet::new())
+}
+
+/// Fold precomputed scalar/EXISTS subqueries and constant expressions in a `DELETE`
+/// `WHERE` predicate at apply level 3+, matching `SELECT` (e.g. `= (SELECT true)`,
+/// `= (1 = 1)`, and `= CAST(1 AS Bool)`). Levels 1 and 2 keep the unfolded v1.13.2 AST.
+fn fold_delete_where_at_level_3(where_clause: &mut Expr, ctx: &EvalContext) {
+    if !crate::cluster::apply_level::bool_number_compare_active() {
+        return;
+    }
+    let mut changed = false;
+    substitute_precomputed_subqueries_in_expr(where_clause, ctx, &mut changed);
+    let taken = std::mem::replace(where_clause, Expr::Literal(Literal::Null));
+    *where_clause =
+        crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(taken));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -51715,6 +51712,9 @@ fn execute_select_leaf_inner(
             let mut right_sources = ComparisonSources::default();
             right_sources.bind_custom(&r_schema, jc.alias.as_deref().unwrap_or(&r_actual));
             if let Some(ref rw) = residual_right_where {
+                if !ctx.comparison_sources.span_names.is_empty() {
+                    right_sources.span_names = ctx.comparison_sources.span_names.clone();
+                }
                 if !ctx.comparison_sources.already_ns_scalar_subqueries.is_empty() {
                     right_sources.already_ns_scalar_subqueries =
                         ctx.comparison_sources.already_ns_scalar_subqueries.clone();
@@ -54343,12 +54343,11 @@ fn compare_sql_pred_exprs(
 
 #[inline]
 fn is_span_attr_operand(expr: &Expr, sources: &ComparisonSources) -> bool {
+    if sources.reads_spans() {
+        return true;
+    }
     match expr {
-        Expr::Column(name) => {
-            sources.promoted(name)
-                || sources.is_span_attr_synth(name)
-                || extract_dotted_attr_col(name).is_some()
-        }
+        Expr::Column(name) => extract_dotted_attr_col(name).is_some(),
         Expr::JsonExtract { column, .. } => is_attr_map_col(column),
         _ => false,
     }
@@ -55732,8 +55731,14 @@ pub(crate) fn outside_attribute_range(
     {
         return false;
     }
-    is_span_attr_operand(operand, sources)
-        && value.as_str().is_none_or(|s| parse_comparison_number(s).is_none())
+    let attribute = match operand {
+        Expr::Column(name) => {
+            sources.promoted(name) || extract_dotted_attr_col(name).is_some()
+        }
+        Expr::JsonExtract { column, .. } => is_attr_map_col(column),
+        _ => false,
+    };
+    attribute && value.as_str().is_none_or(|s| parse_comparison_number(s).is_none())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -70963,38 +70968,26 @@ fn execute_aggregation(
     let having_ctx_owned;
     let having_ctx: &EvalContext = if stmt.having.is_some() {
         let mut alias_ns = HashSet::new();
-        let mut has_span_attr_alias = false;
         for p in &stmt.projections {
             if let SelectItem::Expr {
                 expr,
                 alias: Some(alias),
             } = p
+                && ctx.comparison_sources.already_unix_ns_expr(expr)
             {
-                if ctx.comparison_sources.already_unix_ns_expr(expr) {
-                    let al_low = alias.to_ascii_lowercase();
-                    if !ctx.comparison_sources.temporal(&al_low) {
-                        alias_ns.insert(al_low);
-                    }
-                }
-                if is_span_attr_operand(expr, &ctx.comparison_sources) {
-                    has_span_attr_alias = true;
+                let al_low = alias.to_ascii_lowercase();
+                if !ctx.comparison_sources.temporal(&al_low) {
+                    alias_ns.insert(al_low);
                 }
             }
         }
-        if alias_ns.is_empty() && !has_span_attr_alias {
+        if alias_ns.is_empty() {
             ctx
         } else {
             let mut cloned = ctx.clone();
-            if !alias_ns.is_empty() {
-                cloned
-                    .comparison_sources
-                    .bind_already_unix_ns_set("", alias_ns);
-            }
-            if has_span_attr_alias {
-                cloned
-                    .comparison_sources
-                    .bind_span_attr_aliases(&stmt.projections);
-            }
+            cloned
+                .comparison_sources
+                .bind_already_unix_ns_set("", alias_ns);
             having_ctx_owned = cloned;
             &having_ctx_owned
         }
@@ -71865,18 +71858,6 @@ fn try_execute_spilled_aggregation(
         agg.merge_group(gkey, row_accs)?;
     }
 
-    let synth_ctx_owned;
-    let synth_ctx = if resolved_gb
-        .iter()
-        .any(|ge| is_span_attr_operand(ge, &ctx.comparison_sources))
-    {
-        let mut c = ctx.clone();
-        c.comparison_sources.bind_span_attr_synth_cols(resolved_gb);
-        synth_ctx_owned = c;
-        &synth_ctx_owned
-    } else {
-        ctx
-    };
     let mut out_rows: Vec<(Vec<JsonValue>, RowMap, RowMap)> = Vec::new();
     let mut finalized_cnt = 0usize;
     agg.finalize_each(|skey, saccs| {
@@ -71997,8 +71978,8 @@ fn try_execute_spilled_aggregation(
         }
 
         if let Some(ref hav) = having_rewrite {
-            let keep = eval_bool(hav, &synth, synth_ctx);
-            agg_finish_eval_error(synth_ctx)?;
+            let keep = eval_bool(hav, &synth, ctx);
+            agg_finish_eval_error(ctx)?;
             if !keep {
                 return Ok(());
             }
@@ -72007,11 +71988,11 @@ fn try_execute_spilled_aggregation(
         let mut vals = Vec::with_capacity(proj_rewrites.len());
         let mut out = BTreeMap::new();
         for (cname, rw) in &proj_rewrites {
-            let v = eval_expr_temp(rw, &synth, synth_ctx);
+            let v = eval_expr_temp(rw, &synth, ctx);
             vals.push(v.clone());
             out.entry(cname.clone()).or_insert(v);
         }
-        agg_finish_eval_error(synth_ctx)?;
+        agg_finish_eval_error(ctx)?;
         let mut sort_env = out.clone();
         for (gi, g) in stmt.group_by.iter().enumerate() {
             if let Some(gv) = skey.get(gi) {
@@ -72023,9 +72004,9 @@ fn try_execute_spilled_aggregation(
         for (cname, rw) in &extra_order_rewrites {
             sort_env
                 .entry(cname.clone())
-                .or_insert_with(|| eval_expr_temp(rw, &synth, synth_ctx));
+                .or_insert_with(|| eval_expr_temp(rw, &synth, ctx));
         }
-        agg_finish_eval_error(synth_ctx)?;
+        agg_finish_eval_error(ctx)?;
         out_rows.push((vals, out, sort_env));
         Ok(())
     })?;
@@ -116222,19 +116203,6 @@ fn try_vectorized_span_aggregation(
         &mut accs[master]
     }
 
-    let synth_ctx_owned;
-    let synth_ctx = if resolved_gb
-        .iter()
-        .any(|ge| is_span_attr_operand(ge, &ctx.comparison_sources))
-    {
-        let mut c = ctx.clone();
-        c.comparison_sources.bind_span_attr_synth_cols(&resolved_gb);
-        synth_ctx_owned = c;
-        &synth_ctx_owned
-    } else {
-        ctx
-    };
-
     // Out-of-core spilled GROUP BY streaming finalization:
     // Streams finalized partitions one-at-a-time from `ExternalHashAggregator` directly into
     // `ExternalMergeSorter` (when `ORDER BY` is present) or directly into OFFSET/LIMIT output!
@@ -116369,8 +116337,8 @@ fn try_vectorized_span_aggregation(
                 synth.insert(format!("__agg_{ai}"), v);
             }
             if let Some(ref hav) = having_rewrite {
-                let keep = eval_bool(hav, &synth, synth_ctx);
-                agg_finish_eval_error(synth_ctx)?;
+                let keep = eval_bool(hav, &synth, ctx);
+                agg_finish_eval_error(ctx)?;
                 if !keep {
                     return Ok(());
                 }
@@ -116378,11 +116346,11 @@ fn try_vectorized_span_aggregation(
             let mut rm = BTreeMap::new();
             let mut row = Vec::with_capacity(proj_rewrites.len());
             for (cname, rw_expr) in &proj_rewrites {
-                let v = eval_expr_temp(rw_expr, &synth, synth_ctx);
+                let v = eval_expr_temp(rw_expr, &synth, ctx);
                 rm.insert(cname.clone(), v.clone());
                 row.push(v);
             }
-            agg_finish_eval_error(synth_ctx)?;
+            agg_finish_eval_error(ctx)?;
             if let Some(ref mut sorter) = sorter_opt {
                 let skeys: Vec<JsonValue> = order_rewrites
                     .iter()
@@ -116390,12 +116358,10 @@ fn try_vectorized_span_aggregation(
                         OrderKeyRewrite::ProjectedCol(cname) => {
                             rm.get(cname).cloned().unwrap_or(JsonValue::Null)
                         }
-                        OrderKeyRewrite::SynthExpr(rw_expr) => {
-                            eval_expr_temp(rw_expr, &synth, synth_ctx)
-                        }
+                        OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr_temp(rw_expr, &synth, ctx),
                     })
                     .collect();
-                agg_finish_eval_error(synth_ctx)?;
+                agg_finish_eval_error(ctx)?;
                 sorter.push(skeys, row)?;
             } else {
                 if skipped < stmt.offset {
@@ -116856,14 +116822,14 @@ fn try_vectorized_span_aggregation(
         }
 
         if let Some(ref hav) = having_rewrite
-            && !eval_bool(hav, &synth, synth_ctx)
+            && !eval_bool(hav, &synth, ctx)
         {
             continue;
         }
 
         let mut rm = BTreeMap::new();
         for (cname, rw_expr) in &proj_rewrites {
-            let val = eval_expr(rw_expr, &synth, synth_ctx);
+            let val = eval_expr(rw_expr, &synth, ctx);
             rm.insert(cname.clone(), val);
         }
         out_maps.push((rm, synth, deferred_locs));
@@ -116894,7 +116860,7 @@ fn try_vectorized_span_aggregation(
                     OrderKeyRewrite::ProjectedCol(cname) => {
                         pa.get(cname).cloned().unwrap_or(JsonValue::Null)
                     }
-                    OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr(rw_expr, &sa, synth_ctx),
+                    OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr(rw_expr, &sa, ctx),
                 })
                 .collect();
             let row: Vec<JsonValue> = columns
@@ -116926,9 +116892,7 @@ fn try_vectorized_span_aggregation(
                         OrderKeyRewrite::ProjectedCol(cname) => {
                             entry.0.get(cname).cloned().unwrap_or(JsonValue::Null)
                         }
-                        OrderKeyRewrite::SynthExpr(rw_expr) => {
-                            eval_expr(rw_expr, &entry.1, synth_ctx)
-                        }
+                        OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr(rw_expr, &entry.1, ctx),
                     })
                     .collect();
                 (skeys, entry)
@@ -117007,7 +116971,7 @@ fn try_vectorized_span_aggregation(
                 }
                 for (cname, rw_expr) in &proj_rewrites {
                     if payload_proj_names.contains(&cname.to_ascii_lowercase()) {
-                        let val = eval_expr(rw_expr, synth, synth_ctx);
+                        let val = eval_expr(rw_expr, synth, ctx);
                         rm.insert(cname.clone(), val);
                     }
                 }
@@ -153463,8 +153427,270 @@ mod tests {
             });
         }
 
+        // 4. Folded `DELETE ... = (SELECT true)` and `= (1 = 1)` at levels 1, 2, and 3:
+        // On spans, numeric attributes stay non-coercing against true at all levels (0 deleted),
+        // matching SELECT. On custom tables, levels 1 & 2 keep v1.13.2 text compare while level 3
+        // folds and compares Bool as 1/0.
+        let otlp = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"44444444444444444444444444444444","spanId":"0000000000000001","name":"s","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{"key":"n","value":{"intValue":"1"}}]}]}]}]}"#;
+        assert_eq!(db.ingest_otlp_json(otlp).unwrap(), 1);
+        for level in [1u32, 2u32, 3u32] {
+            for rhs in ["(SELECT true)", "(1 = 1)"] {
+                let del_rows = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    350 + level as u64,
+                    || {
+                        let _level = ApplyLevelScope::enter(level);
+                        db.query(&format!("DELETE FROM spans WHERE attributes->'n' = {rhs}"))
+                            .unwrap()
+                            .rows
+                    },
+                );
+                assert_eq!(
+                    del_rows,
+                    vec![vec![JsonValue::String("DELETE".into()), JsonValue::Int(0)]],
+                    "spans DELETE = {rhs} at level {level}"
+                );
+            }
+        }
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]],
+            "span must survive DELETE ... = (SELECT true) and = (1 = 1) at all levels"
+        );
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bool_number_having_levels_across_paths() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let make_db = |tag: &str, spill: Option<usize>| -> (std::path::PathBuf, TrajectDb) {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_bool_hav_lv_{tag}_{}_{}",
+                std::process::id(),
+                crate::model::ids::now_unix_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.query_spill_threshold_bytes = spill;
+            let db = TrajectDb::open(cfg).unwrap();
+            // Ingest spans with boolean `b`, integer `n`, plus one text value for each.
+            let ingest_one = |id: u64, attrs: &str| {
+                let payload = format!(
+                    r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"55555555555555555555555555555555","spanId":"{id:016x}","name":"step","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{attrs}]}}]}}]}}]}}"#
+                );
+                assert_eq!(db.ingest_otlp_json(&payload).unwrap(), 1);
+            };
+            ingest_one(1, r#"{"key":"b","value":{"boolValue":true}},{"key":"n","value":{"intValue":"7"}}"#);
+            ingest_one(2, r#"{"key":"b","value":{"boolValue":false}},{"key":"n","value":{"intValue":"2"}}"#);
+            ingest_one(3, r#"{"key":"b","value":{"stringValue":"label"}},{"key":"n","value":{"stringValue":"label"}}"#);
+            db.flush().unwrap();
+            (dir, db)
+        };
+
+        let (dir_fast, db_fast) = make_db("fast", None);
+        let (dir_spill, db_spill) = make_db("spill", Some(1));
+
+        // 1. `HAVING attributes->'b' > 0` with one text value (`"label"`), across levels 1, 2, 3
+        //    and all three execution paths:
+        //    - In memory by rows (adding `name` to SELECT list keeps the `Expr::JsonExtract` AST,
+        //      so `outside_attribute_range` skips `"label"` without error):
+        //        levels 1 & 2 (v1.13.2): Ok([])   — Bool is also outside numeric range
+        //        level 3:                Ok([["step", true, 1]])
+        //    - Fast path (`try_vectorized_span_aggregation` rewrites the group key to `__grp_0`,
+        //      which `outside_attribute_range` does not treat as a raw attribute expression):
+        //        levels 1, 2, 3:         Err (22P02 invalid numeric syntax for `"label"`)
+        //      (Notice: v1.13.2 on fast path raises 22P02 on `"label"`, preserved at all levels!)
+        //    - Tiny spill limit (`query_spill_threshold_bytes = Some(1)`, both fast-path spill and
+        //      row spill rewrite group keys to `__grp_0`):
+        //        levels 1, 2, 3:         Err (22P02 invalid numeric syntax for `"label"`)
+        let q_b_fast = "SELECT attributes->'b', count(*) FROM spans GROUP BY attributes->'b' HAVING attributes->'b' > 0";
+        let q_b_rows = "SELECT name, attributes->'b', count(*) FROM spans GROUP BY attributes->'b' HAVING attributes->'b' > 0";
+        let q_n_fast = "SELECT attributes->'n', count(*) FROM spans GROUP BY attributes->'n' HAVING attributes->'n' BETWEEN 5 AND 9";
+        let q_n_rows = "SELECT name, attributes->'n', count(*) FROM spans GROUP BY attributes->'n' HAVING attributes->'n' BETWEEN 5 AND 9";
+
+        for level in [1u32, 2u32, 3u32] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 400 + level as u64, || {
+                let _level = ApplyLevelScope::enter(level);
+
+                // In-memory by rows (`name` in SELECT list):
+                let b_rows = db_fast.query(q_b_rows).unwrap().rows;
+                if level < 3 {
+                    assert!(b_rows.is_empty(), "level {level} rows HAVING b > 0: got {b_rows:?}");
+                } else {
+                    assert_eq!(
+                        b_rows,
+                        vec![vec![
+                            JsonValue::String("step".into()),
+                            JsonValue::Bool(true),
+                            JsonValue::Int(1),
+                        ]],
+                        "level 3 rows HAVING b > 0"
+                    );
+                }
+                let n_rows = db_fast.query(q_n_rows).unwrap().rows;
+                assert_eq!(
+                    n_rows,
+                    vec![vec![
+                        JsonValue::String("step".into()),
+                        JsonValue::Int(7),
+                        JsonValue::Int(1),
+                    ]],
+                    "level {level} rows HAVING n BETWEEN 5 AND 9"
+                );
+
+                // Fast path (flushed, no `name` in SELECT list):
+                // - `HAVING attributes->'b' > 0`: `rewrite_agg_expr` rewrites `Binary` onto
+                //   `__grp_0`, so v1.13.2 raises 22P02 on `"label"` at levels 1, 2, and 3.
+                // - `HAVING attributes->'n' BETWEEN 5 AND 9`: `rewrite_agg_expr` does not
+                //   rewrite `Between`, so it falls back to in-memory `execute_aggregation` where
+                //   `outside_attribute_range` sees `JsonExtract` and returns `[[7, 1]]` at levels 1, 2, 3.
+                let b_fast = db_fast.query(q_b_fast);
+                assert!(
+                    b_fast.is_err(),
+                    "level {level} fast path HAVING b > 0 with text value must error as in v1.13.2, got {b_fast:?}"
+                );
+                let n_fast = db_fast.query(q_n_fast).unwrap().rows;
+                assert_eq!(
+                    n_fast,
+                    vec![vec![JsonValue::Int(7), JsonValue::Int(1)]],
+                    "level {level} fast path HAVING n BETWEEN 5 AND 9 falls back to row agg as in v1.13.2"
+                );
+
+                // Tiny spill limit (both fast-path spill and general row spill) — v1.13.2 raises 22P02:
+                let b_spill_fast = db_spill.query(q_b_fast);
+                assert!(
+                    b_spill_fast.is_err(),
+                    "level {level} spill fast HAVING b > 0 with text value must error as in v1.13.2, got {b_spill_fast:?}"
+                );
+                let b_spill_rows = db_spill.query(q_b_rows);
+                assert!(
+                    b_spill_rows.is_err(),
+                    "level {level} spill rows HAVING b > 0 with text value must error as in v1.13.2, got {b_spill_rows:?}"
+                );
+                let n_spill_fast = db_spill.query(q_n_fast);
+                assert!(
+                    n_spill_fast.is_err(),
+                    "level {level} spill fast HAVING n BETWEEN 5 AND 9 with text value must error as in v1.13.2, got {n_spill_fast:?}"
+                );
+                let n_spill_rows = db_spill.query(q_n_rows);
+                assert!(
+                    n_spill_rows.is_err(),
+                    "level {level} spill rows HAVING n BETWEEN 5 AND 9 with text value must error as in v1.13.2, got {n_spill_rows:?}"
+                );
+            });
+        }
+
+        // 2. Also verify `HAVING attributes->'b' > 0` without a text value across all three paths
+        //    so the level 1/2 -> level 3 transition is pinned on fast path and tiny spill too.
+        let make_bool_only = |tag: &str, spill: Option<usize>| -> (std::path::PathBuf, TrajectDb) {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_bool_hav_only_{tag}_{}_{}",
+                std::process::id(),
+                crate::model::ids::now_unix_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.query_spill_threshold_bytes = spill;
+            let db = TrajectDb::open(cfg).unwrap();
+            for (id, bval) in [(1u64, "true"), (2u64, "false")] {
+                let payload = format!(
+                    r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"66666666666666666666666666666666","spanId":"{id:016x}","name":"step","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"b","value":{{"boolValue":{bval}}}}}]}}]}}]}}]}}"#
+                );
+                assert_eq!(db.ingest_otlp_json(&payload).unwrap(), 1);
+            }
+            db.flush().unwrap();
+            (dir, db)
+        };
+        let (dir_bo_fast, db_bo_fast) = make_bool_only("fast", None);
+        let (dir_bo_spill, db_bo_spill) = make_bool_only("spill", Some(1));
+        // v1.13.2 (levels 1 & 2) differs across the three paths for `HAVING attributes->'b' > 0`
+        // when `b` holds `true` and `false`:
+        // - In memory by rows (`name` in SELECT): `outside_attribute_range` sees `JsonExtract` +
+        //   `Bool` and excludes both rows -> `[]`.
+        // - Fast path & tiny spill (`__grp_0`): `outside_attribute_range` returns false, so
+        //   `compare_json_total` falls back to text comparison (`"true" > "0"` and `"false" > "0"`),
+        //   matching BOTH `false` and `true`!
+        // At level 3, all three paths compare `Bool` as `1`/`0` and return only the `true` row.
+        let sort_rows = |mut rows: Vec<Vec<JsonValue>>| {
+            rows.sort_by_key(|r| r.iter().map(|v| v.to_canonical_string()).collect::<Vec<_>>());
+            rows
+        };
+        for level in [1u32, 2u32, 3u32] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 410 + level as u64, || {
+                let _level = ApplyLevelScope::enter(level);
+                let exp_rows_in_mem = if level < 3 {
+                    vec![]
+                } else {
+                    vec![vec![
+                        JsonValue::String("step".into()),
+                        JsonValue::Bool(true),
+                        JsonValue::Int(1),
+                    ]]
+                };
+                let exp_fast = if level < 3 {
+                    sort_rows(vec![
+                        vec![JsonValue::Bool(false), JsonValue::Int(1)],
+                        vec![JsonValue::Bool(true), JsonValue::Int(1)],
+                    ])
+                } else {
+                    vec![vec![JsonValue::Bool(true), JsonValue::Int(1)]]
+                };
+                let exp_spill_rows = if level < 3 {
+                    sort_rows(vec![
+                        vec![
+                            JsonValue::String("step".into()),
+                            JsonValue::Bool(false),
+                            JsonValue::Int(1),
+                        ],
+                        vec![
+                            JsonValue::String("step".into()),
+                            JsonValue::Bool(true),
+                            JsonValue::Int(1),
+                        ],
+                    ])
+                } else {
+                    vec![vec![
+                        JsonValue::String("step".into()),
+                        JsonValue::Bool(true),
+                        JsonValue::Int(1),
+                    ]]
+                };
+                assert_eq!(
+                    sort_rows(db_bo_fast.query(q_b_fast).unwrap().rows),
+                    exp_fast,
+                    "level {level} bool-only fast"
+                );
+                assert_eq!(
+                    db_bo_fast.query(q_b_rows).unwrap().rows,
+                    exp_rows_in_mem,
+                    "level {level} bool-only in-memory rows"
+                );
+                assert_eq!(
+                    sort_rows(db_bo_spill.query(q_b_fast).unwrap().rows),
+                    exp_fast,
+                    "level {level} bool-only spill fast"
+                );
+                assert_eq!(
+                    sort_rows(db_bo_spill.query(q_b_rows).unwrap().rows),
+                    exp_spill_rows,
+                    "level {level} bool-only spill rows"
+                );
+            });
+        }
+
+        drop(db_fast);
+        drop(db_spill);
+        drop(db_bo_fast);
+        drop(db_bo_spill);
+        let _ = std::fs::remove_dir_all(&dir_fast);
+        let _ = std::fs::remove_dir_all(&dir_spill);
+        let _ = std::fs::remove_dir_all(&dir_bo_fast);
+        let _ = std::fs::remove_dir_all(&dir_bo_spill);
     }
 
     #[test]

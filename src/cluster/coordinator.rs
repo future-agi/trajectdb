@@ -33461,13 +33461,9 @@ fn build_dremel_plan_with_dialect_full(
             })
         }
     });
-    let mut numeric_sources = crate::query::executor::ComparisonSources::for_select(sel);
-    if sel.having.is_some() {
-        numeric_sources.bind_span_attr_aliases(&sel.projections);
-    }
     Some(DremelPlan {
         numeric: NumericComparisons {
-            sources: numeric_sources,
+            sources: crate::query::executor::ComparisonSources::for_select(sel),
             ..Default::default()
         },
         mem_budget: DremelMemBudget::new(256 * 1024 * 1024),

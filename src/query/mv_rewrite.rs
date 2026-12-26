@@ -52,13 +52,6 @@ enum CanonKey {
     Attr(String),
 }
 
-fn is_attr_canon_key(ck: &CanonKey) -> bool {
-    match ck {
-        CanonKey::Attr(_) => true,
-        CanonKey::Col(name) => crate::query::executor::is_promoted_span_attr(name),
-    }
-}
-
 fn canonical_col_name(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let stripped = lower
@@ -281,12 +274,10 @@ enum MvWherePred {
     Eq {
         mv_key_name: String,
         val: JsonValue,
-        is_attr: bool,
     },
     In {
         mv_key_name: String,
         vals: Vec<JsonValue>,
-        is_attr: bool,
     },
     /// Aligned time-bucket range predicate on a `TimeBucket` MV key (stored as Unix ns i64).
     TimeRange {
@@ -426,7 +417,6 @@ fn match_where_for_mv(
                     preds.push(MvWherePred::Eq {
                         mv_key_name: mv_k.clone(),
                         val: literal_to_json(lit),
-                        is_attr: is_attr_canon_key(&ck),
                     });
                     continue;
                 }
@@ -443,7 +433,6 @@ fn match_where_for_mv(
                         .filter(|l| !matches!(l, Literal::Null))
                         .map(literal_to_json)
                         .collect(),
-                    is_attr: is_attr_canon_key(&ck),
                 });
             }
             Expr::Binary { left, op, right }
@@ -638,23 +627,18 @@ fn match_agg_for_mv(
     }
 }
 
-#[cfg(test)]
 fn json_eq_loose(actual: &JsonValue, lit: &JsonValue) -> bool {
-    json_eq_loose_for_key(actual, lit, false)
-}
-
-fn json_eq_loose_for_key(actual: &JsonValue, lit: &JsonValue, is_attr: bool) -> bool {
     if matches!(actual, JsonValue::Null) || matches!(lit, JsonValue::Null) {
         return false;
     }
     if crate::cluster::apply_level::bool_number_compare_active() {
-        let attr_num_vs_bool = is_attr
-            && matches!(
-                actual,
-                JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_)
-            )
-            && matches!(lit, JsonValue::Bool(_));
-        if !attr_num_vs_bool
+        // Transparent MV rewrite runs only for `FROM spans`, where a number compared with a
+        // `true`/`false` literal keeps the v1.13.2 non-coercing comparison.
+        let num_vs_bool = matches!(
+            actual,
+            JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_)
+        ) && matches!(lit, JsonValue::Bool(_));
+        if !num_vs_bool
             && let Some((a, b)) = crate::codec::json::bool_as_number(actual, lit)
         {
             if matches!(a, JsonValue::Float(f) if f.is_nan())
@@ -1053,24 +1037,16 @@ pub fn try_transparent_mv_rewrite(
             let mut keep = true;
             for wp in &where_preds {
                 match wp {
-                    MvWherePred::Eq {
-                        mv_key_name,
-                        val,
-                        is_attr,
-                    } => {
+                    MvWherePred::Eq { mv_key_name, val } => {
                         let actual = mrow.group_keys.get(mv_key_name).unwrap_or(&JsonValue::Null);
-                        if !json_eq_loose_for_key(actual, val, *is_attr) {
+                        if !json_eq_loose(actual, val) {
                             keep = false;
                             break;
                         }
                     }
-                    MvWherePred::In {
-                        mv_key_name,
-                        vals,
-                        is_attr,
-                    } => {
+                    MvWherePred::In { mv_key_name, vals } => {
                         let actual = mrow.group_keys.get(mv_key_name).unwrap_or(&JsonValue::Null);
-                        if !vals.iter().any(|v| json_eq_loose_for_key(actual, v, *is_attr)) {
+                        if !vals.iter().any(|v| json_eq_loose(actual, v)) {
                             keep = false;
                             break;
                         }

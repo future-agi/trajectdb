@@ -875,8 +875,8 @@ pub const LEVEL_SPAN_PATH_TOP_N: u32 = 3;
 
 /// First level at which Multi-Raft apply compares `Bool` values with numeric values (`Int`,
 /// `UInt`, `Float`, `Decimal`) as `1` and `0` in SQL predicates, `IN` lists, join keys, and
-/// external-lake scans (preserving the earlier rule for a numeric span attribute compared with a
-/// `true`/`false` literal). Below this level (levels 1 and 2), replicated apply keeps the
+/// external-lake scans (preserving the earlier rule for a number compared with a `true`/`false`
+/// literal in statements reading `spans` or on an attribute path). Below this level (levels 1 and 2), replicated apply keeps the
 /// v1.13.2 comparison and typed join kernel behaviour so mixed-version replicas never diverge.
 pub const LEVEL_BOOL_NUMBER_COMPARE: u32 = 3;
 
