@@ -17038,6 +17038,16 @@ fn mcp_tool_result(id: JsonValue, text: String, is_error: bool) -> HttpResponse 
     mcp_jsonrpc_ok(id, JsonValue::Object(res))
 }
 
+fn mcp_tool_db_error(id: JsonValue, e: crate::error::DbError) -> HttpResponse {
+    let cls = db_error_http_class(&e).1;
+    let resp = mcp_tool_result(id, e.to_string(), true);
+    if is_node_local_error_class(cls) || cls == "node_local" {
+        resp.with_header("X-TrajectDB-Error-Class", cls)
+    } else {
+        resp
+    }
+}
+
 pub(crate) fn mcp_tools_manifest_json() -> JsonValue {
     let make_tool = |name: &str, desc: &str, props: &[(&str, &str, &str)], req: &[&str]| {
         let mut prop_map = BTreeMap::new();
@@ -17514,7 +17524,7 @@ fn handle_mcp_rpc(
                             {
                                 mcp_jsonrpc_err(id, -32003, &msg)
                             } else {
-                                mcp_tool_result(id, msg, true)
+                                mcp_tool_db_error(id, e)
                             }
                         }
                     }
@@ -17971,7 +17981,7 @@ fn handle_mcp_rpc(
                     };
                     match exec_manage_rollup_view_json(db, &args, principal) {
                         Ok(out) => mcp_tool_result(id, out.to_canonical_string(), false),
-                        Err(e) => mcp_tool_result(id, e.to_string(), true),
+                        Err(e) => mcp_tool_db_error(id, e),
                     }
                 }
                 "query_external_lake" => {
@@ -30740,39 +30750,12 @@ fn exec_drop_rollup_view_json(
         ));
     }
     let tenant_scope = resolve_v190_tenant_filter(db, principal, req_tenant)?;
-    let dropped = if let Some(tid) = tenant_scope {
-        let removed = db.drop_rollup_view(clean_name, &tid)?;
-        if !removed && !principal.is_admin {
-            // Fail closed with 403 if a non-admin tries to drop a rollup view owned by another tenant!
-            match db.resolve_rollup_tenant_for_admin(clean_name) {
-                Ok(owner) if owner != tid => {
-                    return Err(crate::error::DbError::PermissionDenied(format!(
-                        "cross-tenant access denied: cannot drop rollup view '{clean_name}'"
-                    )));
-                }
-                Err(crate::error::DbError::InvalidArgument(_)) => {
-                    return Err(crate::error::DbError::PermissionDenied(format!(
-                        "cross-tenant access denied: cannot drop rollup view '{clean_name}'"
-                    )));
-                }
-                _ => {}
-            }
-        }
-        removed
-    } else if db.drop_rollup_view(clean_name, "")? {
-        true
-    } else {
-        match db.resolve_rollup_tenant_for_admin(clean_name) {
-            Ok(owner_tid) => db.drop_rollup_view(clean_name, &owner_tid)?,
-            Err(crate::error::DbError::NotFound(_)) => false,
-            Err(e) => return Err(e),
-        }
-    };
-    if !dropped && !if_exists {
-        return Err(crate::error::DbError::NotFound(format!(
-            "rollup view '{clean_name}' not found"
-        )));
-    }
+    let dropped = db.drop_rollup_view_resolved(
+        clean_name,
+        tenant_scope.as_deref(),
+        if_exists,
+        !principal.is_admin,
+    )?;
     let mut m = BTreeMap::new();
     m.insert("status".into(), JsonValue::String("ok".into()));
     m.insert("name".into(), JsonValue::String(clean_name.to_string()));
