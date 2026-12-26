@@ -878,6 +878,138 @@ impl OidcConfig {
         Ok(cfg)
     }
 
+    /// Deterministic fingerprint of effective OIDC access settings (issuer, audience, allowed
+    /// algorithms, clock skew, claims, `tenant_rls_column`, default/admin/write roles, `jwks_uri`,
+    /// hashed shared secret, and fixed JWKS keys when no `jwks_uri` is configured).
+    pub fn rebalance_fingerprint(&self) -> String {
+        use crate::crypto::blake3::Blake3Hasher;
+
+        fn hash_opt(h: &mut Blake3Hasher, tag: &[u8], val: Option<&str>) {
+            h.update(tag);
+            if let Some(s) = val.map(str::trim).filter(|s| !s.is_empty()) {
+                h.update(b"1:");
+                h.update(s.as_bytes());
+            } else {
+                h.update(b"0");
+            }
+            h.update(b"\0");
+        }
+
+        let mut h = Blake3Hasher::new();
+        h.update(b"tdb-rebal-oidc-v1\0");
+        h.update(self.issuer.trim().as_bytes());
+        h.update(b"\0");
+        h.update(self.audience.trim().as_bytes());
+        h.update(b"\0");
+        let mut algs: Vec<String> = self
+            .allowed_algs
+            .iter()
+            .map(|a| a.trim().to_ascii_uppercase())
+            .collect();
+        algs.sort();
+        algs.dedup();
+        h.update((algs.len() as u64).to_le_bytes().as_slice());
+        for a in &algs {
+            h.update(a.as_bytes());
+            h.update(b"\0");
+        }
+        h.update(self.clock_skew_secs.to_le_bytes().as_slice());
+        h.update(self.role_claim.trim().as_bytes());
+        h.update(b"\0");
+        h.update(self.tenant_claim.trim().as_bytes());
+        h.update(b"\0");
+        h.update(self.tenant_rls_column.trim().to_ascii_lowercase().as_bytes());
+        h.update(b"\0");
+        h.update(self.default_role.trim().as_bytes());
+        h.update(b"\0");
+
+        let mut admins: Vec<String> = self
+            .admin_roles
+            .iter()
+            .map(|r| r.trim().to_ascii_lowercase())
+            .filter(|r| !r.is_empty())
+            .collect();
+        admins.sort();
+        admins.dedup();
+        h.update((admins.len() as u64).to_le_bytes().as_slice());
+        for r in &admins {
+            h.update(r.as_bytes());
+            h.update(b"\0");
+        }
+
+        let mut writers: Vec<String> = self
+            .write_roles
+            .iter()
+            .map(|r| r.trim().to_ascii_lowercase())
+            .filter(|r| !r.is_empty())
+            .collect();
+        writers.sort();
+        writers.dedup();
+        h.update((writers.len() as u64).to_le_bytes().as_slice());
+        for r in &writers {
+            h.update(r.as_bytes());
+            h.update(b"\0");
+        }
+
+        let trimmed_uri = self
+            .jwks_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty());
+        hash_opt(&mut h, b"jwks_uri:", trimmed_uri);
+
+        if let Some(sec) = self.hs256_secret.as_deref().filter(|s| !s.is_empty()) {
+            h.update(b"hs256:1:");
+            let mut sh = Blake3Hasher::new();
+            sh.update(b"tdb-oidc-hs256\0");
+            sh.update(sec.as_bytes());
+            h.update(&sh.finalize());
+        } else {
+            h.update(b"hs256:0");
+        }
+        h.update(b"\0");
+
+        // Hash fixed JWKS keys when no dynamic jwks_uri is configured so key mismatches are caught
+        // without false positives from live JWKS rotation timing differences.
+        if trimmed_uri.is_none() {
+            let mut key_digests: Vec<[u8; 32]> = self
+                .jwks
+                .iter()
+                .map(|jwk| {
+                    let mut kh = Blake3Hasher::new();
+                    kh.update(b"tdb-oidc-jwk-v1\0");
+                    kh.update(jwk.kty.trim().as_bytes());
+                    kh.update(b"\0");
+                    hash_opt(&mut kh, b"kid:", jwk.kid.as_deref());
+                    hash_opt(&mut kh, b"alg:", jwk.alg.as_deref());
+                    hash_opt(&mut kh, b"use:", jwk.key_use.as_deref());
+                    hash_opt(&mut kh, b"n:", jwk.n.as_deref());
+                    hash_opt(&mut kh, b"e:", jwk.e.as_deref());
+                    if let Some(k) = jwk.k.as_deref().filter(|s| !s.is_empty()) {
+                        kh.update(b"k:1:");
+                        let mut mat = Blake3Hasher::new();
+                        mat.update(b"tdb-oidc-jwk-oct\0");
+                        mat.update(k.as_bytes());
+                        kh.update(&mat.finalize());
+                    } else {
+                        kh.update(b"k:0");
+                    }
+                    kh.finalize()
+                })
+                .collect();
+            key_digests.sort();
+            key_digests.dedup();
+            h.update((key_digests.len() as u64).to_le_bytes().as_slice());
+            for d in &key_digests {
+                h.update(d);
+            }
+        } else {
+            h.update(0u64.to_le_bytes().as_slice());
+        }
+
+        crate::codec::base64::hex_encode(&h.finalize())
+    }
+
     pub fn to_public_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("issuer".into(), JsonValue::String(self.issuer.clone()));
@@ -1163,6 +1295,13 @@ impl OidcVerifier {
         self.config.read().ok().and_then(|g| g.clone())
     }
 
+    pub fn config_fingerprint(&self) -> Option<String> {
+        self.config
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(OidcConfig::rebalance_fingerprint))
+    }
+
     /// Explicitly fetch and validate keys from the configured `jwks_uri` over pure-Rust HTTPS/HTTP
     /// (with SSRF defense). Replaces cached `jwks` atomically ONLY on success with >= 1 valid key
     /// AND unchanged config generation; on ANY transient error, existing last-known-good keys are preserved!
@@ -1403,7 +1542,7 @@ impl OidcVerifier {
     }
 
     /// Non-blocking JWT verification using ONLY the currently cached/local OIDC config (never
-    /// performs remote `jwks_uri` HTTP fetches). Used by pre-auth accept gates (`TRA-50`) so
+    /// performs remote `jwks_uri` HTTP fetches). Used by pre-auth accept gates so
     /// cached-JWKS and static-key OIDC clients bypass the unauthenticated worker cap without
     /// risking network stalls on the accept thread.
     pub fn verify_jwt_cached_only(&self, token: &str) -> Result<VerifiedJwtClaims> {
@@ -4578,6 +4717,8 @@ impl AppleKeychainKmsProvider {
                     })
                 })();
                 // Defense-in-depth zeroize in case spawn failed before inner zeroize ran.
+                // SAFETY: `zeroize_bytes` overwrites `stdin_cmd` with NUL bytes (valid ASCII/UTF-8)
+                // and `stdin_cmd` is dropped immediately on the next line.
                 unsafe { zeroize_bytes(stdin_cmd.as_bytes_mut()) };
                 drop(stdin_cmd);
 
@@ -11741,7 +11882,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-72: a compliance-bundle tip only matches at its recorded count.
+    /// a compliance-bundle tip only matches at its recorded count.
     #[test]
     fn test_audit_contains_verified_tip_at_requires_matching_count() {
         let dir = std::env::temp_dir().join(format!("trajectdb_audit_tip_at_{}", SpanId::new_random().to_hex()));

@@ -219,7 +219,7 @@ impl QueryPlan {
 
 /// Extract sound literal >=3-byte substring pieces from a SQL `LIKE`/`ILIKE` pattern
 /// (splits on `%`, `_`, and `\` escapes so needles remain 100% sound with zero false negatives
-/// under both Standard SQL and ClickHouse `LIKE` backslash-escape dialects — `TRA-21`).
+/// under both Standard SQL and ClickHouse `LIKE` backslash-escape dialects).
 fn extract_like_literal_needles(pattern: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -257,7 +257,7 @@ fn extract_like_literal_needles(pattern: &str) -> Vec<String> {
 /// callers route the needle to `upper_*_trigram_needles` so pruning runs ONLY on segments
 /// where `!zm.has_upper_case_expansion` (keeping full bloom pruning on ASCII segments while
 /// preserving 100% soundness on `ß`->`SS`, `ﬁ`->`FI`, `ı`->`I`, `ſ`->`S`).
-/// A case mapping nested UNDER `UPPER` is never unwrapped (TRA-81): `UPPER(LOWER(x))` maps `ẞ`
+/// A case mapping nested UNDER `UPPER` is never unwrapped: `UPPER(LOWER(x))` maps `ẞ`
 /// (whose own uppercase does not expand, so its segment is not flagged) to `ß` and then to `SS`.
 fn unwrap_trigram_target(expr: &Expr) -> (&Expr, bool) {
     match expr {
@@ -301,6 +301,17 @@ fn trigram_target_has_case_mapping(expr: &Expr) -> bool {
     }
 }
 
+/// Returns `true` when `col` is a dotted span attribute name (`attributes.<k>`,
+/// `attrs_string.<k>`, `attrs_number.<k>`, `attrs_bool.<k>`) whose built-in column planner hints
+/// must be suppressed at apply level [`crate::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH`]
+/// and above (except `project_id`, `org_id`, and `workspace_id` in `apply_col_hint`, whose
+/// segment index is built from those attributes).
+#[inline]
+fn skip_dotted_attr_col_hint(col: &str) -> bool {
+    !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+        && crate::query::executor::extract_dotted_attr_col(col).is_some()
+}
+
 /// Push a sound >=3-byte ASCII trigram needle for a column or `attributes->'key'` target.
 /// Returns `true` if the target is covered by segment trigram blooms (core / attr / payload).
 fn push_target_trigram_needle(target: &Expr, needle: &str, hints: &mut PushdownHints) -> bool {
@@ -310,6 +321,9 @@ fn push_target_trigram_needle(target: &Expr, needle: &str, hints: &mut PushdownH
     let (inner, via_upper) = unwrap_trigram_target(target);
     match inner {
         Expr::Column(c) => {
+            if skip_dotted_attr_col_hint(c) {
+                return false;
+            }
             let cl = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
             if matches!(
                 cl.as_str(),
@@ -492,11 +506,13 @@ fn flatten_or_branches<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>, max_branches
 
 fn is_trace_id_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::Column(c) => c
-            .rsplit('.')
-            .next()
-            .unwrap_or(c)
-            .eq_ignore_ascii_case("trace_id"),
+        Expr::Column(c) => {
+            !skip_dotted_attr_col_hint(c)
+                && c.rsplit('.')
+                    .next()
+                    .unwrap_or(c)
+                    .eq_ignore_ascii_case("trace_id")
+        }
         Expr::Cast { expr: inner, .. } => is_trace_id_expr(inner),
         Expr::Function { name, args }
             if args.len() == 1 && matches!(name.as_str(), "TOUUID" | "TOSTRING") =>
@@ -612,7 +628,7 @@ fn extract_pushdown_hints_depth(expr: &Expr, hints: &mut PushdownHints, or_depth
                     }
                     // Numeric attribute comparisons also accept parseable
                     // strings such as "0503" and "5.03e2". The text Bloom
-                    // cannot prove absence of a numeric value (TRA-318).
+                    // cannot prove absence of a numeric value.
                     (BinOp::Eq, Literal::Int(_) | Literal::Float(_)) => {}
                     (BinOp::Eq, Literal::Bool(b)) if !is_array_path => {
                         hints.attr_eq_filters.push((
@@ -775,6 +791,17 @@ fn lit_to_timestamp_ns(lit: &Literal) -> Option<u64> {
 }
 
 fn apply_col_hint(col: &str, op: BinOp, lit: &Literal, hints: &mut PushdownHints) {
+    if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+        && let Some(key) = crate::query::executor::extract_dotted_attr_col(col)
+    {
+        if matches!(key.as_str(), "project_id" | "org_id" | "workspace_id")
+            && let (BinOp::Eq, Literal::Str(s)) = (op, lit)
+            && !s.is_empty()
+        {
+            push_project_id(hints, s);
+        }
+        return;
+    }
     let bare = col.rsplit('.').next().unwrap_or(col);
     match (bare.to_ascii_lowercase().as_str(), op, lit) {
         ("trace_id", BinOp::Eq, Literal::Str(s)) if !s.is_empty() => {
@@ -1541,6 +1568,17 @@ fn lookup_projection_alias<'a>(
     None
 }
 
+fn select_item_expands_wildcard(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Wildcard => true,
+        SelectItem::Expr { expr, .. } => match expr {
+            Expr::Column(c) => c.trim().ends_with(".*"),
+            Expr::Function { name, .. } => name == "__WILDCARD_EXCEPT__",
+            _ => false,
+        },
+    }
+}
+
 fn resolve_expr_aliases<'a>(
     expr: &'a Expr,
     projections: &'a [SelectItem],
@@ -1558,9 +1596,31 @@ fn resolve_expr_aliases<'a>(
                 (expr, None)
             }
         }
-        Expr::Literal(Literal::Int(ord)) if *ord >= 1 => {
-            let idx = (*ord - 1) as usize;
-            if let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx) {
+        Expr::Ordinal(ord) if *ord >= 1 => {
+            let idx = *ord - 1;
+            let legacy_ordinals =
+                crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
+            let has_preceding_wildcard = !legacy_ordinals
+                && projections
+                    .get(..=idx)
+                    .is_none_or(|prefix| prefix.iter().any(select_item_expands_wildcard));
+            if !has_preceding_wildcard
+                && let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx)
+            {
+                let (resolved, nested_alias) =
+                    resolve_expr_aliases(proj_expr, projections, depth + 1);
+                (resolved, alias.clone().or(nested_alias))
+            } else {
+                (expr, None)
+            }
+        }
+        Expr::Literal(Literal::Int(ord))
+            if *ord >= 1
+                && crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active() =>
+        {
+            if let Ok(idx) = usize::try_from(*ord - 1)
+                && let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx)
+            {
                 let (resolved, nested_alias) =
                     resolve_expr_aliases(proj_expr, projections, depth + 1);
                 (resolved, alias.clone().or(nested_alias))
@@ -2543,5 +2603,419 @@ mod tests {
         let mut hints_neg = PushdownHints::default();
         extract_pushdown_hints(&not_in, &mut hints_neg);
         assert!(hints_neg.trace_ids_in.is_empty());
+    }
+
+    #[test]
+    fn test_extract_hybrid_order_spec_handles_ordinal_and_ignores_constant() {
+        let stmt_vec = match crate::query::parser::parse_query(
+            "SELECT COSINE_DISTANCE(embedding, [1, 0, 0]) AS d, name FROM spans ORDER BY 1 LIMIT 5",
+        )
+        .unwrap()
+        {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected Select, got {other:?}"),
+        };
+        let spec_vec = extract_hybrid_order_spec(&stmt_vec)
+            .expect("ORDER BY 1 on COSINE_DISTANCE must resolve native vector top-k spec");
+        assert!(spec_vec.vector_metric.is_some());
+        assert_eq!(spec_vec.query_vector.as_deref(), Some(&[1.0f32, 0.0, 0.0][..]));
+
+        for sql in [
+            "SELECT *, COSINE_DISTANCE(embedding, [1, 0, 0]) AS d FROM spans ORDER BY 1 LIMIT 5",
+            "SELECT *, COSINE_DISTANCE(embedding, [1, 0, 0]) AS d FROM spans ORDER BY 2 LIMIT 5",
+            "SELECT s.*, COSINE_DISTANCE(embedding, [1, 0, 0]) AS d FROM spans s ORDER BY 2 LIMIT 5",
+        ] {
+            let stmt_wc = match crate::query::parser::parse_query(sql).unwrap() {
+                crate::query::ast::Statement::Select(s) => s,
+                other => panic!("expected Select, got {other:?}"),
+            };
+            assert!(
+                extract_hybrid_order_spec(&stmt_wc).is_none(),
+                "wildcard-preceded ordinal must not resolve to vector distance: {sql}"
+            );
+        }
+
+        let stmt_const = match crate::query::parser::parse_query(
+            "SELECT COSINE_DISTANCE(embedding, [1, 0, 0]) AS d, name FROM spans ORDER BY (1) LIMIT 5",
+        )
+        .unwrap()
+        {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected Select, got {other:?}"),
+        };
+        assert!(
+            extract_hybrid_order_spec(&stmt_const).is_none(),
+            "ORDER BY (1) is a constant integer expression, not column ordinal 1"
+        );
+    }
+
+    #[test]
+    fn test_dotted_attr_names_suppress_builtin_planner_hints_at_level_3() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let tid_builtin = TraceId::from_hex("00000000000000000000000000000010").unwrap();
+        let tid_attr = TraceId::from_hex("00000000000000000000000000000020").unwrap();
+        let zm = make_test_zonemap(&["proj_a"], &["gpt-4o"], &[tid_builtin], 0.5, 1.0);
+
+        let dotted_exprs = [
+            // apply_col_hint: equality, range, flipped range, BETWEEN, LIKE, REGEX
+            Expr::Binary {
+                left: Box::new(Expr::Column("attrs_string.model".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("claude-x".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("spans.attrs_string.model".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("claude-x".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.model".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("claude-x".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.gen_ai.request.model".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("claude-x".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attrs_number.cost".into())),
+                op: BinOp::Gt,
+                right: Box::new(Expr::Literal(Literal::Int(5))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Literal(Literal::Int(5))),
+                op: BinOp::Lt,
+                right: Box::new(Expr::Column("attrs_number.cost_usd".into())),
+            },
+            Expr::Between {
+                expr: Box::new(Expr::Column("attrs_number.cost".into())),
+                low: Box::new(Expr::Literal(Literal::Int(5))),
+                high: Box::new(Expr::Literal(Literal::Int(10))),
+                negated: false,
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attrs_string.trace_id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str(tid_attr.to_hex()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.gcp.project_id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attrs_bool.model".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("claude-x".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attrs_string.model".into())),
+                op: BinOp::Like,
+                right: Box::new(Expr::Literal(Literal::Str("%claude%".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attrs_string.status_message".into())),
+                op: BinOp::Regex,
+                right: Box::new(Expr::Literal(Literal::Str("needle_msg".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attrs_string.output_text".into())),
+                op: BinOp::ILike,
+                right: Box::new(Expr::Literal(Literal::Str("%needle_out%".into()))),
+            },
+            // push_target_trigram_needle: CONTAINS, LOWER/UPPER LIKE, positionCaseInsensitive, REGEXP_LIKE
+            Expr::Function {
+                name: "CONTAINS".into(),
+                args: vec![
+                    Expr::Column("attrs_string.model".into()),
+                    Expr::Literal(Literal::Str("claude".into())),
+                ],
+            },
+            Expr::Function {
+                name: "REGEXP_LIKE".into(),
+                args: vec![
+                    Expr::Column("attrs_string.status_message".into()),
+                    Expr::Literal(Literal::Str("needle_re".into())),
+                ],
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Function {
+                    name: "LOWER".into(),
+                    args: vec![Expr::Column("attrs_string.output_text".into())],
+                }),
+                op: BinOp::Like,
+                right: Box::new(Expr::Literal(Literal::Str("%needle_low%".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Function {
+                    name: "UPPER".into(),
+                    args: vec![Expr::Column("spans.attributes.name".into())],
+                }),
+                op: BinOp::Like,
+                right: Box::new(Expr::Literal(Literal::Str("%NEEDLE_UP%".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Function {
+                    name: "POSITIONCASEINSENSITIVE".into(),
+                    args: vec![
+                        Expr::Column("attrs_string.input_text".into()),
+                        Expr::Literal(Literal::Str("needle_pos".into())),
+                    ],
+                }),
+                op: BinOp::Gt,
+                right: Box::new(Expr::Literal(Literal::Int(0))),
+            },
+            // is_trace_id_expr: IN list with plain, qualified, CAST, TOSTRING
+            Expr::InList {
+                expr: Box::new(Expr::Column("attrs_string.trace_id".into())),
+                list: vec![Literal::Str(tid_attr.to_hex())],
+            },
+            Expr::InList {
+                expr: Box::new(Expr::Cast {
+                    expr: Box::new(Expr::Column("spans.attributes.trace_id".into())),
+                    target_type: "String".into(),
+                }),
+                list: vec![Literal::Str(tid_attr.to_hex())],
+            },
+            Expr::InList {
+                expr: Box::new(Expr::Function {
+                    name: "TOSTRING".into(),
+                    args: vec![Expr::Column("attrs_string.trace_id".into())],
+                }),
+                list: vec![Literal::Str(tid_attr.to_hex())],
+            },
+            // Non-exact tenant key names, non-`=` operators, and non-string/numeric literals stay unhinted.
+            Expr::Binary {
+                left: Box::new(Expr::Column("spans.attributes.gcp.org_id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("org_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.Project_ID".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attrs_string.Org_Id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("org_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.Workspace_ID".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("ws_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.project_id".into())),
+                op: BinOp::Neq,
+                right: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.org_id".into())),
+                op: BinOp::Gt,
+                right: Box::new(Expr::Literal(Literal::Str("org_other".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.workspace_id".into())),
+                op: BinOp::Like,
+                right: Box::new(Expr::Literal(Literal::Str("%ws_other%".into()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.project_id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Int(42))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.project_id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str(String::new()))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Column("attributes.project_id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("42".into()))),
+            },
+        ];
+
+        // Exact `project_id`, `org_id`, and `workspace_id` string equality keep the tenant bloom hint.
+        let tenant_hint_exprs = [
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("attrs_string.project_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+                },
+                "proj_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("attributes.project_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+                },
+                "proj_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("spans.attributes.project_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+                },
+                "proj_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Literal(Literal::Str("proj_other".into()))),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Column("attributes.project_id".into())),
+                },
+                "proj_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("attributes.org_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("org_other".into()))),
+                },
+                "org_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("spans.attrs_string.org_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("org_other".into()))),
+                },
+                "org_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("attributes.workspace_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("ws_other".into()))),
+                },
+                "ws_other",
+            ),
+            (
+                Expr::Binary {
+                    left: Box::new(Expr::Column("spans.attrs_string.workspace_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("ws_other".into()))),
+                },
+                "ws_other",
+            ),
+        ];
+        let assert_tenant_hints = |ctx: &str| {
+            for (i, (expr, expected)) in tenant_hint_exprs.iter().enumerate() {
+                let mut hints = PushdownHints::default();
+                extract_pushdown_hints(expr, &mut hints);
+                assert_eq!(
+                    hints.project_id.as_deref(),
+                    Some(*expected),
+                    "{ctx}: tenant_hint_exprs[{i}] must emit project_id hint: {hints:?}"
+                );
+                assert_eq!(
+                    hints.project_ids,
+                    vec![(*expected).to_string()],
+                    "{ctx}: tenant_hint_exprs[{i}] must populate project_ids: {hints:?}"
+                );
+                assert!(
+                    !segment_may_match(&zm, &hints, true),
+                    "{ctx}: tenant_hint_exprs[{i}] must prune non-matching segment"
+                );
+            }
+            let mut hit = PushdownHints::default();
+            extract_pushdown_hints(
+                &Expr::Binary {
+                    left: Box::new(Expr::Column("attributes.project_id".into())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str("proj_a".into()))),
+                },
+                &mut hit,
+            );
+            assert_eq!(hit.project_id.as_deref(), Some("proj_a"));
+            assert!(segment_may_match(&zm, &hit, true));
+        };
+
+        // Direct and level 3: zero built-in pruning hints emitted for any dotted attribute name.
+        for (i, expr) in dotted_exprs.iter().enumerate() {
+            let mut hints = PushdownHints::default();
+            extract_pushdown_hints(expr, &mut hints);
+            assert!(
+                hints.has_no_pruning_hints(),
+                "direct expr[{i}] must not emit built-in hints: {hints:?}"
+            );
+            assert!(segment_may_match(&zm, &hints, true));
+        }
+        assert_tenant_hints("direct");
+
+        // Built-in columns remain fully prunable at level 3.
+        let mut builtin_hints = PushdownHints::default();
+        extract_pushdown_hints(
+            &Expr::Binary {
+                left: Box::new(Expr::Column("spans.model".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Str("claude-x".into()))),
+            },
+            &mut builtin_hints,
+        );
+        assert_eq!(builtin_hints.model.as_deref(), Some("claude-x"));
+        assert!(!segment_may_match(&zm, &builtin_hints, true));
+
+        // Levels 1 and 2 preserve v1.13.2 hint behavior across all three planner helpers.
+        for legacy_lvl in [1u32, LEVEL_DOTTED_ATTR_ROW_PATH - 1] {
+            let _scope = ApplyLevelScope::enter(legacy_lvl);
+
+            let mut h_col = PushdownHints::default();
+            extract_pushdown_hints(&dotted_exprs[0], &mut h_col);
+            assert_eq!(h_col.model.as_deref(), Some("claude-x"));
+            assert!(!segment_may_match(&zm, &h_col, true));
+
+            let mut h_attr_model = PushdownHints::default();
+            extract_pushdown_hints(&dotted_exprs[2], &mut h_attr_model);
+            assert_eq!(h_attr_model.model.as_deref(), Some("claude-x"));
+            assert!(!segment_may_match(&zm, &h_attr_model, true));
+
+            let mut h_cost = PushdownHints::default();
+            extract_pushdown_hints(&dotted_exprs[4], &mut h_cost);
+            assert_eq!(h_cost.min_cost_usd, Some(5.0));
+            assert!(!segment_may_match(&zm, &h_cost, true));
+
+            let mut h_tri = PushdownHints::default();
+            extract_pushdown_hints(&dotted_exprs[13], &mut h_tri);
+            assert_eq!(h_tri.core_trigram_needles, vec!["claude".to_string()]);
+
+            let mut h_tid = PushdownHints::default();
+            extract_pushdown_hints(&dotted_exprs[18], &mut h_tid);
+            assert_eq!(h_tid.trace_ids_in, vec![tid_attr]);
+            assert!(!segment_may_match(&zm, &h_tid, true));
+
+            let mut h_nested_proj = PushdownHints::default();
+            extract_pushdown_hints(&dotted_exprs[8], &mut h_nested_proj);
+            assert_eq!(h_nested_proj.project_id.as_deref(), Some("proj_other"));
+            assert!(!segment_may_match(&zm, &h_nested_proj, true));
+
+            let mut h_case_proj = PushdownHints::default();
+            extract_pushdown_hints(&dotted_exprs[22], &mut h_case_proj);
+            assert_eq!(h_case_proj.project_id.as_deref(), Some("proj_other"));
+            assert!(!segment_may_match(&zm, &h_case_proj, true));
+
+            assert_tenant_hints(&format!("legacy_lvl={legacy_lvl}"));
+        }
+
+        // Level 3 inside explicit ApplyLevelScope suppresses all three helpers again.
+        {
+            let _scope = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+            for (i, expr) in dotted_exprs.iter().enumerate() {
+                let mut hints = PushdownHints::default();
+                extract_pushdown_hints(expr, &mut hints);
+                assert!(
+                    hints.has_no_pruning_hints(),
+                    "level-3 expr[{i}] must not emit built-in hints: {hints:?}"
+                );
+            }
+            assert_tenant_hints("level_3");
+        }
     }
 }

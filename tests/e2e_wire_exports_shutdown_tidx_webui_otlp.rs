@@ -2169,18 +2169,57 @@ fn sql_uint64_max_numeric_literal_roundtrips_and_orders_numerically() {
         l2_final_before.rows, l1_final_before.rows,
         "level-2 FINAL read before compaction must match level-1 FINAL read identically"
     );
+    db2.query("CREATE TABLE u64_l1_sum_l1 (k UInt8, c UInt64) ENGINE = SummingMergeTree(c) ORDER BY k")
+        .unwrap();
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        db2.query("INSERT INTO u64_l1_sum_l1 VALUES (1, '18446744073709551615')")
+            .unwrap();
+        db2.query("INSERT INTO u64_l1_sum_l1 VALUES (1, 1)").unwrap();
+    }
     db2.custom_tables().set_multi_raft_member(true);
-    db2.custom_tables()
+    let local_rep = db2
+        .custom_tables()
         .compact_table_with(
             "u64_l1_sum",
             trajectdb::storage::custom_tables::CompactionOptions::layout_only(),
         )
         .unwrap();
+    assert!(local_rep.merge_left_to_log);
+    let local_rep_l1 = db2
+        .custom_tables()
+        .compact_table_with(
+            "u64_l1_sum_l1",
+            trajectdb::storage::custom_tables::CompactionOptions::layout_only(),
+        )
+        .unwrap();
+    assert!(local_rep_l1.merge_left_to_log);
+    let raw_after_layout_only = db2.query("SELECT c FROM u64_l1_sum").unwrap();
+    assert_eq!(
+        raw_after_layout_only.rows.len(),
+        2,
+        "node-local compaction on a Multi-Raft replica must leave SummingMergeTree untouched"
+    );
+    let l2_final_after_layout_only = db2.query("SELECT c FROM u64_l1_sum FINAL").unwrap();
+    assert_eq!(
+        l2_final_after_layout_only.rows, l1_final_before.rows,
+        "FINAL read after node-local compaction must still match pre-compaction FINAL identically"
+    );
     db2.custom_tables().set_multi_raft_member(false);
+    db2.query("OPTIMIZE TABLE u64_l1_sum FINAL").unwrap();
     let l2_after_compact = db2.query("SELECT c FROM u64_l1_sum").unwrap();
     assert_eq!(
         l2_after_compact.rows, l1_final_before.rows,
-        "post-compaction rows must match pre-compaction FINAL reads identically regardless of adoption timing"
+        "post-compaction rows at level 2 must match pre-compaction FINAL reads identically"
+    );
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        db2.query("OPTIMIZE TABLE u64_l1_sum_l1 FINAL").unwrap();
+    }
+    let l1_after_compact = db2.query("SELECT c FROM u64_l1_sum_l1").unwrap();
+    assert_eq!(
+        l1_after_compact.rows, l1_final_before.rows,
+        "post-compaction rows at level 1 must match pre-compaction FINAL reads identically"
     );
 
     // Verify apply-level-1 parity: inside level-1 replicated apply, JSON > i64::MAX parses as Float

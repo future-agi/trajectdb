@@ -2,7 +2,7 @@
 
 The standalone [JSON-RPC dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) accepts JSON at `POST /mcp` and advertises protocol version `2024-11-05`. Use an HTTP host that accepts ordinary JSON responses. A host that requires SSE or stdio needs an adapter.
 
-On a distributed cluster, the coordinator's `POST /mcp` endpoint advertises and executes the 5 cluster-routed tools (`trajectdb_query_sql`, `trajectdb_recall_memory`, `trajectdb_store_memory`, `trajectdb_mcp_tool_analytics`, and `trajectdb_mine_rl`), enforcing the same authentication, role, and tenant isolation checks as single-node shards.
+On a distributed cluster, the coordinator's `POST /mcp` endpoint advertises and executes 4 cluster-routed tools when serving more than one shard (`trajectdb_query_sql`, `trajectdb_recall_memory`, `trajectdb_store_memory`, and `trajectdb_mcp_tool_analytics`), enforcing the same authentication, role, and tenant isolation checks as single-node shards. `trajectdb_mine_rl` is advertised and served only on a single-shard coordinator; above one shard it is omitted from `tools/list` and direct calls return `isError: true` because prompt-group rollouts live on different shards.
 
 ## Configure a client
 

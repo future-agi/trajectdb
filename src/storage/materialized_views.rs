@@ -45,6 +45,9 @@ use crate::storage::custom_tables::{
     quarantine_corrupt_file, remove_file_if_exists, validate_identifier, CustomRow,
 };
 
+#[cfg(test)]
+pub(crate) type CustomMvCursorState = (Option<u64>, Vec<(u64, u64)>);
+
 const MV_STATE_MAGIC: &[u8; 4] = b"TMVS";
 const MV_STATE_VERSION_V1: u32 = 1;
 const MV_STATE_VERSION_V2: u32 = 2;
@@ -60,7 +63,7 @@ pub const DEFAULT_MV_CHECKPOINT_EVERY: usize = 64;
 
 /// Hot in-memory LWW seen-span buffer threshold per MV before spilling/merging into a sorted,
 /// CRC32C-verified on-disk SST (`<mv_name>.seen.<seq>.sst`). Entries are NEVER silently evicted:
-/// complete LWW tracking state is preserved unboundedly across RAM and disk (`TRA-53`).
+/// complete LWW tracking state is preserved unboundedly across RAM and disk.
 pub const SEEN_MEM_SPILL_THRESHOLD: usize = 65_536;
 const SEEN_SST_MAGIC: &[u8; 4] = b"TSST";
 const SEEN_SST_FOOTER_MAGIC: &[u8; 4] = b"TEND";
@@ -2803,6 +2806,45 @@ impl AggregateState {
         }
     }
 
+    /// Verify that a `*Merge` aggregate combinator name matches this stored state kind.
+    pub fn validate_merge_combinator(&self, merge_fn_upper: &str) -> Result<()> {
+        let matches = match merge_fn_upper {
+            "COUNTMERGE" | "COUNTIFMERGE" | "COUNTMERGEIF" => {
+                matches!(self, AggregateState::Count(_))
+            }
+            "SUMMERGE" | "SUMIFMERGE" | "SUMMERGEIF" => matches!(self, AggregateState::Sum(_)),
+            "AVGMERGE" | "AVGIFMERGE" | "AVGMERGEIF" => matches!(self, AggregateState::Avg(_)),
+            "MINMERGE" | "MINIFMERGE" | "MINMERGEIF" => matches!(self, AggregateState::Min(_)),
+            "MAXMERGE" | "MAXIFMERGE" | "MAXMERGEIF" => matches!(self, AggregateState::Max(_)),
+            "UNIQMERGE" | "UNIQIFMERGE" | "UNIQMERGEIF" | "UNIQEXACTMERGE"
+            | "UNIQEXACTIFMERGE" | "UNIQEXACTMERGEIF" => matches!(self, AggregateState::Uniq(_)),
+            "QUANTILEMERGE"
+            | "QUANTILESMERGE"
+            | "QUANTILETDIGESTMERGE"
+            | "QUANTILESTDIGESTMERGE"
+            | "QUANTILEEXACTMERGE"
+            | "QUANTILESEXACTMERGE"
+            | "QUANTILEIFMERGE"
+            | "QUANTILEEXACTIFMERGE"
+            | "QUANTILEMERGEIF" => matches!(self, AggregateState::Quantile(_)),
+            "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE" | "ARGMAXMERGEIF" => {
+                matches!(self, AggregateState::ArgMax(_))
+            }
+            "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" | "ARGMINMERGEIF" => {
+                matches!(self, AggregateState::ArgMin(_))
+            }
+            _ => false,
+        };
+        if !matches {
+            return Err(DbError::InvalidArgument(format!(
+                "aggregate function '{}' is incompatible with '{}' materialized view state",
+                merge_fn_upper,
+                self.kind_name()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn write_json_compact(&self, out: &mut String) {
         use std::fmt::Write as _;
         match self {
@@ -3987,7 +4029,7 @@ fn decode_exported_view(item: &JsonValue) -> Result<LoadedMv> {
                 )));
             }
             // Older exporters sent score views without their per-score history.
-            // Such a view imports its groups as before (`TRA-310`).
+            // Such a view imports its groups as before.
             None if loaded.groups.is_empty() || !is_spans => {}
             None => {
                 // An older exporter sent the groups without their identity
@@ -4352,9 +4394,9 @@ struct LoadedMv {
     /// per-row MV evaluator cannot compute (e.g. a view created on an earlier release before
     /// creation-time validation). Reported at open, in `SHOW` / `system.tables`, and on read.
     unsupported_eval_reason: Option<String>,
-    /// Highest Multi-Raft log index durably applied per `shard_id` to this MV (`TRA-63`).
+    /// Highest Multi-Raft log index durably applied per `shard_id` to this MV.
     applied_raft_indices: BTreeMap<u32, u64>,
-    /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this MV (`TRA-396`).
+    /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this MV.
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
     /// Contiguous `write_seq` watermark durably applied from a custom source table (`None` for
     /// non-custom views or pre-tracking checkpoints).
@@ -4375,13 +4417,13 @@ struct LoadedMv {
     legacy_span_checkpoint: bool,
     /// Cached index of this MV's unconditional `COUNT(*)`/`COUNT(1)` aggregate (if any).
     uncond_count_idx: Option<usize>,
-    /// Exact O(1) running sum of the unconditional `COUNT` state across all groups (`TRA-288`).
+    /// Exact O(1) running sum of the unconditional `COUNT` state across all groups.
     total_count_rows: u64,
-    /// Output name of this MV's `Column("project_id")` group key, if it has one (`TRA-288`).
+    /// Output name of this MV's `Column("project_id")` group key, if it has one.
     project_key: Option<String>,
     /// Exact count of live groups (unconditional `COUNT` state not 0) whose `project_key` value
     /// is `""`. Derived from the groups at every change and never persisted, so the transparent
-    /// rewrite can refuse such an MV before copying any group (`TRA-288`).
+    /// rewrite can refuse such an MV before copying any group.
     empty_project_live_groups: u64,
     upgrade_snapshot: bool,
     /// Precomputed static check of whether `def.where_filter` references `cost_usd` (or `cost`).
@@ -4481,7 +4523,7 @@ fn canonicalize_json_non_finite_in_place(val: &mut JsonValue) {
 
 /// Whether `entry` is a live group (unconditional `COUNT` state not 0) whose `key` group value
 /// is `""`. Mirrors the `project_id` guard in `mv_rewrite`, which treats such a group as an
-/// absent/NULL `project_id` conflated with the empty string (`TRA-288`).
+/// absent/NULL `project_id` conflated with the empty string.
 fn is_live_empty_key_group(
     entry: &MvGroupEntry,
     cnt_idx: Option<usize>,
@@ -4713,7 +4755,7 @@ impl LoadedMv {
     }
 
     /// Recompute both O(1) group summaries from the groups: `total_count_rows` and
-    /// `empty_project_live_groups` (`TRA-288`).
+    /// `empty_project_live_groups`.
     fn recompute_total_count_rows(&mut self) {
         let cnt_idx_opt = self.uncond_count_idx;
         let project_key = self.project_key.as_deref();
@@ -4800,7 +4842,7 @@ impl LoadedMv {
     }
 
     /// Ingest a `Span` with idempotent LWW dedup + retraction on higher-version
-    /// updates or `is_deleted = 1` tombstones (`TRA-53`: backed by unbounded disk-spilling
+    /// updates or `is_deleted = 1` tombstones ( backed by unbounded disk-spilling
     /// `SeenSpanStore` with zero silent eviction!).
     fn ingest_span_tracked(
         &mut self,
@@ -5050,7 +5092,7 @@ impl LoadedMv {
         }
     }
 
-    /// Ingest an `EvalScore` with idempotent LWW dedup + retraction on re-grades (`TRA-310`).
+    /// Ingest an `EvalScore` with idempotent LWW dedup + retraction on re-grades.
     fn ingest_score_tracked(
         &mut self,
         score: &EvalScore,
@@ -5117,7 +5159,7 @@ impl LoadedMv {
         }
     }
 
-    /// Apply a score LWW tombstone `(lsm_key, version_ns)` to a `scores`-sourced MV (`TRA-310`).
+    /// Apply a score LWW tombstone `(lsm_key, version_ns)` to a `scores`-sourced MV.
     fn retract_score_tombstone(
         &mut self,
         lsm_key: &str,
@@ -6002,9 +6044,9 @@ impl LoadedMv {
             .get("seen_sst_seq")
             .and_then(|x| x.as_u64())
             .unwrap_or(0);
-        // Legacy pre-TRA-53 MVs evicted `seen` entries once the map reached 200,000 keys.
+        // Legacy pre MVs evicted `seen` entries once the map reached 200,000 keys.
         // An upgraded MV whose inline legacy `seen` map is at/above the old 200k cap may have
-        // already evicted keys and double-counted LWW updates, so mark its coverage invalid (`TRA-53`).
+        // already evicted keys and double-counted LWW updates, so mark its coverage invalid.
         let legacy_capped_seen = seen_sst_seq == 0 && mem_seen.len() >= 200_000;
         self.groups = groups;
         self.seen_store = SeenSpanStore {
@@ -6194,7 +6236,7 @@ pub struct MvWorkStats {
     pub views_visited: usize,
     pub custom_rows_shared: usize,
     pub flush_wal_syncs: usize,
-    /// MV groups copied into [`MvRow`]s by transparent-rewrite probes (`TRA-288`).
+    /// MV groups copied into [`MvRow`]s by transparent-rewrite probes.
     pub span_rewrite_rows_copied: usize,
 }
 
@@ -6603,7 +6645,7 @@ impl MaterializedViewCatalog {
     }
 
     /// Execute `f` while holding `io_lock` + `mvs.read()` so hot backups never observe a split
-    /// `.bin` / `.seen.<seq>.sst` pair mid-spill (`TRA-53`).
+    /// `.bin` / `.seen.<seq>.sst` pair mid-spill.
     pub fn with_consistent_snapshot_lock<T, F: FnOnce() -> Result<T>>(&self, f: F) -> Result<T> {
         self.with_view_snapshot(|_| f())
     }
@@ -6714,7 +6756,7 @@ impl MaterializedViewCatalog {
     /// its RLS scope, reads a given attribute key.
     /// Only io_lock spans the scan and the checkpoint writes. The registry is read
     /// once to snapshot definitions and is write-locked per view only to swap in its
-    /// durable replacement, so other views stay readable meanwhile (`TRA-278`).
+    /// durable replacement, so other views stay readable meanwhile.
     pub(crate) fn rebuild_span_views(
         &self,
         kr: Option<&KeyRing>,
@@ -7009,7 +7051,7 @@ impl MaterializedViewCatalog {
     /// Same as [`Self::query_span_rewrite_candidate_and_rows`], but when
     /// `requires_no_retraction` is set (the query reads a non-retractable `min`/`max`/`uniq`/
     /// `quantile` state) an MV with `has_retraction` is rejected under the same lock BEFORE any
-    /// group is copied, so an MV that cannot answer costs O(1), not O(groups) (`TRA-288`).
+    /// group is copied, so an MV that cannot answer costs O(1), not O(groups).
     pub fn query_span_rewrite_candidate_and_rows_checked(
         &self,
         mv_name: &str,
@@ -7033,7 +7075,7 @@ impl MaterializedViewCatalog {
     /// `Column("project_id")` key) an MV with a live group whose `project_id` is `""` is also
     /// rejected under the same lock BEFORE any group is copied, whenever that group would survive
     /// the caller's tenant filter below. The transparent rewrite refuses such an MV anyway, since
-    /// `""` conflates an absent/NULL `project_id` with the empty string (`TRA-288`).
+    /// `""` conflates an absent/NULL `project_id` with the empty string.
     pub fn query_span_rewrite_candidate_and_rows_gated(
         &self,
         mv_name: &str,
@@ -7191,7 +7233,7 @@ impl MaterializedViewCatalog {
     }
 
     /// Return whether an existing MV has already durably applied `(shard_id, raft_index, step)`
-    /// (or was created at/after it). Used by DDL replay guards (`TRA-396`).
+    /// (or was created at/after it). Used by DDL replay guards.
     pub(crate) fn is_mv_raft_step_applied(
         &self,
         name: &str,
@@ -7846,7 +7888,7 @@ impl MaterializedViewCatalog {
     }
 
     /// Apply a batch of score upserts to one registered `scores`-sourced MV with
-    /// LWW dedup/retraction and multi-run SST persistence (`TRA-310`).
+    /// LWW dedup/retraction and multi-run SST persistence.
     fn apply_scores(
         &self,
         name: &str,
@@ -7905,7 +7947,7 @@ impl MaterializedViewCatalog {
     }
 
     /// Real-time incremental update of all `scores`-sourced MVs with idempotent LWW
-    /// dedup/retraction (`TRA-310`). WAL deltas carry touched groups; periodic checkpoints
+    /// dedup/retraction. WAL deltas carry touched groups; periodic checkpoints
     /// serialize all groups and spill pending identities into immutable runs, as for spans.
     pub fn on_scores_ingested(&self, scores: &[EvalScore]) -> Result<usize> {
         if scores.is_empty() || !self.has_scores_mvs() {
@@ -8623,8 +8665,7 @@ impl MaterializedViewCatalog {
 
     /// Inspect `(applied_custom_seq, applied_custom_ranges)` for a named MV (test & diagnostics helper).
     #[cfg(test)]
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn custom_mv_cursor_state(&self, mv_name: &str) -> Option<(Option<u64>, Vec<(u64, u64)>)> {
+    pub(crate) fn custom_mv_cursor_state(&self, mv_name: &str) -> Option<CustomMvCursorState> {
         let guard = self.mvs.read().ok()?;
         let key = find_mv_key(&guard, mv_name)?;
         let mv = guard.views.get(&key)?;
@@ -8951,7 +8992,7 @@ impl MaterializedViewCatalog {
     }
 
     /// Targeted backfill for `CREATE MATERIALIZED VIEW ... POPULATE` over `scores`
-    /// affecting ONLY `mv_name`, recording per-score LWW state for future re-grades/deletes (`TRA-310`).
+    /// affecting ONLY `mv_name`, recording per-score LWW state for future re-grades/deletes.
     pub fn populate_mv_from_scores(&self, mv_name: &str, scores: &[EvalScore]) -> Result<usize> {
         if scores.is_empty() {
             return Ok(0);
@@ -9024,7 +9065,7 @@ impl MaterializedViewCatalog {
 
     /// Explicitly checkpoint all MVs with pending WAL deltas into atomic `.bin`
     /// snapshots (spilling any in-memory LWW seen-span records to `.seen.<seq>.sst`)
-    /// and reset their `.wal` files (`TRA-53`).
+    /// and reset their `.wal` files.
     pub fn flush(&self) -> Result<()> {
         let active_kr = self.active_master_key_ring();
         let _io_guard = self
@@ -9329,7 +9370,7 @@ impl MaterializedViewCatalog {
     /// Each `spans` view also carries its span identity history (`seen_chunks`) from its
     /// immutable runs and memory, and each `scores` view its per-score LWW history in the
     /// same form, so an imported view can still retract a value counted before the
-    /// transfer (`TRA-310`). Export and import memory grows with that history.
+    /// transfer. Export and import memory grows with that history.
     pub fn export_state_bytes(&self) -> Result<Vec<u8>> {
         self.export_state_bytes_with_internal_floats(false)
     }
@@ -11427,9 +11468,49 @@ pub fn parse_interval_secs(raw: &str) -> Option<u64> {
     }
 }
 
+/// Verify that a `*Merge` aggregate combinator name matches an inline `__ch_state__` kind.
+pub fn validate_ch_state_merge_combinator(state_kind: &str, merge_fn_upper: &str) -> Result<()> {
+    let matches = matches!(
+        (state_kind, merge_fn_upper),
+        (
+            "argMax",
+            "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE" | "ARGMAXMERGEIF",
+        ) | (
+            "argMin",
+            "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" | "ARGMINMERGEIF",
+        ) | (
+            "uniqSet",
+            "UNIQMERGE"
+                | "UNIQIFMERGE"
+                | "UNIQMERGEIF"
+                | "UNIQEXACTMERGE"
+                | "UNIQEXACTIFMERGE"
+                | "UNIQEXACTMERGEIF",
+        ) | ("avg", "AVGMERGE" | "AVGIFMERGE" | "AVGMERGEIF")
+            | (
+                "quantileVals",
+                "QUANTILEMERGE"
+                    | "QUANTILESMERGE"
+                    | "QUANTILETDIGESTMERGE"
+                    | "QUANTILESTDIGESTMERGE"
+                    | "QUANTILEEXACTMERGE"
+                    | "QUANTILESEXACTMERGE"
+                    | "QUANTILEIFMERGE"
+                    | "QUANTILEEXACTIFMERGE"
+                    | "QUANTILEMERGEIF",
+            )
+    );
+    if !matches {
+        return Err(DbError::InvalidArgument(format!(
+            "aggregate function '{merge_fn_upper}' is incompatible with '{state_kind}' inline aggregate state"
+        )));
+    }
+    Ok(())
+}
+
 /// `true` when `eval_mv_expr` reads `name` as a lookup of the column or span attribute named
 /// exactly `name`, not as a literal, a function call or `+`/`-`/`*`/`/` arithmetic. CREATE
-/// MATERIALIZED VIEW refuses other names in group keys and aggregate arguments (TRA-276).
+/// MATERIALIZED VIEW refuses other names in group keys and aggregate arguments.
 pub fn mv_expr_is_column_lookup(name: &str) -> bool {
     !name.is_empty()
         && strip_outer_parens(name) == name
@@ -12818,7 +12899,7 @@ mod tests {
         }
 
         // Verify SST bytes are genuinely AEAD-encrypted (BOTH first data block AND index)!
-        // With tiered seen-span runs (`TRA-278`), pick the newest run deterministically so
+        // With tiered seen-span runs, pick the newest run deterministically so
         // directory entry order cannot pick a shadowed older run.
         let sst_path = fs::read_dir(dir.join("mv_states"))
             .unwrap()
@@ -12845,11 +12926,11 @@ mod tests {
         let idx_len = u64::from_le_bytes(ftr[8..16].try_into().unwrap()) as usize;
         assert!(
             is_aead_envelope(&orig_bytes[16..idx_off]),
-            "TRA-53: seen SST data block 0 MUST be an AEAD envelope"
+            "seen SST data block 0 MUST be an AEAD envelope"
         );
         assert!(
             is_aead_envelope(&orig_bytes[idx_off..idx_off + idx_len]),
-            "TRA-53: seen SST index MUST be an AEAD envelope"
+            "seen SST index MUST be an AEAD envelope"
         );
 
         // Directly exercise the SST no-key branch (`SeenSstHandle::open(..., None)`) without
@@ -12943,11 +13024,11 @@ mod tests {
             loaded.load_state_bin(&bin).expect("load legacy 200k state");
             assert!(
                 !loaded.coverage_valid,
-                "TRA-53: legacy MV with >=200,000 inline seen entries MUST invalidate coverage_valid!"
+                "legacy MV with >=200,000 inline seen entries MUST invalidate coverage_valid!"
             );
             assert!(
                 loaded.state_corrupt,
-                "TRA-53: legacy MV with >=200,000 inline seen entries MUST refuse direct reads"
+                "legacy MV with >=200,000 inline seen entries MUST refuse direct reads"
             );
         }
 
@@ -13088,7 +13169,7 @@ mod tests {
         bin
     }
 
-    /// TRA-53: a pre-SST MV could pass the old 200,000-key cap in its WAL tail rather than in
+    /// a pre-SST MV could pass the old 200,000-key cap in its WAL tail rather than in
     /// its `.bin` checkpoint. Opening the catalog replays the tail, so the MV must come up
     /// invalid and refuse direct reads, and stay refused after the next open. The same
     /// checkpoint with an empty WAL stays readable.
@@ -13148,11 +13229,11 @@ mod tests {
         let cat = MaterializedViewCatalog::open(&dir).unwrap();
         assert!(
             !cat.is_span_coverage_valid(),
-            "TRA-53: a legacy WAL tail reaching 200,000 seen keys must invalidate coverage"
+            "a legacy WAL tail reaching 200,000 seen keys must invalidate coverage"
         );
         assert!(
             refused(&cat),
-            "TRA-53: a legacy WAL tail reaching 200,000 seen keys must refuse direct reads"
+            "a legacy WAL tail reaching 200,000 seen keys must refuse direct reads"
         );
         drop(cat);
         let cat = MaterializedViewCatalog::open(&dir).unwrap();
