@@ -3142,3 +3142,579 @@ fn reader_refresh_preserves_key_file_api_key_role() {
         assert_eq!(kcnt1, Some(2));
     }
 }
+
+
+fn tenant_error_span_with_prompt(
+    name: &str,
+    tenant: &str,
+    model: &str,
+    prompt: &str,
+    err_msg: &str,
+    start_ns: u64,
+) -> Span {
+    let mut sp = tenant_span(name, tenant, start_ns);
+    sp.model = model.into();
+    sp.status = SpanStatus::Error;
+    sp.status_message = err_msg.into();
+    sp.input_messages = vec![ChatMessage {
+        role: "user".into(),
+        content: prompt.into(),
+        name: None,
+        tool_call_id: None,
+        tool_calls: Vec::new(),
+        parts: None,
+    }];
+    sp.output_text = format!("response for {tenant}: {err_msg}");
+    sp.input_tokens = 128;
+    sp.output_tokens = 32;
+    sp
+}
+
+#[test]
+fn reader_effective_roles_and_policies_isolate_tenants_after_create_and_grant() {
+    for mode in ReaderRefreshMode::ALL {
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let writer_dir = Directory::new();
+        let reader_dir = Directory::new();
+        let prefix = format!("oidc-ro-effective-{}", SpanId::new_random().to_hex());
+        let oidc = oidc_writer_config();
+
+        let mut w_cfg = writer_dir.config_for_symmetric_oidc();
+        w_cfg.enable_query_cache = false;
+        w_cfg.oidc_config = Some(oidc.clone());
+
+        let mut r_cfg = reader_dir.config_for_symmetric_oidc();
+        r_cfg.enable_query_cache = false;
+        r_cfg.read_only = true;
+        r_cfg.oidc_config = Some(oidc);
+
+        match mode {
+            ReaderRefreshMode::ObjectStore => {
+                w_cfg.cold_store = Some(Arc::clone(&store));
+                w_cfg.object_store_prefix = prefix.clone();
+                w_cfg.object_store_primary = true;
+                r_cfg.cold_store = Some(Arc::clone(&store));
+                r_cfg.object_store_prefix = prefix;
+                r_cfg.object_store_primary = true;
+            }
+            ReaderRefreshMode::StatelessS3 => {
+                w_cfg.stateless_s3 = Some((
+                    Arc::clone(&store),
+                    crate::storage::stateless_ingest::StatelessS3Config::new(&prefix, &writer_dir.0)
+                        .with_manifest_poll_ttl_ms(0),
+                ));
+                r_cfg.stateless_s3 = Some((
+                    Arc::clone(&store),
+                    crate::storage::stateless_ingest::StatelessS3Config::new(&prefix, &reader_dir.0)
+                        .with_manifest_poll_ttl_ms(0),
+                ));
+            }
+        }
+
+        let writer = TrajectDb::open(w_cfg).unwrap();
+        let acme_span = tenant_error_span_with_prompt(
+            "acme_fail_span",
+            "acme",
+            "acme-model",
+            "acme secret prompt alpha@acme.example",
+            "acme_only_error_token",
+            1_700_000_000_000_000_000,
+        );
+        let beta_span = tenant_error_span_with_prompt(
+            "beta_fail_span",
+            "beta",
+            "beta-model",
+            "beta secret prompt beta@beta.example",
+            "beta_only_error_token",
+            1_700_000_000_001_000_000,
+        );
+        let acme_trace_id = acme_span.trace_id;
+        let acme_span_id = acme_span.span_id;
+        let beta_trace_id = beta_span.trace_id;
+        let beta_span_id = beta_span.span_id;
+        let acme_trace_hex = acme_trace_id.to_hex();
+        let beta_trace_hex = beta_trace_id.to_hex();
+        writer.ingest_span(acme_span).unwrap();
+        writer.ingest_span(beta_span).unwrap();
+        // Record explicit reward scores so POST /api/v1/rl/rollout-forest builds rollouts for both tenants.
+        writer
+            .put_score(EvalScore {
+                score_id: "acme-reward-1".into(),
+                trace_id: acme_trace_id,
+                span_id: Some(acme_span_id),
+                name: "reward".into(),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: crate::ScoreSource::Rlvr,
+                evaluator_version: "v1".into(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: 1_700_000_000_000_500_000,
+                version_ns: 1_700_000_000_000_500_000,
+            })
+            .unwrap();
+        writer
+            .put_score(EvalScore {
+                score_id: "beta-reward-1".into(),
+                trace_id: beta_trace_id,
+                span_id: Some(beta_span_id),
+                name: "reward".into(),
+                value_num: Some(0.25),
+                value_bool: None,
+                value_cat: None,
+                source: crate::ScoreSource::Rlvr,
+                evaluator_version: "v1".into(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: 1_700_000_000_001_500_000,
+                version_ns: 1_700_000_000_001_500_000,
+            })
+            .unwrap();
+        writer.flush().unwrap();
+
+        let reader = TrajectDb::open(r_cfg).unwrap();
+        let writer_tok = signed_role_token("writer", "acme");
+        let (reader_role, _) = expected_oidc_names("writer", false, "acme");
+
+        // Phase 1: Initial sign-in on read-only server with a write role keeps the scoped role
+        // and its tenant RLS policy strictly in memory (`ephemeral_roles` + `ephemeral_policies`).
+        let (st, cnt, body) = query_spans_count_http(&reader, &writer_tok);
+        assert_eq!(st, 200, "{mode:?} initial SELECT: {body}");
+        assert_eq!(cnt, Some(1), "{mode:?} initial SELECT must only see acme");
+
+        // All tenant-allowed analytics, clustering, autocomplete, Merkle, and SQL routes must
+        // work using the in-memory effective role + policy and return ONLY `acme` rows.
+        let assert_all_routes_scoped_to_acme = |phase: &str| {
+            // 1. POST /api/v1/cluster
+            let r_cluster = crate::server::routes::handle_request(
+                &reader,
+                &bearer_req("POST", "/api/v1/cluster", &writer_tok, r#"{"entity":"spans","k":2}"#),
+            );
+            let cluster_body = String::from_utf8_lossy(&r_cluster.body).into_owned();
+            assert_eq!(
+                r_cluster.status, 200,
+                "{mode:?} {phase} POST /api/v1/cluster failed: {cluster_body}"
+            );
+            let cluster_json = crate::codec::json::parse(&cluster_body).unwrap();
+            let clusters = cluster_json
+                .get("clusters")
+                .and_then(|v| v.as_array())
+                .unwrap();
+            let total_clustered: i64 = clusters
+                .iter()
+                .filter_map(|c| c.get("count").and_then(|v| v.as_i64()))
+                .sum();
+            assert_eq!(
+                total_clustered, 1,
+                "{mode:?} {phase} POST /api/v1/cluster must cluster only acme (1 span), got: {cluster_body}"
+            );
+            assert!(
+                !cluster_body.contains(&beta_trace_hex)
+                    && !cluster_body.contains("beta_only_error_token"),
+                "{mode:?} {phase} POST /api/v1/cluster included beta data: {cluster_body}"
+            );
+
+            // 2. POST /api/v1/failures/cluster
+            let r_fail = crate::server::routes::handle_request(
+                &reader,
+                &bearer_req("POST", "/api/v1/failures/cluster", &writer_tok, r#"{"k":2}"#),
+            );
+            let fail_body = String::from_utf8_lossy(&r_fail.body).into_owned();
+            assert_eq!(
+                r_fail.status, 200,
+                "{mode:?} {phase} POST /api/v1/failures/cluster failed: {fail_body}"
+            );
+            let fail_arr = crate::codec::json::parse(&fail_body).unwrap();
+            let fail_clusters = fail_arr.as_array().unwrap();
+            let total_failed: i64 = fail_clusters
+                .iter()
+                .filter_map(|c| c.get("count").and_then(|v| v.as_i64()))
+                .sum();
+            assert_eq!(
+                total_failed, 1,
+                "{mode:?} {phase} POST /api/v1/failures/cluster must cluster only acme (1 span), got: {fail_body}"
+            );
+            assert!(
+                !fail_body.contains(&beta_trace_hex)
+                    && !fail_body.contains("beta_only_error_token"),
+                "{mode:?} {phase} POST /api/v1/failures/cluster included beta data: {fail_body}"
+            );
+
+            // 3. POST /api/v1/rl/rollout-forest
+            let r_forest = crate::server::routes::handle_request(
+                &reader,
+                &bearer_req("POST", "/api/v1/rl/rollout-forest", &writer_tok, "{}"),
+            );
+            let forest_body = String::from_utf8_lossy(&r_forest.body).into_owned();
+            assert_eq!(
+                r_forest.status, 200,
+                "{mode:?} {phase} POST /api/v1/rl/rollout-forest failed: {forest_body}"
+            );
+            let forest_json = crate::codec::json::parse(&forest_body).unwrap();
+            assert_eq!(
+                forest_json.get("rollout_count").and_then(|v| v.as_i64()),
+                Some(1),
+                "{mode:?} {phase} POST /api/v1/rl/rollout-forest must include only acme (1 rollout), got: {forest_body}"
+            );
+            assert!(
+                !forest_body.contains(&beta_trace_hex)
+                    && !forest_body.contains("beta secret prompt"),
+                "{mode:?} {phase} POST /api/v1/rl/rollout-forest included beta data: {forest_body}"
+            );
+
+            // 4. GET /api/v1/attributes/values?key=model
+            let mut attr_req = bearer_req("GET", "/api/v1/attributes/values", &writer_tok, "");
+            attr_req.query = "key=model".into();
+            let r_attr = crate::server::routes::handle_request(&reader, &attr_req);
+            let attr_body = String::from_utf8_lossy(&r_attr.body).into_owned();
+            assert_eq!(
+                r_attr.status, 200,
+                "{mode:?} {phase} GET /api/v1/attributes/values failed: {attr_body}"
+            );
+            assert!(
+                !attr_body.contains("beta-model"),
+                "{mode:?} {phase} GET /api/v1/attributes/values must never list beta-model: {attr_body}"
+            );
+            if matches!(mode, ReaderRefreshMode::ObjectStore) {
+                assert!(
+                    attr_body.contains("acme-model"),
+                    "{mode:?} {phase} GET /api/v1/attributes/values must list acme-model: {attr_body}"
+                );
+            }
+
+            // 5. GET /api/v1/analytics/kv-cache and GET /api/v1/analytics/agent-loops
+            let r_kv = crate::server::routes::handle_request(
+                &reader,
+                &bearer_req("GET", "/api/v1/analytics/kv-cache", &writer_tok, ""),
+            );
+            let kv_body = String::from_utf8_lossy(&r_kv.body).into_owned();
+            assert_eq!(
+                r_kv.status, 200,
+                "{mode:?} {phase} GET /api/v1/analytics/kv-cache failed: {kv_body}"
+            );
+            assert!(
+                !kv_body.contains(&beta_trace_hex) && !kv_body.contains("beta"),
+                "{mode:?} {phase} GET /api/v1/analytics/kv-cache included beta data: {kv_body}"
+            );
+
+            let r_loops = crate::server::routes::handle_request(
+                &reader,
+                &bearer_req("GET", "/api/v1/analytics/agent-loops", &writer_tok, ""),
+            );
+            let loops_body = String::from_utf8_lossy(&r_loops.body).into_owned();
+            assert_eq!(
+                r_loops.status, 200,
+                "{mode:?} {phase} GET /api/v1/analytics/agent-loops failed: {loops_body}"
+            );
+
+            // 6. POST /api/v1/merkle/scan-pii (exercises FactorizedMerkleDag::from_db_with_role)
+            let r_pii = crate::server::routes::handle_request(
+                &reader,
+                &bearer_req("POST", "/api/v1/merkle/scan-pii", &writer_tok, "{}"),
+            );
+            let pii_body = String::from_utf8_lossy(&r_pii.body).into_owned();
+            assert_eq!(
+                r_pii.status, 200,
+                "{mode:?} {phase} POST /api/v1/merkle/scan-pii failed: {pii_body}"
+            );
+            assert!(
+                !pii_body.contains(&beta_trace_hex) && !pii_body.contains("beta@beta.example"),
+                "{mode:?} {phase} POST /api/v1/merkle/scan-pii included beta data: {pii_body}"
+            );
+
+            // 7. SQL DIFF TRAJECTORIES, ANALYZE KV_CACHE, and SCAN MERKLE_PII
+            let same_diff_sql = format!(
+                "DIFF TRAJECTORIES '{acme_trace_hex}' VS '{acme_trace_hex}'"
+            );
+            let r_same_diff = crate::server::routes::handle_request(
+                &reader,
+                &bearer_req("POST", "/api/v1/query", &writer_tok, &sql_query_body(&same_diff_sql)),
+            );
+            let same_diff_body = String::from_utf8_lossy(&r_same_diff.body).into_owned();
+            assert_eq!(
+                r_same_diff.status, 200,
+                "{mode:?} {phase} same-tenant DIFF TRAJECTORIES failed: {same_diff_body}"
+            );
+            let cross_diff_sql = format!(
+                "DIFF TRAJECTORIES '{acme_trace_hex}' VS '{beta_trace_hex}'"
+            );
+            let r_cross_diff = crate::server::routes::handle_request(
+                &reader,
+                &bearer_req("POST", "/api/v1/query", &writer_tok, &sql_query_body(&cross_diff_sql)),
+            );
+            let cross_diff_body = String::from_utf8_lossy(&r_cross_diff.body).into_owned();
+            assert_ne!(
+                r_cross_diff.status, 200,
+                "{mode:?} {phase} cross-tenant DIFF TRAJECTORIES must refuse beta trace: {cross_diff_body}"
+            );
+            assert!(
+                cross_diff_body.contains("trace_a_spans=1, trace_b_spans=0")
+                    && !cross_diff_body.contains("unknown role"),
+                "{mode:?} {phase} cross-tenant DIFF TRAJECTORIES must filter beta via RLS: {cross_diff_body}"
+            );
+
+            let r_sql_kv = crate::server::routes::handle_request(
+                &reader,
+                &bearer_req(
+                    "POST",
+                    "/api/v1/query",
+                    &writer_tok,
+                    &sql_query_body("ANALYZE KV_CACHE"),
+                ),
+            );
+            assert_eq!(
+                r_sql_kv.status,
+                200,
+                "{mode:?} {phase} ANALYZE KV_CACHE failed: {}",
+                String::from_utf8_lossy(&r_sql_kv.body)
+            );
+
+            let r_sql_pii = crate::server::routes::handle_request(
+                &reader,
+                &bearer_req(
+                    "POST",
+                    "/api/v1/query",
+                    &writer_tok,
+                    &sql_query_body("SCAN MERKLE_PII"),
+                ),
+            );
+            let sql_pii_body = String::from_utf8_lossy(&r_sql_pii.body).into_owned();
+            assert_eq!(
+                r_sql_pii.status, 200,
+                "{mode:?} {phase} SCAN MERKLE_PII failed: {sql_pii_body}"
+            );
+            assert!(
+                !sql_pii_body.contains(&beta_trace_hex),
+                "{mode:?} {phase} SCAN MERKLE_PII included beta trace: {sql_pii_body}"
+            );
+
+            // 8. Direct Dag algebra check (`FactorizedMerkleDag::from_db_with_role`)
+            let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
+                &reader,
+                None,
+                Some(&reader_role),
+            )
+            .unwrap();
+            assert_eq!(
+                dag.trajectory_count(),
+                1,
+                "{mode:?} {phase} FactorizedMerkleDag must contain only acme trajectory"
+            );
+        };
+
+        assert_all_routes_scoped_to_acme("before_create_role");
+
+        // Phase 2: Admin creates a stored role with the exact reader role name on the writer
+        // (no grants, no stored policy), then grants `SELECT ON spans` and flushes.
+        // After refresh, the stored role replaces the ephemeral role while the tenant policy
+        // remains only in `ephemeral_policies`.
+        writer
+            .query(&format!("CREATE ROLE {reader_role}"))
+            .unwrap();
+        writer
+            .query(&format!("GRANT SELECT ON spans TO {reader_role}"))
+            .unwrap();
+        publish_writer_rbac(mode, &writer);
+
+        assert!(
+            reader.refresh_object_store_manifest_nonblocking().unwrap(),
+            "{mode:?}: reader refresh must advance after CREATE ROLE + GRANT"
+        );
+
+        // Sanity check: SELECT still sees only acme (1 row).
+        let (st_after, cnt_after, body_after) = query_spans_count_http(&reader, &writer_tok);
+        assert_eq!(st_after, 200, "{mode:?} SELECT after refresh: {body_after}");
+        assert_eq!(cnt_after, Some(1), "{mode:?} SELECT after refresh must see only acme");
+
+        // All routes must STILL see ONLY acme (never beta)!
+        assert_all_routes_scoped_to_acme("after_create_role_grant_and_refresh");
+
+        // Phase 3: Admin revokes all grants on the writer and flushes; after refresh the reader
+        // denies SELECT and all three routes with 403.
+        writer
+            .query(&format!("REVOKE ALL ON * FROM {reader_role}"))
+            .unwrap();
+        publish_writer_rbac(mode, &writer);
+        assert!(
+            reader.refresh_object_store_manifest_nonblocking().unwrap(),
+            "{mode:?}: reader refresh must advance after REVOKE ALL"
+        );
+        let (st_rev, _, body_rev) = query_spans_count_http(&reader, &writer_tok);
+        assert_eq!(st_rev, 403, "{mode:?} SELECT after REVOKE ALL: {body_rev}");
+        for (path, req_body) in [
+            ("/api/v1/cluster", r#"{"entity":"spans","k":2}"#),
+            ("/api/v1/failures/cluster", r#"{"k":2}"#),
+            ("/api/v1/rl/rollout-forest", "{}"),
+        ] {
+            let r = crate::server::routes::handle_request(
+                &reader,
+                &bearer_req("POST", path, &writer_tok, req_body),
+            );
+            assert_eq!(
+                r.status, 403,
+                "{mode:?} {path} after REVOKE ALL must return 403, got {}: {}",
+                r.status,
+                String::from_utf8_lossy(&r.body)
+            );
+        }
+    }
+}
+
+
+#[test]
+fn reader_effective_role_checks_external_tables_annotations_and_revocation() {
+    let (_wdir, _rdir, writer, reader) =
+        open_oidc_reader_pair(ReaderRefreshMode::ObjectStore, false);
+    let acme_span = tenant_error_span_with_prompt(
+        "acme_ann_span",
+        "acme",
+        "acme-model",
+        "acme prompt",
+        "acme err",
+        1_700_000_000_010_000_000,
+    );
+    let beta_span = tenant_error_span_with_prompt(
+        "beta_ann_span",
+        "beta",
+        "beta-model",
+        "beta prompt",
+        "beta err",
+        1_700_000_000_011_000_000,
+    );
+    let acme_tid = acme_span.trace_id;
+    let beta_tid = beta_span.trace_id;
+    writer.ingest_span(acme_span).unwrap();
+    writer.ingest_span(beta_span).unwrap();
+    writer.flush().unwrap();
+    assert!(reader.refresh_object_store_manifest_nonblocking().unwrap());
+
+    let writer_tok = signed_role_token("writer", "acme");
+    let (reader_role, _) = expected_oidc_names("writer", false, "acme");
+    let (st, _, body) = query_spans_count_http(&reader, &writer_tok);
+    assert_eq!(st, 200, "initial sign-in failed: {body}");
+
+    // 1. read_external_table_with_role resolves the ephemeral role (must reach NotFound, not "unknown role").
+    let ext_err = reader
+        .read_external_table_with_role("nonexistent_ext_tbl", None, Some(&reader_role))
+        .expect_err("nonexistent external table must fail with NotFound");
+    assert!(
+        matches!(ext_err, DbError::NotFound(_)),
+        "ephemeral role with wildcard grant must pass RBAC and hit NotFound, got {ext_err:?}"
+    );
+
+    // 2. role_admin_info resolves the ephemeral role instead of returning "unknown role".
+    let (is_unscoped_admin, resolved_name) = reader.role_admin_info(Some(&reader_role)).unwrap();
+    assert!(!is_unscoped_admin);
+    assert_eq!(resolved_name.as_deref(), Some(reader_role.as_str()));
+
+    // 3. authorize_annotation_write uses get_role_effective + policies_for_role_effective:
+    //    - Read-only ephemeral role lacks write privileges -> denied for lacking score write privilege, not "unknown role".
+    let ann_ro_err = reader
+        .authorize_annotation_write(acme_tid, None, Some(&reader_role))
+        .expect_err("read-only ephemeral role must not authorize annotation writes");
+    assert!(
+        ann_ro_err.to_string().contains("lacks write privileges"),
+        "expected lacks write privileges, got {ann_ro_err}"
+    );
+
+    //    - Ephemeral writable role with ephemeral policy for `acme` allows annotating `acme`
+    //      and denies annotating `beta` (proving `policies_for_role_effective` is consulted!).
+    let mut eph_writer_role = GrantedRole::from(RoleDef {
+        role_name: "eph_annotator".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".to_string()]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    });
+    eph_writer_role.write_tables.insert("*".into());
+    {
+        let mut inner = reader.inner.write().unwrap();
+        inner.ephemeral_roles.insert(
+            "eph_annotator".into(),
+            (eph_writer_role, RoleOrigin::OidcScoped),
+        );
+        inner.ephemeral_policies.insert(
+            "eph_annotator_rls".into(),
+            RlsPolicy {
+                policy_name: "eph_annotator_rls".into(),
+                table_name: "*".into(),
+                role_name: "eph_annotator".into(),
+                filter_column: "project_id".into(),
+                filter_value: "acme".into(),
+                created_ns: now_unix_nanos(),
+            },
+        );
+    }
+    reader
+        .authorize_annotation_write(acme_tid, None, Some("eph_annotator"))
+        .expect("ephemeral annotator must be allowed to annotate its own tenant trace");
+    let beta_ann_err = reader
+        .authorize_annotation_write(beta_tid, None, Some("eph_annotator"))
+        .expect_err("ephemeral annotator must be refused on foreign tenant trace");
+    assert!(
+        matches!(beta_ann_err, DbError::PermissionDenied(_)),
+        "expected PermissionDenied on beta trace, got {beta_ann_err:?}"
+    );
+
+    // 4. After revoking the ephemeral role (`revoke_ephemeral_role`), every effective-role path
+    //    fails closed with PermissionDenied (never falls back to stale durable state).
+    writer
+        .query(&format!("CREATE ROLE {reader_role}"))
+        .unwrap();
+    writer
+        .query(&format!("GRANT SELECT ON spans TO {reader_role}"))
+        .unwrap();
+    writer.flush().unwrap();
+    assert!(reader.refresh_object_store_manifest_nonblocking().unwrap());
+    reader.revoke_ephemeral_role(&reader_role).unwrap();
+
+    for (label, err) in [
+        (
+            "cluster_entities",
+            reader
+                .cluster_entities("spans", 2, None, None, Some(&reader_role))
+                .unwrap_err(),
+        ),
+        (
+            "autocomplete_attribute_values",
+            reader
+                .autocomplete_attribute_values("model", "", 10, Some(&reader_role))
+                .unwrap_err(),
+        ),
+        (
+            "query_rollout_forest_with_role",
+            reader
+                .query_rollout_forest_with_role(
+                    &crate::rl::forest_io::RolloutForestQuery::default(),
+                    Some(&reader_role),
+                )
+                .unwrap_err(),
+        ),
+        (
+            "dag_from_db_with_role",
+            crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
+                &reader,
+                None,
+                Some(&reader_role),
+            )
+            .unwrap_err(),
+        ),
+        (
+            "read_external_table_with_role",
+            reader
+                .read_external_table_with_role("nonexistent_ext_tbl", None, Some(&reader_role))
+                .unwrap_err(),
+        ),
+    ] {
+        assert!(
+            matches!(err, DbError::PermissionDenied(_)),
+            "{label}: revoked role must fail closed with PermissionDenied, got {err:?}"
+        );
+    }
+}

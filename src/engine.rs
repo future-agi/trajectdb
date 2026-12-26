@@ -15581,7 +15581,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut span_pols = Vec::new();
         if let Some(rn) = active_role {
-            let Some(rdef) = inner.eval_lsm.get_role(rn)? else {
+            let Some(rdef) = inner.get_role_effective(rn)? else {
                 return Err(DbError::PermissionDenied(format!("unknown role '{rn}'")));
             };
             if !rdef.is_superuser && !rdef.can_admin {
@@ -15591,10 +15591,8 @@ impl TrajectDb {
                         rdef.role_name
                     )));
                 }
-                for p in inner.eval_lsm.all_policies()? {
-                    if p.role_name.eq_ignore_ascii_case(rn)
-                        && (p.table_name == "spans" || p.table_name == "*")
-                    {
+                for p in inner.policies_for_role_effective(rn)? {
+                    if p.table_name == "spans" || p.table_name == "*" {
                         span_pols.push(p);
                     }
                 }
@@ -16021,7 +16019,7 @@ impl TrajectDb {
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             if let Some(rn) = active_role {
-                let Some(rdef) = inner.eval_lsm.get_role(rn)? else {
+                let Some(rdef) = inner.get_role_effective(rn)? else {
                     return Err(DbError::PermissionDenied(format!("unknown role '{rn}'")));
                 };
                 // Fail-closed for external tables: non-admin roles MUST have an explicit table grant
@@ -23729,7 +23727,7 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let r = db.eval_lsm.get_role(rname)?.ok_or_else(|| {
+            let r = db.get_role_effective(rname)?.ok_or_else(|| {
                 DbError::InvalidArgument(format!("permission denied: unknown role '{rname}'"))
             })?;
             let bound = db.has_policy_for_role_effective(&r.role_name)?;
@@ -35096,7 +35094,7 @@ impl TrajectDb {
             let mut span_pols = Vec::new();
             let mut ent_pols = Vec::new();
             if let Some(rn) = role {
-                let Some(rdef) = db.eval_lsm.get_role(rn)? else {
+                let Some(rdef) = db.get_role_effective(rn)? else {
                     return Err(DbError::PermissionDenied(format!(
                         "unknown role '{rn}'"
                     )));
@@ -35121,17 +35119,15 @@ impl TrajectDb {
                             )));
                         }
                     }
-                    for p in db.eval_lsm.all_policies()? {
-                        if p.role_name.eq_ignore_ascii_case(rn) {
-                            if p.table_name == "spans" || p.table_name == "*" {
-                                span_pols.push(p.clone());
-                            }
-                            if let Some(etbl) = target_entity_table
-                                && (p.table_name == etbl
-                                    || (etbl == "conversations" && p.table_name == "sessions"))
-                            {
-                                ent_pols.push(p);
-                            }
+                    for p in db.policies_for_role_effective(rn)? {
+                        if p.table_name == "spans" || p.table_name == "*" {
+                            span_pols.push(p.clone());
+                        }
+                        if let Some(etbl) = target_entity_table
+                            && (p.table_name == etbl
+                                || (etbl == "conversations" && p.table_name == "sessions"))
+                        {
+                            ent_pols.push(p);
                         }
                     }
                 }
@@ -35562,7 +35558,7 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mut pols = Vec::new();
             if let Some(rn) = role {
-                let Some(rdef) = db.eval_lsm.get_role(rn)? else {
+                let Some(rdef) = db.get_role_effective(rn)? else {
                     return Err(DbError::PermissionDenied(format!(
                         "unknown role '{rn}'"
                     )));
@@ -35574,10 +35570,8 @@ impl TrajectDb {
                             rdef.role_name
                         )));
                     }
-                    for p in db.eval_lsm.all_policies()? {
-                        if p.role_name.eq_ignore_ascii_case(rn)
-                            && (p.table_name == "spans" || p.table_name == "*")
-                        {
+                    for p in db.policies_for_role_effective(rn)? {
+                        if p.table_name == "spans" || p.table_name == "*" {
                             pols.push(p);
                         }
                     }
@@ -35991,7 +35985,7 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let Some(rdef) = db.eval_lsm.get_role(rn)? else {
+            let Some(rdef) = db.get_role_effective(rn)? else {
                 return Err(DbError::PermissionDenied(format!(
                     "unknown role '{rn}'"
                 )));
@@ -36008,17 +36002,15 @@ impl TrajectDb {
             let mut s_rls = Vec::new();
             let mut t_rls = Vec::new();
             let mut sc_rls = Vec::new();
-            for p in db.eval_lsm.all_policies()? {
-                if p.role_name.eq_ignore_ascii_case(rn) {
-                    if p.table_name == "spans" || p.table_name == "*" {
-                        s_rls.push(p.clone());
-                    }
-                    if p.table_name == "traces" {
-                        t_rls.push(p.clone());
-                    }
-                    if SCORE_WRITE_ALIASES.contains(&p.table_name.as_str()) {
-                        sc_rls.push(p);
-                    }
+            for p in db.policies_for_role_effective(rn)? {
+                if p.table_name == "spans" || p.table_name == "*" {
+                    s_rls.push(p.clone());
+                }
+                if p.table_name == "traces" {
+                    t_rls.push(p.clone());
+                }
+                if SCORE_WRITE_ALIASES.contains(&p.table_name.as_str()) {
+                    sc_rls.push(p);
                 }
             }
             let any_rls = !s_rls.is_empty() || !t_rls.is_empty() || !sc_rls.is_empty();

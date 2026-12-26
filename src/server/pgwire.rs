@@ -8734,7 +8734,7 @@ impl PgCatalogAccess {
                 deny_all: true,
             };
         };
-        let Ok(Some(rdef)) = guard.eval_lsm.get_role(rn) else {
+        let Ok(Some(rdef)) = guard.get_role_effective(rn) else {
             return Self {
                 role_filter: PgRoleTableFilter::None,
                 explicit_allowed_tables: std::collections::HashSet::new(),
@@ -8752,21 +8752,19 @@ impl PgCatalogAccess {
             .collect();
         let mut tenant_values = Vec::new();
         if !is_admin
-            && let Ok(policies) = guard.eval_lsm.all_policies()
+            && let Ok(policies) = guard.policies_for_role_effective(rn)
         {
             for p in policies {
-                if p.role_name.eq_ignore_ascii_case(rn) {
-                    let col = p.filter_column.trim().to_ascii_lowercase();
-                    if matches!(
-                        col.as_str(),
-                        "project_id" | "tenant_id" | "org_id" | "workspace_id"
-                    ) && !p.filter_value.trim().is_empty()
-                        && !tenant_values
-                            .iter()
-                            .any(|v: &String| v.eq_ignore_ascii_case(p.filter_value.trim()))
-                    {
-                        tenant_values.push(p.filter_value.trim().to_string());
-                    }
+                let col = p.filter_column.trim().to_ascii_lowercase();
+                if matches!(
+                    col.as_str(),
+                    "project_id" | "tenant_id" | "org_id" | "workspace_id"
+                ) && !p.filter_value.trim().is_empty()
+                    && !tenant_values
+                        .iter()
+                        .any(|v: &String| v.eq_ignore_ascii_case(p.filter_value.trim()))
+                {
+                    tenant_values.push(p.filter_value.trim().to_string());
                 }
             }
         }
@@ -19113,4 +19111,126 @@ fn pgwire_public_and_catalog_qualified_order_by_limit_and_where_match_short_name
     drop(pg);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[cfg(test)]
+#[test]
+fn pg_catalog_access_resolves_ephemeral_roles_and_policies() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pg_effective_roles_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cfg = crate::engine::DbConfig::new(&dir);
+    cfg.wal_sync_mode = crate::storage::wal::SyncMode::Buffered;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Create two tenant-scoped custom tables (`owner_role = None`, `tenant_scope = Some("acme" | "beta")`)
+    // via `CustomTableStore::create_table` so `PgCatalogAccess::can_see_custom_table` proves
+    // tenant policy scoping from `ephemeral_policies`.
+    for (tbl_name, tenant) in [("acme_tbl", "acme"), ("beta_tbl", "beta")] {
+        let schema = crate::storage::custom_tables::CustomTableSchema::new(
+            tbl_name,
+            vec![
+                crate::storage::custom_tables::CustomColDef::new(
+                    "id",
+                    crate::storage::custom_tables::CustomColType::UInt64,
+                ),
+                crate::storage::custom_tables::CustomColDef::new(
+                    "note",
+                    crate::storage::custom_tables::CustomColType::String,
+                ),
+            ],
+            crate::storage::custom_tables::CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        )
+        .with_tenant_scope(Some(tenant.into()));
+        db.custom_tables().create_table(schema, false).unwrap();
+    }
+
+    // 1. Role and policy live strictly in memory (`ephemeral_roles` + `ephemeral_policies`).
+    let eph_role = crate::security::GrantedRole::from(crate::security::RoleDef {
+        role_name: "eph_pg_reader".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+        api_key: None,
+        created_ns: 1_700_000_000_003_000_000,
+    });
+    db.register_ephemeral_role(eph_role)
+        .unwrap();
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.ephemeral_policies.insert(
+            "eph_pg_reader_rls".into(),
+            crate::security::RlsPolicy {
+                policy_name: "eph_pg_reader_rls".into(),
+                table_name: "*".into(),
+                role_name: "eph_pg_reader".into(),
+                filter_column: "project_id".into(),
+                filter_value: "acme".into(),
+                created_ns: 1_700_000_000_003_000_000,
+            },
+        );
+    }
+
+    let access = PgCatalogAccess::resolve(&db, Some("eph_pg_reader"));
+    assert!(!access.deny_all, "ephemeral role must not fall back to deny_all");
+    assert!(access.allows_table("spans"), "ephemeral role must see spans");
+    assert_eq!(
+        access.tenant_values,
+        vec!["acme".to_string()],
+        "ephemeral policy must populate PgCatalogAccess::tenant_values"
+    );
+    let rels = collect_pg_catalog_relations(&db, &access);
+    let rel_names: Vec<&str> = rels.iter().map(|r| r.name.as_str()).collect();
+    assert!(
+        rel_names.contains(&"spans"),
+        "information_schema/pg_catalog must list spans for ephemeral role: {rel_names:?}"
+    );
+    assert!(
+        rel_names.contains(&"acme_tbl"),
+        "ephemeral acme role must see acme_tbl: {rel_names:?}"
+    );
+    assert!(
+        !rel_names.contains(&"beta_tbl"),
+        "ephemeral acme role must NOT see beta_tbl: {rel_names:?}"
+    );
+
+    // 2. Stored role without stored policy + in-memory ephemeral policy still scopes catalog access.
+    db.query("CREATE ROLE stored_eph_pol_pg").unwrap();
+    db.query("GRANT SELECT ON * TO stored_eph_pol_pg").unwrap();
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.ephemeral_policies.insert(
+            "stored_eph_pol_pg_rls".into(),
+            crate::security::RlsPolicy {
+                policy_name: "stored_eph_pol_pg_rls".into(),
+                table_name: "*".into(),
+                role_name: "stored_eph_pol_pg".into(),
+                filter_column: "project_id".into(),
+                filter_value: "acme".into(),
+                created_ns: 1_700_000_000_004_000_000,
+            },
+        );
+    }
+    let access2 = PgCatalogAccess::resolve(&db, Some("stored_eph_pol_pg"));
+    assert!(!access2.deny_all);
+    assert_eq!(access2.tenant_values, vec!["acme".to_string()]);
+    let rels2 = collect_pg_catalog_relations(&db, &access2);
+    let rel_names2: Vec<&str> = rels2.iter().map(|r| r.name.as_str()).collect();
+    assert!(rel_names2.contains(&"acme_tbl"));
+    assert!(!rel_names2.contains(&"beta_tbl"));
+
+    // 3. Revoking the ephemeral role sets deny_all and hides all tables.
+    db.revoke_ephemeral_role("eph_pg_reader").unwrap();
+    let revoked_access = PgCatalogAccess::resolve(&db, Some("eph_pg_reader"));
+    assert!(revoked_access.deny_all);
+    assert!(collect_pg_catalog_relations(&db, &revoked_access).is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
 }

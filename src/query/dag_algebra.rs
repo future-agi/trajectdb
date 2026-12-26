@@ -618,7 +618,7 @@ impl FactorizedMerkleDag {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mut pols: Vec<RlsPolicy> = Vec::new();
             if let Some(rn) = active_role {
-                let Some(rdef) = inner.eval_lsm.get_role(rn)? else {
+                let Some(rdef) = inner.get_role_effective(rn)? else {
                     return Err(DbError::PermissionDenied(format!("unknown role '{rn}'")));
                 };
                 if !rdef.is_superuser {
@@ -628,10 +628,8 @@ impl FactorizedMerkleDag {
                             rdef.role_name
                         )));
                     }
-                    for p in inner.eval_lsm.all_policies()? {
-                        if p.role_name.eq_ignore_ascii_case(rn)
-                            && (p.table_name == "spans" || p.table_name == "*")
-                        {
+                    for p in inner.policies_for_role_effective(rn)? {
+                        if p.table_name == "spans" || p.table_name == "*" {
                             pols.push(p);
                         }
                     }
