@@ -29,54 +29,13 @@
 //! |-------|---------|
 //! | 1 | The baseline apply semantics used before a shard adopts level 2 (including during a mixed-version rolling upgrade from `v1.12.0` or while `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is set). Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`]). |
 //! | 2 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 2 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), strict temporal validation for `Date`, `Date32`, `DateTime`, `DateTime64`, `TIMESTAMPTZ` and `INTERVAL` literals, casts, comparisons, and DML writes ([`LEVEL_STRICT_TEMPORAL_VALUES`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), strict SQL three-valued NULL semantics for multi-column tuple `IN`/`NOT IN` and tuple equality ([`LEVEL_TUPLE_IN_3VL`]), unprojected window evaluation in `ORDER BY` and rejecting `SELECT DISTINCT ... ORDER BY <unprojected window>` ([`LEVEL_ORDER_BY_WINDOW_EVAL`]), coercing `'DOUBLE PRECISION'` in `JSONExtract` / `JSONExtractKeysAndValues` ([`LEVEL_DOUBLE_PRECISION_JSON_COERCE`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), exact typed integer aggregates, wide-integer `ORDER BY` / `GREATEST` / `LEAST` ordering, wide-integer subquery/set-op column typing ([`LEVEL_JOIN_EXACT_INT_AGG`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), a halt, instead of a recorded client error, on a node-local span payload failure or a span `DELETE` over detached cold segments ([`LEVEL_REPLICATED_NODE_LOCAL_HALT`]), filling omitted non-`Nullable` custom-table columns without an explicit `DEFAULT` with their ClickHouse type default ([`LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS`]), memory-budgeted untruncated `range()` evaluation ([`LEVEL_RANGE_UNTRUNCATED`]), halting Multi-Raft apply on `DbError::QueryCancelled` / HTTP 499 `cancelled` ([`LEVEL_QUERY_CANCELLED_HALTS_APPLY`]), no derived-subquery merging or scalar fast paths for a SELECT that contains a row-multiplying function such as `arrayJoin` ([`LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE`]), backtick-quoted SQL text as `Token::QuotedIdent` with backtick stripping on `PREPARE`, `CREATE MATERIALIZED VIEW` and tuple `ENGINE(...)` headers ([`LEVEL_BACKTICK_QUOTED_IDENT`]), rejecting explicit `NULL` writes into non-`Nullable` `Float32`/`Float64` columns and adopting IEEE-754 non-finite float SQL evaluation semantics ([`LEVEL_NON_NULLABLE_FLOAT_CHECKS`]), per-model automatic span cost estimation rates ([`LEVEL_PER_MODEL_PRICING`]), quoted field names in `Tuple(...)` DDL column types ([`LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES`]), returning `InvalidArgument` instead of `NotFound` when a SQL mutation targets a built-in table or materialized view that does not support that statement ([`LEVEL_BUILTIN_UNSUPPORTED_DML_INVALID_ARG`]), enforcing source-table row-level security policies on materialized view readers ([`LEVEL_MV_SNAPSHOT_RLS`]), rejecting `ALTER TABLE ... RENAME COLUMN` on custom-table columns referenced by an incremental materialized view ([`LEVEL_MV_RENAME_COLUMN_GUARD`]), scoping `TRAJECTORY` evaluation strictly to RLS-visible spans and evaluating `TRAJECTORY` before span-level prefilters ([`LEVEL_TRAJECTORY_PREFILTER_ORDER`]), RBAC, ownership, source-table identity, and row-policy enforcement on dictionary lookup functions inside replicated DML/DDL along with strict non-default-database `DROP DICTIONARY` replay checks ([`LEVEL_DICTIONARY_READ_ACCESS_CONTROL`]), dictionary lookup errors, refusing replicated `FILE`-source `CREATE [OR REPLACE] DICTIONARY`, atomic table-backed `CREATE [OR REPLACE] DICTIONARY`, `LIFETIME(MIN a MAX b)`, deterministic `RELOAD DICTIONARY` missing-source errors and legacy scope stamping, scoped `SYSTEM RELOAD DICTIONARIES` (skips per-dictionary errors on direct calls and deterministic data, ownership, and cross-tenant denials in replicated apply), default/value coercion, precision-aware `dictGetDateTime`, and suppressing file dictionary auto-refresh during apply ([`LEVEL_DICTIONARY_LOOKUP_ERRORS`]), nested `/* ... */` block-comment depth tracking and unterminated-comment rejection in migration SQL splitting ([`LEVEL_NESTED_MIGRATION_COMMENTS`]), soft-deleting expired spans on `main` via `.tdv` deletion vectors in branch-pinned segments plus reclaiming unpinned zero-live cold-remote segments during `APPLY RETENTION` ([`LEVEL_BRANCH_PINNED_RETENTION_EXPIRY`]), erasing trace-linked Eval LSM records on GDPR user/trace erasure ([`LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`]), skipping the non-replicated process-local HTTP `Idempotency-Key` receipt cache during replicated apply ([`LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS`]), replicated `SHRED ENCRYPTION KEY` with idempotent replay ([`LEVEL_REPLICATED_KMS_SHRED`]), strict unknown-trace/span refusal on score writes under active span RLS ([`LEVEL_STRICT_SCORE_TRACE_RLS`]), custom-table flush/compaction maintenance omitting retired named-key columns ([`LEVEL_RETIRED_KEY_MAINTENANCE`]), case-sensitive `hasToken` evaluation and `hasTokenCaseInsensitive` ([`LEVEL_HASTOKEN_CASE_SENSITIVE`]), value-only offloaded chat-message matching in `SEARCH_TEXT` ([`LEVEL_SEARCH_TEXT_VALUE_SCAN`]), geo-residency enforcement across structured write routes plus policy-drop deactivation ([`LEVEL_GEO_RESIDENCY_ENFORCEMENT`]), ClickHouse HTTP `param_*` TabSeparated unescaping, context-aware `Array(T)` literal rendering, and finite scientific-notation `Decimal` binding ([`LEVEL_CH_HTTP_PARAM_BINDING`]), IEEE-754 `NaN` and exact `Int64`/`Float64` SQL comparison semantics ([`LEVEL_IEEE_NAN_COMPARISONS`]), numeric-only `users`/`conversations` rollup `avg_score`/`score_count` ([`LEVEL_NUMERIC_ONLY_ROLLUP_SCORES`]), exact distinct `trace_count`/`conversation_count`/`session_count` on `users`/`conversations` rollups ([`LEVEL_EXACT_ROLLUP_DISTINCT_COUNTS`]), step-prefix Merkle divergence detection across mid-trajectory prompt rewrites ([`LEVEL_MERKLE_STEP_PREFIX_DIFF`]), returning an error when `RELOAD DICTIONARY` targets a table-backed dictionary whose source table does not exist ([`LEVEL_DICT_MISSING_SOURCE_RELOAD`]), LWW-deduplicated `attribute_catalog` counts with shared-tail mixed-type widening and NULL/NaN filtering ([`LEVEL_ATTRIBUTE_CATALOG_LWW_AND_TAIL`]), write-order `cleared_at_epoch` masking, `__trajectdb_write_epoch` stamping and client-value stripping, built-in extension resolution in compact span joins for `ALTER TABLE spans CLEAR COLUMN` ([`LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`]), exact-integer epoch datetime scaling across pushed-down scans, `CompiledPredOp` string arms, generic declared-temporal comparisons, `CAST(... AS DateTime/DateTime64)`, `toDateTime`/`toDateTime64` Float normalization, four-scale `eval_expr_to_unix_ns` for non-`DateTime64(9)` declared temporal columns, `ASOF JOIN` on declared temporal columns, vectorized attribute predicates, and `IN (subquery)` ([`LEVEL_EPOCH_DATETIME_COMPARE`]), durable LWW span tombstones with updated secondary-index reconciliation during replicated WAL apply ([`LEVEL_DURABLE_LWW_TOMBSTONES`]), reserving the internal `__trajectdb_wan_tenant` span attribute key on replicated HTTP/ClickHouse/custom-row ingest ([`LEVEL_WAN_TENANT_PROVENANCE`]), declared custom-table `DateTime` / `DateTime64` instant comparison and epoch normalization in DML ([`LEVEL_DATETIME64_DML_INSTANT_COMPARE`]), enforcing column-alias and table-qualifier guards (plus `String` column eligibility) on the custom-table single-column columnar fast path ([`LEVEL_STREAMING_EXPORT_BUDGET`]), atomic edge-sync blob/Merkle payload resolution, derived metadata storage, and equal-version empty-payload span repair ([`LEVEL_EDGE_SYNC_BLOB_RESOLUTION`]), equal-`_version` live span replacement for changed payloads with auto-estimated cost provenance ([`LEVEL_EQUAL_VERSION_SPAN_REPLACE`]), retraction on global (no `GROUP BY`) incremental materialized views ([`LEVEL_GLOBAL_MV_RETRACTION`]), the Iceberg REST catalog semantics ([`LEVEL_ICEBERG_CATALOG_V2`]), positional `null` preservation and element validation for robotics sensor frames ([`LEVEL_SENSOR_FRAME_NULL_ALIGNMENT`]), spec `DataEnd` (`0x0F`) and linked-block LZ4 decoding for MCAP uploads ([`LEVEL_MCAP_SPEC_DECODE`]), leader-stamped trace-tenant resolution in geo-residency write gates ([`LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`]), route-level geo-residency checks on `POST /api/v1/memories` ([`LEVEL_MEMORY_HTTP_GEO_GATE`]), wildcard/role/scope filtering on `POST /api/v1/rl/signals` tenant scopes ([`LEVEL_RL_SIGNAL_TENANT_SCOPE_FILTER`]), strict `i64::MAX` span/OTLP timestamp bounds ([`LEVEL_STRICT_SPAN_UINT64_TIMESTAMP`]), lossless `JSONEachRow` `UInt64` parsing ([`LEVEL_STRICT_JSON_EACH_ROW_UINT64`]), strict `DateTime64` tick/nanosecond bounds ([`LEVEL_STRICT_DATETIME64_RANGE`]), PostgreSQL array casts, quantified comparisons, and virtual catalog/scalar compatibility ([`LEVEL_PG_ARRAY_CAST_AND_QUANTIFIED`]), lossless arbitrary trace/span IDs on annotations and `.tivf` builds ([`LEVEL_ARBITRARY_RAW_IDS`]), schema-qualified and PostgreSQL `oid`/`name`/`reg*` and `[]` array `CAST` targets ([`LEVEL_CAST_TARGET_WIDENING`]), extended score source codes `PROGRAMMATIC`, `RLVR` and `API` ([`LEVEL_EXTENDED_SCORE_SOURCES`]), unquoted `UInt64` numeric literals and JSON integers above `i64::MAX` ([`LEVEL_UINT64_LITERALS_AND_JSON`]), projecting `gen_ai.output.messages` arrays and structured message envelopes into `spans.output_text` ([`LEVEL_OTLP_OUTPUT_TEXT_PROJECTION`]), row-level security scoping for non-superuser `can_admin` roles on whole-store routes, trace deletes and `PURGE TRACE` ([`LEVEL_RLS_ADMIN_ROUTE_SCOPING`]), column-qualified branch tenant namespaces for RLS-scoped roles ([`LEVEL_BRANCH_QUALIFIED_TENANT`]), propagating the caller's evaluation context in custom-table global-aggregate `HAVING` and derived projections ([`LEVEL_FAST_AGG_CALLER_CONTEXT`]), refusing `SET ROLE` / `RESET ROLE` (including `PREPARE` wrappers) on ClickHouse/stateless listeners while recording originating SQL dialect flags on `PREPARE` and using them on `EXECUTE` ([`LEVEL_PREPARED_SET_ROLE_AND_DIALECT`]), relational user-table column type coercion, primary-key normalization, and non-finite IEEE float persistence (`NaN`/`Infinity` side-list encoding in `UserTable`, `StoredRow`, custom-table WAL, `.ctseg` segments, and level-2 snapshots) ([`LEVEL_RELATIONAL_TYPE_COERCION`]), refusing `COPY ... FROM '<path>'` inside replicated apply so replicas never read node-local files while direct statements use schema-typed `COPY FROM` parsing for relational and custom tables ([`LEVEL_COPY_SCHEMA_TYPED`]), and temporal normalization in array membership and search functions ([`LEVEL_ARRAY_TEMPORAL_NORMALIZATION`]). |
-//! | 3 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 3 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 3 activates the rules listed below. Below level 3 (levels 1 and 2), Multi-Raft apply keeps the v1.13.2 semantics so mixed-version rolling upgrades stay deterministic across replicas. |
+//! | 3 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 3 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 3 activates the level 3 rules listed in `docs/operations/upgrades.md`. Below level 3 (levels 1 and 2), Multi-Raft apply keeps the v1.13.2 semantics so mixed-version rolling upgrades stay deterministic across replicas. |
 //!
-//! Level 3 rules (one per line, sorted alphabetically by constant name):
-//!
-//! - [`LEVEL_ANALYZE_TABLE_SCOPED_ROLE`]: caller-role scoped `ANALYZE TABLE` parsing, grants, scan execution, `table_stats` policy checks, and policy-bound `LISTEN` refusals.
-//! - [`LEVEL_AUDIO_CEIL_END_MS`]: ceiling audio chunk `end_ms` inference.
-//! - [`LEVEL_AUDIO_PCM_ALIASES`]: PCM16 audio codec alias ingestion.
-//! - [`LEVEL_BACKUP_STAGING_NAME`]: per-backup random staging filenames and 241-byte outside archived-tape name capping.
-//! - [`LEVEL_BOOL_IDENTITY_LITERAL_FOLD`]: preserving boolean evaluation on `true AND <literal>` / `false OR <literal>` folds.
-//! - [`LEVEL_COMPACTION_ID_CAP_512`]: enforcing the 512-byte compaction identifier cap during apply.
-//! - [`LEVEL_CUSTOM_TABLE_COLLISION_GUARD`]: enforcing the `default`-database custom-table `CREATE` collision guard against existing relational tables, regular views, snapshot materialized views, and incremental materialized views.
-//! - [`LEVEL_CUSTOM_UINT_MINMAX_FOLD`]: folding flushed segment zone maps together with memtable rows in the custom-table unsigned (`UInt8`/`UInt16`/`UInt32`/`UInt64`) `MIN`/`MAX` metadata fast path for results up to `i64::MAX`.
-//! - [`LEVEL_DECIMAL_STRING_ROW_FALLBACK`]: row-path fallback for string-encoded `Decimal` column blocks.
-//! - [`LEVEL_DERIVED_JSON_NO_MERGE`]: refusing derived-subquery merges when outer clauses carry unrewritable JSON path or dotted derived references.
-//! - [`LEVEL_DML_SEARCH_PREDICATE_REFUSAL`]: refusing `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY` predicates directly in `DELETE`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE / UPDATE`.
-//! - [`LEVEL_EXPR_TO_SQL_LIKE_REGEX`]: preserving `LIKE`/`ILIKE`/regex operators in `expr_to_sql` for stored view and column definitions.
-//! - [`LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`]: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}`.
-//! - [`LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE`]: trace-linked media byte and ACL erasure on `DELETE USER`.
-//! - [`LEVEL_ICEBERG_GZIP_METADATA`]: unified Iceberg metadata selection and gzip metadata decoding (below level 3, metadata selection and errors are exactly those of `v1.13.2`).
-//! - [`LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS`]: clamping Iceberg `last-updated-ms` and server-generated `snapshot-log` timestamps monotonically from the replicated Raft entry timestamp (`purge_floor_ns`) rather than replica local clocks.
-//! - [`LEVEL_ICEBERG_STAGED_COMMIT`]: Iceberg REST `commit_table_updates` staged-commit skipping, explicit `parent-snapshot-id` mismatch skipping, and `remove-snapshots` `snapshot-log` trimming when a Multi-Raft log entry carries `X-TrajectDB-Iceberg-Commit-Rules: 3` (or higher).
-//! - [`LEVEL_LAKE_READER_V3`]: updated external Parquet and Iceberg lake reader rules (Hive partition percent-decoding, Arrow `Map` decoding, literal `%2F`/`%5C` external locations and artifact URIs, unified `NNNNN-<uuid>.metadata.json` discovery, current schema selection and exact-first column lookup, `UInt64` join/predicate keys, delete-file pruning and per-row equality-delete key budgeting, and strict `AS OF TIMESTAMP` expired/off-branch `NotFound` resolution).
-//! - [`LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT`]: recursive `LowCardinality(Nullable(...))` nullability detection in the custom-table `LEFT JOIN` `COUNT(right.col)` fast path.
-//! - [`LEVEL_MERGE_COMBINATOR_CHECK`]: `*Merge` combinator state-kind validation on stored materialized view and inline `__ch_state__` partial states during replicated SQL DML.
-//! - [`LEVEL_MINMAX_SKIP_NAN`]: skipping `Float64` `NaN` in `MIN`/`MAX`/`argMin`/`argMax` accumulators.
-//! - [`LEVEL_MV_FILTER_OPERAND_CHECKS`]: incremental materialized view `WHERE` and aggregate `-If` filter operand checks during apply.
-//! - [`LEVEL_MV_MAP_CUSTOM_ROW_ACCESS`]: custom-row `Map` column subscript access and case-insensitive custom-row field lookup in incremental materialized views.
-//! - [`LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ`]: treating omitted or `null` `ee_pose` and `control_hz` on robotics `SensorFrame` payloads as absent with 7-element validation and `"optional_pose_hz": true` storage tagging.
-//! - [`LEVEL_OTLP_OPENLLMETRY_CACHE_ALIASES`]: recognizing OpenLLMetry underscore prompt-cache token aliases (`gen_ai.usage.cache_read_input_tokens` and `gen_ai.usage.cache_creation_input_tokens`) in OTLP span decoding and automatic span cost estimation.
-//! - [`LEVEL_POSITION_NEEDLE_DEPTH`]: counting nested `POSITION(<needle> IN <haystack>)` needle expressions toward the parser recursion depth limit (the outermost needle still adds zero depth).
-//! - [`LEVEL_PRE_PROJECTION_LIMIT`]: pre-projection `LIMIT`/`OFFSET` slicing, schema-qualified `db.table.col` prefix resolution, and single-table case-variant pruning/top-k guards.
-//! - [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`]: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
-//! - [`LEVEL_ROLLUP_BUDGET_AND_VALIDATION`]: rollup duplicate/empty `GROUP BY` validation and per-tenant view quotas.
-//! - [`LEVEL_SECOND_NAME_POLICIES`]: matching row-level security policies stored under built-in table second names during reads, recording replicated row-policy read refusals on `datasets`, `generations`, `query_log`, `table_stats`, or materialized views (including for policies on a table's own name; `INSERT`/`UPDATE` row denials stay HTTP 403) as a fixed `InvalidArgument` (HTTP 400) message instead of `PermissionDenied` (HTTP 403), and propagating storage read errors during materialized-view policy resolution.
-//! - [`LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`]: blocking custom-table extra-column predicate pushdown for `SELECT` projection aliases.
-//! - [`LEVEL_SPAN_PATH_TOP_N`]: dotted-path span top-N ordering.
-//! - [`LEVEL_SPAN_POLICY_BEFORE_PREFILTER`]: evaluating span row policies before caller `WHERE` pre-filter conjuncts.
-//! - [`LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`]: treating only written SQL ordinals (`Expr::Ordinal`) as 1-based projection positions in `ORDER BY`/`GROUP BY` and clearing derived-table `ORDER BY` column names when substituted with expressions.
-//! - [`LEVEL_STRICT_ENUM_VALUES`]: leader and coordinator pre-check validation of `Enum8`/`Enum16` values.
-//! - [`LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG`]: rejecting non-UTC timezone arguments on temporal functions and accepting extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`.
-//! - [`LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT`]: 1-based integer `TUPLEELEMENT(Object, Int)` resolution via `_N` struct field names.
-//! - [`LEVEL_UINT64_TRUTHINESS`]: `UInt64` and wide-integer truthiness.
-//! - [`LEVEL_VECTOR_RANK_READS_ROWS`]: skipping local IVF vector indexes during replicated apply for vector-ordered `spans` queries and disabling the `max_query_ms` query time limit for every SQL statement in a replicated entry.
-//! - [`LEVEL_VECTOR_WIDTH_MISMATCH_ERROR`]: vector query width mismatch errors and mixed-width coverage reporting in ranking queries.
-//! - [`LEVEL_VOICE_SESSION_ALL_MATCH_AUTH`]: all-match tenant scope checks on existing voice sessions.
-//! - [`LEVEL_VOICE_TELEMETRY_NULLS`]: nullable/unknown voice telemetry defaults.
-//! - [`LEVEL_WIDE_INT_TOPK`]: wide-integer (`UInt64`/`Int128`/`UInt128`) numeric Top-K ordering in custom-table queries.
-//! - [`LEVEL_WORKER_FULLTEXT_APPLY`]: aligning scoped worker-thread `MATCHES` operand validation and `BM25_SCORE` evaluation with the replicated apply thread.
+//! `docs/operations/upgrades.md` (*Apply level 3 rules*) is the single canonical list of level 3
+//! rules: place any new level 3 constant directly after the constant that precedes it
+//! alphabetically in `docs/operations/upgrades.md`, never at the end of this file, so concurrent
+//! additions meet only when two new rules are neighbours (all level 3 rules ship in one release;
+//! later rules take level 4 and raise [`APPLY_LEVEL_MAX`]).
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -4178,5 +4137,528 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
             assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
         }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum TopLevelToken<'a> {
+        Word(&'a str),
+        Punct(u8),
+        Group,
+    }
+
+    fn tokenize_top_level_rust(source: &str) -> Vec<TopLevelToken<'_>> {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        let mut brace_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut paren_depth = 0usize;
+        let mut tokens = Vec::new();
+
+        while i < len {
+            let b = bytes[i];
+
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            let raw_r_pos = if b == b'r' {
+                Some(i)
+            } else if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(r_pos) = raw_r_pos {
+                let prev_is_ident =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if !prev_is_ident {
+                    let mut j = r_pos + 1;
+                    while j < len && bytes[j] == b'#' {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'"' {
+                        let hashes = j - (r_pos + 1);
+                        i = j + 1;
+                        while i < len {
+                            if bytes[i] == b'"' {
+                                let mut k = i + 1;
+                                let mut matched = 0usize;
+                                while k < len && matched < hashes && bytes[k] == b'#' {
+                                    k += 1;
+                                    matched += 1;
+                                }
+                                if matched == hashes {
+                                    i = k;
+                                    break;
+                                }
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"' {
+                let prev_is_ident =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if !prev_is_ident {
+                    i += 2;
+                    while i < len {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(len);
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if b == b'"' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            if b == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
+                let prev_is_ident =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if !prev_is_ident {
+                    i += 2;
+                    while i < len {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(len);
+                        } else if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if b == b'\'' {
+                if i + 1 < len && bytes[i + 1] == b'\\' {
+                    i += 2;
+                    while i < len {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(len);
+                        } else if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(ch) = source[i + 1..].chars().next() {
+                    let after = i + 1 + ch.len_utf8();
+                    if after < len && bytes[after] == b'\'' {
+                        i = after + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            match b {
+                b'{' => {
+                    if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 {
+                        tokens.push(TopLevelToken::Group);
+                    }
+                    brace_depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'[' => {
+                    if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 {
+                        tokens.push(TopLevelToken::Group);
+                    }
+                    bracket_depth += 1;
+                    i += 1;
+                }
+                b']' => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'(' => {
+                    if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 {
+                        tokens.push(TopLevelToken::Group);
+                    }
+                    paren_depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' => {
+                    let start = i;
+                    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 {
+                        tokens.push(TopLevelToken::Word(&source[start..i]));
+                    }
+                }
+                b if b.is_ascii_whitespace() => {
+                    i += 1;
+                }
+                _ => {
+                    if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 {
+                        tokens.push(TopLevelToken::Punct(b));
+                    }
+                    i += 1;
+                }
+            }
+        }
+
+        tokens
+    }
+
+    fn extract_level_3_constants_from_apply_level_rs(
+        source: &str,
+    ) -> std::result::Result<Vec<String>, String> {
+        let tokens = tokenize_top_level_rust(source);
+        let mut level_3 = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut i = 0;
+
+        while i < tokens.len() {
+            let (
+                Some(TopLevelToken::Word("const")),
+                Some(TopLevelToken::Word(name)),
+                Some(TopLevelToken::Punct(b':')),
+            ) = (tokens.get(i), tokens.get(i + 1), tokens.get(i + 2))
+            else {
+                i += 1;
+                continue;
+            };
+            if !name.starts_with("LEVEL_") {
+                i += 1;
+                continue;
+            }
+
+            let mut j = i + 3;
+            let mut ty = Vec::new();
+            while j < tokens.len()
+                && tokens[j] != TopLevelToken::Punct(b'=')
+                && tokens[j] != TopLevelToken::Punct(b';')
+            {
+                ty.push(&tokens[j]);
+                j += 1;
+            }
+            if tokens.get(j) != Some(&TopLevelToken::Punct(b'=')) {
+                return Err(format!("missing `=` in declaration of `{name}`"));
+            }
+            j += 1;
+            let mut rhs = Vec::new();
+            while j < tokens.len() && tokens[j] != TopLevelToken::Punct(b';') {
+                rhs.push(&tokens[j]);
+                j += 1;
+            }
+            if tokens.get(j) != Some(&TopLevelToken::Punct(b';')) {
+                return Err(format!("missing `;` in declaration of `{name}`"));
+            }
+
+            if ty == [&TopLevelToken::Word("u32")] {
+                let level = match rhs.as_slice() {
+                    [TopLevelToken::Word("APPLY_LEVEL_MIN")] => APPLY_LEVEL_MIN,
+                    [TopLevelToken::Word("APPLY_LEVEL_MAX")] => APPLY_LEVEL_MAX,
+                    [TopLevelToken::Word("APPLY_LEVEL_UNSTAMPED")] => APPLY_LEVEL_UNSTAMPED,
+                    [TopLevelToken::Word(raw)] => {
+                        let digits = raw.strip_suffix("u32").unwrap_or(raw).replace('_', "");
+                        digits.parse::<u32>().map_err(|_| {
+                            format!("unrecognized apply-level value for `{name}`: `{raw}`")
+                        })?
+                    }
+                    other => {
+                        return Err(format!(
+                            "unrecognized apply-level value expression for `{name}`: {other:?}"
+                        ));
+                    }
+                };
+                if !seen.insert(*name) {
+                    return Err(format!("duplicate constant `{name}` in apply_level.rs"));
+                }
+                if level == 3 {
+                    level_3.push((*name).to_string());
+                }
+            }
+            i = j + 1;
+        }
+
+        Ok(level_3)
+    }
+
+    fn extract_level_3_rules_from_upgrades_md(
+        markdown: &str,
+    ) -> std::result::Result<Vec<String>, String> {
+        let lines: Vec<&str> = markdown.lines().collect();
+        let headings: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| {
+                line.trim_start()
+                    .starts_with("**Apply level 3 rules**")
+                    .then_some(idx)
+            })
+            .collect();
+        match headings.as_slice() {
+            [] => {
+                return Err(
+                    "missing `**Apply level 3 rules**` heading in docs/operations/upgrades.md"
+                        .to_string(),
+                );
+            }
+            [_, _, ..] => {
+                return Err(
+                    "multiple `**Apply level 3 rules**` headings in docs/operations/upgrades.md"
+                        .to_string(),
+                );
+            }
+            [_] => {}
+        }
+
+        let mut idx = headings[0] + 1;
+        while idx < lines.len() && lines[idx].trim().is_empty() {
+            idx += 1;
+        }
+
+        let mut rules = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut duplicates = Vec::new();
+        while idx < lines.len() && lines[idx].starts_with("- ") {
+            let line = lines[idx];
+            let rest = line.strip_prefix("- `").ok_or_else(|| {
+                format!(
+                    "upgrades.md line {}: expected `- `LEVEL_...`: ...`, got {line:?}",
+                    idx + 1
+                )
+            })?;
+            let close = rest.find('`').ok_or_else(|| {
+                format!(
+                    "upgrades.md line {}: missing closing backtick in {line:?}",
+                    idx + 1
+                )
+            })?;
+            let name = &rest[..close];
+            let after = &rest[close + 1..];
+            let valid_ident = name.starts_with("LEVEL_")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+            if !valid_ident || !after.starts_with(':') {
+                return Err(format!(
+                    "upgrades.md line {}: expected `- `LEVEL_<NAME>`: ...`, got {line:?}",
+                    idx + 1
+                ));
+            }
+            if !seen.insert(name.to_string()) {
+                duplicates.push(name.to_string());
+            }
+            rules.push(name.to_string());
+            idx += 1;
+        }
+
+        while idx < lines.len() && lines[idx].trim().is_empty() {
+            idx += 1;
+        }
+        if idx < lines.len() && lines[idx].starts_with("- `LEVEL_") {
+            return Err(format!(
+                "upgrades.md line {}: unexpected blank line inside `**Apply level 3 rules**` list before {:?}",
+                idx + 1,
+                lines[idx]
+            ));
+        }
+
+        if !duplicates.is_empty() {
+            return Err(format!(
+                "duplicate entries in `**Apply level 3 rules**` list: {duplicates:?}"
+            ));
+        }
+        for pair in rules.windows(2) {
+            if pair[0] > pair[1] {
+                return Err(format!(
+                    "docs/operations/upgrades.md `**Apply level 3 rules**` list is not sorted \
+                     alphabetically: `{}` appears before `{}`",
+                    pair[0], pair[1]
+                ));
+            }
+        }
+
+        Ok(rules)
+    }
+
+    fn diff_level_3_rule_lists<'a>(
+        rs_constants: &'a [String],
+        doc_constants: &'a [String],
+    ) -> (Vec<&'a str>, Vec<&'a str>) {
+        let rs_set: std::collections::BTreeSet<&str> =
+            rs_constants.iter().map(String::as_str).collect();
+        let doc_set: std::collections::BTreeSet<&str> =
+            doc_constants.iter().map(String::as_str).collect();
+        let missing_from_upgrades = rs_set.difference(&doc_set).copied().collect();
+        let missing_from_apply_level = doc_set.difference(&rs_set).copied().collect();
+        (missing_from_upgrades, missing_from_apply_level)
+    }
+
+    #[test]
+    fn level_3_constants_match_upgrades_doc_list() {
+        let apply_level_src = include_str!("apply_level.rs");
+        let upgrades_md = include_str!("../../docs/operations/upgrades.md");
+
+        let rs_constants = extract_level_3_constants_from_apply_level_rs(apply_level_src)
+            .expect("parse level 3 constants from src/cluster/apply_level.rs");
+        let doc_constants = extract_level_3_rules_from_upgrades_md(upgrades_md)
+            .expect("parse Apply level 3 rules list from docs/operations/upgrades.md");
+
+        assert!(
+            rs_constants.len() >= 40,
+            "expected at least 40 level 3 constants in src/cluster/apply_level.rs, found {}",
+            rs_constants.len()
+        );
+        assert!(
+            doc_constants.len() >= 40,
+            "expected at least 40 level 3 rules in docs/operations/upgrades.md, found {}",
+            doc_constants.len()
+        );
+
+        let (missing_from_upgrades, missing_from_apply_level) =
+            diff_level_3_rule_lists(&rs_constants, &doc_constants);
+
+        assert!(
+            missing_from_upgrades.is_empty() && missing_from_apply_level.is_empty(),
+            "level 3 rules out of sync between src/cluster/apply_level.rs ({} rules) and \
+             docs/operations/upgrades.md ({} rules):\n  missing_from_upgrades: {missing_from_upgrades:?}\n  \
+             missing_from_apply_level: {missing_from_apply_level:?}",
+            rs_constants.len(),
+            doc_constants.len(),
+        );
+        assert_eq!(rs_constants.len(), doc_constants.len());
+    }
+
+    #[test]
+    fn level_3_parity_parsers_handle_edge_cases_and_detect_drift() {
+        let sample_rs = r####"
+            // pub const LEVEL_LINE_COMMENT: u32 = 3;
+            /* pub const LEVEL_BLOCK_COMMENT: u32 = 3; /* nested */ */
+            pub const APPLY_LEVEL_MAX: u32 = 3;
+            pub const LEVEL_TWO: u32 = 2;
+            pub const LEVEL_MIN: u32 = APPLY_LEVEL_MIN;
+            pub const LEVEL_FOUR: u32 = 4;
+            pub const LEVEL_ALPHA: u32 = 3;
+            pub(crate) const LEVEL_BETA: u32 = 3_u32;
+            pub const LEVEL_GAMMA:
+                u32 =
+                3;
+            fn helper(_s: &'static str) {
+                let _a = "pub const LEVEL_IN_STRING: u32 = 3;";
+                let _b = r#"pub const LEVEL_IN_RAW_STRING: u32 = 3;"#;
+                let _c = '{';
+                let _d = '}';
+                let _e = '"';
+            }
+            #[cfg(test)]
+            mod tests {
+                pub const LEVEL_TEST_ONLY: u32 = 3;
+            }
+        "####;
+        let rs_rules = extract_level_3_constants_from_apply_level_rs(sample_rs).unwrap();
+        assert_eq!(rs_rules, vec!["LEVEL_ALPHA", "LEVEL_BETA", "LEVEL_GAMMA"]);
+
+        for bad_expr_rs in [
+            "pub const LEVEL_BAD: u32 = 1 + 2;",
+            "pub const LEVEL_BAD_OP: u32 = !3;",
+            "pub const LEVEL_BAD_GROUP: u32 = (3);",
+        ] {
+            assert!(
+                extract_level_3_constants_from_apply_level_rs(bad_expr_rs)
+                    .unwrap_err()
+                    .contains("unrecognized apply-level value expression")
+            );
+        }
+
+        let sample_md = "\
+Prose mention `LEVEL_PROSE_BEFORE` and `LEVEL_TWO`.
+
+**Apply level 3 rules** (one per line, sorted alphabetically by constant name):
+
+- `LEVEL_ALPHA`: first rule.
+- `LEVEL_BETA`: second rule.
+- `LEVEL_TWO`: wrongly listed level-2 rule.
+
+Prose after mentioning `LEVEL_PROSE_AFTER`.
+";
+        let doc_rules = extract_level_3_rules_from_upgrades_md(sample_md).unwrap();
+        assert_eq!(doc_rules, vec!["LEVEL_ALPHA", "LEVEL_BETA", "LEVEL_TWO"]);
+
+        let (missing_from_upgrades, missing_from_apply_level) =
+            diff_level_3_rule_lists(&rs_rules, &doc_rules);
+        assert_eq!(missing_from_upgrades, vec!["LEVEL_GAMMA"]);
+        assert_eq!(missing_from_apply_level, vec!["LEVEL_TWO"]);
+
+        let dup_md = "**Apply level 3 rules**:\n\n- `LEVEL_A`: one.\n- `LEVEL_A`: two.\n";
+        assert!(
+            extract_level_3_rules_from_upgrades_md(dup_md)
+                .unwrap_err()
+                .contains("duplicate entries")
+        );
+
+        let unsorted_md = "**Apply level 3 rules**:\n\n- `LEVEL_B`: one.\n- `LEVEL_A`: two.\n";
+        assert!(
+            extract_level_3_rules_from_upgrades_md(unsorted_md)
+                .unwrap_err()
+                .contains("not sorted alphabetically")
+        );
+
+        let gap_md = "**Apply level 3 rules**:\n\n- `LEVEL_A`: one.\n\n- `LEVEL_B`: two.\n";
+        assert!(
+            extract_level_3_rules_from_upgrades_md(gap_md)
+                .unwrap_err()
+                .contains("unexpected blank line")
+        );
     }
 }
