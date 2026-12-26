@@ -864,7 +864,15 @@ impl PendingManifest {
         let path = dst.join("BACKUP_MANIFEST.json.tmp");
         let file = OpenOptions::new().create_new(true).write(true).open(&path)?;
         #[cfg(unix)]
-        let _ = try_flock_exclusive(&file);
+        if let Err(e) = try_flock_exclusive(&file) {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(backup_destination_in_use(dst));
+            }
+            if !is_flock_unsupported(&e) {
+                let _ = fs::remove_file(&path);
+                return Err(e.into());
+            }
+        }
         let pending = Self { file, path, published: false };
         // Another backup may have committed after our first emptiness check.
         for entry in fs::read_dir(dst)? {
@@ -1036,6 +1044,15 @@ pub(crate) fn clear_interrupted_backup(dst: &Path) -> Result<()> {
         return Ok(());
     }
 
+    // Do not delete anything if any nested directory holds its own backup manifest or pending
+    // marker; normal backup captures skip such subdirectories.
+    for entry in fs::read_dir(dst)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && subdir_holds_backup_manifest(&entry.path())? {
+            return Ok(());
+        }
+    }
+
     let tmp_name = std::ffi::OsStr::new("BACKUP_MANIFEST.json.tmp");
     for entry in fs::read_dir(dst)? {
         let entry = entry?;
@@ -1052,7 +1069,25 @@ pub(crate) fn clear_interrupted_backup(dst: &Path) -> Result<()> {
     fs::remove_file(&tmp_path)?;
     #[cfg(unix)]
     drop(tmp_lock);
+    eprintln!(
+        "[trajectdb] INFO: cleared interrupted backup files in '{}' before migration retry",
+        dst.display()
+    );
     Ok(())
+}
+
+fn subdir_holds_backup_manifest(dir: &Path) -> Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "BACKUP_MANIFEST.json" || name == "BACKUP_MANIFEST.json.tmp" {
+            return Ok(true);
+        }
+        if entry.file_type()?.is_dir() && subdir_holds_backup_manifest(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn backup_destination_in_use(dst: &Path) -> DbError {
@@ -2984,6 +3019,37 @@ mod tests {
         drop(pending);
         assert!(!reserved.join("BACKUP_MANIFEST.json.tmp").exists());
         assert!(reserved.join("in_flight.bin").is_file());
+
+        // 9. Partial .tmp plus a nested subdirectory holding BACKUP_MANIFEST.json -> nothing deleted.
+        let nested_manifest = root.join("nested_manifest");
+        fs::create_dir_all(nested_manifest.join("sub")).unwrap();
+        fs::write(nested_manifest.join("BACKUP_MANIFEST.json.tmp"), b"").unwrap();
+        fs::write(nested_manifest.join("old.bin"), b"keep-parent").unwrap();
+        fs::write(nested_manifest.join("sub").join("BACKUP_MANIFEST.json"), b"{}").unwrap();
+        fs::write(nested_manifest.join("sub").join("data.bin"), b"keep-sub").unwrap();
+        clear_interrupted_backup(&nested_manifest).unwrap();
+        assert!(nested_manifest.join("BACKUP_MANIFEST.json.tmp").is_file());
+        assert_eq!(fs::read(nested_manifest.join("old.bin")).unwrap(), b"keep-parent");
+        assert!(nested_manifest.join("sub").join("BACKUP_MANIFEST.json").is_file());
+        assert_eq!(
+            fs::read(nested_manifest.join("sub").join("data.bin")).unwrap(),
+            b"keep-sub"
+        );
+
+        // 10. Partial .tmp plus a deeper subdirectory holding BACKUP_MANIFEST.json.tmp -> nothing deleted.
+        let nested_tmp = root.join("nested_tmp");
+        fs::create_dir_all(nested_tmp.join("a").join("b")).unwrap();
+        fs::write(nested_tmp.join("BACKUP_MANIFEST.json.tmp"), b"").unwrap();
+        fs::write(nested_tmp.join("old.bin"), b"keep-parent-2").unwrap();
+        fs::write(
+            nested_tmp.join("a").join("b").join("BACKUP_MANIFEST.json.tmp"),
+            b"",
+        )
+        .unwrap();
+        clear_interrupted_backup(&nested_tmp).unwrap();
+        assert!(nested_tmp.join("BACKUP_MANIFEST.json.tmp").is_file());
+        assert_eq!(fs::read(nested_tmp.join("old.bin")).unwrap(), b"keep-parent-2");
+        assert!(nested_tmp.join("a").join("b").join("BACKUP_MANIFEST.json.tmp").is_file());
 
         #[cfg(unix)]
         {

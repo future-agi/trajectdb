@@ -19080,6 +19080,8 @@ fn handle_admin_record_migration(
             // applied from a replicated log (`TRA-181`). It checks the caller's subquery table
             // grants first, with the role normalized as the statement's execution normalizes it.
             let run = if prep.skip_completed {
+                // Use up the statement number, as an executed statement does.
+                drop(crate::cluster::multi_raft::ScopedRaftApplyStatement::enter());
                 Ok(())
             } else {
                 let _alter_ctx = checkpoint.arm_alter_ctx(
@@ -20739,6 +20741,8 @@ fn handle_admin_rollback_migration(
         // It checks the caller's subquery table grants first, with the role normalized as the
         // statement's execution normalizes it.
         let run = if prep.skip_completed {
+            // Use up the statement number, as an executed statement does.
+            drop(crate::cluster::multi_raft::ScopedRaftApplyStatement::enter());
             Ok(())
         } else {
             let _alter_ctx = checkpoint.arm_alter_ctx(

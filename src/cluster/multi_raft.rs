@@ -65631,6 +65631,222 @@ mod tests {
         }
     }
 
+    /// Resuming after a completed `RESTORE PITR` skips re-running the restore while still
+    /// consuming its statement ordinal, so subsequent ID-less `INSERT INTO spans` and
+    /// `INSERT INTO scores` statements at levels 2 and 3 derive the exact same `trace_id`,
+    /// `span_id`, and `score_id` as an uninterrupted server (record, rollback, and same-group
+    /// retry).
+    #[test]
+    fn migration_checkpoint_restore_pitr_skipped_preserves_later_span_and_score_ids() {
+        let setup_b1 = |db: &TrajectDb| {
+            db.ingest_span(make_checkpoint_pitr_span("pitr_s1")).unwrap();
+            assert_eq!(db.wal_last_lsn(), 1);
+            db.query("BACKUP TO 'b1'").unwrap();
+        };
+        let span_stmts = [
+            "RESTORE PITR 'b1' TO 'r1' LSN 1",
+            "INSERT INTO spans (name) VALUES ('x')",
+        ];
+        let score_stmts = [
+            "RESTORE PITR 'b1' TO 'r1' LSN 1",
+            "INSERT INTO scores (trace_id, name, value) VALUES ('0102030405060708090a0b0c0d0e0f10', 'acc', 0.9)",
+        ];
+        let observe_span_ids = |db: &TrajectDb| {
+            let rows = db
+                .query("SELECT trace_id, span_id FROM spans WHERE name = 'x'")
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 1, "expected inserted span 'x'");
+            (
+                rows[0][0].as_str().unwrap().to_string(),
+                rows[0][1].as_str().unwrap().to_string(),
+            )
+        };
+        let observe_score_id = |db: &TrajectDb| {
+            let rows = db
+                .query("SELECT score_id FROM scores WHERE name = 'acc'")
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 1, "expected inserted score 'acc'");
+            rows[0][0].as_str().unwrap().to_string()
+        };
+
+        for level in [2u32, 3] {
+            let span_rec_body = migration_json_body("012_span_ids", "statements", &span_stmts);
+            let score_rec_body = migration_json_body("012_score_ids", "statements", &score_stmts);
+            let span_rb_body = migration_json_body("012_span_rb", "inverse_sqls", &span_stmts);
+            let score_rb_body = migration_json_body("012_score_rb", "inverse_sqls", &score_stmts);
+
+            // 1. Record: RESTORE PITR + INSERT INTO spans (name) VALUES ('x')
+            let (want_span, got_span, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "pitr_skip_span_ids_rec",
+                level,
+                setup_b1,
+                "/api/v1/admin/migrations/record",
+                &span_rec_body,
+                MigrationTestHookPoint::AfterEffect {
+                    stmt_idx: 0,
+                    action_idx: None,
+                },
+                |_| {},
+                observe_span_ids,
+            );
+            assert_eq!(status, Some(200));
+            assert_eq!(got_span, want_span, "record span trace_id/span_id mismatch level={level}");
+
+            // 2. Record: RESTORE PITR + INSERT INTO scores without score_id
+            let (want_score, got_score, status) =
+                run_migration_checkpoint_stop_case_with_before_reopen(
+                    "pitr_skip_score_id_rec",
+                    level,
+                    setup_b1,
+                    "/api/v1/admin/migrations/record",
+                    &score_rec_body,
+                    MigrationTestHookPoint::AfterEffect {
+                        stmt_idx: 0,
+                        action_idx: None,
+                    },
+                    |_| {},
+                    observe_score_id,
+                );
+            assert_eq!(status, Some(200));
+            assert_eq!(got_score, want_score, "record score_id mismatch level={level}");
+
+            // 3. Rollback (inverse_sqls): RESTORE PITR + INSERT INTO spans
+            let (want_span_rb, got_span_rb, status) =
+                run_migration_checkpoint_stop_case_with_before_reopen(
+                    "pitr_skip_span_ids_rb",
+                    level,
+                    |db| {
+                        setup_b1(db);
+                        checkpoint_record_migration_before_rollback(db, "012_span_rb");
+                    },
+                    "/api/v1/admin/migrations/rollback",
+                    &span_rb_body,
+                    MigrationTestHookPoint::AfterEffect {
+                        stmt_idx: 0,
+                        action_idx: None,
+                    },
+                    |_| {},
+                    observe_span_ids,
+                );
+            assert_eq!(status, Some(200));
+            assert_eq!(
+                got_span_rb, want_span_rb,
+                "rollback span trace_id/span_id mismatch level={level}"
+            );
+
+            // 4. Rollback (inverse_sqls): RESTORE PITR + INSERT INTO scores without score_id
+            let (want_score_rb, got_score_rb, status) =
+                run_migration_checkpoint_stop_case_with_before_reopen(
+                    "pitr_skip_score_id_rb",
+                    level,
+                    |db| {
+                        setup_b1(db);
+                        checkpoint_record_migration_before_rollback(db, "012_score_rb");
+                    },
+                    "/api/v1/admin/migrations/rollback",
+                    &score_rb_body,
+                    MigrationTestHookPoint::AfterEffect {
+                        stmt_idx: 0,
+                        action_idx: None,
+                    },
+                    |_| {},
+                    observe_score_id,
+                );
+            assert_eq!(status, Some(200));
+            assert_eq!(
+                got_score_rb, want_score_rb,
+                "rollback score_id mismatch level={level}"
+            );
+
+            // 5. Second run on the same group (no reopen): both span IDs and score ID match
+            //    the uninterrupted reference server.
+            for (tag, body, is_span) in [
+                ("same_group_span", &span_rec_body, true),
+                ("same_group_score", &score_rec_body, false),
+            ] {
+                let dir = temp_dir(&format!("pitr_skip_{tag}_l{level}"));
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                setup_b1(&db);
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:19953".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("raft"),
+                    db.clone(),
+                );
+                cfg.snapshot_threshold = 0;
+                let g = ShardRaftGroup::open(cfg).unwrap();
+                g.runtime.lock().unwrap().active_apply_level = level;
+                let cmd = det_migration_admin_write(
+                    "/api/v1/admin/migrations/record",
+                    body.as_bytes(),
+                );
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: cmd.to_log_bytes_issued(
+                            level,
+                            None,
+                            LogEnvelopeFlags::default(),
+                        ),
+                    }],
+                    leader_commit: 1,
+                };
+                g.handle_append_entries_deferred(&ae).unwrap();
+                let mut failed_once = false;
+                let first = with_migration_test_hook(
+                    move |pt| {
+                        if !failed_once
+                            && pt
+                                == (MigrationTestHookPoint::AfterEffect {
+                                    stmt_idx: 0,
+                                    action_idx: None,
+                                })
+                        {
+                            failed_once = true;
+                            Err(DbError::Io(std::io::Error::other(
+                                "simulated folder sync failure after PITR rename",
+                            )))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || g.apply_committed(),
+                );
+                assert!(first.is_err());
+                assert_eq!(g.last_applied_index(), 0);
+                g.apply_committed().unwrap();
+                assert_eq!(g.last_applied_index(), 1);
+                if is_span {
+                    assert_eq!(
+                        observe_span_ids(&db),
+                        want_span,
+                        "same-group span trace_id/span_id mismatch level={level}"
+                    );
+                } else {
+                    assert_eq!(
+                        observe_score_id(&db),
+                        want_score,
+                        "same-group score_id mismatch level={level}"
+                    );
+                }
+                drop(g);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     #[test]
     fn replaced_or_truncated_migration_entry_lowers_last_migration_index() {
         let level = 3u32;
