@@ -3049,6 +3049,44 @@ impl Drop for ThreadRoleRestoreGuard {
     }
 }
 
+/// Outcome of [`try_read_bounded`]: acquired guard or timed-out busy wait.
+pub(crate) enum TryReadTimed<'a, T> {
+    Guard(std::sync::RwLockReadGuard<'a, T>),
+    Busy,
+}
+
+/// Try to acquire a shared `RwLock` read guard for at most `timeout`.
+/// A poisoned lock always returns `Err(DbError::LockPoisoned)`, never `Busy`.
+pub(crate) fn try_read_bounded<T>(
+    lock: &RwLock<T>,
+    timeout: std::time::Duration,
+) -> Result<TryReadTimed<'_, T>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match lock.try_read() {
+            Ok(guard) => return Ok(TryReadTimed::Guard(guard)),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Err(DbError::LockPoisoned(e.to_string()));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Ok(TryReadTimed::Busy);
+                }
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(rem.min(std::time::Duration::from_millis(5)));
+            }
+        }
+    }
+}
+
+/// Bounded lookup result from [`TrajectDb::cached_role_and_policies_bounded`].
+pub(crate) enum CachedRoleLookup {
+    Found(Arc<GrantedRole>, Vec<RlsPolicy>),
+    Missing,
+    Busy,
+}
+
 /// Role and tenant metadata shared by the name and key indexes. Cached
 /// lookups take the independent cache read lock.
 #[derive(Debug, Clone)]
@@ -26453,6 +26491,67 @@ impl TrajectDb {
             *guard = fresh;
         }
         Ok(out)
+    }
+
+    /// Bounded variant of [`Self::with_auth_cache`] that waits at most `timeout` for `auth_cache`
+    /// (and, if invalidated, `self.inner`). A poisoned lock returns `Err(DbError::LockPoisoned)`,
+    /// never `Ok(None)`.
+    fn with_auth_cache_bounded<T, F>(&self, timeout: std::time::Duration, f: F) -> Result<Option<T>>
+    where
+        F: Fn(&AuthLookupCache) -> T,
+    {
+        let deadline = std::time::Instant::now() + timeout;
+        let rem = || deadline.saturating_duration_since(std::time::Instant::now());
+        {
+            match try_read_bounded(&self.auth_cache, rem())? {
+                TryReadTimed::Guard(guard) if guard.valid => return Ok(Some(f(&guard))),
+                TryReadTimed::Guard(_) => {}
+                TryReadTimed::Busy => return Ok(None),
+            }
+        }
+        // Follow the writer lock order (`self.inner` -> `self.auth_cache`) with bounded wait.
+        let db = match try_read_bounded(&self.inner, rem())? {
+            TryReadTimed::Guard(db) => db,
+            TryReadTimed::Busy => return Ok(None),
+        };
+        {
+            match try_read_bounded(&self.auth_cache, rem())? {
+                TryReadTimed::Guard(guard) if guard.valid => return Ok(Some(f(&guard))),
+                TryReadTimed::Guard(_) => {}
+                TryReadTimed::Busy => return Ok(None),
+            }
+        }
+        let roles = db.all_roles_effective()?;
+        let policies = db.all_policies_effective()?;
+        let fresh = AuthLookupCache::build(
+            &db.config.api_keys,
+            &roles,
+            &policies,
+            self.oidc.is_configured(),
+            db.config.auth_required,
+        );
+        let out = f(&fresh);
+        if let Ok(mut guard) = self.auth_cache.write() {
+            *guard = fresh;
+        }
+        Ok(Some(out))
+    }
+
+    pub(crate) fn cached_role_and_policies_bounded(
+        &self,
+        role_name: &str,
+        timeout: std::time::Duration,
+    ) -> Result<CachedRoleLookup> {
+        let low = role_name.trim().to_ascii_lowercase();
+        match self.with_auth_cache_bounded(timeout, |c| {
+            c.roles_by_name
+                .get(&low)
+                .map(|r| (Arc::clone(&r.grants), r.rls_policies.clone()))
+        })? {
+            Some(Some((role, policies))) => Ok(CachedRoleLookup::Found(role, policies)),
+            Some(None) => Ok(CachedRoleLookup::Missing),
+            None => Ok(CachedRoleLookup::Busy),
+        }
     }
 
     fn lookup_cached_role_by_name(&self, role_name: &str) -> Result<Option<CachedRoleInfo>> {
@@ -66668,6 +66767,18 @@ impl TrajectDb {
             .read()
             .map(|g| Arc::clone(&*g))
             .map_err(|e| DbError::LockPoisoned(e.to_string()))
+    }
+
+    /// Bounded read of [`Self::external_lake_catalog`]; returns `Ok(None)` when busy after
+    /// `timeout` and `Err(DbError::LockPoisoned)` if the lock is poisoned.
+    pub(crate) fn external_lake_catalog_bounded(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Arc<ExternalTableCatalog>>> {
+        match try_read_bounded(&self.external_lake_catalog, timeout)? {
+            TryReadTimed::Guard(g) => Ok(Some(Arc::clone(&*g))),
+            TryReadTimed::Busy => Ok(None),
+        }
     }
 
     /// Register a tenant-isolated external Parquet or Iceberg v2 table in the persistent KMS-encrypted

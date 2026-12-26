@@ -8136,6 +8136,57 @@ impl ExternalTableCatalog {
             .any(|e| e.name.eq_ignore_ascii_case(name)))
     }
 
+    /// Bounded metadata-only check for whether any tenant has registered an external lake table
+    /// with `name`. Returns `Ok(None)` if busy after `timeout`, or `Err(DbError::LockPoisoned)`.
+    pub(crate) fn has_table_name_ci_bounded(
+        &self,
+        name: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<bool>> {
+        match crate::engine::try_read_bounded(&self.state, timeout)? {
+            crate::engine::TryReadTimed::Guard(guard) => Ok(Some(
+                guard
+                    .entries
+                    .values()
+                    .any(|e| e.name.eq_ignore_ascii_case(name)),
+            )),
+            crate::engine::TryReadTimed::Busy => Ok(None),
+        }
+    }
+
+    /// Bounded tenant-scoped visibility check matching [`Self::resolve_table`].
+    /// Returns `Ok(Some(true))` if visible, `Ok(Some(false))` if not visible/invalid,
+    /// `Ok(None)` if busy after `timeout`, and `Err(DbError::LockPoisoned)` if poisoned.
+    pub(crate) fn resolve_table_ok_bounded(
+        &self,
+        caller_tenant: &str,
+        is_admin: bool,
+        name: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<bool>> {
+        if validate_iceberg_ident(caller_tenant).is_err() || validate_iceberg_ident(name).is_err() {
+            return Ok(Some(false));
+        }
+        let t_low = caller_tenant.to_ascii_lowercase();
+        let n_low = name.to_ascii_lowercase();
+        let guard = match crate::engine::try_read_bounded(&self.state, timeout)? {
+            crate::engine::TryReadTimed::Guard(g) => g,
+            crate::engine::TryReadTimed::Busy => return Ok(None),
+        };
+        if guard.entries.contains_key(&(t_low, n_low.clone())) {
+            return Ok(Some(true));
+        }
+        if !is_admin {
+            return Ok(Some(false));
+        }
+        let other_count = guard
+            .entries
+            .keys()
+            .filter(|(_, tbl)| tbl == &n_low)
+            .count();
+        Ok(Some(other_count == 1))
+    }
+
     pub fn list_tables(
         &self,
         caller_tenant: &str,
