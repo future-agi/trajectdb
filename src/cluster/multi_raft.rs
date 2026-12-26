@@ -71447,6 +71447,783 @@ mod tests {
         (dir, db, follower)
     }
 
+    #[test]
+    fn tape_put_aside_three_servers_kill_delete_reload_and_failed_applied_index() {
+        use crate::cluster::apply_level::APPLY_LEVEL_MAX;
+
+        let open_replica = |root: &Path, node_id: u64| -> (Arc<TrajectDb>, Arc<ShardRaftGroup>) {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(root.join("db"))).unwrap());
+            let mut peers = HashMap::new();
+            for pid in [1u64, 2, 3] {
+                if pid != node_id {
+                    peers.insert(pid, format!("127.0.0.1:{pid}"));
+                }
+            }
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                node_id,
+                format!("127.0.0.1:{node_id}"),
+                peers,
+                root.join("raft"),
+                db.clone(),
+            ))
+            .unwrap();
+            (db, group)
+        };
+
+        let fetch_rows = |db: &TrajectDb| -> Vec<(String, String)> {
+            let qr = db
+                .query("SELECT name, output_text FROM spans ORDER BY name")
+                .unwrap();
+            qr.rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or("").to_owned(),
+                        r[1].as_str().unwrap_or("").to_owned(),
+                    )
+                })
+                .collect()
+        };
+
+        // Case A: Three servers, 2 flushed files each; server 3 killed after removing 1st file.
+        {
+            let root = temp_dir("tape_three_srv_kill");
+            let mut s1 = apply_level_test_span("three_a");
+            s1.output_text = "payload-three-a".into();
+            let mut s2 = apply_level_test_span("three_b");
+            s2.output_text = "payload-three-b".into();
+            let cmd_bytes = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: "ARCHIVE TO TAPE 'three.ttape' OFFLOAD".into(),
+                caller_role: None,
+            }
+            .to_log_bytes(APPLY_LEVEL_MAX);
+
+            let mut dbs = Vec::new();
+            let mut groups = Vec::new();
+            for nid in 1u64..=3 {
+                let (db, group) = open_replica(&root.join(format!("n{nid}")), nid);
+                db.ingest_span(s1.clone()).unwrap();
+                db.query("FLUSH").unwrap();
+                db.ingest_span(s2.clone()).unwrap();
+                db.query("FLUSH").unwrap();
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: cmd_bytes.clone(),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply);
+                dbs.push(db);
+                groups.push(group);
+            }
+
+            // Servers 1 & 2 apply cleanly.
+            groups[0].apply_committed().unwrap();
+            groups[1].apply_committed().unwrap();
+
+            // Server 3 killed after removing 1st of 2 files.
+            let mut removed = 0usize;
+            let err = crate::engine::with_after_tape_offload_remove_hook_for_test(
+                move |_| {
+                    removed += 1;
+                    if removed == 1 {
+                        return Err(DbError::Io(std::io::Error::other(
+                            "simulated kill after first offload remove",
+                        )));
+                    }
+                    Ok(())
+                },
+                || groups[2].apply_committed(),
+            )
+            .expect_err("server 3 simulated kill must fail apply_committed");
+            assert!(matches!(err, DbError::Io(_)));
+            assert_eq!(groups[2].status().unwrap().last_applied, 0);
+            let orig_tape_bytes =
+                fs::read(root.join("n3/db/backups/three.ttape")).unwrap();
+
+            // Restart server 3 and replay.
+            let g3 = groups.pop().unwrap();
+            let db3 = dbs.pop().unwrap();
+            drop(g3);
+            drop(db3);
+            let (db3, g3) = open_replica(&root.join("n3"), 3);
+            let ae_commit = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 1,
+                prev_log_term: 1,
+                entries: Vec::new(),
+                leader_commit: 1,
+            };
+            let (resp, should_apply) = g3.handle_append_entries_deferred(&ae_commit).unwrap();
+            assert!(resp.success && should_apply);
+            g3.apply_committed().unwrap();
+            assert_eq!(g3.status().unwrap().last_applied, 1);
+
+            // Original three.ttape on server 3 was untouched, side .again- file exists, BACKUP TO succeeds.
+            assert_eq!(
+                fs::read(root.join("n3/db/backups/three.ttape")).unwrap(),
+                orig_tape_bytes
+            );
+            assert!(root.join("n3/db/backups/three.again-1-1025.ttape").is_file());
+            db3.query("BACKUP TO 'snap_n3'").unwrap();
+            crate::storage::backup::verify_backup(root.join("n3/db/backups/snap_n3")).unwrap();
+
+            dbs.push(db3);
+            groups.push(g3);
+
+            // Equal counts (0) before restore, and identical rows after RESTORE everywhere.
+            for db in &dbs {
+                assert_eq!(
+                    db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                    Some(0)
+                );
+                db.query("RESTORE FROM TAPE 'three.ttape'").unwrap();
+            }
+            let expected = vec![
+                ("three_a".to_string(), "payload-three-a".to_string()),
+                ("three_b".to_string(), "payload-three-b".to_string()),
+            ];
+            for db in &dbs {
+                assert_eq!(fetch_rows(db), expected);
+            }
+            drop(groups);
+            drop(dbs);
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // Case B & C: Three servers with DELETE FROM spans WHERE trace_id = 'T' and a new load of
+        // T in front; server 2 killed after 1st file removed (reopened & replayed), server 3 hits
+        // a failed applied_index.state save and retries in the SAME process.
+        {
+            let root = temp_dir("tape_three_srv_del_reload");
+            let target_tid = TraceId::new_random();
+            let mut old_t = apply_level_test_span("span_t_old");
+            old_t.trace_id = target_tid;
+            old_t.output_text = "old-t-erased".into();
+            let mut span_u = apply_level_test_span("span_u");
+            span_u.output_text = "payload-u".into();
+            let mut new_t = apply_level_test_span("span_t_new");
+            new_t.trace_id = target_tid;
+            new_t.output_text = "new-t-reloaded".into();
+            let mut span_v = apply_level_test_span("span_v");
+            span_v.output_text = "payload-v".into();
+
+            let delete_sql = format!(
+                "DELETE FROM spans WHERE trace_id = '{}'",
+                target_tid.to_hex()
+            );
+            let entries = vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[old_t.clone(), span_u.clone()])
+                        .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: "FLUSH".into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+                RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, std::slice::from_ref(&span_v))
+                        .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+                RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: "FLUSH".into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+                RaftLogEntry {
+                    index: 5,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: delete_sql,
+                        caller_role: None,
+                    }
+                    .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+                RaftLogEntry {
+                    index: 6,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, std::slice::from_ref(&new_t))
+                        .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+                RaftLogEntry {
+                    index: 7,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: "ARCHIVE TO TAPE 'del_reload.ttape' OFFLOAD".into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+            ];
+
+            let mut dbs = Vec::new();
+            let mut groups = Vec::new();
+            for nid in 1u64..=3 {
+                let (db, group) = open_replica(&root.join(format!("n{nid}")), nid);
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: entries.clone(),
+                    leader_commit: 7,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply);
+                dbs.push(db);
+                groups.push(group);
+            }
+
+            // Server 1 applies all 7 entries uninterrupted.
+            groups[0].apply_committed().unwrap();
+
+            // Server 2: killed after removing 1st of 2+ files in entry 7.
+            let mut removed = 0usize;
+            let err2 = crate::engine::with_after_tape_offload_remove_hook_for_test(
+                move |_| {
+                    removed += 1;
+                    if removed == 1 {
+                        return Err(DbError::Io(std::io::Error::other(
+                            "simulated kill during entry 7 after first remove",
+                        )));
+                    }
+                    Ok(())
+                },
+                || groups[1].apply_committed(),
+            )
+            .expect_err("server 2 must stop after first offload remove");
+            assert!(matches!(err2, DbError::Io(_)));
+            // Pass ended before entry 7, so applied_index.state is already 6!
+            assert_eq!(groups[1].status().unwrap().last_applied, 6);
+
+            // Restart server 2 and replay entry 7.
+            let g2_old = groups.remove(1);
+            let db2_old = dbs.remove(1);
+            drop(g2_old);
+            drop(db2_old);
+            let (db2, g2) = open_replica(&root.join("n2"), 2);
+            let ae_commit7 = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 7,
+                prev_log_term: 1,
+                entries: Vec::new(),
+                leader_commit: 7,
+            };
+            let (resp2, should_apply2) = g2.handle_append_entries_deferred(&ae_commit7).unwrap();
+            assert!(resp2.success && should_apply2);
+            g2.apply_committed().unwrap();
+            assert_eq!(g2.status().unwrap().last_applied, 7);
+            dbs.insert(1, db2);
+            groups.insert(1, g2);
+
+            // Server 3: apply passes up to index 6, then fail applied_index.state save on entry 7
+            // and retry in the SAME process!
+            loop {
+                groups[2].apply_committed_pass().unwrap();
+                if groups[2].status().unwrap().last_applied == 6 {
+                    break;
+                }
+            }
+            let applied_tmp_blocker = groups[2].persist_dir.join("applied_index.tmp");
+            fs::create_dir(&applied_tmp_blocker).unwrap();
+            let err3 = groups[2]
+                .apply_committed()
+                .expect_err("applied_index.state save failure must fail apply_committed");
+            assert!(matches!(err3, DbError::Io(_)));
+            assert_eq!(groups[2].status().unwrap().last_applied, 6);
+            let n3_tape_bytes = fs::read(root.join("n3/db/backups/del_reload.ttape")).unwrap();
+
+            // Clear blocker and retry in the SAME process: nothing selected -> nothing written.
+            fs::remove_dir(&applied_tmp_blocker).unwrap();
+            groups[2].apply_committed().unwrap();
+            assert_eq!(groups[2].status().unwrap().last_applied, 7);
+            assert_eq!(
+                fs::read(root.join("n3/db/backups/del_reload.ttape")).unwrap(),
+                n3_tape_bytes
+            );
+            assert!(
+                !root.join("n3/db/backups/del_reload.again-7-1025.ttape").exists(),
+                "replay with nothing selected must write no side file"
+            );
+
+            // Equal counts (0) before restore, and identical rows after RESTORE everywhere!
+            let expected = vec![
+                ("span_t_new".to_string(), "new-t-reloaded".to_string()),
+                ("span_u".to_string(), "payload-u".to_string()),
+                ("span_v".to_string(), "payload-v".to_string()),
+            ];
+            for db in &dbs {
+                assert_eq!(
+                    db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                    Some(0)
+                );
+                db.query("RESTORE FROM TAPE 'del_reload.ttape'").unwrap();
+                assert_eq!(fetch_rows(db), expected);
+            }
+
+            drop(groups);
+            drop(dbs);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn tape_put_aside_migration_two_archives_one_name_and_two_names() {
+        use crate::cluster::apply_level::APPLY_LEVEL_MAX;
+
+        let admin_rp = || ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "api_key".into(),
+        };
+
+        let make_span = |name: &str, ts: u64| {
+            let mut s = apply_level_test_span(name);
+            s.start_ns = ts;
+            s.end_ns = ts + 10;
+            s.output_text = format!("payload-{name}");
+            s
+        };
+
+        let fetch_names = |db: &TrajectDb| -> Vec<String> {
+            db.query("SELECT name FROM spans ORDER BY name")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let run_migration_case = |label: &str, mig_body: &str, kill_in_second: bool| {
+            let (dir, db, follower) = apply_level_test_follower(label);
+            let s1 = make_span("mig_s1", 1_000);
+            let s2a = make_span("mig_s2a", 2_000);
+            let s2b = make_span("mig_s2b", 2_500);
+            for sp in [&s1, &s2a, &s2b] {
+                db.ingest_span(sp.clone()).unwrap();
+                db.query("FLUSH").unwrap();
+            }
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 1,
+                        method: "POST".into(),
+                        path: "/api/v1/admin/migrations/record".into(),
+                        query: String::new(),
+                        body_b64: crate::codec::base64::base64_encode(mig_body.as_bytes()),
+                        headers: BTreeMap::new(),
+                        auth_token: None,
+                        principal: Some(admin_rp()),
+                    }
+                    .to_log_bytes(APPLY_LEVEL_MAX),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+
+            if kill_in_second {
+                // First archive removes 1 segment (s1); second archive removes s2a then s2b.
+                // Kill right after removing s2a (the 2nd overall remove).
+                let mut removed = 0usize;
+                let err = crate::engine::with_after_tape_offload_remove_hook_for_test(
+                    move |_| {
+                        removed += 1;
+                        if removed == 2 {
+                            return Err(DbError::Io(std::io::Error::other(
+                                "simulated kill in second archive statement",
+                            )));
+                        }
+                        Ok(())
+                    },
+                    || follower.apply_committed(),
+                )
+                .expect_err("simulated kill in second statement must fail apply_committed");
+                assert!(
+                    err.to_string().contains("simulated kill in second archive statement"),
+                    "unexpected error: {err:?}"
+                );
+                assert_eq!(follower.status().unwrap().last_applied, 0);
+
+                // Reopen DB and Raft group and replay.
+                drop(follower);
+                drop(db);
+                let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let follower2 = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:2",
+                    peers,
+                    dir.join("raft"),
+                    db2.clone(),
+                ))
+                .unwrap();
+                let ae_c = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: Vec::new(),
+                    leader_commit: 1,
+                };
+                let (r2, sa2) = follower2.handle_append_entries_deferred(&ae_c).unwrap();
+                assert!(r2.success && sa2);
+                follower2.apply_committed().unwrap();
+                assert_eq!(follower2.status().unwrap().last_applied, 1);
+                drop(follower2);
+                (dir, db2)
+            } else {
+                follower.apply_committed().unwrap();
+                assert_eq!(follower.status().unwrap().last_applied, 1);
+                drop(follower);
+                (dir, db)
+            }
+        };
+
+        // 1. Two archives to ONE name, uninterrupted vs killed in second: match v1.13.2 on reused name.
+        let one_name_body = r#"{"version":"v_tape_one","statements":["ARCHIVE TO TAPE 'mig_one.ttape' BEFORE 1500 OFFLOAD","ARCHIVE TO TAPE 'mig_one.ttape' OFFLOAD"]}"#;
+        for (label, kill) in [
+            ("tape_mig_one_ok", false),
+            ("tape_mig_one_kill", true),
+        ] {
+            let (dir, db) = run_migration_case(label, one_name_body, kill);
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(0)
+            );
+            db.query("RESTORE FROM TAPE 'mig_one.ttape'").unwrap();
+            assert_eq!(
+                fetch_names(&db),
+                vec!["mig_s2a".to_string(), "mig_s2b".to_string()],
+                "{label}: reused tape must match uninterrupted v1.13.2"
+            );
+            // Put-aside tape still has mig_s1!
+            let before_tape = fs::read_dir(dir.join("db/backups"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .find(|n| n.starts_with("mig_one.before-1-") && n.ends_with(".ttape"))
+                .expect("put-aside tape from statement 1 must exist");
+            db.query(&format!("RESTORE FROM TAPE '{before_tape}'")).unwrap();
+            assert_eq!(
+                fetch_names(&db),
+                vec![
+                    "mig_s1".to_string(),
+                    "mig_s2a".to_string(),
+                    "mig_s2b".to_string()
+                ]
+            );
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Two archives to TWO names, uninterrupted vs killed in second.
+        let two_names_body = r#"{"version":"v_tape_two","statements":["ARCHIVE TO TAPE 'mig_first.ttape' BEFORE 1500 OFFLOAD","ARCHIVE TO TAPE 'mig_second.ttape' OFFLOAD"]}"#;
+        for (label, kill) in [
+            ("tape_mig_two_ok", false),
+            ("tape_mig_two_kill", true),
+        ] {
+            let (dir, db) = run_migration_case(label, two_names_body, kill);
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(0)
+            );
+            db.query("RESTORE FROM TAPE 'mig_first.ttape'").unwrap();
+            assert_eq!(fetch_names(&db), vec!["mig_s1".to_string()]);
+            db.query("RESTORE FROM TAPE 'mig_second.ttape'").unwrap();
+            assert_eq!(
+                fetch_names(&db),
+                vec![
+                    "mig_s1".to_string(),
+                    "mig_s2a".to_string(),
+                    "mig_s2b".to_string()
+                ]
+            );
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn tape_put_aside_server_without_records_and_levels_1_to_3_equal_values() {
+        use crate::cluster::apply_level::APPLY_LEVEL_MAX;
+
+        // 1. Server without records (e.g. after full snapshot install) gives the exact same
+        //    answers as a server with prior offloaded records when restoring the reused name.
+        {
+            let (dir_full, db_full, follower_full) =
+                apply_level_test_follower("tape_srv_with_records");
+            let (dir_fresh, db_fresh, follower_fresh) =
+                apply_level_test_follower("tape_srv_without_records");
+
+            let mut sp1 = apply_level_test_span("snap_s1");
+            sp1.output_text = "snap-payload-1".into();
+            let mut sp2 = apply_level_test_span("snap_s2");
+            sp2.output_text = "snap-payload-2".into();
+
+            let e1 = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, std::slice::from_ref(&sp1))
+                    .to_log_bytes(APPLY_LEVEL_MAX),
+            };
+            let e2 = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "ARCHIVE TO TAPE 'shared.ttape' OFFLOAD".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(APPLY_LEVEL_MAX),
+            };
+            let e3 = RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, std::slice::from_ref(&sp2))
+                    .to_log_bytes(APPLY_LEVEL_MAX),
+            };
+            let e4 = RaftLogEntry {
+                index: 4,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "ARCHIVE TO TAPE 'shared.ttape' OFFLOAD".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(APPLY_LEVEL_MAX),
+            };
+
+            // Full server runs all 4 entries (has prior offloaded record for sp1 on shared.ttape).
+            let ae_all = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![e1, e2, e3.clone(), e4.clone()],
+                leader_commit: 4,
+            };
+            let (r_f, sa_f) = follower_full.handle_append_entries_deferred(&ae_all).unwrap();
+            assert!(r_f.success && sa_f);
+            follower_full.apply_committed().unwrap();
+
+            // Fresh server has NO prior records and receives only the later two entries (reindex 1, 2).
+            let mut e3_fresh = e3;
+            e3_fresh.index = 1;
+            let mut e4_fresh = e4;
+            e4_fresh.index = 2;
+            let ae_tail = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![e3_fresh, e4_fresh],
+                leader_commit: 2,
+            };
+            let (r_n, sa_n) = follower_fresh.handle_append_entries_deferred(&ae_tail).unwrap();
+            assert!(r_n.success && sa_n);
+            follower_fresh.apply_committed().unwrap();
+
+            assert_eq!(
+                db_full.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(0)
+            );
+            assert_eq!(
+                db_fresh.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(0)
+            );
+
+            // Restore the reused tape name on both servers: identical count and identical row!
+            db_full.query("RESTORE FROM TAPE 'shared.ttape'").unwrap();
+            db_fresh.query("RESTORE FROM TAPE 'shared.ttape'").unwrap();
+            let q = "SELECT name, output_text FROM spans ORDER BY name";
+            assert_eq!(
+                db_full.query(q).unwrap().rows,
+                db_fresh.query(q).unwrap().rows,
+                "server without records must get the exact same rows as others for the reused name"
+            );
+            assert_eq!(
+                db_fresh.query("SELECT name FROM spans").unwrap().rows[0][0].as_str(),
+                Some("snap_s2")
+            );
+
+            drop(follower_full);
+            drop(follower_fresh);
+            drop(db_full);
+            drop(db_fresh);
+            let _ = fs::remove_dir_all(&dir_full);
+            let _ = fs::remove_dir_all(&dir_fresh);
+        }
+
+        // 2. Levels 1, 2, and 3 produce equal values for the reused tape name (matching v1.13.2)
+        //    and all put the previous offloaded tape aside.
+        for level in [1u32, 2u32, 3u32] {
+            // Case A: offload once, offload again with nothing new -> reused tape has 0 segments,
+            // put-aside tape has the first span.
+            let (dir, db, follower) =
+                apply_level_test_follower(&format!("tape_equal_levels_empty_l{level}"));
+            let s1 = apply_level_test_span(&format!("eq_l{level}_s1"));
+            db.ingest_span(s1.clone()).unwrap();
+            db.query("FLUSH").unwrap();
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "ARCHIVE TO TAPE 'eq1.ttape' OFFLOAD".into(),
+                            caller_role: None,
+                        }
+                        .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "ARCHIVE TO TAPE 'eq1.ttape' OFFLOAD".into(),
+                            caller_role: None,
+                        }
+                        .to_log_bytes(level),
+                    },
+                ],
+                leader_commit: 2,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            follower.apply_committed().unwrap();
+            db.query("RESTORE FROM TAPE 'eq1.ttape'").unwrap();
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(0),
+                "level {level}: reused tape must hold 0 segments"
+            );
+            db.query("RESTORE FROM TAPE 'eq1.before-2-1025.ttape'").unwrap();
+            assert_eq!(
+                db.query("SELECT name FROM spans").unwrap().rows[0][0].as_str(),
+                Some(s1.name.as_str())
+            );
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+
+            // Case B: two spans archived to same name -> reused tape holds only span 2,
+            // put-aside tape holds span 1.
+            let (dir2, db2, follower2) =
+                apply_level_test_follower(&format!("tape_equal_levels_two_l{level}"));
+            let sp1 = apply_level_test_span(&format!("eq2_l{level}_s1"));
+            let sp2 = apply_level_test_span(&format!("eq2_l{level}_s2"));
+            let ae2 = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, std::slice::from_ref(&sp1))
+                            .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "ARCHIVE TO TAPE 'eq2.ttape' OFFLOAD".into(),
+                            caller_role: None,
+                        }
+                        .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, std::slice::from_ref(&sp2))
+                            .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 4,
+                        term: 1,
+                        command: MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "ARCHIVE TO TAPE 'eq2.ttape' OFFLOAD".into(),
+                            caller_role: None,
+                        }
+                        .to_log_bytes(level),
+                    },
+                ],
+                leader_commit: 4,
+            };
+            let (resp2, should_apply2) = follower2.handle_append_entries_deferred(&ae2).unwrap();
+            assert!(resp2.success && should_apply2);
+            follower2.apply_committed().unwrap();
+            db2.query("RESTORE FROM TAPE 'eq2.ttape'").unwrap();
+            assert_eq!(
+                db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(1),
+                "level {level}: reused tape must hold only second span"
+            );
+            assert_eq!(
+                db2.query("SELECT name FROM spans").unwrap().rows[0][0].as_str(),
+                Some(sp2.name.as_str())
+            );
+            db2.query("RESTORE FROM TAPE 'eq2.before-4-1025.ttape'").unwrap();
+            assert_eq!(
+                db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(2)
+            );
+            drop(follower2);
+            drop(db2);
+            let _ = fs::remove_dir_all(&dir2);
+        }
+    }
+
     /// An entry stamped with an apply level above this build's maximum halts apply before it:
     /// neither it nor any later entry is applied, the applied index stays put, and the halt
     /// shows in the shard status and in `/readyz`.

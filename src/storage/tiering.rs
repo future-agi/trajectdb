@@ -487,6 +487,9 @@ pub struct TierManager {
     // Unlike the legacy tier label, this identifies an actual offload and
     // binds it to the exact segment bytes, independently of the pin file.
     pub(crate) tape_hashes: BTreeMap<u64, Hash256>,
+    // Replicated apply position `[shard, index, step, leader_time_ns]` that
+    // wrote the tape for each offloaded segment; ignored by earlier builds.
+    pub(crate) tape_apply_steps: BTreeMap<u64, [u64; 4]>,
 }
 
 impl TierManager {
@@ -497,6 +500,7 @@ impl TierManager {
         let mut policy = RetentionPolicy::default();
         let mut records = BTreeMap::new();
         let mut tape_hashes = BTreeMap::new();
+        let mut tape_apply_steps = BTreeMap::new();
 
         if manifest_path.exists() {
             let txt = fs::read_to_string(&manifest_path).map_err(|e| {
@@ -522,6 +526,18 @@ impl TierManager {
                     {
                         tape_hashes.insert(rec.segment_id, Hash256::from_hex(hash)?);
                     }
+                    if rec.tier == StorageTier::ArchiveTape
+                        && let Some(arr) = item.get("offload_apply").and_then(JsonValue::as_array)
+                        && arr.len() == 4
+                        && let (Some(shard), Some(index), Some(step), Some(leader_time)) = (
+                            arr[0].as_u64(),
+                            arr[1].as_u64(),
+                            arr[2].as_u64(),
+                            arr[3].as_u64(),
+                        )
+                    {
+                        tape_apply_steps.insert(rec.segment_id, [shard, index, step, leader_time]);
+                    }
                     records.insert(rec.segment_id, rec);
                 }
             }
@@ -532,6 +548,7 @@ impl TierManager {
             policy,
             records,
             tape_hashes,
+            tape_apply_steps,
         })
     }
 
@@ -543,10 +560,26 @@ impl TierManager {
             JsonValue::Array(self.records.values().map(|r| {
                 let mut value = r.to_json();
                 if r.tier == StorageTier::ArchiveTape
-                    && let Some(hash) = self.tape_hashes.get(&r.segment_id)
                     && let JsonValue::Object(fields) = &mut value
                 {
-                    fields.insert("offload_hash".into(), JsonValue::String(hash.to_hex()));
+                    if let Some(hash) = self.tape_hashes.get(&r.segment_id) {
+                        fields.insert("offload_hash".into(), JsonValue::String(hash.to_hex()));
+                    }
+                    if let Some(apply) = self.tape_apply_steps.get(&r.segment_id) {
+                        fields.insert(
+                            "offload_apply".into(),
+                            JsonValue::Array(
+                                apply
+                                    .iter()
+                                    .map(|&n| {
+                                        i64::try_from(n)
+                                            .map(JsonValue::Int)
+                                            .unwrap_or_else(|_| JsonValue::String(n.to_string()))
+                                    })
+                                    .collect(),
+                            ),
+                        );
+                    }
                 }
                 value
             }).collect()),
@@ -599,6 +632,7 @@ pub struct TapeArchiveReport {
     pub blake3_verified: usize,
     pub healthy: bool,
     pub entry_names: Vec<String>,
+    pub previous_tape_path: Option<String>,
 }
 
 impl TapeArchiveReport {
@@ -632,8 +666,260 @@ impl TapeArchiveReport {
                     .collect(),
             ),
         );
+        if let Some(ref prev) = self.previous_tape_path {
+            m.insert("previous_tape_path".into(), JsonValue::String(prev.clone()));
+        }
         JsonValue::Object(m)
     }
+}
+
+pub(crate) const MAX_TAPE_FILE_NAME_BYTES: usize = 255;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn split_tape_name(orig_name: &str) -> (&str, Option<&str>) {
+    let p = Path::new(orig_name);
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty());
+    let stem = if ext.is_some() {
+        p.file_stem().and_then(|s| s.to_str()).unwrap_or(orig_name)
+    } else {
+        orig_name.trim_end_matches('.')
+    };
+    (stem, ext)
+}
+
+/// Format a sibling tape file name `<stem><tag>[.<counter>][.<ext>]`, shortening `<stem>` on a
+/// UTF-8 boundary so the total file name never exceeds `max_bytes`. When the original file name
+/// has no extension, no trailing dot is emitted.
+pub(crate) fn format_tape_sibling_name(
+    orig_name: &str,
+    tag: &str,
+    counter: u64,
+    max_bytes: usize,
+) -> String {
+    let (stem, ext) = split_tape_name(orig_name);
+    let counter_part = if counter == 0 {
+        String::new()
+    } else {
+        format!(".{counter}")
+    };
+    let ext_part = match ext {
+        Some(e) => format!(".{e}"),
+        None => String::new(),
+    };
+    let suffix = format!("{tag}{counter_part}{ext_part}");
+    if suffix.len() >= max_bytes {
+        let trimmed = if orig_name.starts_with('.') {
+            suffix.as_str()
+        } else {
+            suffix.trim_start_matches('.')
+        };
+        return truncate_utf8_bytes(trimmed, max_bytes).to_owned();
+    }
+    let max_stem = max_bytes - suffix.len();
+    let short_stem = truncate_utf8_bytes(stem, max_stem);
+    if short_stem.is_empty() && !orig_name.starts_with('.') {
+        return suffix.trim_start_matches('.').to_owned();
+    }
+    format!("{short_stem}{suffix}")
+}
+
+/// Maximum byte length for a tape file name written via `write_tape_archive_with_hashes`
+/// (whose temporary file uses `with_extension("ttape.tmp")`), ensuring both the final name and
+/// its temporary name stay within 255 bytes.
+pub(crate) fn max_tape_name_bytes_for_writer(orig_name: &str) -> usize {
+    let (_, ext) = split_tape_name(orig_name);
+    let extra = match ext {
+        Some(e) => "ttape.tmp".len().saturating_sub(e.len()),
+        None => ".ttape.tmp".len(),
+    };
+    MAX_TAPE_FILE_NAME_BYTES.saturating_sub(extra)
+}
+
+/// Replace only the final path component of `spelled`, keeping the caller's exact relative or
+/// absolute directory prefix.
+pub(crate) fn spelled_sibling(spelled: &str, sibling_file_name: &str) -> String {
+    match spelled.rfind(['/', '\\']) {
+        Some(pos) => format!("{}{}", &spelled[..=pos], sibling_file_name),
+        None => sibling_file_name.to_owned(),
+    }
+}
+
+/// Return `true` when `recorded` names the same file path as `target`, checking exact equality
+/// and canonical path equality (including paths recorded relative to `data_dir`).
+pub(crate) fn tape_paths_match(
+    target: &Path,
+    target_canon: Option<&Path>,
+    recorded: &str,
+    data_dir: &Path,
+) -> bool {
+    let rec_path = Path::new(recorded);
+    if rec_path == target {
+        return true;
+    }
+    if let Some(tc) = target_canon {
+        if let Ok(rc) = fs::canonicalize(rec_path)
+            && tc == rc
+        {
+            return true;
+        }
+        if rec_path.is_relative()
+            && let Ok(rc) = fs::canonicalize(data_dir.join(rec_path))
+            && tc == rc
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` when `recorded` shares `target`'s file name and its own file is absent on disk.
+pub(crate) fn recorded_tape_missing_with_same_name(
+    target: &Path,
+    recorded: &str,
+    data_dir: &Path,
+) -> bool {
+    let rec_path = Path::new(recorded);
+    let (Some(target_name), Some(rec_name)) = (target.file_name(), rec_path.file_name()) else {
+        return false;
+    };
+    if target_name != rec_name {
+        return false;
+    }
+    if rec_path.try_exists().unwrap_or(true) {
+        return false;
+    }
+    if rec_path.is_relative() && data_dir.join(rec_path).try_exists().unwrap_or(true) {
+        return false;
+    }
+    true
+}
+
+/// Reserve the first unused file name in `dir` atomically via `File::create_new`.
+pub(crate) fn reserve_unique_tape_path(
+    dir: &Path,
+    mut name_for: impl FnMut(u64) -> String,
+) -> Result<(PathBuf, String)> {
+    fs::create_dir_all(dir)?;
+    for counter in 0u64.. {
+        let name = name_for(counter);
+        let candidate = dir.join(&name);
+        match File::create_new(&candidate) {
+            Ok(file) => {
+                drop(file);
+                return Ok((candidate, name));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(DbError::Storage("exhausted tape file name counters".into()))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_TAPE_HARD_LINK_ERROR: std::cell::Cell<Option<std::io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_forced_tape_hard_link_error_for_test<R>(
+    kind: std::io::ErrorKind,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<std::io::ErrorKind>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_TAPE_HARD_LINK_ERROR.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = FORCE_TAPE_HARD_LINK_ERROR.with(|slot| slot.replace(Some(kind)));
+    let _restore = Restore(prev);
+    f()
+}
+
+fn try_hard_link_tape(source: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(kind) = FORCE_TAPE_HARD_LINK_ERROR.with(|slot| slot.get()) {
+        return Err(std::io::Error::new(kind, "injected tape hard_link failure"));
+    }
+    fs::hard_link(source, dest)
+}
+
+/// Put an existing tape file aside in the same folder under `<stem><tag>[.<n>][.<ext>]` via
+/// hard link (or an exclusive synced copy when hard links are unavailable), reusing an existing
+/// candidate when `same_file` proves it is already the same file, then sync the folder.
+pub(crate) fn put_aside_tape_file(
+    source: &Path,
+    orig_len: u64,
+    tag: &str,
+) -> Result<(PathBuf, String)> {
+    let orig_fname = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| DbError::InvalidArgument("tape path has no valid file name".into()))?;
+    let parent = source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    for counter in 0u64.. {
+        let candidate_name =
+            format_tape_sibling_name(orig_fname, tag, counter, MAX_TAPE_FILE_NAME_BYTES);
+        let candidate_path = parent.join(&candidate_name);
+        let chosen = match try_hard_link_tape(source, &candidate_path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                crate::storage::backup::same_file(source, &candidate_path).unwrap_or(false)
+            }
+            Err(_) => {
+                if crate::storage::backup::same_file(source, &candidate_path).unwrap_or(false) {
+                    true
+                } else {
+                    match crate::storage::backup::copy_pin_exclusive(
+                        source,
+                        &candidate_path,
+                        orig_len,
+                        false,
+                    ) {
+                        Ok(()) => {
+                            std::fs::OpenOptions::new()
+                                .write(true)
+                                .open(&candidate_path)?
+                                .sync_data()?;
+                            true
+                        }
+                        Err(DbError::Io(ioe))
+                            if ioe.kind() == std::io::ErrorKind::AlreadyExists =>
+                        {
+                            crate::storage::backup::same_file(source, &candidate_path)
+                                .unwrap_or(false)
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        };
+        if chosen {
+            crate::storage::kernel_io::sync_dir(parent)?;
+            return Ok((candidate_path, candidate_name));
+        }
+    }
+    Err(DbError::Storage(
+        "exhausted put-aside tape file name counters".into(),
+    ))
 }
 
 /// Write a WORM sequential `.ttape` cold-archive container from `(relative_path, raw_bytes)` entries.
@@ -711,6 +997,7 @@ pub(crate) fn write_tape_archive_with_hashes(
         blake3_verified: entries.len(),
         healthy: true,
         entry_names: names,
+        previous_tape_path: None,
     };
     Ok((report, hashes))
 }
@@ -809,6 +1096,7 @@ pub fn read_and_verify_tape_archive(
         blake3_verified: out.len(),
         healthy: true,
         entry_names: names,
+        previous_tape_path: None,
     };
     Ok((report, out))
 }
@@ -1120,6 +1408,159 @@ mod tests {
         bytes[mid] ^= 0x01;
         fs::write(&tape, bytes).unwrap();
         assert!(read_and_verify_tape_archive(&tape).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tier_manager_round_trips_tape_apply_steps_and_clears_non_tape() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tier_apply_steps_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut tm = TierManager::open(&dir).unwrap();
+        let rec = SegmentTierRecord {
+            segment_id: 7,
+            file_name: "seg_00000007.tseg".into(),
+            tier: StorageTier::ArchiveTape,
+            min_start_ns: 100,
+            max_start_ns: 200,
+            size_bytes: 512,
+            row_count: 3,
+            cold_key: None,
+            tape_path: Some(dir.join("a.ttape").to_string_lossy().into_owned()),
+            updated_ns: 300,
+        };
+        tm.records.insert(7, rec);
+        tm.tape_hashes.insert(7, Hash256([0xAB; 32]));
+        tm.tape_apply_steps
+            .insert(7, [2, 42, 1025, 1_750_000_000_000_000_000]);
+        tm.save().unwrap();
+
+        let raw_json = fs::read_to_string(dir.join("TIER_MANIFEST.json")).unwrap();
+        assert!(raw_json.contains("\"offload_apply\""));
+
+        let reopened = TierManager::open(&dir).unwrap();
+        assert_eq!(
+            reopened.tape_apply_steps.get(&7),
+            Some(&[2, 42, 1025, 1_750_000_000_000_000_000])
+        );
+        assert_eq!(reopened.tape_hashes.get(&7), Some(&Hash256([0xAB; 32])));
+
+        // Changing tier back to Hot omits offload_apply on next save.
+        let mut tm2 = reopened;
+        tm2.records.get_mut(&7).unwrap().tier = StorageTier::Hot;
+        tm2.save().unwrap();
+        let reopened2 = TierManager::open(&dir).unwrap();
+        assert!(!reopened2.tape_apply_steps.contains_key(&7));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_tape_sibling_name_caps_255_bytes_handles_utf8_and_no_ext() {
+        // 249-byte .ttape name -> shortened stem stays <= 255 bytes with extension intact.
+        let long_ttape = format!("{}.ttape", "x".repeat(243));
+        assert_eq!(long_ttape.len(), 249);
+        let n0 = format_tape_sibling_name(
+            &long_ttape,
+            ".before-1750000000000000000",
+            0,
+            MAX_TAPE_FILE_NAME_BYTES,
+        );
+        assert!(n0.len() <= 255, "len={}", n0.len());
+        assert!(n0.ends_with(".before-1750000000000000000.ttape"));
+
+        let n1 = format_tape_sibling_name(
+            &long_ttape,
+            ".before-1750000000000000000",
+            1,
+            MAX_TAPE_FILE_NAME_BYTES,
+        );
+        assert!(n1.len() <= 255, "len={}", n1.len());
+        assert!(n1.ends_with(".before-1750000000000000000.1.ttape"));
+
+        // Writer-bounded .again- name leaves room for .ttape.tmp within 255 bytes.
+        let max_writer = max_tape_name_bytes_for_writer(&long_ttape);
+        let again = format_tape_sibling_name(&long_ttape, ".again-99-1025", 0, max_writer);
+        assert!(again.len() <= 255);
+        let tmp_name = Path::new(&again)
+            .with_extension("ttape.tmp")
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(tmp_name.len() <= 255, "tmp len={}", tmp_name.len());
+
+        // No extension -> no trailing dot.
+        let no_ext = format_tape_sibling_name("archive", ".before-5-1025", 0, 255);
+        assert_eq!(no_ext, "archive.before-5-1025");
+        assert!(!no_ext.ends_with('.'));
+        let no_ext_1 = format_tape_sibling_name("archive", ".before-5-1025", 1, 255);
+        assert_eq!(no_ext_1, "archive.before-5-1025.1");
+
+        // Multi-byte UTF-8 stem truncation never splits a code point.
+        let utf8_name = format!("{}.ttape", "\u{00e9}".repeat(125));
+        let utf8_out = format_tape_sibling_name(&utf8_name, ".before-10-1025", 0, 255);
+        assert!(utf8_out.len() <= 255);
+        assert!(utf8_out.ends_with(".before-10-1025.ttape"));
+
+        // Spelled sibling preserves relative prefix and never turns relative into absolute.
+        assert_eq!(spelled_sibling("a.ttape", "a.before-1.ttape"), "a.before-1.ttape");
+        assert_eq!(
+            spelled_sibling("nov/spans.ttape", "spans.before-1.ttape"),
+            "nov/spans.before-1.ttape"
+        );
+        assert_eq!(
+            spelled_sibling("sub/./alt.ttape", "alt.before-1.ttape"),
+            "sub/./alt.before-1.ttape"
+        );
+    }
+
+    #[test]
+    fn put_aside_tape_file_reuses_same_file_advances_on_collision_and_copies_on_link_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_put_aside_unit_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.ttape");
+        let payload = b"opaque-tape-bytes-12345";
+        fs::write(&src, payload).unwrap();
+
+        // 1. First hard link creates a.before-3-1025.ttape.
+        let (p1, n1) = put_aside_tape_file(&src, payload.len() as u64, ".before-3-1025").unwrap();
+        assert_eq!(n1, "a.before-3-1025.ttape");
+        assert!(crate::storage::backup::same_file(&src, &p1).unwrap());
+
+        // 2. Calling again with the same source + tag sees same_file and reuses it without .1.
+        let (p2, n2) = put_aside_tape_file(&src, payload.len() as u64, ".before-3-1025").unwrap();
+        assert_eq!(p2, p1);
+        assert_eq!(n2, n1);
+        assert!(!dir.join("a.before-3-1025.1.ttape").exists());
+
+        // 3. Replacing src with a new file (different inode) causes next free number .1.
+        let src_tmp = dir.join("a.new.tmp");
+        let payload2 = b"different-tape-bytes-67890";
+        fs::write(&src_tmp, payload2).unwrap();
+        fs::rename(&src_tmp, &src).unwrap();
+        let (p3, n3) = put_aside_tape_file(&src, payload2.len() as u64, ".before-3-1025").unwrap();
+        assert_eq!(n3, "a.before-3-1025.1.ttape");
+        assert_eq!(fs::read(&p3).unwrap(), payload2);
+        assert_eq!(fs::read(&p1).unwrap(), payload);
+
+        // 4. When hard_link fails (e.g. Unsupported), copy_pin_exclusive copies cleanly.
+        let (p4, n4) = with_forced_tape_hard_link_error_for_test(
+            std::io::ErrorKind::Unsupported,
+            || put_aside_tape_file(&src, payload2.len() as u64, ".before-4-1025"),
+        )
+        .unwrap();
+        assert_eq!(n4, "a.before-4-1025.ttape");
+        assert_eq!(fs::read(&p4).unwrap(), payload2);
+        assert!(!crate::storage::backup::same_file(&src, &p4).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
     }

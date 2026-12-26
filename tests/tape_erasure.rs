@@ -1261,3 +1261,437 @@ fn unbound_inventory_from_earlier_builds_still_pins_offloaded_payloads() -> Resu
     }
     Ok(())
 }
+
+
+#[test]
+fn archive_to_tape_reuse_puts_old_tape_aside_and_handles_edge_names() -> Result<()> {
+    let f = Fixture::new()?;
+    let backups_dir = f.root.join("data/backups");
+    fs::create_dir_all(&backups_dir)?;
+
+    let open_default_backups = || -> Result<TrajectDb> {
+        let mut cfg = DbConfig::new(f.root.join("data"));
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg)
+    };
+
+    // 1. Basic reuse: OFFLOAD span1, ingest span2, OFFLOAD to same name.
+    {
+        let db = open_default_backups()?;
+        let mut s1 = f.spans[1].clone();
+        s1.output_text = "first offloaded span".into();
+        let mut s2 = f.spans[3].clone();
+        s2.output_text = "second offloaded span".into();
+        db.ingest_span(s1.clone())?;
+        db.query("FLUSH")?;
+        let first_res = db.query("ARCHIVE TO TAPE 'reuse.ttape' OFFLOAD")?;
+        assert!(
+            first_res
+                .columns
+                .iter()
+                .position(|c| c == "previous_tape_path")
+                .and_then(|i| first_res.rows[0].get(i))
+                .and_then(|v| v.as_str())
+                .is_none(),
+            "first archive must not report a put-aside file"
+        );
+
+        db.ingest_span(s2.clone())?;
+        db.query("FLUSH")?;
+        let second_res = db.query("ARCHIVE TO TAPE 'reuse.ttape' OFFLOAD")?;
+        let prev_col = second_res
+            .columns
+            .iter()
+            .position(|c| c == "previous_tape_path")
+            .expect("ARCHIVE TO TAPE answer must include previous_tape_path column");
+        let prev_name = second_res.rows[0][prev_col]
+            .as_str()
+            .expect("reused offloaded tape must return put-aside name in answer")
+            .to_string();
+        assert!(
+            !Path::new(&prev_name).is_absolute(),
+            "put-aside name must be spelled as the statement spelled it, not absolute: {prev_name}"
+        );
+        assert!(
+            prev_name.starts_with("reuse.before-") && prev_name.ends_with(".ttape"),
+            "unexpected put-aside name: {prev_name}"
+        );
+        assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(0));
+
+        // Reused name gives only s2 (exact v1.13.2 content).
+        db.query("RESTORE FROM TAPE 'reuse.ttape'")?;
+        assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(1));
+        assert_eq!(
+            db.get_trace_spans_hydrated(&s2.trace_id)?[0].output_text,
+            s2.output_text
+        );
+        assert!(db.get_trace_spans_hydrated(&s1.trace_id)?.is_empty());
+
+        // Name from the answer gives the old span s1.
+        db.query(&format!("RESTORE FROM TAPE '{prev_name}'"))?;
+        assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(2));
+        assert_eq!(
+            db.get_trace_spans_hydrated(&s1.trace_id)?[0].output_text,
+            s1.output_text
+        );
+    }
+
+    // 2. Damaged old tape: never read, put aside untouched byte-for-byte, new tape is healthy.
+    {
+        let f2 = Fixture::new()?;
+        let db = f2.open()?;
+        let tape = f2.root.join("damaged_old.ttape");
+        let mut s1 = f2.spans[1].clone();
+        s1.output_text = "damaged old first".into();
+        let mut s2 = f2.spans[3].clone();
+        s2.output_text = "damaged old second".into();
+        db.ingest_span(s1)?;
+        db.archive_to_tape(&tape, None, true)?;
+        let mut corrupt = fs::read(&tape)?;
+        corrupt[0] ^= 0xff;
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 0x55;
+        fs::write(&tape, &corrupt)?;
+
+        db.ingest_span(s2.clone())?;
+        let res = db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", tape.display()))?;
+        let prev_col = res
+            .columns
+            .iter()
+            .position(|c| c == "previous_tape_path")
+            .expect("previous_tape_path column");
+        let prev_path = res.rows[0][prev_col]
+            .as_str()
+            .expect("damaged old tape must be put aside");
+        assert_eq!(fs::read(prev_path)?, corrupt);
+        read_and_verify_tape_archive(&tape)?;
+        db.restore_from_tape(&tape)?;
+        assert_eq!(
+            db.get_trace_spans_hydrated(&s2.trace_id)?[0].output_text,
+            s2.output_text
+        );
+    }
+
+    // 3. 249-byte tape name: put-aside stem shortened so filename stays <= 255 bytes.
+    {
+        let f3 = Fixture::new()?;
+        let db = f3.open()?;
+        let long_name = format!("{}.ttape", "a".repeat(243));
+        assert_eq!(long_name.len(), 249);
+        let tape = f3.root.join(&long_name);
+        let mut s1 = f3.spans[1].clone();
+        s1.output_text = "long name first".into();
+        let mut s2 = f3.spans[3].clone();
+        s2.output_text = "long name second".into();
+        db.ingest_span(s1.clone())?;
+        db.archive_to_tape(&tape, None, true)?;
+        db.ingest_span(s2.clone())?;
+        let res = db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", tape.display()))?;
+        let prev_col = res
+            .columns
+            .iter()
+            .position(|c| c == "previous_tape_path")
+            .expect("previous_tape_path column");
+        let prev_path = PathBuf::from(
+            res.rows[0][prev_col]
+                .as_str()
+                .expect("249-byte tape must be put aside"),
+        );
+        let prev_fname = prev_path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            prev_fname.len() <= 255,
+            "put-aside filename exceeded 255 bytes: {}",
+            prev_fname.len()
+        );
+        assert!(prev_fname.ends_with(".ttape"));
+        db.restore_from_tape(&tape)?;
+        db.restore_from_tape(&prev_path)?;
+        assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(2));
+    }
+
+    // 4. No extension: no trailing dot on put-aside filename.
+    {
+        let f4 = Fixture::new()?;
+        let db = f4.open()?;
+        let tape = f4.root.join("archive_no_ext");
+        let mut s1 = f4.spans[1].clone();
+        s1.output_text = "no ext first".into();
+        let mut s2 = f4.spans[3].clone();
+        s2.output_text = "no ext second".into();
+        db.ingest_span(s1.clone())?;
+        db.archive_to_tape(&tape, None, true)?;
+        db.ingest_span(s2.clone())?;
+        let res = db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", tape.display()))?;
+        let prev_col = res
+            .columns
+            .iter()
+            .position(|c| c == "previous_tape_path")
+            .expect("previous_tape_path column");
+        let prev_str = res.rows[0][prev_col]
+            .as_str()
+            .expect("no-extension tape must be put aside");
+        assert!(
+            !prev_str.ends_with('.'),
+            "put-aside name without extension must have no trailing dot: {prev_str}"
+        );
+        db.restore_from_tape(&tape)?;
+        db.restore_from_tape(prev_str)?;
+        assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(2));
+    }
+
+    // 5. Another spelling (sub/alt.ttape vs sub/./alt.ttape): matches via canonical path and preserves spelling.
+    {
+        let f5 = Fixture::new()?;
+        let backups = f5.root.join("data/backups/sub");
+        fs::create_dir_all(&backups)?;
+        let mut cfg = DbConfig::new(f5.root.join("data"));
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg)?;
+        let mut s1 = f5.spans[1].clone();
+        s1.output_text = "alt spell first".into();
+        let mut s2 = f5.spans[3].clone();
+        s2.output_text = "alt spell second".into();
+        db.ingest_span(s1.clone())?;
+        db.query("ARCHIVE TO TAPE 'sub/alt.ttape' OFFLOAD")?;
+        db.ingest_span(s2.clone())?;
+        let res = db.query("ARCHIVE TO TAPE 'sub/./alt.ttape' OFFLOAD")?;
+        let prev_col = res
+            .columns
+            .iter()
+            .position(|c| c == "previous_tape_path")
+            .expect("previous_tape_path column");
+        let prev_spelled = res.rows[0][prev_col]
+            .as_str()
+            .expect("alternate spelling must match and put old tape aside");
+        assert!(
+            prev_spelled.starts_with("sub/./alt.before-") && !Path::new(prev_spelled).is_absolute(),
+            "unexpected alternate-spelling put-aside path: {prev_spelled}"
+        );
+        db.query("RESTORE FROM TAPE 'sub/alt.ttape'")?;
+        db.query(&format!("RESTORE FROM TAPE '{prev_spelled}'"))?;
+        assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(2));
+    }
+
+    // 6. Nothing offloaded: damaged tape or plain text file is replaced cleanly without put-aside.
+    {
+        let f6 = Fixture::new()?;
+        let db = f6.open()?;
+        let mut s1 = f6.spans[1].clone();
+        s1.output_text = "nothing offloaded span".into();
+        db.ingest_span(s1.clone())?;
+        let plain = f6.root.join("plain.ttape");
+        fs::write(&plain, b"not a tape archive")?;
+        let res = db.query(&format!("ARCHIVE TO TAPE '{}'", plain.display()))?;
+        let prev_col = res
+            .columns
+            .iter()
+            .position(|c| c == "previous_tape_path")
+            .expect("previous_tape_path column");
+        assert!(res.rows[0][prev_col].as_str().is_none());
+        read_and_verify_tape_archive(&plain)?;
+
+        let mut corrupt = fs::read(&plain)?;
+        corrupt[0] ^= 0x01;
+        fs::write(&plain, &corrupt)?;
+        let res2 = db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", plain.display()))?;
+        assert!(res2.rows[0][prev_col].as_str().is_none());
+        read_and_verify_tape_archive(&plain)?;
+        db.restore_from_tape(&plain)?;
+        assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(1));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn archive_to_tape_two_folders_offline_nov_reused_dec_backup_and_rearchive_nov() -> Result<()> {
+    let f = Fixture::new()?;
+    let data_dir = f.root.join("data");
+    let backups_dir = data_dir.join("backups");
+    fs::create_dir_all(backups_dir.join("nov"))?;
+    fs::create_dir_all(backups_dir.join("dec"))?;
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg)?;
+
+    let make_span = |idx: usize, label: &str| {
+        let mut s = f.spans[idx % f.spans.len()].clone();
+        s.trace_id = TraceId::new_random();
+        s.span_id = SpanId::new_random();
+        s.name = label.to_string();
+        s.output_text = format!("payload-{label}");
+        s
+    };
+
+    let s_nov1 = make_span(0, "nov1");
+    let s_dec1 = make_span(1, "dec1");
+    let s_dec2 = make_span(2, "dec2");
+    let s_nov2 = make_span(3, "nov2");
+
+    // 1. Archive & offload to nov/spans.ttape, then take nov/spans.ttape offline.
+    db.ingest_span(s_nov1.clone())?;
+    db.query("ARCHIVE TO TAPE 'nov/spans.ttape' OFFLOAD")?;
+    let nov_tape = backups_dir.join("nov/spans.ttape");
+    let offline_nov = f.root.join("offline_nov_spans.ttape");
+    fs::rename(&nov_tape, &offline_nov)?;
+    assert!(!nov_tape.exists());
+
+    // 2. Archive & offload to dec/spans.ttape twice.
+    db.ingest_span(s_dec1.clone())?;
+    db.query("ARCHIVE TO TAPE 'dec/spans.ttape' OFFLOAD")?;
+    db.ingest_span(s_dec2.clone())?;
+    let dec2_res = db.query("ARCHIVE TO TAPE 'dec/spans.ttape' OFFLOAD")?;
+    let prev_col = dec2_res
+        .columns
+        .iter()
+        .position(|c| c == "previous_tape_path")
+        .expect("previous_tape_path column");
+    let dec_prev = dec2_res.rows[0][prev_col]
+        .as_str()
+        .expect("dec/spans.ttape reuse must put aside dec/spans.ttape")
+        .to_string();
+    assert!(dec_prev.starts_with("dec/spans.before-"), "{dec_prev}");
+
+    // 3. Bring nov/spans.ttape back and run BACKUP TO: must hold all three tapes.
+    fs::rename(&offline_nov, &nov_tape)?;
+    db.query("BACKUP TO 'snap_all_three'")?;
+    let snap_dir = backups_dir.join("snap_all_three");
+    trajectdb::storage::backup::verify_backup(&snap_dir)?;
+    assert!(snap_dir.join("backups/nov/spans.ttape").is_file());
+    assert!(snap_dir.join("backups/dec/spans.ttape").is_file());
+    assert!(snap_dir.join("backups").join(&dec_prev).is_file());
+
+    // 4. New archive to nov/spans.ttape must still put nov/spans.ttape aside!
+    db.ingest_span(s_nov2.clone())?;
+    let nov2_res = db.query("ARCHIVE TO TAPE 'nov/spans.ttape' OFFLOAD")?;
+    let nov_prev = nov2_res.rows[0][prev_col]
+        .as_str()
+        .expect("re-archiving to nov/spans.ttape must put original nov/spans.ttape aside")
+        .to_string();
+    assert!(nov_prev.starts_with("nov/spans.before-"), "{nov_prev}");
+
+    // Restoring all four tapes recovers all four distinct spans.
+    for p in [&nov_prev, "nov/spans.ttape", &dec_prev, "dec/spans.ttape"] {
+        db.query(&format!("RESTORE FROM TAPE '{p}'"))?;
+    }
+    assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(4));
+    for s in [&s_nov1, &s_dec1, &s_dec2, &s_nov2] {
+        assert_eq!(db.get_trace_spans_hydrated(&s.trace_id)?[0].output_text, s.output_text);
+    }
+    Ok(())
+}
+
+#[test]
+fn apply_retention_same_timestamp_and_concurrent_keeps_both_tapes() -> Result<()> {
+    use std::sync::Barrier;
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    let policy = RetentionPolicy {
+        policy_id: "tape_only".into(),
+        warm_after_secs: Some(1),
+        cold_after_secs: Some(1),
+        tape_after_secs: Some(2),
+        expire_after_secs: Some(100_000),
+        keep_eval_scores_forever: true,
+        created_ns: 0,
+        rules: Vec::new(),
+    };
+    let old_ts = 1_700_000_000_000_000_000u64;
+    let ret_now = old_ts + 10_000_000_000;
+
+    // 1. Sequential APPLY RETENTION twice with the same timestamp and another old span in between.
+    {
+        let f = Fixture::new()?;
+        let db = f.open()?;
+        db.set_retention_policy(policy.clone())?;
+        let tape_dir = f.root.join("ret_tapes");
+        fs::create_dir_all(&tape_dir)?;
+
+        let mut s1 = f.spans[1].clone();
+        s1.start_ns = old_ts;
+        s1.end_ns = old_ts + 10;
+        s1.output_text = "ret old one".into();
+        db.ingest_span(s1.clone())?;
+        db.flush()?;
+        db.apply_retention(None, Some(&tape_dir), Some(ret_now))?;
+
+        let mut s2 = f.spans[3].clone();
+        s2.start_ns = old_ts + 1;
+        s2.end_ns = old_ts + 11;
+        s2.output_text = "ret old two".into();
+        db.ingest_span(s2.clone())?;
+        db.flush()?;
+        db.apply_retention(None, Some(&tape_dir), Some(ret_now))?;
+
+        let t0 = tape_dir.join(format!("retention_{ret_now}.ttape"));
+        let t1 = tape_dir.join(format!("retention_{ret_now}.1.ttape"));
+        assert!(t0.is_file(), "first retention tape must stay");
+        assert!(t1.is_file(), "second retention tape must take .1.ttape");
+        read_and_verify_tape_archive(&t0)?;
+        read_and_verify_tape_archive(&t1)?;
+        assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(0));
+        db.restore_from_tape(&t0)?;
+        db.restore_from_tape(&t1)?;
+        assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(2));
+        assert_eq!(db.get_trace_spans_hydrated(&s1.trace_id)?[0].output_text, s1.output_text);
+        assert_eq!(db.get_trace_spans_hydrated(&s2.trace_id)?[0].output_text, s2.output_text);
+    }
+
+    // 2. Concurrent APPLY RETENTION at the exact same moment into the same tape directory.
+    {
+        let f_a = Fixture::new()?;
+        let f_b = Fixture::new()?;
+        let shared_tapes = f_a.root.join("shared_ret_tapes");
+        fs::create_dir_all(&shared_tapes)?;
+
+        let db_a = Arc::new(f_a.open()?);
+        let db_b = Arc::new(f_b.open()?);
+        db_a.set_retention_policy(policy.clone())?;
+        db_b.set_retention_policy(policy)?;
+
+        let mut sa = f_a.spans[1].clone();
+        sa.start_ns = old_ts;
+        sa.end_ns = old_ts + 10;
+        sa.output_text = "concurrent ret a".into();
+        db_a.ingest_span(sa)?;
+        db_a.flush()?;
+
+        let mut sb = f_b.spans[3].clone();
+        sb.start_ns = old_ts;
+        sb.end_ns = old_ts + 10;
+        sb.output_text = "concurrent ret b".into();
+        db_b.ingest_span(sb)?;
+        db_b.flush()?;
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let d1 = shared_tapes.clone();
+        let d2 = shared_tapes.clone();
+        let dba = Arc::clone(&db_a);
+        let dbb = Arc::clone(&db_b);
+        let h1 = std::thread::spawn(move || {
+            b1.wait();
+            dba.apply_retention(None, Some(&d1), Some(ret_now))
+        });
+        let h2 = std::thread::spawn(move || {
+            b2.wait();
+            dbb.apply_retention(None, Some(&d2), Some(ret_now))
+        });
+        h1.join().unwrap()?;
+        h2.join().unwrap()?;
+
+        let t0 = shared_tapes.join(format!("retention_{ret_now}.ttape"));
+        let t1 = shared_tapes.join(format!("retention_{ret_now}.1.ttape"));
+        assert!(t0.is_file(), "first concurrent retention tape must stay");
+        assert!(t1.is_file(), "second concurrent retention tape must stay");
+        read_and_verify_tape_archive(&t0)?;
+        read_and_verify_tape_archive(&t1)?;
+    }
+
+    Ok(())
+}

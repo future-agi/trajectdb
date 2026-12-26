@@ -16783,7 +16783,7 @@ fn execute_statement_inner_body(
             offload,
         } => {
             let safe_tape = validate_local_admin_path(db, &tape_path, "ARCHIVE TO TAPE", true)?;
-            let rep = db.archive_to_tape(&safe_tape, before_ns, offload)?;
+            let rep = db.archive_to_tape_with_display(&safe_tape, tape_path.trim(), before_ns, offload)?;
             Ok(QueryResult {
                 columns: vec![
                     "tape_path".into(),
@@ -16791,6 +16791,7 @@ fn execute_statement_inner_body(
                     "raw_bytes".into(),
                     "tape_bytes".into(),
                     "healthy".into(),
+                    "previous_tape_path".into(),
                 ],
                 rows: vec![vec![
                     JsonValue::String(rep.tape_path.clone()),
@@ -16798,6 +16799,10 @@ fn execute_statement_inner_body(
                     JsonValue::Int(rep.total_raw_bytes as i64),
                     JsonValue::Int(rep.total_tape_bytes as i64),
                     JsonValue::Bool(rep.healthy),
+                    rep.previous_tape_path
+                        .clone()
+                        .map(JsonValue::String)
+                        .unwrap_or(JsonValue::Null),
                 ]],
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 segments_scanned: 0,

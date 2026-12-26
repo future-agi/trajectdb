@@ -385,7 +385,7 @@ RESTORE FROM TAPE '/mnt/archive/2026_q1.ttape';
 APPLY RETENTION;
 ```
 
-Use `ARCHIVE TO TAPE` with a new destination. The optional `BEFORE` argument takes a nanosecond timestamp. `OFFLOAD` removes hot copies, so the tested example omits it. Use a separate destination database when inspecting a restored tape.
+Use a new destination name for each `ARCHIVE TO TAPE` run. If an existing tape at the destination is still needed by offloaded segments, the old file is kept next to it as `<name>.before-...` (named in `previous_tape_path` and logged with its size) and still needs its disk space because it holds the whole payload store and rows erased since it was written. `RESTORE FROM TAPE` with that name brings its spans back. Delete it only when no `ARCHIVE_TAPE` row of `SHOW TIERS` names it, otherwise every `BACKUP TO` is refused. On a cluster, restore such a name only when every server has its own file of it; otherwise restore it into an empty single database and send the spans again. **Never copy a tape from one server to another.** The optional `BEFORE` argument takes a nanosecond timestamp. `OFFLOAD` removes hot copies, so the tested example omits it. Use a separate destination database when inspecting a restored tape.
 
 <!-- test -->
 ```bash

@@ -981,7 +981,7 @@ fn try_hard_link_pin(source: &Path, pin: &Path) -> std::io::Result<()> {
 
 /// Atomically create a new pin file (`O_CREAT | O_EXCL`) and stream `source` into it
 /// so a fallback copy can never truncate or overwrite an existing pin or hard link.
-fn copy_pin_exclusive(source: &Path, pin: &Path, expected_len: u64, append_only: bool) -> Result<()> {
+pub(crate) fn copy_pin_exclusive(source: &Path, pin: &Path, expected_len: u64, append_only: bool) -> Result<()> {
     let mut src = File::open(source)?;
     let mut dst = OpenOptions::new().write(true).create_new(true).open(pin)?;
     let copy_res = if append_only {
@@ -1045,7 +1045,7 @@ fn pin_file(source: &Path, pin: &Path, len: u64) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
+pub(crate) fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let am = fs::metadata(a)?;
     let bm = fs::metadata(b)?;
@@ -1060,7 +1060,7 @@ fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
 /// are the 32-bit volume serial number and 64-bit file index from `GetFileInformationByHandle`
 /// compared instead; ReFS does not guarantee that 64-bit index to be unique.
 #[cfg(windows)]
-fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
+pub(crate) fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
     let fa = File::open(a)?;
     let fb = File::open(b)?;
     if let (Some(id_a), Some(id_b)) =
@@ -1138,7 +1138,7 @@ mod win_file_id {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn same_file(_a: &Path, _b: &Path) -> std::io::Result<bool> {
+pub(crate) fn same_file(_a: &Path, _b: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
