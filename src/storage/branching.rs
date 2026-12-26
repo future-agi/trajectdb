@@ -2686,6 +2686,19 @@ impl BranchCatalog {
             .unwrap_or(false)
     }
 
+    /// Read-only check that `branch` exists in `tenant_id` (or is `"main"`), returning the exact
+    /// validation or `NotFound` error that write/merge/drop operations produce without cloning
+    /// branch overlays.
+    pub(crate) fn check_branch_exists(&self, branch: &str, tenant_id: &str) -> Result<()> {
+        validate_branch_name(branch)?;
+        validate_tenant_id(tenant_id)?;
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        g.get_branch_ref(branch, tenant_id).map(|_| ())
+    }
+
     /// Retrieve a cloned snapshot of `BranchMeta` strictly scoped to `tenant_id`.
     pub fn get_branch(&self, name: &str, tenant_id: &str) -> Result<BranchMeta> {
         validate_branch_name(name)?;

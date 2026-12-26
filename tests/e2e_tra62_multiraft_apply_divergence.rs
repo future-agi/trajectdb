@@ -1433,6 +1433,1487 @@ fn test_admin_delete_by_filter_replicates_and_survives_follower_snapshot_catchup
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn post_raw_propose_local_http_write(
+    leader_addr: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    headers: &BTreeMap<String, String>,
+) -> (u16, String) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let body_b64 = if body.is_empty() {
+        String::new()
+    } else {
+        trajectdb::codec::base64::base64_encode(body)
+    };
+    let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.to_string(),
+        body_b64,
+        headers: headers.clone(),
+        auth_token: None,
+        principal: None,
+    };
+    let mut env = BTreeMap::new();
+    env.insert("cmd".into(), cmd.to_json());
+    env.insert("timeout_ms".into(), JsonValue::Int(5_000));
+    let payload = JsonValue::Object(env).to_canonical_string();
+
+    let mut stream = TcpStream::connect(leader_addr).expect("connect to shard leader");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set read timeout");
+    let req_head = format!(
+        "POST /raft/group/0/propose HTTP/1.1\r\nHost: {leader_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream
+        .write_all(req_head.as_bytes())
+        .expect("write propose headers");
+    stream
+        .write_all(payload.as_bytes())
+        .expect("write propose payload");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read propose response");
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed HTTP response from /propose: {text:?}"));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("missing HTTP status in /propose response: {head:?}"));
+    (status, resp_body.to_string())
+}
+
+fn single_server_http_request(
+    db: &TrajectDb,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    headers: &BTreeMap<String, String>,
+) -> (u16, String) {
+    let mut hdr_map = HashMap::with_capacity(headers.len());
+    for (k, v) in headers {
+        hdr_map.insert(k.to_ascii_lowercase(), v.clone());
+    }
+    let req = trajectdb::server::http::HttpRequest {
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.to_string(),
+        headers: hdr_map,
+        body: body.to_vec(),
+    };
+    let resp = trajectdb::server::routes::handle_request(db, &req);
+    (resp.status, String::from_utf8_lossy(&resp.body).into_owned())
+}
+
+fn sample_otlp_protobuf_bytes(name: &str) -> Vec<u8> {
+    use trajectdb::codec::protobuf::ProtoWriter;
+    use trajectdb::model::ids::{SpanId, TraceId};
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let mut span_w = ProtoWriter::new();
+    span_w.write_bytes(1, &tid.0);
+    span_w.write_bytes(2, &sid.0);
+    span_w.write_string(5, name);
+    span_w.write_fixed64(7, 1_700_000_000_000_000_000);
+    span_w.write_fixed64(8, 1_700_000_000_001_000_000);
+    let mut scope_w = ProtoWriter::new();
+    scope_w.write_bytes(2, &span_w.into_bytes());
+    let mut res_w = ProtoWriter::new();
+    res_w.write_bytes(2, &scope_w.into_bytes());
+    let mut req_w = ProtoWriter::new();
+    req_w.write_bytes(1, &res_w.into_bytes());
+    req_w.into_bytes()
+}
+
+fn gzip_bytes(input: &[u8]) -> Vec<u8> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(input).expect("gzip write");
+    enc.finish().expect("gzip finish")
+}
+
+fn run_branch_rollup_priority_leader_precheck_at_level(target_level: u32) {
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::model::ids::{SpanId, TraceId};
+
+    let dir = make_temp_dir(&format!("branch_rollup_prio_l{target_level}"));
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())));
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
+        db.set_api_key(vec!["key_admin".into()])
+            .expect("set admin api key");
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            node.node_id(),
+            node.addr().to_string(),
+            peers,
+            dir.join(format!("node_{}", node.node_id())),
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        scfg.apply_level_max_override = Some(target_level);
+        node.add_shard_with_config(scfg).expect("add shard 0");
+        dbs.push(db);
+    }
+
+    // Standalone single-server DB with identical catalog state to verify full status+body parity.
+    let single_db = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.join("single_server_db"))).expect("open single db"),
+    );
+    single_db
+        .set_api_key(vec!["key_admin".into()])
+        .expect("set single db admin api key");
+
+    let (_leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let level_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if nodes.iter().all(|n| {
+            n.shard_status(0).is_ok_and(|s| {
+                s.apply_level == target_level
+                    && s.last_applied >= s.commit_index
+                    && s.commit_index >= 1
+            })
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < level_deadline,
+            "level {target_level}: replicas did not converge to apply_level={target_level}: {:?}",
+            nodes.iter().map(|n| n.shard_status(0)).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut replicas = HashMap::new();
+    replicas.insert(
+        0,
+        nodes
+            .iter()
+            .map(|n| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", n.addr()),
+                    n.addr().to_string(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+
+    // Replicate roles and policies through Raft so all 3 replicas (and single_db) share identical RBAC state.
+    for ddl in [
+        "CREATE ROLE w WRITE API_KEY 'k_w'",
+        "CREATE ROLE r_acme WRITE API_KEY 'k_acme'",
+        "GRANT ALL ON spans TO r_acme",
+        "CREATE POLICY p_acme ON spans FOR r_acme USING (tenant_id = 'acme')",
+    ] {
+        let r = router
+            .propose_ddl_quorum(0, ddl.into(), None, Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("level {target_level}: DDL `{ddl}` failed: {e}"));
+        wait_all_replicas_applied(&nodes, r.index, Duration::from_secs(5));
+        single_db
+            .query(ddl)
+            .unwrap_or_else(|e| panic!("level {target_level}: single_db DDL `{ddl}` failed: {e}"));
+    }
+
+    let json_headers = |api_key: &str| {
+        let mut h = BTreeMap::new();
+        h.insert("x-api-key".into(), api_key.to_string());
+        h.insert("content-type".into(), "application/json".into());
+        h
+    };
+    let leader_log_len = || {
+        let (l_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        nodes[l_idx].shard_status(0).expect("leader status").log_len
+    };
+    let assert_all_healthy = |ctx: &str| {
+        for (i, db) in dbs.iter().enumerate() {
+            assert!(
+                !db.is_multi_raft_apply_halted(),
+                "level {target_level} ({ctx}): replica {i} halted"
+            );
+            let st = nodes[i].shard_status(0).expect("status");
+            assert_eq!(
+                st.apply_error_count, 0,
+                "level {target_level} ({ctx}): replica {i} recorded apply error: {:?}",
+                st.last_apply_error
+            );
+        }
+    };
+    let assert_propose_matches_single_server =
+        |label: &str,
+         expected_status: u16,
+         method: &str,
+         path: &str,
+         query: &str,
+         body: &[u8],
+         headers: &BTreeMap<String, String>| {
+            let log_before = leader_log_len();
+            let (l_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+            let leader_addr = nodes[l_idx].addr().to_string();
+            let (propose_status, propose_body) =
+                post_raw_propose_local_http_write(&leader_addr, method, path, query, body, headers);
+            let (single_status, single_body) =
+                single_server_http_request(&single_db, method, path, query, body, headers);
+            assert_eq!(
+                single_status, expected_status,
+                "level {target_level} [{label}]: single-server status mismatch (body={single_body})"
+            );
+            assert_eq!(
+                propose_status, expected_status,
+                "level {target_level} [{label}]: /raft/group/0/propose status mismatch (propose={propose_body}, single={single_body})"
+            );
+            if expected_status == 403 {
+                assert_eq!(
+                    propose_body, single_body,
+                    "level {target_level} [{label}]: /raft/group/0/propose 403 body diverged from single-server handler"
+                );
+            } else if expected_status == 404 {
+                let p_json = trajectdb::codec::json::parse(&propose_body).unwrap_or_else(|e| {
+                    panic!("level {target_level} [{label}]: invalid JSON from /propose: {e}: {propose_body}")
+                });
+                assert_eq!(
+                    p_json.get("error_class").and_then(|v| v.as_str()),
+                    Some("deterministic_client"),
+                    "level {target_level} [{label}]: 404 from /propose must set error_class=deterministic_client, got {propose_body}"
+                );
+                let p_err = p_json
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| panic!("level {target_level} [{label}]: missing error in {propose_body}"));
+                let expected_not_found = DbError::NotFound(p_err.to_string()).to_string();
+                let is_otlp_pb = path == "/v1/traces"
+                    && headers
+                        .get("content-type")
+                        .is_some_and(|ct| ct.to_ascii_lowercase().contains("protobuf"));
+                if is_otlp_pb {
+                    assert!(
+                        single_body.contains(&expected_not_found),
+                        "level {target_level} [{label}]: single-server OTLP protobuf 404 status body did not contain `{expected_not_found}`: {single_body:?}"
+                    );
+                } else {
+                    let s_json = trajectdb::codec::json::parse(&single_body).unwrap_or_else(|e| {
+                        panic!("level {target_level} [{label}]: invalid JSON from single server: {e}: {single_body}")
+                    });
+                    let s_err = s_json
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_else(|| panic!("level {target_level} [{label}]: missing error in {single_body}"));
+                    assert_eq!(
+                        expected_not_found,
+                        s_err,
+                        "level {target_level} [{label}]: 404 error text diverged from single-server handler"
+                    );
+                }
+            }
+            assert_eq!(
+                leader_log_len(),
+                log_before,
+                "level {target_level} [{label}]: log_len grew on {expected_status} refusal"
+            );
+            assert_all_healthy(label);
+        };
+    let assert_next_span_replicates = |ctx: &str| {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"probe_{ctx}","tenant_id":"acme"}}"#
+        );
+        let r = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/spans".into(),
+                String::new(),
+                body.as_bytes(),
+                json_headers("key_admin"),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("level {target_level} ({ctx}): probe span failed: {e}"));
+        assert_eq!(
+            r.http_status,
+            Some(201),
+            "level {target_level} ({ctx}): probe status"
+        );
+        wait_all_replicas_applied(&nodes, r.index, Duration::from_secs(5));
+        assert_all_healthy(ctx);
+        for (i, db) in dbs.iter().enumerate() {
+            assert_eq!(
+                query_count_where(
+                    db,
+                    &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'")
+                ),
+                1,
+                "level {target_level} ({ctx}): probe span missing on replica {i}"
+            );
+        }
+    };
+
+    // --- Trigger A: 403 tenant/spans-read refusals (exact /propose vs single-server body parity, log_len unchanged) ---
+    let log_len_before_a = leader_log_len();
+    let sample_span = format!(
+        r#"{{"trace_id":"{}","span_id":"{}","name":"call"}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex()
+    );
+    let rollup_body =
+        br#"{"name":"r1","bucket_secs":60,"group_by":["service"],"metrics":[{"op":"count"}]}"#;
+    let rollup_foreign_body = br#"{"name":"r1","tenant":"other","bucket_secs":60,"group_by":["service"],"metrics":[{"op":"count"}]}"#;
+    let prio_body = br#"{"updates":[{"sample_id":"s1","priority":1.5}]}"#;
+    let prio_foreign_body = br#"{"tenant":"other","updates":[{"sample_id":"s1","priority":1.5}]}"#;
+
+    type TriggerACase<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [u8], &'a str);
+    let trigger_a_cases: Vec<TriggerACase<'_>> = vec![
+        (
+            "w create branch",
+            "POST",
+            "/api/v1/branches",
+            "",
+            br#"{"name":"exp1"}"#,
+            "k_w",
+        ),
+        (
+            "r_acme foreign tenant create branch",
+            "POST",
+            "/api/v1/branches",
+            "",
+            br#"{"name":"exp1","tenant":"other"}"#,
+            "k_acme",
+        ),
+        (
+            "w merge branch",
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            br#"{"source":"exp1","target":"main"}"#,
+            "k_w",
+        ),
+        (
+            "r_acme foreign tenant merge branch",
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            br#"{"source":"exp1","target":"main","tenant":"other"}"#,
+            "k_acme",
+        ),
+        (
+            "w branch spans",
+            "POST",
+            "/api/v1/branches/exp1/spans",
+            "",
+            sample_span.as_bytes(),
+            "k_w",
+        ),
+        (
+            "w create rollup",
+            "POST",
+            "/api/v1/streaming/rollups",
+            "",
+            rollup_body,
+            "k_w",
+        ),
+        (
+            "r_acme foreign tenant create rollup",
+            "POST",
+            "/api/v1/streaming/rollups",
+            "",
+            rollup_foreign_body,
+            "k_acme",
+        ),
+        (
+            "w drop rollup",
+            "DELETE",
+            "/api/v1/streaming/rollups/r1",
+            "",
+            b"",
+            "k_w",
+        ),
+        (
+            "r_acme foreign tenant drop rollup",
+            "DELETE",
+            "/api/v1/streaming/rollups/r1",
+            "tenant=other",
+            b"",
+            "k_acme",
+        ),
+        (
+            "w training priorities",
+            "POST",
+            "/api/v1/training/per/priorities",
+            "",
+            prio_body,
+            "k_w",
+        ),
+        (
+            "r_acme foreign tenant training priorities",
+            "POST",
+            "/api/v1/training/per/priorities",
+            "",
+            prio_foreign_body,
+            "k_acme",
+        ),
+        (
+            "r_acme non-admin drop branch",
+            "POST",
+            "/api/v1/branches/drop",
+            "",
+            br#"{"name":"exp1"}"#,
+            "k_acme",
+        ),
+    ];
+    for (label, method, path, query, body, key) in trigger_a_cases {
+        let hdrs = json_headers(key);
+        assert_propose_matches_single_server(label, 403, method, path, query, body, &hdrs);
+        let res = router.propose_local_http_write_quorum(
+            0,
+            method.into(),
+            path.into(),
+            query.into(),
+            body,
+            hdrs,
+            None,
+            Duration::from_secs(5),
+        );
+        match res {
+            Err(DbError::PermissionDenied(_)) => {}
+            other => {
+                panic!("level {target_level} [{label}]: expected 403 PermissionDenied, got {other:?}")
+            }
+        }
+        assert_eq!(
+            leader_log_len(),
+            log_len_before_a,
+            "level {target_level} [{label}]: log_len grew on 403 refusal"
+        );
+        assert_all_healthy(label);
+    }
+    assert_next_span_replicates("after_trigger_a");
+
+    // --- Trigger A2: invalid branch/policy/rollup inputs carrying "permission denied" ---
+    // `db_err_to_http_resp` classifies InvalidArgument containing "permission denied" as HTTP 403,
+    // so the leader must refuse these before the log with exact single-server status+body parity.
+    type PermDeniedNameCase<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [u8], &'a str);
+    let perm_denied_name_cases: Vec<PermDeniedNameCase<'_>> = vec![
+        (
+            "create branch without parent named permission denied",
+            "POST",
+            "/api/v1/branches",
+            "",
+            br#"{"name":"permission denied"}"#,
+            "key_admin",
+        ),
+        (
+            "r_acme create branch without parent named permission denied",
+            "POST",
+            "/api/v1/branches",
+            "",
+            br#"{"name":"permission denied"}"#,
+            "k_acme",
+        ),
+        (
+            "create branch with parent named permission denied",
+            "POST",
+            "/api/v1/branches",
+            "",
+            br#"{"name":"ok_child","parent":"permission denied"}"#,
+            "key_admin",
+        ),
+        (
+            "merge branch with policy permission denied",
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            br#"{"source":"exp1","target":"main","policy":"permission denied"}"#,
+            "key_admin",
+        ),
+        (
+            "delete branch path permission denied",
+            "DELETE",
+            "/api/v1/branches/permission%20denied",
+            "",
+            b"",
+            "key_admin",
+        ),
+        (
+            "delete branch path permission denied with if_exists",
+            "DELETE",
+            "/api/v1/branches/permission%20denied",
+            "if_exists=true",
+            b"",
+            "key_admin",
+        ),
+        (
+            "post drop branch permission denied with if_exists",
+            "POST",
+            "/api/v1/branches/drop",
+            "",
+            br#"{"name":"permission denied","if_exists":true}"#,
+            "key_admin",
+        ),
+        (
+            "create rollup with metric permission denied",
+            "POST",
+            "/api/v1/streaming/rollups",
+            "",
+            br#"{"name":"r_perm_metric","bucket_secs":60,"metrics":["permission denied"]}"#,
+            "key_admin",
+        ),
+    ];
+    for (label, method, path, query, body, key) in perm_denied_name_cases {
+        assert_propose_matches_single_server(
+            label,
+            403,
+            method,
+            path,
+            query,
+            body,
+            &json_headers(key),
+        );
+    }
+    assert_next_span_replicates("after_perm_denied_names");
+
+    // --- Trigger B: 404 missing branch/parent/rollup refusals as admin (exact parity, log_len unchanged) ---
+    let log_len_before_b = leader_log_len();
+    let batch_array_body = format!("[{sample_span}]");
+    let batch_obj_body = format!(r#"{{"branch":"typo","spans":[{sample_span}]}}"#);
+    let batch_obj_unicode_body = format!(r#"{{"\u0062ranch":"typo","spans":[{sample_span}]}}"#);
+    let single_span_body_branch = format!(
+        r#"{{"branch":"typo","trace_id":"{}","span_id":"{}","name":"call_body_br"}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex()
+    );
+    let single_span_unicode_branch = format!(
+        r#"{{"\u0062ranch":"typo","trace_id":"{}","span_id":"{}","name":"call_u_br"}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex()
+    );
+
+    type TriggerBCase<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [u8]);
+    let trigger_b_cases: Vec<TriggerBCase<'_>> = vec![
+        (
+            "admin merge missing source",
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            br#"{"source":"typo","target":"main"}"#,
+        ),
+        (
+            "admin merge missing target",
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            br#"{"source":"main","target":"typo"}"#,
+        ),
+        (
+            "admin create branch missing parent",
+            "POST",
+            "/api/v1/branches",
+            "",
+            br#"{"name":"child","parent":"typo"}"#,
+        ),
+        (
+            "admin post drop missing branch",
+            "POST",
+            "/api/v1/branches/drop",
+            "",
+            br#"{"name":"typo","if_exists":false}"#,
+        ),
+        (
+            "admin delete missing branch",
+            "DELETE",
+            "/api/v1/branches/typo",
+            "",
+            b"",
+        ),
+        (
+            "admin write spans missing branch path",
+            "POST",
+            "/api/v1/branches/typo/spans",
+            "",
+            sample_span.as_bytes(),
+        ),
+        (
+            "admin write spans missing branch query",
+            "POST",
+            "/api/v1/spans",
+            "branch=typo",
+            sample_span.as_bytes(),
+        ),
+        (
+            "admin write spans missing branch in JSON body",
+            "POST",
+            "/api/v1/spans",
+            "",
+            single_span_body_branch.as_bytes(),
+        ),
+        (
+            "admin write spans missing branch via JSON unicode escape",
+            "POST",
+            "/api/v1/spans",
+            "",
+            single_span_unicode_branch.as_bytes(),
+        ),
+        (
+            "admin write spans/batch object with branch key",
+            "POST",
+            "/api/v1/spans/batch",
+            "",
+            batch_obj_body.as_bytes(),
+        ),
+        (
+            "admin write spans/batch object with unicode-escaped branch key",
+            "POST",
+            "/api/v1/spans/batch",
+            "",
+            batch_obj_unicode_body.as_bytes(),
+        ),
+        (
+            "admin delete missing rollup",
+            "DELETE",
+            "/api/v1/streaming/rollups/typo",
+            "",
+            b"",
+        ),
+    ];
+    for (label, method, path, query, body) in trigger_b_cases {
+        let hdrs = json_headers("key_admin");
+        assert_propose_matches_single_server(label, 404, method, path, query, body, &hdrs);
+        let res = router.propose_local_http_write_quorum(
+            0,
+            method.into(),
+            path.into(),
+            query.into(),
+            body,
+            hdrs,
+            None,
+            Duration::from_secs(5),
+        );
+        match res {
+            Err(DbError::NotFound(_)) => {}
+            other => {
+                panic!("level {target_level} [{label}]: expected 404 NotFound, got {other:?}")
+            }
+        }
+        assert_eq!(
+            leader_log_len(),
+            log_len_before_b,
+            "level {target_level} [{label}]: log_len grew on 404 refusal"
+        );
+        assert_all_healthy(label);
+    }
+
+    // JSON array on `/api/v1/spans/batch` with `x-trajectdb-branch` header -> 404, parity, log unchanged.
+    let mut batch_hdr_branch = json_headers("key_admin");
+    batch_hdr_branch.insert("x-trajectdb-branch".into(), "typo".into());
+    assert_propose_matches_single_server(
+        "spans/batch JSON array with x-trajectdb-branch header",
+        404,
+        "POST",
+        "/api/v1/spans/batch",
+        "",
+        batch_array_body.as_bytes(),
+        &batch_hdr_branch,
+    );
+    assert_next_span_replicates("after_trigger_b");
+
+    // --- Unreadable/malformed JSON passes through untouched to normal handler 400 ---
+    let r_bad_json = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/branches".into(),
+            String::new(),
+            b"{not-valid-json",
+            json_headers("key_admin"),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("malformed JSON should pass through to handler 400");
+    assert_eq!(r_bad_json.http_status, Some(400));
+    wait_all_replicas_applied(&nodes, r_bad_json.index, Duration::from_secs(5));
+    assert_all_healthy("malformed_json");
+
+    // --- Still accepted: role with row policy creates, writes, and merges its branch ---
+    let r_br_create = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/branches".into(),
+            String::new(),
+            br#"{"name":"acme_exp"}"#,
+            json_headers("k_acme"),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("r_acme create branch");
+    assert_eq!(r_br_create.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_br_create.index, Duration::from_secs(5));
+    let (single_br_st, single_br_body) = single_server_http_request(
+        &single_db,
+        "POST",
+        "/api/v1/branches",
+        "",
+        br#"{"name":"acme_exp"}"#,
+        &json_headers("k_acme"),
+    );
+    assert_eq!(single_br_st, 201, "single_db create acme_exp: {single_br_body}");
+
+    // Row policy refusing a span on an existing branch (and a missing branch) -> 403 with exact parity.
+    let foreign_rls_span = format!(
+        r#"{{"trace_id":"{}","span_id":"{}","name":"foreign_rls_op","tenant_id":"other"}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex()
+    );
+    assert_propose_matches_single_server(
+        "r_acme row policy refuses span on existing branch",
+        403,
+        "POST",
+        "/api/v1/branches/acme_exp/spans",
+        "",
+        foreign_rls_span.as_bytes(),
+        &json_headers("k_acme"),
+    );
+    assert_propose_matches_single_server(
+        "r_acme row policy refuses span on missing branch",
+        403,
+        "POST",
+        "/api/v1/branches/typo/spans",
+        "",
+        foreign_rls_span.as_bytes(),
+        &json_headers("k_acme"),
+    );
+
+    let acme_tid = TraceId::new_random().to_hex();
+    let acme_sid = SpanId::new_random().to_hex();
+    let acme_span_body = format!(
+        r#"{{"trace_id":"{acme_tid}","span_id":"{acme_sid}","name":"acme_branch_op","tenant_id":"acme"}}"#
+    );
+    let r_br_span = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/branches/acme_exp/spans".into(),
+            String::new(),
+            acme_span_body.as_bytes(),
+            json_headers("k_acme"),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("r_acme write branch span");
+    assert_eq!(r_br_span.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_br_span.index, Duration::from_secs(5));
+
+    let r_br_merge = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/branches/merge".into(),
+            String::new(),
+            br#"{"source":"acme_exp","target":"main"}"#,
+            json_headers("k_acme"),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("r_acme merge branch");
+    assert_eq!(r_br_merge.http_status, Some(200));
+    wait_all_replicas_applied(&nodes, r_br_merge.index, Duration::from_secs(5));
+    assert_all_healthy("r_acme_branch_lifecycle");
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(
+            query_count_where(
+                db,
+                &format!("SELECT count() FROM spans WHERE trace_id = '{acme_tid}'")
+            ),
+            1,
+            "level {target_level}: merged acme_exp span missing on replica {i}"
+        );
+    }
+
+    // --- Cross-tenant rollup drop (with and without if_exists) refused with 403 before log ---
+    let other_rollup_create = br#"{"name":"other_rv","tenant":"other","bucket_secs":60,"group_by":["service"],"metrics":[{"op":"count"}]}"#;
+    let r_other_rollup = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/streaming/rollups".into(),
+            String::new(),
+            other_rollup_create,
+            json_headers("key_admin"),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("admin create other tenant rollup");
+    assert_eq!(r_other_rollup.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_other_rollup.index, Duration::from_secs(5));
+    let (single_rv_st, single_rv_body) = single_server_http_request(
+        &single_db,
+        "POST",
+        "/api/v1/streaming/rollups",
+        "",
+        other_rollup_create,
+        &json_headers("key_admin"),
+    );
+    assert_eq!(single_rv_st, 201, "single_db create other_rv: {single_rv_body}");
+
+    for query in ["", "if_exists=true"] {
+        assert_propose_matches_single_server(
+            &format!("cross_tenant_rollup_drop({query})"),
+            403,
+            "DELETE",
+            "/api/v1/streaming/rollups/other_rv",
+            query,
+            b"",
+            &json_headers("k_acme"),
+        );
+    }
+
+    // --- OTLP branch write to missing branch (plain JSON, gzip JSON, protobuf) -> 404 before log ---
+    let otlp_body = format!(
+        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"otlp_br","startTimeUnixNano":"1000","endTimeUnixNano":"2000"}}]}}]}}]}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex()
+    );
+    assert_propose_matches_single_server(
+        "otlp_json_missing_branch",
+        404,
+        "POST",
+        "/v1/traces",
+        "branch=typo",
+        otlp_body.as_bytes(),
+        &json_headers("key_admin"),
+    );
+
+    let otlp_gzip_body = gzip_bytes(otlp_body.as_bytes());
+    let mut otlp_gzip_hdrs = json_headers("key_admin");
+    otlp_gzip_hdrs.insert("content-encoding".into(), "gzip".into());
+    assert_propose_matches_single_server(
+        "otlp_gzip_missing_branch",
+        404,
+        "POST",
+        "/v1/traces",
+        "branch=typo",
+        &otlp_gzip_body,
+        &otlp_gzip_hdrs,
+    );
+
+    let otlp_pb_body = sample_otlp_protobuf_bytes("otlp_pb_br");
+    let mut otlp_pb_hdrs = BTreeMap::new();
+    otlp_pb_hdrs.insert("x-api-key".into(), "key_admin".into());
+    otlp_pb_hdrs.insert("content-type".into(), "application/x-protobuf".into());
+    otlp_pb_hdrs.insert("x-trajectdb-branch".into(), "typo".into());
+    assert_propose_matches_single_server(
+        "otlp_protobuf_missing_branch",
+        404,
+        "POST",
+        "/v1/traces",
+        "",
+        &otlp_pb_body,
+        &otlp_pb_hdrs,
+    );
+
+    // --- Still accepted: if_exists=true on missing rollup and missing branch ---
+    let r_rollup_if_exists = router
+        .propose_local_http_write_quorum(
+            0,
+            "DELETE".into(),
+            "/api/v1/streaming/rollups/typo".into(),
+            "if_exists=true".into(),
+            b"",
+            json_headers("key_admin"),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("DELETE rollup if_exists=true");
+    assert_eq!(r_rollup_if_exists.http_status, Some(200));
+    wait_all_replicas_applied(&nodes, r_rollup_if_exists.index, Duration::from_secs(5));
+
+    let r_br_if_exists = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/branches/drop".into(),
+            String::new(),
+            br#"{"name":"typo","if_exists":true}"#,
+            json_headers("key_admin"),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("POST branches/drop if_exists=true");
+    assert_eq!(r_br_if_exists.http_status, Some(200));
+    wait_all_replicas_applied(&nodes, r_br_if_exists.index, Duration::from_secs(5));
+    assert_all_healthy("if_exists");
+
+    // --- Still accepted: repeated drop with Idempotency-Key replays cached 200 ---
+    let r_mk_idemp = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/branches".into(),
+            String::new(),
+            br#"{"name":"exp_idemp_drop"}"#,
+            json_headers("key_admin"),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("create exp_idemp_drop");
+    assert_eq!(r_mk_idemp.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_mk_idemp.index, Duration::from_secs(5));
+
+    let mut idemp_hdrs = json_headers("key_admin");
+    idemp_hdrs.insert(
+        "idempotency-key".into(),
+        format!("br-drop-repeat-l{target_level}"),
+    );
+    let r_drop1 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/branches/drop".into(),
+            String::new(),
+            br#"{"name":"exp_idemp_drop","if_exists":false}"#,
+            idemp_hdrs.clone(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("first idempotent branch drop");
+    assert_eq!(r_drop1.http_status, Some(200));
+    wait_all_replicas_applied(&nodes, r_drop1.index, Duration::from_secs(5));
+
+    let log_len_after_drop1 = leader_log_len();
+    let r_drop2 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/branches/drop".into(),
+            String::new(),
+            br#"{"name":"exp_idemp_drop","if_exists":false}"#,
+            idemp_hdrs,
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("repeated idempotent branch drop must replay cached 200");
+    assert_eq!(r_drop2.http_status, Some(200));
+    assert_eq!(r_drop2.index, r_drop1.index);
+    assert_eq!(leader_log_len(), log_len_after_drop1);
+
+    let mut fresh_idemp_hdrs = json_headers("key_admin");
+    fresh_idemp_hdrs.insert(
+        "idempotency-key".into(),
+        format!("br-drop-fresh-l{target_level}"),
+    );
+    match router.propose_local_http_write_quorum(
+        0,
+        "POST".into(),
+        "/api/v1/branches/drop".into(),
+        String::new(),
+        br#"{"name":"exp_idemp_drop","if_exists":false}"#,
+        fresh_idemp_hdrs,
+        None,
+        Duration::from_secs(5),
+    ) {
+        Err(DbError::NotFound(_)) => {}
+        other => panic!(
+            "level {target_level}: fresh drop of dropped branch expected 404, got {other:?}"
+        ),
+    }
+    assert_eq!(leader_log_len(), log_len_after_drop1);
+
+    // --- Fresh Idempotency-Key receiving a pre-check 404 releases its in-flight slot ---
+    let mut slot_hdrs = json_headers("key_admin");
+    slot_hdrs.insert(
+        "idempotency-key".into(),
+        format!("br-slot-release-l{target_level}"),
+    );
+    match router.propose_local_http_write_quorum(
+        0,
+        "POST".into(),
+        "/api/v1/branches/drop".into(),
+        String::new(),
+        br#"{"name":"exp_slot_release","if_exists":false}"#,
+        slot_hdrs.clone(),
+        None,
+        Duration::from_secs(5),
+    ) {
+        Err(DbError::NotFound(_)) => {}
+        other => panic!(
+            "level {target_level}: drop of missing exp_slot_release expected 404, got {other:?}"
+        ),
+    }
+    assert_eq!(leader_log_len(), log_len_after_drop1);
+
+    let r_mk_slot = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/branches".into(),
+            String::new(),
+            br#"{"name":"exp_slot_release"}"#,
+            json_headers("key_admin"),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("create exp_slot_release");
+    assert_eq!(r_mk_slot.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_mk_slot.index, Duration::from_secs(5));
+
+    let r_retry_slot = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/branches/drop".into(),
+            String::new(),
+            br#"{"name":"exp_slot_release","if_exists":false}"#,
+            slot_hdrs,
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("retrying same Idempotency-Key after pre-check 404 must succeed, not 409 InFlight");
+    assert_eq!(r_retry_slot.http_status, Some(200));
+    wait_all_replicas_applied(&nodes, r_retry_slot.index, Duration::from_secs(5));
+
+    assert_next_span_replicates("final");
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(single_db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multiraft_branch_rollup_priority_precheck_level_1() {
+    run_branch_rollup_priority_leader_precheck_at_level(1);
+}
+
+#[test]
+fn test_multiraft_branch_rollup_priority_precheck_level_2() {
+    run_branch_rollup_priority_leader_precheck_at_level(2);
+}
+
+#[test]
+fn test_multiraft_branch_rollup_priority_precheck_level_3() {
+    run_branch_rollup_priority_leader_precheck_at_level(3);
+}
+
+#[test]
+fn test_multiraft_level1_lww_collision_does_not_mask_branch_precheck() {
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::model::ids::{SpanId, TraceId};
+
+    let dir = make_temp_dir("l1_lww_collision_branch_precheck");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id()))))
+                .expect("open db"),
+        );
+        db.set_api_key(vec!["key_admin".into()])
+            .expect("set admin api key");
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            node.node_id(),
+            node.addr().to_string(),
+            peers,
+            dir.join(format!("node_{}", node.node_id())),
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 35;
+        // Mixed-version cluster: voter 3 caps the shard at apply level 1 while upgraded nodes 1 & 2
+        // support APPLY_LEVEL_MAX so the leader enforces the level-1 LWW 503 mixed-version gate.
+        if node.node_id() == 3 {
+            scfg.election_timeout_ms = 2_500;
+            scfg.apply_level_max_override = Some(1);
+        } else {
+            scfg.election_timeout_ms = 260;
+        }
+        node.add_shard_with_config(scfg).expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let single_db = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.join("single_server_db"))).expect("open single db"),
+    );
+    single_db
+        .set_api_key(vec!["key_admin".into()])
+        .expect("set single db admin api key");
+
+    let (_leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let level_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if nodes.iter().all(|n| {
+            n.shard_status(0).is_ok_and(|s| {
+                s.apply_level == 1 && s.last_applied >= s.commit_index && s.commit_index >= 1
+            })
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < level_deadline,
+            "level-1 cluster did not converge: {:?}",
+            nodes.iter().map(|n| n.shard_status(0)).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut replicas = HashMap::new();
+    replicas.insert(
+        0,
+        nodes
+            .iter()
+            .map(|n| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", n.addr()),
+                    n.addr().to_string(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+
+    for ddl in [
+        "CREATE ROLE w WRITE API_KEY 'k_w'",
+        "GRANT WRITE ON spans TO w",
+        "CREATE ROLE r_acme WRITE API_KEY 'k_acme'",
+        "GRANT ALL ON spans TO r_acme",
+        "CREATE POLICY p_acme ON spans FOR r_acme USING (tenant_id = 'acme')",
+    ] {
+        let r = router
+            .propose_ddl_quorum(0, ddl.into(), None, Duration::from_secs(5))
+            .expect("setup DDL");
+        wait_all_replicas_applied(&nodes, r.index, Duration::from_secs(5));
+        single_db.query(ddl).expect("single_db setup DDL");
+    }
+
+    let json_headers = |api_key: &str| {
+        let mut h = BTreeMap::new();
+        h.insert("x-api-key".into(), api_key.to_string());
+        h.insert("content-type".into(), "application/json".into());
+        h
+    };
+    let leader_log_len = || {
+        let (l_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        nodes[l_idx].shard_status(0).expect("leader status").log_len
+    };
+    let assert_all_healthy = |ctx: &str| {
+        for (i, db) in dbs.iter().enumerate() {
+            assert!(
+                !db.is_multi_raft_apply_halted(),
+                "level-1 LWW ({ctx}): replica {i} halted"
+            );
+            let st = nodes[i].shard_status(0).expect("status");
+            assert_eq!(st.apply_error_count, 0, "level-1 LWW ({ctx}): replica {i} error");
+        }
+    };
+
+    // Seed live span (T, S, _version=1) on `main`.
+    let tid = TraceId::new_random().to_hex();
+    let sid = SpanId::new_random().to_hex();
+    let seed_body = format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"orig_v1","_version":1,"tenant_id":"acme"}}"#
+    );
+    let r_seed = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/spans".into(),
+            "dedup_span_id=true".into(),
+            seed_body.as_bytes(),
+            json_headers("key_admin"),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("seed live span on main");
+    assert_eq!(r_seed.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_seed.index, Duration::from_secs(5));
+    let (s_st, s_b) = single_server_http_request(
+        &single_db,
+        "POST",
+        "/api/v1/spans",
+        "dedup_span_id=true",
+        seed_body.as_bytes(),
+        &json_headers("key_admin"),
+    );
+    assert_eq!(s_st, 201, "single_db seed span: {s_b}");
+
+    let log_len_before = leader_log_len();
+    let colliding_body = format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"changed_v1","_version":1,"tenant_id":"acme"}}"#
+    );
+    let colliding_unicode_branch_body = format!(
+        r#"{{"\u0062ranch":"typo","trace_id":"{tid}","span_id":"{sid}","name":"changed_v1","_version":1,"tenant_id":"acme"}}"#
+    );
+
+    // Positive control: on `main` (no branch), colliding (T, S, _version=1) triggers the level-1 LWW 503 gate.
+    let (l_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+    let leader_addr = nodes[l_idx].addr().to_string();
+    let (ctrl_st, ctrl_body) = post_raw_propose_local_http_write(
+        &leader_addr,
+        "POST",
+        "/api/v1/spans",
+        "dedup_span_id=true",
+        colliding_body.as_bytes(),
+        &json_headers("key_admin"),
+    );
+    assert_eq!(
+        ctrl_st, 503,
+        "positive control: colliding equal-version write on main must hit level-1 LWW 503 gate, got {ctrl_body}"
+    );
+    assert_eq!(leader_log_len(), log_len_before);
+
+    // Regression 1: admin colliding (T, S, _version=1) with branch=typo returns 404 (NOT 503), log unchanged.
+    let (adm_st, adm_body) = post_raw_propose_local_http_write(
+        &leader_addr,
+        "POST",
+        "/api/v1/spans",
+        "dedup_span_id=true&branch=typo",
+        colliding_body.as_bytes(),
+        &json_headers("key_admin"),
+    );
+    let (adm_single_st, adm_single_body) = single_server_http_request(
+        &single_db,
+        "POST",
+        "/api/v1/spans",
+        "dedup_span_id=true&branch=typo",
+        colliding_body.as_bytes(),
+        &json_headers("key_admin"),
+    );
+    assert_eq!(adm_st, 404, "admin colliding branch=typo must return 404, got {adm_body}");
+    assert_eq!(adm_single_st, 404);
+    let adm_p_json = trajectdb::codec::json::parse(&adm_body).expect("parse propose 404");
+    let adm_s_json = trajectdb::codec::json::parse(&adm_single_body).expect("parse single 404");
+    assert_eq!(
+        adm_p_json.get("error_class").and_then(|v| v.as_str()),
+        Some("deterministic_client")
+    );
+    assert_eq!(
+        DbError::NotFound(
+            adm_p_json
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string()
+        )
+        .to_string(),
+        adm_s_json.get("error").and_then(|v| v.as_str()).unwrap()
+    );
+    assert_eq!(leader_log_len(), log_len_before);
+    assert_all_healthy("admin_colliding_branch_typo");
+
+    // Regression 2: admin colliding (T, S, _version=1) with unicode-escaped `\u0062ranch` returns 404 (NOT 503).
+    let (uni_st, uni_body) = post_raw_propose_local_http_write(
+        &leader_addr,
+        "POST",
+        "/api/v1/spans",
+        "dedup_span_id=true",
+        colliding_unicode_branch_body.as_bytes(),
+        &json_headers("key_admin"),
+    );
+    assert_eq!(
+        uni_st, 404,
+        "admin colliding unicode branch must return 404, got {uni_body}"
+    );
+    assert_eq!(leader_log_len(), log_len_before);
+    assert_all_healthy("admin_colliding_unicode_branch");
+
+    // Regression 3: non-admin writer `w` (no spans SELECT) colliding (T, S, _version=1) returns 403 (NOT 503).
+    let (w_st, w_body) = post_raw_propose_local_http_write(
+        &leader_addr,
+        "POST",
+        "/api/v1/spans",
+        "dedup_span_id=true&branch=typo",
+        colliding_body.as_bytes(),
+        &json_headers("k_w"),
+    );
+    let (w_single_st, w_single_body) = single_server_http_request(
+        &single_db,
+        "POST",
+        "/api/v1/spans",
+        "dedup_span_id=true&branch=typo",
+        colliding_body.as_bytes(),
+        &json_headers("k_w"),
+    );
+    assert_eq!(w_st, 403, "writer w colliding branch=typo must return 403, got {w_body}");
+    assert_eq!(w_single_st, 403);
+    assert_eq!(w_body, w_single_body);
+    assert_eq!(leader_log_len(), log_len_before);
+    assert_all_healthy("writer_w_colliding_branch_typo");
+
+    // Regression 4: `r_acme` with foreign tenant=other (no body tenant_id override) colliding (T, S, _version=1) returns 403 (NOT 503).
+    let colliding_no_body_tenant = format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"changed_v1","_version":1}}"#
+    );
+    let (acme_st, acme_body) = post_raw_propose_local_http_write(
+        &leader_addr,
+        "POST",
+        "/api/v1/spans",
+        "dedup_span_id=true&branch=typo&tenant=other",
+        colliding_no_body_tenant.as_bytes(),
+        &json_headers("k_acme"),
+    );
+    let (acme_single_st, acme_single_body) = single_server_http_request(
+        &single_db,
+        "POST",
+        "/api/v1/spans",
+        "dedup_span_id=true&branch=typo&tenant=other",
+        colliding_no_body_tenant.as_bytes(),
+        &json_headers("k_acme"),
+    );
+    assert_eq!(
+        acme_st, 403,
+        "r_acme foreign tenant colliding branch=typo must return 403, got {acme_body}"
+    );
+    assert_eq!(acme_single_st, 403);
+    assert_eq!(acme_body, acme_single_body);
+    assert_eq!(leader_log_len(), log_len_before);
+    assert_all_healthy("r_acme_foreign_colliding_branch_typo");
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(single_db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multiraft_follower_without_role_still_halts_on_committed_branch_write() {
+    let dir = make_temp_dir("follower_missing_role_halts");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())));
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
+        db.set_api_key(vec!["key_admin".into()])
+            .expect("set admin api key");
+        node.add_shard(0, peers, db.clone(), None)
+            .expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let mut replicas = HashMap::new();
+    replicas.insert(
+        0,
+        nodes
+            .iter()
+            .map(|n| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", n.addr()),
+                    n.addr().to_string(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+
+    // Replicate role `w` with spans read/write + RLS so the leader admits its branch write into the log.
+    for ddl in [
+        "CREATE ROLE w WRITE API_KEY 'k_w'",
+        "GRANT ALL ON spans TO w",
+        "CREATE POLICY p_w ON spans FOR w USING (tenant_id = 'acme')",
+    ] {
+        let r = router
+            .propose_ddl_quorum(0, ddl.into(), None, Duration::from_secs(5))
+            .expect("setup DDL");
+        wait_all_replicas_applied(&nodes, r.index, Duration::from_secs(5));
+    }
+
+    // Remove role `w` locally from one follower to simulate catalog divergence on a committed log entry.
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower index");
+    dbs[f2_idx]
+        .drop_role("w")
+        .expect("drop role w on follower f2");
+
+    let mut hdrs = BTreeMap::new();
+    hdrs.insert("x-api-key".into(), "k_w".into());
+    hdrs.insert("content-type".into(), "application/json".into());
+    let r_br = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/branches".into(),
+            String::new(),
+            br#"{"name":"exp_committed"}"#,
+            hdrs,
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("leader admits authorized role w branch write");
+    assert_eq!(r_br.http_status, Some(201));
+
+    // Follower f2 (missing role `w`) must halt apply rather than skipping the committed entry.
+    let halt_deadline = Instant::now() + Duration::from_secs(3);
+    while !dbs[f2_idx].is_multi_raft_apply_halted() {
+        assert!(
+            Instant::now() < halt_deadline,
+            "follower f2 without role `w` did not halt on committed branch write (status={:?})",
+            nodes[f2_idx].shard_status(0)
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let st = nodes[f2_idx].shard_status(0).expect("f2 status");
+    assert!(
+        st.apply_error_count >= 1,
+        "halted follower f2 must record apply_error_count >= 1, got {st:?}"
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_multiraft_media_and_robotics_refusals_do_not_halt_followers() {
     use std::collections::HashSet;
