@@ -201,6 +201,23 @@ pub(super) fn plan_checkpoint_tombstones(
     Ok(out)
 }
 
+/// Journal and release all edge-sync chunks currently recorded for `user_id`, in the
+/// same order as [`MerklePurgeTarget::replay`] so a failure between steps leaves the
+/// chunks protected and re-pushed chunks after a failed erasure receive fresh records.
+pub(super) fn erase_edge_owner_chunks(merkle: &mut MerkleDagStore, user_id: &str) -> Result<()> {
+    let owner = MerkleDagStore::edge_owner_digest(user_id);
+    let chunks = merkle.edge_owner_hashes(&owner, None);
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let roots = MerkleRoots {
+        chunks,
+        ..Default::default()
+    };
+    merkle.queue_purge(roots, &HashSet::new(), HashMap::new(), HashMap::new())?;
+    merkle.release_edge_owner(&owner, None)
+}
+
 pub(super) fn queue_extended_blobs_for_keys(
     lsm: &EvalLsmStore,
     merkle: &mut MerkleDagStore,
@@ -1289,9 +1306,11 @@ impl TrajectDb {
             PurgeKeyFilter::All,
             include_trace_linked,
             extra_links,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn purge_payloads_except(
         &self,
         db: &mut DbInner,
@@ -1300,19 +1319,26 @@ impl TrajectDb {
         key_filter: PurgeKeyFilter<'_>,
         include_trace_linked: bool,
         extra_links: Option<MerkleExtraLinks<'_>>,
+        written_before: Option<u64>,
     ) -> Result<usize> {
         db.wal.sync()?;
         let memtable = match target {
             MerklePurgeTarget::Trace(id) => db.span_memtable.spans_for_trace(&id),
             MerklePurgeTarget::User(_) => db.snapshot_all_memtable(),
         };
+        let empty = HashMap::new();
+        let recovery = written_before.map(|cursor| MerkleReplayPositions {
+            media_puts: &empty,
+            eval_latest: &empty,
+            cursor,
+        });
         let count = target.replay(
             Some((&db.columnar, memtable.as_slice())),
             &mut db.eval_lsm,
             &mut db.merkle,
             &self.media_acl,
             ver,
-            None,
+            recovery,
             key_filter,
             include_trace_linked,
             extra_links,
