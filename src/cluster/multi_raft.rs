@@ -93830,7 +93830,7 @@ mod routed_replication_tests {
         let blocker = dir.join("f");
         fs::write(&blocker, b"ordinary-file").unwrap();
         let blocked_loc = blocker.join("t").to_string_lossy().into_owned();
-        let good_loc = dir.join("ok/t").to_string_lossy().into_owned();
+        let good_loc = dir.join("ok").join("t").to_string_lossy().into_owned();
 
         let admin = crate::engine::AuthenticatedPrincipal {
             actor: "admin".into(),
@@ -93863,8 +93863,14 @@ mod routed_replication_tests {
             body: body.as_bytes().to_vec(),
         };
 
-        let blocked_body = format!(r#"{{"name":"t","location":"{blocked_loc}"}}"#);
-        let good_body = format!(r#"{{"name":"t","location":"{good_loc}"}}"#);
+        let make_body = |loc: &str| {
+            let mut m = BTreeMap::new();
+            m.insert("name".into(), JsonValue::String("t".into()));
+            m.insert("location".into(), JsonValue::String(loc.into()));
+            JsonValue::Object(m).to_canonical_string()
+        };
+        let blocked_body = make_body(&blocked_loc);
+        let good_body = make_body(&good_loc);
         let no_loc_body = r#"{"name":"t"}"#;
 
         // Level 1: admin + location returns Ok(true) (pins level 1) without failing on blocked folder.

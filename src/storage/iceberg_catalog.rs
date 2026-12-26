@@ -2077,7 +2077,47 @@ fn iceberg_table_folder_bad_request_json() -> String {
     .to_canonical_string()
 }
 
+fn is_symlink_loop_io_error(err: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        err.raw_os_error() == Some(40)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        err.raw_os_error() == Some(62)
+    }
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(1921)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        windows,
+    )))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 fn classify_table_folder_io_error(err: &std::io::Error) -> DbError {
+    if is_symlink_loop_io_error(err) {
+        return DbError::InvalidArgument(iceberg_table_folder_bad_request_json());
+    }
     match err.kind() {
         std::io::ErrorKind::PermissionDenied
         | std::io::ErrorKind::ReadOnlyFilesystem
@@ -11741,8 +11781,14 @@ mod tests {
             .expect("gs location must return Ok");
         cat.check_new_table_folder("n", "t", "http://bad/t")
             .expect("unsupported scheme must return Ok");
-        cat.check_new_table_folder("n", "t", "../escape")
+        fs::create_dir_all(dir.join("x")).unwrap();
+        let dotdot_loc = dir.join("x").join("..").join("escape");
+        cat.check_new_table_folder("n", "t", &dotdot_loc.to_string_lossy())
             .expect("dotdot location must return Ok");
+        assert!(
+            !dir.join("escape").exists(),
+            "dotdot location check must not create escaped directory"
+        );
         cat.check_new_table_folder("n", "bad.name", &missing_ns_loc.to_string_lossy())
             .expect("invalid table ident must return Ok");
         assert!(!missing_ns_loc.exists());
@@ -11823,7 +11869,7 @@ mod tests {
         // file:// URI pointing through a blocking file -> InvalidArgument with no path.
         let file_uri_blocker = dir.join("f_uri");
         fs::write(&file_uri_blocker, b"file").unwrap();
-        let blocked_file_uri = format!("file://{}/t", file_uri_blocker.to_string_lossy());
+        let blocked_file_uri = local_file_uri(&file_uri_blocker.join("t"));
         let file_uri_err = cat
             .check_new_table_folder("n", "t_blocked_uri", &blocked_file_uri)
             .expect_err("file:// URI with blocking file parent must be refused");
@@ -11851,7 +11897,7 @@ mod tests {
             other => panic!("expected InvalidArgument, got {other:?}"),
         }
 
-        // Symlinked v0.metadata.json and version-hint.text -> InvalidArgument.
+        // Symlinked v0.metadata.json, version-hint.text, and symlink loops -> InvalidArgument.
         #[cfg(unix)]
         {
             let target_file = dir.join("sym_target.txt");
@@ -11869,6 +11915,52 @@ mod tests {
                     "symlinked {fname} must map to InvalidArgument, got {err:?}"
                 );
             }
+
+            // Self-referential symlink folder -> InvalidArgument (HTTP 400), not 503 retry.
+            let loop_self = dir.join("loop_self");
+            std::os::unix::fs::symlink(&loop_self, &loop_self).unwrap();
+            let loop_self_loc = loop_self.to_string_lossy().into_owned();
+            let loop_err = cat
+                .check_new_table_folder("n", "t_loop_self", &loop_self_loc)
+                .expect_err("self-referential symlink folder must be refused");
+            match loop_err {
+                DbError::InvalidArgument(msg) => {
+                    assert!(!msg.contains(&loop_self_loc), "must not include path: {msg}");
+                    let parsed = json::parse(&msg).expect("Iceberg JSON error");
+                    assert_eq!(
+                        parsed.get("error").and_then(|e| e.get("code")),
+                        Some(&JsonValue::Int(400))
+                    );
+                }
+                other => {
+                    panic!("self-referential symlink must map to InvalidArgument, got {other:?}")
+                }
+            }
+
+            // Mutual symlink cycle (loop_a -> loop_b -> loop_a) -> InvalidArgument (HTTP 400).
+            let loop_a = dir.join("loop_a");
+            let loop_b = dir.join("loop_b");
+            std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+            std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+            let loop_cycle_loc = loop_a.join("t").to_string_lossy().into_owned();
+            let cycle_err = cat
+                .check_new_table_folder("n", "t_loop_cycle", &loop_cycle_loc)
+                .expect_err("mutual symlink cycle must be refused");
+            assert!(
+                matches!(&cycle_err, DbError::InvalidArgument(m) if !m.contains(&loop_cycle_loc)),
+                "mutual symlink cycle must map to InvalidArgument without path, got {cycle_err:?}"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let loop_err = classify_table_folder_error(DbError::Io(
+                std::io::Error::from_raw_os_error(1921),
+            ));
+            assert!(
+                matches!(loop_err, DbError::InvalidArgument(_)),
+                "ERROR_CANT_RESOLVE_FILENAME must map to InvalidArgument, got {loop_err:?}"
+            );
         }
 
         // Writable folder -> Ok and probe file is deleted.
