@@ -3278,12 +3278,23 @@ fn log_command_is_routed_barrier(bytes: &[u8]) -> bool {
 /// `ShardRaftGroup::legacy_peer_probe_locked`). An unclassifiable entry never goes on the
 /// legacy action.
 fn log_entry_goes_on_legacy_action(entry: &RaftLogEntry, commit_index: u64) -> bool {
-    let Some(head) = log_command_head(&entry.command) else {
+    let head = log_command_head(&entry.command);
+    log_entry_head_goes_on_legacy_action(head.as_ref(), entry.index, commit_index)
+}
+
+/// Same predicate as [`log_entry_goes_on_legacy_action`], taking an already-parsed
+/// [`log_command_head`] so callers that inspect other head fields parse each entry once.
+fn log_entry_head_goes_on_legacy_action(
+    head: Option<&LogCommandHead<'_>>,
+    entry_index: u64,
+    commit_index: u64,
+) -> bool {
+    let Some(head) = head else {
         return false;
     };
     if head.op == ROUTED_REPLICATION_BARRIER_OP {
         // (b), never (c): only leaders on this build write barriers.
-        return entry.index <= commit_index;
+        return entry_index <= commit_index;
     }
     // Entries stamped above level 1 require newer apply semantics that builds before protocol
     // version 3 ignore, so they must travel only on the routed action.
@@ -6612,6 +6623,76 @@ fn apply_result_class(
     }
 }
 
+/// Incremental scan summary of `ShardRaftRuntime.node.log`.
+///
+/// Tracks the snapshot index and the `(index, term)` of the last scanned log entry so repeated
+/// empty heartbeats and snapshot-threshold checks read each appended entry once rather than
+/// walking the entire in-memory log under the runtime lock. Any snapshot compaction, log shrink,
+/// or tail replacement at a new term resets the cache and re-scans from the start of the log.
+#[derive(Debug, Default, Clone, Copy)]
+struct LogScanCache {
+    snapshot_index: u64,
+    last_index: u64,
+    last_term: u64,
+    log_bytes: usize,
+    first_non_legacy_index: Option<u64>,
+    has_adopt_apply_level_above_one: bool,
+    #[cfg(test)]
+    entries_scanned: u64,
+}
+
+impl LogScanCache {
+    fn sync(&mut self, node: &RaftNode) {
+        let start_pos = if self.snapshot_index == node.snapshot_index
+            && let Some(cached_len) = self
+                .last_index
+                .checked_sub(node.snapshot_index)
+                .and_then(|n| usize::try_from(n).ok())
+            && cached_len > 0
+            && node
+                .log
+                .get(cached_len - 1)
+                .is_some_and(|e| e.index == self.last_index && e.term == self.last_term)
+        {
+            cached_len
+        } else {
+            self.snapshot_index = node.snapshot_index;
+            self.last_index = node.snapshot_index;
+            self.last_term = 0;
+            self.log_bytes = 0;
+            self.first_non_legacy_index = None;
+            self.has_adopt_apply_level_above_one = false;
+            0
+        };
+
+        for entry in &node.log[start_pos..] {
+            #[cfg(test)]
+            {
+                self.entries_scanned += 1;
+            }
+            self.log_bytes = self.log_bytes.saturating_add(entry.command.len());
+            if self.first_non_legacy_index.is_none() || !self.has_adopt_apply_level_above_one {
+                let head = log_command_head(&entry.command);
+                if self.first_non_legacy_index.is_none()
+                    && !log_entry_head_goes_on_legacy_action(head.as_ref(), entry.index, u64::MAX)
+                {
+                    self.first_non_legacy_index = Some(entry.index);
+                }
+                if !self.has_adopt_apply_level_above_one
+                    && head.as_ref().is_some_and(|h| {
+                        h.op == ADOPT_APPLY_LEVEL_OP
+                            && h.apply_level > crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+                    })
+                {
+                    self.has_adopt_apply_level_above_one = true;
+                }
+            }
+            self.last_index = entry.index;
+            self.last_term = entry.term;
+        }
+    }
+}
+
 struct ShardRaftRuntime {
     node: RaftNode,
     persisted_applied_index: u64,
@@ -6769,9 +6850,19 @@ struct ShardRaftRuntime {
     /// When a snapshot refused for its apply level was last logged; the log line repeats at most
     /// once a minute.
     snapshot_level_refusal_logged_at: Option<Instant>,
+    /// Incremental summary of `node.log` reused across empty heartbeats and snapshot-threshold
+    /// checks so each appended entry is scanned once.
+    log_scan_cache: LogScanCache,
 }
 
 impl ShardRaftRuntime {
+    /// Advance `log_scan_cache` across entries appended since the last scan (or reset and re-scan
+    /// on snapshot compaction, log shrink, or tail replacement) and return the current summary.
+    fn refresh_log_scan_cache(&mut self) -> LogScanCache {
+        self.log_scan_cache.sync(&self.node);
+        self.log_scan_cache
+    }
+
     /// Apply level this leader stamps on newly proposed entries: the highest of its durably
     /// recorded `active_apply_level` and any still-present [`MultiRaftCmd::AdoptApplyLevel`]
     /// entry already in its log. Because Raft commits and applies entries in index order, a later
@@ -9096,6 +9187,7 @@ impl ShardRaftGroup {
             apply_level_proposed: None,
             peer_apply_levels: HashMap::new(),
             snapshot_level_refusal_logged_at: None,
+            log_scan_cache: LogScanCache::default(),
         };
         rt.reset_election_deadline(cfg.election_timeout_ms, cfg.shard_id);
         let record_applied = cfg.db.prepare_raft_apply(cfg.shard_id)?;
@@ -9889,42 +9981,31 @@ impl ShardRaftGroup {
     /// `adopt_apply_level` entry remains in the in-memory log) or the request is a snapshot-point
     /// probe (`is_snapshot_probe`), return `0` so the probe never advances the peer's commit index.
     fn legacy_safe_commit_index_locked(
-        rt: &ShardRaftRuntime,
+        rt: &mut ShardRaftRuntime,
         raw_commit: u64,
         is_snapshot_probe: bool,
     ) -> u64 {
         if raw_commit == 0 || is_snapshot_probe {
             return 0;
         }
+        let scan = rt.refresh_log_scan_cache();
         if rt.node.snapshot_index > 0
             && rt.active_apply_level > crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+            && !scan.has_adopt_apply_level_above_one
         {
-            let adoption_still_in_log = rt.node.log.iter().any(|e| {
-                log_command_head(&e.command).is_some_and(|h| {
-                    h.op == ADOPT_APPLY_LEVEL_OP
-                        && h.apply_level > crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
-                })
-            });
-            if !adoption_still_in_log {
-                return 0;
-            }
+            return 0;
         }
-        for entry in &rt.node.log {
-            if entry.index > raw_commit {
-                break;
-            }
-            if !log_entry_goes_on_legacy_action(entry, raw_commit) {
-                return raw_commit.min(entry.index.saturating_sub(1));
-            }
+        match scan.first_non_legacy_index {
+            Some(first_non_legacy) => raw_commit.min(first_non_legacy.saturating_sub(1)),
+            None => raw_commit,
         }
-        raw_commit
     }
 
     fn legacy_safe_commit_index(&self, req: &AppendEntriesReq, is_snapshot_probe: bool) -> u64 {
-        let Ok(rt) = self.runtime.lock() else {
+        let Ok(mut rt) = self.runtime.lock() else {
             return 0;
         };
-        Self::legacy_safe_commit_index_locked(&rt, req.leader_commit, is_snapshot_probe)
+        Self::legacy_safe_commit_index_locked(&mut rt, req.leader_commit, is_snapshot_probe)
     }
 
     fn cap_legacy_append_commit(&self, req: &mut AppendEntriesReq, is_snapshot_probe: bool) {
@@ -9938,25 +10019,32 @@ impl ShardRaftGroup {
     /// ordinary batch is built. Reads one entry, so no batch or snapshot is copied under the lock.
     /// A [`ROUTED_REPLICATION_BARRIER_OP`] entry at or below this leader's commit index counts as
     /// legacy here, as in [`route_append_batch`], so the peer receives it and halts there.
-    fn legacy_peer_probe_locked(rt: &ShardRaftRuntime, peer_id: u64) -> Option<AppendEntriesReq> {
+    fn legacy_peer_probe_locked(
+        rt: &mut ShardRaftRuntime,
+        peer_id: u64,
+    ) -> Option<AppendEntriesReq> {
         if Self::peer_takes_routed_replication_locked(rt, peer_id) {
             return None;
         }
-        let node = &rt.node;
-        let next_idx = *node.next_index.get(&peer_id).unwrap_or(&1);
-        let (prev_log_index, is_snapshot_probe) =
-            if node.snapshot_index > 0 && next_idx <= node.snapshot_index {
-                (node.snapshot_index, true)
-            } else {
-                let pos = next_idx.checked_sub(node.snapshot_index + 1)?;
-                let entry = node.log.get(usize::try_from(pos).ok()?)?;
-                if log_entry_goes_on_legacy_action(entry, node.commit_index) {
-                    return None;
-                }
-                (next_idx - 1, false)
-            };
+        let (prev_log_index, is_snapshot_probe, commit_index) = {
+            let node = &rt.node;
+            let next_idx = *node.next_index.get(&peer_id).unwrap_or(&1);
+            let (prev_log_index, is_snapshot_probe) =
+                if node.snapshot_index > 0 && next_idx <= node.snapshot_index {
+                    (node.snapshot_index, true)
+                } else {
+                    let pos = next_idx.checked_sub(node.snapshot_index + 1)?;
+                    let entry = node.log.get(usize::try_from(pos).ok()?)?;
+                    if log_entry_goes_on_legacy_action(entry, node.commit_index) {
+                        return None;
+                    }
+                    (next_idx - 1, false)
+                };
+            (prev_log_index, is_snapshot_probe, node.commit_index)
+        };
         let leader_commit =
-            Self::legacy_safe_commit_index_locked(rt, node.commit_index, is_snapshot_probe);
+            Self::legacy_safe_commit_index_locked(rt, commit_index, is_snapshot_probe);
+        let node = &rt.node;
         Some(AppendEntriesReq {
             term: node.current_term,
             leader_id: node.node_id,
@@ -13007,15 +13095,14 @@ impl ShardRaftGroup {
                 && self
                     .runtime
                     .lock()
-                    .map(|rt| {
+                    .map(|mut rt| {
                         if rt.snapshot_install_pending()
                             || rt.persisted_applied_index <= rt.node.snapshot_index
                         {
                             return false;
                         }
                         let over_threshold = self.snapshot_threshold > 0 && {
-                            let log_bytes: usize =
-                                rt.node.log.iter().map(|e| e.command.len()).sum();
+                            let log_bytes = rt.refresh_log_scan_cache().log_bytes;
                             rt.node.log.len() >= self.snapshot_threshold
                                 || log_bytes >= SNAPSHOT_LOG_BYTES_CAP
                         };
@@ -19041,7 +19128,7 @@ impl ShardRaftGroup {
                 // probe instead of a snapshot or a batch it cannot take. Checked after the held
                 // peer's probe, which ships nothing either and never moves the peer's indexes,
                 // and before every snapshot, so an expired hold never sends one to such a peer.
-                if let Some(probe) = Self::legacy_peer_probe_locked(&rt, peer_id) {
+                if let Some(probe) = Self::legacy_peer_probe_locked(&mut rt, peer_id) {
                     // Listed under `snapshot_held_peers` instead while it needs the snapshot.
                     rt.snapshot_send_blocked.remove(&peer_id);
                     Some(PeerGroupRpc::LegacyProbe(probe))
@@ -71360,6 +71447,554 @@ mod tests {
 
         drop(follower);
         drop(leader);
+        let _ = fs::remove_dir_all(&fdir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn full_walk_legacy_safe_commit(
+        rt: &ShardRaftRuntime,
+        raw_commit: u64,
+        is_snapshot_probe: bool,
+    ) -> u64 {
+        if raw_commit == 0 || is_snapshot_probe {
+            return 0;
+        }
+        if rt.node.snapshot_index > 0
+            && rt.active_apply_level > crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+        {
+            let adoption_still_in_log = rt.node.log.iter().any(|e| {
+                log_command_head(&e.command).is_some_and(|h| {
+                    h.op == ADOPT_APPLY_LEVEL_OP
+                        && h.apply_level > crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+                })
+            });
+            if !adoption_still_in_log {
+                return 0;
+            }
+        }
+        for entry in &rt.node.log {
+            if entry.index > raw_commit {
+                break;
+            }
+            if !log_entry_goes_on_legacy_action(entry, raw_commit) {
+                return raw_commit.min(entry.index.saturating_sub(1));
+            }
+        }
+        raw_commit
+    }
+
+    fn assert_log_scan_cache_matches_full_walk(rt: &mut ShardRaftRuntime, label: &str) {
+        let expected_bytes: usize = rt.node.log.iter().map(|e| e.command.len()).sum();
+        let expected_first_non_legacy = rt
+            .node
+            .log
+            .iter()
+            .find(|e| !log_entry_goes_on_legacy_action(e, u64::MAX))
+            .map(|e| e.index);
+        let expected_has_adopt = rt.node.log.iter().any(|e| {
+            log_command_head(&e.command).is_some_and(|h| {
+                h.op == ADOPT_APPLY_LEVEL_OP
+                    && h.apply_level > crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+            })
+        });
+
+        let scan = rt.refresh_log_scan_cache();
+        assert_eq!(scan.log_bytes, expected_bytes, "{label}: log_bytes mismatch");
+        assert_eq!(
+            scan.first_non_legacy_index, expected_first_non_legacy,
+            "{label}: first_non_legacy_index mismatch"
+        );
+        assert_eq!(
+            scan.has_adopt_apply_level_above_one, expected_has_adopt,
+            "{label}: has_adopt_apply_level_above_one mismatch"
+        );
+
+        let scanned_after_sync = rt.log_scan_cache.entries_scanned;
+        let last_idx = rt.node.last_log_index();
+        let mut commits: Vec<u64> = (0..=last_idx.saturating_add(2)).collect();
+        commits.push(u64::MAX);
+        for raw_commit in commits {
+            for is_snapshot_probe in [false, true] {
+                let expected = full_walk_legacy_safe_commit(rt, raw_commit, is_snapshot_probe);
+                let actual = ShardRaftGroup::legacy_safe_commit_index_locked(
+                    rt,
+                    raw_commit,
+                    is_snapshot_probe,
+                );
+                assert_eq!(
+                    actual, expected,
+                    "{label}: legacy_safe_commit mismatch for raw_commit={raw_commit}, probe={is_snapshot_probe}"
+                );
+            }
+        }
+        assert_eq!(
+            rt.log_scan_cache.entries_scanned, scanned_after_sync,
+            "{label}: repeated legacy_safe_commit queries must not re-scan log entries"
+        );
+    }
+
+    #[test]
+    fn raft_log_scan_cache_ten_empty_heartbeats_read_each_entry_once() -> Result<()> {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
+
+        let dir = temp_dir("log_scan_cache_hb_once");
+        let _ = fs::remove_dir_all(&dir);
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19986".to_string());
+        let cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:19985", peers, dir.join("raft"), db);
+        let leader = ShardRaftGroup::open(cfg)?;
+
+        const ENTRY_COUNT: u64 = 1_000;
+        let noop_l1 = MultiRaftCmd::Noop.to_log_bytes(APPLY_LEVEL_MIN);
+        let entries_l1: Vec<RaftLogEntry> = (1..=ENTRY_COUNT)
+            .map(|index| RaftLogEntry {
+                index,
+                term: 2,
+                command: noop_l1.clone(),
+            })
+            .collect();
+        let expected_l1_bytes: usize = entries_l1.iter().map(|e| e.command.len()).sum();
+
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let resp = rt.node.handle_append_entries(&AppendEntriesReq {
+                term: 2,
+                leader_id: 2,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: entries_l1,
+                leader_commit: ENTRY_COUNT,
+            })?;
+            assert!(resp.success);
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            rt.node.commit_index = ENTRY_COUNT;
+            rt.node.last_applied = ENTRY_COUNT;
+            rt.node.next_index.insert(2, ENTRY_COUNT + 1);
+            rt.node.match_index.insert(2, ENTRY_COUNT);
+            assert_eq!(rt.log_scan_cache.entries_scanned, 0);
+        }
+
+        let empty_hb = AppendEntriesReq {
+            term: 2,
+            leader_id: 1,
+            prev_log_index: ENTRY_COUNT,
+            prev_log_term: 2,
+            entries: Vec::new(),
+            leader_commit: ENTRY_COUNT,
+        };
+        leader.record_peer_ops(2, None);
+
+        for round in 0..10 {
+            let (hb_out, routed) = prepare_append_for_peer(&leader, 2, empty_hb.clone());
+            assert!(!routed, "level-1 heartbeat round {round} must stay on legacy action");
+            assert_eq!(hb_out.leader_commit, ENTRY_COUNT);
+            let scanned = leader.runtime.lock().unwrap().log_scan_cache.entries_scanned;
+            assert_eq!(
+                scanned, ENTRY_COUNT,
+                "round {round}: 10 empty heartbeats must scan each of 1,000 entries once"
+            );
+        }
+
+        // Cached log-byte sum reuses the exact same scan without re-reading any entry.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let scan = rt.refresh_log_scan_cache();
+            assert_eq!(scan.log_bytes, expected_l1_bytes);
+            assert_eq!(rt.log_scan_cache.entries_scanned, ENTRY_COUNT);
+        }
+
+        // Appending 5 newer entries scans only those 5 entries across 10 more empty heartbeats.
+        let new_tip = {
+            let mut rt = leader.runtime.lock().unwrap();
+            let mut last = ENTRY_COUNT;
+            for _ in 0..5 {
+                last = rt
+                    .node
+                    .propose(MultiRaftCmd::Noop.to_log_bytes(APPLY_LEVEL_MIN))?;
+            }
+            rt.node.commit_index = last;
+            last
+        };
+        let empty_hb_after_append = AppendEntriesReq {
+            term: 2,
+            leader_id: 1,
+            prev_log_index: new_tip,
+            prev_log_term: 2,
+            entries: Vec::new(),
+            leader_commit: new_tip,
+        };
+        for round in 0..10 {
+            let (hb_out, routed) =
+                prepare_append_for_peer(&leader, 2, empty_hb_after_append.clone());
+            assert!(!routed);
+            assert_eq!(hb_out.leader_commit, new_tip);
+            let scanned = leader.runtime.lock().unwrap().log_scan_cache.entries_scanned;
+            assert_eq!(
+                scanned,
+                ENTRY_COUNT + 5,
+                "post-append round {round}: only the 5 new entries should be scanned"
+            );
+        }
+
+        // Compact past an adoption at level 2 and append 1,000 level-2 entries: 10 empty
+        // heartbeats still scan each of those 1,000 entries only once.
+        let l2_tip = {
+            let mut rt = leader.runtime.lock().unwrap();
+            let adopt_idx = rt.node.propose(
+                MultiRaftCmd::AdoptApplyLevel {
+                    level: APPLY_LEVEL_MAX,
+                }
+                .to_log_bytes(APPLY_LEVEL_MAX),
+            )?;
+            rt.node.commit_index = adopt_idx;
+            rt.node.last_applied = adopt_idx;
+            rt.active_apply_level = APPLY_LEVEL_MAX;
+            rt.node.compact_log(adopt_idx, b"snapshot-l2".to_vec())?;
+            let noop_l2 = MultiRaftCmd::Noop.to_log_bytes(APPLY_LEVEL_MAX);
+            let entries_l2: Vec<RaftLogEntry> = (1..=ENTRY_COUNT)
+                .map(|offset| RaftLogEntry {
+                    index: adopt_idx + offset,
+                    term: 3,
+                    command: noop_l2.clone(),
+                })
+                .collect();
+            let resp = rt.node.handle_append_entries(&AppendEntriesReq {
+                term: 3,
+                leader_id: 2,
+                prev_log_index: adopt_idx,
+                prev_log_term: 2,
+                entries: entries_l2,
+                leader_commit: adopt_idx + ENTRY_COUNT,
+            })?;
+            assert!(resp.success);
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 3;
+            rt.node.commit_index = adopt_idx + ENTRY_COUNT;
+            rt.node.last_applied = adopt_idx + ENTRY_COUNT;
+            adopt_idx + ENTRY_COUNT
+        };
+        let scanned_before_l2 = leader.runtime.lock().unwrap().log_scan_cache.entries_scanned;
+        let empty_hb_l2 = AppendEntriesReq {
+            term: 3,
+            leader_id: 1,
+            prev_log_index: l2_tip,
+            prev_log_term: 3,
+            entries: Vec::new(),
+            leader_commit: l2_tip,
+        };
+        leader.record_peer_ops(2, Some(advertised_capabilities()));
+        for round in 0..10 {
+            let (hb_out, routed) = prepare_append_for_peer(&leader, 2, empty_hb_l2.clone());
+            assert!(
+                routed,
+                "level-2 heartbeat round {round} for routed peer must promote onto routed action"
+            );
+            assert_eq!(hb_out.leader_commit, l2_tip);
+            let scanned = leader.runtime.lock().unwrap().log_scan_cache.entries_scanned;
+            assert_eq!(
+                scanned - scanned_before_l2,
+                ENTRY_COUNT,
+                "level-2 round {round}: 10 empty heartbeats must scan each of 1,000 entries once"
+            );
+        }
+
+        drop(leader);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn raft_log_scan_cache_matches_full_walk_across_levels_compaction_and_tail_replacement(
+    ) -> Result<()> {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
+
+        let dir = temp_dir("log_scan_cache_parity");
+        let _ = fs::remove_dir_all(&dir);
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19988".to_string());
+        let cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:19987", peers, dir.join("raft"), db);
+        let group = ShardRaftGroup::open(cfg)?;
+
+        let noop_l1 = MultiRaftCmd::Noop.to_log_bytes(APPLY_LEVEL_MIN);
+        let barrier_l1 = MultiRaftCmd::RoutedReplicationBarrier.to_log_bytes(APPLY_LEVEL_MIN);
+        let non_legacy_l1 = MultiRaftCmd::ActivateFeature {
+            feature: SPAN_PARTS_FEATURE.to_string(),
+        }
+        .to_log_bytes(APPLY_LEVEL_MIN);
+        let adopt_l2 = MultiRaftCmd::AdoptApplyLevel {
+            level: APPLY_LEVEL_MAX,
+        }
+        .to_log_bytes(APPLY_LEVEL_MAX);
+        let noop_l2 = MultiRaftCmd::Noop.to_log_bytes(APPLY_LEVEL_MAX);
+
+        // 1. Empty log at level 1.
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            assert_log_scan_cache_matches_full_walk(&mut rt, "empty-level1");
+        }
+
+        // 2. Level-1 log with legacy entries, a routed-replication barrier, and a non-legacy op
+        //    followed by a trailing legacy entry.
+        group.record_peer_ops(2, None);
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            let resp = rt.node.handle_append_entries(&AppendEntriesReq {
+                term: 1,
+                leader_id: 2,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: noop_l1.clone(),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: barrier_l1.clone(),
+                    },
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: noop_l1.clone(),
+                    },
+                    RaftLogEntry {
+                        index: 4,
+                        term: 1,
+                        command: non_legacy_l1.clone(),
+                    },
+                    RaftLogEntry {
+                        index: 5,
+                        term: 1,
+                        command: noop_l1.clone(),
+                    },
+                ],
+                leader_commit: 5,
+            })?;
+            assert!(resp.success);
+            assert_log_scan_cache_matches_full_walk(&mut rt, "level1-mixed");
+
+            // Also verify `legacy_peer_probe_locked` uses the cached summary identically.
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 1;
+            rt.node.commit_index = 5;
+            rt.node.next_index.insert(2, 4);
+            let probe = ShardRaftGroup::legacy_peer_probe_locked(&mut rt, 2)
+                .expect("legacy peer at non-legacy entry 4 must receive probe");
+            assert_eq!(probe.prev_log_index, 3);
+            assert_eq!(probe.leader_commit, full_walk_legacy_safe_commit(&rt, 5, false));
+            assert_eq!(probe.leader_commit, 3);
+        }
+
+        // 3. Level 2 with `adopt_apply_level(2)` appearing AFTER an earlier non-legacy entry:
+        //    check before snapshot, after snapshot before adoption, after snapshot past adoption,
+        //    and after snapshot to the compacted tip.
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            let adopt_idx = rt.node.propose(adopt_l2.clone())?;
+            let l2_idx = rt.node.propose(noop_l2.clone())?;
+            assert_eq!(adopt_idx, 6);
+            assert_eq!(l2_idx, 7);
+            rt.node.commit_index = l2_idx;
+            rt.node.last_applied = l2_idx;
+            rt.active_apply_level = APPLY_LEVEL_MAX;
+            assert_log_scan_cache_matches_full_walk(&mut rt, "level2-before-snapshot");
+            assert!(rt.log_scan_cache.has_adopt_apply_level_above_one);
+            assert_eq!(rt.log_scan_cache.first_non_legacy_index, Some(4));
+
+            // Compact to index 2: `adopt_apply_level(2)` at index 6 is still in the log.
+            let before_compact_scans = rt.log_scan_cache.entries_scanned;
+            rt.node.compact_log(2, b"snap-2".to_vec())?;
+            assert_log_scan_cache_matches_full_walk(&mut rt, "level2-compact-before-adopt");
+            assert!(rt.log_scan_cache.has_adopt_apply_level_above_one);
+            assert_eq!(
+                rt.log_scan_cache.entries_scanned - before_compact_scans,
+                rt.node.log.len() as u64,
+                "snapshot advance must reset and re-scan remaining log entries"
+            );
+            rt.node.next_index.insert(2, 1);
+            let snap_probe = ShardRaftGroup::legacy_peer_probe_locked(&mut rt, 2)
+                .expect("legacy peer behind snapshot must receive snapshot-point probe");
+            assert_eq!(snap_probe.prev_log_index, 2);
+            assert_eq!(snap_probe.leader_commit, 0);
+
+            // Compact to index 6: `adopt_apply_level(2)` is now compacted into the snapshot.
+            rt.node.compact_log(adopt_idx, b"snap-6".to_vec())?;
+            assert_log_scan_cache_matches_full_walk(&mut rt, "level2-compact-past-adopt");
+            assert!(!rt.log_scan_cache.has_adopt_apply_level_above_one);
+            assert_eq!(
+                ShardRaftGroup::legacy_safe_commit_index_locked(&mut rt, l2_idx, false),
+                0
+            );
+
+            // Compact to tip (empty log) at level 2.
+            rt.node.compact_log(l2_idx, b"snap-7".to_vec())?;
+            assert!(rt.node.log.is_empty());
+            assert_log_scan_cache_matches_full_walk(&mut rt, "level2-compact-tip");
+            assert_eq!(rt.log_scan_cache.log_bytes, 0);
+        }
+
+        // 4. Tail replacements via Raft conflict truncation: shorter, same-length, longer, and
+        //    after a non-zero snapshot index.
+        let fdir = temp_dir("log_scan_cache_tail_replace");
+        let _ = fs::remove_dir_all(&fdir);
+        let fdb = Arc::new(TrajectDb::open(DbConfig::new(fdir.join("db")))?);
+        let mut fpeers = HashMap::new();
+        fpeers.insert(1u64, "127.0.0.1:19989".to_string());
+        let fcfg = ShardRaftConfig::new(0, 2, "127.0.0.1:19990", fpeers, fdir.join("raft"), fdb);
+        let follower = ShardRaftGroup::open(fcfg)?;
+
+        {
+            let mut rt = follower.runtime.lock().unwrap();
+            // Committed prefix 1..=4 (term 1, legacy), uncommitted tail 5..=8 (term 2) containing
+            // non-legacy at 6 and `adopt_apply_level(2)` at 7.
+            let resp = rt.node.handle_append_entries(&AppendEntriesReq {
+                term: 2,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry { index: 1, term: 1, command: noop_l1.clone() },
+                    RaftLogEntry { index: 2, term: 1, command: noop_l1.clone() },
+                    RaftLogEntry { index: 3, term: 1, command: noop_l1.clone() },
+                    RaftLogEntry { index: 4, term: 1, command: noop_l1.clone() },
+                    RaftLogEntry { index: 5, term: 2, command: noop_l1.clone() },
+                    RaftLogEntry { index: 6, term: 2, command: non_legacy_l1.clone() },
+                    RaftLogEntry { index: 7, term: 2, command: adopt_l2.clone() },
+                    RaftLogEntry { index: 8, term: 2, command: noop_l2.clone() },
+                ],
+                leader_commit: 4,
+            })?;
+            assert!(resp.success);
+            assert_log_scan_cache_matches_full_walk(&mut rt, "tail-initial-8");
+
+            // 4a. Shorter replacement: term 3 leader replaces 5..=8 with 5..=6 (all legacy).
+            let resp = rt.node.handle_append_entries(&AppendEntriesReq {
+                term: 3,
+                leader_id: 1,
+                prev_log_index: 4,
+                prev_log_term: 1,
+                entries: vec![
+                    RaftLogEntry { index: 5, term: 3, command: noop_l1.clone() },
+                    RaftLogEntry { index: 6, term: 3, command: noop_l1.clone() },
+                ],
+                leader_commit: 4,
+            })?;
+            assert!(resp.success);
+            assert_eq!(rt.node.log.len(), 6);
+            assert_log_scan_cache_matches_full_walk(&mut rt, "tail-replaced-shorter");
+            assert_eq!(rt.log_scan_cache.first_non_legacy_index, None);
+            assert!(!rt.log_scan_cache.has_adopt_apply_level_above_one);
+
+            // 4b. Same-length replacement at a new term: term 4 replaces 5..=6 (len stays 6) with
+            //     non-legacy + `adopt_apply_level(2)` (different term at index 6!).
+            let resp = rt.node.handle_append_entries(&AppendEntriesReq {
+                term: 4,
+                leader_id: 1,
+                prev_log_index: 4,
+                prev_log_term: 1,
+                entries: vec![
+                    RaftLogEntry { index: 5, term: 4, command: non_legacy_l1.clone() },
+                    RaftLogEntry { index: 6, term: 4, command: adopt_l2.clone() },
+                ],
+                leader_commit: 4,
+            })?;
+            assert!(resp.success);
+            assert_eq!(rt.node.log.len(), 6);
+            assert_log_scan_cache_matches_full_walk(&mut rt, "tail-replaced-same-length");
+            assert_eq!(rt.log_scan_cache.first_non_legacy_index, Some(5));
+            assert!(rt.log_scan_cache.has_adopt_apply_level_above_one);
+
+            // 4c. Longer replacement at a new term: term 5 replaces 5..=6 with 5..=9 (all legacy,
+            //     len grows 6 -> 9 while term at index 6 changes 4 -> 5!).
+            let resp = rt.node.handle_append_entries(&AppendEntriesReq {
+                term: 5,
+                leader_id: 1,
+                prev_log_index: 4,
+                prev_log_term: 1,
+                entries: vec![
+                    RaftLogEntry { index: 5, term: 5, command: noop_l1.clone() },
+                    RaftLogEntry { index: 6, term: 5, command: barrier_l1.clone() },
+                    RaftLogEntry { index: 7, term: 5, command: noop_l1.clone() },
+                    RaftLogEntry { index: 8, term: 5, command: noop_l1.clone() },
+                    RaftLogEntry { index: 9, term: 5, command: noop_l1.clone() },
+                ],
+                leader_commit: 4,
+            })?;
+            assert!(resp.success);
+            assert_eq!(rt.node.log.len(), 9);
+            assert_log_scan_cache_matches_full_walk(&mut rt, "tail-replaced-longer");
+            assert_eq!(rt.log_scan_cache.first_non_legacy_index, None);
+            assert!(!rt.log_scan_cache.has_adopt_apply_level_above_one);
+
+            // 4d. Snapshot compaction at index 4 (level 1), followed by tail replacement at term 6
+            //     and compaction to tip.
+            rt.node.last_applied = 4;
+            rt.node.compact_log(4, b"snap-4-l1".to_vec())?;
+            assert_log_scan_cache_matches_full_walk(&mut rt, "level1-after-snapshot");
+            let resp = rt.node.handle_append_entries(&AppendEntriesReq {
+                term: 6,
+                leader_id: 1,
+                prev_log_index: 5,
+                prev_log_term: 5,
+                entries: vec![
+                    RaftLogEntry { index: 6, term: 6, command: non_legacy_l1.clone() },
+                    RaftLogEntry { index: 7, term: 6, command: adopt_l2.clone() },
+                    RaftLogEntry { index: 8, term: 6, command: noop_l2.clone() },
+                    RaftLogEntry { index: 9, term: 6, command: noop_l2.clone() },
+                ],
+                leader_commit: 4,
+            })?;
+            assert!(resp.success);
+            assert_log_scan_cache_matches_full_walk(
+                &mut rt,
+                "level1-after-snapshot-tail-replaced-same-len",
+            );
+            assert_eq!(rt.log_scan_cache.first_non_legacy_index, Some(6));
+            assert!(rt.log_scan_cache.has_adopt_apply_level_above_one);
+
+            // Compact to tip while still at level 1 (only legacy entries up to index 5).
+            let resp = rt.node.handle_append_entries(&AppendEntriesReq {
+                term: 7,
+                leader_id: 1,
+                prev_log_index: 5,
+                prev_log_term: 5,
+                entries: vec![],
+                leader_commit: 5,
+            })?;
+            assert!(resp.success);
+            // Replace 6..=9 with single legacy entry at 6, commit 6, compact to 6 (empty log).
+            let resp = rt.node.handle_append_entries(&AppendEntriesReq {
+                term: 7,
+                leader_id: 1,
+                prev_log_index: 5,
+                prev_log_term: 5,
+                entries: vec![RaftLogEntry {
+                    index: 6,
+                    term: 7,
+                    command: noop_l1,
+                }],
+                leader_commit: 6,
+            })?;
+            assert!(resp.success);
+            assert_log_scan_cache_matches_full_walk(&mut rt, "level1-post-snapshot-shrink");
+            rt.node.last_applied = 6;
+            rt.node.compact_log(6, b"snap-6-l1".to_vec())?;
+            assert!(rt.node.log.is_empty());
+            assert_log_scan_cache_matches_full_walk(&mut rt, "level1-compact-tip-empty");
+            assert_eq!(
+                ShardRaftGroup::legacy_safe_commit_index_locked(&mut rt, 6, false),
+                6
+            );
+        }
+
+        drop(follower);
+        drop(group);
         let _ = fs::remove_dir_all(&fdir);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
