@@ -1005,3 +1005,291 @@ fn http_pitr_brackets_delete_and_refuses_unsafe_targets() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+
+fn unit_vec_128(dim_idx: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; 128];
+    v[dim_idx] = 1.0;
+    v
+}
+
+fn post_vectors_search_k10(db: &TrajectDb, v: &[f32]) -> (u16, String, JsonValue) {
+    use std::collections::HashMap;
+    use trajectdb::codec::json;
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+
+    let nums: Vec<String> = v.iter().map(|x| format!("{x:.1}")).collect();
+    let body = format!(r#"{{"vector":[{}],"k":10}}"#, nums.join(","));
+    let mut headers = HashMap::new();
+    headers.insert("content-type".into(), "application/json".into());
+    let req = HttpRequest {
+        method: "POST".into(),
+        path: "/api/v1/vectors/search".into(),
+        query: String::new(),
+        headers,
+        body: body.into_bytes(),
+    };
+    let resp = handle_request(db, &req);
+    let text = String::from_utf8_lossy(&resp.body).into_owned();
+    let parsed = json::parse(&text).unwrap_or(JsonValue::Null);
+    (resp.status, text, parsed)
+}
+
+struct PitrVoiceProbe<'a> {
+    vec: &'a [f32],
+    trace_id: TraceId,
+    span_id: SpanId,
+    token: &'a str,
+}
+
+fn assert_pitr_voice_erasure_state(
+    target_dir: &Path,
+    alice: &PitrVoiceProbe<'_>,
+    bob: &PitrVoiceProbe<'_>,
+    phase: &str,
+) -> Result<()> {
+    use trajectdb::storage::fulltext::FullTextIndex;
+
+    let db = TrajectDb::open_path(target_dir)?;
+    let alice_sid_hex = alice.span_id.to_hex();
+    let bob_sid_hex = bob.span_id.to_hex();
+
+    let raw_a = db.search_vector_raw(alice.vec, 10)?;
+    assert!(
+        !raw_a
+            .iter()
+            .any(|h| h.trace_id == alice.trace_id || h.span_id == alice.span_id),
+        "{phase}: raw vector search for A must not contain Alice's erased turn: {raw_a:?}"
+    );
+    let raw_b = db.search_vector_raw(bob.vec, 10)?;
+    let first_b = raw_b
+        .first()
+        .unwrap_or_else(|| panic!("{phase}: raw vector search for B returned no hits"));
+    assert_eq!(first_b.trace_id, bob.trace_id, "{phase}: {raw_b:?}");
+    assert_eq!(first_b.span_id, bob.span_id, "{phase}: {raw_b:?}");
+
+    let (st_a, txt_a, j_a) = post_vectors_search_k10(&db, alice.vec);
+    assert_eq!(st_a, 200, "{phase}: HTTP search A failed: {txt_a}");
+    let hits_a = j_a
+        .get("hits")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&[]);
+    assert!(
+        !hits_a.iter().any(|h| {
+            h.get("trace_id").and_then(|s| s.as_str()) == Some(alice.trace_id.to_hex().as_str())
+                || h.get("span_id").and_then(|s| s.as_str()) == Some(alice_sid_hex.as_str())
+        }),
+        "{phase}: HTTP search for A must not return Alice's erased turn: {txt_a}"
+    );
+
+    let (st_b, txt_b, j_b) = post_vectors_search_k10(&db, bob.vec);
+    assert_eq!(st_b, 200, "{phase}: HTTP search B failed: {txt_b}");
+    let first_http_b = j_b
+        .get("hits")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .unwrap_or_else(|| panic!("{phase}: HTTP search for B returned no hits: {txt_b}"));
+    assert_eq!(
+        first_http_b.get("trace_id").and_then(|s| s.as_str()),
+        Some(bob.trace_id.to_hex().as_str()),
+        "{phase}: HTTP search for B must return Bob's trace first: {txt_b}"
+    );
+    assert_eq!(
+        first_http_b.get("span_id").and_then(|s| s.as_str()),
+        Some(bob_sid_hex.as_str()),
+        "{phase}: HTTP search for B must return Bob's turn first: {txt_b}"
+    );
+
+    assert!(
+        !db.fulltext_has_scoped_document_for_test("", alice.trace_id, alice.span_id),
+        "{phase}: in-memory fulltext index must not retain Alice's erased turn"
+    );
+    assert!(
+        db.fulltext_has_scoped_document_for_test("", bob.trace_id, bob.span_id),
+        "{phase}: in-memory fulltext index must contain Bob's live turn"
+    );
+    let ft_a = db.search_fulltext(alice.token, 10)?;
+    assert!(
+        ft_a.is_empty(),
+        "{phase}: fulltext search must not return Alice's erased turn: {ft_a:?}"
+    );
+    let ft_b = db.search_fulltext(bob.token, 10)?;
+    assert!(
+        ft_b.iter().any(|h| h.doc_ref.trace_id == bob.trace_id),
+        "{phase}: fulltext search must return Bob's turn: {ft_b:?}"
+    );
+
+    let disk_ft = FullTextIndex::load(target_dir.join("indexes").join("fulltext.tidx"))?;
+    assert!(
+        !disk_ft.has_scoped_document("", alice.trace_id, alice.span_id),
+        "{phase}: persisted fulltext.tidx must not contain Alice's erased turn"
+    );
+    assert!(
+        disk_ft.has_scoped_document("", bob.trace_id, bob.span_id),
+        "{phase}: persisted fulltext.tidx must contain Bob's live turn"
+    );
+    Ok(())
+}
+
+#[test]
+fn pitr_plain_restore_excludes_erased_voice_turn_from_indexes() -> Result<()> {
+    use trajectdb::multimodal::VoiceTurn;
+
+    let root = test_dir();
+    let src = root.join("source");
+    let dst = root.join("restored_plain");
+    let db = TrajectDb::open(pitr_config(&root, &src))?;
+
+    let trace_a = TraceId::new_random();
+    let trace_b = TraceId::new_random();
+    let vec_a = unit_vec_128(12);
+    let vec_b = unit_vec_128(13);
+    let alice_tok = "alicepitrplainvoice128";
+    let bob_tok = "bobpitrplainvoice128";
+
+    db.put_voice_turn(VoiceTurn {
+        turn_id: "vt_alice_pitr_plain".into(),
+        trace_id: trace_a,
+        span_id: None,
+        user_id: "alice".into(),
+        turn_index: 0,
+        speech_start_ns: 1_000,
+        speech_end_ns: 2_000,
+        spoken_text: alice_tok.into(),
+        embedding: Some(vec_a.clone()),
+        ..VoiceTurn::default()
+    })?;
+    db.put_voice_turn(VoiceTurn {
+        turn_id: "vt_bob_pitr_plain".into(),
+        trace_id: trace_b,
+        span_id: None,
+        user_id: "bob".into(),
+        turn_index: 0,
+        speech_start_ns: 1_100,
+        speech_end_ns: 2_100,
+        spoken_text: bob_tok.into(),
+        embedding: Some(vec_b.clone()),
+        ..VoiceTurn::default()
+    })?;
+
+    let alice_sid = db
+        .search_vector_raw(&vec_a, 1)?
+        .into_iter()
+        .next()
+        .expect("Alice turn indexed before DELETE USER")
+        .span_id;
+    let bob_sid = db
+        .search_vector_raw(&vec_b, 1)?
+        .into_iter()
+        .next()
+        .expect("Bob turn indexed before DELETE USER")
+        .span_id;
+
+    db.query("DELETE USER 'alice'")?;
+    let last_lsn = db.wal_last_lsn();
+    restore(&db, &src, &dst, last_lsn)?;
+    drop(db);
+
+    assert_pitr_voice_erasure_state(
+        &dst,
+        &PitrVoiceProbe {
+            vec: &vec_a,
+            trace_id: trace_a,
+            span_id: alice_sid,
+            token: alice_tok,
+        },
+        &PitrVoiceProbe {
+            vec: &vec_b,
+            trace_id: trace_b,
+            span_id: bob_sid,
+            token: bob_tok,
+        },
+        "plain RESTORE PITR after DELETE USER",
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn pitr_base_backup_restore_excludes_erased_voice_turn_from_indexes() -> Result<()> {
+    use trajectdb::multimodal::VoiceTurn;
+
+    let root = test_dir();
+    let src = root.join("source");
+    let backup = root.join("backup_before_erasure");
+    let dst = root.join("restored_base");
+    let db = TrajectDb::open(pitr_config(&root, &src))?;
+
+    let trace_a = TraceId::new_random();
+    let trace_b = TraceId::new_random();
+    let vec_a = unit_vec_128(14);
+    let vec_b = unit_vec_128(15);
+    let alice_tok = "alicepitrbasevoice128";
+    let bob_tok = "bobpitrbasevoice128";
+
+    db.put_voice_turn(VoiceTurn {
+        turn_id: "vt_alice_pitr_base".into(),
+        trace_id: trace_a,
+        span_id: None,
+        user_id: "alice".into(),
+        turn_index: 0,
+        speech_start_ns: 1_000,
+        speech_end_ns: 2_000,
+        spoken_text: alice_tok.into(),
+        embedding: Some(vec_a.clone()),
+        ..VoiceTurn::default()
+    })?;
+    db.put_voice_turn(VoiceTurn {
+        turn_id: "vt_bob_pitr_base".into(),
+        trace_id: trace_b,
+        span_id: None,
+        user_id: "bob".into(),
+        turn_index: 0,
+        speech_start_ns: 1_100,
+        speech_end_ns: 2_100,
+        spoken_text: bob_tok.into(),
+        embedding: Some(vec_b.clone()),
+        ..VoiceTurn::default()
+    })?;
+
+    let alice_sid = db
+        .search_vector_raw(&vec_a, 1)?
+        .into_iter()
+        .next()
+        .expect("Alice turn indexed before backup")
+        .span_id;
+    let bob_sid = db
+        .search_vector_raw(&vec_b, 1)?
+        .into_iter()
+        .next()
+        .expect("Bob turn indexed before backup")
+        .span_id;
+
+    db.flush()?;
+    db.backup_to(&backup)?;
+
+    db.query("DELETE USER 'alice'")?;
+    let last_lsn = db.wal_last_lsn();
+    restore_from_backup(&db, &src, &dst, last_lsn, &backup)?;
+    drop(db);
+
+    assert_pitr_voice_erasure_state(
+        &dst,
+        &PitrVoiceProbe {
+            vec: &vec_a,
+            trace_id: trace_a,
+            span_id: alice_sid,
+            token: alice_tok,
+        },
+        &PitrVoiceProbe {
+            vec: &vec_b,
+            trace_id: trace_b,
+            span_id: bob_sid,
+            token: bob_tok,
+        },
+        "RESTORE PITR BASE from pre-erasure backup",
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

@@ -6460,7 +6460,7 @@ fn vector_search_body_k10(v: &[f32]) -> String {
 struct VoiceTurnProbe<'a> {
     vec: &'a [f32],
     trace_id: TraceId,
-    span_id_hex: &'a str,
+    span_id: SpanId,
     token: &'a str,
 }
 
@@ -6470,11 +6470,13 @@ fn assert_alice_absent_and_bob_first(
     bob: &VoiceTurnProbe<'_>,
     phase: &str,
 ) {
+    let alice_sid_hex = alice.span_id.to_hex();
+    let bob_sid_hex = bob.span_id.to_hex();
     let raw_a = db.search_vector_raw(alice.vec, 10).unwrap();
     assert!(
         !raw_a
             .iter()
-            .any(|h| h.trace_id == alice.trace_id || h.span_id.to_hex() == alice.span_id_hex),
+            .any(|h| h.trace_id == alice.trace_id || h.span_id == alice.span_id),
         "{phase}: raw search for vector A must not return Alice's erased turn: {raw_a:?}"
     );
     let raw_b = db.search_vector_raw(bob.vec, 10).unwrap();
@@ -6486,8 +6488,7 @@ fn assert_alice_absent_and_bob_first(
         "{phase}: raw search for vector B must return Bob's trace first: {raw_b:?}"
     );
     assert_eq!(
-        first_raw_b.span_id.to_hex(),
-        bob.span_id_hex,
+        first_raw_b.span_id, bob.span_id,
         "{phase}: raw search for vector B must return Bob's turn first: {raw_b:?}"
     );
 
@@ -6508,7 +6509,7 @@ fn assert_alice_absent_and_bob_first(
         })
         .unwrap_or_default();
     assert!(
-        !http_sids_a.iter().any(|s| s == alice.span_id_hex)
+        !http_sids_a.iter().any(|s| s == &alice_sid_hex)
             && !http_tids_a.iter().any(|t| t == &alice.trace_id.to_hex()),
         "{phase}: HTTP search for vector A must not return Alice's erased turn: {txt_a}"
     );
@@ -6522,8 +6523,17 @@ fn assert_alice_absent_and_bob_first(
     let http_sids_b = hit_span_ids(&j_b);
     assert_eq!(
         http_sids_b.first().map(String::as_str),
-        Some(bob.span_id_hex),
+        Some(bob_sid_hex.as_str()),
         "{phase}: HTTP search for vector B must return Bob's turn first: {txt_b}"
+    );
+
+    assert!(
+        !db.fulltext_has_scoped_document_for_test("", alice.trace_id, alice.span_id),
+        "{phase}: in-memory fulltext index must not retain Alice's erased turn"
+    );
+    assert!(
+        db.fulltext_has_scoped_document_for_test("", bob.trace_id, bob.span_id),
+        "{phase}: in-memory fulltext index must contain Bob's live turn"
     );
 
     let ft_a = db.search_fulltext(alice.token, 10).unwrap();
@@ -6607,19 +6617,19 @@ fn object_store_primary_open_skips_erased_voice_turn_after_delete_user() {
 
         db.query("DELETE USER 'alice'").unwrap();
         copy_dir_recursive(live_tmp.path(), crash_tmp.path());
-        (a_hit.span_id.to_hex(), b_hit.span_id.to_hex())
+        (a_hit.span_id, b_hit.span_id)
     };
 
     let alice_probe = VoiceTurnProbe {
         vec: &vec_a,
         trace_id: trace_a,
-        span_id_hex: &alice_sid,
+        span_id: alice_sid,
         token: alice_tok,
     };
     let bob_probe = VoiceTurnProbe {
         vec: &vec_b,
         trace_id: trace_b,
-        span_id_hex: &bob_sid,
+        span_id: bob_sid,
         token: bob_tok,
     };
 
@@ -6632,6 +6642,17 @@ fn object_store_primary_open_skips_erased_voice_turn_after_delete_user() {
             "first reopen after DELETE USER without flush",
         );
         db2.flush().unwrap();
+        let disk_ft =
+            trajectdb::storage::fulltext::FullTextIndex::load(crash_tmp.path().join("indexes").join("fulltext.tidx"))
+                .unwrap();
+        assert!(
+            !disk_ft.has_scoped_document("", trace_a, alice_sid),
+            "persisted fulltext.tidx must not contain Alice's erased turn after flush"
+        );
+        assert!(
+            disk_ft.has_scoped_document("", trace_b, bob_sid),
+            "persisted fulltext.tidx must contain Bob's live turn after flush"
+        );
     }
 
     {
@@ -6735,19 +6756,19 @@ fn object_store_primary_open_skips_erased_voice_turn_after_purge_trace_and_faile
         );
 
         copy_dir_recursive(live_tmp.path(), crash_tmp.path());
-        (a_hit.span_id.to_hex(), b_hit.span_id.to_hex())
+        (a_hit.span_id, b_hit.span_id)
     };
 
     let alice_probe = VoiceTurnProbe {
         vec: &vec_a,
         trace_id: trace_a,
-        span_id_hex: &alice_sid,
+        span_id: alice_sid,
         token: alice_tok,
     };
     let bob_probe = VoiceTurnProbe {
         vec: &vec_b,
         trace_id: trace_b,
-        span_id_hex: &bob_sid,
+        span_id: bob_sid,
         token: bob_tok,
     };
     let db2 = open_osp(crash_tmp.path());
@@ -6802,30 +6823,720 @@ fn open_replays_unflushed_live_voice_turn_into_vector_and_fulltext_indexes() {
                 .expect("Bob turn must be indexed before crash");
             assert_eq!(b_hit.trace_id, trace_b);
             copy_dir_recursive(live_tmp.path(), crash_tmp.path());
-            b_hit.span_id.to_hex()
+            b_hit.span_id
         };
 
+        let bob_sid_hex = bob_sid.to_hex();
         let db2 = open_db(crash_tmp.path());
         let raw_b = db2.search_vector_raw(&vec_b, 10).unwrap();
         let first_b = raw_b.first().unwrap_or_else(|| {
             panic!("osp={osp}: unflushed voice turn must be found after reopen")
         });
         assert_eq!(first_b.trace_id, trace_b);
-        assert_eq!(first_b.span_id.to_hex(), bob_sid);
+        assert_eq!(first_b.span_id, bob_sid);
 
         let (st_b, txt_b, j_b) =
             post_json(&db2, "/api/v1/vectors/search", &vector_search_body_k10(&vec_b));
         assert_eq!(st_b, 200, "osp={osp}: {txt_b}");
         assert_eq!(
             hit_span_ids(&j_b).first().map(String::as_str),
-            Some(bob_sid.as_str()),
+            Some(bob_sid_hex.as_str()),
             "osp={osp}: HTTP vector search must return unflushed voice turn first: {txt_b}"
+        );
+        assert!(
+            db2.fulltext_has_scoped_document_for_test("", trace_b, bob_sid),
+            "osp={osp}: in-memory fulltext index must contain replayed live voice turn"
         );
 
         let ft_b = db2.search_fulltext(bob_tok, 10).unwrap();
         assert!(
             ft_b.iter().any(|h| h.doc_ref.trace_id == trace_b),
             "osp={osp}: fulltext search must retain unflushed voice turn after reopen: {ft_b:?}"
+        );
+    }
+}
+
+
+#[test]
+fn follower_two_call_erasure_removes_voice_turn_from_vector_and_fulltext_indexes() {
+    use trajectdb::multimodal::VoiceTurn;
+    use trajectdb::storage::fulltext::FullTextIndex;
+
+    let leader_tmp = TempDirGuard::new("follower_voice_twocall_leader");
+    let follower_tmp = TempDirGuard::new("follower_voice_twocall_follower");
+    let open_db = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 128;
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let trace_a = TraceId::new_random();
+    let trace_b = TraceId::new_random();
+    let vec_a = unit_vec_128(5);
+    let vec_b = unit_vec_128(6);
+    let alice_tok = "alicevoicetwocallfollower128";
+    let bob_tok = "bobvoicetwocallfollower128";
+
+    let alice_turn = VoiceTurn {
+        turn_id: "vt_alice_follower_2call".into(),
+        trace_id: trace_a,
+        span_id: None,
+        user_id: "alice".into(),
+        turn_index: 0,
+        speech_start_ns: 1_000,
+        speech_end_ns: 2_000,
+        spoken_text: alice_tok.into(),
+        embedding: Some(vec_a.clone()),
+        ..VoiceTurn::default()
+    };
+    let bob_turn = VoiceTurn {
+        turn_id: "vt_bob_follower_2call".into(),
+        trace_id: trace_b,
+        span_id: None,
+        user_id: "bob".into(),
+        turn_index: 0,
+        speech_start_ns: 1_100,
+        speech_end_ns: 2_100,
+        spoken_text: bob_tok.into(),
+        embedding: Some(vec_b.clone()),
+        ..VoiceTurn::default()
+    };
+
+    let leader = open_db(leader_tmp.path());
+    leader.put_voice_turn(alice_turn).unwrap();
+    leader.put_voice_turn(bob_turn).unwrap();
+    let lsn_after_turns = leader.wal_last_lsn();
+
+    let alice_sid = leader
+        .search_vector_raw(&vec_a, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("Alice turn indexed on leader")
+        .span_id;
+    let bob_sid = leader
+        .search_vector_raw(&vec_b, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("Bob turn indexed on leader")
+        .span_id;
+
+    let alice_probe = VoiceTurnProbe {
+        vec: &vec_a,
+        trace_id: trace_a,
+        span_id: alice_sid,
+        token: alice_tok,
+    };
+    let bob_probe = VoiceTurnProbe {
+        vec: &vec_b,
+        trace_id: trace_b,
+        span_id: bob_sid,
+        token: bob_tok,
+    };
+
+    let turns_batch = leader.wal_entries_since(0, 1_000).unwrap();
+    leader.query("DELETE USER 'alice'").unwrap();
+    let erasure_batch = leader.wal_entries_since(lsn_after_turns, 1_000).unwrap();
+    assert!(
+        !erasure_batch.is_empty(),
+        "DELETE USER must emit at least one WAL entry"
+    );
+
+    {
+        let follower = open_db(follower_tmp.path());
+        follower.apply_replicated_wal_entries(turns_batch).unwrap();
+        assert!(
+            follower.fulltext_has_scoped_document_for_test("", trace_a, alice_sid),
+            "call 1 must index Alice's voice turn on follower"
+        );
+        assert!(
+            follower.fulltext_has_scoped_document_for_test("", trace_b, bob_sid),
+            "call 1 must index Bob's voice turn on follower"
+        );
+
+        follower
+            .apply_replicated_wal_entries(erasure_batch)
+            .unwrap();
+        assert_alice_absent_and_bob_first(
+            &follower,
+            &alice_probe,
+            &bob_probe,
+            "follower immediately after second call (DELETE USER)",
+        );
+
+        follower.flush().unwrap();
+        let disk_ft =
+            FullTextIndex::load(follower_tmp.path().join("indexes").join("fulltext.tidx")).unwrap();
+        assert!(
+            !disk_ft.has_scoped_document("", trace_a, alice_sid),
+            "follower persisted fulltext.tidx must not contain Alice's erased turn"
+        );
+        assert!(
+            disk_ft.has_scoped_document("", trace_b, bob_sid),
+            "follower persisted fulltext.tidx must contain Bob's live turn"
+        );
+    }
+
+    {
+        let reopened = open_db(follower_tmp.path());
+        assert_alice_absent_and_bob_first(
+            &reopened,
+            &alice_probe,
+            &bob_probe,
+            "follower after flush and reopen",
+        );
+    }
+}
+
+#[test]
+fn follower_reapply_same_batch_after_replicated_lsn_reset_skips_erased_voice_turn() {
+    use trajectdb::multimodal::VoiceTurn;
+    use trajectdb::storage::fulltext::FullTextIndex;
+
+    let leader_tmp = TempDirGuard::new("follower_voice_reapply_leader");
+    let follower_tmp = TempDirGuard::new("follower_voice_reapply_follower");
+    let open_db = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 128;
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let trace_a = TraceId::new_random();
+    let trace_b = TraceId::new_random();
+    let vec_a = unit_vec_128(7);
+    let vec_b = unit_vec_128(8);
+    let alice_tok = "alicevoicereapplybatch128";
+    let bob_tok = "bobvoicereapplybatch128";
+
+    let alice_turn = VoiceTurn {
+        turn_id: "vt_alice_follower_reapply".into(),
+        trace_id: trace_a,
+        span_id: None,
+        user_id: "alice".into(),
+        turn_index: 0,
+        speech_start_ns: 1_000,
+        speech_end_ns: 2_000,
+        spoken_text: alice_tok.into(),
+        embedding: Some(vec_a.clone()),
+        ..VoiceTurn::default()
+    };
+    let bob_turn = VoiceTurn {
+        turn_id: "vt_bob_follower_reapply".into(),
+        trace_id: trace_b,
+        span_id: None,
+        user_id: "bob".into(),
+        turn_index: 0,
+        speech_start_ns: 1_100,
+        speech_end_ns: 2_100,
+        spoken_text: bob_tok.into(),
+        embedding: Some(vec_b.clone()),
+        ..VoiceTurn::default()
+    };
+
+    let leader = open_db(leader_tmp.path());
+    leader.put_voice_turn(alice_turn).unwrap();
+    leader.put_voice_turn(bob_turn).unwrap();
+    let alice_sid = leader
+        .search_vector_raw(&vec_a, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("Alice turn indexed on leader")
+        .span_id;
+    let bob_sid = leader
+        .search_vector_raw(&vec_b, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("Bob turn indexed on leader")
+        .span_id;
+    leader.query("DELETE USER 'alice'").unwrap();
+    let all_entries = leader.wal_entries_since(0, 1_000).unwrap();
+
+    let alice_probe = VoiceTurnProbe {
+        vec: &vec_a,
+        trace_id: trace_a,
+        span_id: alice_sid,
+        token: alice_tok,
+    };
+    let bob_probe = VoiceTurnProbe {
+        vec: &vec_b,
+        trace_id: trace_b,
+        span_id: bob_sid,
+        token: bob_tok,
+    };
+
+    {
+        let follower = open_db(follower_tmp.path());
+        follower
+            .apply_replicated_wal_entries(all_entries.clone())
+            .unwrap();
+        assert_alice_absent_and_bob_first(
+            &follower,
+            &alice_probe,
+            &bob_probe,
+            "follower after initial single-batch apply",
+        );
+    }
+
+    let replicated_lsn_path = follower_tmp.path().join("wal").join("REPLICATED_LSN");
+    assert!(
+        replicated_lsn_path.exists(),
+        "wal/REPLICATED_LSN must exist before simulated reset"
+    );
+    fs::remove_file(&replicated_lsn_path).unwrap();
+
+    {
+        let follower = open_db(follower_tmp.path());
+        assert_alice_absent_and_bob_first(
+            &follower,
+            &alice_probe,
+            &bob_probe,
+            "follower after reopen before duplicate batch reapply",
+        );
+        follower.apply_replicated_wal_entries(all_entries).unwrap();
+        assert_alice_absent_and_bob_first(
+            &follower,
+            &alice_probe,
+            &bob_probe,
+            "follower after reapplying same batch following REPLICATED_LSN reset",
+        );
+        follower.flush().unwrap();
+        let disk_ft =
+            FullTextIndex::load(follower_tmp.path().join("indexes").join("fulltext.tidx")).unwrap();
+        assert!(
+            !disk_ft.has_scoped_document("", trace_a, alice_sid),
+            "persisted fulltext.tidx must stay clean after duplicate batch reapply and flush"
+        );
+        assert!(
+            disk_ft.has_scoped_document("", trace_b, bob_sid),
+            "persisted fulltext.tidx must retain Bob after duplicate batch reapply and flush"
+        );
+    }
+
+    {
+        let reopened = open_db(follower_tmp.path());
+        assert_alice_absent_and_bob_first(
+            &reopened,
+            &alice_probe,
+            &bob_probe,
+            "follower after final reopen",
+        );
+    }
+}
+
+#[test]
+fn follower_user_erasure_preserves_remote_segment_span_vector_guard() {
+    use trajectdb::multimodal::VoiceTurn;
+
+    let leader_tmp = TempDirGuard::new("follower_voice_remote_guard_leader");
+    let follower_tmp = TempDirGuard::new("follower_voice_remote_guard_follower");
+    let store = Arc::new(InMemoryObjectStore::new());
+
+    let open_leader = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 128;
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+    let open_follower = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.object_store_primary = true;
+        cfg.cold_store = Some(store.clone());
+        cfg.vector_dim = 128;
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let trace_remote = TraceId::new_random();
+    let span_remote = SpanId::new_random();
+    let span_remote_hex = span_remote.to_hex();
+    let vec_remote = unit_vec_128(9);
+
+    let trace_a = TraceId::new_random();
+    let trace_b = TraceId::new_random();
+    let vec_a = unit_vec_128(10);
+    let vec_b = unit_vec_128(11);
+
+    let leader = open_leader(leader_tmp.path());
+    leader
+        .ingest_spans(vec![mk_span(
+            trace_remote,
+            span_remote,
+            "carol",
+            "remote_guard_span",
+            Some(vec_remote.clone()),
+            1_000,
+            None,
+            None,
+        )])
+        .unwrap();
+    let lsn_after_remote_span = leader.wal_last_lsn();
+    let span_entries = leader.wal_entries_since(0, 1_000).unwrap();
+
+    let follower = open_follower(follower_tmp.path());
+    follower.apply_replicated_wal_entries(span_entries).unwrap();
+    follower.flush().unwrap();
+
+    // Confirm the flushed span segment is stored remotely rather than as a local .tseg file.
+    let seg_dir = follower_tmp.path().join("segments");
+    let local_tsegs: Vec<_> = fs::read_dir(&seg_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tseg"))
+        .collect();
+    assert!(
+        local_tsegs.is_empty(),
+        "expected span segment on object-store-primary follower to be remote-only, found {local_tsegs:?}"
+    );
+    let pre_hit = follower
+        .search_vector_raw(&vec_remote, 10)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("remote-segment span vector must be indexed before user erasure");
+    assert_eq!(pre_hit.trace_id, trace_remote);
+    assert_eq!(pre_hit.span_id, span_remote);
+
+    let alice_turn = VoiceTurn {
+        turn_id: "vt_alice_remote_guard".into(),
+        trace_id: trace_a,
+        span_id: None,
+        user_id: "alice".into(),
+        turn_index: 0,
+        speech_start_ns: 2_000,
+        speech_end_ns: 3_000,
+        spoken_text: "aliceremoteguard128".into(),
+        embedding: Some(vec_a),
+        ..VoiceTurn::default()
+    };
+    let bob_turn = VoiceTurn {
+        turn_id: "vt_bob_remote_guard".into(),
+        trace_id: trace_b,
+        span_id: None,
+        user_id: "bob".into(),
+        turn_index: 0,
+        speech_start_ns: 2_100,
+        speech_end_ns: 3_100,
+        spoken_text: "bobremoteguard128".into(),
+        embedding: Some(vec_b.clone()),
+        ..VoiceTurn::default()
+    };
+    leader.put_voice_turn(alice_turn).unwrap();
+    leader.put_voice_turn(bob_turn).unwrap();
+    let bob_sid = leader
+        .search_vector_raw(&vec_b, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("Bob turn indexed on leader")
+        .span_id;
+    let lsn_after_turns = leader.wal_last_lsn();
+    let turns_entries = leader.wal_entries_since(lsn_after_remote_span, 1_000).unwrap();
+    leader.query("DELETE USER 'alice'").unwrap();
+    let erasure_entries = leader.wal_entries_since(lsn_after_turns, 1_000).unwrap();
+
+    follower.apply_replicated_wal_entries(turns_entries).unwrap();
+    follower
+        .apply_replicated_wal_entries(erasure_entries)
+        .unwrap();
+
+    let post_raw = follower.search_vector_raw(&vec_remote, 10).unwrap();
+    let first_remote = post_raw
+        .first()
+        .expect("remote-segment span vector must remain searchable after voice-only DELETE USER");
+    assert_eq!(first_remote.trace_id, trace_remote);
+    assert_eq!(first_remote.span_id, span_remote);
+
+    let (st_r, txt_r, j_r) = post_json(
+        &follower,
+        "/api/v1/vectors/search",
+        &vector_search_body_k10(&vec_remote),
+    );
+    assert_eq!(st_r, 200, "HTTP search for remote span failed: {txt_r}");
+    assert_eq!(
+        hit_span_ids(&j_r).first().map(String::as_str),
+        Some(span_remote_hex.as_str()),
+        "HTTP search must still return the remote-segment span vector first: {txt_r}"
+    );
+
+    let post_bob = follower.search_vector_raw(&vec_b, 10).unwrap();
+    let first_bob = post_bob
+        .first()
+        .expect("Bob's voice turn must remain searchable on follower");
+    assert_eq!(first_bob.trace_id, trace_b);
+    assert_eq!(first_bob.span_id, bob_sid);
+}
+
+
+#[test]
+fn follower_user_erasure_falls_back_to_rebuild_with_ivf_or_legacy_multimodal_ids() {
+    use trajectdb::multimodal::VoiceTurn;
+    use trajectdb::storage::fulltext::FullTextIndex;
+    use trajectdb::storage::ivf_vector::IvfVectorIndex;
+    use trajectdb::storage::vector::HnswIndex;
+
+    let open_db = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 128;
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    // Case 1: local .tivf present on follower forces rebuild and excludes erased voice turn from IVF.
+    {
+        let leader_tmp = TempDirGuard::new("follower_voice_ivf_fb_leader");
+        let follower_tmp = TempDirGuard::new("follower_voice_ivf_fb_follower");
+        let trace_a = TraceId::new_random();
+        let trace_b = TraceId::new_random();
+        let vec_a = unit_vec_128(16);
+        let vec_b = unit_vec_128(17);
+        let alice_tok = "alicefollowerivffallback128";
+        let bob_tok = "bobfollowerivffallback128";
+
+        let leader = open_db(leader_tmp.path());
+        leader
+            .put_voice_turn(VoiceTurn {
+                turn_id: "vt_alice_ivf_fb".into(),
+                trace_id: trace_a,
+                span_id: None,
+                user_id: "alice".into(),
+                turn_index: 0,
+                speech_start_ns: 1_000,
+                speech_end_ns: 2_000,
+                spoken_text: alice_tok.into(),
+                embedding: Some(vec_a.clone()),
+                ..VoiceTurn::default()
+            })
+            .unwrap();
+        leader
+            .put_voice_turn(VoiceTurn {
+                turn_id: "vt_bob_ivf_fb".into(),
+                trace_id: trace_b,
+                span_id: None,
+                user_id: "bob".into(),
+                turn_index: 0,
+                speech_start_ns: 1_100,
+                speech_end_ns: 2_100,
+                spoken_text: bob_tok.into(),
+                embedding: Some(vec_b.clone()),
+                ..VoiceTurn::default()
+            })
+            .unwrap();
+        let alice_sid = leader
+            .search_vector_raw(&vec_a, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("Alice turn indexed")
+            .span_id;
+        let bob_sid = leader
+            .search_vector_raw(&vec_b, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("Bob turn indexed")
+            .span_id;
+        let lsn_after_turns = leader.wal_last_lsn();
+        let turns_batch = leader.wal_entries_since(0, 1_000).unwrap();
+
+        leader.query("DELETE USER 'alice'").unwrap();
+        let erasure_batch = leader.wal_entries_since(lsn_after_turns, 1_000).unwrap();
+
+        let follower = open_db(follower_tmp.path());
+        follower.apply_replicated_wal_entries(turns_batch).unwrap();
+        follower
+            .build_ivf_vector_index(
+                &[
+                    IvfVectorItem {
+                        trace_id: trace_a,
+                        span_id: alice_sid,
+                        tenant_id: String::new(),
+                        vector: vec_a.clone(),
+                    },
+                    IvfVectorItem {
+                        trace_id: trace_b,
+                        span_id: bob_sid,
+                        tenant_id: String::new(),
+                        vector: vec_b.clone(),
+                    },
+                ],
+                &IvfBuildConfig {
+                    dim: 128,
+                    metric: DistanceMetric::Cosine,
+                    nlist: 1,
+                    ..IvfBuildConfig::default()
+                },
+            )
+            .unwrap();
+
+        follower
+            .apply_replicated_wal_entries(erasure_batch)
+            .unwrap();
+        let alice_probe = VoiceTurnProbe {
+            vec: &vec_a,
+            trace_id: trace_a,
+            span_id: alice_sid,
+            token: alice_tok,
+        };
+        let bob_probe = VoiceTurnProbe {
+            vec: &vec_b,
+            trace_id: trace_b,
+            span_id: bob_sid,
+            token: bob_tok,
+        };
+        assert_alice_absent_and_bob_first(
+            &follower,
+            &alice_probe,
+            &bob_probe,
+            "follower with local IVF after voice-only DELETE USER",
+        );
+        follower.flush().unwrap();
+        drop(follower);
+
+        let reopened = open_db(follower_tmp.path());
+        assert_alice_absent_and_bob_first(
+            &reopened,
+            &alice_probe,
+            &bob_probe,
+            "follower with local IVF after flush and reopen",
+        );
+    }
+
+    // Case 2: legacy index without multimodal_synth_ids.version forces rebuild and removes
+    // pre-existing random-SpanId multimodal entries on replicated DELETE USER.
+    {
+        let leader_tmp = TempDirGuard::new("follower_voice_legacy_fb_leader");
+        let follower_tmp = TempDirGuard::new("follower_voice_legacy_fb_follower");
+        let trace_a = TraceId::new_random();
+        let trace_b = TraceId::new_random();
+        let vec_a = unit_vec_128(18);
+        let vec_b = unit_vec_128(19);
+        let vec_legacy = unit_vec_128(20);
+        let alice_tok = "alicefollowerlegacyfb128";
+        let bob_tok = "bobfollowerlegacyfb128";
+        let legacy_only_tok = "alicelegacyrandomsidonly128";
+
+        let leader = open_db(leader_tmp.path());
+        leader
+            .put_voice_turn(VoiceTurn {
+                turn_id: "vt_alice_legacy_fb".into(),
+                trace_id: trace_a,
+                span_id: None,
+                user_id: "alice".into(),
+                turn_index: 0,
+                speech_start_ns: 1_000,
+                speech_end_ns: 2_000,
+                spoken_text: alice_tok.into(),
+                embedding: Some(vec_a.clone()),
+                ..VoiceTurn::default()
+            })
+            .unwrap();
+        leader
+            .put_voice_turn(VoiceTurn {
+                turn_id: "vt_bob_legacy_fb".into(),
+                trace_id: trace_b,
+                span_id: None,
+                user_id: "bob".into(),
+                turn_index: 0,
+                speech_start_ns: 1_100,
+                speech_end_ns: 2_100,
+                spoken_text: bob_tok.into(),
+                embedding: Some(vec_b.clone()),
+                ..VoiceTurn::default()
+            })
+            .unwrap();
+        let alice_sid = leader
+            .search_vector_raw(&vec_a, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("Alice turn indexed")
+            .span_id;
+        let bob_sid = leader
+            .search_vector_raw(&vec_b, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("Bob turn indexed")
+            .span_id;
+        let lsn_after_turns = leader.wal_last_lsn();
+        let turns_batch = leader.wal_entries_since(0, 1_000).unwrap();
+        leader.query("DELETE USER 'alice'").unwrap();
+        let erasure_batch = leader.wal_entries_since(lsn_after_turns, 1_000).unwrap();
+
+        {
+            let follower = open_db(follower_tmp.path());
+            follower.apply_replicated_wal_entries(turns_batch).unwrap();
+            follower.flush().unwrap();
+        }
+
+        let idx_dir = follower_tmp.path().join("indexes");
+        let tidx_path = idx_dir.join("fulltext.tidx");
+        let thnsw_path = idx_dir.join("vectors.thnsw");
+        let stamp_path = idx_dir.join("multimodal_synth_ids.version");
+        let sketch_stamp_path = idx_dir.join("sketch_input.version");
+        assert!(stamp_path.exists(), "flush must write multimodal_synth_ids.version");
+
+        let random_legacy_sid = SpanId::new_random();
+        let mut ft = FullTextIndex::load(&tidx_path).unwrap();
+        ft.append_to_document(trace_a, random_legacy_sid, &[legacy_only_tok], &[]);
+        ft.save(&tidx_path).unwrap();
+
+        let mut hnsw = HnswIndex::load(&thnsw_path).unwrap();
+        hnsw.insert(trace_a, random_legacy_sid, &vec_legacy);
+        hnsw.save(&thnsw_path).unwrap();
+        let fp = IvfVectorIndex::file_fingerprint(&thnsw_path).unwrap();
+        fs::write(&sketch_stamp_path, format!("2 {}
+", Hash256(fp).to_hex())).unwrap();
+        fs::remove_file(&stamp_path).unwrap();
+
+        let follower = open_db(follower_tmp.path());
+        assert!(
+            follower.fulltext_has_scoped_document_for_test("", trace_a, random_legacy_sid),
+            "pre-erasure follower must have loaded legacy random-SpanId doc"
+        );
+        follower
+            .apply_replicated_wal_entries(erasure_batch)
+            .unwrap();
+
+        let alice_probe = VoiceTurnProbe {
+            vec: &vec_a,
+            trace_id: trace_a,
+            span_id: alice_sid,
+            token: alice_tok,
+        };
+        let bob_probe = VoiceTurnProbe {
+            vec: &vec_b,
+            trace_id: trace_b,
+            span_id: bob_sid,
+            token: bob_tok,
+        };
+        assert_alice_absent_and_bob_first(
+            &follower,
+            &alice_probe,
+            &bob_probe,
+            "follower with legacy unstamped indexes after DELETE USER",
+        );
+        assert!(
+            !follower.fulltext_has_scoped_document_for_test("", trace_a, random_legacy_sid),
+            "fallback rebuild must clear legacy random-SpanId fulltext entry"
+        );
+        let raw_legacy = follower.search_vector_raw(&vec_legacy, 10).unwrap();
+        assert!(
+            !raw_legacy
+                .iter()
+                .any(|h| h.trace_id == trace_a || h.span_id == random_legacy_sid),
+            "fallback rebuild must clear legacy random-SpanId vector entry: {raw_legacy:?}"
         );
     }
 }
