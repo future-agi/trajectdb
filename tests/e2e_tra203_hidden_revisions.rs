@@ -462,3 +462,393 @@ fn stateless_flush_invalidates_reader_manifest_poll_ttl_after_wait_only() -> Res
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn stateless_delete_user_and_delete_where_evaluate_merged_partial_rows() -> Result<()> {
+    let f = Fixture::new();
+    let db = f.open()?;
+
+    let t_alice = TraceId::new_random().to_hex();
+    let s_alice = SpanId::new_random().to_hex();
+    let t_bob = TraceId::new_random().to_hex();
+    let s_bob = SpanId::new_random().to_hex();
+
+    let parse_span = |raw: &str| -> Result<Span> {
+        let j = trajectdb::codec::json::parse(raw)?;
+        Span::from_json(&j)
+    };
+
+    // Base spans and partial updates (omitting user_id and model) ingested in separate commits.
+    let alice_base = parse_span(&format!(
+        r#"{{"trace_id":"{t_alice}","span_id":"{s_alice}","user_id":"alice","name":"chat","model":"gpt-5","start_ns":1730000000000000000}}"#
+    ))?;
+    let bob_base = parse_span(&format!(
+        r#"{{"trace_id":"{t_bob}","span_id":"{s_bob}","user_id":"bob","name":"chat","model":"model-beta","start_ns":1730000000000000000}}"#
+    ))?;
+    db.ingest_spans(vec![alice_base, bob_base])?;
+
+    let alice_partial = parse_span(&format!(
+        r#"{{"trace_id":"{t_alice}","span_id":"{s_alice}","output":"alice-private-answer"}}"#
+    ))?;
+    let bob_partial = parse_span(&format!(
+        r#"{{"trace_id":"{t_bob}","span_id":"{s_bob}","output":"bob-public-answer"}}"#
+    ))?;
+    db.ingest_spans(vec![alice_partial, bob_partial])?;
+
+    // Positive control: SELECT merges partial updates with base rows.
+    let sel_alice = db.query(&format!(
+        "SELECT user_id, model, output_text FROM spans WHERE trace_id = '{t_alice}'"
+    ))?;
+    assert_eq!(
+        sel_alice.rows,
+        vec![vec![
+            J::String("alice".into()),
+            J::String("gpt-5".into()),
+            J::String("alice-private-answer".into()),
+        ]]
+    );
+
+    // DELETE WHERE on an omitted field must evaluate the merged value ('gpt-5'/'model-beta'), not ''.
+    db.query("DELETE FROM spans WHERE model = ''")?;
+    assert_eq!(
+        db.query("SELECT count() FROM spans")?.rows[0][0].as_i64(),
+        Some(2),
+        "DELETE WHERE model = '' must not remove spans whose merged model is non-empty"
+    );
+
+    // DELETE USER 'alice' must erase alice's partial update payload while keeping bob's inherited fields intact.
+    db.query("DELETE USER 'alice'")?;
+    let after_alice = db.query(&format!(
+        "SELECT user_id, output_text FROM spans WHERE trace_id = '{t_alice}'"
+    ))?;
+    assert!(
+        after_alice.rows.is_empty(),
+        "erased user's partial update must not remain queryable: {:?}",
+        after_alice.rows
+    );
+    for sp in physical(&db)? {
+        assert!(
+            !sp.to_json()
+                .to_canonical_string()
+                .contains("alice-private-answer"),
+            "active segment retained erased user's partial update payload"
+        );
+    }
+
+    // Unrelated partial span for bob must retain its inherited user_id and model.
+    let sel_bob = db.query(&format!(
+        "SELECT user_id, model, output_text FROM spans WHERE trace_id = '{t_bob}'"
+    ))?;
+    assert_eq!(
+        sel_bob.rows,
+        vec![vec![
+            J::String("bob".into()),
+            J::String("model-beta".into()),
+            J::String("bob-public-answer".into()),
+        ]],
+        "deleting alice must not strip inherited base fields from bob's partial span"
+    );
+
+    // DELETE WHERE on inherited user_id must match bob's merged span.
+    db.query("DELETE FROM spans WHERE user_id = 'bob'")?;
+    assert_eq!(
+        db.query("SELECT count() FROM spans")?.rows[0][0].as_i64(),
+        Some(0),
+        "DELETE WHERE user_id = 'bob' must match bob's merged partial span"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn stateless_delete_user_erases_trace_linked_eval_and_partial_loser_compaction_heads() -> Result<()>
+{
+    use std::collections::BTreeMap;
+    use trajectdb::SensorFrame;
+
+    let f = Fixture::new();
+    let db = f.open()?;
+
+    let parse_span = |raw: &str| -> Result<Span> {
+        let j = trajectdb::codec::json::parse(raw)?;
+        Span::from_json(&j)
+    };
+
+    // 1. Trace-linked Eval LSM erasure on a partial-update trace (`scan_remote_user_links`):
+    //    `alice` owns a base span + partial update (omitting user_id) and a linked SensorFrame.
+    //    `bob` owns a separate partial-update trace with its own SensorFrame (positive control).
+    let tid_alice = TraceId::new_random();
+    let sid_alice = SpanId::new_random();
+    let tid_bob = TraceId::new_random();
+    let sid_bob = SpanId::new_random();
+
+    let alice_base = parse_span(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","user_id":"alice","name":"chat","start_ns":1730000000000000000}}"#,
+        tid_alice.to_hex(),
+        sid_alice.to_hex()
+    ))?;
+    let bob_base = parse_span(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","user_id":"bob","name":"chat","start_ns":1730000000000000000}}"#,
+        tid_bob.to_hex(),
+        sid_bob.to_hex()
+    ))?;
+    db.ingest_spans(vec![alice_base, bob_base])?;
+
+    let alice_partial = parse_span(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","output":"alice-partial-out"}}"#,
+        tid_alice.to_hex(),
+        sid_alice.to_hex()
+    ))?;
+    let bob_partial = parse_span(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","output":"bob-partial-out"}}"#,
+        tid_bob.to_hex(),
+        sid_bob.to_hex()
+    ))?;
+    db.ingest_spans(vec![alice_partial, bob_partial])?;
+
+    let mk_frame = |frame_id: &str, trace_id: TraceId| SensorFrame {
+        frame_id: frame_id.into(),
+        embodiment_id: "bot-1".into(),
+        episode_id: format!("ep-{frame_id}"),
+        trace_id,
+        step_index: 0,
+        timestamp_ns: 1_730_000_000_000_000_100,
+        control_hz: 30.0,
+        joint_positions: vec![0.0],
+        joint_velocities: vec![0.0],
+        joint_torques: vec![0.0],
+        ee_pose: [0.0; 7],
+        action_chunk: vec![0.0],
+        modal_blob_refs: BTreeMap::new(),
+        task_instruction: format!("task-{frame_id}"),
+        vla_latency_ms: 1.0,
+        safety_interlock_triggered: false,
+        battery_pct: 95.0,
+        thermal_c: 35.0,
+        reward: None,
+        is_terminal: false,
+        attributes: BTreeMap::new(),
+    };
+    db.put_sensor_frame(mk_frame("frame-alice", tid_alice))?;
+    db.put_sensor_frame(mk_frame("frame-bob", tid_bob))?;
+
+    // 2. Partial-loser inline compaction head erasure:
+    //    `charlie` writes base v1 -> partial v2 (omitting user_id, with its own input_messages
+    //    whose inline DAG head is recorded as a compaction trace head) -> later overwritten by
+    //    full v3 owned by `survivor`. `DELETE USER 'charlie'` must inherit `user_id='charlie'`
+    //    for partial loser v2, collect and clear its compaction head, drop v1 and v2, and keep
+    //    `survivor`'s v3 intact.
+    let tid_mixed = TraceId::new_random();
+    let sid_mixed = SpanId::new_random();
+    let trace_mixed_hex = tid_mixed.to_hex();
+    let mut mixed_v1 = parse_span(&format!(
+        r#"{{"trace_id":"{trace_mixed_hex}","span_id":"{}","user_id":"charlie","name":"chat","start_ns":1730000000000000000}}"#,
+        sid_mixed.to_hex()
+    ))?;
+    mixed_v1.attributes.insert("_version".into(), J::Int(1));
+    db.ingest_spans_lww(vec![mixed_v1])?;
+
+    let mut mixed_v2_partial = parse_span(&format!(
+        r#"{{"trace_id":"{trace_mixed_hex}","span_id":"{}","input_messages":[{{"role":"user","content":"charlie-partial-loser-turn"}}],"output":"charlie-partial-loser-out"}}"#,
+        sid_mixed.to_hex()
+    ))?;
+    mixed_v2_partial
+        .attributes
+        .insert("_version".into(), J::Int(2));
+    db.ingest_spans_lww(vec![mixed_v2_partial])?;
+    let partial_loser_head = db
+        .rehydrate_trajectory(&trace_mixed_hex, "default", RehydrateMode::FullLossless)?
+        .turns[0]
+        .node_hash;
+    db.record_compaction_trace_head(&trace_mixed_hex, "default", partial_loser_head)?;
+
+    let mut mixed_v3_survivor = same_key(
+        &Span {
+            trace_id: tid_mixed,
+            span_id: sid_mixed,
+            ..Span::default()
+        },
+        "survivor",
+        3,
+        false,
+    );
+    mixed_v3_survivor
+        .attributes
+        .insert("_version".into(), J::Int(3));
+    db.ingest_spans_lww(vec![mixed_v3_survivor])?;
+
+    // Erase alice: alice's linked SensorFrame must be removed while bob's survives.
+    db.delete_user_data("alice")?;
+    let alice_frames = db.query(&format!(
+        "SELECT frame_id FROM sensor_frames WHERE trace_id = '{}'",
+        tid_alice.to_hex()
+    ))?;
+    assert!(
+        alice_frames.rows.is_empty(),
+        "trace-linked SensorFrame on alice's partial-update trace must be erased: {:?}",
+        alice_frames.rows
+    );
+    let bob_frames = db.query(&format!(
+        "SELECT frame_id FROM sensor_frames WHERE trace_id = '{}'",
+        tid_bob.to_hex()
+    ))?;
+    assert_eq!(
+        bob_frames.rows,
+        vec![vec![J::String("frame-bob".into())]],
+        "bob's trace-linked SensorFrame must survive alice's erasure"
+    );
+
+    // Erase charlie: partial loser v2's compaction head & payload must be erased, while survivor v3 stays live.
+    db.delete_user_data("charlie")?;
+    let phys = physical(&db)?;
+    for sp in &phys {
+        let json = sp.to_json().to_canonical_string();
+        assert!(
+            !json.contains("charlie-partial-loser"),
+            "partial loser payload must be physically erased"
+        );
+    }
+    let rehydrated =
+        db.rehydrate_trajectory(&trace_mixed_hex, "default", RehydrateMode::FullLossless)?;
+    assert_eq!(rehydrated.turns.len(), 1);
+    assert_eq!(rehydrated.turns[0].content, "survivor");
+    Ok(())
+}
+
+#[test]
+fn stateless_delete_user_partial_span_commits_atomically_in_single_manifest_version() -> Result<()> {
+    let f = Fixture::new();
+    let db = f.open()?;
+    let eng = db.stateless_s3().unwrap();
+
+    let parse_span = |raw: &str| -> Result<Span> {
+        let j = trajectdb::codec::json::parse(raw)?;
+        Span::from_json(&j)
+    };
+
+    let t_alice = TraceId::new_random().to_hex();
+    let s_alice = SpanId::new_random().to_hex();
+    let t_bob = TraceId::new_random().to_hex();
+    let s_bob = SpanId::new_random().to_hex();
+
+    // Segment 1: base rows for alice and bob; Segment 2: partial updates omitting user_id.
+    let alice_base = parse_span(&format!(
+        r#"{{"trace_id":"{t_alice}","span_id":"{s_alice}","user_id":"alice","name":"chat","start_ns":1730000000000000000}}"#
+    ))?;
+    let bob_base = parse_span(&format!(
+        r#"{{"trace_id":"{t_bob}","span_id":"{s_bob}","user_id":"bob","name":"chat","start_ns":1730000000000000000}}"#
+    ))?;
+    db.ingest_spans(vec![alice_base, bob_base])?;
+
+    let alice_partial = parse_span(&format!(
+        r#"{{"trace_id":"{t_alice}","span_id":"{s_alice}","output":"alice-secret-partial"}}"#
+    ))?;
+    let bob_partial = parse_span(&format!(
+        r#"{{"trace_id":"{t_bob}","span_id":"{s_bob}","output":"bob-live-partial"}}"#
+    ))?;
+    db.ingest_spans(vec![alice_partial, bob_partial])?;
+
+    let ver_before = eng.refresh_manifest()?.unwrap().version;
+    db.delete_user_data("alice")?;
+    let ver_after = eng.refresh_manifest()?.unwrap().version;
+
+    // Both Segment 1 (alice_base) and Segment 2 (alice_partial) must be rewritten atomically in
+    // ONE single manifest version (zero intermediate state where base is gone while partial remains).
+    assert_eq!(
+        ver_after,
+        ver_before + 1,
+        "DELETE USER across base loser + partial winner segments must commit atomically in 1 manifest version ({ver_before} -> {ver_after})"
+    );
+    assert_eq!(
+        db.query("SELECT user_id, output_text FROM spans")?.rows,
+        vec![vec![
+            J::String("bob".into()),
+            J::String("bob-live-partial".into()),
+        ]]
+    );
+    for sp in physical(&db)? {
+        assert!(
+            !sp.to_json()
+                .to_canonical_string()
+                .contains("alice-secret-partial")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stateless_delete_user_preserves_inherited_fields_of_surviving_partial_row() -> Result<()> {
+    let f = Fixture::new();
+    let db = f.open()?;
+    let eng = db.stateless_s3().unwrap();
+
+    let parse_span = |raw: &str| -> Result<Span> {
+        let j = trajectdb::codec::json::parse(raw)?;
+        Span::from_json(&j)
+    };
+
+    let tid = TraceId::new_random().to_hex();
+    let sid = SpanId::new_random().to_hex();
+
+    // Segment 1: base v1 owned by `alice` sets `name`, `model`, `start_ns`, and custom attr `env`.
+    let mut base_v1 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"alice","name":"preserved-chat","model":"gpt-5","start_ns":1730000000000000000,"attributes":{{"env":"prod"}}}}"#
+    ))?;
+    base_v1.attributes.insert("_version".into(), J::Int(1));
+    db.ingest_spans_lww(vec![base_v1])?;
+
+    // Segment 2: partial v2 reassigned to `bob` omits `name`, `model`, `start_ns`, and `env`.
+    let mut partial_v2 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"bob","output":"bob-final-output"}}"#
+    ))?;
+    partial_v2.attributes.insert("_version".into(), J::Int(2));
+    db.ingest_spans_lww(vec![partial_v2])?;
+
+    let ver_before = eng.refresh_manifest()?.unwrap().version;
+    db.delete_user_data("alice")?;
+    let ver_after = eng.refresh_manifest()?.unwrap().version;
+
+    // Dropping base v1 and materializing surviving partial v2 must commit atomically in 1 version.
+    assert_eq!(
+        ver_after,
+        ver_before + 1,
+        "base drop + survivor materialization must commit in one manifest version"
+    );
+
+    // Physical segments must no longer contain `alice` and must hold only the 1 materialized row.
+    let phys = physical(&db)?;
+    assert_eq!(phys.len(), 1);
+    assert_eq!(phys[0].user_id, "bob");
+    assert_eq!(phys[0].name, "preserved-chat");
+    assert_eq!(phys[0].model, "gpt-5");
+    assert!(
+        phys[0].to_json().to_canonical_string().contains("bob-final-output"),
+        "materialized physical row must retain bob-final-output payload"
+    );
+    assert_eq!(
+        phys[0].attributes.get("env"),
+        Some(&J::String("prod".into()))
+    );
+    for sp in &phys {
+        assert!(!sp.to_json().to_canonical_string().contains("alice"));
+    }
+
+    // Reopening from object storage serves the full materialized fields for bob's surviving row.
+    drop(db);
+    let reopened = f.open()?;
+    let rows = reopened
+        .query(&format!(
+            "SELECT user_id, name, model, output_text FROM spans WHERE trace_id = '{tid}'"
+        ))?
+        .rows;
+    assert_eq!(
+        rows,
+        vec![vec![
+            J::String("bob".into()),
+            J::String("preserved-chat".into()),
+            J::String("gpt-5".into()),
+            J::String("bob-final-output".into()),
+        ]]
+    );
+    Ok(())
+}

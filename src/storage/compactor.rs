@@ -1783,8 +1783,8 @@ impl StatelessCompactor {
             .with_gc_grace_secs(grace_secs);
         let ingestor = StatelessS3Ingestor::new(self.store.clone(), config)
             .with_key_ring(self.key_ring.clone().map(Arc::new));
-        let (segments, rows) = ingestor.compact_until_idle()?;
-        let gc = ingestor.gc_orphan_segments(ingestor.config().effective_gc_grace_secs())?;
+        let (segments, rows, gc) =
+            ingestor.compact_and_gc(ingestor.config().effective_gc_grace_secs())?;
         Ok((segments, rows, gc.orphans_deleted))
     }
 
