@@ -13190,12 +13190,13 @@ fn sql_like_match(text: &str, pattern: &str) -> bool {
     let (mut ti, mut pi) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None, 0usize);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
+        // `%` is tested before equality: a literal `%` in the text must not consume the wildcard.
+        if pi < p.len() && p[pi] == '%' {
             star_pi = Some(pi);
             star_ti = ti;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti += 1;
             pi += 1;
         } else if let Some(sp) = star_pi {
             pi = sp + 1;
@@ -17514,4 +17515,106 @@ fn take_next_wal_fault() -> Option<WalFault> {
         armed.set(None);
         Some(fault)
     })
+}
+
+#[cfg(test)]
+mod sql_like_tests {
+    use super::*;
+
+    /// Direct restatement of the `LIKE` rules: `%` is any run, `_` is one character.
+    fn reference_like(text: &[char], pattern: &[char]) -> bool {
+        match pattern.split_first() {
+            None => text.is_empty(),
+            Some(('%', rest)) => (0..=text.len()).any(|i| reference_like(&text[i..], rest)),
+            Some((p, rest)) => text
+                .split_first()
+                .is_some_and(|(t, tail)| (*p == '_' || p == t) && reference_like(tail, rest)),
+        }
+    }
+
+    #[test]
+    fn sql_like_matches_reference_for_every_short_text_and_pattern() {
+        // Every string of up to four characters, so literal `%` and `_` in the text meet both
+        // wildcards at every position, including empty inputs and `%%` runs.
+        let mut words = vec![String::new()];
+        let mut start = 0;
+        for _ in 0..4 {
+            let end = words.len();
+            for i in start..end {
+                for c in ['a', 'é', '%', '_'] {
+                    words.push(format!("{}{c}", words[i]));
+                }
+            }
+            start = end;
+        }
+        let chars: Vec<Vec<char>> = words.iter().map(|w| w.chars().collect()).collect();
+        for (text, t) in words.iter().zip(&chars) {
+            for (pattern, p) in words.iter().zip(&chars) {
+                assert_eq!(
+                    sql_like_match(text, pattern),
+                    reference_like(t, p),
+                    "text={text:?} pattern={pattern:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sql_like_many_wildcards_do_not_backtrack_exponentially() {
+        let pattern = "a%".repeat(200);
+        for text in ["a".repeat(2_000), "a%".repeat(1_000)] {
+            assert!(sql_like_match(&text, &pattern));
+            assert!(!sql_like_match(&text, &format!("{pattern}b")));
+        }
+    }
+
+    #[test]
+    fn query_sql_like_percent_wildcard_matches_text_containing_percent() {
+        let mut db = TrajectEdgeDb::new();
+        let outputs = [
+            Some("50%"),
+            Some("100%"),
+            Some("100% done"),
+            Some("Error%20rate"),
+            Some("%s error"),
+            Some("snake_case 5%"),
+            Some("café 100% prêt"),
+            Some("plain"),
+            None,
+        ];
+        for (i, output) in outputs.into_iter().enumerate() {
+            db.ingest_span(EdgeSpan {
+                span_id: format!("sp-{i}"),
+                trace_id: "tr-like".into(),
+                name: "gen".into(),
+                output_text: output.map(Into::into),
+                timestamp_ms: 1_000 + i as u64,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        for (pattern, expected) in [
+            // A NULL `output_text` never matches.
+            ("%", 8),
+            ("%%", 8),
+            ("100%", 2),
+            // Edge `LIKE` ignores ASCII case.
+            ("error%", 1),
+            ("%error%", 2),
+            ("%error", 1),
+            ("50%x", 0),
+            // `_` is a wildcard, so this matches every non-empty value.
+            ("%_%", 8),
+            ("snake_case%", 1),
+            ("caf_ 100%", 1),
+            ("%é%prêt", 1),
+            ("plain", 1),
+            ("", 0),
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM spans WHERE output_text LIKE '{pattern}'");
+            let result = db.query_sql(&sql).unwrap();
+            assert_eq!(result.rows[0][0], JsonValue::Int(expected), "{sql}");
+        }
+    }
 }
