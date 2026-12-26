@@ -263,8 +263,8 @@ mod tests {
         }
     }
 
-    // TRA-255: a sync delta logs several frames (memories, edge, one per new Merkle node
-    // (TRA-45), span). Admission must cover the whole batch: a refusal leaves memory and
+    // a sync delta logs several frames (memories, edge, one per new Merkle node
+    // , span). Admission must cover the whole batch: a refusal leaves memory and
     // the WAL untouched, never a prefix.
     fn sync_source() -> TrajectEdgeDb {
         let mut source = TrajectEdgeDb::new();
@@ -319,7 +319,7 @@ mod tests {
                 (applied.spans_inserted, applied.memories_inserted, applied.edges_inserted),
                 (1, 2, 1)
             );
-            // 2 REMEMBER + 1 ADD_MEMORY_EDGE + 2 SYNC_MERKLE_NODE (TRA-45) + 1 INGEST_SPAN.
+            // 2 REMEMBER + 1 ADD_MEMORY_EDGE + 2 SYNC_MERKLE_NODE + 1 INGEST_SPAN.
             assert_eq!(control.wal_stats().wal_seq, 6);
             let batch_len = control.export_wal_bytes().len() - control.wal_file_header_len();
 
@@ -347,7 +347,7 @@ mod tests {
         }
     }
 
-    // TRA-255 review: a synced span frame names its prompt head and never re-logs the
+    // review: a synced span frame names its prompt head and never re-logs the
     // conversation; the node frames ahead of it hold each turn once. Re-logging made the
     // batch grow with the square of the conversation length, past WAL_LIMIT for pages that
     // fit the wire budget.
@@ -475,7 +475,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // TRA-255 review: base native code checkpointed between frames, so such a page applied.
+    // review: base native code checkpointed between frames, so such a page applied.
     // A batch that does not fit behind the logged WAL must checkpoint first, not return
     // "WAL limit" on every retry.
     #[cfg(not(target_arch = "wasm32"))]

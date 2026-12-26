@@ -144,6 +144,7 @@ mod simd_kernels {
         pub m4: f64,
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline]
     fn tile_pass1_scalar(slice: &[f64]) -> TilePass1 {
         let mut s0 = 0.0f64;
@@ -349,22 +350,23 @@ mod simd_kernels {
                 all_finite: true,
             };
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(target_arch = "aarch64")]
         {
+            // SAFETY: NEON is mandatory on AArch64.
+            unsafe { tile_pass1_neon(slice) }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2") {
                 // SAFETY: AVX2 checked at runtime.
                 return unsafe { tile_pass1_avx2(slice) };
             }
+            tile_pass1_scalar(slice)
         }
-        #[cfg(target_arch = "aarch64")]
-        {
-            // SAFETY: NEON is mandatory on AArch64.
-            return unsafe { tile_pass1_neon(slice) };
-        }
-        #[allow(unreachable_code)]
-        tile_pass1_scalar(slice)
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline]
     fn tile_moments_scalar(slice: &[f64], mean: f64) -> TileMoments {
         let mut m2_0 = 0.0f64;
@@ -571,29 +573,32 @@ mod simd_kernels {
 
     #[inline]
     pub fn tile_moments_hw(slice: &[f64], mean: f64) -> TileMoments {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
-                // SAFETY: AVX2+FMA verified at runtime.
-                return unsafe { tile_moments_avx2_fma(slice, mean) };
-            }
-            if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 verified at runtime.
-                return unsafe { tile_moments_avx2(slice, mean) };
-            }
-        }
         #[cfg(target_arch = "aarch64")]
         {
             // SAFETY: NEON is mandatory on AArch64.
-            return unsafe { tile_moments_neon(slice, mean) };
+            unsafe { tile_moments_neon(slice, mean) }
         }
-        #[allow(unreachable_code)]
-        tile_moments_scalar(slice, mean)
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
+                    // SAFETY: AVX2+FMA verified at runtime.
+                    return unsafe { tile_moments_avx2_fma(slice, mean) };
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 verified at runtime.
+                    return unsafe { tile_moments_avx2(slice, mean) };
+                }
+            }
+            tile_moments_scalar(slice, mean)
+        }
     }
 
     /// Centered dot product `sum_i (a[i] - mean_a) * (b[i] - mean_b)` over equal-length finite slices.
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline]
     fn centered_dot_scalar(a: &[f64], b: &[f64], mean_a: f64, mean_b: f64) -> f64 {
         let n = a.len().min(b.len());
@@ -775,30 +780,33 @@ mod simd_kernels {
 
     #[inline]
     pub fn centered_dot_hw(a: &[f64], b: &[f64], mean_a: f64, mean_b: f64) -> f64 {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
-                // SAFETY: AVX2+FMA verified at runtime.
-                return unsafe { centered_dot_avx2_fma(a, b, mean_a, mean_b) };
-            }
-            if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 verified at runtime.
-                return unsafe { centered_dot_avx2(a, b, mean_a, mean_b) };
-            }
-        }
         #[cfg(target_arch = "aarch64")]
         {
             // SAFETY: NEON is mandatory on AArch64.
-            return unsafe { centered_dot_neon(a, b, mean_a, mean_b) };
+            unsafe { centered_dot_neon(a, b, mean_a, mean_b) }
         }
-        #[allow(unreachable_code)]
-        centered_dot_scalar(a, b, mean_a, mean_b)
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
+                    // SAFETY: AVX2+FMA verified at runtime.
+                    return unsafe { centered_dot_avx2_fma(a, b, mean_a, mean_b) };
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 verified at runtime.
+                    return unsafe { centered_dot_avx2(a, b, mean_a, mean_b) };
+                }
+            }
+            centered_dot_scalar(a, b, mean_a, mean_b)
+        }
     }
 
     /// 4-way register-blocked centered dot products of one `a` slice against 4 `b` slices
     /// simultaneously, cutting memory traffic on `a` by 4x inside L2-resident 32k tiles.
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline]
     fn centered_dot4_scalar(
         a: &[f64],
@@ -957,22 +965,22 @@ mod simd_kernels {
         mean_b: [f64; 4],
     ) -> [f64; 4] {
         debug_assert!(b.iter().all(|s| s.len() >= a.len()));
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(target_arch = "aarch64")]
         {
+            // SAFETY: NEON is mandatory on AArch64 and lengths match.
+            unsafe { centered_dot4_neon(a, b, mean_a, mean_b) }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
             {
                 // SAFETY: AVX2+FMA verified at runtime and lengths match.
                 return unsafe { centered_dot4_avx2_fma(a, b, mean_a, mean_b) };
             }
+            centered_dot4_scalar(a, b, mean_a, mean_b)
         }
-        #[cfg(target_arch = "aarch64")]
-        {
-            // SAFETY: NEON is mandatory on AArch64 and lengths match.
-            return unsafe { centered_dot4_neon(a, b, mean_a, mean_b) };
-        }
-        #[allow(unreachable_code)]
-        centered_dot4_scalar(a, b, mean_a, mean_b)
     }
 }
 
@@ -2173,15 +2181,6 @@ impl FlatEntityMaskMap {
                 return;
             }
             idx = (idx + 1) & self.mask;
-        }
-    }
-
-    #[allow(dead_code)]
-    fn merge_or(&mut self, other: &Self) {
-        for slot in &other.slots {
-            if slot.bitmask != 0 {
-                self.insert_or(slot.key, slot.bitmask);
-            }
         }
     }
 

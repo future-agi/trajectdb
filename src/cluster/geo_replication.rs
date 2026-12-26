@@ -5778,17 +5778,21 @@ impl WanReplicationStream {
     }
 
     /// Queue already-ingested local spans into the outbound WAN WAL stream without re-ingesting
-    /// them into `self.db` (`TRA-85`). Per-peer residency egress filtering still runs on ship.
+    /// them into `self.db`. Per-peer residency egress filtering still runs on ship.
     /// With no registered peer nothing is queued (returns 0). A span carrying an LWW delete
     /// marker is queued as a tombstone, so the peer deletes the row instead of storing it.
     /// With a durable outbound log the records are synced to disk before this returns.
     pub fn enqueue_local_spans(&self, spans: &[Span]) -> Result<usize> {
+        let mut cleaned: Vec<Span> = spans.to_vec();
+        for sp in &mut cleaned {
+            sp.clear_loaded_text_pointers();
+        }
         let mut st = self
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         self.drain_staged_events_locked(&mut st)?;
-        self.enqueue_local_spans_locked(&mut st, spans)
+        self.enqueue_local_spans_locked(&mut st, &cleaned)
     }
 
     /// Hold committed local span changes (live versions and tombstones) for
@@ -6214,6 +6218,7 @@ impl WanReplicationStream {
             }
             let stored_ver = raw_span.lww_version();
             let mut span = raw_span.clone();
+            span.unmark_unloaded_texts();
             span.attributes.remove(ATTR_GEO_TENANT_COL);
             span.attributes.remove(ATTR_WAN_TENANT_PROVENANCE);
             if is_custom_oidc_only
@@ -10143,7 +10148,7 @@ impl WanReplicationMesh {
         Ok(stamp)
     }
 
-    /// Queue already-ingested local spans for outbound WAN replication (`TRA-85`).
+    /// Queue already-ingested local spans for outbound WAN replication.
     pub fn enqueue_local_spans(&self, spans: &[Span]) -> Result<usize> {
         self.stream.enqueue_local_spans(spans)
     }
@@ -11947,7 +11952,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-419: `--wan-allowed-peers REGION=SAN` (`allowed_peer_identities`) replaces the default
+    /// `--wan-allowed-peers REGION=SAN` (`allowed_peer_identities`) replaces the default
     /// `<region>` / `wan.<region>` SAN rule. A listed region accepts only its exact SAN, and a region
     /// missing from the allowlist is refused even when the certificate carries the default-rule SANs.
     #[test]
