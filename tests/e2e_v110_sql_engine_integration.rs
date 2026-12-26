@@ -1,6 +1,6 @@
 //! Unified End-to-End v1.10.0 SQL + `TrajectDb` Engine Integration Suite (Wave 2A).
 //!
-//! Exercises ALL Track 1, 2, 4, and 5 real cryptographic, Iceberg v2, video GOP, 4D spatial,
+//! Exercises ALL, and 5 real cryptographic, Iceberg v2, video GOP, 4D spatial,
 //! and distributed RLVR/PER primitives wired through `TrajectDb` and SQL:
 //! 1. Hybrid PQ (`ML-DSA-65 + Ed25519`) cluster attestation key (`kms/attestation_pq.key` 0600 +
 //!    TDE zero-plaintext + key rotation + restart), `SHOW ATTESTATION PUBLIC KEY` + TEE bundle,

@@ -1,4 +1,4 @@
-//! End-to-End Test Suite for TrajectDB v1.9.0 Track 4:
+//! End-to-End Test Suite for TrajectDB v1.9.0:
 //! Zero-Copy PyTorch / JAX / vLLM `DLPack v1.0` Direct Training Feeder.
 
 use std::collections::BTreeSet;

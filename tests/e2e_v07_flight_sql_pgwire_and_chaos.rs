@@ -494,7 +494,7 @@ fn test_1_live_arrow_flight_sql_over_h2_grpc() {
             name: format!("flight_llm_{idx}"),
             kind: SpanKind::Llm,
             model: model.into(),
-            provider: "frontier".into(),
+            provider: "production".into(),
             agent_name: "flight_agent".into(),
             user_id: format!("user_{}", idx % 3),
             status: SpanStatus::Ok,
@@ -1164,7 +1164,7 @@ fn test_2_live_pgwire_v3_bi_discovery_and_queries() {
         assert!(span_cols.contains(col), "spans columns missing '{col}'");
     }
 
-    // 2e. Real Grafana Dashboard Analytical SQL Queries over PGwire (TRA-324: time-bounded!)
+    // 2e. Real Grafana Dashboard Analytical SQL Queries over PGwire (: time-bounded!)
     let dash_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("deploy/grafana/trajectdb-overview-dashboard.json");
     let dash_raw = std::fs::read_to_string(&dash_path).expect("read grafana overview dashboard");
@@ -1271,8 +1271,8 @@ fn test_2f_grafana_dashboard_sql_bounded_to_selected_range() {
             span_id: SpanId::new_random(),
             name: "old_ok".into(),
             kind: SpanKind::Llm,
-            model: "tra324-old-model".into(),
-            agent_name: "tra324-old-agent".into(),
+            model: "tdb-old-model".into(),
+            agent_name: "tdb-old-agent".into(),
             user_id: "u_old".into(),
             status: SpanStatus::Ok,
             start_ns,
@@ -1290,8 +1290,8 @@ fn test_2f_grafana_dashboard_sql_bounded_to_selected_range() {
             span_id: SpanId::new_random(),
             name: "recent_error".into(),
             kind: SpanKind::Llm,
-            model: "tra324-recent-model".into(),
-            agent_name: "tra324-recent-agent".into(),
+            model: "tdb-recent-model".into(),
+            agent_name: "tdb-recent-agent".into(),
             user_id: "u_recent".into(),
             status: SpanStatus::Error,
             start_ns,
@@ -1489,17 +1489,17 @@ fn test_2f_grafana_dashboard_sql_bounded_to_selected_range() {
     // Panel 9, by model: only the recent model in the hour; the old model leads on cost overall.
     let (c9, r9) = &hour[&9];
     assert_eq!(r9.len(), 1, "panel 9, last hour: {r9:?}");
-    assert_eq!(cell(c9, &r9[0], "model"), "tra324-recent-model", "panel 9, last hour");
+    assert_eq!(cell(c9, &r9[0], "model"), "tdb-recent-model", "panel 9, last hour");
     assert!((col_sum(c9, r9, "spans") - 100.0).abs() < 1e-6, "panel 9, last hour: {r9:?}");
     let (c9, r9) = &full[&9];
     assert_eq!(r9.len(), 2, "panel 9, full range: {r9:?}");
-    assert_eq!(cell(c9, &r9[0], "model"), "tra324-old-model", "panel 9, full range");
+    assert_eq!(cell(c9, &r9[0], "model"), "tdb-old-model", "panel 9, full range");
 
     // Panel 10, Top Failing Models & Agents: the 100 error spans, all inside the hour.
     let (c10, r10) = &hour[&10];
     assert_eq!(r10.len(), 1, "panel 10, last hour: {r10:?}");
-    assert_eq!(cell(c10, &r10[0], "model"), "tra324-recent-model", "panel 10, last hour");
-    assert_eq!(cell(c10, &r10[0], "agent_name"), "tra324-recent-agent", "panel 10, last hour");
+    assert_eq!(cell(c10, &r10[0], "model"), "tdb-recent-model", "panel 10, last hour");
+    assert_eq!(cell(c10, &r10[0], "agent_name"), "tdb-recent-agent", "panel 10, last hour");
     assert!((col_sum(c10, r10, "error_spans") - 100.0).abs() < 1e-6, "panel 10, last hour: {r10:?}");
     let (c10, r10) = &full[&10];
     assert!((col_sum(c10, r10, "error_spans") - 100.0).abs() < 1e-6, "panel 10, full range: {r10:?}");
@@ -1982,11 +1982,11 @@ fn pg_simple_query_allow_err(s: &mut TcpStream, sql: &str) -> Result<PgQueryOutp
 }
 
 // ============================================================================
-// TEST 5 — Wave 3 Security Hardening Regression Suite (Findings #10 & #11)
+// TEST 5 — Security Hardening Regression Suite (Findings #10 & #11)
 // ============================================================================
 
 #[test]
-fn test_5_wave3_security_pgwire_and_flight_sql_hardening() {
+fn test_5_security_pgwire_and_flight_sql_hardening() {
     let dir = temp_dir("wave3_sec_hardening");
     let mut cfg = DbConfig::new(&dir);
     cfg.api_keys = vec!["sk-admin-w3".into()];
@@ -2006,7 +2006,7 @@ fn test_5_wave3_security_pgwire_and_flight_sql_hardening() {
     })
     .unwrap();
 
-    // Ingest a span whose `output_text` literally equals `'pg_class'` to test query-hijack immunity!
+    // Ingest a span whose `output_text` literally equals `'pg_class'` to test query-unauthorized override immunity!
     db.ingest_span(Span {
         trace_id: TraceId::new_random(),
         span_id: SpanId::new_random(),

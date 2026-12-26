@@ -223,7 +223,7 @@ LIMIT 25;
 
 ### `JOIN`
 
-TrajectDB executes `JOIN`s using an $O(N + M)$ hash join on equality predicates (and nested-loop fallback for non-equi predicates). In multi-shard clusters, cross-shard `JOIN`s execute via the Coordinator's Arrow IPC Shuffle Exchange while strictly enforcing RBAC, Row-Level Security (RLS), and `.tdv` live-row masks.
+TrajectDB executes `JOIN`s using an $O(N + M)$ hash join on equality predicates (and nested-loop fallback for non-equi predicates). In multi-shard clusters, cross-shard `JOIN`s execute via the Coordinator's Arrow IPC Shuffle Exchange while strictly enforcing RBAC, Row-Level Security (RLS), and `.tdv` live-row masks. Cross-shard shuffle `JOIN` and `users`/`conversations` queries refuse dictionary lookup functions (`dictGet*`, `dictHas`) and secondary-index predicates (`MATCHES`, `SIMILAR_TO`, `TRAJECTORY`) with HTTP 400. Likewise, outer queries over derived tables (`SELECT ... FROM (subquery)`) on a multi-shard coordinator refuse scalar functions, regex operators, or expressions outside the coordinator post-merge scalar subset with HTTP 400—compute them inside the subquery instead.
 
 | Join Type | Syntax | Unmatched Left Rows | Unmatched Right Rows |
 | :--- | :--- | :--- | :--- |

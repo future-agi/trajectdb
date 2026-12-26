@@ -42,7 +42,7 @@ pub(super) struct CatalogLog {
     /// Every rename record the last [`Self::replay`] applied above the checkpoint, in log
     /// order.
     replayed_renames: Mutex<Vec<ReplayedRename>>,
-    /// Serialises [`Self::append`], [`Self::checkpoint`] and [`Self::fold`] (`TRA-283`). An
+    /// Serialises [`Self::append`], [`Self::checkpoint`] and [`Self::fold`]. An
     /// append takes its sequence and writes its record under this lock, so a checkpoint or fold
     /// that reads `sequence` under it finds every record at or below that sequence on disk, and
     /// never publishes or deletes past a record still being written. It is the innermost lock:
@@ -361,7 +361,7 @@ impl CatalogLog {
         Ok(())
     }
 
-    /// Fold the pending records into the custom-table catalog root at `path` (`TRA-283`)
+    /// Fold the pending records into the custom-table catalog root at `path`
     /// without the caller's in-memory catalog, so no whole-store lock is needed.
     ///
     /// Under `append_lock`: read `through = sequence`, decode the current root with
@@ -487,7 +487,7 @@ mod tests {
         names
     }
 
-    /// TRA-283: an append takes its sequence before it writes its record. A fold that read the
+    /// an append takes its sequence before it writes its record. A fold that read the
     /// sequence in between would publish it in `catalog_seq` without the record, and delete or
     /// skip that record at the next open. The append lock orders the two: in 500 rounds of an
     /// append racing a fold, every appended name is found by a fresh open, and a final fold

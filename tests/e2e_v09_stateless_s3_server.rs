@@ -853,7 +853,7 @@ fn test_e2e_v09_grace_period_orphan_gc() {
     // Compactor namespace is UNTOUCHED:
     assert!(store.exists(&compactor_seg).unwrap());
 
-    // Passing grace_period_secs = 0 MUST be clamped to the non-zero safety floor (`TRA-20`) so
+    // Passing grace_period_secs = 0 MUST be clamped to the non-zero safety floor so
     // fresh orphans are NEVER prematurely deleted. Advancing wall clock past `MIN_STATELESS_GC_GRACE_SECS`
     // reaps the expired orphans cleanly while STILL preserving every manifest-referenced segment!
     let gc_clamped = engine.gc_orphans(0).expect("gc_orphans(0) clamped");

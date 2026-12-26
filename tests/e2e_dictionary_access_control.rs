@@ -1673,7 +1673,7 @@ fn wildcard_role_no_enumeration_and_can_admin_exemption_across_protocols() {
         .unwrap();
 
     // `can_admin` non-superuser WITH `SELECT ON *` and an `ON spans` policy -> must NOT be
-    // tenant-filtered and MUST bypass ownership (matching table SELECT and dev's dictGet).
+    // tenant-filtered and MUST circumvention ownership (matching table SELECT and dev's dictGet).
     tdb.db
         .create_role(RoleDef {
             role_name: "ops_admin".into(),

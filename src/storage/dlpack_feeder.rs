@@ -545,6 +545,8 @@ pub struct AlignedTensorBuffer {
 // SAFETY: `AlignedTensorBuffer` uniquely owns its heap allocation and exposes only shared
 // immutable access once wrapped in `Arc` (or exclusive `&mut self` before sharing).
 unsafe impl Send for AlignedTensorBuffer {}
+// SAFETY: Shared references to `AlignedTensorBuffer` only read immutable metadata and bytes;
+// mutable access requires `&mut self` with no interior mutability.
 unsafe impl Sync for AlignedTensorBuffer {}
 
 impl AlignedTensorBuffer {
@@ -927,6 +929,8 @@ pub struct DlTensorOwner {
 // held inside `self.backing`, both of which are `Send + Sync` and keep the pointed memory alive
 // until `self` (or the exported `DLManagedTensor`) is dropped.
 unsafe impl Send for DlTensorOwner {}
+// SAFETY: Shared references to `DlTensorOwner` only expose immutable views into its `Send + Sync`
+// backing memory; no unsynchronized mutation occurs through `&DlTensorOwner`.
 unsafe impl Sync for DlTensorOwner {}
 
 impl DlTensorOwner {
@@ -1092,6 +1096,8 @@ pub struct ManagedDlTensor {
 // SAFETY: Underlying `DlpackManagerCtx` holds only `Send + Sync` backing (`Arc<AlignedTensorBuffer>`
 // or `Arc<ShmSlotLease>`) and owned heap slices.
 unsafe impl Send for ManagedDlTensor {}
+// SAFETY: Shared references to `ManagedDlTensor` only read immutable DLPack metadata and tensor
+// bytes; ownership transfer and deletion require `&mut self` or `Drop`.
 unsafe impl Sync for ManagedDlTensor {}
 
 impl ManagedDlTensor {
@@ -1273,6 +1279,7 @@ pub struct ManagedDlTensorVersioned {
 
 // SAFETY: Same ownership invariants as `ManagedDlTensor`.
 unsafe impl Send for ManagedDlTensorVersioned {}
+// SAFETY: Shared references only read immutable DLPack v1.0 metadata and backing bytes.
 unsafe impl Sync for ManagedDlTensorVersioned {}
 
 impl ManagedDlTensorVersioned {
@@ -1693,6 +1700,8 @@ pub struct ShmRingRegion {
 // Concurrent cross-thread / cross-process coordination is synchronized via atomic `write_seq` and
 // `read_seq` in `ShmRingHeader` plus `self.retire` mutex for out-of-order consumer retirement.
 unsafe impl Send for ShmRingRegion {}
+// SAFETY: All cross-thread accesses to the mapped ring synchronize through header atomics and
+// `self.retire: Mutex<RetireTracker>`.
 unsafe impl Sync for ShmRingRegion {}
 
 impl ShmRingRegion {
@@ -1736,16 +1745,6 @@ impl ShmRingRegion {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            let fname = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("ring.shm");
-            let seq = SHM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = parent.join(format!(
-                ".{fname}.{}.{}.tmp",
-                std::process::id(),
-                seq
-            ));
 
             let mut opts = OpenOptions::new();
             opts.read(true)
@@ -1756,7 +1755,16 @@ impl ShmRingRegion {
             if flags != 0 {
                 opts.custom_flags(flags);
             }
-            let f = opts.open(&tmp_path)?;
+            let (tmp_path, f) = loop {
+                let seq = SHM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = parent.join(format!(".ring.{}.{}.tmp", std::process::id(), seq));
+                match opts.open(&tmp_path) {
+                    Ok(f) => break (tmp_path, f),
+                    // Left by a killed process with the same ID; in a container the ID is always 1.
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
+                }
+            };
 
             let init_res: Result<*mut u8> = (|| {
                 f.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -2218,6 +2226,34 @@ pub struct ShmTensorProducer {
     closed: bool,
 }
 
+/// Partition/epoch metadata and enqueue timeout for [`ShmTensorProducer::push_tensor_bytes`].
+#[derive(Debug, Clone, Copy)]
+pub struct TensorPushMeta {
+    pub epoch: u32,
+    pub rank: u32,
+    pub world_size: u32,
+    pub timeout: Duration,
+}
+
+/// Expected stream identity fields validated by [`GrpoStreamSampler::resume_rank_batches_from_token_checked`].
+#[derive(Debug, Clone, Copy)]
+pub struct ExpectedCursorIdentity<'a> {
+    pub tenant: &'a str,
+    pub epoch: u64,
+    pub rank: u32,
+    pub world_size: u32,
+    pub seed: u64,
+}
+
+/// Rank/epoch shard coordinates for [`GrpoStreamSampler::stream_rank_to_ring`].
+#[derive(Debug, Clone, Copy)]
+pub struct RankStreamSpec {
+    pub rank: u32,
+    pub world_size: u32,
+    pub epoch: u64,
+    pub seed: u64,
+}
+
 impl ShmTensorProducer {
     /// Create a new `ShmTensorRing` at `path` and return its producer handle.
     pub fn create(path: impl AsRef<Path>, config: ShmRingConfig) -> Result<Self> {
@@ -2294,6 +2330,33 @@ impl ShmTensorProducer {
         world_size: u32,
         timeout: Duration,
     ) -> Result<u64> {
+        self.push_tensor_bytes_with_meta(
+            dtype,
+            shape,
+            data,
+            TensorPushMeta {
+                epoch,
+                rank,
+                world_size,
+                timeout,
+            },
+        )
+    }
+
+    /// Write raw tensor bytes directly into the next `mmap` slot using a typed [`TensorPushMeta`].
+    pub fn push_tensor_bytes_with_meta(
+        &mut self,
+        dtype: DLDataType,
+        shape: &[i64],
+        data: &[u8],
+        meta: TensorPushMeta,
+    ) -> Result<u64> {
+        let TensorPushMeta {
+            epoch,
+            rank,
+            world_size,
+            timeout,
+        } = meta;
         let layout = validate_tensor_layout(dtype, shape, None, 0, data.len())?;
         let byte_len = layout.byte_len as usize;
         if byte_len > self.region.max_payload_bytes() {
@@ -2392,14 +2455,16 @@ impl ShmTensorProducer {
         let raw = unsafe {
             std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
         };
-        self.push_tensor_bytes(
+        self.push_tensor_bytes_with_meta(
             DLDataType::f32(),
             &[rows as i64, cols as i64],
             raw,
-            epoch,
-            rank,
-            1,
-            timeout,
+            TensorPushMeta {
+                epoch,
+                rank,
+                world_size: 1,
+                timeout,
+            },
         )
     }
 
@@ -2426,14 +2491,16 @@ impl ShmTensorProducer {
         let raw = unsafe {
             std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
         };
-        self.push_tensor_bytes(
+        self.push_tensor_bytes_with_meta(
             DLDataType::i64(),
             &[rows as i64, cols as i64],
             raw,
-            epoch,
-            rank,
-            1,
-            timeout,
+            TensorPushMeta {
+                epoch,
+                rank,
+                world_size: 1,
+                timeout,
+            },
         )
     }
 
@@ -2453,7 +2520,17 @@ impl ShmTensorProducer {
                     .map_err(|_| DbError::InvalidArgument(format!("dim {d} exceeds i64::MAX")))
             })
             .collect::<Result<Vec<_>>>()?;
-        self.push_tensor_bytes(DLDataType::u8(), &shape_i64, data, epoch, rank, 1, timeout)
+        self.push_tensor_bytes_with_meta(
+            DLDataType::u8(),
+            &shape_i64,
+            data,
+            TensorPushMeta {
+                epoch,
+                rank,
+                world_size: 1,
+                timeout,
+            },
+        )
     }
 
     /// Write multiple named 64-byte aligned tensors atomically into ONE `mmap` ring slot.
@@ -6633,6 +6710,26 @@ impl GrpoStreamSampler {
         expected_world_size: u32,
         expected_seed: u64,
     ) -> Result<(Vec<GrpoMicroBatch>, GrpoSamplingStats)> {
+        self.resume_rank_batches_from_token_with_identity(
+            config,
+            cursor_token,
+            ExpectedCursorIdentity {
+                tenant: expected_tenant,
+                epoch: expected_epoch,
+                rank: expected_rank,
+                world_size: expected_world_size,
+                seed: expected_seed,
+            },
+        )
+    }
+
+    /// Decode a `TDBCUR01` token and resume with strict [`ExpectedCursorIdentity`] validation.
+    pub fn resume_rank_batches_from_token_with_identity(
+        &self,
+        config: &GrpoSamplerConfig,
+        cursor_token: &str,
+        expected: ExpectedCursorIdentity<'_>,
+    ) -> Result<(Vec<GrpoMicroBatch>, GrpoSamplingStats)> {
         let cursor = DistributedStreamCursor::decode_token(
             cursor_token,
             config.cursor_signing_key.as_ref(),
@@ -6640,11 +6737,11 @@ impl GrpoStreamSampler {
         self.resume_rank_batches_checked(
             config,
             &cursor,
-            expected_tenant,
-            expected_epoch,
-            expected_rank,
-            expected_world_size,
-            expected_seed,
+            expected.tenant,
+            expected.epoch,
+            expected.rank,
+            expected.world_size,
+            expected.seed,
         )
     }
 
@@ -6660,7 +6757,30 @@ impl GrpoStreamSampler {
         producer: &mut ShmTensorProducer,
         timeout: Duration,
     ) -> Result<usize> {
-        let (batches, _) = self.sample_rank_batches(config, rank, world_size, epoch, seed)?;
+        self.stream_rank_to_ring_with_spec(
+            config,
+            RankStreamSpec {
+                rank,
+                world_size,
+                epoch,
+                seed,
+            },
+            producer,
+            timeout,
+        )
+    }
+
+    /// Stream all GRPO micro-batches for a rank specified by [`RankStreamSpec`] into a zero-copy
+    /// `ShmTensorRing` (`TDBSHM01`).
+    pub fn stream_rank_to_ring_with_spec(
+        &self,
+        config: &GrpoSamplerConfig,
+        spec: RankStreamSpec,
+        producer: &mut ShmTensorProducer,
+        timeout: Duration,
+    ) -> Result<usize> {
+        let (batches, _) =
+            self.sample_rank_batches(config, spec.rank, spec.world_size, spec.epoch, spec.seed)?;
         for batch in &batches {
             producer.push_grpo_batch(batch, timeout)?;
         }
@@ -6888,7 +7008,6 @@ pub fn next_dlpack_stream_frame_len(header_bytes: &[u8]) -> Result<usize> {
 }
 
 /// Encode named tensors into a 64-byte aligned, CRC32C-authenticated `TDBDL1` streaming wire frame.
-#[allow(clippy::too_many_arguments)]
 pub fn encode_dlpack_stream_frame(
     tensors: &[NamedTensorRef<'_>],
     epoch: u32,
@@ -7646,5 +7765,38 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), total);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_shm_ring_create_skips_existing_tmp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_dlpack_shm_tmp_skip_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let pid = std::process::id();
+        let base_seq = SHM_TMP_SEQ.load(Ordering::Relaxed);
+        let existing: Vec<(PathBuf, Vec<u8>)> = (0..3u64)
+            .map(|offset| {
+                let path = dir.join(format!(".ring.{}.{}.tmp", pid, base_seq + offset));
+                let sentinel = format!("pre-existing-tmp-{offset}").into_bytes();
+                fs::write(&path, &sentinel).unwrap();
+                (path, sentinel)
+            })
+            .collect();
+
+        let ring_path = dir.join("ring.shm");
+        let region = ShmRingRegion::create(&ring_path, &ShmRingConfig::new(4, 4096)).unwrap();
+        assert!(ring_path.is_file());
+        assert!(SHM_TMP_SEQ.load(Ordering::Relaxed) >= base_seq + 4);
+
+        for (path, sentinel) in &existing {
+            assert_eq!(fs::read(path).unwrap(), *sentinel);
+        }
+
+        drop(region);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

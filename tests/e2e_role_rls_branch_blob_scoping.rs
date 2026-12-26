@@ -1315,6 +1315,7 @@ fn rls_bound_admin_role_enforces_tenant_scope_on_whole_store_routes() {
     for path in [
         "/api/v1/internal/shard/export?offset=0&limit=100",
         "/api/v1/internal/shard/export_scores",
+        "/api/v1/internal/shard/rebalance_inventory",
         "/api/v1/replication/wal?from_lsn=0&limit=100",
         "/api/v1/stream?channel=errs",
         "/api/v1/admin/queries",
