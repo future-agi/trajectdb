@@ -104565,6 +104565,8 @@ mod routed_replication_tests {
                 dir.join("raft"),
                 db.clone(),
             );
+            scfg.heartbeat_ms = node.heartbeat_ms;
+            scfg.election_timeout_ms = node.election_timeout_ms;
             scfg.apply_level_max_override = Some(2);
             let group = node.add_shard_with_config(scfg).unwrap();
             let groups = vec![group.clone()];
@@ -105299,6 +105301,8 @@ mod routed_replication_tests {
                     dir.join(format!("node_{}", n.node_id())),
                     db.clone(),
                 );
+                scfg.heartbeat_ms = n.heartbeat_ms;
+                scfg.election_timeout_ms = n.election_timeout_ms;
                 if idx == 2 {
                     scfg.apply_level_max_override = Some(2);
                 }
@@ -105408,7 +105412,7 @@ mod routed_replication_tests {
             BEFORE_APPEND_TEST_HOOK.with(|h| {
                 *h.borrow_mut() = Some(Box::new(move || {
                     let _old = node2.manager().remove_shard_group(0);
-                    let scfg_l3 = ShardRaftConfig::new(
+                    let mut scfg_l3 = ShardRaftConfig::new(
                         0,
                         node2.node_id(),
                         node2.addr(),
@@ -105416,6 +105420,8 @@ mod routed_replication_tests {
                         dir2,
                         db2,
                     );
+                    scfg_l3.heartbeat_ms = node2.heartbeat_ms;
+                    scfg_l3.election_timeout_ms = node2.election_timeout_ms;
                     let new_g = node2.add_shard_with_config(scfg_l3).unwrap();
                     *upgraded_slot_cb.lock().unwrap() = Some(new_g);
                     let dl = Instant::now() + Duration::from_secs(15);

@@ -63175,6 +63175,8 @@ Connection: close
                 dir.join(format!("raft_s{sid}/shard_{sid}")),
                 db.clone(),
             );
+            scfg.heartbeat_ms = 100;
+            scfg.election_timeout_ms = 1_000;
             scfg.apply_level_max_override = Some(2);
             let grp = node.add_shard_with_config(scfg).unwrap();
             dbs.push(db);
