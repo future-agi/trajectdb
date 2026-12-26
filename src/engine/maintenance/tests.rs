@@ -1628,3 +1628,261 @@ fn hot_merge_orphan_staged_tdv_from_prior_incarnation_is_ignored_and_cleaned() {
     drop(rw_db2);
     fs::remove_dir_all(dir).unwrap();
 }
+
+const ARCHIVE_TAPE_CRASH_DIR_ENV: &str = "TRAJECTDB_ARCHIVE_TAPE_CRASH_DIR";
+
+fn unversioned_span(id: u64, user_id: &str, name: &str) -> Span {
+    let start_ns = 1_700_000_000_000_000_000u64 + id * 1_000;
+    Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        user_id: user_id.into(),
+        name: name.into(),
+        start_ns,
+        end_ns: start_ns + 500,
+        ..Span::default()
+    }
+}
+
+fn archive_crash_config(dir: &std::path::Path) -> DbConfig {
+    let mut cfg = DbConfig::new(dir);
+    cfg.copy_allowed_dir = Some(dir.to_path_buf());
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.enable_query_cache = false;
+    cfg.wal_sync_mode = crate::storage::wal::SyncMode::Always;
+    cfg
+}
+
+fn count_tseg_files(dir: &std::path::Path) -> usize {
+    fs::read_dir(dir.join("segments"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("tseg"))
+        .count()
+}
+
+fn sql_path(p: &std::path::Path) -> String {
+    // `validate_local_admin_path` rejects backslashes; normalize Windows separators
+    // and escape single quotes so SQL path literals stay valid on every platform.
+    let raw = p.display().to_string();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', "/").replace('\'', "''")
+}
+
+#[test]
+fn archive_to_tape_crash_child() {
+    let Some(dir) = std::env::var_os(ARCHIVE_TAPE_CRASH_DIR_ENV) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let db = TrajectDb::open(archive_crash_config(&dir)).expect("open archive crash child db");
+    let tape = dir.join("archive.ttape");
+    match db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape))) {
+        Ok(_) => panic!("armed archive_to_tape crash point was not reached (query succeeded)"),
+        Err(err) => {
+            panic!("armed archive_to_tape crash point was not reached (query error: {err:?})")
+        }
+    }
+}
+
+fn run_archive_to_tape_crash_child(dir: &std::path::Path, point: &str) {
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::archive_to_tape_crash_child"),
+        None => "archive_to_tape_crash_child".to_string(),
+    };
+    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env(ARCHIVE_TAPE_CRASH_DIR_ENV, dir)
+        .env(crate::fault_hooks::ABORT_AT_ENV, point)
+        .output()
+        .expect("spawn archive_to_tape crash child");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains(&format!("crash point '{point}' reached")),
+        "child must abort at '{point}'; status={:?}, stderr={stderr}",
+        out.status
+    );
+}
+
+fn assert_archive_to_tape_crash_recovery(point: &str, expect_rewritten_segment: bool) {
+    let dir = std::env::temp_dir().join(format!(
+        "archive-tape-crash-{point}-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let cfg = archive_crash_config(&dir);
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        let spans: Vec<Span> = (0..10u64)
+            .map(|i| {
+                let user = if i == 0 { "drop" } else { "keep" };
+                let sp = unversioned_span(i + 1, user, &format!("sp_{i}"));
+                assert!(
+                    !sp.attributes.contains_key("_version"),
+                    "test spans must not carry _version"
+                );
+                sp
+            })
+            .collect();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+        assert!(!dir.join("lww_unreconciled").exists());
+        db.query("DELETE FROM spans WHERE user_id = 'drop'")
+            .unwrap();
+        assert_eq!(count(&db), 9);
+        assert_eq!(count_tseg_files(&dir), 1);
+        assert_eq!(
+            db.inner.read().unwrap().columnar.segments[0].deleted_row_count(),
+            1
+        );
+    }
+
+    run_archive_to_tape_crash_child(&dir, point);
+
+    // Reopen must sweep any unreferenced segment and preserve exactly 9 spans in 1 `.tseg` file.
+    let reopened = TrajectDb::open(cfg.clone()).unwrap();
+    assert!(
+        !dir.join("lww_unreconciled").exists(),
+        "store must stay unmarked so any duplicated rows are not hidden by LWW dedup"
+    );
+    assert_eq!(
+        count(&reopened),
+        9,
+        "reopen after crash at {point} must keep 9 spans without duplication"
+    );
+    let keep_count = reopened
+        .query("SELECT count() FROM spans WHERE user_id = 'keep'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let drop_count = reopened
+        .query("SELECT count() FROM spans WHERE user_id = 'drop'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(keep_count, 9);
+    assert_eq!(drop_count, 0);
+    assert_eq!(
+        count_tseg_files(&dir),
+        1,
+        "reopen after crash at {point} must leave exactly 1 .tseg file"
+    );
+    {
+        let inner = reopened.inner.read().unwrap();
+        assert_eq!(inner.columnar.segments.len(), 1);
+        if expect_rewritten_segment {
+            assert_eq!(inner.columnar.segments[0].zonemap.segment_id, 2);
+            assert_eq!(inner.columnar.segments[0].deleted_row_count(), 0);
+        } else {
+            assert_eq!(inner.columnar.segments[0].zonemap.segment_id, 1);
+            assert_eq!(inner.columnar.segments[0].deleted_row_count(), 1);
+        }
+    }
+
+    // A subsequent ARCHIVE TO TAPE must complete cleanly and still hold 9 spans in 1 `.tseg` file.
+    let tape = dir.join("after_recovery.ttape");
+    reopened
+        .query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape)))
+        .unwrap();
+    assert_eq!(count(&reopened), 9);
+    assert_eq!(count_tseg_files(&dir), 1);
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn archive_to_tape_crash_before_manifest_keeps_live_spans_and_one_segment() {
+    assert_archive_to_tape_crash_recovery("hot_merge_after_tdv_before_manifest", false);
+}
+
+#[test]
+fn archive_to_tape_crash_after_manifest_keeps_live_spans_and_one_segment() {
+    assert_archive_to_tape_crash_recovery("hot_merge_after_manifest_before_tdv_activate", true);
+}
+
+#[test]
+fn archive_to_tape_manifest_swap_error_preserves_segment_and_tier_records() {
+    let dir = std::env::temp_dir().join(format!(
+        "archive-tape-swap-err-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let cfg = archive_crash_config(&dir);
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    let spans: Vec<Span> = (0..10u64)
+        .map(|i| unversioned_span(i + 1, if i == 0 { "drop" } else { "keep" }, &format!("sp_{i}")))
+        .collect();
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+    db.query("DELETE FROM spans WHERE user_id = 'drop'")
+        .unwrap();
+    assert!(!dir.join("lww_unreconciled").exists());
+
+    // Cause MANIFEST swap inside replace_segment to fail.
+    let manifest_tmp = dir.join("segments").join("MANIFEST.tmp");
+    fs::create_dir(&manifest_tmp).unwrap();
+    let tape = dir.join("blocked.ttape");
+    let swap_err = db
+        .query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape)))
+        .expect_err("MANIFEST swap must fail when MANIFEST.tmp is a directory");
+    // `write_manifest_refs` opens `MANIFEST.tmp` via `File::create`, which fails with
+    // `IsADirectory` on Unix and `PermissionDenied` on Windows (never `InvalidArgument`).
+    assert!(
+        matches!(
+            swap_err,
+            crate::error::DbError::Io(ref io_err)
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::IsADirectory | std::io::ErrorKind::PermissionDenied
+                )
+        ),
+        "expected MANIFEST.tmp swap I/O error (IsADirectory/PermissionDenied), got {swap_err:?}"
+    );
+    assert!(
+        !tape.exists(),
+        "failed MANIFEST swap must abort before writing the tape file"
+    );
+    assert_eq!(
+        count(&db),
+        9,
+        "failed MANIFEST swap must not duplicate rows"
+    );
+    assert_eq!(
+        count_tseg_files(&dir),
+        1,
+        "failed MANIFEST swap must delete unlisted replacement .tseg"
+    );
+    {
+        let inner = db.inner.read().unwrap();
+        assert!(
+            !inner.tier_manager.records.contains_key(&2),
+            "tier_manager must not register an uncommitted segment ID"
+        );
+        assert!(inner.tier_manager.records.contains_key(&1));
+    }
+
+    // After unblocking MANIFEST commits, ARCHIVE TO TAPE commits segment 2 with an accurate tier record.
+    fs::remove_dir(&manifest_tmp).unwrap();
+    db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape)))
+        .unwrap();
+    assert_eq!(count(&db), 9);
+    assert_eq!(count_tseg_files(&dir), 1);
+    {
+        let inner = db.inner.read().unwrap();
+        assert!(!inner.tier_manager.records.contains_key(&1));
+        let rec = inner
+            .tier_manager
+            .records
+            .get(&2)
+            .expect("committed replacement segment must be registered in tier_manager");
+        assert_eq!(rec.row_count, 9);
+    }
+    drop(db);
+
+    let reopened = TrajectDb::open(cfg).unwrap();
+    assert_eq!(count(&reopened), 9);
+    assert_eq!(count_tseg_files(&dir), 1);
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}

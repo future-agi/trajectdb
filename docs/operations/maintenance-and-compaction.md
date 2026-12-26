@@ -95,7 +95,7 @@ On a store that already holds LWW rows, an upgraded node switches dedup on at it
 
 #### Running the full reconcile online: `OPTIMIZE TABLE spans FINAL`
 
-When read-time dedup is on, `OPTIMIZE TABLE spans FINAL` (also `observations`, `traces`, `tracer_observation_span[_v2]`) runs a full reconcile. In one pass it rewrites **every** local hot segment, oversized ones included, using the tenant-partitioned pass of `trajectdb compact --tenant-partition`, then switches dedup off if the pass proves the store reconciled. When dedup is already off, or the reconcile has to skip the full rewrite (see below), the statement runs the ordinary compaction instead. The statement's result columns are the same in both cases. Check the outcome by looking for `lww_unreconciled` in the data directory.
+When read-time dedup is on, `OPTIMIZE TABLE spans FINAL` (also `observations`, `traces`, `tracer_observation_span[_v2]`) runs a full reconcile. In one pass it rewrites **every** local hot segment, oversized ones included, using the tenant-partitioned pass of `trajectdb compact --tenant-partition`, then switches dedup off if the pass proves the store reconciled. When dedup is already off, or the reconcile has to skip the full rewrite (see below), the statement runs the ordinary compaction instead. With an incremental Iceberg schedule, FINAL rewrites the files on each side of the watermark separately, leaves files that cross it unchanged, and no ordinary compaction follows. The statement's result columns are the same in both cases. Check the outcome by looking for `lww_unreconciled` in the data directory.
 
 It runs **only when an operator issues it directly on a node**. Opening a node, `compact()`/`VACUUM`, `SYSTEM COMPACT`, the admin compact endpoint, the background compactors and Multi-Raft log apply or replay never trigger it.
 
@@ -127,10 +127,11 @@ Set the client's (and any proxy's) request timeout above the duration of that st
 
 - the store has a cold segment (pending or mounted from an object store);
 - the node runs in object-store-primary or stateless S3 mode;
+- an incremental Iceberg schedule on `spans` holds a watermark barrier;
 - merges are paused (`SYSTEM STOP MERGES`);
 - one tenant scope's rows land in more than one project group of the pass.
 
-In the first two cases the statement skips the full rewrite and runs only the ordinary compaction, which still merges small segments. While merges are paused, the statement merges nothing at all: the full rewrite is skipped and the ordinary compaction does nothing either. In the last case the full pass has already rewritten every local hot segment, so no ordinary compaction follows; dedup stays on and reads stay correct.
+In the first two cases the statement skips the full rewrite and runs only the ordinary compaction, which still merges small segments. With an incremental Iceberg schedule, FINAL rewrites the files on each side of the watermark separately, leaves files that cross it unchanged, and no ordinary compaction follows. While merges are paused, the statement merges nothing at all: the full rewrite is skipped and the ordinary compaction does nothing either. In the last case the full pass has already rewritten every local hot segment, so no ordinary compaction follows; dedup stays on and reads stay correct.
 
 #### Offline alternative
 
@@ -250,7 +251,7 @@ A delete is not constant-time. `DELETE FROM spans`, `ALTER TABLE spans DELETE WH
 1. **Atomic Sidecar Persistence:** `.tdv` files are written via temp file + `sync_data()` + atomic `rename()`, guarded by a trailing `CRC32C` checksum and a hard `560 MiB` (`MAX_TDV_FILE_BYTES`) zip-bomb cap.
 2. **100%-Deleted Segment Retirement:** If a delete or GDPR purge marks every row in an unpinned `.tseg` segment as deleted, TrajectDB retires the segment with zero rewrite overhead. Existing readers delay unlink of its `.tseg`, `.tidx` and `.tdv`; a branch pin can keep the segment in place with a deletion vector.
 3. **Physical Reclamation:** Partial `.tdv` tombstones are physically stripped and rewritten into compact live-only `.tseg` segments during:
-   - `VACUUM` and `OPTIMIZE TABLE spans [FINAL]` / `db.compact()`
+   - `VACUUM` and `OPTIMIZE TABLE spans [FINAL]` / `db.compact()`. VACUUM leaves a file with its deleted rows when a later file from the same merge still holds a copy of one of its spans; the log line `skipping delete reclaim` names the file. A server that is started without its cold store does not merge.
    - Pre-offload Phase 0 of `APPLY RETENTION`, before moving eligible segments to Cold S3 or a `.ttape` archive, so GDPR/TTL-deleted rows do not resurrect in cold object storage. It skips pinned tape candidates.
    - `ARCHIVE TO TAPE` reclaims selected segments locally, even without `OFFLOAD`. Partially deleted segments get new IDs; segments outside `BEFORE` are not rewritten. If a selected segment still has deletions (for example, a branch pins it), the command fails before writing the tape. See [tape restore and erasure history](backup-restore-pitr.md#5-sequential-worm-ttape-cold-archives).
 
