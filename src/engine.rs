@@ -2784,7 +2784,6 @@ pub(crate) fn in_snapshot_install() -> bool {
     IN_SNAPSHOT_INSTALL.get()
 }
 
-#[allow(dead_code)]
 pub(crate) fn snapshot_install_apply_level() -> Option<u32> {
     SNAPSHOT_INSTALL_APPLY_LEVEL.get()
 }
@@ -42631,7 +42630,7 @@ impl TrajectDb {
                             && ex.max_ver_live_count >= 1
                             && ex.max_ver_all_identical
                             && match ex.max_ver_span.as_ref() {
-                                Some(existing_sp) => spans_logically_equal(
+                                Some(existing_sp) => match spans_logically_equal(
                                     existing_sp,
                                     &sp,
                                     &merkle_handle,
@@ -42645,7 +42644,10 @@ impl TrajectDb {
                                     } else {
                                         CostCompareMode::Standalone
                                     },
-                                )?,
+                                ) {
+                                    Err(_) if client_pointer => false,
+                                    r => r?,
+                                },
                                 None => false,
                             };
                         if is_identical_retry {
@@ -42668,7 +42670,25 @@ impl TrajectDb {
                                     crate::cluster::apply_level::LEVEL_SPAN_MERGE_LONG_VALUES,
                                 ))
                         {
-                            hydrate_span_with_handle(&mut sp, &merkle_handle)?;
+                            let hydrate_res = {
+                                let _level = in_snapshot_install()
+                                    .then(snapshot_install_apply_level)
+                                    .flatten()
+                                    .map(crate::cluster::apply_level::ApplyLevelScope::enter);
+                                hydrate_span_with_handle(&mut sp, &merkle_handle)
+                            };
+                            hydrate_res.map_err(|e| {
+                                if !in_snapshot_install()
+                                    && !in_replicated_apply()
+                                    && crate::cluster::multi_raft::current_raft_apply_entry()
+                                        .is_none()
+                                    && is_node_local_hydration_error(&e)
+                                {
+                                    map_span_hydration_error(e)
+                                } else {
+                                    e
+                                }
+                            })?;
                         }
                         applied_versions.push((key.clone(), in_ver));
                         live_to_insert.push(sp);
@@ -53776,9 +53796,9 @@ fn index_rl_signal_into_state(
 }
 
 #[derive(Debug, Clone)]
-struct ShreddedKeyRecord {
-    pending: bool,
-    key_name: String,
+pub(crate) struct ShreddedKeyRecord {
+    pub(crate) pending: bool,
+    pub(crate) key_name: String,
     key_version: u32,
     cipher_suite: String,
     destroyed_key_fingerprint_blake3: [u8; 32],
@@ -53792,7 +53812,7 @@ struct ShreddedKeyRecord {
 }
 
 impl ShreddedKeyRecord {
-    fn to_json(&self) -> JsonValue {
+    pub(crate) fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         // Completed records use the original v1 shape.
         if self.pending {
@@ -53857,7 +53877,7 @@ impl ShreddedKeyRecord {
         JsonValue::Object(m)
     }
 
-    fn from_json(v: &JsonValue) -> Result<Self> {
+    pub(crate) fn from_json(v: &JsonValue) -> Result<Self> {
         let key_name = v
             .get("key_name")
             .and_then(|x| x.as_str())
@@ -54630,12 +54650,30 @@ fn load_shredded_keys_file(
     Ok(map)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static SHREDDED_KEYS_LEDGER_WRITE_COUNT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_shredded_keys_ledger_write_count() {
+    SHREDDED_KEYS_LEDGER_WRITE_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn shredded_keys_ledger_write_count() -> usize {
+    SHREDDED_KEYS_LEDGER_WRITE_COUNT.with(std::cell::Cell::get)
+}
+
 fn persist_shredded_keys_file(
     storage_root: &Path,
     key_ring: Option<&KeyRing>,
     tde_required: bool,
     records: &BTreeMap<String, ShreddedKeyRecord>,
 ) -> Result<()> {
+    #[cfg(test)]
+    SHREDDED_KEYS_LEDGER_WRITE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
     let kms_dir = storage_root.join("kms");
     let enc_path = kms_dir.join("shredded_keys.tae2");
     let plain_path = kms_dir.join("shredded_keys.json");
@@ -64333,20 +64371,136 @@ impl TrajectDb {
         self.ensure_writable()?;
         let removed = self.rollup_engine.drop_view(name, tenant_id)?;
         if removed {
-            {
-                let mut idx = self
-                    .rollup_view_index
-                    .write()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                idx.remove(&(tenant_id.to_string(), name.to_string()));
-                self.has_rollup_views.store(!idx.is_empty(), Ordering::Release);
-                self.has_global_rollup_views
-                    .store(idx.iter().any(|(t, _)| t.is_empty()), Ordering::Release);
-            }
+            self.set_rollup_index_entry(&(tenant_id.to_string(), name.to_string()), false)?;
             self.persist_rollup_state()?;
             self.bump_data_generation();
         }
         Ok(removed)
+    }
+
+    /// Drop a rollup materialized view for `tenant_scope` (`None` selects the un-tenanted view
+    /// first, else the unique other tenant's view). Used by SQL, REST, and MCP handlers.
+    ///
+    /// During non-migration Multi-Raft log apply, records the selected slot in `drop_choice.state`
+    /// before removal so replaying the same `(index, term)` inspects only that slot and never
+    /// falls through to another tenant's view of the same name.
+    pub(crate) fn drop_rollup_view_resolved(
+        &self,
+        name: &str,
+        tenant_scope: Option<&str>,
+        if_exists: bool,
+        deny_cross_tenant_if_missing: bool,
+    ) -> Result<bool> {
+        use crate::cluster::multi_raft::{
+            load_current_raft_drop_choice, persist_current_raft_drop_choice, DropChoice,
+        };
+
+        self.ensure_writable()?;
+        let recorded_choice = load_current_raft_drop_choice()?;
+
+        let drop_key = |tid: &str, force_cleanup: bool| -> Result<bool> {
+            let removed = self.rollup_engine.drop_view(name, tid)?;
+            if removed || force_cleanup {
+                self.set_rollup_index_entry(&(tid.to_string(), name.to_string()), false)?;
+                self.persist_rollup_state()?;
+                self.bump_data_generation();
+            }
+            Ok(removed || force_cleanup)
+        };
+
+        let dropped = match tenant_scope {
+            Some(tid) => match recorded_choice {
+                Some(DropChoice::First) => drop_key(tid, true)?,
+                Some(other) => {
+                    return Err(DbError::Corruption(format!(
+                        "drop_choice.state choice '{}' is invalid for tenant-scoped rollup view drop",
+                        other.as_str()
+                    )));
+                }
+                None => {
+                    if self.rollup_engine.has_view(name, tid)? {
+                        persist_current_raft_drop_choice(DropChoice::First)?;
+                        drop_key(tid, false)?
+                    } else {
+                        if deny_cross_tenant_if_missing {
+                            match self.resolve_rollup_tenant_for_admin(name) {
+                                Ok(owner) if owner != tid => {
+                                    return Err(DbError::PermissionDenied(format!(
+                                        "cross-tenant access denied: cannot drop rollup view '{name}'"
+                                    )));
+                                }
+                                Err(DbError::InvalidArgument(_)) => {
+                                    return Err(DbError::PermissionDenied(format!(
+                                        "cross-tenant access denied: cannot drop rollup view '{name}'"
+                                    )));
+                                }
+                                _ => {}
+                            }
+                        }
+                        false
+                    }
+                }
+            },
+            None => match recorded_choice {
+                Some(DropChoice::First) => drop_key("", true)?,
+                Some(DropChoice::Other) => {
+                    let matches: BTreeSet<String> = {
+                        let idx = self
+                            .rollup_view_index
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        idx.iter()
+                            .filter(|(t, n)| !t.is_empty() && n == name)
+                            .map(|(t, _)| t.clone())
+                            .collect()
+                    };
+                    match matches.len() {
+                        0 => {
+                            self.persist_rollup_state()?;
+                            self.bump_data_generation();
+                            true
+                        }
+                        1 => {
+                            let owner_tid = matches.into_iter().next().unwrap();
+                            drop_key(&owner_tid, true)?
+                        }
+                        _ => {
+                            return Err(DbError::InvalidArgument(format!(
+                                "rollup view '{name}' exists under multiple tenants; specify tenant explicitly"
+                            )));
+                        }
+                    }
+                }
+                Some(DropChoice::Engine) => {
+                    return Err(DbError::Corruption(
+                        "drop_choice.state choice 'engine' is invalid for rollup view drop".into(),
+                    ));
+                }
+                None => {
+                    if self.rollup_engine.has_view(name, "")? {
+                        persist_current_raft_drop_choice(DropChoice::First)?;
+                        drop_key("", false)?
+                    } else {
+                        match self.resolve_rollup_tenant_for_admin(name) {
+                            Ok(owner_tid)
+                                if !owner_tid.is_empty()
+                                    && self.rollup_engine.has_view(name, &owner_tid)? =>
+                            {
+                                persist_current_raft_drop_choice(DropChoice::Other)?;
+                                drop_key(&owner_tid, false)?
+                            }
+                            Ok(_) | Err(DbError::NotFound(_)) => false,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            },
+        };
+
+        if !dropped && !if_exists {
+            return Err(DbError::NotFound(format!("rollup view '{name}' not found")));
+        }
+        Ok(dropped)
     }
 
     /// List incremental rollup materialized views (optionally scoped to `tenant_id`) with live stats.
@@ -66720,30 +66874,117 @@ impl TrajectDb {
         is_admin: bool,
         if_exists: bool,
     ) -> Result<bool> {
+        self.drop_external_table_resolved(name, tenant_id, is_admin, if_exists, false)
+    }
+
+    /// Drop an external table across the tenant-isolated lakehouse catalog (`external_tables.text01`)
+    /// and, when `include_engine_registry` is true (SQL `DROP EXTERNAL TABLE`), the `ENGINE =`
+    /// external table registry (`external_tables.json`).
+    ///
+    /// During non-migration Multi-Raft log apply, records the selected slot (`first`, `other`, or
+    /// `engine`) in `drop_choice.state` before removal so replaying the same `(index, term)`
+    /// inspects only that slot and never falls through to a second external table.
+    pub(crate) fn drop_external_table_resolved(
+        &self,
+        name: &str,
+        tenant_id: &str,
+        is_admin: bool,
+        if_exists: bool,
+        include_engine_registry: bool,
+    ) -> Result<bool> {
+        use crate::cluster::multi_raft::{
+            load_current_raft_drop_choice, persist_current_raft_drop_choice, DropChoice,
+        };
+
         self.ensure_writable()?;
         let _tde_guard = self
             .tde_transition_lock
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _ = self.require_unlocked_tde_keyring()?;
+        let recorded_choice = load_current_raft_drop_choice()?;
         let catalog = self.external_lake_catalog()?;
-        let eff_owner = if is_admin {
+
+        if let Some(choice) = recorded_choice {
+            match choice {
+                DropChoice::First => {
+                    let dropped = catalog.drop_table(tenant_id, is_admin, tenant_id, name)?;
+                    if dropped {
+                        self.bump_data_generation();
+                    }
+                    return Ok(true);
+                }
+                DropChoice::Other => {
+                    if let Some(entry) =
+                        catalog.resolve_other_tenant_table(tenant_id, is_admin, name)?
+                    {
+                        let dropped =
+                            catalog.drop_table(tenant_id, is_admin, &entry.tenant_id, name)?;
+                        if dropped {
+                            self.bump_data_generation();
+                        }
+                    }
+                    return Ok(true);
+                }
+                DropChoice::Engine => {
+                    if !include_engine_registry {
+                        return Err(DbError::Corruption(
+                            "drop_choice.state choice 'engine' is invalid for lake external table drop"
+                                .into(),
+                        ));
+                    }
+                    let dropped = ExternalTableRegistry::drop(&self.external_tables, name)?;
+                    if dropped {
+                        self.bump_data_generation();
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+
+        let lake_target = if is_admin {
             match catalog.resolve_table(tenant_id, true, name) {
-                Ok(entry) => entry.tenant_id,
-                Err(DbError::NotFound(_)) => tenant_id.to_string(),
+                Ok(entry) => {
+                    let choice = if entry.tenant_id.eq_ignore_ascii_case(tenant_id) {
+                        DropChoice::First
+                    } else {
+                        DropChoice::Other
+                    };
+                    Some((choice, entry.tenant_id))
+                }
+                Err(DbError::NotFound(_)) => None,
                 Err(e) => return Err(e),
             }
         } else {
-            tenant_id.to_string()
+            match catalog.get_table(tenant_id, false, tenant_id, name) {
+                Ok(entry) => Some((DropChoice::First, entry.tenant_id)),
+                Err(DbError::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            }
         };
-        let dropped = catalog.drop_table(tenant_id, is_admin, &eff_owner, name)?;
+
+        let dropped = if let Some((choice, eff_owner)) = lake_target {
+            persist_current_raft_drop_choice(choice)?;
+            let removed = catalog.drop_table(tenant_id, is_admin, &eff_owner, name)?;
+            if removed {
+                self.bump_data_generation();
+            }
+            removed
+        } else if include_engine_registry && self.external_tables.get(name)?.is_some() {
+            persist_current_raft_drop_choice(DropChoice::Engine)?;
+            let removed = ExternalTableRegistry::drop(&self.external_tables, name)?;
+            if removed {
+                self.bump_data_generation();
+            }
+            removed
+        } else {
+            false
+        };
+
         if !dropped && !if_exists {
             return Err(DbError::NotFound(format!(
                 "external table '{name}' not found"
             )));
-        }
-        if dropped {
-            self.bump_data_generation();
         }
         Ok(dropped)
     }
@@ -68118,17 +68359,19 @@ where
         let min_lsn = seg.zonemap.min_lsn;
         let max_lsn = seg.zonemap.max_lsn;
         let live_spans = seg.read_all_spans()?;
-        // Crash-safe ordering: write the clean compacted segment FIRST before removing the old one!
-        let mut new_seg_id_opt: Option<u64> = None;
-        if !live_spans.is_empty() {
-            let new_seg = db.columnar.flush_spans_with_merkle(
+        // Drop our local Arc clone BEFORE replacing or removing `old_id` so `mark_unlink_on_drop()`
+        // unlinks both the old `.tseg` and old `.tdv` immediately on drop.
+        drop(seg);
+        let new_seg_id_opt = if !live_spans.is_empty() {
+            let replaced = db.columnar.replace_segment(
+                old_id,
                 &live_spans,
                 min_lsn,
                 max_lsn,
                 Some(&db.merkle),
             )?;
+            let new_seg = &replaced.segment;
             let new_id = new_seg.zonemap.segment_id;
-            new_seg_id_opt = Some(new_id);
             let fname = new_seg
                 .path
                 .file_name()
@@ -68148,11 +68391,11 @@ where
             {
                 rec.tier = prev_tier;
             }
-        }
-        // Drop our local Arc clone BEFORE `remove_segment_by_id` so `mark_unlink_on_drop()` unlinks
-        // both the old `.tseg` and old `.tdv` immediately on drop!
-        drop(seg);
-        db.columnar.remove_segment_by_id(old_id)?;
+            Some(new_id)
+        } else {
+            db.columnar.remove_segment_by_id(old_id)?;
+            None
+        };
         db.tier_manager.records.remove(&old_id);
         let added_slice = new_seg_id_opt.as_slice();
         propagate_ivf_coverage_across_compaction(db, &[old_id], added_slice);

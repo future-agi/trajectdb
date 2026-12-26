@@ -2254,3 +2254,76 @@ fn partial_span_merge_rejects_client_supplied_cdc_pointer() {
     );
     assert!(!sp.to_json().to_canonical_string().contains(&other_text));
 }
+
+#[test]
+fn partial_span_merge_missing_chunk_returns_500_without_hash() {
+    let dir = TempDirGuard::new("long_val_missing_chunk_500");
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid = "00f067aa0ba902b9";
+    let long_b = "b".repeat(3_000);
+
+    let chunk_hex = {
+        let db = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+        let (st1, b1) = post_spans_http(
+            &db,
+            "",
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"attributes":{{"p":"{long_b}"}}}}"#
+            ),
+        );
+        assert_eq!(st1, 201, "part 1 failed: {b1}");
+        let raw = db
+            .get_trace_spans(&TraceId::parse_flexible(tid).unwrap())
+            .unwrap();
+        assert_eq!(raw.len(), 1);
+        let ptr = raw[0]
+            .attributes
+            .get("p")
+            .and_then(|v| v.as_str())
+            .expect("long attribute must be interned as CDC pointer");
+        let hex = ptr
+            .strip_prefix("__tdb_cdc__:")
+            .expect("expected __tdb_cdc__: prefix")
+            .to_string();
+        assert_eq!(hex.len(), 64, "expected 64-hex chunk hash, got {hex}");
+        db.flush().unwrap();
+        hex
+    };
+
+    let chunks_dir = dir.path().join("chunks");
+    assert!(chunks_dir.exists(), "expected Merkle chunks directory");
+    std::fs::remove_dir_all(&chunks_dir).unwrap();
+
+    let db = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+    let part2_body = format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000}}"#
+    );
+    let (st2, b2) = post_spans_http(&db, "dedup_span_id=1", &part2_body);
+    assert_eq!(
+        st2, 500,
+        "missing stored chunk during single-server merge must return 500, got {st2}: {b2}"
+    );
+    assert!(
+        b2.contains("span payload could not be read from storage"),
+        "expected sanitized hydration storage error, got: {b2}"
+    );
+    assert!(
+        !b2.contains(&chunk_hex),
+        "500 response must not expose internal chunk hash {chunk_hex}: {b2}"
+    );
+
+    let part2_span = Span::from_json(&trajectdb::codec::json::parse(&part2_body).unwrap()).unwrap();
+    let err = db
+        .ingest_spans_lww(vec![part2_span])
+        .expect_err("direct single-server merge with missing chunk must error");
+    assert_eq!(err.http_status(), 500, "expected 500 status, got {err:?}");
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains("span payload could not be read from storage"),
+        "expected sanitized hydration storage error, got: {err_str}"
+    );
+    assert!(
+        !err_str.contains(&chunk_hex),
+        "engine error must not expose internal chunk hash {chunk_hex}: {err_str}"
+    );
+}

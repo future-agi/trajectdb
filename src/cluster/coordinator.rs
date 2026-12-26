@@ -46202,8 +46202,10 @@ fn run_post_cutover_roll_forward_inner(
                     ));
                 }
             }
-            // Source shard confirmed 100% pruned -> remove from `pending_prune_sources` & persist!
-            let remaining_after = {
+            // Source shard confirmed 100% pruned -> remove from `pending_prune_sources` and persist
+            // locally. Leave Raft `rebalance.pruning` unchanged until the final clear so a slower
+            // peer coordinator cannot rewrite an active record over a finished migration.
+            {
                 let Ok(mut g) = state.active_migration.write() else {
                     return Err((500, "rebalance lock poisoned".into()));
                 };
@@ -46214,32 +46216,6 @@ fn run_post_cutover_roll_forward_inner(
                     );
                     let _ = state.persist_migration_snapshot(Some(mig));
                     state.cache_epoch.fetch_add(1, Ordering::AcqRel);
-                    mig.pending_prune_sources.clone()
-                } else {
-                    Vec::new()
-                }
-            };
-            if has_raft_control_plane(state) {
-                let pr_meta = build_raft_pruning_metadata_json(
-                    !remaining_after.is_empty(),
-                    &snapshot.migration_id,
-                    snapshot.new_shard_id,
-                    &snapshot.new_endpoints,
-                    &snapshot.source_shards,
-                    &remaining_after,
-                    snapshot.prune_source,
-                );
-                if let Err(e) = propose_catalog_command_via_raft(
-                    state,
-                    &ClusterCatalogCommand::SetMetadata {
-                        key: "rebalance.pruning".into(),
-                        value: pr_meta,
-                    },
-                    Duration::from_secs(5),
-                ) {
-                    eprintln!(
-                        "[trajectdb-coord] warning: Raft rebalance.pruning progress checkpoint failed (will retry on final clear): {e}"
-                    );
                 }
             }
         }
@@ -58492,6 +58468,112 @@ mod route_fence_cutover_tests {
             .expect("the source was pruned");
         assert!(fence < prune);
         assert!(position_of(&target_seen, &fence_line).is_some());
+        drop(coord);
+    }
+
+    /// Roll-forward pruning across multiple source shards emits only the final `active: false`
+    /// `rebalance.pruning` clear proposal, with no intermediate per-shard `active: true`
+    /// progress writes.
+    #[test]
+    fn roll_forward_pruning_emits_only_final_inactive_pruning_proposal() {
+        let (src0, src0_seen) = spawn_rollforward_shard(7, None);
+        let (src1, src1_seen) = spawn_rollforward_shard(7, None);
+        let (target, _) = spawn_rollforward_shard(7, None);
+        let topology = format!(
+            r#"{{"epoch":8,"shards":{{"0":["{src0}"],"1":["{src1}"],"3":["{target}"]}},"metadata":{{}}}}"#
+        );
+        let (raft, raft_seen) = spawn_route_stub(move |line| {
+            if line.starts_with("POST /propose") {
+                (200, r#"{"epoch":9}"#.to_string())
+            } else {
+                (200, topology.clone())
+            }
+        });
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![raft];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(
+            parse_shard_spec(&format!("0={src0},1={src1}")).unwrap(),
+            cfg,
+        )
+        .unwrap();
+        let st: &CoordinatorState = coord.state();
+        st.roll_forward_in_progress.store(true, Ordering::Release);
+
+        let mut t_ring = parse_shard_spec(&format!("0={src0},1={src1}")).unwrap();
+        t_ring.add_shard(3, vec![target.clone()]);
+        let mut m1 = ActiveMigration::new(3, vec![target], t_ring);
+        m1.migration_id = "m1".into();
+        m1.phase = RebalancePhase::Pruning;
+        m1.dual_write_active = false;
+        m1.source_shards = vec![(0, vec![src0]), (1, vec![src1])];
+        m1.pending_prune_sources = m1.source_shards.clone();
+        m1.prune_source = true;
+        m1.route_fence_epoch = 7;
+        *st.active_migration.write().unwrap() = Some(m1);
+
+        run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(1))
+            .expect("roll-forward over two source shards must complete");
+        assert_eq!(phase_of(st), Some(RebalancePhase::Committed));
+        assert!(
+            position_of(&src0_seen, "POST /api/v1/internal/shard/prune_traces").is_some(),
+            "source shard 0 must be pruned"
+        );
+        assert!(
+            position_of(&src1_seen, "POST /api/v1/internal/shard/prune_traces").is_some(),
+            "source shard 1 must be pruned"
+        );
+
+        let pruning_proposals: Vec<JsonValue> = raft_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.starts_with("POST /propose"))
+            .filter_map(|req| req.split_once("\r\n\r\n").map(|(_, body)| body))
+            .filter_map(|body| json::parse(body).ok())
+            .filter(|cmd| {
+                cmd.get("op").and_then(|v| v.as_str()) == Some("set_meta")
+                    && cmd.get("key").and_then(|v| v.as_str()) == Some("rebalance.pruning")
+            })
+            .map(|cmd| {
+                let raw = cmd
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .expect("rebalance.pruning value must be a JSON string");
+                json::parse(raw).expect("rebalance.pruning value must parse as JSON")
+            })
+            .collect();
+
+        assert_eq!(
+            pruning_proposals.len(),
+            1,
+            "expected exactly one rebalance.pruning proposal (no per-shard progress writes): {pruning_proposals:?}"
+        );
+        assert_eq!(
+            pruning_proposals[0].get("active").and_then(|v| v.as_bool()),
+            Some(false),
+            "the sole rebalance.pruning proposal must be the final active:false clear: {:?}",
+            pruning_proposals[0]
+        );
+        assert_eq!(
+            pruning_proposals[0]
+                .get("migration_id")
+                .and_then(|v| v.as_str()),
+            Some("m1"),
+            "the clear proposal must name m1: {:?}",
+            pruning_proposals[0]
+        );
+        assert_eq!(
+            pruning_proposals[0]
+                .get("pending_prune_sources")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(0),
+            "the clear proposal must have empty pending_prune_sources: {:?}",
+            pruning_proposals[0]
+        );
+
+        st.roll_forward_in_progress.store(false, Ordering::Release);
         drop(coord);
     }
 
