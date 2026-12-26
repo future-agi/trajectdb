@@ -184,6 +184,7 @@ struct Snapshot<'a> {
     lww: bool,
     tombstones: Option<crate::engine::LwwTombstoneSnapshot>,
     tomb_kr: Option<crate::crypto::aead::KeyRing>,
+    write_order: bool,
 }
 
 impl<'a> Snapshot<'a> {
@@ -217,10 +218,11 @@ impl<'a> Snapshot<'a> {
                 lww: true,
                 tombstones: None,
                 tomb_kr: None,
+                write_order: false,
             });
         }
         let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
-        let (mut local, mem, mut lww, tombstones, tomb_kr) = {
+        let (mut local, mem, mut lww, tombstones, tomb_kr, write_order) = {
             let g = db.inner.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mem = match scope {
                 Scope::Traces(ids) => g.span_memtable.spans_for_traces(ids),
@@ -235,7 +237,14 @@ impl<'a> Snapshot<'a> {
             let lww = (!legacy_attr_cat && tombstones.is_some())
                 || g.memtable_has_lww_attrs()
                 || g.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
-            (g.columnar.segments.clone(), mem, lww, tombstones, tomb_kr)
+            (
+                g.columnar.segments.clone(),
+                mem,
+                lww,
+                tombstones,
+                tomb_kr,
+                g.columnar.write_order(),
+            )
         };
         let total = local.len();
         if !lww {
@@ -250,6 +259,9 @@ impl<'a> Snapshot<'a> {
             }
             lww = confirm_lww_active(&local, &mem);
         }
+        if write_order {
+            local.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        }
         Ok(Self {
             db,
             policies,
@@ -261,6 +273,7 @@ impl<'a> Snapshot<'a> {
             lww,
             tombstones,
             tomb_kr,
+            write_order,
         })
     }
 
@@ -430,13 +443,18 @@ impl<'a> Snapshot<'a> {
                 }
             }
         } else {
-            for seg in &self.local {
+            for (i, seg) in self.local.iter().enumerate() {
                 self.qctx.check()?;
-                if !skip(seg.zonemap.segment_id) {
+                let order = if self.write_order {
+                    i as u64
+                } else {
+                    seg.zonemap.segment_id
+                };
+                if !skip(order) {
                     // TRA-80: the trace and tenant Bloom prunes in `segment` trust a legacy
                     // segment only after its whole-file CRC.
                     seg.verify_legacy_crc_before_prune()?;
-                    segment(seg.as_ref(), seg.zonemap.segment_id)?;
+                    segment(seg.as_ref(), order)?;
                 }
             }
         }
