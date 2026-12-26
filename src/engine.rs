@@ -36722,13 +36722,19 @@ impl TrajectDb {
                 }
                 let elapsed_ms = q_start.elapsed().as_secs_f64() * 1000.0;
 
-                if !is_non_select_mutation
-                    && let Some(limit_ms) = max_query_ms
-                    && elapsed_ms > limit_ms as f64
-                {
-                    return Err(DbError::Timeout(format!(
-                        "query exceeded max_query_ms budget ({elapsed_ms:.1}ms > {limit_ms}ms)"
-                    )));
+                if !is_non_select_mutation {
+                    if let Some(limit_ms) = max_query_ms
+                        && elapsed_ms > limit_ms as f64
+                    {
+                        return Err(DbError::Timeout(format!(
+                            "query exceeded max_query_ms budget ({elapsed_ms:.1}ms > {limit_ms}ms)"
+                        )));
+                    }
+                    if qctx.deadline.is_some_and(|dl| Instant::now() > dl) {
+                        return Err(DbError::Timeout(
+                            "query exceeded execution deadline".into(),
+                        ));
+                    }
                 }
 
                 if let Ok(db) = self.inner.read() {
@@ -55125,6 +55131,51 @@ impl TrajectDb {
         persist_attestation_pq_key_file(&self.storage_root, kr.as_ref(), tde_req, &sk)?;
         *g = Some(sk.clone());
         Ok(sk)
+    }
+
+    /// Provision both local proof attestation keys (`proof_attestation_key` and
+    /// `attestation_pq_key`) at Multi-Raft server startup, only if both keys are missing.
+    ///
+    /// Leaving an existing single key untouched avoids creating a second key beside an
+    /// earlier key (which would invalidate earlier proofs). Returns an error when the server
+    /// is read-only or the TDE key ring is locked so startup can log and continue.
+    pub fn ensure_initial_attestation_keys(&self) -> Result<()> {
+        if self.is_read_only() {
+            return Err(DbError::PermissionDenied(
+                "read-only server: attestation key initialization skipped".into(),
+            ));
+        }
+        let _ = self.require_unlocked_tde_keyring()?;
+        let has_hmac = self
+            .proof_attestation_key
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .is_some();
+        let has_pq = self
+            .attestation_pq_key
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .is_some();
+        let kms_dir = self.storage_root.join("kms");
+        let any_key_file = kms_dir.join("attestation.tae2").exists()
+            || kms_dir.join("attestation.key").exists()
+            || kms_dir.join("attestation_pq.key").exists();
+        if has_hmac || has_pq || any_key_file {
+            return Ok(());
+        }
+        let _ = self.ensure_proof_attestation_key()?;
+        let _ = self.ensure_attestation_pq_key()?;
+        Ok(())
+    }
+
+    /// Call [`Self::ensure_initial_attestation_keys`] at Multi-Raft startup, logging and
+    /// continuing if the server is read-only or the key ring is locked.
+    pub fn init_multi_raft_attestation_keys(&self) {
+        if let Err(err) = self.ensure_initial_attestation_keys() {
+            eprintln!(
+                "[trajectdb] WARN: skipping attestation key initialization at Multi-Raft startup: {err}"
+            );
+        }
     }
 
     /// Return the cluster's public Hybrid Post-Quantum (`ML-DSA-65 + Ed25519`) verifying key for

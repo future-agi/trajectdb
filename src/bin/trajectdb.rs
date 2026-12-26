@@ -4516,10 +4516,10 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         .val_or_env("--scrub-interval-secs", "TRAJECTDB_SCRUB_INTERVAL_SECS")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(3600);
-    // Enforce fail-closed external-write guard BEFORE spawning stream consumers or HTTP/OTLP/PG/
-    // gRPC/CH-TCP listeners whenever this node participates in a Multi-Raft shard group (`TRA-4`/`TRA-15`).
+    // Enforce replica write guard and initialize attestation keys before spawning listeners.
     if multi_raft_setup.is_some() {
         db.set_multi_raft_replica_guard(true);
+        db.init_multi_raft_attestation_keys();
     }
 
     let scrub_shutdown = Arc::new(AtomicBool::new(false));
