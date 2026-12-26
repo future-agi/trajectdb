@@ -4245,6 +4245,9 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     {
         let mb = parse_guardrail_uint::<usize>(&raw, "--max-query-memory-mb", "megabytes")?;
         cfg.max_query_memory_bytes = mb.saturating_mul(1024 * 1024);
+    } else {
+        cfg.max_query_memory_bytes =
+            trajectdb::storage::custom_tables::default_serve_max_query_memory_bytes();
     }
     let rate_limit_rps = match parsed.val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS") {
         Some(raw) => {
@@ -5422,6 +5425,9 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         }
         if let Some(bytes) = max_query_memory_bytes {
             cfg.max_query_memory_bytes = bytes;
+        } else {
+            cfg.max_query_memory_bytes =
+                trajectdb::storage::custom_tables::default_serve_max_query_memory_bytes();
         }
         if let Some(ref reg) = region_id {
             cfg = cfg.with_region_id(reg.clone());
