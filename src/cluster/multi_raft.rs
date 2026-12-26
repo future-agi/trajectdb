@@ -403,6 +403,10 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
     static CURRENT_RAFT_APPLY_TOUCHED_KEYED: std::cell::RefCell<Option<Vec<(String, bool)>>> =
         const { std::cell::RefCell::new(None) };
+    /// `(drop_choice_path, raft_index, raft_term)` for the active non-migration Multi-Raft log
+    /// entry. `None` outside Raft apply and during migration entries.
+    static CURRENT_RAFT_APPLY_DROP_CHOICE: std::cell::RefCell<Option<(PathBuf, u64, u64)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Leader-resolved tenant attribution for a `TraceId`, stamped into a Multi-Raft log entry's
@@ -1071,6 +1075,67 @@ pub(crate) fn raft_migration_statement_already_applied(
     })
 }
 
+/// Target slot chosen by a rollup-view or external-table DROP while applying one Raft log entry.
+/// Persisted in `drop_choice.state` (with no object or tenant names) before the removal so
+/// replaying the same `(index, term)` inspects only that slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropChoice {
+    /// The un-tenanted (or explicitly scoped) object.
+    First,
+    /// The single other tenant's object when the first slot was absent.
+    Other,
+    /// The `ENGINE =` external table registry (`ExternalTableRegistry`).
+    Engine,
+}
+
+impl DropChoice {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::First => "first",
+            Self::Other => "other",
+            Self::Engine => "engine",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "first" => Some(Self::First),
+            "other" => Some(Self::Other),
+            "engine" => Some(Self::Engine),
+            _ => None,
+        }
+    }
+}
+
+/// If this thread is applying a non-migration Multi-Raft log entry and `drop_choice.state`
+/// matches the current `(index, term)`, return its recorded [`DropChoice`].
+///
+/// Returns `Ok(None)` outside Raft apply, inside migration entries, when `drop_choice.state` is
+/// absent (`NotFound`), or when the file records a different `(index, term)`. Any other I/O or
+/// parse error is propagated so apply halts without selecting another object.
+pub(crate) fn load_current_raft_drop_choice() -> Result<Option<DropChoice>> {
+    let ctx = CURRENT_RAFT_APPLY_DROP_CHOICE.with(|c| c.borrow().clone());
+    let Some((path, index, term)) = ctx else {
+        return Ok(None);
+    };
+    match load_drop_choice(&path)? {
+        Some((rec_index, rec_term, choice)) if rec_index == index && rec_term == term => {
+            Ok(Some(choice))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Record `choice` in `drop_choice.state` for the active non-migration Multi-Raft log entry
+/// before removing the chosen target. No-op outside Raft apply or inside migration entries.
+pub(crate) fn persist_current_raft_drop_choice(choice: DropChoice) -> Result<()> {
+    let ctx = CURRENT_RAFT_APPLY_DROP_CHOICE.with(|c| c.borrow().clone());
+    let Some((path, index, term)) = ctx else {
+        return Ok(());
+    };
+    persist_drop_choice(&path, index, term, choice)
+}
+
 struct ScopedRaftApplyEntry {
     prev_entry: Option<(u32, u64)>,
     prev_step: u32,
@@ -1082,6 +1147,7 @@ struct ScopedRaftApplyEntry {
     prev_strict_write_values: bool,
     prev_touched_keyed: Option<Vec<(String, bool)>>,
     prev_entry_progress: Option<(u32, HashSet<String>)>,
+    prev_drop_choice: Option<(PathBuf, u64, u64)>,
 }
 
 impl ScopedRaftApplyEntry {
@@ -1105,6 +1171,7 @@ impl ScopedRaftApplyEntry {
             .with(|c| c.replace(track_keys.then(Vec::new)));
         let prev_entry_progress =
             CURRENT_RAFT_APPLY_ENTRY_PROGRESS.with(|c| c.replace(None));
+        let prev_drop_choice = CURRENT_RAFT_APPLY_DROP_CHOICE.with(|c| c.replace(None));
         Self {
             prev_entry,
             prev_step,
@@ -1116,6 +1183,7 @@ impl ScopedRaftApplyEntry {
             prev_strict_write_values,
             prev_touched_keyed,
             prev_entry_progress,
+            prev_drop_choice,
         }
     }
 
@@ -1128,6 +1196,11 @@ impl ScopedRaftApplyEntry {
     /// Store pre-loaded relational replay progress for a migration entry. Restored on drop.
     fn set_entry_progress(&self, progress: Option<(u32, HashSet<String>)>) {
         CURRENT_RAFT_APPLY_ENTRY_PROGRESS.with(|c| c.replace(progress));
+    }
+
+    /// Store `drop_choice.state` path, log index, and term for a non-migration entry. Restored on drop.
+    fn set_drop_choice(&self, ctx: Option<(PathBuf, u64, u64)>) {
+        CURRENT_RAFT_APPLY_DROP_CHOICE.with(|c| c.replace(ctx));
     }
 
     fn take_touched_keyed(&self) -> (Vec<String>, Vec<String>) {
@@ -1161,6 +1234,7 @@ impl Drop for ScopedRaftApplyEntry {
         CURRENT_RAFT_APPLY_STRICT_WRITE_VALUES.with(|d| d.set(self.prev_strict_write_values));
         CURRENT_RAFT_APPLY_TOUCHED_KEYED.with(|c| c.replace(self.prev_touched_keyed.take()));
         CURRENT_RAFT_APPLY_ENTRY_PROGRESS.with(|c| c.replace(self.prev_entry_progress.take()));
+        CURRENT_RAFT_APPLY_DROP_CHOICE.with(|c| c.replace(self.prev_drop_choice.take()));
     }
 }
 
@@ -11061,6 +11135,7 @@ impl ShardRaftGroup {
                                 self.key_ring.as_ref(),
                             )?;
                         }
+                        clear_drop_choice(&self.persist_dir.join(DROP_CHOICE_STATE_FILE))?;
                         persist_applied_index(
                             &self.persist_dir.join("applied_index.state"),
                             req.last_included_index,
@@ -11945,6 +12020,7 @@ impl ShardRaftGroup {
                             &next_features,
                         )?;
                     }
+                    clear_drop_choice(&self.persist_dir.join(DROP_CHOICE_STATE_FILE))?;
                     persist_applied_index(
                         &self.persist_dir.join("applied_index.state"),
                         req.last_included_index,
@@ -13231,11 +13307,19 @@ impl ShardRaftGroup {
         is_locally_proposed: bool,
         migration_entry_progress: Option<(u32, HashSet<String>)>,
     ) -> Result<ApplyEntryOutcome> {
+        let is_migration = migration_entry_progress.is_some();
         let track_keys = self.db.is_shared_raft_store().unwrap_or(false);
         let _raft_apply_scope =
             ScopedRaftApplyEntry::enter_with_key_tracking(self.shard_id, entry.index, track_keys);
         if let Some(progress) = migration_entry_progress {
             _raft_apply_scope.set_entry_progress(Some(progress));
+        }
+        if !is_migration {
+            _raft_apply_scope.set_drop_choice(Some((
+                self.persist_dir.join(DROP_CHOICE_STATE_FILE),
+                entry.index,
+                entry.term,
+            )));
         }
         // Read from the committed entry, so every replica applies it with the same checks.
         set_current_raft_apply_strict_write_values(envelope.strict_write_values);
@@ -28694,6 +28778,82 @@ fn load_install_pending(path: &Path) -> Option<u64> {
 }
 
 fn clear_install_pending(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if let Some(parent) = path.parent() {
+        crate::storage::kernel_io::sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+const DROP_CHOICE_STATE_FILE: &str = "drop_choice.state";
+
+fn persist_drop_choice(path: &Path, index: u64, term: u64, choice: DropChoice) -> Result<()> {
+    let content = format!("index={index}\nterm={term}\nchoice={}\n", choice.as_str());
+    atomic_write_file(path, content.as_bytes())
+}
+
+fn load_drop_choice(path: &Path) -> Result<Option<(u64, u64, DropChoice)>> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| DbError::Corruption("corrupt drop_choice.state: invalid UTF-8".into()))?;
+    let mut index: Option<u64> = None;
+    let mut term: Option<u64> = None;
+    let mut choice: Option<DropChoice> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("index=") {
+            if index.is_some() {
+                return Err(DbError::Corruption(
+                    "corrupt drop_choice.state: duplicate index".into(),
+                ));
+            }
+            index = Some(v.trim().parse::<u64>().map_err(|_| {
+                DbError::Corruption(format!("corrupt drop_choice.state index '{v}'"))
+            })?);
+        } else if let Some(v) = line.strip_prefix("term=") {
+            if term.is_some() {
+                return Err(DbError::Corruption(
+                    "corrupt drop_choice.state: duplicate term".into(),
+                ));
+            }
+            term = Some(v.trim().parse::<u64>().map_err(|_| {
+                DbError::Corruption(format!("corrupt drop_choice.state term '{v}'"))
+            })?);
+        } else if let Some(v) = line.strip_prefix("choice=") {
+            if choice.is_some() {
+                return Err(DbError::Corruption(
+                    "corrupt drop_choice.state: duplicate choice".into(),
+                ));
+            }
+            choice = Some(DropChoice::parse(v.trim()).ok_or_else(|| {
+                DbError::Corruption(format!("corrupt drop_choice.state choice '{v}'"))
+            })?);
+        } else {
+            return Err(DbError::Corruption(format!(
+                "corrupt drop_choice.state: unexpected line '{line}'"
+            )));
+        }
+    }
+    match (index, term, choice) {
+        (Some(i), Some(t), Some(c)) => Ok(Some((i, t, c))),
+        _ => Err(DbError::Corruption(
+            "corrupt drop_choice.state: missing required fields".into(),
+        )),
+    }
+}
+
+fn clear_drop_choice(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -93870,6 +94030,1322 @@ mod routed_replication_tests {
         drop(follower_group);
         drop(leader_db);
         drop(follower_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn open_drop_choice_test_follower_with_cfg(
+        dir: &Path,
+        label: &str,
+        cfg: DbConfig,
+    ) -> (Arc<TrajectDb>, Arc<ShardRaftGroup>) {
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        db.set_multi_raft_replica_guard(true);
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_string());
+        let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:2",
+            peers,
+            dir.join(format!("raft_{label}")),
+            db.clone(),
+        ))
+        .unwrap();
+        (db, follower)
+    }
+
+    fn open_drop_choice_test_follower(
+        dir: &Path,
+        label: &str,
+        lake_root: Option<&Path>,
+    ) -> (Arc<TrajectDb>, Arc<ShardRaftGroup>) {
+        let mut cfg = DbConfig::new(dir.join(format!("db_{label}")));
+        if let Some(root) = lake_root {
+            cfg.external_access_policy = Some(
+                crate::storage::external_lake::ExternalAccessPolicy::with_local_root(root),
+            );
+        }
+        open_drop_choice_test_follower_with_cfg(dir, label, cfg)
+    }
+
+    fn append_commit_on_follower(
+        follower: &ShardRaftGroup,
+        prev_log_index: u64,
+        prev_log_term: u64,
+        term: u64,
+        entries: Vec<RaftLogEntry>,
+    ) {
+        let leader_commit = entries
+            .last()
+            .map(|e| e.index)
+            .unwrap_or(prev_log_index);
+        let ae = AppendEntriesReq {
+            term,
+            leader_id: 1,
+            prev_log_index,
+            prev_log_term,
+            entries,
+            leader_commit,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+        assert!(resp.success && should_apply);
+    }
+
+    fn heartbeat_commit_on_follower(
+        follower: &ShardRaftGroup,
+        term: u64,
+        commit_index: u64,
+    ) {
+        let ae = AppendEntriesReq {
+            term,
+            leader_id: 1,
+            prev_log_index: commit_index,
+            prev_log_term: term,
+            entries: Vec::new(),
+            leader_commit: commit_index,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+        assert!(resp.success && should_apply);
+    }
+
+    fn rewind_follower_applied_index(follower: &ShardRaftGroup, prev_watermark: u64) {
+        persist_applied_index(
+            &follower.persist_dir.join("applied_index.state"),
+            prev_watermark,
+        )
+        .unwrap();
+        let mut rt = follower.runtime.lock().unwrap();
+        rt.persisted_applied_index = prev_watermark;
+        rt.node.last_applied = prev_watermark;
+    }
+
+    fn rollup_tenants_named(db: &TrajectDb, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = db
+            .list_rollup_views(None)
+            .unwrap()
+            .into_iter()
+            .filter(|v| v.get("name").and_then(JsonValue::as_str) == Some(name))
+            .map(|v| {
+                v.get("tenant_id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn lake_ext_tenants_named(db: &TrajectDb, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = db
+            .external_lake_catalog()
+            .unwrap()
+            .list_tables("default", true)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| e.tenant_id)
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn rest_delete_rollup_cmd(name: &str, query: &str) -> MultiRaftCmd {
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "DELETE".into(),
+            path: format!("/api/v1/streaming/rollups/{name}"),
+            query: query.into(),
+            body_b64: String::new(),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_replicated_principal()),
+        }
+    }
+
+    fn mcp_drop_rollup_cmd(name: &str, if_exists: bool) -> MultiRaftCmd {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"manage_rollup_view","arguments":{{"action":"drop","name":"{name}","if_exists":{if_exists}}}}}}}"#
+        );
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/mcp".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: Some(admin_replicated_principal()),
+        }
+    }
+
+    fn http_query_cmd(sql: &str) -> MultiRaftCmd {
+        let body = format!(r#"{{"query":"{sql}"}}"#);
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: Some(admin_replicated_principal()),
+        }
+    }
+
+    fn mcp_query_sql_cmd(sql: &str) -> MultiRaftCmd {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"{sql}"}}}}}}"#
+        );
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/mcp".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: Some(admin_replicated_principal()),
+        }
+    }
+
+    fn rest_delete_lake_ext_cmd(name: &str, query: &str) -> MultiRaftCmd {
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "DELETE".into(),
+            path: format!("/api/v1/lake/external-tables/{name}"),
+            query: query.into(),
+            body_b64: String::new(),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_replicated_principal()),
+        }
+    }
+
+    /// Replaying an un-tenanted rollup view DROP after rewinding `applied_index.state`
+    /// (across SQL DDL, `POST /api/v1/query`, and REST `DELETE /api/v1/streaming/rollups/r`,
+    /// at apply levels 1, 2, and 3) consults `drop_choice.state` and leaves `acme`'s `r` intact.
+    #[test]
+    fn drop_choice_rollup_replay_keeps_other_tenant_across_sql_http_query_rest_and_levels() {
+        let dir = temp_dir("drop_choice_rollup_replay");
+        for level in [1u32, 2, 3] {
+            for mode in ["sql", "http_query", "rest"] {
+                let label = format!("l{level}_{mode}");
+                let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
+                let drop_cmd = match mode {
+                    "sql" => MultiRaftCmd::execute_ddl(1, "DROP ROLLUP VIEW r".into(), None),
+                    "http_query" => http_query_cmd("DROP ROLLUP VIEW r"),
+                    "rest" => rest_delete_rollup_cmd("r", ""),
+                    _ => unreachable!(),
+                };
+                append_commit_on_follower(
+                    &follower,
+                    0,
+                    0,
+                    1,
+                    vec![
+                        RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(
+                                1,
+                                "CREATE ROLLUP VIEW r BUCKET 60s METRICS COUNT".into(),
+                                None,
+                            )
+                            .to_log_bytes(level),
+                        },
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(
+                                1,
+                                "CREATE ROLLUP VIEW r TENANT 'acme' BUCKET 60s METRICS COUNT"
+                                    .into(),
+                                None,
+                            )
+                            .to_log_bytes(level),
+                        },
+                    ],
+                );
+                follower.apply_committed().unwrap();
+                db.wait_for_pending_rollup_backfills();
+                assert_eq!(rollup_tenants_named(&db, "r"), vec!["", "acme"]);
+
+                append_commit_on_follower(
+                    &follower,
+                    2,
+                    1,
+                    1,
+                    vec![RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: drop_cmd.to_log_bytes(level),
+                    }],
+                );
+                follower.apply_committed().unwrap();
+                assert_eq!(rollup_tenants_named(&db, "r"), vec!["acme"]);
+
+                // `drop_choice.state` sits beside `applied_index.state` and holds no names.
+                let choice_path = follower.persist_dir.join(DROP_CHOICE_STATE_FILE);
+                let choice_text = fs::read_to_string(&choice_path).unwrap();
+                assert_eq!(choice_text, "index=3\nterm=1\nchoice=first\n");
+                assert!(!choice_text.contains("acme"));
+
+                // Rewind `applied_index.state`, restart the node, and replay entry 3.
+                rewind_follower_applied_index(&follower, 2);
+                drop(follower);
+                drop(db);
+                let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
+                heartbeat_commit_on_follower(&follower, 1, 3);
+                follower.apply_committed().unwrap();
+                assert_eq!(follower.last_applied_index(), 3);
+                assert!(!follower.runtime.lock().unwrap().apply_halted);
+                assert_eq!(
+                    rollup_tenants_named(&db, "r"),
+                    vec!["acme"],
+                    "level {level} mode {mode}: acme's rollup view must remain after replay"
+                );
+                drop(follower);
+                drop(db);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Replaying an un-tenanted external table DROP across both pairs (`FORMAT PARQUET` +
+    /// `TENANT 'acme'` and `FORMAT PARQUET` + `ENGINE = Parquet(...)`) leaves the second table
+    /// intact at apply levels 1, 2, and 3; replaying a subsequent `ENGINE =` DROP also advances.
+    #[test]
+    fn drop_choice_external_table_pairs_replay_keeps_second_object_at_all_levels() {
+        let dir = temp_dir("drop_choice_ext_pairs");
+        let lake_root = dir.join("lake_root");
+        write_test_parquet_i64(&lake_root.join("a.parquet"), "id", &[1, 2]);
+
+        for level in [1u32, 2, 3] {
+            // Pair 1 (SQL + REST): un-tenanted lake external table + TENANT 'acme' lake table.
+            for mode in ["sql", "rest"] {
+                let label = format!("l{level}_pair_tenant_{mode}");
+                let (db, follower) =
+                    open_drop_choice_test_follower(&dir, &label, Some(&lake_root));
+                let drop_cmd = if mode == "sql" {
+                    MultiRaftCmd::execute_ddl(1, "DROP EXTERNAL TABLE e".into(), None)
+                } else {
+                    rest_delete_lake_ext_cmd("e", "")
+                };
+                append_commit_on_follower(
+                    &follower,
+                    0,
+                    0,
+                    1,
+                    vec![
+                        RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(
+                                1,
+                                "CREATE EXTERNAL TABLE e FORMAT PARQUET LOCATION 'a.parquet'"
+                                    .into(),
+                                None,
+                            )
+                            .to_log_bytes(level),
+                        },
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(
+                                1,
+                                "CREATE EXTERNAL TABLE e FORMAT PARQUET LOCATION 'a.parquet' TENANT 'acme'"
+                                    .into(),
+                                None,
+                            )
+                            .to_log_bytes(level),
+                        },
+                        RaftLogEntry {
+                            index: 3,
+                            term: 1,
+                            command: drop_cmd.to_log_bytes(level),
+                        },
+                    ],
+                );
+                follower.apply_committed().unwrap();
+                assert_eq!(lake_ext_tenants_named(&db, "e"), vec!["acme"]);
+                let choice_text =
+                    fs::read_to_string(follower.persist_dir.join(DROP_CHOICE_STATE_FILE)).unwrap();
+                assert_eq!(choice_text, "index=3\nterm=1\nchoice=first\n");
+
+                rewind_follower_applied_index(&follower, 2);
+                drop(follower);
+                drop(db);
+                let (db, follower) =
+                    open_drop_choice_test_follower(&dir, &label, Some(&lake_root));
+                heartbeat_commit_on_follower(&follower, 1, 3);
+                follower.apply_committed().unwrap();
+                assert_eq!(follower.last_applied_index(), 3);
+                assert!(!follower.runtime.lock().unwrap().apply_halted);
+                assert_eq!(
+                    lake_ext_tenants_named(&db, "e"),
+                    vec!["acme"],
+                    "level {level} mode {mode}: acme's external table must remain after replay"
+                );
+                drop(follower);
+                drop(db);
+            }
+
+            // Pair 2: un-tenanted lake external table + ENGINE = Parquet('b.parquet').
+            let label = format!("l{level}_pair_engine");
+            let db_exports = dir.join(format!("db_{label}")).join("exports");
+            write_test_parquet_i64(&db_exports.join("b.parquet"), "id", &[3, 4]);
+            let (db, follower) = open_drop_choice_test_follower(&dir, &label, Some(&lake_root));
+            append_commit_on_follower(
+                &follower,
+                0,
+                0,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE EXTERNAL TABLE e FORMAT PARQUET LOCATION 'a.parquet'".into(),
+                            None,
+                        )
+                        .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE EXTERNAL TABLE e ENGINE = Parquet('b.parquet')".into(),
+                            None,
+                        )
+                        .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "DROP EXTERNAL TABLE e".into(),
+                            None,
+                        )
+                        .to_log_bytes(level),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+            assert!(lake_ext_tenants_named(&db, "e").is_empty());
+            assert!(db.external_tables().get("e").unwrap().is_some());
+
+            rewind_follower_applied_index(&follower, 2);
+            drop(follower);
+            drop(db);
+            let (db, follower) = open_drop_choice_test_follower(&dir, &label, Some(&lake_root));
+            heartbeat_commit_on_follower(&follower, 1, 3);
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 3);
+            assert!(!follower.runtime.lock().unwrap().apply_halted);
+            assert!(lake_ext_tenants_named(&db, "e").is_empty());
+            assert!(
+                db.external_tables().get("e").unwrap().is_some(),
+                "level {level}: ENGINE = external table must remain after replay"
+            );
+
+            // A subsequent new DROP removes the ENGINE = table and replays cleanly without IF EXISTS.
+            append_commit_on_follower(
+                &follower,
+                3,
+                1,
+                1,
+                vec![RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, "DROP EXTERNAL TABLE e".into(), None)
+                        .to_log_bytes(level),
+                }],
+            );
+            follower.apply_committed().unwrap();
+            assert!(db.external_tables().get("e").unwrap().is_none());
+            let choice_text =
+                fs::read_to_string(follower.persist_dir.join(DROP_CHOICE_STATE_FILE)).unwrap();
+            assert_eq!(choice_text, "index=4\nterm=1\nchoice=engine\n");
+
+            rewind_follower_applied_index(&follower, 3);
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 4);
+            assert!(!follower.runtime.lock().unwrap().apply_halted);
+            drop(follower);
+            drop(db);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Replaying a DROP of a single rollup view without `IF EXISTS` (un-tenanted or single
+    /// other tenant, across SQL and REST) succeeds and lets apply continue at levels 1, 2, 3.
+    #[test]
+    fn drop_choice_single_view_no_if_exists_replay_advances_at_all_levels() {
+        let dir = temp_dir("drop_choice_single_view");
+        for level in [1u32, 2, 3] {
+            for (kind, create_sql, expected_choice) in [
+                (
+                    "first",
+                    "CREATE ROLLUP VIEW r BUCKET 60s METRICS COUNT",
+                    "first",
+                ),
+                (
+                    "other",
+                    "CREATE ROLLUP VIEW r TENANT 'acme' BUCKET 60s METRICS COUNT",
+                    "other",
+                ),
+            ] {
+                for mode in ["sql", "rest"] {
+                    let label = format!("l{level}_{kind}_{mode}");
+                    let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
+                    let drop_cmd = match mode {
+                        "sql" => MultiRaftCmd::execute_ddl(1, "DROP ROLLUP VIEW r".into(), None),
+                        "rest" => rest_delete_rollup_cmd("r", ""),
+                        _ => unreachable!(),
+                    };
+                    append_commit_on_follower(
+                        &follower,
+                        0,
+                        0,
+                        1,
+                        vec![
+                            RaftLogEntry {
+                                index: 1,
+                                term: 1,
+                                command: MultiRaftCmd::execute_ddl(1, create_sql.into(), None)
+                                    .to_log_bytes(level),
+                            },
+                            RaftLogEntry {
+                                index: 2,
+                                term: 1,
+                                command: drop_cmd.to_log_bytes(level),
+                            },
+                        ],
+                    );
+                    follower.apply_committed().unwrap();
+                    db.wait_for_pending_rollup_backfills();
+                    assert!(rollup_tenants_named(&db, "r").is_empty());
+                    let choice_text = fs::read_to_string(
+                        follower.persist_dir.join(DROP_CHOICE_STATE_FILE),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        choice_text,
+                        format!("index=2\nterm=1\nchoice={expected_choice}\n")
+                    );
+
+                    rewind_follower_applied_index(&follower, 1);
+                    drop(follower);
+                    drop(db);
+                    let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
+                    heartbeat_commit_on_follower(&follower, 1, 2);
+                    follower.apply_committed().unwrap();
+                    assert_eq!(follower.last_applied_index(), 2);
+                    assert!(
+                        !follower.runtime.lock().unwrap().apply_halted,
+                        "level {level} {kind} {mode}: replay of single-view DROP without IF EXISTS must not halt"
+                    );
+
+                    // Confirm subsequent entries keep applying cleanly.
+                    append_commit_on_follower(
+                        &follower,
+                        2,
+                        1,
+                        1,
+                        vec![RaftLogEntry {
+                            index: 3,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(
+                                1,
+                                "CREATE TABLE after_drop_replay (id INT)".into(),
+                                None,
+                            )
+                            .to_log_bytes(level),
+                        }],
+                    );
+                    follower.apply_committed().unwrap();
+                    assert_eq!(follower.last_applied_index(), 3);
+                    assert!(!follower.runtime.lock().unwrap().apply_halted);
+                    assert!(db.query("SELECT * FROM after_drop_replay").is_ok());
+                    drop(follower);
+                    drop(db);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// When a crash leaves an older `incremental_mvs.meta` containing a dead un-tenanted key
+    /// alongside a newer `.timv`, replaying the DROP cleans the dead index key, keeps `acme`'s `r`,
+    /// and allows a subsequent new DROP to remove `acme`'s `r`.
+    #[test]
+    fn drop_choice_old_rollup_meta_restored_keeps_other_tenant_and_next_drop_removes_it() {
+        let dir = temp_dir("drop_choice_old_meta");
+        for level in [1u32, 2, 3] {
+            let label = format!("l{level}");
+            let meta_path = dir
+                .join(format!("db_{label}"))
+                .join("streaming")
+                .join("incremental_mvs.meta");
+            let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
+            append_commit_on_follower(
+                &follower,
+                0,
+                0,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE ROLLUP VIEW r BUCKET 60s METRICS COUNT".into(),
+                            None,
+                        )
+                        .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE ROLLUP VIEW r TENANT 'acme' BUCKET 60s METRICS COUNT".into(),
+                            None,
+                        )
+                        .to_log_bytes(level),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+            db.wait_for_pending_rollup_backfills();
+            let old_meta = fs::read(&meta_path).unwrap();
+
+            append_commit_on_follower(
+                &follower,
+                2,
+                1,
+                1,
+                vec![RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, "DROP ROLLUP VIEW r".into(), None)
+                        .to_log_bytes(level),
+                }],
+            );
+            follower.apply_committed().unwrap();
+            assert_eq!(rollup_tenants_named(&db, "r"), vec!["acme"]);
+
+            // Put back the old `incremental_mvs.meta` AND rewind `applied_index.state`, then restart.
+            rewind_follower_applied_index(&follower, 2);
+            drop(follower);
+            drop(db);
+            fs::write(&meta_path, &old_meta).unwrap();
+
+            let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
+            heartbeat_commit_on_follower(&follower, 1, 3);
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 3);
+            assert!(!follower.runtime.lock().unwrap().apply_halted);
+            assert_eq!(
+                rollup_tenants_named(&db, "r"),
+                vec!["acme"],
+                "level {level}: acme's r must stay after replay with restored .meta"
+            );
+
+            // A subsequent new DROP must now unambiguously resolve and remove acme's r.
+            append_commit_on_follower(
+                &follower,
+                3,
+                1,
+                1,
+                vec![RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, "DROP ROLLUP VIEW r".into(), None)
+                        .to_log_bytes(level),
+                }],
+            );
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 4);
+            assert!(!follower.runtime.lock().unwrap().apply_halted);
+            assert!(
+                rollup_tenants_named(&db, "r").is_empty(),
+                "level {level}: subsequent new DROP must remove acme's r"
+            );
+            drop(follower);
+            drop(db);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An unreadable or corrupt `drop_choice.state` halts apply before any view or external table
+    /// is touched, leaving `acme`'s object intact at apply levels 1, 2, and 3 across SQL and REST
+    /// (`DELETE /api/v1/streaming/rollups/r` and `DELETE /api/v1/lake/external-tables/e`).
+    #[test]
+    fn drop_choice_unreadable_file_halts_apply_and_keeps_other_tenant_at_all_levels() {
+        let dir = temp_dir("drop_choice_unreadable");
+        let lake_root = dir.join("lake_root");
+        write_test_parquet_i64(&lake_root.join("a.parquet"), "id", &[1]);
+
+        for level in [1u32, 2, 3] {
+            for (kind, mode, fault_as_dir) in [
+                ("rollup", "sql", false),
+                ("rollup", "sql", true),
+                ("rollup", "rest", false),
+                ("rollup", "rest", true),
+                ("ext", "sql", false),
+                ("ext", "sql", true),
+                ("ext", "rest", false),
+                ("ext", "rest", true),
+            ] {
+                let label = format!("l{level}_{kind}_{mode}_{fault_as_dir}");
+                let (db, follower) = open_drop_choice_test_follower(
+                    &dir,
+                    &label,
+                    (kind == "ext").then_some(lake_root.as_path()),
+                );
+                let (c1, c2, drop_cmd) = if kind == "rollup" {
+                    let drop_cmd = match mode {
+                        "sql" => MultiRaftCmd::execute_ddl(1, "DROP ROLLUP VIEW r".into(), None),
+                        "rest" => rest_delete_rollup_cmd("r", ""),
+                        _ => unreachable!(),
+                    };
+                    (
+                        "CREATE ROLLUP VIEW r BUCKET 60s METRICS COUNT",
+                        "CREATE ROLLUP VIEW r TENANT 'acme' BUCKET 60s METRICS COUNT",
+                        drop_cmd,
+                    )
+                } else {
+                    let drop_cmd = match mode {
+                        "sql" => MultiRaftCmd::execute_ddl(1, "DROP EXTERNAL TABLE e".into(), None),
+                        "rest" => rest_delete_lake_ext_cmd("e", ""),
+                        _ => unreachable!(),
+                    };
+                    (
+                        "CREATE EXTERNAL TABLE e FORMAT PARQUET LOCATION 'a.parquet'",
+                        "CREATE EXTERNAL TABLE e FORMAT PARQUET LOCATION 'a.parquet' TENANT 'acme'",
+                        drop_cmd,
+                    )
+                };
+                append_commit_on_follower(
+                    &follower,
+                    0,
+                    0,
+                    1,
+                    vec![
+                        RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, c1.into(), None)
+                                .to_log_bytes(level),
+                        },
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, c2.into(), None)
+                                .to_log_bytes(level),
+                        },
+                        RaftLogEntry {
+                            index: 3,
+                            term: 1,
+                            command: drop_cmd.to_log_bytes(level),
+                        },
+                    ],
+                );
+                follower.apply_committed().unwrap();
+                db.wait_for_pending_rollup_backfills();
+
+                // Rewind applied_index and make `drop_choice.state` unreadable (corrupt or a dir).
+                rewind_follower_applied_index(&follower, 2);
+                let choice_path = follower.persist_dir.join(DROP_CHOICE_STATE_FILE);
+                if fault_as_dir {
+                    fs::remove_file(&choice_path).unwrap();
+                    fs::create_dir(&choice_path).unwrap();
+                } else {
+                    fs::write(&choice_path, b"corrupt-drop-choice\n").unwrap();
+                }
+
+                let res = follower.apply_committed();
+                assert!(
+                    res.is_err(),
+                    "level {level} {kind} {mode} dir={fault_as_dir}: unreadable drop_choice.state must halt apply"
+                );
+                assert_eq!(follower.last_applied_index(), 2);
+                assert!(follower.runtime.lock().unwrap().apply_halted);
+                if kind == "rollup" {
+                    assert_eq!(rollup_tenants_named(&db, "r"), vec!["acme"]);
+                } else {
+                    assert_eq!(lake_ext_tenants_named(&db, "e"), vec!["acme"]);
+                }
+                if fault_as_dir {
+                    let _ = fs::remove_dir(&choice_path);
+                }
+                drop(follower);
+                drop(db);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Without rewinding `applied_index.state`: when the watermark write (`applied_index.tmp`)
+    /// is blocked once during a rollup DROP, the retry pass sees `drop_choice.state` and keeps
+    /// `acme`'s `r` at apply levels 1, 2, and 3.
+    #[test]
+    fn drop_choice_blocked_applied_index_write_once_keeps_other_tenant_at_all_levels() {
+        let dir = temp_dir("drop_choice_blocked_watermark");
+        for level in [1u32, 2, 3] {
+            let label = format!("l{level}");
+            let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
+            append_commit_on_follower(
+                &follower,
+                0,
+                0,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE ROLLUP VIEW r BUCKET 60s METRICS COUNT".into(),
+                            None,
+                        )
+                        .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE ROLLUP VIEW r TENANT 'acme' BUCKET 60s METRICS COUNT".into(),
+                            None,
+                        )
+                        .to_log_bytes(level),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+            db.wait_for_pending_rollup_backfills();
+
+            // Block publication of `applied_index.state` once via its `applied_index.tmp` staging file.
+            let staging = follower.persist_dir.join("applied_index.tmp");
+            fs::create_dir(&staging).unwrap();
+            append_commit_on_follower(
+                &follower,
+                2,
+                1,
+                1,
+                vec![RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, "DROP ROLLUP VIEW r".into(), None)
+                        .to_log_bytes(level),
+                }],
+            );
+            let err = follower.apply_committed().unwrap_err();
+            assert!(matches!(err, DbError::Io(_)), "expected Io, got {err:?}");
+            assert_eq!(follower.last_applied_index(), 2);
+
+            fs::remove_dir(&staging).unwrap();
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 3);
+            assert!(!follower.runtime.lock().unwrap().apply_halted);
+            assert_eq!(
+                rollup_tenants_named(&db, "r"),
+                vec!["acme"],
+                "level {level}: acme's r must stay after blocked watermark write recovers"
+            );
+            drop(follower);
+            drop(db);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Without rewinding `applied_index.state`: an insert and rollup DROP committed in one batch
+    /// where `incremental_mvs.timv` fails to save once (`save_faults`) preserves `acme`'s `r` on
+    /// retry AND persists the removal so the dropped un-tenanted `r` stays gone after a restart.
+    #[test]
+    fn drop_choice_insert_and_drop_same_batch_rollup_save_fault_once_stays_gone_after_restart() {
+        let dir = temp_dir("drop_choice_save_fault_batch");
+        for level in [1u32, 2, 3] {
+            let label = format!("l{level}");
+            let timv_path = dir
+                .join(format!("db_{label}"))
+                .join("streaming")
+                .join("incremental_mvs.timv");
+            let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
+            append_commit_on_follower(
+                &follower,
+                0,
+                0,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE ROLLUP VIEW r BUCKET 60s METRICS COUNT".into(),
+                            None,
+                        )
+                        .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE ROLLUP VIEW r TENANT 'acme' BUCKET 60s METRICS COUNT".into(),
+                            None,
+                        )
+                        .to_log_bytes(level),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+            db.wait_for_pending_rollup_backfills();
+
+            let mut sp = Span {
+                trace_id: TraceId([level as u8; 16]),
+                span_id: SpanId([0x11; 8]),
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_001_000_000,
+                name: "batch-span".into(),
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String("acme".into()));
+
+            append_commit_on_follower(
+                &follower,
+                2,
+                1,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[sp]).to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 4,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, "DROP ROLLUP VIEW r".into(), None)
+                            .to_log_bytes(level),
+                    },
+                ],
+            );
+
+            crate::streaming::incremental_mv::save_faults::set(&timv_path, false);
+            let res = follower.apply_committed();
+            crate::streaming::incremental_mv::save_faults::clear(&timv_path);
+            assert!(
+                res.is_err(),
+                "level {level}: rollup save fault must halt entry 4"
+            );
+            assert_eq!(follower.last_applied_index(), 3);
+
+            // Retry once save succeeds: acme's r stays, and un-tenanted r is saved as removed.
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 4);
+            assert!(!follower.runtime.lock().unwrap().apply_halted);
+            assert_eq!(rollup_tenants_named(&db, "r"), vec!["acme"]);
+
+            // Full restart: the dropped un-tenanted r must stay gone on disk.
+            drop(follower);
+            drop(db);
+            let (reopened_db, reopened_follower) =
+                open_drop_choice_test_follower(&dir, &label, None);
+            assert_eq!(
+                rollup_tenants_named(&reopened_db, "r"),
+                vec!["acme"],
+                "level {level}: dropped un-tenanted r must stay gone after restart"
+            );
+            drop(reopened_follower);
+            drop(reopened_db);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Installing a full snapshot (single-RPC or streamed) deletes `drop_choice.state`, and a
+    /// migration entry does not consult or write `drop_choice.state`.
+    #[test]
+    fn drop_choice_snapshot_install_clears_file_and_migrations_ignore_it() {
+        let dir = temp_dir("drop_choice_snap_and_mig");
+
+        // 1. Single-RPC and streamed full snapshot install both delete `drop_choice.state`.
+        for streamed in [false, true] {
+            let label = if streamed { "streamed" } else { "single" };
+            let (db, follower) = open_drop_choice_test_follower(&dir, label, None);
+            let choice_path = follower.persist_dir.join(DROP_CHOICE_STATE_FILE);
+            persist_drop_choice(&choice_path, 5, 1, DropChoice::First).unwrap();
+            assert!(choice_path.exists());
+
+            if streamed {
+                let chunk = SnapshotStreamChunk {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 0,
+                    chunk_seq: 0,
+                    total_chunks: 1,
+                    applied_index: 6,
+                    fencing_term: 1,
+                    fencing_leader_id: 1,
+                    spans: Vec::new(),
+                    scores: Vec::new(),
+                    custom_tables_chunk_json: None,
+                    custom_tables_json: None,
+                    keyed_tables_json: None,
+                    builtin_schema_extensions_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    active_features: BTreeMap::new(),
+                    catalog_part: None,
+                    lww_tombstones: Vec::new(),
+                };
+                let req = InstallSnapshotReq {
+                    term: 1,
+                    leader_id: 1,
+                    last_included_index: 6,
+                    last_included_term: 1,
+                    data: chunk.to_bytes_at_level(Some(3)),
+                };
+                assert!(
+                    follower
+                        .handle_install_snapshot_chunk(&req, 0, 1, true)
+                        .unwrap()
+                        .success
+                );
+            } else {
+                let snap = ShardSnapshotPayload {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 0,
+                    applied_index: 6,
+                    fencing_term: 1,
+                    fencing_leader_id: 1,
+                    spans: Vec::new(),
+                    scores: Vec::new(),
+                    custom_tables_json: None,
+                    keyed_tables_json: None,
+                    builtin_schema_extensions_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    lww_tombstones: Vec::new(),
+                };
+                let req = InstallSnapshotReq {
+                    term: 1,
+                    leader_id: 1,
+                    last_included_index: 6,
+                    last_included_term: 1,
+                    data: snap.to_bytes_at_level(Some(3)),
+                };
+                assert!(follower.handle_install_snapshot(&req).unwrap().success);
+            }
+            assert!(
+                !choice_path.exists(),
+                "{label} snapshot install must delete drop_choice.state"
+            );
+            drop(follower);
+            drop(db);
+        }
+
+        // 2. Migration entries ignore `drop_choice.state` (neither read nor write it).
+        let (db, follower) = open_drop_choice_test_follower(&dir, "mig", None);
+        append_commit_on_follower(
+            &follower,
+            0,
+            0,
+            1,
+            vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "CREATE ROLLUP VIEW r BUCKET 60s METRICS COUNT".into(),
+                        None,
+                    )
+                    .to_log_bytes(3),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "CREATE ROLLUP VIEW r TENANT 'acme' BUCKET 60s METRICS COUNT".into(),
+                        None,
+                    )
+                    .to_log_bytes(3),
+                },
+            ],
+        );
+        follower.apply_committed().unwrap();
+        db.wait_for_pending_rollup_backfills();
+
+        let mig_one_body = r#"{"version":"m_drop_one","statements":["DROP ROLLUP VIEW r"]}"#;
+        let mig_one_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(mig_one_body.as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: Some(admin_replicated_principal()),
+        };
+        let mig_two_body =
+            r#"{"version":"m_drop_two","statements":["DROP ROLLUP VIEW r","DROP ROLLUP VIEW r"]}"#;
+        let mig_two_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(mig_two_body.as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: Some(admin_replicated_principal()),
+        };
+        append_commit_on_follower(
+            &follower,
+            2,
+            1,
+            1,
+            vec![RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: mig_one_cmd.to_log_bytes(3),
+            }],
+        );
+        follower.apply_committed().unwrap();
+        assert_eq!(rollup_tenants_named(&db, "r"), vec!["acme"]);
+        assert!(
+            !follower.persist_dir.join(DROP_CHOICE_STATE_FILE).exists(),
+            "single-DROP migration entries must not write drop_choice.state"
+        );
+        append_commit_on_follower(
+            &follower,
+            3,
+            1,
+            1,
+            vec![
+                RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "CREATE ROLLUP VIEW r BUCKET 60s METRICS COUNT".into(),
+                        None,
+                    )
+                    .to_log_bytes(3),
+                },
+                RaftLogEntry {
+                    index: 5,
+                    term: 1,
+                    command: mig_two_cmd.to_log_bytes(3),
+                },
+            ],
+        );
+        follower.apply_committed().unwrap();
+        db.wait_for_pending_rollup_backfills();
+        assert!(rollup_tenants_named(&db, "r").is_empty());
+        assert!(
+            !follower.persist_dir.join(DROP_CHOICE_STATE_FILE).exists(),
+            "migration entries must not write drop_choice.state"
+        );
+        drop(follower);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// On a Multi-Raft server (`set_multi_raft_replica_guard(true)`), mutating MCP DROP calls
+    /// inside a log entry are refused on every replica just as in v1.13.2: both rollup views stay
+    /// intact, `drop_choice.state` is not written, and apply advances through the following Noop.
+    #[test]
+    fn drop_choice_mcp_drop_refused_by_replica_guard_keeps_views_and_advances() {
+        let dir = temp_dir("drop_choice_mcp_guard");
+        for level in [1u32, 2, 3] {
+            for (mode, mcp_cmd) in [
+                ("manage_rollup_view", mcp_drop_rollup_cmd("r", false)),
+                ("trajectdb_query_sql", mcp_query_sql_cmd("DROP ROLLUP VIEW r")),
+            ] {
+                let label = format!("l{level}_{mode}");
+                let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
+                append_commit_on_follower(
+                    &follower,
+                    0,
+                    0,
+                    1,
+                    vec![
+                        RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(
+                                1,
+                                "CREATE ROLLUP VIEW r BUCKET 60s METRICS COUNT".into(),
+                                None,
+                            )
+                            .to_log_bytes(level),
+                        },
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(
+                                1,
+                                "CREATE ROLLUP VIEW r TENANT 'acme' BUCKET 60s METRICS COUNT"
+                                    .into(),
+                                None,
+                            )
+                            .to_log_bytes(level),
+                        },
+                    ],
+                );
+                follower.apply_committed().unwrap();
+                db.wait_for_pending_rollup_backfills();
+                assert_eq!(rollup_tenants_named(&db, "r"), vec!["", "acme"]);
+
+                let mcp_entry = RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: mcp_cmd.to_log_bytes(level),
+                };
+                let direct_out = follower.apply_single_entry(&mcp_entry, true).unwrap();
+                let (status, body) = direct_out.http_response.expect("MCP reply");
+                let body_str = String::from_utf8_lossy(&body);
+                assert_eq!(status, 200);
+                assert!(
+                    body_str.contains("-32003")
+                        && body_str.contains("multi-raft replica rejects direct external writes"),
+                    "level {level} {mode}: expected replica guard refusal, got {body_str}"
+                );
+
+                append_commit_on_follower(
+                    &follower,
+                    2,
+                    1,
+                    1,
+                    vec![
+                        mcp_entry,
+                        RaftLogEntry {
+                            index: 4,
+                            term: 1,
+                            command: MultiRaftCmd::Noop.to_log_bytes(level),
+                        },
+                    ],
+                );
+                follower.apply_committed().unwrap();
+                assert_eq!(
+                    follower.last_applied_index(),
+                    4,
+                    "level {level} {mode}: apply must continue past refused MCP DROP to Noop"
+                );
+                assert!(!follower.runtime.lock().unwrap().apply_halted);
+                assert_eq!(
+                    rollup_tenants_named(&db, "r"),
+                    vec!["", "acme"],
+                    "level {level} {mode}: both rollup views must stay intact"
+                );
+                assert!(
+                    !follower.persist_dir.join(DROP_CHOICE_STATE_FILE).exists(),
+                    "level {level} {mode}: refused MCP DROP must not touch drop_choice.state"
+                );
+                drop(follower);
+                drop(db);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Across apply levels 1, 2, and 3, an MCP `trajectdb_query_sql` read (`SELECT * FROM spans`)
+    /// that exceeds `max_query_memory_bytes` returns a normal MCP tool error result without
+    /// halting Multi-Raft apply; apply advances through the following `Noop`.
+    #[test]
+    fn drop_choice_mcp_query_memory_limit_does_not_halt_apply_at_all_levels() {
+        let dir = temp_dir("drop_choice_mcp_mem");
+        let payload = "x".repeat(2048);
+        let spans: Vec<Span> = (0..16u64)
+            .map(|i| Span {
+                trace_id: TraceId([0x42; 16]),
+                span_id: SpanId::from_hex(&format!("{:016x}", i + 1)).unwrap(),
+                start_ns: 1_700_000_000_000_000_000 + i * 1_000,
+                end_ns: 1_700_000_000_000_000_500 + i * 1_000,
+                name: format!("mem_span_{i}"),
+                output_text: payload.clone(),
+                ..Span::default()
+            })
+            .collect();
+
+        for level in [1u32, 2, 3] {
+            let label = format!("l{level}");
+            let mut cfg = DbConfig::new(dir.join(format!("db_{label}")));
+            cfg.max_query_memory_bytes = 4 * 1024;
+            let (db, follower) = open_drop_choice_test_follower_with_cfg(&dir, &label, cfg);
+
+            append_commit_on_follower(
+                &follower,
+                0,
+                0,
+                1,
+                vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &spans).to_log_bytes(level),
+                }],
+            );
+            follower.apply_committed().unwrap();
+
+            let direct_err = db.query("SELECT * FROM spans").unwrap_err();
+            assert!(
+                matches!(direct_err, DbError::ResourceExhausted(_)),
+                "level {level}: SELECT * FROM spans must exceed small max_query_memory_bytes, got {direct_err:?}"
+            );
+
+            let mcp_entry = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: mcp_query_sql_cmd("SELECT * FROM spans").to_log_bytes(level),
+            };
+            let direct_out = follower.apply_single_entry(&mcp_entry, true).unwrap();
+            let (status, body) = direct_out.http_response.expect("MCP tool error reply");
+            let body_str = String::from_utf8_lossy(&body);
+            assert_eq!(status, 200);
+            assert!(
+                body_str.contains(r#""isError":true"#)
+                    && body_str.contains("max_query_memory_bytes"),
+                "level {level}: expected MCP tool memory error reply, got {body_str}"
+            );
+
+            append_commit_on_follower(
+                &follower,
+                1,
+                1,
+                1,
+                vec![
+                    mcp_entry,
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::Noop.to_log_bytes(level),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+            assert_eq!(
+                follower.last_applied_index(),
+                3,
+                "level {level}: apply must reach Noop after MCP memory-budget error"
+            );
+            assert!(
+                !follower.runtime.lock().unwrap().apply_halted,
+                "level {level}: apply must not halt on MCP memory-budget error"
+            );
+            drop(follower);
+            drop(db);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
