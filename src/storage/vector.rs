@@ -886,6 +886,17 @@ impl HnswIndex {
     /// Serialize HNSW graph to `.thnsw` (v3 `THN3`) bytes in RAM with LZ4 graph + optional
     /// bit-exact `TV01` lossless vector block & CRC32C.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.to_bytes_with_max_unpacked(u32::MAX as usize)
+    }
+
+    fn to_bytes_with_max_unpacked(&self, max_unpacked: usize) -> Result<Vec<u8>> {
+        let live_nodes = self.nodes.len().saturating_sub(self.deleted_nodes.len());
+        let min_unpacked = live_nodes.saturating_mul(32usize.saturating_add(self.dim));
+        if min_unpacked > max_unpacked {
+            return Err(DbError::PayloadTooLarge(format!(
+                "HNSW graph unpacked size (at least {min_unpacked} bytes) exceeds single-block limit ({max_unpacked} bytes)"
+            )));
+        }
         if !self.deleted_nodes.is_empty() {
             let mut compacted = HnswIndex::new(self.dim, self.metric);
             compacted.set_compression_profile(self.compression_profile);
@@ -900,7 +911,7 @@ impl HnswIndex {
                     compacted.insert(node.trace_id, node.span_id, &approx);
                 }
             }
-            return compacted.to_bytes();
+            return compacted.to_bytes_with_max_unpacked(max_unpacked);
         }
         let mut raw = Vec::new();
         varint::encode_u64(self.dim as u64, &mut raw);
@@ -928,10 +939,21 @@ impl HnswIndex {
                 }
             }
         }
+        if raw.len() > max_unpacked {
+            let raw_len = raw.len();
+            crate::crypto::aead::zeroize_bytes(&mut raw);
+            return Err(DbError::PayloadTooLarge(format!(
+                "HNSW graph unpacked size ({raw_len} bytes) exceeds single-block limit ({max_unpacked} bytes)"
+            )));
+        }
         let comp = lz4::compress(&raw);
         crate::crypto::aead::zeroize_bytes(&mut raw);
-        let comp_len = u32::try_from(comp.len())
-            .map_err(|_| DbError::Codec("HNSW graph payload exceeds u32::MAX".into()))?;
+        drop(raw);
+        let comp_len = u32::try_from(comp.len()).map_err(|_| {
+            DbError::PayloadTooLarge(
+                "HNSW graph compressed payload exceeds 4 GiB (u32::MAX) single-block limit".into(),
+            )
+        })?;
 
         let has_exact = !self.exact_vectors.is_empty()
             && self.exact_vectors.len() <= MAX_TENSOR_ELEMS
@@ -1597,5 +1619,34 @@ mod tests {
             let hits = idx.search(&q0, 3);
             assert!(hits.iter().any(|h| h.trace_id == t0 && h.span_id == s0));
         }
+    }
+
+    #[test]
+    fn test_to_bytes_rejects_unpacked_graph_over_limit() {
+        let mut idx = HnswIndex::new(8, DistanceMetric::Cosine);
+        idx.insert(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        );
+
+        // Pre-loop lower-bound rejection (live_nodes * (32 + dim) = 40 > 39).
+        let err_pre = idx.to_bytes_with_max_unpacked(39).unwrap_err();
+        assert!(
+            matches!(&err_pre, DbError::PayloadTooLarge(m) if m.contains("unpacked size")),
+            "expected PayloadTooLarge for pre-loop check, got {err_pre:?}"
+        );
+
+        // Post-loop exact raw length rejection (header + node + layer varints > 40).
+        let err_post = idx.to_bytes_with_max_unpacked(40).unwrap_err();
+        assert!(
+            matches!(&err_post, DbError::PayloadTooLarge(m) if m.contains("unpacked size")),
+            "expected PayloadTooLarge for post-loop check, got {err_post:?}"
+        );
+
+        // Normal to_bytes (u32::MAX limit) succeeds and round-trips cleanly.
+        let bytes = idx.to_bytes().unwrap();
+        let loaded = HnswIndex::from_bytes(&bytes).unwrap();
+        assert_eq!(loaded.len(), 1);
     }
 }

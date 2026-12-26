@@ -2748,12 +2748,11 @@ fn assert_vector_hit_found(db: &TrajectDb, q: &[f32], tid: TraceId, sid: SpanId,
     );
 }
 
-#[test]
-fn large_vector_partition_read_on_object_store_primary() {
+fn run_large_vector_partition_read_on_object_store_primary(case_label: &str, use_key: bool) {
     use std::path::Path;
     use trajectdb::crypto::aead::derive_key_from_secret;
 
-    let dir = TempDirGuard::new("large_vec_part_osp");
+    let dir = TempDirGuard::new(&format!("large_vec_part_{case_label}"));
     let t_d3 = TraceId::new_random();
     let s_d3 = SpanId::new_random();
     let emb_d3 = vec![0.8f32, 0.6f32, 0.0f32];
@@ -2773,10 +2772,10 @@ fn large_vector_partition_read_on_object_store_primary() {
         .encrypt(b"trajectdb:idx:hnsw", &oversized_thn3)
         .expect("seal oversized THN3");
 
-    // object_store_primary=true (without key AND with key): good `vectors_d3.thnsw` beside
-    // oversized `vectors_d65536.thnsw` loads both widths immediately, survives flush (both
-    // clean and after a new write that re-saves all partitions), and reloads cleanly.
-    for (case_label, use_key) in [("osp_plain", false), ("osp_encrypted", true)] {
+    // object_store_primary=true: good `vectors_d3.thnsw` beside oversized
+    // `vectors_d65536.thnsw` loads both widths immediately, survives clean flush and reopen,
+    // and survives a dirty write + flush + reopen.
+    {
         let case_root = dir.0.join(case_label);
         let obj_dir = case_root.join("obj_store");
         let data_dir = case_root.join("data");
@@ -2821,7 +2820,7 @@ fn large_vector_partition_read_on_object_store_primary() {
             fs::write(&big_path, &oversized_thn3).unwrap();
         }
 
-        // Open finds both widths at once; clean flush and dirty flush preserve both files.
+        // Open finds both widths at once; clean flush preserves both widths immediately and on reopen.
         {
             let db = open_primary(&data_dir);
             assert_vector_hit_found(&db, &emb_d3, t_d3, s_d3, &format!("{case_label}/open_d3"));
@@ -2831,6 +2830,40 @@ fn large_vector_partition_read_on_object_store_primary() {
             assert!(
                 big_path.exists(),
                 "{case_label}: vectors_d65536.thnsw must survive flush"
+            );
+            assert_vector_hit_found(
+                &db,
+                &emb_d3,
+                t_d3,
+                s_d3,
+                &format!("{case_label}/after_clean_flush_d3"),
+            );
+            assert_vector_hit_found(
+                &db,
+                &q_big,
+                t_big,
+                s_big,
+                &format!("{case_label}/after_clean_flush_big"),
+            );
+        }
+
+        // Reopen after clean flush finds both widths again, then dirty-writes + flushes to exercise
+        // re-saving both width partitions (including the >256 MiB file).
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(
+                &db,
+                &emb_d3,
+                t_d3,
+                s_d3,
+                &format!("{case_label}/reopen_after_clean_flush_d3"),
+            );
+            assert_vector_hit_found(
+                &db,
+                &q_big,
+                t_big,
+                s_big,
+                &format!("{case_label}/reopen_after_clean_flush_big"),
             );
             db.ingest_span(mk_large_vec_test_span(
                 t_d3_extra,
@@ -2883,6 +2916,16 @@ fn large_vector_partition_read_on_object_store_primary() {
             );
         }
     }
+}
+
+#[test]
+fn large_vector_partition_read_on_object_store_primary_plain() {
+    run_large_vector_partition_read_on_object_store_primary("osp_plain", false);
+}
+
+#[test]
+fn large_vector_partition_read_on_object_store_primary_encrypted() {
+    run_large_vector_partition_read_on_object_store_primary("osp_encrypted", true);
 }
 
 #[test]
@@ -3084,6 +3127,202 @@ fn large_vector_index_read_only_loads_and_ordinary_server_rebuilds() {
             let db = open_osp_enc(&data_dir_enc);
             assert_vector_hit_found(&db, &emb_d3, t_d3, s_d3, "primary_enc/reopen_d3");
             assert_vector_hit_found(&db, &q_big, t_big, s_big, "primary_enc/reopen_big");
+        }
+    }
+}
+
+#[test]
+fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
+    use std::path::Path;
+    use trajectdb::model::span::{SpanKind, SpanStatus};
+
+    let dir = TempDirGuard::new("del_user_vec_parts");
+    let t_alice = TraceId::new_random();
+    let s_alice = SpanId::new_random();
+    let emb_alice = vec![0.8f32, 0.6f32, 0.0f32];
+    let oversized_alice = craft_oversized_thn3_65536(t_alice, s_alice);
+    let mut q_big = vec![0.0f32; 65_536];
+    q_big[..32_768].fill(1.0f32);
+
+    let mk_alice_span = |ts: u64| Span {
+        trace_id: t_alice,
+        span_id: s_alice,
+        user_id: "alice".into(),
+        name: "alice_vector_span".into(),
+        kind: SpanKind::Llm,
+        status: SpanStatus::Ok,
+        start_ns: ts,
+        end_ns: ts + 1_000_000,
+        embedding: Some(emb_alice.clone()),
+        ..Span::default()
+    };
+
+    // Case 1: Alice has a 3-wide vector on object_store_primary. After flush and close,
+    // cut `vectors.thnsw` in half (so the multimodal stamp mismatches and width partitions
+    // are not loaded on open), open, `DELETE USER 'alice'`, flush, reopen -> Alice not found.
+    {
+        let case_root = dir.0.join("cut_thnsw_d3");
+        let obj_dir = case_root.join("obj_store");
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let open_primary = |d: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = "del_user_d3".into();
+            cfg.object_store_primary = true;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        {
+            let db = open_primary(&data_dir);
+            db.ingest_span(mk_alice_span(1_700_000_000_030_000_000))
+                .unwrap();
+            db.flush().unwrap();
+        }
+
+        let thnsw_path = data_dir.join("indexes").join("vectors.thnsw");
+        let d3_path = data_dir.join("indexes").join("vectors_d3.thnsw");
+        assert!(d3_path.exists(), "vectors_d3.thnsw must exist after flush");
+        let raw_thnsw = fs::read(&thnsw_path).unwrap();
+        assert!(raw_thnsw.len() >= 2);
+        fs::write(&thnsw_path, &raw_thnsw[..raw_thnsw.len() / 2]).unwrap();
+
+        {
+            let db = open_primary(&data_dir);
+            db.query("DELETE USER 'alice'").unwrap();
+            db.flush().unwrap();
+        }
+
+        assert!(
+            !d3_path.exists(),
+            "DELETE USER rebuild must prune stale vectors_d3.thnsw"
+        );
+        {
+            let db = open_primary(&data_dir);
+            let hits = db.search_vector_raw(&emb_alice, 5).unwrap();
+            assert!(
+                !hits
+                    .iter()
+                    .any(|h| h.trace_id == t_alice && h.span_id == s_alice),
+                "erased user span must not reappear from vectors_d3.thnsw after reopen, got {hits:?}"
+            );
+        }
+    }
+
+    // Case 2: Same flow with an oversized width file (`vectors_d65536.thnsw`) dropped by
+    // the open with the truncated `vectors.thnsw`: after `DELETE USER 'alice'`, flush, and
+    // reopen, neither width resurrects Alice's span even though the large reader is active.
+    {
+        let case_root = dir.0.join("cut_thnsw_oversized");
+        let obj_dir = case_root.join("obj_store");
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let open_primary = |d: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = "del_user_oversized".into();
+            cfg.object_store_primary = true;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        {
+            let db = open_primary(&data_dir);
+            db.ingest_span(mk_alice_span(1_700_000_000_040_000_000))
+                .unwrap();
+            db.flush().unwrap();
+        }
+
+        let thnsw_path = data_dir.join("indexes").join("vectors.thnsw");
+        let d3_path = data_dir.join("indexes").join("vectors_d3.thnsw");
+        let big_path = data_dir.join("indexes").join("vectors_d65536.thnsw");
+        fs::write(&big_path, &oversized_alice).unwrap();
+        let raw_thnsw = fs::read(&thnsw_path).unwrap();
+        assert!(raw_thnsw.len() >= 2);
+        fs::write(&thnsw_path, &raw_thnsw[..raw_thnsw.len() / 2]).unwrap();
+
+        {
+            let db = open_primary(&data_dir);
+            // Cut `vectors.thnsw` caused open to drop the width partitions.
+            assert!(db.search_vector_raw(&q_big, 5).unwrap().is_empty());
+            db.query("DELETE USER 'alice'").unwrap();
+            db.flush().unwrap();
+        }
+
+        assert!(
+            !d3_path.exists(),
+            "DELETE USER rebuild must prune stale vectors_d3.thnsw"
+        );
+        assert!(
+            !big_path.exists(),
+            "DELETE USER rebuild must prune stale oversized vectors_d65536.thnsw"
+        );
+        {
+            let db = open_primary(&data_dir);
+            let hits_d3 = db.search_vector_raw(&emb_alice, 5).unwrap();
+            assert!(
+                !hits_d3
+                    .iter()
+                    .any(|h| h.trace_id == t_alice && h.span_id == s_alice),
+                "erased user span must not reappear in dim-3 search, got {hits_d3:?}"
+            );
+            let hits_big = db.search_vector_raw(&q_big, 5).unwrap();
+            assert!(
+                !hits_big
+                    .iter()
+                    .any(|h| h.trace_id == t_alice && h.span_id == s_alice),
+                "erased user span must not reappear from oversized width file, got {hits_big:?}"
+            );
+        }
+    }
+
+    // Case 3: Missing `multimodal_synth_ids.version` stamp with intact `vectors.thnsw` and
+    // oversized `vectors_d65536.thnsw` loaded at open: `DELETE USER 'alice'`, flush, reopen
+    // must also keep Alice erased across both widths.
+    {
+        let case_root = dir.0.join("missing_stamp_oversized");
+        let obj_dir = case_root.join("obj_store");
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let open_primary = |d: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = "del_user_missing_stamp".into();
+            cfg.object_store_primary = true;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        {
+            let db = open_primary(&data_dir);
+            db.ingest_span(mk_alice_span(1_700_000_000_050_000_000))
+                .unwrap();
+            db.flush().unwrap();
+        }
+
+        let big_path = data_dir.join("indexes").join("vectors_d65536.thnsw");
+        fs::write(&big_path, &oversized_alice).unwrap();
+        let _ = fs::remove_file(data_dir.join("indexes").join("multimodal_synth_ids.version"));
+
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(&db, &q_big, t_alice, s_alice, "missing_stamp/before_delete");
+            db.query("DELETE USER 'alice'").unwrap();
+            db.flush().unwrap();
+        }
+
+        assert!(
+            !big_path.exists(),
+            "DELETE USER rebuild must prune oversized vectors_d65536.thnsw on missing stamp"
+        );
+        {
+            let db = open_primary(&data_dir);
+            assert!(db.search_vector_raw(&emb_alice, 5).unwrap().is_empty());
+            assert!(db.search_vector_raw(&q_big, 5).unwrap().is_empty());
         }
     }
 }

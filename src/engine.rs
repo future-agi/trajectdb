@@ -24405,6 +24405,12 @@ impl TrajectDb {
                     if fs::create_dir_all(&idx_dir).is_ok()
                         && save_secondary_fulltext_index(&idx.fulltext, &tidx_path, kr.as_ref())
                             .is_ok()
+                        && save_secondary_vector_partitions(
+                            &idx.vector_partitions,
+                            &idx_dir,
+                            kr.as_ref(),
+                        )
+                        .is_ok()
                         && save_secondary_vector_index(&idx.vector, &thnsw_path, kr.as_ref())
                             .is_ok()
                     {
@@ -43976,28 +43982,61 @@ fn flush_local_data(
                 &idx_dir.join("fulltext.tidx"),
                 kr.as_ref(),
             )?;
-            save_secondary_vector_partitions(&idx.vector_partitions, &idx_dir, kr.as_ref())?;
-            save_secondary_vector_index(&idx.vector, &idx_dir.join("vectors.thnsw"), kr.as_ref())?;
+            let mut skipped_oversized_vector = false;
+            for (&dim, part) in &idx.vector_partitions {
+                if !part.is_empty() {
+                    let part_path = idx_dir.join(vector_partition_filename(dim));
+                    match save_secondary_vector_index(part, &part_path, kr.as_ref()) {
+                        Ok(()) => {}
+                        Err(DbError::PayloadTooLarge(msg)) => {
+                            eprintln!(
+                                "[trajectdb] skipping secondary vector index {} during FLUSH (keeping last good file): {msg}",
+                                part_path.display()
+                            );
+                            skipped_oversized_vector = true;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            prune_stale_vector_partition_files(&idx_dir, &idx.vector_partitions);
+            write_watermark_atomic(&idx_dir.join(VECTOR_PARTITIONS_MARKER_FILE), "1\n")?;
+            let primary_path = idx_dir.join("vectors.thnsw");
+            let mut primary_vector_saved = true;
+            match save_secondary_vector_index(&idx.vector, &primary_path, kr.as_ref()) {
+                Ok(()) => {}
+                Err(DbError::PayloadTooLarge(msg)) => {
+                    eprintln!(
+                        "[trajectdb] skipping secondary vector index {} during FLUSH (keeping last good file): {msg}",
+                        primary_path.display()
+                    );
+                    skipped_oversized_vector = true;
+                    primary_vector_saved = false;
+                }
+                Err(err) => return Err(err),
+            }
             save_skipped_explicit_dims(&idx_dir, &idx.skipped_explicit_dims, kr.as_ref())?;
-            if idx.sketches_current {
+            if primary_vector_saved && idx.sketches_current {
                 // Best effort: a missing or stale stamp only makes the next open rebuild the index.
                 let _ = write_sketch_input_stamp(
-                    &idx_dir.join("vectors.thnsw"),
+                    &primary_path,
                     &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
                 );
             }
-            if idx.multimodal_synth_ids_current {
-                let _ = write_multimodal_synth_id_stamp(
-                    &idx_dir.join("fulltext.tidx"),
-                    &idx_dir.join("vectors.thnsw"),
-                    &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
-                );
+            if !skipped_oversized_vector {
+                if idx.multimodal_synth_ids_current {
+                    let _ = write_multimodal_synth_id_stamp(
+                        &idx_dir.join("fulltext.tidx"),
+                        &primary_path,
+                        &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+                    );
+                }
+                let wm_final = idx_dir.join("watermark.lsn");
+                write_watermark_atomic(&wm_final, &format!("{wm_lsn}\n"))?;
+                let _ = fs::remove_file(osp_secondary_exclusions_path(&db.config.data_dir));
+                idx.dirty = false;
+                idx.has_unpersisted_erasure = false;
             }
-            let wm_final = idx_dir.join("watermark.lsn");
-            write_watermark_atomic(&wm_final, &format!("{wm_lsn}\n"))?;
-            let _ = fs::remove_file(osp_secondary_exclusions_path(&db.config.data_dir));
-            idx.dirty = false;
-            idx.has_unpersisted_erasure = false;
         } else {
             if !idx.skipped_explicit_dims.is_empty() {
                 save_skipped_explicit_dims(&idx_dir, &idx.skipped_explicit_dims, kr.as_ref())?;
@@ -44475,6 +44514,7 @@ fn save_secondary_vector_index(
     let mut plain = vec_idx.to_bytes()?;
     let sealed_res = kr.encrypt(SECONDARY_HNSW_AAD, &plain);
     crate::crypto::aead::zeroize_bytes(&mut plain);
+    drop(plain);
     let sealed = sealed_res?;
     let tmp = path.with_extension("thnsw.enc.tmp");
     let write_res: Result<()> = (|| {
@@ -44530,8 +44570,10 @@ fn load_secondary_vector_index_checked(
         let mut plain = kr
             .decrypt(SECONDARY_HNSW_AAD, &raw)
             .map_err(|e| DbError::Corruption(format!("{}: {e}", path.display())))?;
+        drop(raw);
         let res = decode(&plain);
         crate::crypto::aead::zeroize_bytes(&mut plain);
+        drop(plain);
         Ok(res)
     } else if active_kr.is_some() {
         Err(DbError::Corruption(format!(
@@ -44540,6 +44582,54 @@ fn load_secondary_vector_index_checked(
         )))
     } else {
         Ok(decode(&raw))
+    }
+}
+
+fn authenticate_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<()> {
+    let active_kr = key_ring.filter(|kr| kr.has_master_key());
+    if let Some(kr) = active_kr {
+        let raw = fs::read(path).map_err(|e| {
+            DbError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", path.display()),
+            ))
+        })?;
+        if !crate::crypto::aead::is_aead_envelope(&raw) {
+            return Err(DbError::Corruption(format!(
+                "plaintext or tampered {} rejected while KMS KeyRing is configured",
+                path.display()
+            )));
+        }
+        let mut plain = kr
+            .decrypt(SECONDARY_HNSW_AAD, &raw)
+            .map_err(|e| DbError::Corruption(format!("{}: {e}", path.display())))?;
+        drop(raw);
+        crate::crypto::aead::zeroize_bytes(&mut plain);
+        Ok(())
+    } else {
+        use std::io::Read;
+        let f = fs::File::open(path).map_err(|e| {
+            DbError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", path.display()),
+            ))
+        })?;
+        let mut prefix = Vec::new();
+        f.take(crate::crypto::aead::TAE_MAX_ENVELOPE_OVERHEAD as u64)
+            .read_to_end(&mut prefix)
+            .map_err(|e| {
+                DbError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("{}: {e}", path.display()),
+                ))
+            })?;
+        if crate::crypto::aead::is_aead_envelope(&prefix) {
+            return Err(DbError::Corruption(format!(
+                "{} is AEAD-encrypted but no KMS KeyRing is configured",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -44725,19 +44815,22 @@ fn load_secondary_vector_partitions(
             continue;
         }
         let path = entry.path();
-        let mut hnsw =
-            match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy)? {
-            Ok(hnsw) => hnsw,
-            Err(err) => {
-                if first_inner_err.is_none() {
-                    first_inner_err = Some((path, err));
-                }
-                continue;
-            }
-        };
         if first_inner_err.is_some() {
+            // Once an inner decode error is recorded, discard loaded partitions and only check
+            // transport/AEAD authentication on remaining files without unpacking graph payloads.
+            authenticate_secondary_vector_index(&path, key_ring)?;
             continue;
         }
+        let mut hnsw =
+            match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy)? {
+                Ok(hnsw) => hnsw,
+                Err(err) => {
+                    first_inner_err = Some((path, err));
+                    parts.clear();
+                    dims.clear();
+                    continue;
+                }
+            };
         hnsw.set_compression_profile(compression_profile);
         if hnsw.dim() != dim || hnsw.is_empty() {
             continue;
