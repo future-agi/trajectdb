@@ -43826,7 +43826,11 @@ fn execute_select_leaf_inner(
     // Every span BM25 call from here on is scored by the row scorer, which applies operator
     // syntax only with the default k1/b. Not while applying a replicated Multi-Raft entry: an
     // entry an older version accepted must apply the same way.
-    if matches!(stmt.from, TableRef::Spans) && !crate::engine::in_replicated_apply() {
+    let worker_l3_apply = crate::cluster::apply_level::skip_eval_budget_active()
+        && crate::cluster::apply_level::apply_semantics_at_least_forwarded(3);
+    if matches!(stmt.from, TableRef::Spans)
+        && !(crate::engine::in_replicated_apply() || worker_l3_apply)
+    {
         reject_span_bm25_operators_with_tuned_params(&stmt)?;
     }
 
@@ -44209,7 +44213,9 @@ fn execute_select_leaf_inner(
     // set, so a committed statement scores the same on every replica and binary version.
     let bm25_from_corpus = stmt_uses_bm25
         && !(crate::engine::in_replicated_apply()
-            || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+            || (crate::cluster::apply_level::skip_eval_budget_active()
+                && crate::cluster::apply_level::apply_semantics_at_least_forwarded(3)));
     if stmt_uses_bm25 && is_span_table {
         let eval_lsm_snap = guard_opt
             .as_ref()
@@ -135214,6 +135220,13 @@ pub fn set_exact_linked_text_test_pause_ms(ms: u64) {
 pub(crate) fn validate_fulltext_query_operands(kind: &str, query: &str) -> Result<()> {
     if crate::engine::in_replicated_apply() {
         return Ok(());
+    }
+    if crate::cluster::apply_level::skip_eval_budget_active() {
+        if crate::cluster::apply_level::apply_semantics_at_least_forwarded(3) {
+            return Ok(());
+        }
+        return crate::storage::fulltext::ParsedBm25Query::validate_operands_uncapped(query)
+            .map_err(|msg| DbError::InvalidArgument(format!("{kind} query \"{query}\": {msg}")));
     }
     crate::storage::fulltext::ParsedBm25Query::validate_operands(query)
         .map_err(|msg| DbError::InvalidArgument(format!("{kind} query \"{query}\": {msg}")))

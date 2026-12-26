@@ -1641,43 +1641,9 @@ fn parse_uuid_metadata_version(name: &str) -> Option<i64> {
     prefix.parse::<i64>().ok().filter(|v| *v >= 0)
 }
 
-/// Exact `v1.13.2` metadata filename selection used during replicated apply below
-/// [`LEVEL_ICEBERG_GZIP_METADATA`]: choose the highest `N` where the entire text between `v` and
-/// `.metadata.json` parses as `i64` (ignoring `.gz` and UUID-numbered filenames), else take the
-/// last `.metadata.json` filename in lexical order.
-fn v1132_metadata_filename(names: impl IntoIterator<Item = String>) -> Option<String> {
-    let mut best_num: Option<(i64, String)> = None;
-    let mut best_lex: Option<String> = None;
-
-    for fname in names {
-        if fname.is_empty() || fname.starts_with('.') || !fname.ends_with(".metadata.json") {
-            continue;
-        }
-        if let Some(num) = fname
-            .strip_prefix('v')
-            .and_then(|s| s.strip_suffix(".metadata.json"))
-            .and_then(|s| s.parse::<i64>().ok())
-        {
-            if best_num
-                .as_ref()
-                .is_none_or(|(b_num, b_name)| num > *b_num || (num == *b_num && fname < *b_name))
-            {
-                best_num = Some((num, fname));
-            }
-        } else if best_lex.as_ref().is_none_or(|b| fname > *b) {
-            best_lex = Some(fname);
-        }
-    }
-
-    best_num.map(|(_, n)| n).or(best_lex)
-}
-
 pub(crate) fn pick_latest_metadata_filename(
     names: impl IntoIterator<Item = String>,
 ) -> Option<String> {
-    if crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active() {
-        return v1132_metadata_filename(names);
-    }
     let mut best_num: Option<(i64, bool, String)> = None;
     let mut best_lex: Option<String> = None;
 
