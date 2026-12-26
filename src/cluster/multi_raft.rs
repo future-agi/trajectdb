@@ -516,6 +516,88 @@ pub(crate) fn current_raft_apply_owner_resolved() -> bool {
     current_raft_apply_entry().is_some() && CURRENT_RAFT_APPLY_OWNER_RESOLVED.with(|c| c.get())
 }
 
+/// Leader-stamped row-policy existence state carried inside level-3 (`LEVEL_ANY_POLICY_IN_ENTRY`)
+/// non-migration `execute_ddl` and `apply_local_http_write` log envelopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryAnyPolicy {
+    /// Leader had no effective RLS policy in its store when proposing the entry.
+    None,
+    /// Leader had at least one effective RLS policy, and the caller either had its own policy
+    /// or was `is_superuser` / `can_admin` (or no caller role was named).
+    Some,
+    /// Leader had at least one effective RLS policy, and the named caller had none of its own
+    /// there and was neither `is_superuser` nor `can_admin` in its stored role.
+    SomeNotCaller,
+}
+
+impl EntryAnyPolicy {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Some => "some",
+            Self::SomeNotCaller => "some_not_caller",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(Self::None),
+            "some" => Some(Self::Some),
+            "some_not_caller" => Some(Self::SomeNotCaller),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_any_policy(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+std::thread_local! {
+    static CURRENT_RAFT_APPLY_ANY_POLICY: std::cell::RefCell<Option<(EntryAnyPolicy, Option<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Return the leader-stamped row-policy existence state for the currently applying Multi-Raft
+/// entry, or `None` when absent or outside Raft apply.
+pub(crate) fn current_raft_apply_any_policy() -> Option<EntryAnyPolicy> {
+    CURRENT_RAFT_APPLY_ANY_POLICY.with(|c| c.borrow().as_ref().map(|(s, _)| *s))
+}
+
+/// Return the leader-stamped row-policy existence state and entry caller role name (if any) for
+/// the currently applying Multi-Raft entry.
+fn current_raft_apply_any_policy_with_caller() -> Option<(EntryAnyPolicy, Option<String>)> {
+    CURRENT_RAFT_APPLY_ANY_POLICY.with(|c| c.borrow().clone())
+}
+
+/// Restores the enclosing leader-stamped row-policy existence state on drop, including on early
+/// return or unwind.
+pub(crate) struct ScopedRaftApplyAnyPolicy {
+    prev: Option<(EntryAnyPolicy, Option<String>)>,
+}
+
+impl ScopedRaftApplyAnyPolicy {
+    pub(crate) fn enter(state: Option<EntryAnyPolicy>) -> Self {
+        Self::enter_with_caller(state, None)
+    }
+
+    pub(crate) fn enter_with_caller(
+        state: Option<EntryAnyPolicy>,
+        caller_role: Option<String>,
+    ) -> Self {
+        let next = state.map(|s| (s, caller_role));
+        let prev = CURRENT_RAFT_APPLY_ANY_POLICY.with(|c| std::mem::replace(&mut *c.borrow_mut(), next));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedRaftApplyAnyPolicy {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CURRENT_RAFT_APPLY_ANY_POLICY.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
 /// Restores the enclosing resolved-owner flag on drop, including on early return or unwind.
 struct ScopedRaftApplyOwnerResolved {
     prev: bool,
@@ -2938,6 +3020,13 @@ const RESOLVED_TRACE_TENANTS_ENVELOPE_KEY: &str = "resolved_trace_tenants";
 /// levels 1 or 2.
 const OIDC_ROLES_ENVELOPE_KEY: &str = "oidc_roles";
 
+/// Log envelope key, next to `apply_level`, carrying the leader's row-policy existence state
+/// (`"none"`, `"some"`, or `"some_not_caller"`) for non-migration `execute_ddl` and
+/// `apply_local_http_write` entries from
+/// [`crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY`] onward. Never written at apply
+/// levels 1 or 2, and omitted for migration record/rollback routes.
+const ANY_POLICY_ENVELOPE_KEY: &str = "any_policy";
+
 fn oidc_role_values_to_json(v: &crate::engine::OidcRoleValues) -> JsonValue {
     let mut m = BTreeMap::new();
     m.insert("role_name".into(), JsonValue::String(v.role_name.clone()));
@@ -5119,6 +5208,15 @@ impl MultiRaftCmd {
                     ),
                 );
             }
+            if apply_level >= crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY
+                && let Some(any_policy) = flags.any_policy
+                && cmd_takes_any_policy(self)
+            {
+                fields.insert(
+                    ANY_POLICY_ENVELOPE_KEY.into(),
+                    JsonValue::String(any_policy.as_str().into()),
+                );
+            }
         }
         value.to_canonical_string().into_bytes()
     }
@@ -5291,6 +5389,22 @@ impl MultiRaftCmd {
                         )));
                     }
                 },
+                any_policy: match v.get(ANY_POLICY_ENVELOPE_KEY) {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(word)) => match EntryAnyPolicy::parse(word) {
+                        Some(parsed) => Some(parsed),
+                        None => {
+                            return Err(DbError::InvalidArgument(format!(
+                                "Multi-Raft entry has a malformed '{ANY_POLICY_ENVELOPE_KEY}' value"
+                            )));
+                        }
+                    },
+                    Some(_) => {
+                        return Err(DbError::InvalidArgument(format!(
+                            "Multi-Raft entry has a malformed '{ANY_POLICY_ENVELOPE_KEY}' value"
+                        )));
+                    }
+                },
             },
         ))
     }
@@ -5307,6 +5421,7 @@ struct LogEnvelopeFlags {
     iceberg_table_uuid: Option<String>,
     resolved_trace_tenants: Option<BTreeMap<TraceId, StampedTraceTenant>>,
     oidc_roles: Vec<crate::engine::OidcRoleValues>,
+    any_policy: Option<EntryAnyPolicy>,
 }
 
 /// What a Multi-Raft log entry's envelope carries next to its command
@@ -5338,6 +5453,8 @@ struct LogEnvelope {
     resolved_trace_tenants: Option<BTreeMap<TraceId, StampedTraceTenant>>,
     /// Leader-stamped OIDC role and optional policy values under [`OIDC_ROLES_ENVELOPE_KEY`].
     oidc_roles: Vec<crate::engine::OidcRoleValues>,
+    /// Leader-stamped row-policy existence state under [`ANY_POLICY_ENVELOPE_KEY`].
+    any_policy: Option<EntryAnyPolicy>,
 }
 
 /// Highest `epoch_fence` `new_term` (at most `MAX_RAFT_TERM`) among `entries`, read from each
@@ -7280,6 +7397,9 @@ impl AppliedEntryError {
         {
             return true;
         }
+        if is_entry_any_policy_refusal(msg) {
+            return true;
+        }
         let low = msg.to_ascii_lowercase();
         if low.contains("unknown role")
             || low.contains("unknown caller_role")
@@ -8426,6 +8546,52 @@ fn is_migration_path(path: &str) -> bool {
     )
 }
 
+/// `true` when a Multi-Raft command carries the leader-stamped `any_policy` envelope value at
+/// `LEVEL_ANY_POLICY_IN_ENTRY`: `execute_ddl` and non-migration `apply_local_http_write`.
+fn cmd_takes_any_policy(cmd: &MultiRaftCmd) -> bool {
+    match cmd {
+        MultiRaftCmd::ExecuteDdl { .. } => true,
+        MultiRaftCmd::ApplyLocalHttpWrite { path, .. } => !is_migration_path(path),
+        _ => false,
+    }
+}
+
+/// Read the leader's row-policy existence state for `cmd` from `db` directly (never through any
+/// apply scope): `None`, `Some`, or `SomeNotCaller`.
+fn read_leader_any_policy_state(
+    db: &TrajectDb,
+    cmd: &MultiRaftCmd,
+) -> Result<EntryAnyPolicy> {
+    let caller_role = match cmd {
+        MultiRaftCmd::ExecuteDdl { caller_role, .. } => caller_role.as_deref(),
+        MultiRaftCmd::ApplyLocalHttpWrite { principal, .. } => principal
+            .as_ref()
+            .and_then(|p| p.resolved_role.as_deref()),
+        _ => None,
+    };
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    if !guard.has_any_policy_effective_raw()? {
+        return Ok(EntryAnyPolicy::None);
+    }
+    let Some(role_name) = caller_role.map(str::trim).filter(|r| !r.is_empty()) else {
+        return Ok(EntryAnyPolicy::Some);
+    };
+    let Some(role) = guard.get_role_effective(role_name)? else {
+        return Ok(EntryAnyPolicy::Some);
+    };
+    if role.is_superuser || role.can_admin {
+        return Ok(EntryAnyPolicy::Some);
+    }
+    if guard.has_policy_for_role_effective(role_name)? {
+        Ok(EntryAnyPolicy::Some)
+    } else {
+        Ok(EntryAnyPolicy::SomeNotCaller)
+    }
+}
+
 /// `true` when `command` is a committed migration record or rollback HTTP write
 /// (`/api/v1/admin/migrations/record` or `/api/v1/admin/migrations/rollback`).
 ///
@@ -8644,6 +8810,36 @@ fn untagged_400_fault_anywhere(low: &str) -> Option<Untagged400FaultKind> {
 fn is_row_policy_refusal(text: &str) -> bool {
     text.starts_with("new row violates row-level security policy for table '")
         || text.starts_with("updated row violates row-level security policy for table '")
+}
+
+/// Return `true` when the currently applying entry carries `any_policy = "some_not_caller"` and
+/// `text` matches one of the two multi-tenant refusals that follow deterministically from that
+/// entry value:
+/// - `role '<caller>' lacks an authorized tenant RLS policy in a multi-tenant deployment`
+/// - `creating unscoped materialized view '<name>' in a multi-tenant deployment requires admin privileges`
+///
+/// Trims whitespace (ClickHouse adds a trailing newline), strips a leading `"Permission denied: "`
+/// prefix, and compares ASCII case-insensitively (including the role name).
+fn is_entry_any_policy_refusal(text: &str) -> bool {
+    let Some((EntryAnyPolicy::SomeNotCaller, caller_role)) =
+        current_raft_apply_any_policy_with_caller()
+    else {
+        return false;
+    };
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let core = lower.strip_prefix("permission denied: ").unwrap_or(&lower);
+    if let Some(caller) = caller_role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let expected = format!(
+            "role '{}' lacks an authorized tenant rls policy in a multi-tenant deployment",
+            caller.to_ascii_lowercase()
+        );
+        if core == expected {
+            return true;
+        }
+    }
+    core.starts_with("creating unscoped materialized view '")
+        && core.ends_with("' in a multi-tenant deployment requires admin privileges")
 }
 
 /// Extract the server's lowercased error text from a known HTTP error body shape (JSON string
@@ -8899,7 +9095,11 @@ fn classify_local_http_write_response(
                     let inner = text.strip_prefix("permission denied: ").unwrap_or(&text);
                     is_row_policy_refusal(inner)
                 });
+            let is_any_policy_403 = resp.status == 403
+                && extract_server_http_error_text_low(bs, low)
+                    .is_some_and(|text| is_entry_any_policy_refusal(&text));
             let is_deterministic_403 = is_row_policy_403
+                || is_any_policy_403
                 || (resp.status == 403
                     && !low.contains("unknown role")
                     && !low.contains("unknown caller_role")
@@ -14422,6 +14622,19 @@ impl ShardRaftGroup {
         // its TTL cutoff and delete-row rule from the entry.
         let _apply_level =
             crate::cluster::apply_level::ApplyLevelScope::enter(envelope.apply_level);
+        let entry_caller_role = match &cmd {
+            MultiRaftCmd::ExecuteDdl { caller_role, .. } => caller_role.clone(),
+            MultiRaftCmd::ApplyLocalHttpWrite { principal, .. } => principal
+                .as_ref()
+                .and_then(|p| p.resolved_role.clone()),
+            _ => None,
+        };
+        let _any_policy = ScopedRaftApplyAnyPolicy::enter_with_caller(
+            (envelope.apply_level >= crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY)
+                .then_some(envelope.any_policy)
+                .flatten(),
+            entry_caller_role,
+        );
         if envelope.apply_level > self.noted_db_apply_level.load(Ordering::Acquire) {
             self.db
                 .note_raft_apply_level(self.shard_id, envelope.apply_level)?;
@@ -16568,17 +16781,18 @@ impl ShardRaftGroup {
     /// While the leader's apply is halted, those entries cannot apply until the halt is
     /// resolved, so the write is refused at once, without the wait, and the refusal has no class
     /// ([`Self::leader_apply_halted_refusal`]).
-    fn wait_catalog_changes_applied(&self, timeout: Duration) -> Result<()> {
+    fn wait_catalog_changes_applied(&self, timeout: Duration) -> Result<Option<u64>> {
         let deadline = Instant::now() + timeout;
         let mut rt = self
             .runtime
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         loop {
-            if rt.node.role != RaftRole::Leader
-                || rt.persisted_applied_index >= rt.last_catalog_change_index
-            {
-                return Ok(());
+            if rt.node.role != RaftRole::Leader {
+                return Ok(None);
+            }
+            if rt.persisted_applied_index >= rt.last_catalog_change_index {
+                return Ok(Some(rt.node.current_term));
             }
             if rt.apply_halted {
                 return Err(self.leader_apply_halted_refusal(&rt));
@@ -17690,15 +17904,17 @@ impl ShardRaftGroup {
             ),
             _ => None,
         };
-        if effect != CatalogEffect::None {
+        let catalog_wait_term = if effect != CatalogEffect::None {
             // Another proposal ordered before this one can hold `catalog_order` for its own whole
             // wait, so only what is left of `catalog_wait` remains for the schema changes. When
             // nothing is left, the check below runs once and refuses the write unless they have
             // applied.
             self.wait_catalog_changes_applied(
                 catalog_deadline.saturating_duration_since(Instant::now()),
-            )?;
-        }
+            )?
+        } else {
+            None
+        };
         // Whether a span batch has input messages with `parts`, and the batch in the legacy
         // message encoding, without `parts`. The legacy encoding is used below unless
         // `span_parts_v1` is active or activated now. It is `None` when the group had already
@@ -19083,6 +19299,18 @@ impl ShardRaftGroup {
             None
         };
 
+        // Read the leader's row-policy existence state after the last pre-check and before the
+        // append loop, while `catalog_order` is still held and WITHOUT holding `runtime`.
+        // Commands that never waited in `wait_catalog_changes_applied` (`effect == None`, such as
+        // datasets/experiments/imports) never ask the question. Read at every level; any error
+        // is surfaced only at `LEVEL_ANY_POLICY_IN_ENTRY` so levels 1 and 2 refuse nothing.
+        let leader_any_policy_read: Option<Result<EntryAnyPolicy>> =
+            if effect != CatalogEffect::None && cmd_takes_any_policy(&cmd) {
+                Some(read_leader_any_policy_state(&self.db, &cmd))
+            } else {
+                None
+            };
+
         run_before_append_test_hook();
 
         let mut idemp_guard: Option<ProposerHttpIdempGuard<'_>> = None;
@@ -19666,6 +19894,24 @@ impl ShardRaftGroup {
             } else {
                 Vec::new()
             };
+            let any_policy = if stamp_level
+                >= crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY
+                && let Some(read_res) = leader_any_policy_read.as_ref()
+            {
+                if catalog_wait_term != Some(cur_term) {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "shard {}: {CATALOG_CHANGE_NOT_APPLIED_MSG} (log index {}); retry the write",
+                        self.shard_id, rt.last_catalog_change_index
+                    )));
+                }
+                match read_res {
+                    Ok(state) => Some(*state),
+                    Err(DbError::LockPoisoned(m)) => return Err(DbError::LockPoisoned(m.clone())),
+                    Err(err) => return Err(DbError::Storage(err.to_string())),
+                }
+            } else {
+                None
+            };
             let cmd_bytes = stamped.to_log_bytes_issued(
                 stamp_level,
                 issuer,
@@ -19683,6 +19929,7 @@ impl ShardRaftGroup {
                         None
                     },
                     oidc_roles,
+                    any_policy,
                 },
             );
             let encoded_est = APPEND_ENTRIES_ENVELOPE_OVERHEAD_BYTES
@@ -107230,4 +107477,397 @@ mod shared_refusal_tests {
             cluster.propose_span_and_verify(&format!("after_{tag}"), 1601);
         }
     }
+
+    // Level 3 `any_policy` envelope: written bytes for `none`, levels 1 and 2 have no new key,
+    // malformed `any_policy` is a decode error, migration routes get no key, the same entry
+    // produces the same result on stores with and without a policy (including when applied twice),
+    // and a leader that loses leadership and wins it back while a request waits refuses retryably.
+    #[test]
+    fn any_policy_in_entry_wire_bytes_levels_idempotency_and_term_change_refusal() -> Result<()> {
+        let dir = sr_temp_dir("any_policy_in_entry_unit");
+
+        // 1. Written bytes for `none` at level 3; levels 1 and 2 have NO `any_policy` key;
+        //    migration routes get NO `any_policy` key at level 3; malformed word is a decode error.
+        let ddl_cmd = MultiRaftCmd::execute_ddl(0, "CREATE BRANCH alt".into(), Some("w".into()));
+        let bytes_l3_none = ddl_cmd.to_log_bytes_issued(
+            crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY,
+            None,
+            LogEnvelopeFlags {
+                any_policy: Some(EntryAnyPolicy::None),
+                ..LogEnvelopeFlags::default()
+            },
+        );
+        let raw_l3_none = json::parse(std::str::from_utf8(&bytes_l3_none).unwrap())?;
+        assert_eq!(
+            raw_l3_none.get(ANY_POLICY_ENVELOPE_KEY).and_then(JsonValue::as_str),
+            Some("none"),
+            "level 3 must write any_policy=none explicitly: {}",
+            raw_l3_none.to_canonical_string()
+        );
+        let (_, env_l3_none) = MultiRaftCmd::decode_log_entry(&bytes_l3_none)?;
+        assert_eq!(env_l3_none.any_policy, Some(EntryAnyPolicy::None));
+
+        for level in [1u32, 2u32] {
+            let b = ddl_cmd.to_log_bytes_issued(
+                level,
+                None,
+                LogEnvelopeFlags {
+                    any_policy: Some(EntryAnyPolicy::SomeNotCaller),
+                    ..LogEnvelopeFlags::default()
+                },
+            );
+            let parsed = json::parse(std::str::from_utf8(&b).unwrap())?;
+            assert!(
+                parsed.get(ANY_POLICY_ENVELOPE_KEY).is_none(),
+                "level {level} must omit '{ANY_POLICY_ENVELOPE_KEY}': {}",
+                parsed.to_canonical_string()
+            );
+        }
+
+        // Migration routes must omit `any_policy` even at level 3.
+        for mig_path in ["/api/v1/admin/migrations/record", "/api/v1/admin/migrations/rollback"] {
+            let mig_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: mig_path.into(),
+                query: String::new(),
+                body_b64: base64_encode(br#"{"version":"m1","statements":[]}"#),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            };
+            let b = mig_cmd.to_log_bytes_issued(
+                crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY,
+                None,
+                LogEnvelopeFlags {
+                    any_policy: Some(EntryAnyPolicy::Some),
+                    ..LogEnvelopeFlags::default()
+                },
+            );
+            let parsed = json::parse(std::str::from_utf8(&b).unwrap())?;
+            assert!(
+                parsed.get(ANY_POLICY_ENVELOPE_KEY).is_none(),
+                "{mig_path} must not carry '{ANY_POLICY_ENVELOPE_KEY}'"
+            );
+        }
+
+        // Malformed `any_policy` word or non-string value is a decode error (halts apply).
+        for bad_val in [r#""bogus""#, "123", "true", "[]", "{}"] {
+            let mut m = match json::parse(std::str::from_utf8(&bytes_l3_none).unwrap())? {
+                JsonValue::Object(m) => m,
+                _ => unreachable!(),
+            };
+            m.insert(ANY_POLICY_ENVELOPE_KEY.into(), json::parse(bad_val)?);
+            let bad_bytes = JsonValue::Object(m).to_canonical_string().into_bytes();
+            let err = MultiRaftCmd::decode_log_entry(&bad_bytes).unwrap_err();
+            assert!(
+                err.to_string().contains(ANY_POLICY_ENVELOPE_KEY),
+                "unexpected decode error for {bad_val}: {err}"
+            );
+        }
+
+        // 2. Proposing through ShardRaftGroup: levels 1 & 2 write no key; level 3 writes `none`,
+        //    `some`, and `some_not_caller` accurately.
+        let setup_writer_db = |sub: &str, with_other_policy: bool| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let d = dir.join(sub);
+            let db = Arc::new(TrajectDb::open(DbConfig::new(d.join("db")))?);
+            db.query("CREATE ROLE w WRITE API_KEY 'k_w'")?;
+            db.query("GRANT ALL ON * TO w")?;
+            if with_other_policy {
+                db.query("CREATE ROLE other_r WRITE API_KEY 'k_other'")?;
+                db.query("CREATE POLICY p_other ON spans FOR other_r USING (tenant_id = 'acme')")?;
+            }
+            let cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                d.join("raft"),
+                db.clone(),
+            );
+            let grp = ShardRaftGroup::open(cfg)?;
+            grp.trigger_election()?;
+            grp.apply_committed()?;
+            Ok((db, grp))
+        };
+
+        for level in [1u32, 2u32] {
+            let (_db, grp) = setup_writer_db(&format!("propose_l{level}"), false)?;
+            grp.runtime.lock().unwrap().active_apply_level = level;
+            let Ok((idx, _, _)) = grp.propose_cmd_local(
+                MultiRaftCmd::execute_ddl(0, "CREATE BRANCH b_lvl".into(), Some("w".into())),
+                None,
+            )?
+            else {
+                panic!("expected leader propose Ok at level {level}");
+            };
+            let entry = grp
+                .runtime
+                .lock()
+                .unwrap()
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == idx)
+                .cloned()
+                .unwrap();
+            let j = json::parse(std::str::from_utf8(&entry.command).unwrap())?;
+            assert!(
+                j.get(ANY_POLICY_ENVELOPE_KEY).is_none(),
+                "level {level} proposed entry must have no '{ANY_POLICY_ENVELOPE_KEY}' key"
+            );
+        }
+
+        // 3. Same level-3 entry applied on stores WITH and WITHOUT a policy (and applied twice):
+        //    both stores reach the exact same result, and neither follower halts!
+        let (leader_no_pol_db, leader_no_pol) = setup_writer_db("leader_no_pol", false)?;
+        leader_no_pol.runtime.lock().unwrap().active_apply_level = 3;
+        let Ok((idx_none, _, _)) = leader_no_pol.propose_cmd_local(
+            MultiRaftCmd::execute_ddl(0, "CREATE BRANCH b_none".into(), Some("w".into())),
+            None,
+        )?
+        else {
+            panic!("expected leader propose Ok");
+        };
+        let entry_none = leader_no_pol
+            .runtime
+            .lock()
+            .unwrap()
+            .node
+            .log
+            .iter()
+            .find(|e| e.index == idx_none)
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            json::parse(std::str::from_utf8(&entry_none.command).unwrap())?
+                .get(ANY_POLICY_ENVELOPE_KEY)
+                .and_then(JsonValue::as_str),
+            Some("none")
+        );
+
+        let (leader_with_pol_db, leader_with_pol) = setup_writer_db("leader_with_pol", true)?;
+        leader_with_pol.runtime.lock().unwrap().active_apply_level = 3;
+        let Ok((idx_snc, _, _)) = leader_with_pol.propose_cmd_local(
+            MultiRaftCmd::execute_ddl(0, "CREATE BRANCH b_refused".into(), Some("w".into())),
+            None,
+        )?
+        else {
+            panic!("expected leader propose Ok");
+        };
+        let entry_snc = leader_with_pol
+            .runtime
+            .lock()
+            .unwrap()
+            .node
+            .log
+            .iter()
+            .find(|e| e.index == idx_snc)
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            json::parse(std::str::from_utf8(&entry_snc.command).unwrap())?
+                .get(ANY_POLICY_ENVELOPE_KEY)
+                .and_then(JsonValue::as_str),
+            Some("some_not_caller")
+        );
+
+        // Apply `entry_none` on a follower store WITH a policy and a follower store WITHOUT a policy,
+        // each run twice: both stores produce the exact same result on run 1 and on run 2, and
+        // neither halts.
+        let mut none_results = Vec::new();
+        for (tag, with_pol) in [("f_none_with_pol", true), ("f_none_without_pol", false)] {
+            let (fdb, fgrp) = setup_writer_db(tag, with_pol)?;
+            fgrp.runtime.lock().unwrap().active_apply_level = 3;
+            let o1 = fgrp.apply_single_entry(&entry_none, false)?;
+            assert!(o1.apply_error.is_none(), "{tag} run 1 must succeed: {:?}", o1.apply_error);
+            let o2 = fgrp.apply_single_entry(&entry_none, false)?;
+            let o2_err = o2.apply_error.map(|e| format!("{e:?}"));
+            let branches = fdb.list_branches(None);
+            assert!(
+                branches.iter().any(|b| b.name == "b_none"),
+                "{tag}: b_none must exist"
+            );
+            none_results.push((o1.applied_count, o2.applied_count, o2_err));
+        }
+        assert_eq!(
+            none_results[0], none_results[1],
+            "entry_none must produce identical run-1 and run-2 outcomes on stores with and without a policy"
+        );
+
+        // Apply `entry_snc` (some_not_caller) on a follower store WITH a policy and WITHOUT a policy,
+        // each run twice: both record the exact same PermissionDenied refusal as entry outcome,
+        // create NO branch, and NEVER halt.
+        let mut snc_results = Vec::new();
+        for (tag, with_pol) in [("f_snc_with_pol", true), ("f_snc_without_pol", false)] {
+            let (fdb, fgrp) = setup_writer_db(tag, with_pol)?;
+            fgrp.runtime.lock().unwrap().active_apply_level = 3;
+            let mut errs = Vec::new();
+            for run in 1..=2 {
+                let out = fgrp.apply_single_entry(&entry_snc, false)?;
+                assert!(
+                    matches!(out.apply_error, Some(AppliedEntryError::PermissionDenied(_))),
+                    "{tag} run {run}: expected recorded PermissionDenied, got {:?}",
+                    out.apply_error
+                );
+                errs.push(format!("{:?}", out.apply_error));
+                let branches = fdb.list_branches(None);
+                assert!(
+                    !branches.iter().any(|b| b.name == "b_refused"),
+                    "{tag} run {run}: b_refused must NOT exist"
+                );
+            }
+            snc_results.push(errs);
+        }
+        assert_eq!(
+            snc_results[0], snc_results[1],
+            "entry_snc must produce identical run-1 and run-2 outcomes on stores with and without a policy"
+        );
+        drop((leader_no_pol_db, leader_no_pol, leader_with_pol_db, leader_with_pol));
+
+        // 4. A leader that loses leadership and wins it back (term advances) while a request waits
+        //    between `wait_catalog_changes_applied` and append: refused with retryable
+        //    `CATALOG_CHANGE_NOT_APPLIED_MSG` (`ProposeRefusalClass::Unavailable`), nothing appended.
+        let (_term_db, term_grp) = setup_writer_db("leader_term_flip", false)?;
+        term_grp.runtime.lock().unwrap().active_apply_level = 3;
+        let term_before = term_grp.runtime.lock().unwrap().node.current_term;
+        let log_len_before = term_grp.runtime.lock().unwrap().node.log.len();
+        {
+            let grp_clone = term_grp.clone();
+            BEFORE_APPEND_TEST_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    // Simulate stepping down and winning leadership back in a higher term while
+                    // this proposal waited between `wait_catalog_changes_applied` and append.
+                    {
+                        let mut rt = grp_clone.runtime.lock().unwrap();
+                        rt.node.step_down_quorum_lost();
+                    }
+                    grp_clone.trigger_election().unwrap();
+                    assert!(
+                        grp_clone.runtime.lock().unwrap().node.current_term > term_before,
+                        "re-election must advance the term"
+                    );
+                }));
+            });
+        }
+        let err = term_grp
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(0, "CREATE BRANCH b_term_flip".into(), Some("w".into())),
+                None,
+            )
+            .expect_err("term change between wait_catalog_changes_applied and append must refuse");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)) && msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG),
+            "expected retryable CATALOG_CHANGE_NOT_APPLIED_MSG refusal, got: {err}"
+        );
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&msg),
+            Some(ProposeRefusalClass::Unavailable),
+            "refusal must be classified as retryable Unavailable: {msg}"
+        );
+        // Only the new leader's no-op was appended, NOT `CREATE BRANCH b_term_flip`.
+        let entries_after: Vec<RaftLogEntry> = term_grp.runtime.lock().unwrap().node.log.clone();
+        assert!(
+            !entries_after[log_len_before..]
+                .iter()
+                .any(|e| String::from_utf8_lossy(&e.command).contains("b_term_flip")),
+            "refused command must NOT have been appended to the Raft log"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+
+    #[test]
+    fn any_policy_refusal_helper_and_non_owner_mv_refresh_and_legacy_dict_oidc_skip() -> Result<()> {
+        // 1. `is_entry_any_policy_refusal` matches both refusal forms case-insensitively with
+        //    trailing whitespace/newline and optional "Permission denied: " prefix, ONLY when
+        //    scope holds `SomeNotCaller`, and rejects mismatched role names or other errors.
+        assert!(!is_entry_any_policy_refusal(
+            "role 'w' lacks an authorized tenant RLS policy in a multi-tenant deployment"
+        ));
+        {
+            let _s = ScopedRaftApplyAnyPolicy::enter_with_caller(
+                Some(EntryAnyPolicy::Some),
+                Some("writer".into()),
+            );
+            assert!(!is_entry_any_policy_refusal(
+                "role 'Writer' lacks an authorized tenant RLS policy in a multi-tenant deployment"
+            ));
+            assert!(!is_entry_any_policy_refusal(
+                "creating unscoped materialized view 'mv' in a multi-tenant deployment requires admin privileges"
+            ));
+        }
+        {
+            let _s = ScopedRaftApplyAnyPolicy::enter_with_caller(
+                Some(EntryAnyPolicy::SomeNotCaller),
+                Some("writer".into()),
+            );
+            assert!(is_entry_any_policy_refusal(
+                "Permission denied: role 'Writer' lacks an authorized tenant RLS policy in a multi-tenant deployment\n"
+            ));
+            assert!(is_entry_any_policy_refusal(
+                "role 'WRITER' lacks an authorized tenant RLS policy in a multi-tenant deployment"
+            ));
+            assert!(is_entry_any_policy_refusal(
+                "Permission denied: creating unscoped materialized view 'MV_1' in a multi-tenant deployment requires admin privileges\n"
+            ));
+            // Mismatched caller role name or unrelated error must NOT match.
+            assert!(!is_entry_any_policy_refusal(
+                "role 'other' lacks an authorized tenant RLS policy in a multi-tenant deployment"
+            ));
+            assert!(!is_entry_any_policy_refusal(
+                "Permission denied: unknown role 'writer'"
+            ));
+        }
+
+        // 2. `refresh_materialized_view_as_role` clears the entry `any_policy` scope while running
+        //    the view query when caller != owner and restores it afterwards.
+        let dir = sr_temp_dir("any_policy_mv_refresh");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        db.query("CREATE ROLE w WRITE API_KEY 'k_w'")?;
+        db.query("GRANT ALL ON * TO w")?;
+        db.query("CREATE BRANCH b1")?;
+        db.query_as_role(
+            "CREATE MATERIALIZED VIEW mv_own AS SELECT trace_id FROM spans BRANCH b1",
+            Some("w"),
+        )?;
+        // Store has NO policy, yet entry scope holds `Some` (e.g. an admin caller entry where the
+        // leader had a policy): admin refreshing `w`'s MV must suspend `Some` so the store's own
+        // state (no policy) governs `w`'s query, and then restore `Some` afterwards!
+        {
+            let _s = ScopedRaftApplyAnyPolicy::enter_with_caller(Some(EntryAnyPolicy::Some), None);
+            db.refresh_materialized_view_as_role("mv_own", None)?;
+            assert_eq!(
+                current_raft_apply_any_policy(),
+                Some(EntryAnyPolicy::Some),
+                "any_policy scope must be restored after non-owner MV refresh"
+            );
+        }
+
+        // 3. `refresh_materialized_view_as_role` error path also restores the scope on drop.
+        db.query("CREATE ROLE other_pol WRITE API_KEY 'k_op'")?;
+        db.query("CREATE POLICY p_op ON spans FOR other_pol USING (tenant_id = 'acme')")?;
+        {
+            let _s = ScopedRaftApplyAnyPolicy::enter_with_caller(Some(EntryAnyPolicy::None), None);
+            let err = db
+                .refresh_materialized_view_as_role("mv_own", None)
+                .expect_err("non-owner refresh must consult store policy, not admin entry's `none`");
+            assert!(
+                err.to_string().contains("lacks an authorized tenant RLS policy"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                current_raft_apply_any_policy(),
+                Some(EntryAnyPolicy::None),
+                "any_policy scope must be restored even when non-owner MV refresh errors"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
 }

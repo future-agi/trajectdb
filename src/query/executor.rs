@@ -63903,11 +63903,18 @@ fn is_deterministic_dict_reload_permission_denied(msg: &str) -> bool {
 /// admin role. Policies attached to existing non-admin roles cannot belong to an ownerless legacy
 /// dictionary because non-admin creates always recorded `owner_role`.
 fn legacy_admin_dict_has_ambiguous_rls(db: &TrajectDb, target_tbl: &str) -> Result<bool> {
+    let skip_oidc_rls = crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY,
+        );
     let guard = db
         .inner
         .read()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
     for p in guard.all_policies_effective()? {
+        if skip_oidc_rls && p.policy_name.starts_with("oidc_rls_") {
+            continue;
+        }
         let applies_to_table = p.table_name.eq_ignore_ascii_case(target_tbl)
             || p.table_name == "*"
             || p.table_name.eq_ignore_ascii_case("spans");
@@ -157337,6 +157344,45 @@ mod tests {
             "empty allowed_map early return in run_prefilter_rank must still record query_dim and matched=0"
         );
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_admin_dict_has_ambiguous_rls_skips_oidc_rls_at_level_3_in_raft_apply() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_legacy_dict_oidc_rls_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        // Store an orphan `oidc_rls_*` policy whose role is missing (just like an OIDC policy on
+        // a replica before or after role drop). Outside apply and at levels 1/2, `legacy_admin_dict_has_ambiguous_rls`
+        // treats it as ambiguous; inside a level-3 Raft apply entry it skips `oidc_rls_*`.
+        db.query("CREATE POLICY oidc_rls_deadbeef ON spans FOR oidc_writer_deadbeef USING (tenant_id = 'acme')")
+            .unwrap();
+        assert!(
+            legacy_admin_dict_has_ambiguous_rls(&db, "my_tbl").unwrap(),
+            "outside Raft apply, orphan oidc_rls_* remains ambiguous"
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            for lvl in [1u32, 2u32] {
+                let _s = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+                assert!(
+                    legacy_admin_dict_has_ambiguous_rls(&db, "my_tbl").unwrap(),
+                    "at apply level {lvl}, orphan oidc_rls_* must remain ambiguous (v1.13.2)"
+                );
+            }
+            {
+                let _s = crate::cluster::apply_level::ApplyLevelScope::enter(
+                    crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY,
+                );
+                assert!(
+                    !legacy_admin_dict_has_ambiguous_rls(&db, "my_tbl").unwrap(),
+                    "at apply level 3, oidc_rls_* must be skipped in legacy_admin_dict_has_ambiguous_rls"
+                );
+            }
+        });
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

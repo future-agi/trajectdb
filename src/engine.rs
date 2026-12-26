@@ -2235,9 +2235,19 @@ impl DbInner {
         Ok(!self.policies_for_role_effective(role_name)?.is_empty())
     }
 
-    /// O(1) check whether any effective RLS policy exists in the store.
-    pub(crate) fn has_any_policy_effective(&self) -> Result<bool> {
+    /// O(1) check whether any effective RLS policy exists in the store directly (ignoring any
+    /// replicated-apply thread-local override).
+    pub(crate) fn has_any_policy_effective_raw(&self) -> Result<bool> {
         Ok(!self.ephemeral_policies.is_empty() || self.eval_lsm.has_any_policy()?)
+    }
+
+    /// O(1) check whether any effective RLS policy exists in the store, honoring the
+    /// leader-stamped entry scope when active during Multi-Raft apply.
+    pub(crate) fn has_any_policy_effective(&self) -> Result<bool> {
+        if let Some(state) = crate::cluster::multi_raft::current_raft_apply_any_policy() {
+            return Ok(state.has_any_policy());
+        }
+        self.has_any_policy_effective_raw()
     }
     /// Atomically snapshot all live memtable spans (both in-flight immutable flushing memtable
     /// and active striped memtable) for 100% read-your-own-writes consistency with zero gaps.
@@ -23733,6 +23743,11 @@ impl TrajectDb {
         }
         // ALWAYS execute the view query under `existing.owner_role` (DEFINER semantics) so an
         // admin refreshing a tenant's view NEVER populates it with other tenants' rows!
+        // When the caller is not the view owner, the entry-level `any_policy` stamp describes the
+        // caller, not the owner; suspend it across the owner query and restore it on exit.
+        let run_as_non_owner = existing.owner_role != caller_low;
+        let _clear_any_policy = run_as_non_owner
+            .then(|| crate::cluster::multi_raft::ScopedRaftApplyAnyPolicy::enter(None));
         let res = if is_ch {
             let (clean_sql, _) =
                 crate::query::executor::strip_view_dialect_prefix(&existing.query_sql);
@@ -23740,6 +23755,7 @@ impl TrajectDb {
         } else {
             self.query_as_role(&existing.query_sql, existing.owner_role.as_deref())?
         };
+        drop(_clear_any_policy);
         let mv = MaterializedView {
             name: existing.name,
             query_sql: existing.query_sql,
