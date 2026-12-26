@@ -16558,7 +16558,16 @@ fn execute_statement_inner_body(
                     validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
                     let jv = eval_expr(dexpr, &empty_row, &empty_ctx);
                     if legacy_l1_apply {
-                        let _ = empty_ctx.take_eval_error();
+                        if let Some(err) = empty_ctx.take_eval_error()
+                            && crate::cluster::apply_level::forwarded_apply_level().is_none()
+                            && matches!(
+                                &err,
+                                DbError::InvalidArgument(msg)
+                                    if msg.contains("non-UTC timezone argument")
+                            )
+                        {
+                            return Err(err);
+                        }
                         if crate::cluster::apply_level::apply_semantics_at_least(
                             crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
                         ) && let Some(msg) = empty_ctx.permission_error.get()
@@ -59085,6 +59094,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     && !stored_ttl_allow_non_utc_tz_active()
                     && !zone_cannot_matter(a)
                     && !runtime_val_zone_cannot_matter(&v)
+                    && !expr_effective_temporal_type(a, row, ctx).is_some_and(is_datetime_col_type)
                     && !check_temporal_fn_tz_arg_runtime(
                         name,
                         &fn_upper,
@@ -66832,8 +66842,9 @@ fn parse_week_mode_and_tz_args(fn_name: &str, args: &[Expr]) -> Result<bool> {
 
 thread_local! {
     /// Dedicated thread-local flag set only while parsing or evaluating an already-persisted
-    /// custom-table TTL delete rule so rules stored by earlier releases with non-UTC timezone
-    /// arguments remain readable without affecting week functions or apply-level flags.
+    /// custom-table TTL delete rule, or while checking/evaluating an already-existing
+    /// `IF NOT EXISTS` column `DEFAULT` or ClickHouse-dialect `TTL`, without affecting week
+    /// functions or apply-level flags.
     static STORED_TTL_ALLOW_NON_UTC_TZ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -66858,8 +66869,10 @@ pub(crate) fn with_stored_ttl_allow_non_utc_tz<R>(f: impl FnOnce() -> R) -> R {
 /// Enforce strict timezone validation for newly defined `TTL ... DELETE WHERE` rules: when
 /// non-UTC timezone refusal is active (direct DDL or apply level 3+), a temporal function's
 /// timezone argument must be omitted, `NULL`, or a UTC timezone name written as text (including
-/// casts to text types). Computed, column-dependent, or non-UTC timezone arguments are refused so
-/// new delete rules cannot silently delete the wrong rows.
+/// casts to text types), unless the first argument makes the zone meaningless
+/// (`zone_cannot_matter`, in which case even a calculated zone is accepted). Computed,
+/// column-dependent, or non-UTC timezone arguments are otherwise refused so new delete rules
+/// cannot silently delete the wrong rows.
 pub(crate) fn validate_new_ttl_where_expr_tz(expr: &Expr) -> Result<()> {
     validate_temporal_fn_tz_args_in_expr(expr, true)
 }
@@ -67094,62 +67107,95 @@ fn expr_is_syntactic_number(expr: &Expr) -> bool {
     }
 }
 
+const MIN_NS_EPOCH_FOR_INTERVAL_ARITH: i64 = 10_000_000_000_000_000;
+
+fn expr_is_written_number_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_)) => true,
+        Expr::UnaryNeg(inner) => matches!(
+            inner.as_ref(),
+            Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_))
+        ),
+        _ => false,
+    }
+}
+
+fn expr_is_ns_epoch_written_number(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Int(n)) => *n >= MIN_NS_EPOCH_FOR_INTERVAL_ARITH,
+        Expr::Literal(Literal::UInt(u)) => *u >= MIN_NS_EPOCH_FOR_INTERVAL_ARITH as u64,
+        Expr::Literal(Literal::Float(f)) => {
+            f.is_finite() && *f >= MIN_NS_EPOCH_FOR_INTERVAL_ARITH as f64
+        }
+        _ => false,
+    }
+}
+
 fn expr_is_written_interval(expr: &Expr) -> bool {
     match expr {
         Expr::Function { name, args }
             if name.eq_ignore_ascii_case("INTERVAL") && args.len() >= 2 =>
         {
-            let count_ok = match &args[0] {
-                Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_)) => true,
-                Expr::UnaryNeg(inner) => matches!(
-                    inner.as_ref(),
-                    Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_))
-                ),
-                _ => false,
-            };
-            count_ok && matches!(args.get(1), Some(Expr::Literal(Literal::Str(_))))
+            expr_is_written_number_literal(&args[0])
+                && matches!(args.get(1), Some(Expr::Literal(Literal::Str(_))))
+        }
+        Expr::Function { name, args } if args.len() == 1 => {
+            let up = name.to_ascii_uppercase();
+            matches!(
+                up.as_str(),
+                "TOINTERVALSECOND" | "TOINTERVALMINUTE" | "TOINTERVALHOUR" | "TOINTERVALDAY"
+            ) && expr_is_written_number_literal(&args[0])
         }
         _ => false,
     }
 }
 
-fn expr_is_now_or_number(expr: &Expr) -> bool {
-    if expr_is_syntactic_number(expr) {
-        return true;
-    }
-    matches!(
-        expr,
-        Expr::Function { name, .. }
-            if matches!(name.to_ascii_uppercase().as_str(), "NOW" | "NOW64")
-    )
-}
-
-fn expr_is_now_number_or_offset(expr: &Expr) -> bool {
-    if expr_is_now_or_number(expr) {
+fn expr_is_now_or_ns_epoch_offset(expr: &Expr) -> bool {
+    if expr_is_ns_epoch_written_number(expr) {
         return true;
     }
     match expr {
+        Expr::Function { name, .. }
+            if matches!(name.to_ascii_uppercase().as_str(), "NOW" | "NOW64") =>
+        {
+            true
+        }
         Expr::Binary {
             left,
             op: BinOp::Add | BinOp::Sub,
             right,
         } => {
-            (expr_is_now_number_or_offset(left)
+            (expr_is_now_or_ns_epoch_offset(left)
                 && (expr_is_syntactic_number(right) || expr_is_written_interval(right)))
                 || ((expr_is_syntactic_number(left) || expr_is_written_interval(left))
-                    && expr_is_now_number_or_offset(right))
+                    && expr_is_now_or_ns_epoch_offset(right))
         }
         _ => false,
+    }
+}
+
+fn is_datetime_col_type(ct: &CustomColType) -> bool {
+    let mut cur = ct;
+    loop {
+        match cur {
+            CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+                cur = inner;
+            }
+            CustomColType::DateTime(_)
+            | CustomColType::DateTime64(_)
+            | CustomColType::DateTime64Tz(_, _) => return true,
+            _ => return false,
+        }
     }
 }
 
 /// Syntactic-only check (no evaluation) for `toDateTime`, `toDateTime64`, and the
 /// `parseDateTime*BestEffort*` family: returns `true` when the first argument's instant is
 /// independent of any timezone argument (NULL, `now()`, `now64(...)`, numeric expressions,
-/// `now`/`now64`/number `+/-` number or written `INTERVAL`, epoch-digit strings, or timestamp
-/// strings with an explicit offset).
+/// `now`/`now64`/nanosecond-epoch-number `+/-` number or written `INTERVAL`/`toInterval*`,
+/// epoch-digit strings, or timestamp strings with an explicit offset).
 fn zone_cannot_matter(expr: &Expr) -> bool {
-    if expr_is_now_number_or_offset(expr) {
+    if expr_is_syntactic_number(expr) || expr_is_now_or_ns_epoch_offset(expr) {
         return true;
     }
     match expr {
@@ -78077,7 +78123,11 @@ fn try_eval_scores_fast_agg(
                     return Ok(None);
                 }
             }
-            Expr::Function { name, args } if name == "DATE_TRUNC" && args.len() == 2 => {
+            Expr::Function { name, args }
+                if name == "DATE_TRUNC"
+                    && (args.len() == 2
+                        || (args.len() > 2
+                            && crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active())) => {
                 if let (Expr::Literal(Literal::Str(unit)), Expr::Column(c)) = (&args[0], &args[1])
                     && unit.eq_ignore_ascii_case("hour")
                     && matches!(strip_alias(c).as_str(), "created_at" | "created_ns")

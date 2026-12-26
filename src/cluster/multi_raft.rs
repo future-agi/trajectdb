@@ -90700,21 +90700,62 @@ mod routed_replication_tests {
                 "CREATE TABLE with calculated non-UTC toDateTime DEFAULT must fail"
             );
             // Single-server migration (`query_in_session_replicated_apply` with no forwarded apply
-            // level): calculated non-UTC DEFAULT must be refused and no table created (not DEFAULT NULL).
-            assert!(
-                db.query_in_session_replicated_apply(
+            // level): calculated non-UTC DEFAULT must be refused with "non-UTC timezone argument"
+            // across custom CREATE TABLE, built-in spans CREATE TABLE IF NOT EXISTS, and CREATE DICTIONARY.
+            let mig_tbl_err = db
+                .query_in_session_replicated_apply(
                     "CREATE TABLE mig_bad_def (id Int64, d Nullable(DateTime) DEFAULT toDateTime('2026-01-01 00:00:00', concat('America/', 'New_York'))) ENGINE = MergeTree ORDER BY id",
                     None,
                     "mig-tz-def",
                 )
-                .is_err(),
-                "single-server migration CREATE TABLE with calculated non-UTC DEFAULT must fail"
+                .unwrap_err();
+            assert!(
+                mig_tbl_err.to_string().contains("non-UTC timezone argument"),
+                "expected non-UTC timezone error on migration CREATE TABLE, got: {mig_tbl_err}"
             );
             assert!(
                 !db.custom_tables()
                     .table_exists_in_database_exact("mig_bad_def", "default")
                     .unwrap(),
                 "refused migration CREATE TABLE must not create mig_bad_def"
+            );
+            let mig_spans_err = db
+                .query_in_session_replicated_apply(
+                    "CREATE TABLE IF NOT EXISTS spans (c Nullable(DateTime) DEFAULT toDateTime('2026-01-01 00:00:00', concat('America/', 'New_York')))",
+                    None,
+                    "mig-tz-spans-def",
+                )
+                .unwrap_err();
+            assert!(
+                mig_spans_err.to_string().contains("non-UTC timezone argument"),
+                "expected non-UTC timezone error on migration spans CREATE TABLE, got: {mig_spans_err}"
+            );
+            assert!(
+                !db.builtin_table_extensions("spans")
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case("c")),
+                "refused migration spans column c must not be added"
+            );
+            db.query("CREATE TABLE dict_src (k Int64, v DateTime) ENGINE = MergeTree ORDER BY k")
+                .unwrap();
+            let mig_dict_err = db
+                .query_in_session_replicated_apply(
+                    "CREATE DICTIONARY mig_bad_dict (k Int64, v DateTime DEFAULT toDateTime('2026-01-01 00:00:00', concat('America/', 'New_York'))) PRIMARY KEY k SOURCE(TRAJECTDB(TABLE 'dict_src')) LAYOUT(HASHED()) LIFETIME(0)",
+                    None,
+                    "mig-tz-dict-def",
+                )
+                .unwrap_err();
+            assert!(
+                mig_dict_err.to_string().contains("non-UTC timezone argument"),
+                "expected non-UTC timezone error on migration CREATE DICTIONARY, got: {mig_dict_err}"
+            );
+            assert!(
+                db.dictionaries()
+                    .list_dictionaries()
+                    .unwrap()
+                    .iter()
+                    .all(|d| !d.name.eq_ignore_ascii_case("mig_bad_dict")),
+                "refused migration CREATE DICTIONARY must not create mig_bad_dict"
             );
 
             // Direct CREATE TABLE with numeric toDateTime DEFAULT succeeds and stores non-NULL timestamp.
@@ -90874,7 +90915,7 @@ mod routed_replication_tests {
             );
 
             // Syntactic `zone_cannot_matter` matrix as SELECT and as INSERT into a table,
-            // checking stored values (not just row counts) including Point 3 forms.
+            // checking stored values (not just row counts) including interval and compact/short-offset forms.
             db.query(
                 "CREATE TABLE zcm_ins (id Int64, ts Nullable(DateTime64(3))) ENGINE = MergeTree ORDER BY id",
             )
@@ -90889,7 +90930,9 @@ mod routed_replication_tests {
                 ("NULL", None),
                 ("now64(3)", Some(-1)),
                 ("now64(3) - INTERVAL 5 MINUTE", Some(-1)),
+                ("now64(3) - toIntervalMinute(5)", Some(-1)),
                 ("1767225600000000000 - INTERVAL 5 MINUTE", Some(1_767_225_300_000_000_000)),
+                ("1767225600000000000 - toIntervalMinute(5)", Some(1_767_225_300_000_000_000)),
                 ("'2026-12-18T12:34:56.789Z'", Some(1_797_597_296_789_000_000)),
                 ("'2026-12-18 12:34:56+0530'", Some(1_797_577_496_000_000_000)),
                 ("'2026-12-18 12:34:56+05'", Some(1_797_579_296_000_000_000)),
@@ -90938,18 +90981,27 @@ mod routed_replication_tests {
                     .rows,
                 vec![vec![JsonValue::Int(1_797_597_296_000_000_000)]]
             );
-            for bad_arg0 in ["toDate('2026-01-01')", "'2026-12-18 12:34:56'"] {
+            for bad_arg0 in [
+                "toDate('2026-01-01')",
+                "'2026-12-18 12:34:56'",
+                "1767225600 - INTERVAL 5 MINUTE",
+                "1767225600 - toIntervalMinute(5)",
+            ] {
+                let sel_err = db
+                    .query(&format!("SELECT toDateTime({bad_arg0}, 'America/New_York')"))
+                    .unwrap_err();
                 assert!(
-                    db.query(&format!("SELECT toDateTime({bad_arg0}, 'America/New_York')"))
-                        .is_err(),
-                    "SELECT toDateTime({bad_arg0}, NY) must be refused"
+                    sel_err.to_string().contains("non-UTC timezone argument"),
+                    "SELECT toDateTime({bad_arg0}, NY) must refuse with non-UTC error, got: {sel_err}"
                 );
-                assert!(
-                    db.query(&format!(
+                let ins_err = db
+                    .query(&format!(
                         "INSERT INTO zcm_ins VALUES (99, toDateTime64({bad_arg0}, 3, 'America/New_York'))"
                     ))
-                    .is_err(),
-                    "INSERT toDateTime64({bad_arg0}, 3, NY) must be refused"
+                    .unwrap_err();
+                assert!(
+                    ins_err.to_string().contains("non-UTC timezone argument"),
+                    "INSERT toDateTime64({bad_arg0}, 3, NY) must refuse with non-UTC error, got: {ins_err}"
                 );
             }
 
@@ -91009,10 +91061,32 @@ mod routed_replication_tests {
                 vec![vec![JsonValue::Int(1_797_597_296_000_000_000)]],
                 "per-row toDateTime(txt, tz) must answer for explicit-offset timestamp text"
             );
+            let naive_err = db
+                .query("SELECT toDateTime(txt, tz) FROM tz_row_vals WHERE id = 2")
+                .unwrap_err();
             assert!(
-                db.query("SELECT toDateTime(txt, tz) FROM tz_row_vals WHERE id = 2")
-                    .is_err(),
-                "per-row toDateTime(txt, tz) must refuse naive timestamp text with non-UTC zone column"
+                naive_err.to_string().contains("non-UTC timezone argument"),
+                "per-row toDateTime(txt, tz) must refuse naive timestamp text with non-UTC error, got: {naive_err}"
+            );
+            // DateTime column with 1 row written as a number and 1 row written as text:
+            // toDateTime(ts, tz) with a calculated/column zone must answer BOTH rows identically.
+            db.query(
+                "CREATE TABLE dt_num_txt (id Int64, ts DateTime, tz String) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query(
+                "INSERT INTO dt_num_txt VALUES                  (1, 1767225600000000000, 'America/New_York'),                  (2, '2026-01-01 00:00:00', 'America/New_York')",
+            )
+            .unwrap();
+            assert_eq!(
+                db.query("SELECT id, toDateTime(ts, tz) FROM dt_num_txt ORDER BY id")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::Int(1_767_225_600_000_000_000)],
+                    vec![JsonValue::Int(2), JsonValue::Int(1_767_225_600_000_000_000)],
+                ],
+                "toDateTime(ts, tz) on DateTime column must answer both numeric-stored and text-stored rows"
             );
 
             // LIMIT BY and ARRAY JOIN with a written zone in a level-3 entry,
@@ -91123,8 +91197,12 @@ mod routed_replication_tests {
             if expect_ok {
                 let _ = res.unwrap_or_else(|e| panic!("{label}: HTTP spans insert at level {max_level} must succeed: {e}"));
                 leader.apply_committed().unwrap();
-                let cnt = db.query("SELECT count(*) FROM spans").unwrap().rows;
-                assert_eq!(cnt, vec![vec![JsonValue::Int(1)]], "{label}: expected 1 span");
+                let start_rows = db.query("SELECT start_ns FROM spans").unwrap().rows;
+                assert_eq!(
+                    start_rows,
+                    vec![vec![JsonValue::Int(1_797_597_296_789_000_000)]],
+                    "{label}: expected exact start_ns 1797597296789000000"
+                );
             } else {
                 assert!(
                     res.is_err(),
@@ -91132,6 +91210,102 @@ mod routed_replication_tests {
                 );
             }
             drop(leader);
+        }
+
+        // 5. Scores fast-agg DATE_TRUNC('hour', created_at, 'UTC') parity at levels 1 and 2:
+        //    three scores with values 1, 2, 4 in one hour must produce the exact same var_pop
+        //    f64 bit pattern as `toStartOfHour(created_at)` at levels 1 and 2, while a direct
+        //    query with a calculated non-UTC zone is refused.
+        {
+            let score_ts_ns: u64 = 1_767_225_600_000_000_000;
+            for apply_level in [1u32, 2u32] {
+                let label = format!("scores_dt_varpop_l{apply_level}");
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join(&label))).unwrap());
+                for (idx, val) in [1.0f64, 2.0f64, 4.0f64].into_iter().enumerate() {
+                    let ts = score_ts_ns + (idx as u64) * 1_000;
+                    let sc = crate::EvalScore {
+                        score_id: format!("sc_{idx}"),
+                        trace_id: TraceId([9; 16]),
+                        span_id: None,
+                        name: "metric".into(),
+                        value_num: Some(val),
+                        value_bool: None,
+                        value_cat: None,
+                        source: crate::model::eval::ScoreSource::Heuristic,
+                        evaluator_version: "v1".into(),
+                        rationale: String::new(),
+                        experiment_id: String::new(),
+                        dataset_item_id: String::new(),
+                        created_ns: ts,
+                        version_ns: ts,
+                    };
+                    db.put_score(sc).unwrap();
+                }
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19989".to_string())]),
+                    dir.join(format!("{label}_raft")),
+                    db.clone(),
+                );
+                cfg.apply_level_max_override = Some(apply_level);
+                let group = ShardRaftGroup::open(cfg).unwrap();
+                let e1 = RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "CREATE MATERIALIZED VIEW v_dt AS SELECT date_trunc('hour', created_at, 'UTC') AS h, var_pop(value_num) AS x FROM scores GROUP BY h".into(),
+                        None,
+                    )
+                    .to_log_bytes(apply_level),
+                };
+                let e2 = RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "CREATE MATERIALIZED VIEW v_sh AS SELECT toStartOfHour(created_at) AS h, var_pop(value_num) AS x FROM scores GROUP BY h".into(),
+                        None,
+                    )
+                    .to_log_bytes(apply_level),
+                };
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![e1, e2],
+                    leader_commit: 2,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply);
+                group.apply_committed().unwrap();
+                assert!(!db.is_multi_raft_apply_halted());
+                let dt_rows = db.query("SELECT h, x FROM v_dt").unwrap().rows;
+                let sh_rows = db.query("SELECT h, x FROM v_sh").unwrap().rows;
+                assert_eq!(dt_rows.len(), 1);
+                assert_eq!(sh_rows.len(), 1);
+                assert_eq!(dt_rows[0][0], sh_rows[0][0]);
+                let dt_x = dt_rows[0][1].as_f64().expect("v_dt var_pop f64");
+                let sh_x = sh_rows[0][1].as_f64().expect("v_sh var_pop f64");
+                assert_eq!(
+                    dt_x.to_bits(),
+                    sh_x.to_bits(),
+                    "{label}: date_trunc(..., 'UTC') and toStartOfHour() must produce identical f64 bits ({dt_x} vs {sh_x})"
+                );
+                let direct_err = db
+                    .query(
+                        "SELECT date_trunc('hour', created_at, concat('America/', 'New_York')) AS h, var_pop(value_num) AS x FROM scores GROUP BY h",
+                    )
+                    .unwrap_err();
+                assert!(
+                    direct_err.to_string().contains("non-UTC timezone argument"),
+                    "{label}: direct scores date_trunc with calculated non-UTC zone must fail: {direct_err}"
+                );
+                drop(group);
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);
