@@ -40507,13 +40507,16 @@ impl CustomTableStore {
             let next_seg_id = seg_id.saturating_add(1);
             let next_seq = state.next_seq.max(max_seq.saturating_add(1));
             let seg_path = ctseg_path_in(&table_dir, seg_id);
-            let meta = write_ctseg_file(
+            let retired_keys = self.retired_named_keys_snapshot();
+            let meta = write_ctseg_file_with_profile_and_retired_keys(
                 &seg_path,
                 seg_id,
                 &state.schema,
                 &rows,
                 next_seq,
                 kr.as_ref(),
+                CompressionProfile::Balanced,
+                &retired_keys,
             )?;
             let clean_snap =
                 !state.schema.engine.has_final_merge_semantics() && state.schema.order_by.is_empty();

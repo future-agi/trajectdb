@@ -751,6 +751,95 @@ impl TrajectDb {
         }
         Ok((reapplied, reserved))
     }
+
+    /// Copy every completed (`!pending`) named-key retirement record (metadata only, no key
+    /// material) for inclusion in a Multi-Raft stream snapshot.
+    pub(crate) fn finished_shredded_key_records(&self) -> Result<Vec<ShreddedKeyRecord>> {
+        let map = self
+            .shredded_keys
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(map
+            .values()
+            .filter(|rec| !rec.pending)
+            .cloned()
+            .collect())
+    }
+
+    /// Reconcile completed named-key retirements carried by a Multi-Raft snapshot after the
+    /// snapshot's custom-table reset chunk has replaced local table schemas.
+    ///
+    /// Returns immediately without touching the audit log when no work remains or when this node
+    /// has no master key. Names that still hold key material or have a pending retirement here
+    /// run through [`Self::shred_named_encryption_key`]; remaining absent names are recorded via
+    /// [`Self::reapply_shredded_key_records`].
+    pub(crate) fn apply_snapshot_shredded_keys(
+        &self,
+        records: &[ShreddedKeyRecord],
+    ) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let ring = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            match db.config.resolved_key_ring().filter(KeyRing::has_master_key) {
+                Some(kr) => kr,
+                None => return Ok(()),
+            }
+        };
+
+        let mut to_shred: Vec<String> = Vec::new();
+        let mut to_reapply: BTreeMap<String, ShreddedKeyRecord> = BTreeMap::new();
+        let mut seen: HashSet<String> = HashSet::with_capacity(records.len());
+        for rec in records {
+            if rec.pending {
+                continue;
+            }
+            let name = crate::crypto::aead::validate_named_key_name(&rec.key_name)?;
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let has_key = ring.has_named_key(&name)?;
+            let (finished_here, pending_here) = {
+                let map = self
+                    .shredded_keys
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                match map.get(&name) {
+                    Some(local) if !local.pending => (true, false),
+                    Some(_) => (false, true),
+                    None => (false, false),
+                }
+            };
+            if finished_here && !has_key {
+                self.custom_tables.mark_retired_named_key(&name);
+                continue;
+            }
+            if has_key || pending_here {
+                to_shred.push(name);
+            } else {
+                let mut clean = rec.clone();
+                clean.key_name = name.clone();
+                clean.raft_apply = None;
+                to_reapply.insert(name, clean);
+            }
+        }
+
+        if to_shred.is_empty() && to_reapply.is_empty() {
+            return Ok(());
+        }
+
+        for name in &to_shred {
+            let _ = self.shred_named_encryption_key(name)?;
+        }
+        if !to_reapply.is_empty() {
+            let _ = self.reapply_shredded_key_records(to_reapply)?;
+        }
+        Ok(())
+    }
 }
 
 /// Outcome of [`TrajectDb::restore_from_backup_with_erasure_ledger`].
@@ -1116,4 +1205,139 @@ mod tests {
             assert_eq!(parsed.raft_apply, None);
         }
     }
+
+    #[test]
+    fn apply_snapshot_shredded_keys_handles_finished_pending_active_absent_and_no_master() {
+        let fault_path = |db: &TrajectDb| {
+            crate::security::enterprise::audit_anchor_paths(&db.audit_logger().path())
+                .1
+                .with_extension("json.tmp")
+        };
+        let master = crate::crypto::aead::derive_key_from_secret("snap-shred-helper-unit-master");
+        let root = std::env::temp_dir().join(SpanId::new_random().to_hex());
+
+        // Create two real finished retirement records on a source catalog (no key material).
+        let (rec_a, rec_b) = {
+            let mut cfg = DbConfig::new(root.join("src"));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE ENCRYPTION KEY k_active").unwrap();
+            db.query("CREATE ENCRYPTION KEY k_absent").unwrap();
+            db.query("SHRED ENCRYPTION KEY k_active").unwrap();
+            db.query("SHRED ENCRYPTION KEY k_absent").unwrap();
+            let finished = db.finished_shredded_key_records().unwrap();
+            assert_eq!(finished.len(), 2);
+            let a = finished
+                .iter()
+                .find(|r| r.key_name == "k_active")
+                .unwrap()
+                .clone();
+            let b = finished
+                .iter()
+                .find(|r| r.key_name == "k_absent")
+                .unwrap()
+                .clone();
+            (a, b)
+        };
+
+        // 1. Database without a master key returns Ok(()) immediately without writing audit entries.
+        {
+            let db = TrajectDb::open(DbConfig::new(root.join("no_master"))).unwrap();
+            let before = db.audit_logger().verify_chain().unwrap().total_entries;
+            let fault = fault_path(&db);
+            fs::create_dir_all(&fault).unwrap();
+            db.apply_snapshot_shredded_keys(&[rec_a.clone(), rec_b.clone()])
+                .unwrap();
+            fs::remove_dir(&fault).unwrap();
+            assert_eq!(
+                db.audit_logger().verify_chain().unwrap().total_entries,
+                before
+            );
+        }
+
+        // 2. Finished name whose key is gone skips without touching an unwritable audit file.
+        {
+            let mut cfg = DbConfig::new(root.join("finished_skip"));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE ENCRYPTION KEY k_active").unwrap();
+            db.query("SHRED ENCRYPTION KEY k_active").unwrap();
+            let receipt_before = db.prove_erasure("k_active").unwrap();
+            let audit_path = db.audit_logger().path();
+            let audit_bytes_before = fs::read(&audit_path).unwrap();
+            let audit_before = db.audit_logger().verify_chain().unwrap().total_entries;
+            let orig_perms = fs::metadata(&audit_path).unwrap().permissions();
+            let mut ro_perms = orig_perms.clone();
+            ro_perms.set_readonly(true);
+            fs::set_permissions(&audit_path, ro_perms).unwrap();
+            let fault = fault_path(&db);
+            fs::create_dir_all(&fault).unwrap();
+            db.apply_snapshot_shredded_keys(std::slice::from_ref(&rec_a)).unwrap();
+            assert_eq!(fs::read(&audit_path).unwrap(), audit_bytes_before);
+            assert_eq!(
+                db.audit_logger().verify_chain().unwrap().total_entries,
+                audit_before
+            );
+            assert_eq!(
+                db.prove_erasure("k_active").unwrap().audit_chain_tip,
+                receipt_before.audit_chain_tip
+            );
+            // Confirm an unfinished key genuinely fails while the audit file is unwritable.
+            assert!(
+                db.apply_snapshot_shredded_keys(std::slice::from_ref(&rec_b)).is_err(),
+                "unfinished key must fail when audit file is unwritable"
+            );
+            fs::remove_dir(&fault).unwrap();
+            fs::set_permissions(&audit_path, orig_perms).unwrap();
+        }
+
+        // 3. Pending local retirement routes through shred_named_encryption_key and finishes cleanly.
+        {
+            let mut cfg = DbConfig::new(root.join("pending_resume"));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE ENCRYPTION KEY k_active").unwrap();
+            {
+                let guard = db.kms_vault_lock.lock().unwrap();
+                let (ring, _) = db.ensure_named_key_ring().unwrap();
+                let pending = db
+                    .reserve_and_remove(&guard, &ring, "k_active")
+                    .unwrap()
+                    .unwrap();
+                assert!(pending.pending);
+            }
+            assert!(!db.is_named_key_retired("k_active"));
+            db.apply_snapshot_shredded_keys(std::slice::from_ref(&rec_a)).unwrap();
+            assert!(db.is_named_key_retired("k_active"));
+            assert!(db.prove_erasure("k_active").is_ok());
+        }
+
+        // 4. Mixed batch: active key goes to shred_named_encryption_key, absent key to reapply.
+        {
+            let mut cfg = DbConfig::new(root.join("mixed_batch"));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE ENCRYPTION KEY k_active").unwrap();
+            let local_fp = db
+                .active_key_ring()
+                .unwrap()
+                .named_key_public_fingerprint("k_active")
+                .unwrap();
+            db.apply_snapshot_shredded_keys(&[rec_a.clone(), rec_b.clone()])
+                .unwrap();
+            assert!(db.list_named_encryption_keys().unwrap().is_empty());
+            assert!(db.is_named_key_retired("k_active"));
+            assert!(db.is_named_key_retired("k_absent"));
+            let proof_a = db.prove_erasure("k_active").unwrap();
+            assert_eq!(proof_a.destroyed_key_fingerprint_blake3, local_fp);
+            let proof_b = db.prove_erasure("k_absent").unwrap();
+            assert_eq!(
+                proof_b.destroyed_key_fingerprint_blake3,
+                rec_b.destroyed_key_fingerprint_blake3
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }
