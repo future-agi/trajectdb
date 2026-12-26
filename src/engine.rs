@@ -43660,12 +43660,17 @@ fn stage_pitr_edge_chunk_owners(src: &Path, stage: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Return `true` when `dst` is already occupied as a PITR target (a symbolic link, a non-directory,
+/// or a non-empty directory), and `false` when `dst` is absent or an empty directory.
+pub(crate) fn pitr_target_in_use(dst: &Path) -> Result<bool> {
+    Ok(dst.is_symlink()
+        || (dst.try_exists()?
+            && (!dst.is_dir() || fs::read_dir(dst)?.next().is_some())))
+}
+
 fn validate_empty_pitr_target(dst_valid: &Path) -> Result<()> {
     // Do not even open a lock file for writing in an existing target.
-    if dst_valid.is_symlink()
-        || (dst_valid.try_exists()?
-            && (!dst_valid.is_dir() || fs::read_dir(dst_valid)?.next().is_some()))
-    {
+    if pitr_target_in_use(dst_valid)? {
         return Err(DbError::InvalidArgument(format!(
             "PITR target '{}' must be a new or empty directory",
             dst_valid.display()

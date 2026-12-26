@@ -863,6 +863,8 @@ impl PendingManifest {
     fn reserve(dst: &Path) -> Result<Self> {
         let path = dst.join("BACKUP_MANIFEST.json.tmp");
         let file = OpenOptions::new().create_new(true).write(true).open(&path)?;
+        #[cfg(unix)]
+        let _ = try_flock_exclusive(&file);
         let pending = Self { file, path, published: false };
         // Another backup may have committed after our first emptiness check.
         for entry in fs::read_dir(dst)? {
@@ -893,6 +895,164 @@ impl Drop for PendingManifest {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+#[cfg(unix)]
+fn is_flock_unsupported(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    const UNSUPPORTED_ERRNOS: &[i32] = &[
+        37, // ENOLCK
+        38, // ENOSYS
+        95, // EOPNOTSUPP / ENOTSUP
+    ];
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    const UNSUPPORTED_ERRNOS: &[i32] = &[
+        45,  // ENOTSUP
+        77,  // ENOLCK
+        78,  // ENOSYS
+        102, // EOPNOTSUPP
+    ];
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    const UNSUPPORTED_ERRNOS: &[i32] = &[];
+
+    err.raw_os_error()
+        .is_some_and(|code| UNSUPPORTED_ERRNOS.contains(&code))
+}
+
+/// Inspect a `BACKUP TO` target directory for migration checkpointing:
+/// - `Some(false)` when `dst` does not exist or is an empty directory.
+/// - `Some(true)` when `dst` is a directory containing `BACKUP_MANIFEST.json`.
+/// - `None` for anything else (non-directory, dangling symlink, non-empty directory without a
+///   published manifest) or any I/O error.
+pub(crate) fn backup_target_complete(dst: &Path) -> Option<bool> {
+    match fs::metadata(dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(dst) {
+                Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Some(false),
+                _ => None,
+            }
+        }
+        Err(_) => None,
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return None;
+            }
+            match fs::symlink_metadata(dst.join("BACKUP_MANIFEST.json")) {
+                Ok(m) if m.file_type().is_file() => Some(true),
+                Ok(_) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let mut entries = fs::read_dir(dst).ok()?;
+                    match entries.next() {
+                        None => Some(false),
+                        Some(Ok(_)) | Some(Err(_)) => None,
+                    }
+                }
+                Err(_) => None,
+            }
+        }
+    }
+}
+
+/// Clear the contents of `dst` if it holds an interrupted backup (`BACKUP_MANIFEST.json.tmp`
+/// present, `BACKUP_MANIFEST.json` absent, and no live writer holding the `.tmp` lock), removing
+/// `BACKUP_MANIFEST.json.tmp` last.
+///
+/// Returns `Ok(())` without deleting anything when `BACKUP_MANIFEST.json` exists, `.tmp` is not
+/// found, the `.tmp` lock is held (`WouldBlock` on Unix / `ERROR_SHARING_VIOLATION` on Windows),
+/// or the filesystem does not support `flock` (`ENOTSUP`, `ENOSYS`, `ENOLCK`). Returns `Err` on
+/// any other read, lock, or delete error so callers can retry instead of hiding I/O failures.
+pub(crate) fn clear_interrupted_backup(dst: &Path) -> Result<()> {
+    let manifest_path = dst.join("BACKUP_MANIFEST.json");
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let tmp_path = dst.join("BACKUP_MANIFEST.json.tmp");
+
+    #[cfg(unix)]
+    let tmp_lock = {
+        let tmp_file = match OpenOptions::new().write(true).open(&tmp_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if let Err(e) = try_flock_exclusive(&tmp_file) {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(());
+            }
+            if is_flock_unsupported(&e) {
+                eprintln!(
+                    "[trajectdb] WARN: skipping interrupted backup cleanup in '{}' because file locking is unsupported: {e}",
+                    dst.display()
+                );
+                return Ok(());
+            }
+            return Err(e.into());
+        }
+        // Re-check manifest after locking `.tmp` in case a writer published it right before we
+        // acquired the lock on the same inode.
+        match fs::symlink_metadata(&manifest_path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        tmp_file
+    };
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp_file = match OpenOptions::new().write(true).share_mode(0).open(&tmp_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        match fs::symlink_metadata(&manifest_path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        // Close the unshared handle before removing files on Windows.
+        drop(tmp_file);
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        eprintln!(
+            "[trajectdb] WARN: skipping interrupted backup cleanup in '{}' because file locking is unsupported on this platform",
+            dst.display()
+        );
+        return Ok(());
+    }
+
+    let tmp_name = std::ffi::OsStr::new("BACKUP_MANIFEST.json.tmp");
+    for entry in fs::read_dir(dst)? {
+        let entry = entry?;
+        if entry.file_name() == tmp_name {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    fs::remove_file(&tmp_path)?;
+    #[cfg(unix)]
+    drop(tmp_lock);
+    Ok(())
 }
 
 fn backup_destination_in_use(dst: &Path) -> DbError {
@@ -2748,5 +2908,138 @@ mod tests {
             assert!(!should_skip_backup_rel(kept), "{kept}");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_target_complete_and_clear_interrupted_backup_cases() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb-backup-target-clear-{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Missing directory -> Some(false), clear is Ok no-op.
+        let missing = root.join("missing");
+        assert_eq!(backup_target_complete(&missing), Some(false));
+        clear_interrupted_backup(&missing).unwrap();
+
+        // 2. Empty directory -> Some(false), clear is Ok no-op.
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(backup_target_complete(&empty), Some(false));
+        clear_interrupted_backup(&empty).unwrap();
+        assert!(empty.is_dir());
+
+        // 3. Complete backup directory (with BACKUP_MANIFEST.json) -> Some(true), clear keeps all.
+        let complete = root.join("complete");
+        fs::create_dir_all(&complete).unwrap();
+        fs::write(complete.join("BACKUP_MANIFEST.json"), b"{}").unwrap();
+        fs::write(complete.join("BACKUP_MANIFEST.json.tmp"), b"").unwrap();
+        fs::write(complete.join("keep.bin"), b"keep").unwrap();
+        assert_eq!(backup_target_complete(&complete), Some(true));
+        clear_interrupted_backup(&complete).unwrap();
+        assert!(complete.join("BACKUP_MANIFEST.json").is_file());
+        assert!(complete.join("keep.bin").is_file());
+
+        // 4. BACKUP_MANIFEST.json as a directory -> None.
+        let bad_manifest = root.join("bad_manifest");
+        fs::create_dir_all(bad_manifest.join("BACKUP_MANIFEST.json")).unwrap();
+        assert_eq!(backup_target_complete(&bad_manifest), None);
+
+        // 5. Regular file at target -> None.
+        let regular_file = root.join("not_a_dir");
+        fs::write(&regular_file, b"file").unwrap();
+        assert_eq!(backup_target_complete(&regular_file), None);
+
+        // 6. Only old.bin (no .tmp) -> None, clear does not delete.
+        let only_old = root.join("only_old");
+        fs::create_dir_all(&only_old).unwrap();
+        fs::write(only_old.join("old.bin"), b"old").unwrap();
+        assert_eq!(backup_target_complete(&only_old), None);
+        clear_interrupted_backup(&only_old).unwrap();
+        assert_eq!(fs::read(only_old.join("old.bin")).unwrap(), b"old");
+
+        // 7. Interrupted backup (.tmp + old.bin + nested subdir) -> None before, cleared to empty.
+        let partial = root.join("partial");
+        fs::create_dir_all(partial.join("nested")).unwrap();
+        fs::write(partial.join("BACKUP_MANIFEST.json.tmp"), b"").unwrap();
+        fs::write(partial.join("old.bin"), b"partial").unwrap();
+        fs::write(partial.join("nested").join("sub.bin"), b"sub").unwrap();
+        assert_eq!(backup_target_complete(&partial), None);
+        clear_interrupted_backup(&partial).unwrap();
+        assert_eq!(backup_target_complete(&partial), Some(false));
+        assert!(!partial.join("old.bin").exists());
+        assert!(!partial.join("nested").exists());
+        assert!(!partial.join("BACKUP_MANIFEST.json.tmp").exists());
+
+        // 8. Active PendingManifest::reserve holds the lock; clear leaves files untouched.
+        let reserved = root.join("reserved");
+        fs::create_dir_all(&reserved).unwrap();
+        let pending = PendingManifest::reserve(&reserved).unwrap();
+        fs::write(reserved.join("in_flight.bin"), b"live").unwrap();
+        assert_eq!(backup_target_complete(&reserved), None);
+        clear_interrupted_backup(&reserved).unwrap();
+        assert!(reserved.join("BACKUP_MANIFEST.json.tmp").is_file());
+        assert_eq!(fs::read(reserved.join("in_flight.bin")).unwrap(), b"live");
+        drop(pending);
+        assert!(!reserved.join("BACKUP_MANIFEST.json.tmp").exists());
+        assert!(reserved.join("in_flight.bin").is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            // Dangling symlink -> None.
+            let dangling = root.join("dangling_link");
+            symlink(root.join("does_not_exist"), &dangling).unwrap();
+            assert_eq!(backup_target_complete(&dangling), None);
+
+            // Unsupported flock errno classification.
+            assert!(is_flock_unsupported(&std::io::Error::from(
+                std::io::ErrorKind::Unsupported
+            )));
+            #[cfg(target_os = "linux")]
+            for code in [37, 38, 95] {
+                assert!(
+                    is_flock_unsupported(&std::io::Error::from_raw_os_error(code)),
+                    "linux errno {code} should count as unsupported flock"
+                );
+            }
+            assert!(!is_flock_unsupported(&std::io::Error::from(
+                std::io::ErrorKind::WouldBlock
+            )));
+            assert!(!is_flock_unsupported(&std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            )));
+
+            unsafe extern "C" {
+                fn geteuid() -> u32;
+            }
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            if unsafe { geteuid() } != 0 {
+                // Unreadable dir -> backup_target_complete returns None; clear returns Err.
+                let unreadable = root.join("unreadable");
+                fs::create_dir_all(&unreadable).unwrap();
+                fs::write(unreadable.join("BACKUP_MANIFEST.json.tmp"), b"").unwrap();
+                fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+                assert_eq!(backup_target_complete(&unreadable), None);
+                assert!(clear_interrupted_backup(&unreadable).is_err());
+                fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755)).unwrap();
+
+                // Read-only 0555 dir with .tmp + old.bin -> clear returns Err, then 0755 clears.
+                let ro = root.join("ro_partial");
+                fs::create_dir_all(&ro).unwrap();
+                fs::write(ro.join("BACKUP_MANIFEST.json.tmp"), b"").unwrap();
+                fs::write(ro.join("old.bin"), b"stuck").unwrap();
+                fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+                assert!(clear_interrupted_backup(&ro).is_err());
+                assert!(ro.join("BACKUP_MANIFEST.json.tmp").is_file());
+                assert!(ro.join("old.bin").is_file());
+                fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+                clear_interrupted_backup(&ro).unwrap();
+                assert_eq!(backup_target_complete(&ro), Some(false));
+            }
+        }
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

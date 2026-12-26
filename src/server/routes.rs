@@ -19079,21 +19079,27 @@ fn handle_admin_record_migration(
             // checks off, so the full check runs first unless this request is itself being
             // applied from a replicated log (`TRA-181`). It checks the caller's subquery table
             // grants first, with the role normalized as the statement's execution normalizes it.
-            let _alter_ctx = checkpoint.arm_alter_ctx(
-                idx,
-                parsed_stmt,
-                prep.resume_action,
-                req,
-                in_tx_before,
-                false,
-            );
-            let run = crate::query::executor::pre_check_dml_correlation(
-                db,
-                parsed_stmt,
-                dml_role.as_deref(),
-            )
-            .and_then(|()| db.query_in_session_replicated_apply(stmt, role, &mig_session));
-            drop(_alter_ctx);
+            let run = if prep.skip_completed {
+                Ok(())
+            } else {
+                let _alter_ctx = checkpoint.arm_alter_ctx(
+                    idx,
+                    parsed_stmt,
+                    prep.resume_action,
+                    req,
+                    in_tx_before,
+                    false,
+                );
+                let res = crate::query::executor::pre_check_dml_correlation(
+                    db,
+                    parsed_stmt,
+                    dml_role.as_deref(),
+                )
+                .and_then(|()| db.query_in_session_replicated_apply(stmt, role, &mig_session))
+                .map(|_| ());
+                drop(_alter_ctx);
+                res
+            };
             if let Err(e) = run {
                 // Classify before running inverses so a prepared statement used by `EXECUTE`
                 // is still present even if a `down` entry deallocates it.
@@ -20223,6 +20229,7 @@ fn migration_node_local_response(status: u16, msg: &str) -> HttpResponse {
 struct PreparedCheckpointStmt {
     resuming: bool,
     catalog_changed: bool,
+    skip_completed: bool,
     resume_action: Option<(usize, Option<[u8; 32]>)>,
 }
 
@@ -20371,6 +20378,7 @@ impl MigrationCheckpointSession {
             return Ok(PreparedCheckpointStmt {
                 resuming: false,
                 catalog_changed: false,
+                skip_completed: false,
                 resume_action: None,
             });
         };
@@ -20378,15 +20386,35 @@ impl MigrationCheckpointSession {
             && idx == s.done
             && s.letters.len() > idx
         {
+            // Before comparing catalog hashes for an interrupted `BACKUP TO`, clear any partial
+            // files left by an interrupted copy when the statement started on a missing/empty
+            // target (`Some(false)`). Surface read, lock, or delete errors as node-local 500 so
+            // apply retries instead of recording a partial folder as a client error.
+            if !in_tx
+                && s.catalog_hash
+                    == Some(crate::query::executor::migration_backup_target_hash(false))
+                && let Some(dst) =
+                    crate::query::executor::migration_backup_to_target_dir(db, parsed_stmt, role)
+                && let Err(e) = crate::storage::backup::clear_interrupted_backup(&dst)
+            {
+                return Err(migration_node_local_response(500, &e.to_string()));
+            }
             let now_hash =
                 crate::query::executor::migration_stmt_catalog_hash(db, parsed_stmt, role, in_tx);
             let catalog_changed = matches!(
                 (s.catalog_hash, now_hash),
                 (Some(a), Some(b)) if a != b
             );
+            // If an interrupted `RESTORE PITR` started with a free target (`false`) and the target
+            // is now in use (`true`), the first run already published it; skip re-running so a
+            // source backup deleted in between does not halt apply.
+            let skip_completed = s.catalog_hash
+                == Some(crate::query::executor::migration_pitr_target_hash(false))
+                && now_hash == Some(crate::query::executor::migration_pitr_target_hash(true));
             return Ok(PreparedCheckpointStmt {
                 resuming: true,
                 catalog_changed,
+                skip_completed,
                 resume_action: s.action_done.map(|a| (a, s.catalog_hash)),
             });
         }
@@ -20406,6 +20434,7 @@ impl MigrationCheckpointSession {
             return Ok(PreparedCheckpointStmt {
                 resuming: false,
                 catalog_changed: false,
+                skip_completed: false,
                 resume_action: None,
             });
         }
@@ -20428,6 +20457,7 @@ impl MigrationCheckpointSession {
         Ok(PreparedCheckpointStmt {
             resuming: false,
             catalog_changed: false,
+            skip_completed: false,
             resume_action: None,
         })
     }
@@ -20708,21 +20738,27 @@ fn handle_admin_rollback_migration(
         // first unless this request is itself being applied from a replicated log (`TRA-181`).
         // It checks the caller's subquery table grants first, with the role normalized as the
         // statement's execution normalizes it.
-        let _alter_ctx = checkpoint.arm_alter_ctx(
-            idx,
-            parsed_stmt,
-            prep.resume_action,
-            req,
-            in_tx_before,
-            true,
-        );
-        let run = crate::query::executor::pre_check_dml_correlation(
-            db,
-            parsed_stmt,
-            dml_role.as_deref(),
-        )
-        .and_then(|()| db.query_in_session_replicated_apply(sql, role, &rb_session));
-        drop(_alter_ctx);
+        let run = if prep.skip_completed {
+            Ok(())
+        } else {
+            let _alter_ctx = checkpoint.arm_alter_ctx(
+                idx,
+                parsed_stmt,
+                prep.resume_action,
+                req,
+                in_tx_before,
+                true,
+            );
+            let res = crate::query::executor::pre_check_dml_correlation(
+                db,
+                parsed_stmt,
+                dml_role.as_deref(),
+            )
+            .and_then(|()| db.query_in_session_replicated_apply(sql, role, &rb_session))
+            .map(|_| ());
+            drop(_alter_ctx);
+            res
+        };
         match run {
             Ok(_) => rolled_back_stmts += 1,
             Err(e) => {

@@ -24207,6 +24207,52 @@ pub(crate) fn migration_alter_action_catalog_hash(
     }
 }
 
+/// Domain-separated checkpoint hash for `RESTORE PITR` target occupancy.
+pub(crate) fn migration_pitr_target_hash(in_use: bool) -> [u8; 32] {
+    hash_json_canonical("pitr_target_in_use", &JsonValue::Bool(in_use))
+}
+
+/// Domain-separated checkpoint hash for `BACKUP TO` target completion state.
+pub(crate) fn migration_backup_target_hash(complete: bool) -> [u8; 32] {
+    hash_json_canonical("backup_target_complete", &JsonValue::Bool(complete))
+}
+
+/// Resolve the validated target directory of a `BACKUP TO` statement, unwrapping `EXPLAIN ANALYZE`
+/// and role-scoped `EXECUTE` prepared statements up to depth 8.
+pub(crate) fn migration_backup_to_target_dir(
+    db: &TrajectDb,
+    stmt: &Statement,
+    role: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    migration_backup_to_target_dir_depth(db, stmt, role, 0)
+}
+
+fn migration_backup_to_target_dir_depth(
+    db: &TrajectDb,
+    stmt: &Statement,
+    role: Option<&str>,
+    depth: usize,
+) -> Option<std::path::PathBuf> {
+    if depth >= 8 {
+        return None;
+    }
+    match stmt {
+        Statement::ExplainAnalyze(inner) => {
+            migration_backup_to_target_dir_depth(db, inner, role, depth + 1)
+        }
+        Statement::ExecutePrepared { name, params } => {
+            let (template, dialect) = db.get_prepared_statement_with_dialect(role, name).ok()??;
+            let bound = crate::security::bind_prepared_params(&template, params).ok()?;
+            let inner = crate::query::parser::parse_query_with_dialect(bound.trim(), dialect)
+                .or_else(|_| crate::query::parser::parse_query(bound.trim()))
+                .ok()?;
+            migration_backup_to_target_dir_depth(db, &inner, role, depth + 1)
+        }
+        Statement::BackupTo { dir } => validate_local_admin_path(db, dir, "BACKUP TO", true).ok(),
+        _ => None,
+    }
+}
+
 /// Infallible catalog hash for one migration statement.
 /// Hashes only the single catalog this statement kind writes, using sorted names and defining
 /// fields (`role` is used only to resolve `EXECUTE` prepared statements in that role's namespace).
@@ -24534,6 +24580,20 @@ fn migration_stmt_catalog_hash_depth(
             names.sort();
             let arr = JsonValue::Array(names.into_iter().map(JsonValue::String).collect());
             Some(hash_json_canonical("encryption_keys", &arr))
+        }
+        // RESTORE PITR: whether the resolved target folder is already in use.
+        Statement::RestorePitr { target_dir, .. } => {
+            let safe_dst =
+                validate_local_admin_path(db, target_dir, "RESTORE PITR target", true).ok()?;
+            let in_use = crate::engine::pitr_target_in_use(&safe_dst).ok()?;
+            Some(migration_pitr_target_hash(in_use))
+        }
+        // BACKUP TO: whether the resolved target folder is missing/empty (`false`) or holds a
+        // published `BACKUP_MANIFEST.json` (`true`). Partial folders and errors yield `None`.
+        Statement::BackupTo { dir } => {
+            let safe_dir = validate_local_admin_path(db, dir, "BACKUP TO", true).ok()?;
+            let complete = crate::storage::backup::backup_target_complete(&safe_dir)?;
+            Some(migration_backup_target_hash(complete))
         }
         _ => None,
     }

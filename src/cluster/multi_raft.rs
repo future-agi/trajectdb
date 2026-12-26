@@ -59671,6 +59671,33 @@ mod tests {
         stop_point: MigrationTestHookPoint,
         observe: impl Fn(&TrajectDb) -> T,
     ) -> (T, T) {
+        let (want, got, _status) = run_migration_checkpoint_stop_case_with_before_reopen(
+            tag,
+            level,
+            setup,
+            path,
+            body,
+            stop_point,
+            |_| {},
+            observe,
+        );
+        (want, got)
+    }
+
+    /// Variant of [`run_migration_checkpoint_stop_case`] that also runs `before_reopen(&db_dir)`
+    /// after the stopped server drops and before it reopens from disk, and returns the recorded
+    /// HTTP status alongside `(ref_state, resumed_state)`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_migration_checkpoint_stop_case_with_before_reopen<T>(
+        tag: &str,
+        level: u32,
+        setup: impl Fn(&TrajectDb),
+        path: &str,
+        body: &str,
+        stop_point: MigrationTestHookPoint,
+        before_reopen: impl Fn(&Path),
+        observe: impl Fn(&TrajectDb) -> T,
+    ) -> (T, T, Option<u16>) {
         let cmd = det_migration_admin_write(path, body.as_bytes());
         let make_ae = |commit: u64| AppendEntriesReq {
             term: 1,
@@ -59759,6 +59786,7 @@ mod tests {
                 "{tag} level={level}: migration_entry.state must exist on disk at {stop_point:?}"
             );
         }
+        before_reopen(&stop_dir.join("db"));
         let db2 = Arc::new(TrajectDb::open(DbConfig::new(stop_dir.join("db"))).unwrap());
         let group2 = open_group(&stop_dir, db2.clone());
         let commit_ae = AppendEntriesReq {
@@ -59804,7 +59832,7 @@ mod tests {
         drop(db2);
         let _ = fs::remove_dir_all(&stop_dir);
 
-        (ref_obs, resumed_obs)
+        (ref_obs, resumed_obs, resumed_status)
     }
 
     #[test]
@@ -64571,6 +64599,1034 @@ mod tests {
                 "admin DROP ROLLUP VIEW must report NotFound for dropped tenant view"
             );
             drop(db2);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn make_checkpoint_pitr_span(name: &str) -> crate::Span {
+        crate::Span {
+            trace_id: crate::TraceId::new_random(),
+            span_id: crate::SpanId::new_random(),
+            name: name.into(),
+            model: "gpt-4o".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_001_000,
+            ..crate::Span::default()
+        }
+    }
+
+    fn checkpoint_db_data_dir(db: &TrajectDb) -> PathBuf {
+        db.inner.read().unwrap().config.data_dir.clone()
+    }
+
+    fn checkpoint_read_backup_created_ns(backup_dir: &Path) -> u64 {
+        let raw = fs::read_to_string(backup_dir.join("BACKUP_MANIFEST.json")).unwrap();
+        let v = json::parse(&raw).unwrap();
+        v.get("created_ns")
+            .and_then(|x| x.as_u64())
+            .expect("BACKUP_MANIFEST.json must contain created_ns")
+    }
+
+    fn checkpoint_open_pitr_span_names(db: &TrajectDb, rel_target: &str) -> Vec<String> {
+        let target = checkpoint_db_data_dir(db).join("backups").join(rel_target);
+        let restored = TrajectDb::open_path(&target).unwrap();
+        let res = restored.query("SELECT name FROM spans ORDER BY name").unwrap();
+        let names = res
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_str().unwrap().to_string())
+            .collect();
+        drop(restored);
+        names
+    }
+
+    fn checkpoint_record_migration_before_rollback(db: &TrajectDb, version: &str) {
+        db.migrations()
+            .record_applied(crate::storage::migrations::MigrationRecord {
+                version: version.into(),
+                name: version.into(),
+                checksum: "abcd".into(),
+                applied_at_ns: 1,
+                execution_ms: 1,
+                statements_count: 1,
+                status: "applied".into(),
+            })
+            .unwrap();
+    }
+
+    /// Migration checkpoint resume for `RESTORE PITR` across levels 1, 2, and 3:
+    /// `AfterEffect` (basic, with preceding `CREATE TABLE pre` + `INSERT`, and with source backup
+    /// `b1` deleted before reopen) and `AfterStateWrite` (free target and pre-existing `old.bin`).
+    #[test]
+    fn migration_checkpoint_restore_pitr_after_effect_and_pre_table_and_deleted_source() {
+        let setup_b1 = |db: &TrajectDb| {
+            db.ingest_span(make_checkpoint_pitr_span("pitr_s1")).unwrap();
+            assert_eq!(db.wal_last_lsn(), 1);
+            db.query("BACKUP TO 'b1'").unwrap();
+        };
+        let basic_body = migration_json_body(
+            "011_items",
+            "statements",
+            &[
+                "RESTORE PITR 'b1' TO 'r1' LSN 1",
+                "CREATE TABLE items (id Int64) ENGINE = MergeTree() ORDER BY id",
+            ],
+        );
+        let pre_body = migration_json_body(
+            "011_items_pre",
+            "statements",
+            &[
+                "CREATE TABLE pre (id Int64) ENGINE = MergeTree() ORDER BY id",
+                "INSERT INTO pre VALUES (42)",
+                "RESTORE PITR 'b1' TO 'r1' LSN 1",
+                "CREATE TABLE items (id Int64) ENGINE = MergeTree() ORDER BY id",
+            ],
+        );
+
+        for level in [1u32, 2, 3] {
+            // 1. Basic RESTORE PITR stopped right after the restore (AfterEffect).
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "pitr_basic_after_effect",
+                level,
+                setup_b1,
+                "/api/v1/admin/migrations/record",
+                &basic_body,
+                MigrationTestHookPoint::AfterEffect {
+                    stmt_idx: 0,
+                    action_idx: None,
+                },
+                |_| {},
+                |db| {
+                    (
+                        db.custom_tables().sql_table_name("items").is_some(),
+                        db.migrations().is_applied("011_items").unwrap(),
+                        checkpoint_open_pitr_span_names(db, "r1"),
+                    )
+                },
+            );
+            assert_eq!(status, Some(200), "pitr basic AfterEffect level={level}");
+            assert_eq!(got, want, "pitr basic AfterEffect level={level}");
+            assert_eq!(got, (true, true, vec!["pitr_s1".to_string()]));
+
+            // 2. Preceding CREATE TABLE pre + INSERT keeps its row across AfterEffect resume.
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "pitr_pre_table_after_effect",
+                level,
+                setup_b1,
+                "/api/v1/admin/migrations/record",
+                &pre_body,
+                MigrationTestHookPoint::AfterEffect {
+                    stmt_idx: 2,
+                    action_idx: None,
+                },
+                |_| {},
+                |db| {
+                    (
+                        db.query("SELECT id FROM pre ORDER BY id").unwrap().rows,
+                        db.custom_tables().sql_table_name("items").is_some(),
+                        db.migrations().is_applied("011_items_pre").unwrap(),
+                        checkpoint_open_pitr_span_names(db, "r1"),
+                    )
+                },
+            );
+            assert_eq!(status, Some(200), "pitr pre table AfterEffect level={level}");
+            assert_eq!(got, want, "pitr pre table AfterEffect level={level}");
+            assert_eq!(
+                got,
+                (
+                    vec![vec![JsonValue::Int(42)]],
+                    true,
+                    true,
+                    vec!["pitr_s1".to_string()],
+                )
+            );
+
+            // 3. Source backup `b1` deleted before reopen: resume skips re-running restore.
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "pitr_deleted_source_after_effect",
+                level,
+                setup_b1,
+                "/api/v1/admin/migrations/record",
+                &basic_body,
+                MigrationTestHookPoint::AfterEffect {
+                    stmt_idx: 0,
+                    action_idx: None,
+                },
+                |db_dir| {
+                    fs::remove_dir_all(db_dir.join("backups").join("b1")).unwrap();
+                },
+                |db| {
+                    (
+                        db.custom_tables().sql_table_name("items").is_some(),
+                        db.migrations().is_applied("011_items").unwrap(),
+                        checkpoint_open_pitr_span_names(db, "r1"),
+                    )
+                },
+            );
+            assert_eq!(
+                status,
+                Some(200),
+                "pitr deleted b1 AfterEffect level={level}"
+            );
+            assert_eq!(got, want, "pitr deleted b1 AfterEffect level={level}");
+            assert_eq!(got, (true, true, vec!["pitr_s1".to_string()]));
+
+            // 4. Preserved: stop before restore (AfterStateWrite) with r1 free succeeds.
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "pitr_free_after_state_write",
+                level,
+                setup_b1,
+                "/api/v1/admin/migrations/record",
+                &basic_body,
+                MigrationTestHookPoint::AfterStateWrite {
+                    stmt_idx: 0,
+                    action_idx: None,
+                },
+                |_| {},
+                |db| {
+                    (
+                        db.custom_tables().sql_table_name("items").is_some(),
+                        db.migrations().is_applied("011_items").unwrap(),
+                        checkpoint_open_pitr_span_names(db, "r1"),
+                    )
+                },
+            );
+            assert_eq!(
+                status,
+                Some(200),
+                "pitr free AfterStateWrite level={level}"
+            );
+            assert_eq!(got, want, "pitr free AfterStateWrite level={level}");
+            assert_eq!(got, (true, true, vec!["pitr_s1".to_string()]));
+
+            // 5. Preserved: stop before restore (AfterStateWrite) with older old.bin in r1 -> 400.
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "pitr_preexisting_old_bin_after_state_write",
+                level,
+                |db| {
+                    setup_b1(db);
+                    let r1 = checkpoint_db_data_dir(db).join("backups").join("r1");
+                    fs::create_dir_all(&r1).unwrap();
+                    fs::write(r1.join("old.bin"), b"keep-old-pitr").unwrap();
+                },
+                "/api/v1/admin/migrations/record",
+                &basic_body,
+                MigrationTestHookPoint::AfterStateWrite {
+                    stmt_idx: 0,
+                    action_idx: None,
+                },
+                |_| {},
+                |db| {
+                    let r1_old = checkpoint_db_data_dir(db)
+                        .join("backups")
+                        .join("r1")
+                        .join("old.bin");
+                    (
+                        db.custom_tables().sql_table_name("items").is_some(),
+                        db.migrations().is_applied("011_items").unwrap(),
+                        fs::read(r1_old).unwrap(),
+                    )
+                },
+            );
+            assert_eq!(
+                status,
+                Some(400),
+                "pitr preexisting old.bin level={level}"
+            );
+            assert_eq!(got, want, "pitr preexisting old.bin level={level}");
+            assert_eq!(got, (false, false, b"keep-old-pitr".to_vec()));
+        }
+    }
+
+    /// Migration checkpoint resume for `RESTORE PITR` with `EXPLAIN ANALYZE`, `PREPARE`+`EXECUTE`,
+    /// `BASE`, rollback `inverse_sqls`, and same-group retry after a failed folder sync.
+    #[test]
+    fn migration_checkpoint_restore_pitr_explain_prepare_base_rollback_and_sync_retry() {
+        let setup_b1 = |db: &TrajectDb| {
+            db.ingest_span(make_checkpoint_pitr_span("pitr_s1")).unwrap();
+            assert_eq!(db.wal_last_lsn(), 1);
+            db.query("BACKUP TO 'b1'").unwrap();
+        };
+        let explain_body = migration_json_body(
+            "011_items_explain",
+            "statements",
+            &[
+                "EXPLAIN ANALYZE RESTORE PITR 'b1' TO 'r1' LSN 1",
+                "CREATE TABLE items (id Int64) ENGINE = MergeTree() ORDER BY id",
+            ],
+        );
+        let prepare_body = migration_json_body(
+            "011_items_prepare",
+            "statements",
+            &[
+                "PREPARE p_pitr AS RESTORE PITR 'b1' TO 'r1' LSN 1",
+                "EXECUTE p_pitr",
+                "CREATE TABLE items (id Int64) ENGINE = MergeTree() ORDER BY id",
+            ],
+        );
+        let base_body = migration_json_body(
+            "011_items_base",
+            "statements",
+            &[
+                "RESTORE PITR 'b2' TO 'r1' LSN 3 BASE 'b1'",
+                "CREATE TABLE items (id Int64) ENGINE = MergeTree() ORDER BY id",
+            ],
+        );
+        let rb_body = migration_json_body(
+            "011_items",
+            "inverse_sqls",
+            &[
+                "RESTORE PITR 'b1' TO 'r1' LSN 1",
+                "CREATE TABLE items (id Int64) ENGINE = MergeTree() ORDER BY id",
+            ],
+        );
+        let basic_body = migration_json_body(
+            "011_items",
+            "statements",
+            &[
+                "RESTORE PITR 'b1' TO 'r1' LSN 1",
+                "CREATE TABLE items (id Int64) ENGINE = MergeTree() ORDER BY id",
+            ],
+        );
+
+        for level in [1u32, 2, 3] {
+            // 1. EXPLAIN ANALYZE RESTORE PITR stopped at AfterEffect (with b1 removed).
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "pitr_explain_after_effect",
+                level,
+                setup_b1,
+                "/api/v1/admin/migrations/record",
+                &explain_body,
+                MigrationTestHookPoint::AfterEffect {
+                    stmt_idx: 0,
+                    action_idx: None,
+                },
+                |db_dir| {
+                    fs::remove_dir_all(db_dir.join("backups").join("b1")).unwrap();
+                },
+                |db| {
+                    (
+                        db.custom_tables().sql_table_name("items").is_some(),
+                        db.migrations().is_applied("011_items_explain").unwrap(),
+                        checkpoint_open_pitr_span_names(db, "r1"),
+                    )
+                },
+            );
+            assert_eq!(status, Some(200), "pitr explain level={level}");
+            assert_eq!(got, want, "pitr explain level={level}");
+            assert_eq!(got, (true, true, vec!["pitr_s1".to_string()]));
+
+            // 2. PREPARE + EXECUTE RESTORE PITR stopped at AfterEffect (stmt 1).
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "pitr_prepare_after_effect",
+                level,
+                setup_b1,
+                "/api/v1/admin/migrations/record",
+                &prepare_body,
+                MigrationTestHookPoint::AfterEffect {
+                    stmt_idx: 1,
+                    action_idx: None,
+                },
+                |db_dir| {
+                    fs::remove_dir_all(db_dir.join("backups").join("b1")).unwrap();
+                },
+                |db| {
+                    (
+                        db.custom_tables().sql_table_name("items").is_some(),
+                        db.migrations().is_applied("011_items_prepare").unwrap(),
+                        checkpoint_open_pitr_span_names(db, "r1"),
+                    )
+                },
+            );
+            assert_eq!(status, Some(200), "pitr prepare level={level}");
+            assert_eq!(got, want, "pitr prepare level={level}");
+            assert_eq!(got, (true, true, vec!["pitr_s1".to_string()]));
+
+            // 3. RESTORE PITR ... BASE 'b1' holding both spans.
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "pitr_base_after_effect",
+                level,
+                |db| {
+                    db.ingest_span(make_checkpoint_pitr_span("pitr_s1")).unwrap();
+                    assert_eq!(db.wal_last_lsn(), 1);
+                    db.query("BACKUP TO 'b1'").unwrap();
+                    db.ingest_span(make_checkpoint_pitr_span("pitr_s2")).unwrap();
+                    assert_eq!(db.wal_last_lsn(), 3);
+                    db.query("BACKUP TO 'b2'").unwrap();
+                },
+                "/api/v1/admin/migrations/record",
+                &base_body,
+                MigrationTestHookPoint::AfterEffect {
+                    stmt_idx: 0,
+                    action_idx: None,
+                },
+                |_| {},
+                |db| {
+                    (
+                        db.custom_tables().sql_table_name("items").is_some(),
+                        db.migrations().is_applied("011_items_base").unwrap(),
+                        checkpoint_open_pitr_span_names(db, "r1"),
+                    )
+                },
+            );
+            assert_eq!(status, Some(200), "pitr base level={level}");
+            assert_eq!(got, want, "pitr base level={level}");
+            assert_eq!(
+                got,
+                (true, true, vec!["pitr_s1".to_string(), "pitr_s2".to_string()])
+            );
+
+            // 4. Rollback inverse_sqls with 011_items previously recorded.
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "pitr_rollback_after_effect",
+                level,
+                |db| {
+                    setup_b1(db);
+                    checkpoint_record_migration_before_rollback(db, "011_items");
+                },
+                "/api/v1/admin/migrations/rollback",
+                &rb_body,
+                MigrationTestHookPoint::AfterEffect {
+                    stmt_idx: 0,
+                    action_idx: None,
+                },
+                |db_dir| {
+                    fs::remove_dir_all(db_dir.join("backups").join("b1")).unwrap();
+                },
+                |db| {
+                    (
+                        db.custom_tables().sql_table_name("items").is_some(),
+                        db.migrations().is_applied("011_items").unwrap(),
+                        checkpoint_open_pitr_span_names(db, "r1"),
+                    )
+                },
+            );
+            assert_eq!(status, Some(200), "pitr rollback level={level}");
+            assert_eq!(got, want, "pitr rollback level={level}");
+            assert_eq!(got, (true, false, vec!["pitr_s1".to_string()]));
+
+            // 5. Without the helper: simulated folder-sync failure on same group (no reopen).
+            {
+                let dir = temp_dir(&format!("pitr_same_group_sync_retry_l{level}"));
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                setup_b1(&db);
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:19951".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("raft"),
+                    db.clone(),
+                );
+                cfg.snapshot_threshold = 0;
+                let g = ShardRaftGroup::open(cfg).unwrap();
+                g.runtime.lock().unwrap().active_apply_level = level;
+                let cmd = det_migration_admin_write(
+                    "/api/v1/admin/migrations/record",
+                    basic_body.as_bytes(),
+                );
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: cmd.to_log_bytes_issued(
+                            level,
+                            None,
+                            LogEnvelopeFlags::default(),
+                        ),
+                    }],
+                    leader_commit: 1,
+                };
+                g.handle_append_entries_deferred(&ae).unwrap();
+                let mut failed_once = false;
+                let first = with_migration_test_hook(
+                    move |pt| {
+                        if !failed_once
+                            && pt
+                                == (MigrationTestHookPoint::AfterEffect {
+                                    stmt_idx: 0,
+                                    action_idx: None,
+                                })
+                        {
+                            failed_once = true;
+                            Err(DbError::Io(std::io::Error::other(
+                                "simulated parent dir sync failure after PITR rename",
+                            )))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || g.apply_committed(),
+                );
+                assert!(first.is_err(), "same-group first try must fail level={level}");
+                assert_eq!(g.last_applied_index(), 0);
+                g.apply_committed().unwrap();
+                assert_eq!(g.last_applied_index(), 1);
+                let http_status = g
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .applied_http_responses
+                    .get(&1)
+                    .map(|r| r.0);
+                assert_eq!(http_status, Some(200));
+                assert!(db.custom_tables().sql_table_name("items").is_some());
+                assert!(db.migrations().is_applied("011_items").unwrap());
+                assert_eq!(
+                    checkpoint_open_pitr_span_names(&db, "r1"),
+                    vec!["pitr_s1".to_string()]
+                );
+                drop(g);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Migration checkpoint resume for `BACKUP TO` across levels 1, 2, and 3:
+    /// interrupted `.tmp` + `old.bin` cleared on reopen (also on Windows), `AfterEffect` keeping
+    /// `created_ns` unchanged, `EXPLAIN ANALYZE`, `PREPARE`+`EXECUTE`, rollback `inverse_sqls`,
+    /// and pre-existing complete backup / pre-existing `.tmp` left untouched with HTTP 400.
+    #[test]
+    fn migration_checkpoint_backup_to_interrupted_after_effect_wrappers_rollback_and_preexisting() {
+        let setup_span = |db: &TrajectDb| {
+            db.ingest_span(make_checkpoint_pitr_span("bak_s1")).unwrap();
+        };
+        let place_interrupted = |db_dir: &Path| {
+            let dst = db_dir.join("backups").join("before_010");
+            fs::create_dir_all(&dst).unwrap();
+            fs::write(dst.join("BACKUP_MANIFEST.json.tmp"), b"").unwrap();
+            fs::write(dst.join("old.bin"), b"partial-file").unwrap();
+        };
+        let observe_backup_ok = |db: &TrajectDb, version: &str| {
+            let dst = checkpoint_db_data_dir(db).join("backups").join("before_010");
+            crate::storage::backup::verify_backup(&dst).unwrap();
+            (
+                db.custom_tables().sql_table_name("items").is_some(),
+                db.migrations().is_applied(version).unwrap(),
+                dst.join("old.bin").exists(),
+            )
+        };
+
+        let basic_body = migration_json_body(
+            "010_items",
+            "statements",
+            &[
+                "BACKUP TO 'before_010'",
+                "CREATE TABLE items (id Int64) ENGINE = MergeTree() ORDER BY id",
+            ],
+        );
+        let explain_body = migration_json_body(
+            "010_items_explain",
+            "statements",
+            &[
+                "EXPLAIN ANALYZE BACKUP TO 'before_010'",
+                "CREATE TABLE items (id Int64) ENGINE = MergeTree() ORDER BY id",
+            ],
+        );
+        let prepare_body = migration_json_body(
+            "010_items_prepare",
+            "statements",
+            &[
+                "PREPARE p_bak AS BACKUP TO 'before_010'",
+                "EXECUTE p_bak",
+                "CREATE TABLE items (id Int64) ENGINE = MergeTree() ORDER BY id",
+            ],
+        );
+        let rb_body = migration_json_body(
+            "010_items",
+            "inverse_sqls",
+            &[
+                "BACKUP TO 'before_010'",
+                "CREATE TABLE items (id Int64) ENGINE = MergeTree() ORDER BY id",
+            ],
+        );
+
+        for level in [1u32, 2, 3] {
+            // 1. Direct, EXPLAIN ANALYZE, PREPARE+EXECUTE: AfterStateWrite + (.tmp & old.bin)
+            //    and AfterEffect (created_ns unchanged).
+            for (tag, version, body, stmt_idx) in [
+                ("bak_basic", "010_items", &basic_body, 0usize),
+                ("bak_explain", "010_items_explain", &explain_body, 0usize),
+                ("bak_prepare", "010_items_prepare", &prepare_body, 1usize),
+            ] {
+                let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                    &format!("{tag}_interrupted"),
+                    level,
+                    setup_span,
+                    "/api/v1/admin/migrations/record",
+                    body,
+                    MigrationTestHookPoint::AfterStateWrite {
+                        stmt_idx,
+                        action_idx: None,
+                    },
+                    place_interrupted,
+                    |db| observe_backup_ok(db, version),
+                );
+                assert_eq!(status, Some(200), "{tag} interrupted level={level}");
+                assert_eq!(got, want, "{tag} interrupted level={level}");
+                assert_eq!(got, (true, true, false));
+
+                let created_before = Arc::new(Mutex::new(None::<u64>));
+                let created_before_h = Arc::clone(&created_before);
+                let created_after = Arc::new(Mutex::new(None::<u64>));
+                let created_after_h = Arc::clone(&created_after);
+                let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                    &format!("{tag}_after_effect"),
+                    level,
+                    setup_span,
+                    "/api/v1/admin/migrations/record",
+                    body,
+                    MigrationTestHookPoint::AfterEffect {
+                        stmt_idx,
+                        action_idx: None,
+                    },
+                    move |db_dir| {
+                        let ns = checkpoint_read_backup_created_ns(
+                            &db_dir.join("backups").join("before_010"),
+                        );
+                        *created_before_h.lock().unwrap() = Some(ns);
+                    },
+                    |db| {
+                        let dst = checkpoint_db_data_dir(db).join("backups").join("before_010");
+                        let ns = checkpoint_read_backup_created_ns(&dst);
+                        if created_before.lock().unwrap().is_some() {
+                            *created_after_h.lock().unwrap() = Some(ns);
+                        }
+                        observe_backup_ok(db, version)
+                    },
+                );
+                assert_eq!(status, Some(200), "{tag} AfterEffect level={level}");
+                assert_eq!(got, want, "{tag} AfterEffect level={level}");
+                assert_eq!(got, (true, true, false));
+                assert_eq!(
+                    *created_after.lock().unwrap(),
+                    *created_before.lock().unwrap(),
+                    "{tag} AfterEffect created_ns must be unchanged level={level}"
+                );
+                assert!(created_before.lock().unwrap().is_some());
+            }
+
+            // 2. Both AfterStateWrite (.tmp + old.bin) and AfterEffect as rollback inverse_sqls.
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "bak_rb_interrupted",
+                level,
+                |db| {
+                    setup_span(db);
+                    checkpoint_record_migration_before_rollback(db, "010_items");
+                },
+                "/api/v1/admin/migrations/rollback",
+                &rb_body,
+                MigrationTestHookPoint::AfterStateWrite {
+                    stmt_idx: 0,
+                    action_idx: None,
+                },
+                place_interrupted,
+                |db| observe_backup_ok(db, "010_items"),
+            );
+            assert_eq!(status, Some(200), "bak rb interrupted level={level}");
+            assert_eq!(got, want, "bak rb interrupted level={level}");
+            assert_eq!(got, (true, false, false));
+
+            let rb_before = Arc::new(Mutex::new(None::<u64>));
+            let rb_before_h = Arc::clone(&rb_before);
+            let rb_after = Arc::new(Mutex::new(None::<u64>));
+            let rb_after_h = Arc::clone(&rb_after);
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "bak_rb_after_effect",
+                level,
+                |db| {
+                    setup_span(db);
+                    checkpoint_record_migration_before_rollback(db, "010_items");
+                },
+                "/api/v1/admin/migrations/rollback",
+                &rb_body,
+                MigrationTestHookPoint::AfterEffect {
+                    stmt_idx: 0,
+                    action_idx: None,
+                },
+                move |db_dir| {
+                    let ns = checkpoint_read_backup_created_ns(
+                        &db_dir.join("backups").join("before_010"),
+                    );
+                    *rb_before_h.lock().unwrap() = Some(ns);
+                },
+                |db| {
+                    let dst = checkpoint_db_data_dir(db).join("backups").join("before_010");
+                    let ns = checkpoint_read_backup_created_ns(&dst);
+                    if rb_before.lock().unwrap().is_some() {
+                        *rb_after_h.lock().unwrap() = Some(ns);
+                    }
+                    observe_backup_ok(db, "010_items")
+                },
+            );
+            assert_eq!(status, Some(200), "bak rb AfterEffect level={level}");
+            assert_eq!(got, want, "bak rb AfterEffect level={level}");
+            assert_eq!(got, (true, false, false));
+            assert_eq!(
+                *rb_after.lock().unwrap(),
+                *rb_before.lock().unwrap(),
+                "bak rb AfterEffect created_ns must be unchanged level={level}"
+            );
+
+            // 3. Pre-existing complete backup from before the migration -> 400, nothing deleted.
+            let pre_complete_ns = Arc::new(Mutex::new(None::<u64>));
+            let pre_complete_ns_h = Arc::clone(&pre_complete_ns);
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "bak_preexisting_complete",
+                level,
+                |db| {
+                    setup_span(db);
+                    db.query("BACKUP TO 'before_010'").unwrap();
+                },
+                "/api/v1/admin/migrations/record",
+                &basic_body,
+                MigrationTestHookPoint::AfterStateWrite {
+                    stmt_idx: 0,
+                    action_idx: None,
+                },
+                move |db_dir| {
+                    let ns = checkpoint_read_backup_created_ns(
+                        &db_dir.join("backups").join("before_010"),
+                    );
+                    *pre_complete_ns_h.lock().unwrap() = Some(ns);
+                },
+                |db| {
+                    let dst = checkpoint_db_data_dir(db).join("backups").join("before_010");
+                    crate::storage::backup::verify_backup(&dst).unwrap();
+                    if let Some(expected_ns) = *pre_complete_ns.lock().unwrap() {
+                        assert_eq!(
+                            checkpoint_read_backup_created_ns(&dst),
+                            expected_ns,
+                            "pre-existing complete backup must stay untouched"
+                        );
+                    }
+                    (
+                        db.custom_tables().sql_table_name("items").is_some(),
+                        db.migrations().is_applied("010_items").unwrap(),
+                        dst.join("BACKUP_MANIFEST.json").is_file(),
+                    )
+                },
+            );
+            assert_eq!(status, Some(400), "bak preexisting complete level={level}");
+            assert_eq!(got, want, "bak preexisting complete level={level}");
+            assert_eq!(got, (false, false, true));
+
+            // 4. Pre-existing .tmp file from before the migration -> 400, nothing deleted.
+            let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
+                "bak_preexisting_tmp",
+                level,
+                |db| {
+                    setup_span(db);
+                    let dst = checkpoint_db_data_dir(db).join("backups").join("before_010");
+                    fs::create_dir_all(&dst).unwrap();
+                    fs::write(dst.join("BACKUP_MANIFEST.json.tmp"), b"preexisting-tmp").unwrap();
+                    fs::write(dst.join("pre.bin"), b"preexisting-file").unwrap();
+                },
+                "/api/v1/admin/migrations/record",
+                &basic_body,
+                MigrationTestHookPoint::AfterStateWrite {
+                    stmt_idx: 0,
+                    action_idx: None,
+                },
+                |_| {},
+                |db| {
+                    let dst = checkpoint_db_data_dir(db).join("backups").join("before_010");
+                    (
+                        db.custom_tables().sql_table_name("items").is_some(),
+                        db.migrations().is_applied("010_items").unwrap(),
+                        fs::read(dst.join("BACKUP_MANIFEST.json.tmp")).unwrap(),
+                        fs::read(dst.join("pre.bin")).unwrap(),
+                    )
+                },
+            );
+            assert_eq!(status, Some(400), "bak preexisting tmp level={level}");
+            assert_eq!(got, want, "bak preexisting tmp level={level}");
+            assert_eq!(
+                got,
+                (
+                    false,
+                    false,
+                    b"preexisting-tmp".to_vec(),
+                    b"preexisting-file".to_vec(),
+                )
+            );
+        }
+    }
+
+    /// Non-helper edge cases for `BACKUP TO` migration resume:
+    /// - only `old.bin` (no `.tmp`) or a `.tmp` locked by the test -> 400, no record, nothing
+    ///   deleted, applied index moves;
+    /// - Unix non-root folder mode 0555 -> index stays, then 0755 -> goes through;
+    /// - Level 2 with a 244-letter export name -> I/O error (index stays), then 400 (index moves).
+    #[test]
+    fn migration_checkpoint_backup_to_no_helper_edge_cases() {
+        let basic_body = migration_json_body(
+            "010_items",
+            "statements",
+            &[
+                "BACKUP TO 'before_010'",
+                "CREATE TABLE items (id Int64) ENGINE = MergeTree() ORDER BY id",
+            ],
+        );
+        let cmd = det_migration_admin_write(
+            "/api/v1/admin/migrations/record",
+            basic_body.as_bytes(),
+        );
+        let make_ae = |level: u32| AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: cmd.to_log_bytes_issued(level, None, LogEnvelopeFlags::default()),
+            }],
+            leader_commit: 1,
+        };
+        let open_group = |raft_dir: PathBuf, db: Arc<TrajectDb>, level: u32| {
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19952".to_string());
+            let mut cfg = ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, raft_dir, db);
+            cfg.snapshot_threshold = 0;
+            let g = ShardRaftGroup::open(cfg).unwrap();
+            g.runtime.lock().unwrap().active_apply_level = level;
+            g
+        };
+        let stop_at_state_write = |dir: &Path, level: u32| {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            db.ingest_span(make_checkpoint_pitr_span("bak_edge_s1")).unwrap();
+            let g = open_group(dir.join("raft"), db.clone(), level);
+            g.handle_append_entries_deferred(&make_ae(level)).unwrap();
+            let mut stopped = false;
+            let r = with_migration_test_hook(
+                move |pt| {
+                    if !stopped
+                        && pt
+                            == (MigrationTestHookPoint::AfterStateWrite {
+                                stmt_idx: 0,
+                                action_idx: None,
+                            })
+                    {
+                        stopped = true;
+                        Err(DbError::Storage("stop before BACKUP TO".into()))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || g.apply_committed(),
+            );
+            assert!(r.is_err());
+            assert_eq!(g.last_applied_index(), 0);
+        };
+        let reopen_with_commit = |dir: &Path, level: u32| {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            let g = open_group(dir.join("raft"), db.clone(), level);
+            let commit_ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 1,
+                prev_log_term: 1,
+                entries: Vec::new(),
+                leader_commit: 1,
+            };
+            g.handle_append_entries_deferred(&commit_ae).unwrap();
+            (db, g)
+        };
+
+        for level in [1u32, 2, 3] {
+            // 1. Add only old.bin (no .tmp): 400, no record, nothing deleted, index moves.
+            {
+                let dir = temp_dir(&format!("bak_only_old_l{level}"));
+                stop_at_state_write(&dir, level);
+                let dst = dir.join("db").join("backups").join("before_010");
+                fs::create_dir_all(&dst).unwrap();
+                fs::write(dst.join("old.bin"), b"only-old").unwrap();
+
+                let (db, g) = reopen_with_commit(&dir, level);
+                g.apply_committed().unwrap();
+                assert_eq!(g.last_applied_index(), 1, "only old.bin level={level}");
+                let status = g
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .applied_http_responses
+                    .get(&1)
+                    .map(|r| r.0);
+                assert_eq!(status, Some(400), "only old.bin level={level}");
+                assert!(!db.migrations().is_applied("010_items").unwrap());
+                assert!(db.custom_tables().sql_table_name("items").is_none());
+                assert_eq!(fs::read(dst.join("old.bin")).unwrap(), b"only-old");
+                drop(g);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // 2. Add a .tmp file locked by the test: 400, no record, nothing deleted, index moves.
+            {
+                let dir = temp_dir(&format!("bak_locked_tmp_l{level}"));
+                stop_at_state_write(&dir, level);
+                let dst = dir.join("db").join("backups").join("before_010");
+                fs::create_dir_all(&dst).unwrap();
+                let tmp_path = dst.join("BACKUP_MANIFEST.json.tmp");
+                fs::write(&tmp_path, b"locked-tmp").unwrap();
+                fs::write(dst.join("old.bin"), b"keep-under-lock").unwrap();
+
+                let held_lock = fs::OpenOptions::new().write(true).open(&tmp_path).unwrap();
+                #[cfg(unix)]
+                crate::storage::backup::try_flock_exclusive(&held_lock).unwrap();
+
+                let (db, g) = reopen_with_commit(&dir, level);
+                g.apply_committed().unwrap();
+                assert_eq!(g.last_applied_index(), 1, "locked tmp level={level}");
+                let status = g
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .applied_http_responses
+                    .get(&1)
+                    .map(|r| r.0);
+                assert_eq!(status, Some(400), "locked tmp level={level}");
+                assert!(!db.migrations().is_applied("010_items").unwrap());
+                assert!(db.custom_tables().sql_table_name("items").is_none());
+                drop(held_lock);
+                assert_eq!(fs::read(&tmp_path).unwrap(), b"locked-tmp");
+                assert_eq!(fs::read(dst.join("old.bin")).unwrap(), b"keep-under-lock");
+                drop(g);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // 3. Unix non-root folder mode 0555: index stays; at 0755 it goes through.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                unsafe extern "C" {
+                    fn geteuid() -> u32;
+                }
+                // SAFETY: `geteuid` has no preconditions and cannot fail.
+                if unsafe { geteuid() } != 0 {
+                    struct RestoreMode(PathBuf);
+                    impl Drop for RestoreMode {
+                        fn drop(&mut self) {
+                            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                        }
+                    }
+
+                    let dir = temp_dir(&format!("bak_mode_0555_l{level}"));
+                    stop_at_state_write(&dir, level);
+                    let dst = dir.join("db").join("backups").join("before_010");
+                    fs::create_dir_all(&dst).unwrap();
+                    fs::write(dst.join("BACKUP_MANIFEST.json.tmp"), b"").unwrap();
+                    fs::write(dst.join("old.bin"), b"stuck-in-0555").unwrap();
+                    fs::set_permissions(&dst, fs::Permissions::from_mode(0o555)).unwrap();
+                    let _guard = RestoreMode(dst.clone());
+
+                    let (db, g) = reopen_with_commit(&dir, level);
+                    let halted = g.apply_committed();
+                    assert!(halted.is_err(), "mode 0555 must halt level={level}");
+                    assert_eq!(g.last_applied_index(), 0, "mode 0555 index must stay level={level}");
+                    assert!(dst.join("BACKUP_MANIFEST.json.tmp").is_file());
+                    assert!(dst.join("old.bin").is_file());
+
+                    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+                    g.apply_committed().unwrap();
+                    assert_eq!(g.last_applied_index(), 1, "mode 0755 must advance level={level}");
+                    let status = g
+                        .runtime
+                        .lock()
+                        .unwrap()
+                        .applied_http_responses
+                        .get(&1)
+                        .map(|r| r.0);
+                    assert_eq!(status, Some(200), "mode 0755 status level={level}");
+                    assert!(db.migrations().is_applied("010_items").unwrap());
+                    assert!(db.custom_tables().sql_table_name("items").is_some());
+                    crate::storage::backup::verify_backup(&dst).unwrap();
+                    assert!(!dst.join("old.bin").exists());
+                    drop(_guard);
+                    drop(g);
+                    drop(db);
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        // 4. Level 2 with an export name of 244 letters: I/O error first (index stays, .tmp
+        //    removed by PendingManifest::drop leaving partial files), then HTTP 400 (index moves).
+        {
+            let level = 2u32;
+            let dir = temp_dir("bak_export_244_io_then_400_l2");
+            let db_dir = dir.join("db");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            db.ingest_span(make_checkpoint_pitr_span("export_244_s1")).unwrap();
+            db.flush().unwrap();
+            let export_name_244 = "a".repeat(244);
+            match db.query(&format!(
+                "COPY spans TO '{export_name_244}' (FORMAT CSV)"
+            )) {
+                Ok(_) => {}
+                #[cfg(windows)]
+                Err(_) => {
+                    // If Windows MAX_PATH rejects a 244-char source path, calibrate so the source
+                    // fits below 260 chars while `backups/before_010/exports/<name>.restore.tmp`
+                    // overflows MAX_PATH on copy.
+                    let exports_len = db_dir.join("exports").to_string_lossy().len() + 1;
+                    let fallback_len = 250usize.saturating_sub(exports_len).max(1);
+                    let fallback_name = "a".repeat(fallback_len);
+                    db.query(&format!("COPY spans TO '{fallback_name}' (FORMAT CSV)"))
+                        .unwrap();
+                }
+                #[cfg(not(windows))]
+                Err(e) => panic!("244-letter COPY TO failed on Unix: {e}"),
+            }
+
+            let g = open_group(dir.join("raft"), db.clone(), level);
+            g.handle_append_entries_deferred(&make_ae(level)).unwrap();
+
+            let first = g.apply_committed();
+            assert!(
+                first.is_err(),
+                "244-letter export backup must fail first try with I/O error"
+            );
+            assert_eq!(g.last_applied_index(), 0);
+            let dst = db_dir.join("backups").join("before_010");
+            assert!(
+                !dst.join("BACKUP_MANIFEST.json.tmp").exists(),
+                "PendingManifest::drop must remove .tmp on I/O error"
+            );
+            assert!(
+                !dst.join("BACKUP_MANIFEST.json").exists(),
+                "failed backup must not publish manifest"
+            );
+            assert!(
+                fs::read_dir(&dst).unwrap().next().is_some(),
+                "earlier files copied before the 244-letter export must remain in destination"
+            );
+
+            // Second try: .tmp is absent so clear_interrupted_backup leaves partial files intact
+            // and BACKUP TO records HTTP 400 instead of looping forever.
+            g.apply_committed().unwrap();
+            assert_eq!(g.last_applied_index(), 1);
+            let status = g
+                .runtime
+                .lock()
+                .unwrap()
+                .applied_http_responses
+                .get(&1)
+                .map(|r| r.0);
+            assert_eq!(status, Some(400));
+            assert!(!db.migrations().is_applied("010_items").unwrap());
+            assert!(db.custom_tables().sql_table_name("items").is_none());
+            drop(g);
+            drop(db);
             let _ = fs::remove_dir_all(&dir);
         }
     }
