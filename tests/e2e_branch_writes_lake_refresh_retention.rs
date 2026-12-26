@@ -2111,3 +2111,446 @@ fn test_iceberg_plain_refresh_writer_flusher_compactor_race_zero_duplicates() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_branch_overlay_omits_reserved_cdc_prefix_attributes_across_reopen() {
+    let dir = tmp_dir("br_overlay_strip_cdc");
+    let _ = fs::remove_dir_all(&dir);
+    let open_db = || {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["admin-secret-cdc-ov".into()];
+        TrajectDb::open(cfg).unwrap()
+    };
+    let admin_hdr = ("authorization", "Bearer admin-secret-cdc-ov");
+
+    let db = open_db();
+    let known_str_payload = "stored-fastcdc-string-alpha-payload-9999";
+    let known_json_marker = "stored-fastcdc-json-alpha-payload-8888";
+    let known_json_payload = format!(r#"{{"secret":"{known_json_marker}"}}"#);
+    let known_str_hex = db
+        .put_blob_fastcdc(known_str_payload.as_bytes())
+        .unwrap()
+        .blob_hash
+        .to_hex();
+    let known_json_hex = db
+        .put_blob_fastcdc(known_json_payload.as_bytes())
+        .unwrap()
+        .blob_hash
+        .to_hex();
+    let unknown_hex = "1".repeat(64);
+
+    // Real long attribute `x` on `main` (>= 2048 bytes so it is offloaded via FastCDC).
+    let main_tid = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+    let main_tid_hex = main_tid.to_hex();
+    let main_sid = SpanId::from_hex("00f067aa0ba90201").unwrap();
+    let main_sid_hex = main_sid.to_hex();
+    let ov_override_sid = SpanId::from_hex("00f067aa0ba90202").unwrap();
+    let ov_unknown_str_sid = SpanId::from_hex("00f067aa0ba90203").unwrap();
+    let ov_known_json_sid = SpanId::from_hex("00f067aa0ba90204").unwrap();
+    let ov_unknown_json_sid = SpanId::from_hex("00f067aa0ba90205").unwrap();
+    let base_ns = 1_760_000_000_000_000_000u64;
+    let long_main_x = "m".repeat(3000);
+
+    let mut main_span = Span {
+        trace_id: main_tid,
+        span_id: main_sid,
+        name: "main_long_x".into(),
+        kind: SpanKind::Llm,
+        step_index: 1,
+        start_ns: base_ns + 1_000,
+        end_ns: base_ns + 2_000,
+        status: SpanStatus::Ok,
+        output_text: "main_output".into(),
+        ..Span::default()
+    };
+    main_span
+        .attributes
+        .insert("x".into(), JsonValue::String(long_main_x.clone()));
+    main_span
+        .attributes
+        .insert("keep".into(), JsonValue::String("main_keep".into()));
+
+    let base_to_override = Span {
+        trace_id: main_tid,
+        span_id: ov_override_sid,
+        name: "base_override_orig".into(),
+        kind: SpanKind::Llm,
+        step_index: 2,
+        start_ns: base_ns + 3_000,
+        end_ns: base_ns + 4_000,
+        status: SpanStatus::Ok,
+        output_text: "orig_output".into(),
+        ..Span::default()
+    };
+
+    db.ingest_spans(vec![main_span, base_to_override]).unwrap();
+    db.flush().unwrap();
+
+    db.create_branch("exp", Some("main"), "default", "")
+        .unwrap();
+
+    let mk_overlay_span = |sid: SpanId, step: u32, name: &str, out: &str, keep: &str, x_val: String| {
+        let mut sp = Span {
+            trace_id: main_tid,
+            span_id: sid,
+            name: name.into(),
+            kind: SpanKind::Llm,
+            step_index: step,
+            start_ns: base_ns + (step as u64) * 10_000,
+            end_ns: base_ns + (step as u64) * 10_000 + 500,
+            status: SpanStatus::Ok,
+            output_text: out.into(),
+            ..Span::default()
+        };
+        sp.attributes.insert("x".into(), JsonValue::String(x_val));
+        sp.attributes
+            .insert("keep".into(), JsonValue::String(keep.into()));
+        sp
+    };
+
+    let mut ov_known_str = mk_overlay_span(
+        ov_override_sid,
+        2,
+        "ov_known_str",
+        "out_known_str",
+        "k1",
+        format!("__tdb_cdc__:{known_str_hex}"),
+    );
+    ov_known_str.attributes.insert(
+        "mid".into(),
+        JsonValue::String("inline __tdb_cdc__:not_a_prefix".into()),
+    );
+    let ov_unknown_str = mk_overlay_span(
+        ov_unknown_str_sid,
+        3,
+        "ov_unknown_str",
+        "out_unknown_str",
+        "k2",
+        format!("__tdb_cdc__:{unknown_hex}"),
+    );
+    let ov_known_json = mk_overlay_span(
+        ov_known_json_sid,
+        4,
+        "ov_known_json",
+        "out_known_json",
+        "k3",
+        format!("__tdb_cdc_json__:{known_json_hex}"),
+    );
+    let ov_unknown_json = mk_overlay_span(
+        ov_unknown_json_sid,
+        5,
+        "ov_unknown_json",
+        "out_unknown_json",
+        "k4",
+        format!("__tdb_cdc_json__:{unknown_hex}"),
+    );
+
+    db.branches
+        .write_spans_to_branch(
+            "exp",
+            "default",
+            vec![ov_known_str, ov_unknown_str, ov_known_json, ov_unknown_json],
+        )
+        .unwrap();
+
+    let expected_overlays = [
+        (ov_override_sid.to_hex(), "ov_known_str", "out_known_str", "k1"),
+        (
+            ov_unknown_str_sid.to_hex(),
+            "ov_unknown_str",
+            "out_unknown_str",
+            "k2",
+        ),
+        (
+            ov_known_json_sid.to_hex(),
+            "ov_known_json",
+            "out_known_json",
+            "k3",
+        ),
+        (
+            ov_unknown_json_sid.to_hex(),
+            "ov_unknown_json",
+            "out_unknown_json",
+            "k4",
+        ),
+    ];
+
+    let assert_span_array = |spans_arr: &[JsonValue], label: &str| {
+        assert_eq!(spans_arr.len(), 5, "{label}: expected 1 main + 4 overlay spans");
+
+        let main_obj = spans_arr
+            .iter()
+            .find(|s| s.get("span_id").and_then(JsonValue::as_str) == Some(main_sid_hex.as_str()))
+            .unwrap_or_else(|| panic!("{label}: missing main base span"));
+        assert_eq!(
+            main_obj
+                .get("attributes")
+                .and_then(|a| a.get("x"))
+                .and_then(JsonValue::as_str),
+            Some(long_main_x.as_str()),
+            "{label}: real long x on main must remain intact in branch view"
+        );
+        assert_eq!(
+            main_obj
+                .get("attributes")
+                .and_then(|a| a.get("keep"))
+                .and_then(JsonValue::as_str),
+            Some("main_keep"),
+            "{label}: main keep attribute"
+        );
+
+        for (sid_hex, exp_name, exp_out, exp_keep) in &expected_overlays {
+            let sp = spans_arr
+                .iter()
+                .find(|s| s.get("span_id").and_then(JsonValue::as_str) == Some(sid_hex.as_str()))
+                .unwrap_or_else(|| panic!("{label}: missing overlay span {exp_name}"));
+            assert_eq!(sp.get("name").and_then(JsonValue::as_str), Some(*exp_name), "{label}: {exp_name} name");
+            assert_eq!(
+                sp.get("output_text").and_then(JsonValue::as_str),
+                Some(*exp_out),
+                "{label}: {exp_name} output_text"
+            );
+            let attrs = sp
+                .get("attributes")
+                .and_then(JsonValue::as_object)
+                .unwrap_or_else(|| panic!("{label}: {exp_name} missing attributes"));
+            assert!(
+                !attrs.contains_key("x"),
+                "{label}: {exp_name} must omit reserved-prefix attribute x, got {attrs:?}"
+            );
+            assert_eq!(
+                attrs.get("keep").and_then(JsonValue::as_str),
+                Some(*exp_keep),
+                "{label}: {exp_name} must retain other attributes"
+            );
+            if *exp_name == "ov_known_str" {
+                assert_eq!(
+                    attrs.get("mid").and_then(JsonValue::as_str),
+                    Some("inline __tdb_cdc__:not_a_prefix"),
+                    "{label}: mid-string attribute must remain intact"
+                );
+            }
+        }
+    };
+
+    let assert_all_read_paths = |db: &TrajectDb, phase: &str| {
+        // 1. REST: GET /api/v1/branches/exp/spans
+        let rest_resp = handle_request(
+            db,
+            &http_req("GET", "/api/v1/branches/exp/spans", "", vec![admin_hdr], ""),
+        );
+        assert_eq!(
+            rest_resp.status,
+            200,
+            "{phase} REST branch spans failed: {}",
+            String::from_utf8_lossy(&rest_resp.body)
+        );
+        let rest_raw = String::from_utf8_lossy(&rest_resp.body);
+        assert!(!rest_raw.contains(known_str_payload), "{phase} REST returned blob string");
+        assert!(!rest_raw.contains(known_json_marker), "{phase} REST returned blob json");
+        assert!(!rest_raw.contains(&unknown_hex), "{phase} REST returned unknown hash");
+        let rest_json = parse_body(&rest_resp);
+        let rest_spans = rest_json.get("spans").and_then(JsonValue::as_array).unwrap();
+        assert_span_array(rest_spans, &format!("{phase} REST"));
+
+        // 2. MCP: manage_branch action=spans
+        let mcp_resp = handle_request(
+            db,
+            &http_req(
+                "POST",
+                "/mcp",
+                "",
+                vec![admin_hdr],
+                r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"manage_branch","arguments":{"action":"spans","branch":"exp"}}}"#,
+            ),
+        );
+        assert_eq!(
+            mcp_resp.status,
+            200,
+            "{phase} MCP manage_branch spans HTTP status: {}",
+            String::from_utf8_lossy(&mcp_resp.body)
+        );
+        let mcp_raw = String::from_utf8_lossy(&mcp_resp.body);
+        assert!(!mcp_raw.contains(r#""isError":true"#), "{phase} MCP error: {mcp_raw}");
+        assert!(!mcp_raw.contains(known_str_payload), "{phase} MCP returned blob string");
+        assert!(!mcp_raw.contains(known_json_marker), "{phase} MCP returned blob json");
+        assert!(!mcp_raw.contains(&unknown_hex), "{phase} MCP returned unknown hash");
+        let mcp_env = parse_body(&mcp_resp);
+        let mcp_text = mcp_env
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or_else(|| panic!("{phase} MCP missing text payload: {mcp_raw}"));
+        let mcp_payload = json::parse(mcp_text).unwrap();
+        let mcp_spans = mcp_payload.get("spans").and_then(JsonValue::as_array).unwrap();
+        assert_span_array(mcp_spans, &format!("{phase} MCP"));
+
+        // 3. SQL: SELECT * FROM spans BRANCH 'exp'
+        let sql_resp = handle_request(
+            db,
+            &http_req(
+                "POST",
+                "/api/v1/query",
+                "",
+                vec![admin_hdr],
+                r#"{"query":"SELECT * FROM spans BRANCH 'exp'"}"#,
+            ),
+        );
+        assert_eq!(
+            sql_resp.status,
+            200,
+            "{phase} SQL BRANCH query failed: {}",
+            String::from_utf8_lossy(&sql_resp.body)
+        );
+        let sql_raw = String::from_utf8_lossy(&sql_resp.body);
+        assert!(!sql_raw.contains(known_str_payload), "{phase} SQL returned blob string");
+        assert!(!sql_raw.contains(known_json_marker), "{phase} SQL returned blob json");
+        assert!(!sql_raw.contains(&unknown_hex), "{phase} SQL returned unknown hash");
+        let sql_json = parse_body(&sql_resp);
+        let rows = sql_json.get("rows").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(rows.len(), 5, "{phase} SQL expected 5 rows");
+
+        let find_row = |sid: &str| {
+            rows.iter()
+                .find(|r| r.get("span_id").and_then(JsonValue::as_str) == Some(sid))
+                .and_then(JsonValue::as_object)
+                .unwrap_or_else(|| panic!("{phase} SQL missing span_id {sid} in {rows:?}"))
+        };
+        let parse_attrs = |cell: &JsonValue| -> BTreeMap<String, JsonValue> {
+            match cell {
+                JsonValue::Object(m) => m.clone(),
+                JsonValue::String(s) => json::parse(s)
+                    .unwrap()
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                other => panic!("{phase} SQL unexpected attributes cell: {other:?}"),
+            }
+        };
+
+        let main_row = find_row(&main_sid_hex);
+        let main_attrs = parse_attrs(main_row.get("attributes").unwrap());
+        assert_eq!(
+            main_attrs.get("x").and_then(JsonValue::as_str),
+            Some(long_main_x.as_str()),
+            "{phase} SQL: real long x on main must remain intact"
+        );
+        for (sid_hex, exp_name, _exp_out, exp_keep) in &expected_overlays {
+            let row = find_row(sid_hex);
+            assert_eq!(
+                row.get("name").and_then(JsonValue::as_str),
+                Some(*exp_name),
+                "{phase} SQL {exp_name} name"
+            );
+            let attrs = parse_attrs(row.get("attributes").unwrap());
+            assert!(
+                !attrs.contains_key("x"),
+                "{phase} SQL {exp_name} must omit attribute x, got {attrs:?}"
+            );
+            assert_eq!(
+                attrs.get("keep").and_then(JsonValue::as_str),
+                Some(*exp_keep),
+                "{phase} SQL {exp_name} keep"
+            );
+            if *exp_name == "ov_known_str" {
+                assert_eq!(
+                    attrs.get("mid").and_then(JsonValue::as_str),
+                    Some("inline __tdb_cdc__:not_a_prefix"),
+                    "{phase} SQL: mid-string attribute must remain intact"
+                );
+            }
+        }
+
+        // Also verify output_text explicitly via SQL projection.
+        let sql_out_res = db
+            .query("SELECT span_id, output_text FROM spans BRANCH 'exp'")
+            .unwrap();
+        for (sid_hex, exp_name, exp_out, _) in &expected_overlays {
+            let row = sql_out_res
+                .rows
+                .iter()
+                .find(|r| r[0].as_str() == Some(sid_hex.as_str()))
+                .unwrap_or_else(|| panic!("{phase} SQL output_text missing {exp_name}"));
+            assert_eq!(
+                row[1].as_str(),
+                Some(*exp_out),
+                "{phase} SQL {exp_name} output_text"
+            );
+        }
+
+        let cnt_res = db
+            .query("SELECT count() FROM spans BRANCH 'exp' WHERE attributes.x LIKE '%alpha%'")
+            .unwrap();
+        assert_eq!(cnt_res.rows[0][0].as_i64(), Some(0), "{phase} SQL LIKE count must be 0");
+    };
+
+    assert_all_read_paths(&db, "before_reopen");
+    drop(db);
+
+    let db = open_db();
+    assert_all_read_paths(&db, "after_reopen");
+
+    // Merging the branch with stored reserved-prefix attributes into main returns 400.
+    let merge_resp = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            vec![admin_hdr],
+            r#"{"source":"exp","target":"main","policy":"source_wins"}"#,
+        ),
+    );
+    assert_eq!(
+        merge_resp.status,
+        400,
+        "merging branch with reserved prefix attributes into main must return 400, got {}: {}",
+        merge_resp.status,
+        String::from_utf8_lossy(&merge_resp.body)
+    );
+
+    // Real long `x` on `main` remains intact after the refused merge and after another reopen.
+    let assert_main_intact = |db: &TrajectDb, phase: &str| {
+        let main_rest = handle_request(
+            db,
+            &http_req(
+                "GET",
+                &format!("/api/v1/traces/{main_tid_hex}/spans"),
+                "",
+                vec![admin_hdr],
+                "",
+            ),
+        );
+        assert_eq!(main_rest.status, 200, "{phase} main trace spans");
+        let main_arr = parse_body(&main_rest);
+        let arr = main_arr.as_array().unwrap();
+        let main_sp = arr
+            .iter()
+            .find(|s| s.get("span_id").and_then(JsonValue::as_str) == Some(main_sid_hex.as_str()))
+            .unwrap();
+        assert_eq!(
+            main_sp
+                .get("attributes")
+                .and_then(|a| a.get("x"))
+                .and_then(JsonValue::as_str),
+            Some(long_main_x.as_str()),
+            "{phase}: long x on main must remain intact"
+        );
+        assert!(
+            arr.iter()
+                .all(|s| s.get("name").and_then(JsonValue::as_str) != Some("ov_unknown_str")),
+            "{phase}: refused merge must not write overlay spans to main"
+        );
+    };
+
+    assert_main_intact(&db, "after_refused_merge");
+    drop(db);
+    let db = open_db();
+    assert_main_intact(&db, "after_final_reopen");
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

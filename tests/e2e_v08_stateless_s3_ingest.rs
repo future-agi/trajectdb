@@ -480,7 +480,7 @@ fn test_e2e_progressive_backward_in_time_early_stop_scanning() {
         .unwrap();
     assert_eq!(res_gpt.spans.len(), 10);
     assert!(res_gpt.spans.iter().all(|s| s.model == "gpt-4o"));
-    // Hour 11 is claude-sonnet-4 (pruned via inline manifest zonemap with 0 GETs!),
+    // Hour 11 is audit-sonnet-4 (pruned via inline manifest zonemap with 0 GETs!),
     // Hour 10 is gpt-4o (15 spans -> satisfies LIMIT 10!), Hours 0..=9 skipped via early-stop!
     assert_eq!(res_gpt.segments_pruned_zonemap, 1);
     assert_eq!(res_gpt.segments_scanned, 1);
@@ -1043,7 +1043,7 @@ fn test_e2e_p1_bounded_retry_buffer_backpressure() {
         .collect();
 
     // Simulate S3 outage: batch1 fits within max_retry_bytes so it is retained in the bounded
-    // retry buffer and acknowledged (`Ok`, `flushed=false`) to avoid duplicate OTLP retries (TRA-55).
+    // retry buffer and acknowledged (`Ok`, `flushed=false`) to avoid duplicate OTLP retries.
     outage_store.outage.store(true, Ordering::SeqCst);
     let r1_retained = ingestor
         .ingest_spans(batch1)
