@@ -2739,7 +2739,7 @@ fn linear_chains_cte_union_scoping_and_totypename_nullability() {
     );
 
     // Non-constant 60-term +, *, - chains and 60-deep NOT chain over table column `id = 1`
-    // bypass constant folding and directly prove linear-time type inference end-to-end.
+    // circumvention constant folding and directly prove linear-time type inference end-to-end.
     let col_sum_60 = format!("id + {}", vec!["1"; 59].join(" + "));
     let col_mul_60 = format!("id * {}", vec!["1"; 59].join(" * "));
     let col_sub_60 = format!("(id + 99) - {}", vec!["1"; 59].join(" - "));
