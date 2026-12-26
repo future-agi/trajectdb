@@ -24754,12 +24754,124 @@ fn extract_failing_shard_rollback_plan(
     }
 }
 
+fn extract_migration_version_from_body(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let val = json::parse(text).ok()?;
+    val.get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn build_rebalance_migration_conflict_response(
+    mig_info: Option<(&str, &str)>,
+    roll_forward_active: bool,
+) -> HttpResponse {
+    let mut obj = BTreeMap::new();
+    let msg = match mig_info {
+        Some((mig_id, phase)) => {
+            obj.insert("migration_id".into(), JsonValue::String(mig_id.to_string()));
+            obj.insert("phase".into(), JsonValue::String(phase.to_string()));
+            if roll_forward_active && phase == RebalancePhase::Committed.as_str() {
+                format!(
+                    "shard rebalance '{mig_id}' is in phase {phase} with roll-forward still \
+                     in progress: no migration was run; retry after the rebalance finishes"
+                )
+            } else {
+                format!(
+                    "shard rebalance '{mig_id}' is in phase {phase}: no migration was run; \
+                     retry after the rebalance finishes"
+                )
+            }
+        }
+        None => {
+            obj.insert("phase".into(), JsonValue::String("ROLL_FORWARD".into()));
+            "shard rebalance roll-forward is in progress: no migration was run; \
+             retry after the rebalance finishes"
+                .to_string()
+        }
+    };
+    obj.insert("error".into(), JsonValue::String(msg));
+    HttpResponse::json(409, JsonValue::Object(obj).to_canonical_string())
+}
+
+/// Refuse a migration broadcast with HTTP 409 while a shard rebalance is in flight or a
+/// coordinator roll-forward copy is still running, unless every endpoint of `snapshot_ring`
+/// already lists the migration's `version` (so idempotent retries of applied versions remain a
+/// no-op returning 200).
+fn check_migration_blocked_by_active_rebalance(
+    state: &CoordinatorState,
+    snapshot_ring: &ConsistentHashRing,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+) -> Option<HttpResponse> {
+    let (in_flight, mut mig_info) = match state.active_migration.read() {
+        Ok(g) => match g.as_ref() {
+            Some(m) => (
+                m.phase.is_in_flight(),
+                Some((m.migration_id.clone(), m.phase.as_str().to_string())),
+            ),
+            None => (false, None),
+        },
+        Err(_) => return Some(HttpResponse::error_json(500, "rebalance lock poisoned")),
+    };
+    let roll_forward_active = state.roll_forward_in_progress.load(Ordering::Acquire);
+    if !in_flight && !roll_forward_active {
+        return None;
+    }
+    if roll_forward_active
+        && mig_info.is_none()
+        && let Ok(g) = state.active_migration.read()
+        && let Some(m) = g.as_ref()
+    {
+        mig_info = Some((m.migration_id.clone(), m.phase.as_str().to_string()));
+    }
+    if let Some(version) = extract_migration_version_from_body(body) {
+        let shards = snapshot_ring.all_shards();
+        let recorded_everywhere = !shards.is_empty()
+            && shards.iter().all(|s| !s.endpoints.is_empty())
+            && shards.iter().all(|s| {
+                s.endpoints.iter().all(|ep| {
+                    fetch_shard_migration_recorded(
+                        state,
+                        std::slice::from_ref(ep),
+                        fwd_hdrs,
+                        &version,
+                    ) == Some(true)
+                })
+            });
+        if recorded_everywhere {
+            return None;
+        }
+    }
+    let info_ref = mig_info.as_ref().map(|(id, ph)| (id.as_str(), ph.as_str()));
+    Some(build_rebalance_migration_conflict_response(
+        info_ref,
+        roll_forward_active,
+    ))
+}
+
 fn broadcast_admin_all_replicas(
     state: &CoordinatorState,
     path: &str,
     body: &[u8],
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
+    // Register as an in-flight write under the current routing epoch and hold the guard until
+    // broadcast finishes, using its ring snapshot in both the Multi-Raft and direct-replica
+    // branches. An incoming rebalance then waits in PREPARING (up to 15 s) for this migration
+    // to finish before starting backfill, or aborts with 503.
+    let (_write_guard, snapshot_ring, _dual) = match state.enter_write_snapshot() {
+        Ok(v) => v,
+        Err(msg) => return HttpResponse::error_json(500, &msg),
+    };
+    if let Some(refused) =
+        check_migration_blocked_by_active_rebalance(state, &snapshot_ring, body, fwd_hdrs)
+    {
+        return refused;
+    }
+
     let create_candidates = extract_migration_create_table_candidates(body);
     // A batch whose statements are reversible only through their `down` statements must not get
     // the CREATE-only fallback rollback on a failing shard that reports no inverses: that would
@@ -24779,15 +24891,11 @@ fn broadcast_admin_all_replicas(
                  release; send the migration without 'down'",
             );
         }
-        let shards: Vec<(u32, usize, Vec<String>)> = {
-            let Ok(ring) = state.ring.read() else {
-                return HttpResponse::error_json(500, "shard ring lock poisoned");
-            };
-            ring.all_shards()
-                .into_iter()
-                .map(|s| (s.shard_id, s.endpoints.len().max(1), s.endpoints.clone()))
-                .collect()
-        };
+        let shards: Vec<(u32, usize, Vec<String>)> = snapshot_ring
+            .all_shards()
+            .into_iter()
+            .map(|s| (s.shard_id, s.endpoints.len().max(1), s.endpoints.clone()))
+            .collect();
         if shards.is_empty() {
             return HttpResponse::error_json(503, "no shards registered");
         }
@@ -25098,18 +25206,14 @@ fn broadcast_admin_all_replicas(
     let qualified_inverse_rewrites = migration_qualified_inverse_rewrites(body);
     let stamped_body = stamped_body_vec.as_slice();
 
-    let endpoints: Vec<(u32, String)> = {
-        let Ok(ring) = state.ring.read() else {
-            return HttpResponse::error_json(500, "shard ring lock poisoned");
-        };
-        ring.all_shards()
-            .into_iter()
-            .flat_map(|s| {
-                let sid = s.shard_id;
-                s.endpoints.clone().into_iter().map(move |ep| (sid, ep))
-            })
-            .collect()
-    };
+    let endpoints: Vec<(u32, String)> = snapshot_ring
+        .all_shards()
+        .into_iter()
+        .flat_map(|s| {
+            let sid = s.shard_id;
+            s.endpoints.clone().into_iter().map(move |ep| (sid, ep))
+        })
+        .collect();
     if endpoints.is_empty() {
         return HttpResponse::error_json(503, "no shards registered");
     }
@@ -53502,6 +53606,184 @@ mod tests {
                 "a refused migration must reach no replica: {requests:?}"
             );
         }
+        drop(coord);
+    }
+
+    /// A coordinator whose active migration already transitioned to `COMMITTED` while its
+    /// post-cutover roll-forward latch (`roll_forward_in_progress`) is still held must refuse
+    /// unrecorded migrations with HTTP 409 ("no migration was run", naming the move id and
+    /// phase) without sending `POST /api/v1/admin/migrations/record` to any shard, while still
+    /// allowing an idempotent retry of a version already listed on every endpoint of the ring.
+    #[test]
+    fn coordinator_refuses_migration_while_committed_roll_forward_in_progress() {
+        let spawn_history_shard = |history_json: &'static str| -> (String, Arc<Mutex<Vec<String>>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_t = seen.clone();
+            let _ = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut s) = stream else { continue };
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break Some(p + 4);
+                                }
+                            }
+                        }
+                    };
+                    let Some(head_end) = head_end else { continue };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let body_len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while buf.len() < head_end + body_len {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    if let Ok(mut g) = seen_t.lock() {
+                        g.push(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                    let resp_body = if head.starts_with("get /api/v1/admin/migrations") {
+                        history_json
+                    } else {
+                        r#"{"status":"applied"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            (addr, seen)
+        };
+
+        let (s0, s0_seen) = spawn_history_shard(
+            r#"{"migrations":[{"version":"v_recorded_everywhere"},{"version":"v_only_s0"}]}"#,
+        );
+        let (s1, s1_seen) = spawn_history_shard(
+            r#"{"migrations":[{"version":"v_recorded_everywhere"}]}"#,
+        );
+        let ring = parse_shard_spec(&format!("0=http://{s0},1=http://{s1}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        let mut mig = ActiveMigration::new(1, vec![format!("http://{s1}")], ring);
+        mig.migration_id = "rebal-1-rf-test".into();
+        mig.phase = RebalancePhase::Committed;
+        mig.dual_write_active = false;
+        *st.active_migration.write().unwrap() = Some(mig);
+        st.roll_forward_in_progress.store(true, Ordering::Release);
+
+        let clear_seen = || {
+            s0_seen.lock().unwrap().clear();
+            s1_seen.lock().unwrap().clear();
+        };
+        let count_record_posts = |seen: &Arc<Mutex<Vec<String>>>| -> usize {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("POST /api/v1/admin/migrations/record "))
+                .count()
+        };
+
+        // 1. COMMITTED + roll_forward_in_progress with a fresh version: 409, no shard receives POST.
+        clear_seen();
+        let fresh_body = br#"{"version":"900","statements":["DELETE USER 'u1'"]}"#;
+        let resp =
+            broadcast_admin_all_replicas(st, "/api/v1/admin/migrations/record", fresh_body, &[]);
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 409, "{text}");
+        assert!(text.contains("no migration was run"), "{text}");
+        assert!(text.contains("rebal-1-rf-test"), "{text}");
+        assert!(text.contains("COMMITTED"), "{text}");
+        let parsed = json::parse(&text).unwrap();
+        assert_eq!(
+            parsed.get("migration_id").and_then(|v| v.as_str()),
+            Some("rebal-1-rf-test")
+        );
+        assert_eq!(
+            parsed.get("phase").and_then(|v| v.as_str()),
+            Some("COMMITTED")
+        );
+        assert_eq!(count_record_posts(&s0_seen), 0, "s0 must not run migration");
+        assert_eq!(count_record_posts(&s1_seen), 0, "s1 must not run migration");
+
+        // 2. Version recorded on only one shard (not every endpoint): still 409, no shard receives POST.
+        clear_seen();
+        let partial_body = br#"{"version":"v_only_s0","statements":["DELETE USER 'u1'"]}"#;
+        let resp =
+            broadcast_admin_all_replicas(st, "/api/v1/admin/migrations/record", partial_body, &[]);
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 409, "{text}");
+        assert!(text.contains("no migration was run"), "{text}");
+        assert_eq!(count_record_posts(&s0_seen), 0);
+        assert_eq!(count_record_posts(&s1_seen), 0);
+
+        // 3. Version already recorded on every endpoint of the ring: exception allows retry -> 200.
+        clear_seen();
+        let repeat_body =
+            br#"{"version":"v_recorded_everywhere","statements":["DELETE USER 'u1'"]}"#;
+        let resp =
+            broadcast_admin_all_replicas(st, "/api/v1/admin/migrations/record", repeat_body, &[]);
+        assert_eq!(
+            resp.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&resp.body)
+        );
+
+        // 4. Every in-flight phase without roll_forward_in_progress also refuses fresh versions with 409.
+        st.roll_forward_in_progress.store(false, Ordering::Release);
+        for (phase, expected_phase) in [
+            (RebalancePhase::Preparing, "PREPARING"),
+            (RebalancePhase::Backfilling, "BACKFILLING"),
+            (RebalancePhase::Verifying, "VERIFYING"),
+            (RebalancePhase::Pruning, "PRUNING"),
+        ] {
+            clear_seen();
+            st.active_migration.write().unwrap().as_mut().unwrap().phase = phase;
+            let resp = broadcast_admin_all_replicas(
+                st,
+                "/api/v1/admin/migrations/record",
+                fresh_body,
+                &[],
+            );
+            let text = String::from_utf8_lossy(&resp.body).into_owned();
+            assert_eq!(resp.status, 409, "phase={expected_phase}: {text}");
+            assert!(text.contains("no migration was run"), "{text}");
+            assert!(text.contains("rebal-1-rf-test"), "{text}");
+            assert!(text.contains(expected_phase), "{text}");
+            assert_eq!(count_record_posts(&s0_seen), 0);
+            assert_eq!(count_record_posts(&s1_seen), 0);
+        }
+
+        // 5. Once COMMITTED and roll_forward_in_progress is false, fresh version runs on all shards -> 200.
+        clear_seen();
+        st.active_migration.write().unwrap().as_mut().unwrap().phase = RebalancePhase::Committed;
+        let resp =
+            broadcast_admin_all_replicas(st, "/api/v1/admin/migrations/record", fresh_body, &[]);
+        assert_eq!(
+            resp.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert_eq!(count_record_posts(&s0_seen), 1);
+        assert_eq!(count_record_posts(&s1_seen), 1);
         drop(coord);
     }
 
