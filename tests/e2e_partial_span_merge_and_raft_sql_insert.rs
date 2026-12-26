@@ -2508,6 +2508,10 @@ fn partial_span_merge_chunks_large_hydrated_batches() {
     }
 }
 
+/// Regression guard: verifies that chunking hydrated partial-merge batches into 64 MiB parts
+/// preserves all-or-nothing refusal before any part commits when a reserved internal FastCDC blob
+/// pointer prefix appears in a deferred part (both on a deferred hydrated row and on a deferred
+/// trailing row without long text).
 #[test]
 fn partial_span_merge_chunked_batch_refuses_reserved_prefix_in_last_part() {
     let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
@@ -2521,6 +2525,7 @@ fn partial_span_merge_chunked_batch_refuses_reserved_prefix_in_last_part() {
             build_large_partial_merge_batch(tid, count, &big_p, versioned);
         let last_sid = format!("{:016x}", 0x00f0_67aa_0ba9_0000u64 + (count - 1) as u64);
         let ver2 = if versioned { r#","_version":2"# } else { "" };
+        let mut with_bad_tail = second_parts.clone();
         second_parts[count - 1] = parse_span(&format!(
             r#"{{"trace_id":"{tid}","span_id":"{last_sid}","output":"4","status":"OK","end_ns":1760000001000000000,"attributes":{{"x":"{reserved_ptr}"}}{ver2}}}"#
         ));
@@ -2531,6 +2536,28 @@ fn partial_span_merge_chunked_batch_refuses_reserved_prefix_in_last_part() {
                 db.ingest_spans(chunk.to_vec()).unwrap();
             }
             let gc_before = db.group_commit_stats().0;
+            // Also guard a deferred trailing brand-new span without long text carrying the
+            // reserved prefix after the 64 MiB cut (all 200 preceding rows are clean).
+            let tail_sid = format!("{:016x}", 0x00f0_67aa_0ba9_0000u64 + count as u64);
+            with_bad_tail.push(parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{tail_sid}","name":"tail","start_ns":1760000000000000000,"end_ns":1760000001000000000,"attributes":{{"x":"{reserved_ptr}"}}{ver2}}}"#
+            )));
+            let tail_err = db
+                .ingest_spans_dedup(with_bad_tail)
+                .expect_err("reserved prefix in deferred trailing row must refuse the entire batch");
+            match tail_err {
+                trajectdb::DbError::InvalidArgument(ref msg)
+                    if msg.contains("reserved internal FastCDC blob pointer prefix") => {}
+                other => panic!(
+                    "{tag}: expected InvalidArgument for deferred trailing row, got {other:?}"
+                ),
+            }
+            assert_eq!(
+                db.group_commit_stats().0,
+                gc_before,
+                "{tag}: refused trailing-row batch must not commit any chunk"
+            );
+
             let err = db
                 .ingest_spans_dedup(second_parts)
                 .expect_err("reserved prefix in last part must refuse the entire batch");

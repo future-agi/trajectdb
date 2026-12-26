@@ -53593,9 +53593,9 @@ mod tests {
     /// 1. Applies the log entries cleanly on Store A (proving the fail point never fires inside
     ///    replicated apply).
     /// 2. On Store B, runs `ingest_spans_lww_trusted` on the second-parts batch up to the fail
-    ///    point between parts so only a prefix of spans (plus the trailing short span) has output,
-    ///    then applies the replicated entry and verifies rows and `sum(cost_usd)` MV state match
-    ///    Store A bit-for-bit both live and after reopen.
+    ///    point between parts so only a strict prefix of long spans has output (the trailing short
+    ///    span is deferred), then applies the replicated entry and verifies whole encoded rows and
+    ///    `sum(cost_usd)` MV state match Store A bit-for-bit both live and after reopen.
     #[test]
     fn level3_chunked_partial_span_merge_fail_point_child() {
         use crate::cluster::apply_level::{
@@ -53713,22 +53713,22 @@ mod tests {
             let mut hydrated = db.get_trace_spans_hydrated_by_str(tid).unwrap();
             assert_eq!(hydrated.len(), total_count, "{label}: hydrated row count");
             hydrated.sort_by_key(|a| a.span_id.to_hex());
-            let rows: Vec<(String, String, String, u64, u64, Option<String>)> = hydrated
-                .into_iter()
-                .map(|s| {
-                    (
-                        s.span_id.to_hex(),
-                        s.name,
-                        s.output_text,
-                        s.cost_usd.to_bits(),
-                        s.end_ns,
-                        s.attributes
-                            .get("p")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_owned),
-                    )
-                })
-                .collect();
+            for (i, sp) in hydrated.iter().enumerate() {
+                assert_eq!(sp.output_text, "4", "{label}: row {i} must have output 4");
+                if i < long_count {
+                    assert_eq!(
+                        sp.attributes.get("p").and_then(|v| v.as_str()),
+                        Some(big_p.as_str()),
+                        "{label}: row {i} must keep full p"
+                    );
+                } else {
+                    assert!(
+                        !sp.attributes.contains_key("p"),
+                        "{label}: tail row without long text must have no p"
+                    );
+                }
+            }
+            let encoded_rows: Vec<Vec<u8>> = hydrated.iter().map(Span::encode_bin).collect();
             let mv_res = db
                 .query("SELECT countMerge(c), sumMerge(s) FROM mv_cost_sum")
                 .unwrap();
@@ -53736,7 +53736,7 @@ mod tests {
             let mv_cnt = mv_res.rows[0][0].as_i64().unwrap();
             let mv_sum_bits = mv_res.rows[0][1].as_f64().unwrap().to_bits();
             assert_eq!(mv_cnt as usize, total_count, "{label}: MV count mismatch");
-            (rows, mv_cnt, mv_sum_bits)
+            (encoded_rows, mv_cnt, mv_sum_bits)
         };
 
         // Store A: apply all log entries cleanly while fail point is armed (must never fire inside
@@ -53776,17 +53776,38 @@ mod tests {
         assert_eq!(mid_rows.len(), total_count);
         let with_output = mid_rows.iter().filter(|s| s.output_text == "4").count();
         assert!(
-            with_output > 0 && with_output < total_count,
-            "expected only some spans to have output after fail point, got {with_output}/{total_count}"
+            with_output > 0 && with_output < long_count,
+            "expected only a strict prefix of long spans to have output after fail point, got {with_output}/{long_count}"
+        );
+        let tail_mid = mid_rows
+            .iter()
+            .find(|s| s.span_id.to_hex() == tail_sid)
+            .expect("tail span must exist before replay");
+        assert!(
+            tail_mid.output_text.is_empty(),
+            "trailing short span must be deferred with later parts, got output {:?}",
+            tail_mid.output_text
         );
 
         let out_b = grp_b.apply_single_entry(&part2_entry, false).unwrap();
         assert!(out_b.apply_error.is_none(), "store_b part2 replay: {:?}", out_b.apply_error);
         let state_b_live = snapshot_rows_and_mv(&db_b, "store_b live");
 
-        assert_eq!(
-            state_a_live.0, state_b_live.0,
-            "rows on store A and store B must be identical (live)"
+        let assert_encoded_rows_eq = |lhs: &[Vec<u8>], rhs: &[Vec<u8>], label: &str| {
+            assert_eq!(lhs.len(), rhs.len(), "{label}: row count mismatch");
+            for (idx, (a, b)) in lhs.iter().zip(rhs.iter()).enumerate() {
+                assert!(
+                    a == b,
+                    "{label}: whole encoded row {idx} differed (lhs {} bytes vs rhs {} bytes)",
+                    a.len(),
+                    b.len()
+                );
+            }
+        };
+        assert_encoded_rows_eq(
+            &state_a_live.0,
+            &state_b_live.0,
+            "whole rows on store A and store B (live)",
         );
         assert_eq!(
             state_a_live.1, state_b_live.1,
@@ -53796,21 +53817,14 @@ mod tests {
             state_a_live.2, state_b_live.2,
             "MV sum(cost_usd) bits on store A and store B must be identical (live)"
         );
-        for (i, row) in state_a_live.0.iter().enumerate() {
-            assert_eq!(row.2, "4", "row {i} must have output 4");
-            if i < long_count {
-                assert_eq!(row.5.as_deref(), Some(big_p.as_str()), "row {i} must keep full p");
-            } else {
-                assert_eq!(row.5, None, "tail row without long text must have no p");
-            }
-        }
 
         drop(grp_a);
         drop(grp_b);
         drop(db_a);
         drop(db_b);
 
-        // Reopen both stores and verify rows + MV state stay identical.
+        // Reopen both stores and verify whole rows + MV state stay identical across both stores
+        // (and whole rows survive reopen unchanged).
         let mut cfg_a = DbConfig::new(&db_dir_a);
         cfg_a.auto_cost_estimation = false;
         let mut cfg_b = DbConfig::new(&db_dir_b);
@@ -53819,10 +53833,27 @@ mod tests {
         let reopened_b = TrajectDb::open(cfg_b).unwrap();
         let state_a_reopen = snapshot_rows_and_mv(&reopened_a, "store_a reopen");
         let state_b_reopen = snapshot_rows_and_mv(&reopened_b, "store_b reopen");
-        assert_eq!(state_a_reopen, state_a_live, "store A must survive reopen unchanged");
+        assert_encoded_rows_eq(
+            &state_a_reopen.0,
+            &state_a_live.0,
+            "store A whole rows live vs reopen",
+        );
         assert_eq!(
-            state_a_reopen, state_b_reopen,
-            "reopened rows and MV sum(cost_usd) on store A and store B must be identical"
+            state_a_reopen.1, state_a_live.1,
+            "store A MV count must survive reopen unchanged"
+        );
+        assert_encoded_rows_eq(
+            &state_a_reopen.0,
+            &state_b_reopen.0,
+            "reopened whole rows on store A and store B",
+        );
+        assert_eq!(
+            state_a_reopen.1, state_b_reopen.1,
+            "reopened MV count on store A and store B must be identical"
+        );
+        assert_eq!(
+            state_a_reopen.2, state_b_reopen.2,
+            "reopened MV sum(cost_usd) bits on store A and store B must be identical"
         );
     }
 
@@ -53853,6 +53884,324 @@ mod tests {
             "child must hit lww_between_hydrated_parts and pass; status {:?}, stdout: {stdout}, stderr: {stderr}",
             out.status
         );
+        Ok(())
+    }
+
+    /// Regression test: view-feed order during 64 MiB chunked hydrated partial span merges must be
+    /// completely independent of where a partial replay cut falls, matching single-pass batch order
+    /// (all living rows in batch order, followed by all deletes last).
+    ///
+    /// Tests Store B receiving the first 30 or first 64 second parts via `ingest_spans_lww_trusted`
+    /// before replaying the full replicated entry, both without a delete (with a trailing short
+    /// span whose `cost_usd` shifts IEEE-754 summation rounding) and with a delete of another
+    /// high-cost span at the end of the entry. Asserts exact `f64::to_bits()` parity on
+    /// `sum(cost_usd)` and whole-row `Span::encode_bin()` parity with clean Store A (live and
+    /// reopened).
+    #[test]
+    fn level3_chunked_partial_span_merge_view_order_independent_of_cut() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_SPAN_MERGE_LONG_VALUES,
+        };
+
+        let root = temp_dir("chunked_merge_view_order_cut_independent");
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let long_count = 200usize;
+        let living_count = long_count + 1;
+        let big_p = "b".repeat(1_048_576);
+        let costs = [0.1f64, 0.2f64, 0.3f64];
+        let mv_sql = "CREATE MATERIALIZED VIEW mv_cost_sum ENGINE = AggregatingMergeTree() ORDER BY tuple()                       AS SELECT countState() AS c, sumState(cost_usd) AS s FROM spans";
+
+        let open_store = |name: &str| -> (PathBuf, Arc<TrajectDb>, Arc<ShardRaftGroup>) {
+            let store_dir = root.join(name);
+            let db_dir = store_dir.join("db");
+            let raft_dir = store_dir.join("raft");
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_SPAN_MERGE_LONG_VALUES),
+            )
+            .unwrap();
+            let mut cfg = DbConfig::new(&db_dir);
+            cfg.auto_cost_estimation = false;
+            let db = Arc::new(TrajectDb::open(cfg).unwrap());
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir,
+                Arc::clone(&db),
+            ))
+            .unwrap();
+            (db_dir, db, group)
+        };
+
+        let snapshot_rows_and_mv = |db: &TrajectDb, label: &str| {
+            let trace_id = TraceId::parse_flexible(tid).unwrap();
+            let raw = db.get_trace_spans(&trace_id).unwrap();
+            assert_eq!(raw.len(), living_count, "{label}: raw row count");
+            let mut hydrated = db.get_trace_spans_hydrated_by_str(tid).unwrap();
+            assert_eq!(hydrated.len(), living_count, "{label}: hydrated row count");
+            hydrated.sort_by_key(|a| a.span_id.to_hex());
+            for (i, sp) in hydrated.iter().enumerate() {
+                assert_eq!(sp.output_text, "4", "{label}: row {i} must have output 4");
+                if i < long_count {
+                    assert_eq!(
+                        sp.attributes.get("p").and_then(|v| v.as_str()),
+                        Some(big_p.as_str()),
+                        "{label}: row {i} must keep full p"
+                    );
+                } else {
+                    assert!(
+                        !sp.attributes.contains_key("p"),
+                        "{label}: tail row without long text must have no p"
+                    );
+                }
+            }
+            let encoded_rows: Vec<Vec<u8>> = hydrated.iter().map(Span::encode_bin).collect();
+            let mv_res = db
+                .query("SELECT countMerge(c), sumMerge(s) FROM mv_cost_sum")
+                .unwrap();
+            assert_eq!(mv_res.rows.len(), 1, "{label}: expected 1 MV row");
+            let mv_cnt = mv_res.rows[0][0].as_i64().unwrap();
+            let mv_sum_bits = mv_res.rows[0][1].as_f64().unwrap().to_bits();
+            assert_eq!(mv_cnt as usize, living_count, "{label}: MV count mismatch");
+            (encoded_rows, mv_cnt, mv_sum_bits)
+        };
+
+        // Sanity-check that our chosen costs actually depend on summation/retraction order in
+        // IEEE-754 f64 arithmetic.
+        let tail_high_cost: f64 = 1.0e15;
+        let del_high_cost: f64 = 1.0e15;
+        {
+            let mut batch_order_sum = 0.0f64;
+            for i in 0..long_count {
+                batch_order_sum += costs[i % costs.len()];
+            }
+            batch_order_sum += tail_high_cost;
+            let mut early_tail_sum = 0.0f64;
+            for i in 0..64 {
+                early_tail_sum += costs[i % costs.len()];
+            }
+            early_tail_sum += tail_high_cost;
+            for i in 64..long_count {
+                early_tail_sum += costs[i % costs.len()];
+            }
+            assert_ne!(
+                batch_order_sum.to_bits(),
+                early_tail_sum.to_bits(),
+                "test setup: tail cost order must change IEEE-754 sum bits"
+            );
+
+            let mut del_last_sum = del_high_cost;
+            for i in 0..long_count {
+                del_last_sum += costs[i % costs.len()];
+            }
+            del_last_sum += 0.3f64;
+            del_last_sum -= del_high_cost;
+            let mut del_early_sum = del_high_cost;
+            for i in 0..64 {
+                del_early_sum += costs[i % costs.len()];
+            }
+            del_early_sum += 0.3f64;
+            del_early_sum -= del_high_cost;
+            for i in 64..long_count {
+                del_early_sum += costs[i % costs.len()];
+            }
+            assert_ne!(
+                del_last_sum.to_bits(),
+                del_early_sum.to_bits(),
+                "test setup: delete retraction order must change IEEE-754 sum bits"
+            );
+        }
+
+        for include_delete in [false, true] {
+            let mode = if include_delete { "with_delete" } else { "no_delete" };
+            let tail_cost = if include_delete { 0.3f64 } else { tail_high_cost };
+
+            let mut first_long = Vec::with_capacity(long_count);
+            let mut second_parts = Vec::with_capacity(living_count + usize::from(include_delete));
+            for i in 0..long_count {
+                let sid = format!("{:016x}", 0x00f0_67aa_0ba9_4000u64 + i as u64);
+                let mut p1 = Span::from_json(
+                    &crate::codec::json::parse(&format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","model":"m1","start_ns":1760000000000000000,"attributes":{{"p":"x"}},"_version":1}}"#
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+                p1.attributes
+                    .insert("p".into(), JsonValue::String(big_p.clone()));
+                let cost = costs[i % costs.len()];
+                let p2 = Span::from_json(
+                    &crate::codec::json::parse(&format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000,"cost_usd":{cost},"_version":2}}"#
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+                first_long.push(p1);
+                second_parts.push(p2);
+            }
+            // Trailing living span without a long text.
+            let tail_sid = format!("{:016x}", 0x00f0_67aa_0ba9_4000u64 + long_count as u64);
+            let tail_p1 = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{tail_sid}","name":"chat","model":"m1","start_ns":1760000000000000000,"_version":1}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let tail_p2 = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{tail_sid}","output":"4","status":"OK","end_ns":1760000001000000000,"cost_usd":{tail_cost},"_version":2}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            second_parts.push(tail_p2);
+
+            let mut part1_entries: Vec<RaftLogEntry> = Vec::new();
+            for (idx, chunk) in first_long.chunks(20).enumerate() {
+                part1_entries.push(RaftLogEntry {
+                    index: (idx + 1) as u64,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, chunk)
+                        .to_log_bytes(LEVEL_SPAN_MERGE_LONG_VALUES),
+                });
+            }
+            let mut extra_part1 = vec![tail_p1];
+            if include_delete {
+                let del_sid = format!("{:016x}", 0x00f0_67aa_0ba9_5000u64);
+                let del_live = Span::from_json(
+                    &crate::codec::json::parse(&format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{del_sid}","name":"to_delete","model":"m1","start_ns":1760000000000000000,"end_ns":1760000000500000000,"cost_usd":{del_high_cost},"_version":1}}"#
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+                let del_tomb = Span::from_json(
+                    &crate::codec::json::parse(&format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{del_sid}","is_deleted":true,"_version":2}}"#
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+                extra_part1.push(del_live);
+                second_parts.push(del_tomb);
+            }
+            part1_entries.push(RaftLogEntry {
+                index: (part1_entries.len() + 1) as u64,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &extra_part1)
+                    .to_log_bytes(LEVEL_SPAN_MERGE_LONG_VALUES),
+            });
+            let part2_entry = RaftLogEntry {
+                index: (part1_entries.len() + 1) as u64,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &second_parts)
+                    .to_log_bytes(LEVEL_SPAN_MERGE_LONG_VALUES),
+            };
+
+            // Expected exact IEEE-754 sum bits for single-pass batch order (living rows in order,
+            // deletes last).
+            let mut expected_sum = if include_delete { del_high_cost } else { 0.0f64 };
+            for i in 0..long_count {
+                expected_sum += costs[i % costs.len()];
+            }
+            expected_sum += tail_cost;
+            if include_delete {
+                expected_sum -= del_high_cost;
+            }
+            let expected_sum_bits = expected_sum.to_bits();
+
+            // Store A: clean replica applying the full entry once.
+            let (db_dir_a, db_a, grp_a) = open_store(&format!("{mode}_store_a"));
+            db_a.query(mv_sql)?;
+            for e in &part1_entries {
+                let out = grp_a.apply_single_entry(e, false)?;
+                assert!(out.apply_error.is_none(), "{mode} store_a part1: {:?}", out.apply_error);
+            }
+            let gc_before_a = db_a.group_commit_stats().0;
+            let out_a = grp_a.apply_single_entry(&part2_entry, false)?;
+            assert!(out_a.apply_error.is_none(), "{mode} store_a part2: {:?}", out_a.apply_error);
+            assert_eq!(
+                db_a.group_commit_stats().0 - gc_before_a,
+                4,
+                "{mode} store_a: 200 long spans must commit living rows in 4 parts"
+            );
+            let state_a_live = snapshot_rows_and_mv(&db_a, &format!("{mode} store_a live"));
+            assert_eq!(
+                state_a_live.2, expected_sum_bits,
+                "{mode} store_a: MV sum(cost_usd) bits must match single-pass batch order (got {:.17}, expected {:.17})",
+                f64::from_bits(state_a_live.2),
+                expected_sum
+            );
+            drop(grp_a);
+            drop(db_a);
+            let mut cfg_a = DbConfig::new(&db_dir_a);
+            cfg_a.auto_cost_estimation = false;
+            let reopened_a = TrajectDb::open(cfg_a)?;
+            let state_a_reopen = snapshot_rows_and_mv(&reopened_a, &format!("{mode} store_a reopen"));
+            assert_eq!(state_a_reopen.0.len(), state_a_live.0.len(), "{mode} store_a reopen row len");
+            for (idx, (a, b)) in state_a_reopen.0.iter().zip(state_a_live.0.iter()).enumerate() {
+                assert!(a == b, "{mode} store_a reopen row {idx} mismatch");
+            }
+            assert_eq!(state_a_reopen.1, state_a_live.1, "{mode} store_a reopen MV count mismatch");
+            assert_eq!(state_a_reopen.2, state_a_live.2, "{mode} store_a reopen MV sum bits mismatch");
+            drop(reopened_a);
+
+            // Store B: pre-apply first 30 or first 64 second parts via `ingest_spans_lww_trusted`,
+            // then replay the full replicated entry.
+            for prefix_len in [30usize, 64usize] {
+                let tag = format!("{mode}_prefix_{prefix_len}");
+                let (db_dir_b, db_b, grp_b) = open_store(&format!("{tag}_store_b"));
+                db_b.query(mv_sql)?;
+                for e in &part1_entries {
+                    let out = grp_b.apply_single_entry(e, false)?;
+                    assert!(out.apply_error.is_none(), "{tag} part1: {:?}", out.apply_error);
+                }
+                let applied = db_b.ingest_spans_lww_trusted(second_parts[..prefix_len].to_vec())?;
+                assert_eq!(applied, prefix_len, "{tag}: expected {prefix_len} pre-applied rows");
+
+                let out_b = grp_b.apply_single_entry(&part2_entry, false)?;
+                assert!(out_b.apply_error.is_none(), "{tag} part2 replay: {:?}", out_b.apply_error);
+                let state_b_live = snapshot_rows_and_mv(&db_b, &format!("{tag} live"));
+                assert_eq!(state_b_live.0.len(), state_a_live.0.len(), "{tag}: live row len");
+                for (idx, (a, b)) in state_b_live.0.iter().zip(state_a_live.0.iter()).enumerate() {
+                    assert!(a == b, "{tag}: whole row {idx} on store B differed from store A (live)");
+                }
+                assert_eq!(
+                    state_b_live.1, state_a_live.1,
+                    "{tag}: MV count on store B must match store A (live)"
+                );
+                assert_eq!(
+                    state_b_live.2, state_a_live.2,
+                    "{tag}: MV sum(cost_usd) IEEE-754 bits on store B ({:.17}, {:#018x}) must match store A ({:.17}, {:#018x}) (live)",
+                    f64::from_bits(state_b_live.2),
+                    state_b_live.2,
+                    f64::from_bits(state_a_live.2),
+                    state_a_live.2
+                );
+                drop(grp_b);
+                drop(db_b);
+
+                let mut cfg_b = DbConfig::new(&db_dir_b);
+                cfg_b.auto_cost_estimation = false;
+                let reopened_b = TrajectDb::open(cfg_b)?;
+                let state_b_reopen = snapshot_rows_and_mv(&reopened_b, &format!("{tag} reopen"));
+                assert_eq!(state_b_reopen.0.len(), state_a_reopen.0.len(), "{tag}: reopen row len");
+                for (idx, (a, b)) in state_b_reopen.0.iter().zip(state_a_reopen.0.iter()).enumerate() {
+                    assert!(a == b, "{tag}: reopened whole row {idx} on store B differed from store A");
+                }
+                assert_eq!(state_b_reopen.1, state_a_reopen.1, "{tag}: reopen MV count mismatch");
+                assert_eq!(state_b_reopen.2, state_a_reopen.2, "{tag}: reopen MV sum bits mismatch");
+                drop(reopened_b);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 

@@ -40297,8 +40297,10 @@ impl TrajectDb {
     /// - Writes every applied tombstone to the WAL as a compact is_deleted span, so WAL-shipping
     ///   and HTTP followers, PITR and open-time replay apply it.
     /// - Avoids O(N²) segment rescans by checking Split-Block Bloom filters per segment and
-    ///   reading projected `(trace_id, span_id)` + `read_spans_at_rows` AT MOST ONCE per
-    ///   matching segment completely outside `self.inner` locks!
+    ///   reading projected `(trace_id, span_id)` + `read_spans_at_rows` at most once per
+    ///   matching segment per pass outside `self.inner` locks (batches whose hydrated partial
+    ///   merges exceed 64 MiB execute across bounded 64 MiB passes, followed by a single final
+    ///   pass for any winning deletes).
     ///
     /// Returns the total number of applied LWW mutations (live inserts/updates + applied tombstones).
     pub fn ingest_spans_lww(&self, spans: Vec<Span>) -> Result<usize> {
@@ -41688,7 +41690,7 @@ impl TrajectDb {
             canonical_rls_scope_key(&refs)
         };
 
-        let (mut outcome, deferred) = self.ingest_spans_lww_with_guard_part(
+        let first = self.ingest_spans_lww_with_guard_part(
             guard,
             spans,
             write_rls_policies,
@@ -41698,6 +41700,9 @@ impl TrajectDb {
             allow_equal_version_replace,
             true,
         )?;
+        let mut outcome = first.outcome;
+        let deferred = first.deferred_live;
+        let deferred_deletes = first.deferred_deletes;
         if !deferred.is_empty() {
             let mut part: Vec<Span> = Vec::new();
             let mut part_bytes: usize = 0;
@@ -41706,7 +41711,7 @@ impl TrajectDb {
                     && part_bytes.saturating_add(est_bytes) > LWW_HYDRATED_JOIN_PART_BYTES
                 {
                     crate::fault_hooks::fail_point("lww_between_hydrated_parts")?;
-                    let (part_out, _) = self.ingest_spans_lww_with_guard_part(
+                    let part_res = self.ingest_spans_lww_with_guard_part(
                         guard,
                         std::mem::take(&mut part),
                         write_rls_policies,
@@ -41716,7 +41721,7 @@ impl TrajectDb {
                         allow_equal_version_replace,
                         false,
                     )?;
-                    outcome.extend(part_out);
+                    outcome.extend(part_res.outcome);
                     part_bytes = 0;
                 }
                 part.push(sp);
@@ -41724,7 +41729,7 @@ impl TrajectDb {
             }
             if !part.is_empty() {
                 crate::fault_hooks::fail_point("lww_between_hydrated_parts")?;
-                let (part_out, _) = self.ingest_spans_lww_with_guard_part(
+                let part_res = self.ingest_spans_lww_with_guard_part(
                     guard,
                     part,
                     write_rls_policies,
@@ -41734,8 +41739,22 @@ impl TrajectDb {
                     allow_equal_version_replace,
                     false,
                 )?;
-                outcome.extend(part_out);
+                outcome.extend(part_res.outcome);
             }
+        }
+        if !deferred_deletes.is_empty() {
+            crate::fault_hooks::fail_point("lww_between_hydrated_parts")?;
+            let del_res = self.ingest_spans_lww_with_guard_part(
+                guard,
+                deferred_deletes,
+                write_rls_policies,
+                &writer_rls_scope,
+                source,
+                wan_proven_winners,
+                allow_equal_version_replace,
+                false,
+            )?;
+            outcome.extend(del_res.outcome);
         }
         Ok(outcome)
     }
@@ -41751,7 +41770,7 @@ impl TrajectDb {
         wan_proven_winners: Option<&HashSet<SpanLwwKey>>,
         allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
         split_hydrated: bool,
-    ) -> Result<(LwwIngestOutcome, Vec<(Span, usize)>)> {
+    ) -> Result<LwwIngestPartResult> {
         use crate::storage::columnar_seg::ColMask;
 
         // Phase 1: Collapse duplicate `SpanLwwKey` (tenant_scope + trace_id + span_id + raw_span_id)
@@ -41808,21 +41827,18 @@ impl TrajectDb {
 
         if batch_winners.is_empty() {
             if always_insert.is_empty() {
-                return Ok((LwwIngestOutcome::empty(), Vec::new()));
+                return Ok(LwwIngestPartResult::only(LwwIngestOutcome::empty()));
             }
             let inserted = self.ingest_spans_internal(always_insert, source)?;
             #[cfg(test)]
             wan_erasure_race_tests::pause_after_lww_live_commit(self);
-            return Ok((
-                LwwIngestOutcome {
-                    live_ids: inserted,
-                    applied_tombstones: 0,
-                    applied_versions: Vec::new(),
-                    rollup_checkpoint: None,
-                    late_publish: false,
-                },
-                Vec::new(),
-            ));
+            return Ok(LwwIngestPartResult::only(LwwIngestOutcome {
+                live_ids: inserted,
+                applied_tombstones: 0,
+                applied_versions: Vec::new(),
+                rollup_checkpoint: None,
+                late_publish: false,
+            }));
         }
 
         // True Stateless S3 Server Mode: bypass local WAL and local disk memtable completely!
@@ -42106,16 +42122,13 @@ impl TrajectDb {
                     }
                 }
             }
-            return Ok((
-                LwwIngestOutcome {
-                    live_ids,
-                    applied_tombstones,
-                    applied_versions,
-                    rollup_checkpoint,
-                    late_publish,
-                },
-                Vec::new(),
-            ));
+            return Ok(LwwIngestPartResult::only(LwwIngestOutcome {
+                live_ids,
+                applied_tombstones,
+                applied_versions,
+                rollup_checkpoint,
+                late_publish,
+            }));
         }
 
         struct ExistingSpanState {
@@ -42556,8 +42569,15 @@ impl TrajectDb {
             crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE,
         );
         let mut applied_versions: Vec<(SpanLwwKey, u64)> = Vec::new();
+        let can_hydrate_long_values = in_snapshot_install()
+            || crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_SPAN_MERGE_LONG_VALUES,
+            );
+        let can_split = split_hydrated && can_hydrate_long_values;
         let mut hydrated_bytes: usize = 0;
         let mut deferred_rows: Vec<(Span, usize)> = Vec::new();
+        let mut deferred_has_forged_cdc_prefix = false;
+        let mut pending_deletes: Vec<(SpanLwwKey, u64, bool, Span)> = Vec::new();
 
         for sp_opt in batch_order {
             let Some(mut sp) = sp_opt else {
@@ -42567,16 +42587,25 @@ impl TrajectDb {
             let &(mut in_ver, in_del, _) = batch_winners.get(&key).unwrap();
             match existing_state.get(&key) {
                 None => {
-                    applied_versions.push((key.clone(), in_ver));
                     if in_del {
                         // Out-of-order or pending-cold-only tombstone: record watermark AND keep a
                         // compact tombstone copy. Phase 5b writes it to the WAL and, when
                         // detached cold segments exist, to the memtable too, so the key never
-                        // resurrects on cold attach.
-                        tombstone_spans_by_key.insert(key.clone(), sp.compact_tombstone_copy());
-                        tombstones_to_apply.insert(key, in_ver);
-                        applied_tombstone_count += 1;
+                        // resurrects on cold attach. Defer to a single final step if living rows
+                        // split across parts so views always see living rows first and deletes last.
+                        pending_deletes.push((key, in_ver, false, sp));
+                    } else if can_split && !deferred_rows.is_empty() {
+                        if sp
+                            .attributes
+                            .values()
+                            .any(attr_contains_forged_cdc_prefix)
+                        {
+                            deferred_has_forged_cdc_prefix = true;
+                        }
+                        let row_bytes = crate::storage::relations::estimate_span_bytes(&sp);
+                        deferred_rows.push((sp, row_bytes));
                     } else {
+                        applied_versions.push((key.clone(), in_ver));
                         live_to_insert.push(sp);
                     }
                 }
@@ -42651,28 +42680,7 @@ impl TrajectDb {
                             // and no detached pending cold segments -> safe to skip.
                             continue;
                         }
-                        applied_versions.push((key.clone(), in_ver));
-                        applied_tombstone_count += 1;
-                        let mut tomb = sp.compact_tombstone_copy();
-                        if eqver_replaces_ambiguous_cost {
-                            tomb.replaced_eqver_ambiguous_cost = true;
-                        }
-                        tombstone_spans_by_key.insert(key.clone(), tomb);
-                        tombstones_to_apply.insert(key.clone(), in_ver);
-                        if ex.in_memtable {
-                            memtable_tombstone_keys.insert(key.clone(), in_ver);
-                        }
-                        for &(seg_id, row_idx) in &ex.local_seg_rows {
-                            local_tdv_deletes.entry(seg_id).or_default().push(row_idx);
-                        }
-                        for &seg_id in &ex.cold_seg_ids {
-                            cold_delete_keys.entry(seg_id).or_default().insert(key.clone());
-                        }
-                        for (old_ver, refs) in &ex.existing_refs {
-                            if *old_ver <= in_ver {
-                                superseded_merkle_refs.extend_from_slice(refs);
-                            }
-                        }
+                        pending_deletes.push((key, in_ver, eqver_replaces_ambiguous_cost, sp));
                     } else {
                         let client_pointer = sp
                             .attributes
@@ -42687,7 +42695,7 @@ impl TrajectDb {
                             && !ex.partial_candidates.is_empty()
                             && sp.has_incomplete_partial_mask()
                         {
-                            if split_hydrated {
+                            if can_split {
                                 pre_join_copy = Some(sp.clone());
                             }
                             let in_rank = (2u128 << 96)
@@ -42739,12 +42747,10 @@ impl TrajectDb {
                             sp.replaced_eqver_ambiguous_cost = true;
                         }
                         let kept_refs = crate::storage::merkle_dag::span_merkle_refs(&sp);
+                        let mut hydrated_row_bytes: Option<usize> = None;
                         if !client_pointer
                             && sp.attributes.values().any(attr_contains_forged_cdc_prefix)
-                            && (in_snapshot_install()
-                                || crate::cluster::apply_level::apply_semantics_at_least(
-                                    crate::cluster::apply_level::LEVEL_SPAN_MERGE_LONG_VALUES,
-                                ))
+                            && can_hydrate_long_values
                         {
                             let hydrate_res = {
                                 let _level = in_snapshot_install()
@@ -42765,16 +42771,28 @@ impl TrajectDb {
                                     e
                                 }
                             })?;
-                            if let Some(raw_copy) = pre_join_copy.take() {
+                            if can_split && pre_join_copy.is_some() {
                                 let row_bytes =
                                     crate::storage::relations::estimate_span_bytes(&sp);
                                 let before = hydrated_bytes;
                                 hydrated_bytes = hydrated_bytes.saturating_add(row_bytes);
                                 if before >= LWW_HYDRATED_JOIN_PART_BYTES {
-                                    deferred_rows.push((raw_copy, row_bytes));
-                                    continue;
+                                    hydrated_row_bytes = Some(row_bytes);
                                 }
                             }
+                        }
+                        if can_split && (hydrated_row_bytes.is_some() || !deferred_rows.is_empty()) {
+                            if client_pointer
+                                || sp.attributes.values().any(attr_contains_forged_cdc_prefix)
+                            {
+                                deferred_has_forged_cdc_prefix = true;
+                            }
+                            let row_bytes = hydrated_row_bytes.unwrap_or_else(|| {
+                                crate::storage::relations::estimate_span_bytes(&sp)
+                            });
+                            let raw_copy = pre_join_copy.unwrap_or(sp);
+                            deferred_rows.push((raw_copy, row_bytes));
+                            continue;
                         }
                         applied_versions.push((key.clone(), in_ver));
                         live_to_insert.push(sp);
@@ -42798,6 +42816,44 @@ impl TrajectDb {
                 }
             }
         }
+
+        if deferred_has_forged_cdc_prefix {
+            return Err(DbError::InvalidArgument(
+                "span attribute uses reserved internal FastCDC blob pointer prefix".into(),
+            ));
+        }
+
+        let deferred_deletes: Vec<Span> = if deferred_rows.is_empty() {
+            for (key, in_ver, eqver_replaces_ambiguous_cost, sp) in pending_deletes {
+                applied_versions.push((key.clone(), in_ver));
+                applied_tombstone_count += 1;
+                let mut tomb = sp.compact_tombstone_copy();
+                if eqver_replaces_ambiguous_cost {
+                    tomb.replaced_eqver_ambiguous_cost = true;
+                }
+                tombstone_spans_by_key.insert(key.clone(), tomb);
+                tombstones_to_apply.insert(key.clone(), in_ver);
+                if let Some(ex) = existing_state.get(&key) {
+                    if ex.in_memtable {
+                        memtable_tombstone_keys.insert(key.clone(), in_ver);
+                    }
+                    for &(seg_id, row_idx) in &ex.local_seg_rows {
+                        local_tdv_deletes.entry(seg_id).or_default().push(row_idx);
+                    }
+                    for &seg_id in &ex.cold_seg_ids {
+                        cold_delete_keys.entry(seg_id).or_default().insert(key.clone());
+                    }
+                    for (old_ver, refs) in &ex.existing_refs {
+                        if *old_ver <= in_ver {
+                            superseded_merkle_refs.extend_from_slice(refs);
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        } else {
+            pending_deletes.into_iter().map(|(_, _, _, sp)| sp).collect()
+        };
 
         let need_cleanup = !live_updates_to_prune.is_empty()
             || !tombstones_to_apply.is_empty()
@@ -43450,16 +43506,17 @@ impl TrajectDb {
             );
         }
 
-        Ok((
-            LwwIngestOutcome {
+        Ok(LwwIngestPartResult {
+            outcome: LwwIngestOutcome {
                 live_ids: inserted_ids,
                 applied_tombstones: applied_tombstone_count,
                 applied_versions,
                 rollup_checkpoint: None,
                 late_publish: false,
             },
-            deferred_rows,
-        ))
+            deferred_live: deferred_rows,
+            deferred_deletes,
+        })
     }
 
     /// Feed winning LWW tombstones that storage now honours to incremental span MVs and
@@ -67402,6 +67459,22 @@ pub(crate) fn merge_media_track_update(
 /// Target hydrated byte budget per LWW ingest pass when partial span updates hydrate stored
 /// long attributes or plain-text values before re-ingest.
 const LWW_HYDRATED_JOIN_PART_BYTES: usize = 64 * 1024 * 1024;
+
+struct LwwIngestPartResult {
+    outcome: LwwIngestOutcome,
+    deferred_live: Vec<(Span, usize)>,
+    deferred_deletes: Vec<Span>,
+}
+
+impl LwwIngestPartResult {
+    fn only(outcome: LwwIngestOutcome) -> Self {
+        Self {
+            outcome,
+            deferred_live: Vec::new(),
+            deferred_deletes: Vec::new(),
+        }
+    }
+}
 
 /// Return value of [`TrajectDb::ingest_spans_lww_with_guard`] carrying committed IDs, applied
 /// tombstone counts, per-key effective storage versions, and deferred stateless rollup publish work.
