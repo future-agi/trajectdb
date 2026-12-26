@@ -793,22 +793,25 @@ fn single_cell_str(resp: &str) -> String {
         .and_then(|r| r.as_array())
         .and_then(|a| a.first())
         .expect("expected 1 row");
-    if let Some(arr) = row.as_array() {
-        arr[0].as_str().unwrap_or_default().to_string()
+    let cell = if let Some(arr) = row.as_array() {
+        arr.first()
     } else if let Some(obj) = row.as_object() {
-        obj.values()
-            .next()
-            .and_then(|x| x.as_str())
-            .unwrap_or_default()
-            .to_string()
+        obj.values().next()
     } else {
-        String::new()
+        None
+    };
+    match cell {
+        Some(JsonValue::String(s)) => s.clone(),
+        Some(JsonValue::Int(i)) => i.to_string(),
+        Some(JsonValue::Float(f)) => f.to_string(),
+        _ => String::new(),
     }
 }
 
 #[test]
 fn migration_split_source() {
     let c = Cluster::new(false);
+
     let (st, body) = post_sql_url(
         &c.coord,
         "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
@@ -817,6 +820,8 @@ fn migration_split_source() {
     let (st, body) = post_sql_url(&c.coord, "INSERT INTO accounts VALUES ('u1','pro')");
     assert_eq!(st, 200, "insert accounts: {body}");
 
+    // Migrations are never refused for split dictionaries; after applying, the coordinator returns
+    // a warning sentence naming the dictionary and source table.
     let (st, body) = record_migration(
         &c.coord,
         "101",
@@ -827,16 +832,27 @@ fn migration_split_source() {
         ],
     );
     assert_eq!(
-        st, 400,
-        "migration creating dictionary over split table must return 400: {body}"
+        st, 200,
+        "migration creating dictionary over split table must return 200 with warning: {body}"
     );
-    assert!(body.contains("accounts"), "error must name accounts: {body}");
+    let doc = json::parse(&body).expect("parse migration record response");
+    let warnings = doc
+        .get("warnings")
+        .and_then(|v| v.as_array())
+        .expect("expected warnings array for split-source dictionary migration");
+    assert!(
+        warnings
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|w| w.contains("acc") && w.contains("accounts")),
+        "warnings must mention acc and accounts: {warnings:?}"
+    );
 
     for ep in &c.endpoints {
         assert_eq!(
             history_count(ep),
-            Some(0),
-            "nothing should be recorded on {ep}"
+            Some(1),
+            "migration must be recorded on {ep}"
         );
         let (st, show) = post_sql_url(ep, "SHOW DICTIONARIES");
         assert_eq!(st, 200, "SHOW DICTIONARIES on {ep}: {show}");
@@ -845,8 +861,8 @@ fn migration_split_source() {
             .get("rows")
             .and_then(|r| r.as_array())
             .map(|a| a.len())
-            .unwrap_or(99);
-        assert_eq!(rows, 0, "no dictionaries should exist on {ep}: {show}");
+            .unwrap_or(0);
+        assert_eq!(rows, 1, "dictionary should exist on {ep}: {show}");
     }
 }
 
@@ -935,6 +951,186 @@ fn migration_seeded_source() {
             single_cell_str(&resp),
             "ent",
             "shard {ep} must have dict_three populated: {resp}"
+        );
+    }
+}
+
+#[test]
+fn migrations_001_to_040_two_shards_no_list_warn_and_succeed() {
+    let migrations_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clickhouse_v2_schema_40");
+    assert!(
+        migrations_dir.exists(),
+        "40-migration fixture dir missing: {}",
+        migrations_dir.display()
+    );
+    let discovered = trajectdb::storage::migrations::discover_migrations(&migrations_dir)
+        .expect("discover 40 migrations");
+    assert_eq!(discovered.len(), 40, "expected 40 fixture migrations");
+
+    // Part A: 2 shards, no --broadcast-dimension-tables, empty cluster.
+    // Record all 40 migrations through the coordinator and verify:
+    // - every single migration returns HTTP 200
+    // - migration 017 returns a warning for `end_users_dict`
+    // - migration 018 returns a warning for `trace_sessions_dict`
+    // - migration 015 (`trace_dict` over `traces` keyed by `id`) returns no warning
+    // - the coordinator log prints a warning line for `end_users_dict`.
+    {
+        let mut c = Cluster::fixture();
+        let mut spec = Vec::new();
+        for i in 0..2 {
+            let data = c.dir.join(format!("a_s{i}"));
+            let url = c.launch(&["serve", "--data", data.to_str().unwrap()]);
+            spec.push(format!("{i}={url}"));
+            c.endpoints.push(url);
+        }
+        let coord_log = c.dir.join("coord_a_stderr.log");
+        let log_file = fs::File::create(&coord_log).unwrap();
+        let coord_addr = free_addr();
+        let state = c.dir.join("state_a");
+        let shards_arg = spec.join(",");
+        c.processes.push(
+            cli()
+                .args([
+                    "coordinator",
+                    "--state-dir",
+                    state.to_str().unwrap(),
+                    "--shards",
+                    &shards_arg,
+                    "--bind",
+                    &coord_addr,
+                    "--workers",
+                    "4",
+                    "--drain-secs",
+                    "0",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(log_file))
+                .spawn()
+                .unwrap(),
+        );
+        c.coord = format!("http://{coord_addr}");
+        wait_healthy(&c.coord);
+
+        let mut saw_end_users_warn = false;
+        let mut saw_trace_sessions_warn = false;
+        for mig in &discovered {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert("version".into(), JsonValue::String(mig.version.clone()));
+            m.insert("name".into(), JsonValue::String(mig.name.clone()));
+            m.insert("checksum".into(), JsonValue::String(mig.checksum.clone()));
+            m.insert("sql".into(), JsonValue::String(mig.sql.clone()));
+            let payload = JsonValue::Object(m).to_canonical_string();
+            let (st, body) = http_post_json(&coord_addr, "/api/v1/admin/migrations/record", &payload);
+            assert_eq!(
+                st, 200,
+                "migration {} ({}) must return 200 on 2-shard cluster without broadcast list: {body}",
+                mig.version, mig.name
+            );
+            let doc = json::parse(&body).expect("parse migration record json");
+            let warnings: Vec<&str> = doc
+                .get("warnings")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            if mig.version.starts_with("015") {
+                assert!(
+                    warnings.is_empty(),
+                    "015 trace_dict (traces keyed by id) must not warn: {warnings:?}"
+                );
+            }
+            if mig.version.starts_with("017") {
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|w| w.contains("end_users_dict") && w.contains("end_users")),
+                    "017 must return a warning for end_users_dict: {body}"
+                );
+                saw_end_users_warn = true;
+            }
+            if mig.version.starts_with("018") {
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|w| w.contains("trace_sessions_dict") && w.contains("trace_sessions")),
+                    "018 must return a warning for trace_sessions_dict: {body}"
+                );
+                saw_trace_sessions_warn = true;
+            }
+        }
+        assert!(saw_end_users_warn, "expected warning on migration 017");
+        assert!(saw_trace_sessions_warn, "expected warning on migration 018");
+
+        let stderr_text = fs::read_to_string(&coord_log).unwrap_or_default();
+        assert!(
+            stderr_text.contains("end_users_dict"),
+            "coordinator stderr must log warning for end_users_dict: {stderr_text}"
+        );
+    }
+
+    // Part B: 2 shards, no --broadcast-dimension-tables, with spans on shard 0 ONLY.
+    // 1. Direct CREATE DICTIONARY over `end_users` before physical `end_users` exists must count
+    //    `end_users` as empty (not count spans' users) -> 200 with warning, then DROP.
+    // 2. `trajectdb migrate up` applies all 40 migrations cleanly (exit 0) and prints the warning
+    //    for `end_users_dict`.
+    {
+        let c = Cluster::new(false);
+        let s0_addr = c.endpoints[0].strip_prefix("http://").unwrap();
+        let span_payload = r#"{"spans":[{"trace_id":"000000000000000000000000000000aa","span_id":"0000000000000001","name":"root","kind":"llm","user_id":"only_shard0_user","session_id":"only_shard0_sess"}]}"#;
+        let (st, body) = http_post_json(s0_addr, "/api/v1/spans/batch", span_payload);
+        assert!((200..300).contains(&st), "ingest span directly to shard 0: {st} {body}");
+
+        let (st0, c0_body) = post_sql_url(&c.endpoints[0], "SELECT count() FROM spans");
+        let (st1, c1_body) = post_sql_url(&c.endpoints[1], "SELECT count() FROM spans");
+        assert_eq!(st0, 200);
+        assert_eq!(st1, 200);
+        assert_eq!(single_cell_str(&c0_body), "1", "shard 0 must hold 1 span");
+        assert_eq!(single_cell_str(&c1_body), "0", "shard 1 must hold 0 spans");
+
+        // Before physical `end_users` exists, direct CREATE DICTIONARY over `end_users` must NOT
+        // scan span users and falsely refuse with 400; it must accept with a warning.
+        let (st, body) = post_sql_url(
+            &c.coord,
+            "CREATE DICTIONARY pre_end_users_dict (end_user_id String, user_id String DEFAULT '') \
+             PRIMARY KEY end_user_id SOURCE(CLICKHOUSE(TABLE 'end_users')) \
+             LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 200,
+            "direct CREATE DICTIONARY over missing physical end_users with spans on 1 shard must return 200: {body}"
+        );
+        assert!(
+            body.contains("pre_end_users_dict") && body.contains("warnings"),
+            "direct CREATE DICTIONARY over missing end_users must return warning: {body}"
+        );
+        let (st, body) = post_sql_url(&c.coord, "DROP DICTIONARY pre_end_users_dict");
+        assert_eq!(st, 200, "drop pre_end_users_dict: {body}");
+
+        // Run `trajectdb migrate up` for all 40 migrations through the coordinator.
+        let out = cli()
+            .args([
+                "migrate",
+                "up",
+                "--dir",
+                migrations_dir.to_str().unwrap(),
+                "--url",
+                &c.coord,
+            ])
+            .output()
+            .expect("run trajectdb migrate up");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "trajectdb migrate up over all 40 migrations with spans on 1 shard must succeed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("Applied 40 migration(s)"),
+            "expected 40 migrations applied:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("[WARNING]") && stdout.contains("end_users_dict"),
+            "trajectdb migrate up must print warning for end_users_dict:\n{stdout}"
         );
     }
 }

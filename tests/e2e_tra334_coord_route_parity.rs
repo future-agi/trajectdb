@@ -2930,3 +2930,256 @@ fn still_accepted() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn split_dict_same_key_diff_value_listed_diff_rows_and_physical_eval_table() {
+    let dir = make_temp_dir("dict_value_hash_and_listed");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+
+    // 1. Unlisted table: same key (`u1`) with DIFFERENT attribute values on the two shards -> 400.
+    {
+        let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+        );
+        assert_eq!(st, 200, "create accounts: {body}");
+
+        // Direct CREATE DICTIONARY over empty unlisted table -> 200 with warning.
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY empty_acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(st, 200, "empty unlisted table dict must return 200: {body}");
+        assert!(
+            body.contains("warnings") && body.contains("empty_acc"),
+            "empty unlisted table dict must return warning: {body}"
+        );
+        let (st, body) = post_sql(&coord, "DROP DICTIONARY empty_acc");
+        assert_eq!(st, 200, "drop empty_acc: {body}");
+
+        // Direct CREATE DICTIONARY over nonexistent table -> 200 with warning.
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY future_dict (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'not_created_yet')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(st, 200, "nonexistent table dict must return 200: {body}");
+        assert!(
+            body.contains("warnings") && body.contains("future_dict"),
+            "nonexistent table dict must return warning: {body}"
+        );
+        let (st, body) = post_sql(&coord, "DROP DICTIONARY future_dict");
+        assert_eq!(st, 200, "drop future_dict: {body}");
+
+        // Seed same key with DIFFERENT values directly on the two shards.
+        let (st, body) = post_sql(&a0, "INSERT INTO accounts VALUES ('u1','free')");
+        assert_eq!(st, 200, "insert shard0: {body}");
+        let (st, body) = post_sql(&a1, "INSERT INTO accounts VALUES ('u1','pro')");
+        assert_eq!(st, 200, "insert shard1: {body}");
+
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 400,
+            "same key with different attribute values across shards must return 400: {body}"
+        );
+        assert!(body.contains("accounts"), "400 must name accounts: {body}");
+        for shard in [&a0, &a1] {
+            let (st, show) = post_sql(shard, "SHOW DICTIONARIES");
+            assert_eq!(st, 200);
+            assert!(query_rows(&show).is_empty(), "{shard} must have no dicts: {show}");
+        }
+
+        // Physical custom table named `tracer_eval_logger_v2` must be checked like every other table.
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE TABLE tracer_eval_logger_v2 (id String, score Float64) ENGINE = MergeTree ORDER BY id",
+        );
+        assert_eq!(st, 200, "create tracer_eval_logger_v2: {body}");
+        let (st, body) = post_sql(&a0, "INSERT INTO tracer_eval_logger_v2 VALUES ('e1', 0.9)");
+        assert_eq!(st, 200, "insert shard0 tracer_eval_logger_v2: {body}");
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY eval_d (id String, score Float64) PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'tracer_eval_logger_v2')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 400,
+            "physical tracer_eval_logger_v2 with rows on 1 shard must return 400: {body}"
+        );
+        assert!(
+            body.contains("tracer_eval_logger_v2"),
+            "400 must name tracer_eval_logger_v2: {body}"
+        );
+    }
+
+    // 2. Listed table (`--broadcast-dimension-tables accounts`) holding different rows on the two
+    //    shards (both non-empty!) must STILL be refused with 400.
+    {
+        let (_c, coord) = spawn_coordinator(
+            &[a0.clone(), a1.clone()],
+            &["--broadcast-dimension-tables", "accounts"],
+        );
+        // Currently shard 0 has ('u1','free') and shard 1 has ('u1','pro').
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 400,
+            "listed table with same key / different value across shards must return 400: {body}"
+        );
+
+        // Also different keys while both shards are non-empty.
+        let (st, body) = post_sql(&a1, "TRUNCATE TABLE accounts");
+        assert_eq!(st, 200, "truncate shard1: {body}");
+        let (st, body) = post_sql(&a1, "INSERT INTO accounts VALUES ('u2','pro')");
+        assert_eq!(st, 200, "insert u2 shard1: {body}");
+        let (st, body) = post_sql(
+            &coord,
+            "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(
+            st, 400,
+            "listed table with different keys across shards must return 400: {body}"
+        );
+        for shard in [&a0, &a1] {
+            let (st, show) = post_sql(shard, "SHOW DICTIONARIES");
+            assert_eq!(st, 200);
+            assert!(query_rows(&show).is_empty(), "{shard} must have no dicts: {show}");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn span_id_dict_over_trace_id_table_accepted_and_other_key_wording() {
+    let dir = make_temp_dir("dict_span_id_trace_col");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE TABLE span_meta (trace_id String, span_id String, parent_span_id String, label String) \
+         ENGINE = MergeTree ORDER BY (trace_id, span_id)",
+    );
+    assert_eq!(st, 200, "create span_meta: {body}");
+
+    // Ingest 24 spans across both shards and insert matching rows into `span_meta` through the
+    // coordinator (which routes each row by `trace_id` to its owning shard).
+    let mut span_objs = Vec::new();
+    let mut expected_by_span: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for i in 1..=24usize {
+        let tid = format!("{i:032x}");
+        let sid = format!("{i:016x}");
+        let pid = format!("{:016x}", i + 1000);
+        let label = format!("lbl_{i}");
+        span_objs.push(format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","parent_span_id":"{pid}","name":"step","kind":"llm"}}"#
+        ));
+        expected_by_span.insert(sid.clone(), label.clone());
+        let (st, body) = post_sql(
+            &coord,
+            &format!("INSERT INTO span_meta VALUES ('{tid}','{sid}','{pid}','{label}')"),
+        );
+        assert_eq!(st, 200, "insert span_meta {i}: {body}");
+    }
+    let batch_body = format!(r#"{{"spans":[{}]}}"#, span_objs.join(","));
+    let (st, resp) = http_request(&coord, "POST", "/api/v1/spans/batch", &batch_body);
+    assert!((200..300).contains(&st), "ingest spans: {st} {resp}");
+
+    let s0_spans = count_rows(&a0, "SELECT count() FROM spans");
+    let s1_spans = count_rows(&a1, "SELECT count() FROM spans");
+    assert!(
+        s0_spans > 0 && s1_spans > 0 && s0_spans + s1_spans == 24,
+        "expected spans on both shards, got s0={s0_spans} s1={s1_spans}"
+    );
+    let s0_meta = count_rows(&a0, "SELECT count() FROM span_meta");
+    let s1_meta = count_rows(&a1, "SELECT count() FROM span_meta");
+    assert_eq!(s0_meta, s0_spans, "span_meta must co-locate with spans on s0");
+    assert_eq!(s1_meta, s1_spans, "span_meta must co-locate with spans on s1");
+
+    // 1. Key `span_id` over table with `trace_id` column -> 200, no warning, and right lookup on
+    //    both shards!
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY span_meta_dict (span_id String, label String DEFAULT 'MISSING') \
+         PRIMARY KEY span_id SOURCE(CLICKHOUSE(TABLE 'span_meta')) LAYOUT(HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(st, 200, "span_id dict over trace_id table must return 200: {body}");
+    assert!(
+        !body.contains("warnings"),
+        "co-located span_id dict must not warn: {body}"
+    );
+
+    // Check lookups on BOTH shards individually AND through coordinator.
+    for target in [&a0, &a1, &coord] {
+        let (st, body) = post_sql(
+            target,
+            "SELECT span_id, dictGetString('span_meta_dict','label',span_id) AS lbl FROM spans",
+        );
+        assert_eq!(st, 200, "dictGetString on {target}: {body}");
+        let rows = query_rows(&body);
+        assert!(!rows.is_empty(), "expected rows on {target}");
+        for r in &rows {
+            let sid = &r[0];
+            let got = &r[1];
+            let exp = expected_by_span
+                .get(sid)
+                .unwrap_or_else(|| panic!("unexpected span_id {sid}"));
+            assert_eq!(
+                got, exp,
+                "wrong lookup for span_id={sid} on {target}: got {got}, expected {exp}"
+            );
+        }
+    }
+
+    // 2. Key `parent_span_id` over table with `trace_id` column -> 200, no warning.
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY parent_meta_dict (parent_span_id String, label String DEFAULT 'MISSING') \
+         PRIMARY KEY parent_span_id SOURCE(CLICKHOUSE(TABLE 'span_meta')) LAYOUT(HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(
+        st, 200,
+        "parent_span_id dict over trace_id table must return 200: {body}"
+    );
+    assert!(
+        !body.contains("warnings"),
+        "co-located parent_span_id dict must not warn: {body}"
+    );
+
+    // 3. Another key (`label`) over that same `trace_id`-column table -> 400 saying
+    //    "each shard holds other rows" (NOT "lookups would miss").
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY by_label_dict (label String, span_id String) \
+         PRIMARY KEY label SOURCE(CLICKHOUSE(TABLE 'span_meta')) LAYOUT(HASHED()) LIFETIME(0)",
+    );
+    assert_eq!(
+        st, 400,
+        "non-span key over trace_id table with different shard rows must return 400: {body}"
+    );
+    assert!(
+        body.contains("each shard holds other rows"),
+        "error for trace_id table with other key must say 'each shard holds other rows': {body}"
+    );
+    assert!(
+        !body.contains("lookups would miss"),
+        "error for trace_id table with other key must not say 'lookups would miss': {body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
