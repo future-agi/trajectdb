@@ -4321,6 +4321,8 @@ pub struct TrajectDb {
     /// Shared/exclusive flush barrier coordinating parallel off-`DbInner` memtable appends with
     /// exclusive flush/drain/purge operations.
     /// When nesting these locks, acquire them in this order:
+    /// `retention_run_lock` (outermost, taken only by `apply_retention`) ->
+    /// `manifest_refresh_lock` ->
     /// `otlp_dedup_locks[ascending]` (never nested with `dedup_import_lock`) ->
     /// `dedup_import_lock` -> `tde_transition_lock` -> `s3_publish_lock` -> `mv_erasure_gate` ->
     /// the materialized-view source gate of the table written (`mv_catalog.source_write`, which
@@ -4365,6 +4367,9 @@ pub struct TrajectDb {
     s3_publish_lock: Arc<Mutex<()>>,
     /// Serializes use of the private local repack directory, not ordinary flushes.
     repack_lock: Arc<Mutex<()>>,
+    /// Serializes full `apply_retention` runs (from initial flush through deferred bucket deletes)
+    /// so concurrent retention calls never upload and delete the same cold object key.
+    retention_run_lock: Arc<Mutex<()>>,
     /// Fingerprint of `(has_pending_cold, has_pending_remote_ssts, pitr_base/backups metadata)`
     /// for the most recent failed legacy-upload migration attempt, avoiding repeated full scans
     /// on every `VACUUM` while a persistently unreadable backup remains unchanged.
@@ -4949,11 +4954,40 @@ fn refresh_primary_manifest_if_newer(
     reader_manifest_created_ns: &AtomicU64,
     reader_refresh_errors_total: &AtomicU64,
 ) -> Result<bool> {
-    let _refresh_guard = match manifest_refresh_lock.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
-        Err(std::sync::TryLockError::Poisoned(e)) => {
-            return Err(DbError::LockPoisoned(e.to_string()));
+    refresh_primary_manifest_if_newer_with_mode(
+        inner,
+        manifest_refresh_lock,
+        tde_transition_lock,
+        s3_publish_lock,
+        reader_manifest_epoch,
+        reader_manifest_created_ns,
+        reader_refresh_errors_total,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_primary_manifest_if_newer_with_mode(
+    inner: &RwLock<DbInner>,
+    manifest_refresh_lock: &Mutex<()>,
+    tde_transition_lock: &RwLock<()>,
+    s3_publish_lock: &Mutex<()>,
+    reader_manifest_epoch: &AtomicU64,
+    reader_manifest_created_ns: &AtomicU64,
+    reader_refresh_errors_total: &AtomicU64,
+    wait_for_locks: bool,
+) -> Result<bool> {
+    let _refresh_guard = if wait_for_locks {
+        manifest_refresh_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+    } else {
+        match manifest_refresh_lock.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Err(DbError::LockPoisoned(e.to_string()));
+            }
         }
     };
 
@@ -4989,22 +5023,34 @@ fn refresh_primary_manifest_if_newer(
         return Ok(false);
     }
 
-    // Acquire writer serialization locks non-blockingly in strict lock order:
+    // Acquire writer serialization locks in strict lock order:
     // `manifest_refresh_lock -> tde_transition_lock -> s3_publish_lock -> inner`.
-    // If a flush, erasure, or key rotation is in progress, defer until the next poll tick so
-    // an in-flight publish is never observed half-committed.
-    let _tde_guard = match tde_transition_lock.try_read() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
-        Err(std::sync::TryLockError::Poisoned(e)) => {
-            return Err(DbError::LockPoisoned(e.to_string()));
+    // Background polling uses `try_lock`/`try_read` to defer until the next poll tick; explicit
+    // caller refreshes (e.g. retention retry after a concurrent manifest change) wait for locks.
+    let _tde_guard = if wait_for_locks {
+        tde_transition_lock
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+    } else {
+        match tde_transition_lock.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Err(DbError::LockPoisoned(e.to_string()));
+            }
         }
     };
-    let _publish_guard = match s3_publish_lock.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
-        Err(std::sync::TryLockError::Poisoned(e)) => {
-            return Err(DbError::LockPoisoned(e.to_string()));
+    let _publish_guard = if wait_for_locks {
+        s3_publish_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+    } else {
+        match s3_publish_lock.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Err(DbError::LockPoisoned(e.to_string()));
+            }
         }
     };
 
@@ -9736,6 +9782,7 @@ impl TrajectDb {
             auth_cache: Arc::new(RwLock::new(initial_auth_cache)),
             s3_publish_lock,
             repack_lock: Arc::new(Mutex::new(())),
+            retention_run_lock: Arc::new(Mutex::new(())),
             legacy_migration_failed_fp: Arc::new(AtomicU64::new(0)),
             span_chunk_health_cache: Arc::new(Mutex::new(None)),
             span_chunk_health_flight: Arc::new(Mutex::new(())),
@@ -22103,6 +22150,8 @@ impl TrajectDb {
         let validated_tape =
             self.validate_local_admin_path(&tape_path.as_ref().to_string_lossy(), true)?;
         self.flush()?;
+        let mut deferred_reclaim_remotes = Vec::new();
+        let archive_res: Result<TapeArchiveReport> = (|| {
         let mut db = self
             .inner
             .write()
@@ -22113,9 +22162,11 @@ impl TrajectDb {
         let selected = |s: &ColumnarSegment| {
             before_ns.is_none_or(|cutoff| s.zonemap.max_start_ns <= cutoff)
         };
-        let reclaimed = reclaim_tdv_segments_matching(&mut db, |s| {
-            selected(s) && !self.branches.is_segment_pinned(s.zonemap.segment_id)
-        })?;
+        let reclaimed = reclaim_tdv_segments_matching(
+            &mut db,
+            |s| selected(s) && !self.branches.is_segment_pinned(s.zonemap.segment_id),
+            &mut deferred_reclaim_remotes,
+        )?;
         if reclaimed > 0 {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
             db.tier_manager.save()?;
@@ -22167,13 +22218,18 @@ impl TrajectDb {
         let mut staged = Vec::new();
         // Segment entries precede the chunk files in the archive.
         for (&sid, hash) in archived_seg_ids.iter().zip(hashes) {
-            if offload_local && !self.branches.is_segment_pinned(sid) {
+            if offload_local
+                && !self.branches.is_segment_pinned(sid)
+                && db.columnar.segment_id_mounted_once(sid)
+            {
                 staged.push((db.stage_tape_offload(sid, hash, &tp_str, now)?, hash));
                 offloaded.push(sid);
             }
         }
         for sid in archived_seg_ids {
-            if let Some(rec) = db.tier_manager.records.get_mut(&sid) {
+            if db.columnar.segment_id_mounted_once(sid)
+                && let Some(rec) = db.tier_manager.records.get_mut(&sid)
+            {
                 rec.tape_path = Some(tp_str.clone());
                 rec.updated_ns = now;
             }
@@ -22186,6 +22242,9 @@ impl TrajectDb {
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(report)
+        })();
+        delete_deferred_reclaimed_remotes(deferred_reclaim_remotes);
+        archive_res
     }
 
     /// Return the current highest local WAL LSN (`wal.last_lsn()`), useful for open-time LSN
@@ -22533,27 +22592,83 @@ impl TrajectDb {
     }
 
     /// Evaluate `RetentionPolicy` across all active segments (Hot -> Warm -> Cold -> Tape -> Expired TTL).
-    /// Performs all ObjectStore uploads and `.ttape` archive writes OUTSIDE the global DB lock,
-    /// verifies `exists()` on cold objects before transitioning state, uses collision-free
-    /// `cold/{node_id}/segments/{fname}` keys, and keeps attached cold segments transparently queryable!
+    /// Plain cold-tier ObjectStore uploads and `.ttape` archive writes run OUTSIDE the global DB lock,
+    /// verifying `exists()` on cold objects before transitioning state, using collision-free
+    /// `cold/{node_id}/segments/{fname}` keys, and keeping attached cold segments transparently queryable.
+    /// For segments listed on a shared `ObjectStoreManifest`, replacement uploads and the manifest CAS
+    /// commit run under both `s3_publish_lock` and the engine write lock, so reads and writes wait
+    /// until that commit finishes; Phase 0 retires unpinned empty shared-manifest segments through
+    /// the shared manifest and leaves partially deleted shared-manifest segments alone.
     pub fn apply_retention(
         &self,
         cold_store: Option<&dyn ObjectStore>,
         tape_dir: Option<&Path>,
         now_ns: Option<u64>,
     ) -> Result<JsonValue> {
+        const MAX_RETENTION_MANIFEST_ATTEMPTS: usize = 3;
         self.ensure_writable()?;
-        self.flush()?;
+        let _retention_guard = self
+            .retention_run_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let now = now_ns.unwrap_or_else(now_unix_nanos);
+
+        for attempt in 0..MAX_RETENTION_MANIFEST_ATTEMPTS {
+            match self.apply_retention_once(cold_store, tape_dir, now)? {
+                RetentionAttemptOutcome::Done(report) => return Ok(report),
+                RetentionAttemptOutcome::ListChanged => {
+                    if attempt + 1 >= MAX_RETENTION_MANIFEST_ATTEMPTS {
+                        return Err(DbError::Storage(format!(
+                            "apply_retention exceeded {MAX_RETENTION_MANIFEST_ATTEMPTS} attempts due to concurrent object-store manifest updates"
+                        )));
+                    }
+                    refresh_primary_manifest_if_newer_with_mode(
+                        &self.inner,
+                        &self.manifest_refresh_lock,
+                        &self.tde_transition_lock,
+                        &self.s3_publish_lock,
+                        &self.reader_manifest_epoch,
+                        &self.reader_manifest_created_ns,
+                        &self.reader_refresh_errors_total,
+                        true,
+                    )
+                    .map_err(map_retention_remote_purge_error)?;
+                }
+            }
+        }
+        Err(DbError::Storage(
+            "apply_retention exhausted manifest retry attempts".into(),
+        ))
+    }
+
+    fn apply_retention_once(
+        &self,
+        cold_store: Option<&dyn ObjectStore>,
+        tape_dir: Option<&Path>,
+        now: u64,
+    ) -> Result<RetentionAttemptOutcome> {
+        self.flush()?;
 
         let legacy_branch_pinned_retention = crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
         );
+        let expiry_by_file = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_EXPIRY_BY_FILE,
+        );
         // Phase 0 (Audit #8b): Reclaim `.tdv` soft-deleted rows BEFORE Cold S3 offload or
         // `.ttape` archival so GDPR/TTL-deleted rows can NEVER resurrect in Cold/ArchiveTape!
-        // Zero-live segments are dropped directly; partially-deleted Cold/Tape segments are
-        // materialized into fresh live-only `.tseg` files (preserving tier metadata).
-        {
+        // Zero-live local and plain-cold segments are dropped directly; unpinned zero-live
+        // shared-manifest segments are retired through the shared manifest under both
+        // `s3_publish_lock` and the engine write lock (so reads and writes wait during that
+        // commit). Partially deleted local Cold/Tape segments are materialized into fresh
+        // live-only `.tseg` files (preserving tier metadata), while partially deleted
+        // shared-manifest segments are left alone in Phase 0.
+        let mut phase0_deferred_remotes = Vec::new();
+        let phase0_res: Result<bool> = (|| {
+            let _publish_guard = self
+                .s3_publish_lock
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mut db = self
                 .inner
                 .write()
@@ -22566,50 +22681,176 @@ impl TrajectDb {
                     now.saturating_sub(expire_secs.saturating_mul(1_000_000_000)),
                 );
             }
-            let mut reclaimed = reclaim_tdv_segments_matching(&mut db, |s| {
-                if self.branches.is_segment_pinned(s.zonemap.segment_id) {
-                    return false;
-                }
-                if s.live_row_count() == 0 {
-                    return true;
-                }
-                let age_secs = now.saturating_sub(s.zonemap.max_start_ns) / 1_000_000_000;
-                matches!(
-                    policy.evaluate_tier(age_secs),
-                    StorageTier::Cold | StorageTier::ArchiveTape
-                )
-            })?;
-            if !legacy_branch_pinned_retention {
-                let zero_live_cold: Vec<u64> = db
+            let phase0_manifest_seg_prefix =
+                manifest_segments_prefix_for(&db.config.object_store_prefix);
+            let mut reclaimed = reclaim_tdv_segments_matching(
+                &mut db,
+                |s| {
+                    if self.branches.is_segment_pinned(s.zonemap.segment_id)
+                        || is_manifest_backed_segment(s, &phase0_manifest_seg_prefix)
+                    {
+                        return false;
+                    }
+                    if s.live_row_count() == 0 {
+                        return true;
+                    }
+                    let age_secs = now.saturating_sub(s.zonemap.max_start_ns) / 1_000_000_000;
+                    matches!(
+                        policy.evaluate_tier(age_secs),
+                        StorageTier::Cold | StorageTier::ArchiveTape
+                    )
+                },
+                &mut phase0_deferred_remotes,
+            )?;
+            let phase0_manifest_zero_live: HashSet<(u64, PathBuf)> = db
+                .columnar
+                .segments
+                .iter()
+                .filter(|s| {
+                    is_manifest_backed_segment(s, &phase0_manifest_seg_prefix)
+                        && s.live_row_count() == 0
+                        && !self.branches.is_segment_pinned(s.zonemap.segment_id)
+                        && (!legacy_branch_pinned_retention
+                            || (!s.is_cold_remote() && s.deleted_row_count() > 0))
+                })
+                .map(|s| (s.zonemap.segment_id, s.path.clone()))
+                .collect();
+            if !phase0_manifest_zero_live.is_empty() {
+                let mut phase0_remote_committed = false;
+                let purge_res = db
                     .columnar
-                    .segments
-                    .iter()
-                    .filter(|s| {
-                        s.is_cold_remote()
-                            && s.live_row_count() == 0
-                            && !self.branches.is_segment_pinned(s.zonemap.segment_id)
-                    })
-                    .map(|s| s.zonemap.segment_id)
-                    .collect();
-                for sid in zero_live_cold {
-                    let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
-                    db.tier_manager.records.remove(&sid);
-                    reclaimed += 1;
+                    .purge_mounted_segments_for_retention(
+                        &mut (),
+                        |_, seg| {
+                            let key = (seg.zonemap.segment_id, seg.path.clone());
+                            if phase0_manifest_zero_live.contains(&key) {
+                                Ok((Vec::new(), 1))
+                            } else {
+                                Ok((Vec::new(), 0))
+                            }
+                        },
+                        |_| Ok(()),
+                        &mut phase0_remote_committed,
+                    )
+                    .map_err(map_retention_remote_purge_error);
+                match purge_res {
+                    Ok(crate::storage::columnar_seg::RetentionPurgeOutcome::Committed(outcome)) => {
+                        phase0_deferred_remotes.extend(outcome.old_remotes);
+                        for pair in outcome.pairs {
+                            let sid = pair.old_segment_id;
+                            if expiry_by_file {
+                                if !db
+                                    .columnar
+                                    .segments
+                                    .iter()
+                                    .any(|s| s.zonemap.segment_id == sid)
+                                {
+                                    db.tier_manager.records.remove(&sid);
+                                }
+                            } else {
+                                db.tier_manager.records.remove(&sid);
+                            }
+                            reclaimed += 1;
+                        }
+                    }
+                    Ok(crate::storage::columnar_seg::RetentionPurgeOutcome::ListChanged) => {
+                        if reclaimed > 0 {
+                            if let Err(e) = db.tier_manager.save() {
+                                db.data_generation.fetch_add(1, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                            db.data_generation.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Ok(true);
+                    }
+                    Err(storage_err) => {
+                        if reclaimed > 0 {
+                            let _ = db.tier_manager.save();
+                        }
+                        if phase0_remote_committed || reclaimed > 0 {
+                            db.data_generation.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Err(storage_err);
+                    }
+                }
+            }
+            if !legacy_branch_pinned_retention {
+                if expiry_by_file {
+                    let zero_live_cold: Vec<(u64, PathBuf)> = db
+                        .columnar
+                        .segments
+                        .iter()
+                        .filter(|s| {
+                            s.is_cold_remote()
+                                && s.live_row_count() == 0
+                                && !self.branches.is_segment_pinned(s.zonemap.segment_id)
+                                && !is_manifest_backed_segment(s, &phase0_manifest_seg_prefix)
+                        })
+                        .map(|s| (s.zonemap.segment_id, s.path.clone()))
+                        .collect();
+                    for (sid, seg_path) in zero_live_cold {
+                        let (removed, remote_opt) = db
+                            .columnar
+                            .remove_segment_by_id_and_path_returning_remote(sid, &seg_path)?;
+                        if removed {
+                            if !db
+                                .columnar
+                                .segments
+                                .iter()
+                                .any(|s| s.zonemap.segment_id == sid)
+                            {
+                                db.tier_manager.records.remove(&sid);
+                            }
+                            if let Some(remote) = remote_opt {
+                                phase0_deferred_remotes.push(remote);
+                            }
+                            reclaimed += 1;
+                        }
+                    }
+                } else {
+                    let zero_live_cold: Vec<u64> = db
+                        .columnar
+                        .segments
+                        .iter()
+                        .filter(|s| {
+                            s.is_cold_remote()
+                                && s.live_row_count() == 0
+                                && !self.branches.is_segment_pinned(s.zonemap.segment_id)
+                                && !is_manifest_backed_segment(s, &phase0_manifest_seg_prefix)
+                        })
+                        .map(|s| s.zonemap.segment_id)
+                        .collect();
+                    for sid in zero_live_cold {
+                        let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
+                        db.tier_manager.records.remove(&sid);
+                        reclaimed += 1;
+                    }
                 }
             }
             if reclaimed > 0 {
-                db.tier_manager.save()?;
+                if let Err(e) = db.tier_manager.save() {
+                    db.data_generation.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
                 db.data_generation.fetch_add(1, Ordering::Relaxed);
             }
+            Ok(false)
+        })();
+        delete_deferred_reclaimed_remotes(phase0_deferred_remotes);
+        if phase0_res? {
+            return Ok(RetentionAttemptOutcome::ListChanged);
         }
 
-        // Phase 1: Snapshot candidate segments under brief READ lock (never hold write lock over network I/O!)
+        // Phase 1: Snapshot candidate segments under brief READ lock (plain cold uploads and tape
+        // writes run outside the write lock in Phase 2; shared-manifest replacement uploads and
+        // manifest commits run under `s3_publish_lock` + engine write lock in Phase 0/Phase 3,
+        // so reads and writes wait during those commits).
         let (policy, node_id, default_tape_dir, attached_cold, seg_meta) = {
             let db = self
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let meta: Vec<(u64, PathBuf, String, u64, bool, u64)> = db
+            let meta: Vec<(u64, PathBuf, String, u64, bool, u64, bool)> = db
                 .columnar
                 .segments
                 .iter()
@@ -22621,13 +22862,15 @@ impl TrajectDb {
                         .and_then(|n| n.to_str())
                         .unwrap_or("seg.tseg")
                         .to_string();
+                    let sid = s.zonemap.segment_id;
                     (
-                        s.zonemap.segment_id,
+                        sid,
                         s.path.clone(),
                         fname,
                         s.zonemap.max_start_ns,
                         s.is_cold_remote(),
                         s.deleted_row_count(),
+                        db.columnar.segment_id_mounted_once(sid),
                     )
                 })
                 .collect();
@@ -22647,10 +22890,10 @@ impl TrajectDb {
         let mut cold_meta_only: Vec<u64> = Vec::new();
         let mut tape_entries = Vec::new();
         let mut tape_sids = Vec::new();
-        let mut expire_sids = Vec::new();
-        let mut rule_eval_expire_sids = Vec::new();
+        let mut expire_sids: Vec<(u64, PathBuf)> = Vec::new();
+        let mut rule_eval_expire_sids: Vec<(u64, PathBuf)> = Vec::new();
 
-        for (sid, path, fname, max_start, is_cold_remote, del_cnt) in seg_meta {
+        for (sid, path, fname, max_start, is_cold_remote, del_cnt, mounted_once) in seg_meta {
             let age_secs = now.saturating_sub(max_start) / 1_000_000_000;
             let target_tier = policy.evaluate_tier(age_secs);
             let is_pinned = self.branches.is_segment_pinned(sid);
@@ -22662,8 +22905,8 @@ impl TrajectDb {
                     }
                 }
                 StorageTier::Cold => {
-                    if is_cold_remote || del_cnt > 0 {
-                        continue; // already offloaded, or needs `.tdv` reclamation first
+                    if is_cold_remote || del_cnt > 0 || !mounted_once {
+                        continue; // already offloaded, needs `.tdv` reclamation first, or shares a numeric segment_id
                     }
                     let cold_key = format!("cold/{node_id}/segments/{fname}");
                     if let Some(store) = cold_store {
@@ -22692,7 +22935,7 @@ impl TrajectDb {
                     }
                 }
                 StorageTier::ArchiveTape => {
-                    if !is_pinned && del_cnt == 0 && path.exists() {
+                    if !is_pinned && del_cnt == 0 && mounted_once && path.exists() {
                         tape_entries.push((format!("segments/{fname}"), fs::read(&path)?));
                         tape_sids.push(sid);
                     }
@@ -22700,9 +22943,9 @@ impl TrajectDb {
                 StorageTier::Expired => {
                     if !legacy_branch_pinned_retention || !is_pinned {
                         if policy.rules.is_empty() {
-                            expire_sids.push(sid);
+                            expire_sids.push((sid, path));
                         } else {
-                            rule_eval_expire_sids.push(sid);
+                            rule_eval_expire_sids.push((sid, path));
                         }
                     }
                 }
@@ -22720,8 +22963,13 @@ impl TrajectDb {
             (None, Vec::new())
         };
 
-        // Phase 3: Atomically commit metadata & manifests under brief WRITE lock
-        // (TierManager persisted BEFORE unlinking any hot local segment!).
+        // Phase 3: Atomically commit metadata & manifests under publish + engine WRITE locks
+        // (strict lock order: `s3_publish_lock` -> `self.inner`; TierManager persisted BEFORE
+        // unlinking any non-manifest local hot segment!).
+        let _publish_guard = self
+            .s3_publish_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut db = self
             .inner
             .write()
@@ -22740,6 +22988,7 @@ impl TrajectDb {
         for (sid, cold_key, use_attached) in cold_uploaded {
             let pinned_unattached = !use_attached && self.branches.is_segment_pinned(sid);
             let still_present = !pinned_unattached
+                && db.columnar.segment_id_mounted_once(sid)
                 && db.columnar.segments.iter().any(|s| {
                     s.zonemap.segment_id == sid
                         && !s.is_cold_remote()
@@ -22751,9 +23000,11 @@ impl TrajectDb {
                 stale_cold_keys.push((cold_key, use_attached));
             }
         }
+        cold_meta_only.retain(|&sid| db.columnar.segment_id_mounted_once(sid));
         let tape_all_clean = tape_path_written.is_some()
             && tape_sids.iter().all(|&sid| {
                 !self.branches.is_segment_pinned(sid)
+                    && db.columnar.segment_id_mounted_once(sid)
                     && db.columnar.segments.iter().any(|s| {
                         s.zonemap.segment_id == sid
                             && !s.is_cold_remote()
@@ -22765,6 +23016,7 @@ impl TrajectDb {
         let mut rule_protected_sids: Vec<(u64, StorageTier)> = Vec::new();
         struct MixedRetentionRewrite {
             old_sid: u64,
+            old_path: PathBuf,
             keep_spans: Vec<Span>,
             kept_tier: StorageTier,
             drop_ids: Vec<[u8; 24]>,
@@ -22772,7 +23024,13 @@ impl TrajectDb {
             max_lsn: u64,
         }
         let mut mixed_rewrites: Vec<MixedRetentionRewrite> = Vec::new();
-        let mut mixed_pinned_soft_deletes: Vec<(u64, Vec<u32>, Vec<[u8; 24]>)> = Vec::new();
+        struct MixedPinnedSoftDelete {
+            sid: u64,
+            path: PathBuf,
+            drop_rows: Vec<u32>,
+            drop_ids: Vec<[u8; 24]>,
+        }
+        let mut mixed_pinned_soft_deletes: Vec<MixedPinnedSoftDelete> = Vec::new();
 
         // Precompute trace-wide matching retention rules and trace max timestamp across all
         // live segments and active memtable so a rule matching one span protects its entire trace
@@ -22833,7 +23091,7 @@ impl TrajectDb {
             }
         }
 
-        for sid in rule_eval_expire_sids {
+        for (sid, seg_path) in rule_eval_expire_sids {
             let is_pinned = self.branches.is_segment_pinned(sid);
             if legacy_branch_pinned_retention && is_pinned {
                 continue;
@@ -22842,11 +23100,14 @@ impl TrajectDb {
                 .columnar
                 .segments
                 .iter()
-                .find(|s| s.zonemap.segment_id == sid)
+                .find(|s| {
+                    s.zonemap.segment_id == sid && (!expiry_by_file || s.path == seg_path)
+                })
                 .cloned()
             else {
                 continue;
             };
+            let matched_path = seg.path.clone();
             let max_start_seg = seg.zonemap.max_start_ns;
             let min_lsn = seg.zonemap.min_lsn;
             let max_lsn = seg.zonemap.max_lsn;
@@ -22892,45 +23153,57 @@ impl TrajectDb {
                 if halt_on_rule_read {
                     return Err(map_replicated_retention_read_error(err));
                 }
-                expire_sids.push(sid);
+                expire_sids.push((sid, matched_path));
                 continue;
             }
             if keep_spans.is_empty() {
-                expire_sids.push(sid);
+                expire_sids.push((sid, matched_path));
             } else if drop_ids.is_empty() {
                 protected_spans_count += keep_spans.len();
                 rule_protected_sids.push((sid, warmest_keep));
             } else if is_pinned {
                 protected_spans_count += keep_spans.len();
-                mixed_pinned_soft_deletes.push((sid, drop_row_indices, drop_ids));
+                mixed_pinned_soft_deletes.push(MixedPinnedSoftDelete {
+                    sid,
+                    path: matched_path,
+                    drop_rows: drop_row_indices,
+                    drop_ids,
+                });
             } else {
                 protected_spans_count += keep_spans.len();
-                mixed_rewrites.push(MixedRetentionRewrite { old_sid: sid, keep_spans, kept_tier: warmest_keep, drop_ids, min_lsn, max_lsn });
+                mixed_rewrites.push(MixedRetentionRewrite {
+                    old_sid: sid,
+                    old_path: matched_path,
+                    keep_spans,
+                    kept_tier: warmest_keep,
+                    drop_ids,
+                    min_lsn,
+                    max_lsn,
+                });
             }
         }
-        let mut expire_unlink_sids = Vec::new();
-        let mut expire_soft_sids = Vec::new();
-        for sid in expire_sids {
-            if !db
-                .columnar
-                .segments
-                .iter()
-                .any(|s| s.zonemap.segment_id == sid && s.live_row_count() > 0)
-            {
+        let mut expire_unlink_sids: Vec<(u64, PathBuf)> = Vec::new();
+        let mut expire_soft_sids: Vec<(u64, PathBuf)> = Vec::new();
+        for (sid, seg_path) in expire_sids {
+            if !db.columnar.segments.iter().any(|s| {
+                s.zonemap.segment_id == sid
+                    && (!expiry_by_file || s.path == seg_path)
+                    && s.live_row_count() > 0
+            }) {
                 continue;
             }
             if self.branches.is_segment_pinned(sid) {
                 if !legacy_branch_pinned_retention {
-                    expire_soft_sids.push(sid);
+                    expire_soft_sids.push((sid, seg_path));
                 }
             } else {
-                expire_unlink_sids.push(sid);
+                expire_unlink_sids.push((sid, seg_path));
             }
         }
-        let all_expire_sids: Vec<u64> = expire_unlink_sids
+        let all_expire_sids: Vec<(u64, PathBuf)> = expire_unlink_sids
             .iter()
             .chain(expire_soft_sids.iter())
-            .copied()
+            .cloned()
             .collect();
         let stale_tape_path = if !tape_all_clean {
             tape_path_written.clone()
@@ -22949,6 +23222,7 @@ impl TrajectDb {
         // soft-deleted on main via `.tdv`), and persist both durable `SpanDelete` WAL records
         // and `ivf_exclusions.bin` BEFORE mutating tier/segment state!
         let mut expired_ivf_ids: HashSet<[u8; 24]> = HashSet::new();
+        let mut full_expire_drop_ids: HashMap<(u64, PathBuf), Vec<[u8; 24]>> = HashMap::new();
         let ret_kr = db.config.resolved_key_ring();
         let mut prev_ivf_journal_snap: Option<IvfExclusionSnapshot> = None;
         if !all_expire_sids.is_empty()
@@ -22957,13 +23231,45 @@ impl TrajectDb {
         {
             let need_ivf_ids = db.config.data_dir.join("indexes").join("vectors.tivf").exists()
                 || ivf_exclusions_path(&db.config.data_dir).exists();
-            let expire_set: HashSet<u64> = all_expire_sids.iter().copied().collect();
-            let mut mixed_drop_map: HashMap<u64, HashSet<[u8; 24]>> = mixed_rewrites
-                .iter()
-                .map(|mr| (mr.old_sid, mr.drop_ids.iter().copied().collect()))
-                .collect();
-            for (sid, _, drop_ids) in &mixed_pinned_soft_deletes {
-                mixed_drop_map.insert(*sid, drop_ids.iter().copied().collect());
+            let expire_set_by_path: HashSet<(u64, PathBuf)> = if expiry_by_file {
+                all_expire_sids.iter().cloned().collect()
+            } else {
+                HashSet::new()
+            };
+            let expire_set_by_id: HashSet<u64> = if expiry_by_file {
+                HashSet::new()
+            } else {
+                all_expire_sids.iter().map(|(sid, _)| *sid).collect()
+            };
+            let mut mixed_drop_map_by_path: HashMap<(u64, PathBuf), HashSet<[u8; 24]>> =
+                HashMap::new();
+            let mut mixed_drop_map_by_id: HashMap<u64, HashSet<[u8; 24]>> = HashMap::new();
+            if expiry_by_file {
+                for mr in &mixed_rewrites {
+                    mixed_drop_map_by_path
+                        .entry((mr.old_sid, mr.old_path.clone()))
+                        .or_default()
+                        .extend(mr.drop_ids.iter().copied());
+                }
+                for mp in &mixed_pinned_soft_deletes {
+                    mixed_drop_map_by_path
+                        .entry((mp.sid, mp.path.clone()))
+                        .or_default()
+                        .extend(mp.drop_ids.iter().copied());
+                }
+            } else {
+                for mr in &mixed_rewrites {
+                    mixed_drop_map_by_id
+                        .entry(mr.old_sid)
+                        .or_default()
+                        .extend(mr.drop_ids.iter().copied());
+                }
+                for mp in &mixed_pinned_soft_deletes {
+                    mixed_drop_map_by_id
+                        .entry(mp.sid)
+                        .or_default()
+                        .extend(mp.drop_ids.iter().copied());
+                }
             }
             let mut expire_plan = SpanDeletePlan {
                 ids: &mut expired_ivf_ids,
@@ -22974,8 +23280,18 @@ impl TrajectDb {
             };
             for seg in &db.columnar.segments {
                 let sid = seg.zonemap.segment_id;
-                let is_full = expire_set.contains(&sid);
-                let mixed_set = mixed_drop_map.get(&sid);
+                let seg_key = (sid, seg.path.clone());
+                let (is_full, mixed_set) = if expiry_by_file {
+                    (
+                        expire_set_by_path.contains(&seg_key),
+                        mixed_drop_map_by_path.get(&seg_key),
+                    )
+                } else {
+                    (
+                        expire_set_by_id.contains(&sid),
+                        mixed_drop_map_by_id.get(&sid),
+                    )
+                };
                 if !is_full && mixed_set.is_none() {
                     continue;
                 }
@@ -22983,10 +23299,14 @@ impl TrajectDb {
                 if n == 0 || seg.live_row_count() == 0 {
                     continue;
                 }
+                let mut seg_full_ids = Vec::new();
                 let visit_res = seg.visit_live_span_bytes(|_, row| {
                     let row_key = *span_row_id(row)?;
                     if is_full || mixed_set.is_some_and(|set| set.contains(&row_key)) {
                         expire_plan.add_row(row_key, row);
+                        if is_full {
+                            seg_full_ids.push(row_key);
+                        }
                     }
                     Ok(())
                 });
@@ -23001,6 +23321,9 @@ impl TrajectDb {
                 } else if visit_res.is_err() {
                     continue;
                 }
+                if is_full && !seg_full_ids.is_empty() {
+                    full_expire_drop_ids.insert(seg_key, seg_full_ids);
+                }
             }
             expired_spans_count = expire_plan.ids.len();
             if !expire_plan.ids.is_empty() {
@@ -23009,6 +23332,168 @@ impl TrajectDb {
                 prev_ivf_journal_snap = expire_plan.prev_journal_snap.take();
             }
         }
+
+        // Commit manifest-backed remote segment rewrites and removals through one manifest-aware
+        // call strictly AFTER the WAL redo record and BEFORE updating tier records.
+        // Segments outside `{ManifestCatalog::prefix()}/segments/` keep the local/plain-cold path
+        // below without issuing any manifest bucket reads.
+        let manifest_seg_prefix = manifest_segments_prefix_for(&db.config.object_store_prefix);
+        let mut claimed_indices: HashSet<usize> = HashSet::new();
+        struct ManifestMixedMeta {
+            kept_tier: StorageTier,
+            drop_ids: Vec<[u8; 24]>,
+        }
+        let mut manifest_mixed: HashMap<(u64, PathBuf), Vec<Span>> = HashMap::new();
+        let mut manifest_mixed_meta: HashMap<(u64, PathBuf), ManifestMixedMeta> = HashMap::new();
+        let mut local_mixed_rewrites: Vec<MixedRetentionRewrite> = Vec::new();
+        for mr in mixed_rewrites {
+            let target_idx = db.columnar.segments.iter().enumerate().find_map(|(i, s)| {
+                (s.zonemap.segment_id == mr.old_sid && s.path == mr.old_path).then_some(i)
+            });
+            if let Some(idx) = target_idx
+                && is_manifest_backed_segment(&db.columnar.segments[idx], &manifest_seg_prefix)
+            {
+                if claimed_indices.insert(idx) {
+                    let key = (mr.old_sid, mr.old_path);
+                    manifest_mixed.insert(key.clone(), mr.keep_spans);
+                    manifest_mixed_meta.insert(
+                        key,
+                        ManifestMixedMeta {
+                            kept_tier: mr.kept_tier,
+                            drop_ids: mr.drop_ids,
+                        },
+                    );
+                }
+                continue;
+            }
+            if let Some(idx) = target_idx {
+                claimed_indices.insert(idx);
+            }
+            local_mixed_rewrites.push(mr);
+        }
+
+        let mut manifest_full_expire: HashSet<(u64, PathBuf)> = HashSet::new();
+        let mut local_expire_unlink_sids: Vec<(u64, PathBuf)> = Vec::new();
+        for (sid, seg_path) in expire_unlink_sids {
+            let target_idx = if expiry_by_file {
+                db.columnar.segments.iter().enumerate().find_map(|(i, s)| {
+                    (!claimed_indices.contains(&i)
+                        && s.zonemap.segment_id == sid
+                        && s.path == seg_path)
+                        .then_some(i)
+                })
+            } else {
+                db.columnar.segments.iter().enumerate().find_map(|(i, s)| {
+                    (!claimed_indices.contains(&i) && s.zonemap.segment_id == sid).then_some(i)
+                })
+            };
+            if let Some(idx) = target_idx {
+                claimed_indices.insert(idx);
+                if is_manifest_backed_segment(&db.columnar.segments[idx], &manifest_seg_prefix) {
+                    let actual_path = db.columnar.segments[idx].path.clone();
+                    manifest_full_expire.insert((sid, actual_path));
+                } else {
+                    local_expire_unlink_sids.push((sid, seg_path));
+                }
+            } else {
+                local_expire_unlink_sids.push((sid, seg_path));
+            }
+        }
+
+        let mut remote_manifest_committed = false;
+        let mut committed_expired_ivf_ids: HashSet<[u8; 24]> = HashSet::new();
+        let mut pending_manifest_deletes: Vec<(String, Arc<dyn ObjectStore>)> = Vec::new();
+        let mut pending_cold_deletes: Vec<(String, Arc<dyn ObjectStore>)> = Vec::new();
+        let mut manifest_purge_pairs: Vec<crate::storage::columnar_seg::PurgedSegmentPair> =
+            Vec::new();
+
+        if !manifest_mixed.is_empty() || !manifest_full_expire.is_empty() {
+            let purge_res = db
+                .columnar
+                .purge_mounted_segments_for_retention(
+                    &mut manifest_mixed,
+                    |mixed_map, seg| {
+                        let key = (seg.zonemap.segment_id, seg.path.clone());
+                        if let Some(keep_spans) = mixed_map.remove(&key) {
+                            let dropped = (seg.live_row_count() as usize)
+                                .saturating_sub(keep_spans.len())
+                                .max(1);
+                            Ok((keep_spans, dropped))
+                        } else if manifest_full_expire.contains(&key) {
+                            let dropped = (seg.live_row_count() as usize).max(1);
+                            Ok((Vec::new(), dropped))
+                        } else {
+                            Ok((Vec::new(), 0))
+                        }
+                    },
+                    |_| Ok(()),
+                    &mut remote_manifest_committed,
+                )
+                .map_err(map_retention_remote_purge_error);
+
+            match purge_res {
+                Ok(crate::storage::columnar_seg::RetentionPurgeOutcome::Committed(outcome)) => {
+                    pending_manifest_deletes.extend(outcome.old_remotes);
+                    manifest_purge_pairs = outcome.pairs;
+                }
+                Ok(crate::storage::columnar_seg::RetentionPurgeOutcome::ListChanged) => {
+                    if let Some(snap) = prev_ivf_journal_snap {
+                        let _ = restore_ivf_exclusions_snapshot(
+                            &db.config.data_dir,
+                            snap,
+                            ret_kr.as_ref(),
+                        );
+                    }
+                    drop(db);
+                    drop(_publish_guard);
+                    let mut all_attempt_cold_keys = stale_cold_keys;
+                    all_attempt_cold_keys.extend(
+                        live_cold_uploaded
+                            .into_iter()
+                            .map(|(_, key, use_attached)| (key, use_attached)),
+                    );
+                    cleanup_stale_retention_artifacts(
+                        tape_path_written,
+                        all_attempt_cold_keys,
+                        attached_cold.as_ref(),
+                        cold_store,
+                    );
+                    return Ok(RetentionAttemptOutcome::ListChanged);
+                }
+                Err(storage_err) => {
+                    if !remote_manifest_committed
+                        && let Some(snap) = prev_ivf_journal_snap
+                    {
+                        let _ = restore_ivf_exclusions_snapshot(
+                            &db.config.data_dir,
+                            snap,
+                            ret_kr.as_ref(),
+                        );
+                    }
+                    if remote_manifest_committed {
+                        db.data_generation.fetch_add(1, Ordering::Relaxed);
+                        self.mv_catalog.invalidate_span_coverage();
+                    }
+                    drop(db);
+                    drop(_publish_guard);
+                    let mut all_attempt_cold_keys = stale_cold_keys;
+                    all_attempt_cold_keys.extend(
+                        live_cold_uploaded
+                            .into_iter()
+                            .map(|(_, key, use_attached)| (key, use_attached)),
+                    );
+                    cleanup_stale_retention_artifacts(
+                        tape_path_written,
+                        all_attempt_cold_keys,
+                        attached_cold.as_ref(),
+                        cold_store,
+                    );
+                    return Err(storage_err);
+                }
+            }
+        }
+        let manifest_purge_committed =
+            remote_manifest_committed || !manifest_purge_pairs.is_empty();
 
         // Record tier transitions and save TierManager durably BEFORE any local hot unlink!
         for sid in warm_sids {
@@ -23041,108 +23526,348 @@ impl TrajectDb {
                 rec.updated_ns = now;
             }
         }
-        let mut mixed_segment_swaps: Vec<(u64, u64, StorageTier)> = Vec::new();
-        for mr in mixed_rewrites {
-            let (old_sid, keep_spans, kept_tier, min_lsn, max_lsn) = (mr.old_sid, mr.keep_spans, mr.kept_tier, mr.min_lsn, mr.max_lsn);
-            let db_ref = &mut *db;
-            let (new_sid, fname, min_s, max_s, fsz, rcnt) = {
-                let new_seg = db_ref.columnar.flush_spans_with_merkle(
-                    &keep_spans,
-                    min_lsn,
-                    max_lsn,
-                    Some(&db_ref.merkle),
-                )?;
+        let all_expire_by_path: HashSet<(u64, &Path)> = if expiry_by_file {
+            all_expire_sids
+                .iter()
+                .map(|(sid, path)| (*sid, path.as_path()))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        for (sid, _) in &all_expire_sids {
+            if expiry_by_file
+                && !db
+                    .columnar
+                    .segments
+                    .iter()
+                    .filter(|s| s.zonemap.segment_id == *sid)
+                    .all(|s| all_expire_by_path.contains(&(*sid, s.path.as_path())))
+            {
+                continue;
+            }
+            if let Some(rec) = db.tier_manager.records.get_mut(sid) {
+                rec.tier = StorageTier::Expired;
+                rec.updated_ns = now;
+            }
+        }
+        for pair in manifest_purge_pairs {
+            let key = (pair.old_segment_id, pair.old_path);
+            if let Some(new_seg) = pair.new_segment {
+                let new_sid = new_seg.zonemap.segment_id;
                 let fname = new_seg
                     .path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("seg.tseg")
                     .to_string();
-                (
-                    new_seg.zonemap.segment_id,
+                db.tier_manager.register_hot_segment(
+                    new_sid,
                     fname,
                     new_seg.zonemap.min_start_ns,
                     new_seg.zonemap.max_start_ns,
                     new_seg.file_size_bytes,
                     new_seg.zonemap.row_count,
-                )
-            };
-            db_ref.tier_manager.register_hot_segment(new_sid, fname, min_s, max_s, fsz, rcnt);
-            if let Some(rec) = db_ref.tier_manager.records.get_mut(&new_sid) {
-                rec.tier = kept_tier;
-                rec.updated_ns = now;
-            }
-            mixed_segment_swaps.push((old_sid, new_sid, kept_tier));
-        }
-        for sid in &all_expire_sids {
-            if let Some(rec) = db.tier_manager.records.get_mut(sid) {
-                rec.tier = StorageTier::Expired;
-                rec.updated_ns = now;
+                );
+                if let Some(ManifestMixedMeta { kept_tier, drop_ids }) = manifest_mixed_meta.remove(&key) {
+                    if let Some(rec) = db.tier_manager.records.get_mut(&new_sid) {
+                        rec.tier = kept_tier;
+                        rec.cold_key = new_seg.remote_key.clone();
+                        rec.updated_ns = now;
+                    }
+                    committed_expired_ivf_ids.extend(drop_ids);
+                } else if let Some(rec) = db.tier_manager.records.get_mut(&new_sid) {
+                    rec.cold_key = new_seg.remote_key.clone();
+                    rec.updated_ns = now;
+                }
+                if !db
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.zonemap.segment_id == pair.old_segment_id)
+                {
+                    db.tier_manager.records.remove(&pair.old_segment_id);
+                }
+                propagate_ivf_coverage_across_compaction(
+                    &db,
+                    &[pair.old_segment_id],
+                    &[new_sid],
+                );
+                expired += 1;
+            } else {
+                if let Some(ids) = full_expire_drop_ids.remove(&key) {
+                    committed_expired_ivf_ids.extend(ids);
+                }
+                expired += 1;
             }
         }
         if let Err(e) = db.tier_manager.save() {
-            if let Some(snap) = prev_ivf_journal_snap {
+            if !manifest_purge_committed
+                && let Some(snap) = prev_ivf_journal_snap
+            {
                 let _ = restore_ivf_exclusions_snapshot(&db.config.data_dir, snap, ret_kr.as_ref());
+            }
+            if manifest_purge_committed {
+                if expired > 0
+                    && !committed_expired_ivf_ids.is_empty()
+                    && let Err(rebuild_err) = rebuild_secondary_indexes_inner_with_ivf_exclusions(
+                        &mut db,
+                        &committed_expired_ivf_ids,
+                        &HashSet::new(),
+                    )
+                {
+                    eprintln!(
+                        "[trajectdb] warning: secondary index rebuild after retention tier save failure failed: {rebuild_err}"
+                    );
+                }
+                db.data_generation.fetch_add(1, Ordering::Relaxed);
+                if expired > 0 {
+                    self.mv_catalog.invalidate_span_coverage();
+                }
+            }
+            drop(db);
+            drop(_publish_guard);
+            cleanup_stale_retention_artifacts(
+                stale_tape_path,
+                stale_cold_keys,
+                attached_cold.as_ref(),
+                cold_store,
+            );
+            delete_retired_manifest_remotes(pending_manifest_deletes);
+            for (rkey, store) in pending_cold_deletes {
+                if let Err(del_err) = store.delete(&rkey) {
+                    eprintln!(
+                        "[trajectdb] warning: failed to delete expired remote segment '{rkey}': {del_err}"
+                    );
+                } else {
+                    let _ = store.delete(
+                        &crate::storage::fst_index::tidx_key_for_segment_key(&rkey),
+                    );
+                }
             }
             return Err(e);
         }
 
-        // Now safely transition columnar manifest & unlink local hot copies!
-        for (sid, cold_key, use_attached) in live_cold_uploaded {
-            if use_attached {
-                if let Some(ref arc_store) = attached_cold {
-                    let _ = db
-                        .columnar
-                        .mark_segment_cold(sid, cold_key, arc_store.clone())?;
+        // Now safely transition remaining non-manifest segments & unlink local hot copies!
+        // Bucket deletes for retired cold segments are collected here and executed AFTER dropping
+        // both locks so slow or failing object-store deletes never block readers/writers or
+        // abort remaining segment transitions.
+        let mut mixed_replaced = false;
+        let transition_res: Result<()> = (|| {
+            for (sid, cold_key, use_attached) in live_cold_uploaded {
+                if use_attached {
+                    if let Some(ref arc_store) = attached_cold {
+                        let _ = db
+                            .columnar
+                            .mark_segment_cold(sid, cold_key, arc_store.clone())?;
+                    }
+                } else {
+                    let _ = db.columnar.remove_segment_by_id(sid)?;
                 }
-            } else {
-                let _ = db.columnar.remove_segment_by_id(sid)?;
+                moved_cold += 1;
             }
-            moved_cold += 1;
-        }
-        if tape_all_clean {
-            for sid in tape_sids {
-                let _ = db.columnar.remove_segment_by_id(sid)?;
-                moved_tape += 1;
+            if tape_all_clean {
+                for sid in tape_sids {
+                    let _ = db.columnar.remove_segment_by_id(sid)?;
+                    moved_tape += 1;
+                }
             }
-        }
-        for (old_sid, new_sid, _kept_tier) in mixed_segment_swaps {
-            let _ = db.columnar.remove_segment_by_id_ex(old_sid, true)?;
-            db.tier_manager.records.remove(&old_sid);
-            propagate_ivf_coverage_across_compaction(&db, &[old_sid], &[new_sid]);
-            expired += 1;
-        }
-        for (sid, drop_rows, _) in mixed_pinned_soft_deletes {
-            if !drop_rows.is_empty() {
-                db.columnar.soft_delete_rows_in_segment(sid, &drop_rows)?;
+            for mr in local_mixed_rewrites {
+                let MixedRetentionRewrite {
+                    old_sid,
+                    old_path,
+                    keep_spans,
+                    kept_tier,
+                    drop_ids,
+                    min_lsn,
+                    max_lsn,
+                } = mr;
+                let db_ref = &mut *db;
+                let Some(replaced) = db_ref.columnar.replace_segment_by_path(
+                    old_sid,
+                    &old_path,
+                    &keep_spans,
+                    min_lsn,
+                    max_lsn,
+                    Some(&db_ref.merkle),
+                )?
+                else {
+                    // Already replaced or removed earlier in this cycle (two files may share an ID).
+                    continue;
+                };
+                let new_seg = &replaced.segment;
+                let new_sid = new_seg.zonemap.segment_id;
+                let fname = new_seg
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("seg.tseg")
+                    .to_string();
+                db_ref.tier_manager.register_hot_segment(
+                    new_sid,
+                    fname,
+                    new_seg.zonemap.min_start_ns,
+                    new_seg.zonemap.max_start_ns,
+                    new_seg.file_size_bytes,
+                    new_seg.zonemap.row_count,
+                );
+                if let Some(rec) = db_ref.tier_manager.records.get_mut(&new_sid) {
+                    rec.tier = kept_tier;
+                    rec.updated_ns = now;
+                }
+                if !db_ref
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.zonemap.segment_id == old_sid)
+                {
+                    db_ref.tier_manager.records.remove(&old_sid);
+                }
+                propagate_ivf_coverage_across_compaction(db_ref, &[old_sid], &[new_sid]);
+                committed_expired_ivf_ids.extend(drop_ids);
+                mixed_replaced = true;
                 expired += 1;
+                if let Some(remote) = replaced.old_remote {
+                    pending_cold_deletes.push(remote);
+                }
             }
-        }
-        for sid in expire_unlink_sids {
-            // Expiring a cold remote segment deletes its S3 object too AFTER manifest commit!
-            let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
-            expired += 1;
-        }
-        for sid in expire_soft_sids {
-            // Pinned segment: keep immutable `.tseg` file intact for CoW branches while hiding
-            // all expired rows on main via a durable `.tdv` deletion vector.
-            let live_rows: Vec<u32> = db
-                .columnar
-                .segments
-                .iter()
-                .find(|s| s.zonemap.segment_id == sid)
-                .map(|seg| {
-                    let n = seg.zonemap.row_count as usize;
-                    (0..n)
-                        .filter(|&i| !seg.is_row_deleted(i))
-                        .map(|i| i as u32)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !live_rows.is_empty() {
-                db.columnar.soft_delete_rows_in_segment(sid, &live_rows)?;
-                expired += 1;
+            for mp in mixed_pinned_soft_deletes {
+                if !mp.drop_rows.is_empty() {
+                    let newly = if expiry_by_file {
+                        db.columnar.soft_delete_rows_in_segment_by_path(
+                            mp.sid,
+                            &mp.path,
+                            &mp.drop_rows,
+                        )?
+                    } else {
+                        db.columnar.soft_delete_rows_in_segment(mp.sid, &mp.drop_rows)?
+                    };
+                    if !expiry_by_file || newly > 0 {
+                        committed_expired_ivf_ids.extend(mp.drop_ids);
+                        expired += 1;
+                    }
+                }
             }
+            for (sid, seg_path) in local_expire_unlink_sids {
+                let (removed_path, remote_opt) = if expiry_by_file {
+                    let (removed, remote_opt) = db
+                        .columnar
+                        .remove_segment_by_id_and_path_returning_remote(sid, &seg_path)?;
+                    (removed.then_some(seg_path), remote_opt)
+                } else {
+                    db.columnar.remove_segment_by_id_returning_remote(sid)?
+                };
+                if let Some(removed_path) = removed_path {
+                    if let Some(ids) = full_expire_drop_ids.remove(&(sid, removed_path)) {
+                        committed_expired_ivf_ids.extend(ids);
+                    }
+                    expired += 1;
+                    if let Some(remote) = remote_opt {
+                        pending_cold_deletes.push(remote);
+                    }
+                }
+            }
+            for (sid, seg_path) in expire_soft_sids {
+                // Pinned segment: keep immutable `.tseg` file intact for CoW branches while hiding
+                // all expired rows on main via a durable `.tdv` deletion vector.
+                let matched = db
+                    .columnar
+                    .segments
+                    .iter()
+                    .find(|s| {
+                        s.zonemap.segment_id == sid && (!expiry_by_file || s.path == seg_path)
+                    })
+                    .map(|seg| {
+                        let n = seg.zonemap.row_count as usize;
+                        let live_rows: Vec<u32> = (0..n)
+                            .filter(|&i| !seg.is_row_deleted(i))
+                            .map(|i| i as u32)
+                            .collect();
+                        (seg.path.clone(), live_rows)
+                    });
+                if let Some((matched_path, live_rows)) = matched
+                    && !live_rows.is_empty()
+                {
+                    let newly = if expiry_by_file {
+                        db.columnar.soft_delete_rows_in_segment_by_path(
+                            sid,
+                            &matched_path,
+                            &live_rows,
+                        )?
+                    } else {
+                        db.columnar.soft_delete_rows_in_segment(sid, &live_rows)?
+                    };
+                    if !expiry_by_file || newly > 0 {
+                        if let Some(ids) = full_expire_drop_ids.remove(&(sid, matched_path)) {
+                            committed_expired_ivf_ids.extend(ids);
+                        }
+                        expired += 1;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if mixed_replaced
+            && let Err(err) = db.tier_manager.save()
+        {
+            eprintln!(
+                "[trajectdb] warning: failed to save tier manifest after retention rewrite: {err}"
+            );
+        }
+
+        if let Err(transition_err) = transition_res {
+            if expired > 0 && !committed_expired_ivf_ids.is_empty() {
+                if let Err(rebuild_err) = rebuild_secondary_indexes_inner_with_ivf_exclusions(
+                    &mut db,
+                    &committed_expired_ivf_ids,
+                    &HashSet::new(),
+                ) {
+                    eprintln!(
+                        "[trajectdb] warning: secondary index rebuild after partial retention failed: {rebuild_err}"
+                    );
+                }
+            } else if expired == 0
+                && !manifest_purge_committed
+                && let Some(snap) = prev_ivf_journal_snap
+            {
+                let _ = restore_ivf_exclusions_snapshot(
+                    &db.config.data_dir,
+                    snap,
+                    ret_kr.as_ref(),
+                );
+            }
+            if moved_warm > 0
+                || moved_cold > 0
+                || moved_tape > 0
+                || expired > 0
+                || manifest_purge_committed
+            {
+                db.data_generation.fetch_add(1, Ordering::Relaxed);
+            }
+            if expired > 0 {
+                self.mv_catalog.invalidate_span_coverage();
+            }
+            drop(db);
+            drop(_publish_guard);
+            cleanup_stale_retention_artifacts(
+                stale_tape_path,
+                stale_cold_keys,
+                attached_cold.as_ref(),
+                cold_store,
+            );
+            delete_retired_manifest_remotes(pending_manifest_deletes);
+            for (rkey, store) in pending_cold_deletes {
+                if let Err(del_err) = store.delete(&rkey) {
+                    eprintln!(
+                        "[trajectdb] warning: failed to delete expired remote segment '{rkey}': {del_err}"
+                    );
+                } else {
+                    let _ = store.delete(
+                        &crate::storage::fst_index::tidx_key_for_segment_key(&rkey),
+                    );
+                }
+            }
+            return Err(transition_err);
         }
 
         let mut pinned_expired_segments = 0usize;
@@ -23172,7 +23897,12 @@ impl TrajectDb {
             Ok(())
         };
 
-        if moved_warm > 0 || moved_cold > 0 || moved_tape > 0 || expired > 0 {
+        if moved_warm > 0
+            || moved_cold > 0
+            || moved_tape > 0
+            || expired > 0
+            || manifest_purge_committed
+        {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
         if expired > 0 {
@@ -23180,21 +23910,48 @@ impl TrajectDb {
             self.mv_catalog.invalidate_span_coverage();
         }
         drop(db);
-        retention_rebuild_res?;
+        drop(_publish_guard);
 
-        // Clean up any stale cold objects or tape archives whose segments were purged/compacted mid-flight!
-        if let Some(stale_tp) = stale_tape_path {
-            let _ = fs::remove_file(stale_tp);
-        }
-        for (stale_key, use_attached) in stale_cold_keys {
-            if use_attached {
-                if let Some(ref arc_store) = attached_cold {
-                    let _ = arc_store.delete(&stale_key);
+        // Clean up any stale cold objects or tape archives whose segments were purged/compacted mid-flight,
+        // then delete retired shared-manifest objects (best-effort; manifest GC reclaims any refused deletes)
+        // and retired plain cold segment objects outside both locks.
+        cleanup_stale_retention_artifacts(
+            stale_tape_path,
+            stale_cold_keys,
+            attached_cold.as_ref(),
+            cold_store,
+        );
+        delete_retired_manifest_remotes(pending_manifest_deletes);
+
+        let mut cold_delete_err: Option<DbError> = None;
+        for (rkey, store) in pending_cold_deletes {
+            if let Err(err) = store.delete(&rkey) {
+                if cold_delete_err.is_none() {
+                    cold_delete_err = Some(err);
+                } else {
+                    eprintln!(
+                        "[trajectdb] warning: failed to delete expired remote segment '{rkey}': {err}"
+                    );
                 }
-            } else if let Some(store) = cold_store {
-                let _ = store.delete(&stale_key);
+            } else {
+                let _ = store.delete(
+                    &crate::storage::fst_index::tidx_key_for_segment_key(&rkey),
+                );
             }
         }
+
+        let final_res = match (retention_rebuild_res, cold_delete_err) {
+            (Err(rebuild_err), Some(del_err)) => {
+                eprintln!(
+                    "[trajectdb] warning: expired remote segment delete also failed: {del_err}"
+                );
+                Err(rebuild_err)
+            }
+            (Err(rebuild_err), None) => Err(rebuild_err),
+            (Ok(()), Some(del_err)) => Err(del_err),
+            (Ok(()), None) => Ok(()),
+        };
+        final_res?;
 
         let mut m = BTreeMap::new();
         m.insert("policy_id".into(), JsonValue::String(policy.policy_id));
@@ -23212,7 +23969,7 @@ impl TrajectDb {
             "pinned_expired_bytes".into(),
             JsonValue::Int(pinned_expired_bytes.min(i64::MAX as u64) as i64),
         );
-        Ok(JsonValue::Object(m))
+        Ok(RetentionAttemptOutcome::Done(JsonValue::Object(m)))
     }
 
     // ---- Postgres & ClickHouse Operational Features (Views, Backup, GDPR Purge, Vacuum, Auth) ----
@@ -60835,6 +61592,47 @@ pub(crate) fn map_replicated_hydration_error(err: DbError) -> DbError {
     DbError::Storage(REPLICATED_HYDRATION_STORAGE_MSG.to_string())
 }
 
+fn manifest_segments_prefix_for(object_store_prefix: &str) -> String {
+    format!(
+        "{}/segments/",
+        crate::storage::compactor::ManifestCatalog::normalize_prefix(object_store_prefix)
+    )
+}
+
+fn is_manifest_backed_segment(
+    seg: &crate::storage::columnar_seg::ColumnarSegment,
+    manifest_seg_prefix: &str,
+) -> bool {
+    seg.remote_key
+        .as_deref()
+        .is_some_and(|rk| rk.starts_with(manifest_seg_prefix))
+        && seg.has_remote_store()
+}
+
+enum RetentionAttemptOutcome {
+    Done(JsonValue),
+    ListChanged,
+}
+
+fn map_retention_remote_purge_error(err: DbError) -> DbError {
+    match err {
+        DbError::Storage(_) => err,
+        other => DbError::Storage(other.to_string()),
+    }
+}
+
+fn delete_retired_manifest_remotes(remotes: Vec<(String, Arc<dyn ObjectStore>)>) {
+    for (rkey, store) in remotes {
+        if let Err(err) = store.delete(&rkey) {
+            eprintln!(
+                "[trajectdb] warning: failed to delete retired shared-manifest segment '{rkey}': {err}"
+            );
+        } else {
+            let _ = store.delete(&crate::storage::fst_index::tidx_key_for_segment_key(&rkey));
+        }
+    }
+}
+
 /// Convert any node-local segment read or decode error during level-2 replicated `APPLY RETENTION`
 /// over branch-pinned segments into a halting `DbError::Storage` so every error variant (including
 /// `Codec`, `Json`, `InvalidArgument`, and `NotFound`) halts Multi-Raft apply instead of recording
@@ -67776,9 +68574,51 @@ fn filter_analytical_projection_by_mask(proj: &mut AnalyticalProjection, live_ma
     retain_by_mask(&mut proj.step_indices, live_mask);
 }
 
+fn cleanup_stale_retention_artifacts(
+    stale_tape_path: Option<String>,
+    stale_cold_keys: Vec<(String, bool)>,
+    attached_cold: Option<&Arc<dyn ObjectStore>>,
+    cold_store: Option<&dyn ObjectStore>,
+) {
+    if let Some(stale_tp) = stale_tape_path {
+        let _ = fs::remove_file(stale_tp);
+    }
+    for (stale_key, use_attached) in stale_cold_keys {
+        if use_attached {
+            if let Some(arc_store) = attached_cold {
+                let _ = arc_store.delete(&stale_key);
+            }
+        } else if let Some(store) = cold_store {
+            let _ = store.delete(&stale_key);
+        }
+    }
+}
+
+fn delete_deferred_reclaimed_remotes(remotes: Vec<(String, Arc<dyn ObjectStore>)>) {
+    for (rkey, store) in remotes {
+        if let Err(err) = store.delete(&rkey) {
+            eprintln!(
+                "[trajectdb] warning: failed to delete replaced remote segment '{rkey}': {err}"
+            );
+        }
+        let tidx_key = crate::storage::fst_index::tidx_key_for_segment_key(&rkey);
+        if let Err(err) = store.delete(&tidx_key) {
+            eprintln!(
+                "[trajectdb] warning: failed to delete replaced remote segment index '{tidx_key}': {err}"
+            );
+        }
+    }
+}
+
 /// Physically reclaim `.tdv` soft-deleted rows for local segments satisfying `predicate`,
-/// registering fresh live-only segments in `db.tier_manager` and dropping 0-live segments.
-fn reclaim_tdv_segments_matching<F>(db: &mut DbInner, predicate: F) -> Result<usize>
+/// registering fresh live-only segments in `db.tier_manager`, dropping 0-live segments, and
+/// appending any retired remote `(key, store)` handles to `deferred_remotes` (when
+/// `!db.columnar.follows_remote_manifest()`) so callers execute bucket deletes outside the write lock.
+fn reclaim_tdv_segments_matching<F>(
+    db: &mut DbInner,
+    predicate: F,
+    deferred_remotes: &mut Vec<(String, Arc<dyn ObjectStore>)>,
+) -> Result<usize>
 where
     F: Fn(&crate::storage::columnar_seg::ColumnarSegment) -> bool,
 {
@@ -67796,6 +68636,7 @@ where
     let mut reclaimed = 0usize;
     for seg in targets {
         let old_id = seg.zonemap.segment_id;
+        let old_path = seg.path.clone();
         let old_tier = db.tier_manager.records.get(&old_id).map(|r| r.tier);
         let min_lsn = seg.zonemap.min_lsn;
         let max_lsn = seg.zonemap.max_lsn;
@@ -67803,14 +68644,18 @@ where
         // Drop our local Arc clone BEFORE replacing or removing `old_id` so `mark_unlink_on_drop()`
         // unlinks both the old `.tseg` and old `.tdv` immediately on drop.
         drop(seg);
-        let new_seg_id_opt = if !live_spans.is_empty() {
-            let replaced = db.columnar.replace_segment(
+        let (new_seg_id_opt, old_remote) = if !live_spans.is_empty() {
+            let Some(replaced) = db.columnar.replace_segment_by_path(
                 old_id,
+                &old_path,
                 &live_spans,
                 min_lsn,
                 max_lsn,
                 Some(&db.merkle),
-            )?;
+            )?
+            else {
+                continue;
+            };
             let new_seg = &replaced.segment;
             let new_id = new_seg.zonemap.segment_id;
             let fname = new_seg
@@ -67832,14 +68677,31 @@ where
             {
                 rec.tier = prev_tier;
             }
-            Some(new_id)
+            (Some(new_id), replaced.old_remote)
         } else {
-            db.columnar.remove_segment_by_id(old_id)?;
-            None
+            let (removed, seg_remote) = db
+                .columnar
+                .remove_segment_by_id_and_path_returning_remote(old_id, &old_path)?;
+            if !removed {
+                continue;
+            }
+            (None, seg_remote)
         };
-        db.tier_manager.records.remove(&old_id);
+        if !db
+            .columnar
+            .segments
+            .iter()
+            .any(|s| s.zonemap.segment_id == old_id)
+        {
+            db.tier_manager.records.remove(&old_id);
+        }
         let added_slice = new_seg_id_opt.as_slice();
         propagate_ivf_coverage_across_compaction(db, &[old_id], added_slice);
+        if !db.columnar.follows_remote_manifest()
+            && let Some(remote) = old_remote
+        {
+            deferred_remotes.push(remote);
+        }
         reclaimed += 1;
     }
     Ok(reclaimed)

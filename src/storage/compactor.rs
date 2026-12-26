@@ -580,6 +580,17 @@ impl ObjectStoreManifest {
 
 /// Manages versioned manifests under `{prefix}/manifests/v{epoch:016}.json` using S3 conditional CAS
 /// plus an O(1) `{prefix}/manifests/_latest` hint pointer with forward `HEAD` probing!
+/// Result of [`ManifestCatalog::replace_segments_cas_with_catalog_v3`].
+#[derive(Debug, Clone)]
+pub enum ReplaceSegmentsCasOutcome {
+    /// The manifest update committed (or was already committed by an earlier ambiguous attempt).
+    Committed(Box<ObjectStoreManifest>),
+    /// With `require_listed = true`, at least one key in `remove_keys` was no longer present on
+    /// the freshly loaded manifest and not all `add_segments` were already present on it; nothing
+    /// was written.
+    ListChanged,
+}
+
 pub struct ManifestCatalog {
     /// Pending writer checkpoint and whether custom tables still need to be published.
     pub(crate) raft_publish: Option<(RaftCheckpoint, bool)>,
@@ -592,17 +603,22 @@ pub struct ManifestCatalog {
 }
 
 impl ManifestCatalog {
+    pub fn normalize_prefix(prefix: &str) -> String {
+        let clean = prefix.trim_matches('/');
+        if clean.is_empty() {
+            "trajectdb".into()
+        } else {
+            clean.to_string()
+        }
+    }
+
     pub fn new(store: Arc<dyn ObjectStore>, prefix: impl Into<String>) -> Self {
-        let clean = prefix.into().trim_matches('/').to_string();
+        let raw = prefix.into();
         Self {
             raft_publish: None,
             span_dedup_needed: None,
             store,
-            prefix: if clean.is_empty() {
-                "trajectdb".into()
-            } else {
-                clean
-            },
+            prefix: Self::normalize_prefix(&raw),
             key_ring: None,
             reader_grace_ns: 0,
         }
@@ -1249,19 +1265,32 @@ impl ManifestCatalog {
         flushed_lsn: u64,
         max_retries: usize,
     ) -> Result<ObjectStoreManifest> {
-        self.replace_segments_cas_with_catalog_v3(
+        match self.replace_segments_cas_with_catalog_v3(
             writer_id_override,
             remove_keys,
             add_segments,
             &[],
             flushed_lsn,
             max_retries,
-        )
+            false,
+        )? {
+            ReplaceSegmentsCasOutcome::Committed(manifest) => Ok(*manifest),
+            ReplaceSegmentsCasOutcome::ListChanged => Err(DbError::Storage(
+                "manifest changed unexpectedly during replace_segments_cas".into(),
+            )),
+        }
     }
 
     /// Same as [`Self::replace_segments_cas`], accepting optional hydrated [`SegmentCatalogInput`]
     /// descriptors for rewritten segments and atomically updating `CatalogV3` (retiring removed
     /// `.tseg` keys and adding rewritten `.tseg` keys with a fresh random commit nonce!).
+    ///
+    /// When `require_listed` is `true`, each CAS round verifies that every key in `remove_keys` is
+    /// still listed on the freshly loaded manifest. If any key is absent:
+    /// - when `add_segments` is non-empty and every key of `add_segments` is already present on
+    ///   that manifest, the prior attempt's write already landed and this returns
+    ///   [`ReplaceSegmentsCasOutcome::Committed`] with that manifest;
+    /// - otherwise nothing is written and this returns [`ReplaceSegmentsCasOutcome::ListChanged`].
     #[allow(clippy::too_many_arguments)]
     pub fn replace_segments_cas_with_catalog_v3(
         &self,
@@ -1271,9 +1300,14 @@ impl ManifestCatalog {
         add_catalog_inputs: &[SegmentCatalogInput],
         flushed_lsn: u64,
         max_retries: usize,
-    ) -> Result<ObjectStoreManifest> {
+        require_listed: bool,
+    ) -> Result<ReplaceSegmentsCasOutcome> {
         let remove_set: HashSet<&str> = remove_keys.iter().map(|s| s.as_str()).collect();
         let remove_set_owned: HashSet<String> = remove_keys.iter().cloned().collect();
+        let add_key_set: HashSet<&str> = add_segments
+            .iter()
+            .map(|s| s.object_key.as_str())
+            .collect();
         for _attempt in 0..max_retries.max(1) {
             let Some(base) = self.load_latest()? else {
                 return Err(DbError::NotFound(format!(
@@ -1285,12 +1319,23 @@ impl ManifestCatalog {
             let now_ns = now_unix_nanos();
             let mut kept_part_refs: Vec<String> = Vec::with_capacity(base.segment_list_refs.len());
             let mut inline_candidates: Vec<ManifestSegmentEntry> = Vec::new();
+            let mut found_remove_keys: HashSet<String> = HashSet::new();
+            let mut found_add_keys: HashSet<String> = HashSet::new();
             for part_key in &base.segment_list_refs {
                 let raw = self.store.get(part_key)?;
                 let part_segs = parse_segment_list_bytes(&raw)?;
-                let touched = part_segs
-                    .iter()
-                    .any(|s| remove_set.contains(s.object_key.as_str()));
+                let mut touched = false;
+                for s in &part_segs {
+                    if remove_set.contains(s.object_key.as_str()) {
+                        touched = true;
+                        if require_listed {
+                            found_remove_keys.insert(s.object_key.clone());
+                        }
+                    }
+                    if require_listed && add_key_set.contains(s.object_key.as_str()) {
+                        found_add_keys.insert(s.object_key.clone());
+                    }
+                }
                 if !touched {
                     kept_part_refs.push(part_key.clone());
                 } else {
@@ -1299,6 +1344,34 @@ impl ManifestCatalog {
                             inline_candidates.push(s);
                         }
                     }
+                }
+            }
+            if require_listed {
+                for s in &base.segments {
+                    if remove_set.contains(s.object_key.as_str()) {
+                        found_remove_keys.insert(s.object_key.clone());
+                    }
+                    if add_key_set.contains(s.object_key.as_str()) {
+                        found_add_keys.insert(s.object_key.clone());
+                    }
+                }
+                if found_remove_keys.len() < remove_set.len() {
+                    if found_remove_keys.is_empty()
+                        && !add_key_set.is_empty()
+                        && found_add_keys.len() == add_key_set.len()
+                    {
+                        self.advance_latest_hint_monotonic(base.epoch);
+                        if let Some(ref rk) = base.catalog_v3_root_key {
+                            CatalogV3::publish_latest_hint(
+                                self.store.as_ref(),
+                                &self.prefix,
+                                base.epoch,
+                                rk,
+                            );
+                        }
+                        return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(base)));
+                    }
+                    return Ok(ReplaceSegmentsCasOutcome::ListChanged);
                 }
             }
             for s in base.segments {
@@ -1406,10 +1479,24 @@ impl ManifestCatalog {
                         cat.root_key(),
                     );
                 }
-                return Ok(next);
+                return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(next)));
             }
             if let Some((ref cat, cat_nonce)) = published_catv3 {
-                cat.delete_attempt_artifacts(next_epoch, cat_nonce);
+                // Only delete our `CatalogV3` attempt artifacts when a read confirms a different
+                // manifest won `next_epoch`; if `put_if_none_match` returned a false-negative
+                // `Ok(false)` while our manifest actually landed, keep its referenced root intact.
+                let confirmed_other_winner = self
+                    .store
+                    .get(&self.manifest_key(next_epoch))
+                    .ok()
+                    .and_then(|b| ObjectStoreManifest::from_json_bytes(&b).ok())
+                    .is_some_and(|existing| {
+                        existing.commit_nonce != next.commit_nonce
+                            && existing.catalog_v3_root_key.as_deref() != Some(cat.root_key())
+                    });
+                if confirmed_other_winner {
+                    cat.delete_attempt_artifacts(next_epoch, cat_nonce);
+                }
             }
         }
         Err(DbError::Storage(format!(
