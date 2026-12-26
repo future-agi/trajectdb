@@ -68105,17 +68105,19 @@ where
         let min_lsn = seg.zonemap.min_lsn;
         let max_lsn = seg.zonemap.max_lsn;
         let live_spans = seg.read_all_spans()?;
-        // Crash-safe ordering: write the clean compacted segment FIRST before removing the old one!
-        let mut new_seg_id_opt: Option<u64> = None;
-        if !live_spans.is_empty() {
-            let new_seg = db.columnar.flush_spans_with_merkle(
+        // Drop our local Arc clone BEFORE replacing or removing `old_id` so `mark_unlink_on_drop()`
+        // unlinks both the old `.tseg` and old `.tdv` immediately on drop.
+        drop(seg);
+        let new_seg_id_opt = if !live_spans.is_empty() {
+            let replaced = db.columnar.replace_segment(
+                old_id,
                 &live_spans,
                 min_lsn,
                 max_lsn,
                 Some(&db.merkle),
             )?;
+            let new_seg = &replaced.segment;
             let new_id = new_seg.zonemap.segment_id;
-            new_seg_id_opt = Some(new_id);
             let fname = new_seg
                 .path
                 .file_name()
@@ -68135,11 +68137,11 @@ where
             {
                 rec.tier = prev_tier;
             }
-        }
-        // Drop our local Arc clone BEFORE `remove_segment_by_id` so `mark_unlink_on_drop()` unlinks
-        // both the old `.tseg` and old `.tdv` immediately on drop!
-        drop(seg);
-        db.columnar.remove_segment_by_id(old_id)?;
+            Some(new_id)
+        } else {
+            db.columnar.remove_segment_by_id(old_id)?;
+            None
+        };
         db.tier_manager.records.remove(&old_id);
         let added_slice = new_seg_id_opt.as_slice();
         propagate_ivf_coverage_across_compaction(db, &[old_id], added_slice);
