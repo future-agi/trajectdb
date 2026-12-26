@@ -1736,12 +1736,6 @@ impl ShmRingRegion {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            let seq = SHM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = parent.join(format!(
-                ".ring.{}.{}.tmp",
-                std::process::id(),
-                seq
-            ));
 
             let mut opts = OpenOptions::new();
             opts.read(true)
@@ -1752,7 +1746,16 @@ impl ShmRingRegion {
             if flags != 0 {
                 opts.custom_flags(flags);
             }
-            let f = opts.open(&tmp_path)?;
+            let (tmp_path, f) = loop {
+                let seq = SHM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = parent.join(format!(".ring.{}.{}.tmp", std::process::id(), seq));
+                match opts.open(&tmp_path) {
+                    Ok(f) => break (tmp_path, f),
+                    // Left by a killed process with the same ID; in a container the ID is always 1.
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
+                }
+            };
 
             let init_res: Result<*mut u8> = (|| {
                 f.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -7642,5 +7645,38 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), total);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_shm_ring_create_skips_existing_tmp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_dlpack_shm_tmp_skip_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let pid = std::process::id();
+        let base_seq = SHM_TMP_SEQ.load(Ordering::Relaxed);
+        let existing: Vec<(PathBuf, Vec<u8>)> = (0..3u64)
+            .map(|offset| {
+                let path = dir.join(format!(".ring.{}.{}.tmp", pid, base_seq + offset));
+                let sentinel = format!("pre-existing-tmp-{offset}").into_bytes();
+                fs::write(&path, &sentinel).unwrap();
+                (path, sentinel)
+            })
+            .collect();
+
+        let ring_path = dir.join("ring.shm");
+        let region = ShmRingRegion::create(&ring_path, &ShmRingConfig::new(4, 4096)).unwrap();
+        assert!(ring_path.is_file());
+        assert!(SHM_TMP_SEQ.load(Ordering::Relaxed) >= base_seq + 4);
+
+        for (path, sentinel) in &existing {
+            assert_eq!(fs::read(path).unwrap(), *sentinel);
+        }
+
+        drop(region);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
