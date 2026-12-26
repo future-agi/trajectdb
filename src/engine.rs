@@ -1874,7 +1874,7 @@ fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)])
         if idx.fulltext.remove_document(tid, sid) {
             removed = true;
         }
-        if idx.remove_span_vector_identity(tid, sid) {
+        if remove_span_vector_identity_all_partitions(idx, tid, sid) {
             removed = true;
         }
         if idx.multimodal_vector_tenants.remove(&(tid, sid)).is_some() {
@@ -6193,6 +6193,7 @@ impl TrajectDb {
         let mut need_chunk_reindex = false;
         let mut fulltext_complete =
             !config.disable_inmem_secondary_indexes && !config.object_store_primary;
+        let mut fulltext_loaded = false;
         let mut fulltext = if tidx_path.exists() {
             match load_secondary_fulltext_index(&tidx_path, active_master_kr) {
                 Ok(ft) => {
@@ -6207,6 +6208,7 @@ impl TrajectDb {
                         if ft.doc_count() > 0 {
                             fulltext_complete = false;
                         }
+                        fulltext_loaded = true;
                         ft
                     }
                 }
@@ -6233,6 +6235,7 @@ impl TrajectDb {
         let can_rebuild_vector = !read_only && !config.object_store_primary;
         let allow_large_legacy_vector = read_only || config.object_store_primary;
         let thnsw_path = idx_dir.join("vectors.thnsw");
+        let mut vectors_loaded = false;
         let mut vector = if thnsw_path.exists() {
             match load_secondary_vector_index_checked(
                 &thnsw_path,
@@ -6243,7 +6246,10 @@ impl TrajectDb {
                     need_full_rebuild = true;
                     HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
                 }
-                Ok(Ok(v)) => v,
+                Ok(Ok(v)) => {
+                    vectors_loaded = true;
+                    v
+                }
                 Ok(Err(err)) => {
                     if active_master_kr.is_some() {
                         if can_rebuild_vector {
@@ -6285,6 +6291,7 @@ impl TrajectDb {
         vector.set_compression_profile(config.compression_profile);
         if vector.dim() != config.vector_dim {
             need_full_rebuild = true;
+            vectors_loaded = false;
             vector = HnswIndex::new(config.vector_dim, DistanceMetric::Cosine);
             vector.set_compression_profile(config.compression_profile);
         }
@@ -6373,6 +6380,8 @@ impl TrajectDb {
                 &tidx_path,
                 &thnsw_path,
                 &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+                fulltext_loaded,
+                vectors_loaded,
             );
         let mut multimodal_synth_ids_current = !loaded_legacy_multimodal_ids
             || (need_full_rebuild && !config.object_store_primary && !read_only);
@@ -45027,6 +45036,29 @@ fn remove_span_from_hnsw_parts(
             partitions.remove(&old_dim);
         }
     }
+    if !partitions.is_empty() {
+        partitions.retain(|_, part| {
+            removed |= part.remove(trace_id, span_id);
+            !part.is_empty()
+        });
+    }
+    removed
+}
+
+fn remove_span_vector_identity_all_partitions(
+    idx: &mut SecondaryIndexes,
+    trace_id: TraceId,
+    span_id: SpanId,
+) -> bool {
+    let mut removed = idx.remove_span_vector_identity(trace_id, span_id);
+    if !idx.vector_partitions.is_empty() {
+        idx.vector_partitions.retain(|_, part| {
+            if part.remove(trace_id, span_id) {
+                removed = true;
+            }
+            !part.is_empty()
+        });
+    }
     removed
 }
 
@@ -49547,11 +49579,60 @@ fn multimodal_synth_id_stamp(tidx: &Path, thnsw: &Path) -> Result<String> {
     ))
 }
 
-fn multimodal_synth_id_stamp_matches(tidx: &Path, thnsw: &Path, stamp: &Path) -> bool {
+fn parse_multimodal_synth_id_stamp(raw: &str) -> Option<(&str, &str, &str)> {
+    let line = raw.strip_suffix('\n')?;
+    let mut parts = line.split(' ');
+    let version = parts.next()?;
+    let ft_hex = parts.next()?;
+    let vec_hex = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_hex64 = |s: &str| {
+        s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if !is_hex64(ft_hex) || !is_hex64(vec_hex) {
+        return None;
+    }
+    Some((version, ft_hex, vec_hex))
+}
+
+fn multimodal_synth_id_stamp_matches(
+    tidx: &Path,
+    thnsw: &Path,
+    stamp: &Path,
+    fulltext_loaded: bool,
+    vectors_loaded: bool,
+) -> bool {
+    if !fulltext_loaded && !vectors_loaded {
+        return false;
+    }
     let Ok(found) = fs::read_to_string(stamp) else {
         return false;
     };
-    multimodal_synth_id_stamp(tidx, thnsw).is_ok_and(|want| found == want)
+    let Some((version, stamped_ft, stamped_vec)) = parse_multimodal_synth_id_stamp(&found) else {
+        return false;
+    };
+    if version != MULTIMODAL_SYNTH_ID_VERSION.to_string() {
+        return false;
+    }
+    if fulltext_loaded {
+        let Ok(ft_fp) = IvfVectorIndex::file_fingerprint(tidx) else {
+            return false;
+        };
+        if Hash256(ft_fp).to_hex() != stamped_ft {
+            return false;
+        }
+    }
+    if vectors_loaded {
+        let Ok(vec_fp) = IvfVectorIndex::file_fingerprint(thnsw) else {
+            return false;
+        };
+        if Hash256(vec_fp).to_hex() != stamped_vec {
+            return false;
+        }
+    }
+    true
 }
 
 fn write_multimodal_synth_id_stamp(tidx: &Path, thnsw: &Path, stamp: &Path) -> Result<()> {
@@ -71203,6 +71284,73 @@ mod tests {
             );
             drop(db);
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn multimodal_synth_id_stamp_matches_only_checks_loaded_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "multimodal_stamp_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tidx = dir.join("fulltext.tidx");
+        let thnsw = dir.join("vectors.thnsw");
+        let stamp = dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE);
+        fs::write(&tidx, b"fulltext-index-bytes-v1").unwrap();
+        fs::write(&thnsw, b"vector-index-bytes-v1").unwrap();
+        write_multimodal_synth_id_stamp(&tidx, &thnsw, &stamp).unwrap();
+
+        assert!(multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, true, true));
+        assert!(multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, true, false));
+        assert!(multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, false, true));
+        assert!(
+            !multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, false, false),
+            "neither file loaded must never match"
+        );
+
+        // Missing fulltext.tidx: vectors_loaded=true still matches; fulltext_loaded=true fails.
+        fs::remove_file(&tidx).unwrap();
+        assert!(multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, false, true));
+        assert!(!multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, true, true));
+        assert!(!multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, true, false));
+        assert!(!multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, false, false));
+
+        // Restore fulltext.tidx and truncate vectors.thnsw: fulltext_loaded=true still matches.
+        fs::write(&tidx, b"fulltext-index-bytes-v1").unwrap();
+        fs::write(&thnsw, b"vector-ind").unwrap();
+        assert!(multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, true, false));
+        assert!(!multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, true, true));
+        assert!(!multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, false, true));
+        assert!(!multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, false, false));
+
+        // Restore both files, then verify bad/missing stamps fail for every combination.
+        fs::write(&thnsw, b"vector-index-bytes-v1").unwrap();
+        let valid = fs::read_to_string(&stamp).unwrap();
+        let (_, rest) = valid.split_once(' ').unwrap();
+        for bad in [
+            format!("{} {rest}", MULTIMODAL_SYNTH_ID_VERSION + 1),
+            format!("0{MULTIMODAL_SYNTH_ID_VERSION} {rest}"),
+            valid.trim_end_matches('\n').to_string(),
+            format!("{} extra\n", valid.trim_end_matches('\n')),
+            format!("{MULTIMODAL_SYNTH_ID_VERSION} nothex nothex\n"),
+        ] {
+            fs::write(&stamp, &bad).unwrap();
+            for (ft_ok, vec_ok) in [(true, true), (true, false), (false, true), (false, false)] {
+                assert!(
+                    !multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, ft_ok, vec_ok),
+                    "bad stamp {bad:?} must not match for ({ft_ok}, {vec_ok})"
+                );
+            }
+        }
+        fs::remove_file(&stamp).unwrap();
+        for (ft_ok, vec_ok) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(
+                !multimodal_synth_id_stamp_matches(&tidx, &thnsw, &stamp, ft_ok, vec_ok),
+                "missing stamp must not match for ({ft_ok}, {vec_ok})"
+            );
+        }
+
         fs::remove_dir_all(dir).unwrap();
     }
 

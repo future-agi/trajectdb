@@ -3158,8 +3158,9 @@ fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
     };
 
     // Case 1: Alice has a 3-wide vector on object_store_primary. After flush and close,
-    // cut `vectors.thnsw` in half (so the multimodal stamp mismatches and width partitions
-    // are not loaded on open), open, `DELETE USER 'alice'`, flush, reopen -> Alice not found.
+    // cut `vectors.thnsw` in half (width partitions still load on open and intact
+    // `fulltext.tidx` still matches the stamp), open, `DELETE USER 'alice'`, flush, reopen ->
+    // Alice not found.
     {
         let case_root = dir.0.join("cut_thnsw_d3");
         let obj_dir = case_root.join("obj_store");
@@ -3247,7 +3248,9 @@ fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
         {
             let db = open_primary(&data_dir);
             // `vectors.thnsw` still exists on disk, so open loads the valid width partitions
-            // before `DELETE USER 'alice'` runs the stamp-mismatch rebuild and prunes them.
+            // and intact `fulltext.tidx` matches the stamp; `DELETE USER 'alice'` removes
+            // Alice's vectors from every loaded width partition while keeping other nodes in
+            // `vectors_d65536.thnsw` intact.
             assert_vector_hit_found(&db, &q_big, t_alice, s_alice, "cut_thnsw_oversized/before_delete");
             db.query("DELETE USER 'alice'").unwrap();
             db.flush().unwrap();
@@ -3255,11 +3258,11 @@ fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
 
         assert!(
             !d3_path.exists(),
-            "DELETE USER rebuild must prune stale vectors_d3.thnsw"
+            "DELETE USER must prune now-empty vectors_d3.thnsw"
         );
         assert!(
-            !big_path.exists(),
-            "DELETE USER rebuild must prune stale oversized vectors_d65536.thnsw"
+            big_path.exists(),
+            "DELETE USER targeted prune must keep vectors_d65536.thnsw for its remaining non-Alice nodes"
         );
         {
             let db = open_primary(&data_dir);
@@ -3325,6 +3328,52 @@ fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
             assert!(db.search_vector_raw(&emb_alice, 5).unwrap().is_empty());
             assert!(db.search_vector_raw(&q_big, 5).unwrap().is_empty());
         }
+    }
+
+    // Case 4: Both `fulltext.tidx` missing AND `vectors.thnsw` cut in half (neither file loaded):
+    // stamp must not match, so `DELETE USER 'nobody'` runs the fallback rebuild and clears
+    // `vectors_d3.thnsw`.
+    {
+        let case_root = dir.0.join("neither_loaded_d3");
+        let obj_dir = case_root.join("obj_store");
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let open_primary = |d: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = "del_user_neither_loaded".into();
+            cfg.object_store_primary = true;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        {
+            let db = open_primary(&data_dir);
+            db.ingest_span(mk_alice_span(1_700_000_000_060_000_000))
+                .unwrap();
+            db.flush().unwrap();
+        }
+
+        let idx_dir = data_dir.join("indexes");
+        let thnsw_path = idx_dir.join("vectors.thnsw");
+        let d3_path = idx_dir.join("vectors_d3.thnsw");
+        fs::remove_file(idx_dir.join("fulltext.tidx")).unwrap();
+        let raw_thnsw = fs::read(&thnsw_path).unwrap();
+        assert!(raw_thnsw.len() >= 2);
+        fs::write(&thnsw_path, &raw_thnsw[..raw_thnsw.len() / 2]).unwrap();
+
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(&db, &emb_alice, t_alice, s_alice, "neither_loaded/before_delete");
+            db.query("DELETE USER 'nobody'").unwrap();
+            db.flush().unwrap();
+        }
+
+        assert!(
+            !d3_path.exists(),
+            "when neither fulltext.tidx nor vectors.thnsw loaded, DELETE USER must run fallback rebuild"
+        );
     }
 }
 
@@ -4081,6 +4130,229 @@ fn keyed_missing_fulltext_damaged_partition_starts_missing_thnsw_skips_and_ordin
             assert_vector_hit_found(&db, &emb_128, t_128, s_128, "ordinary/reopen_128");
             assert_vector_hit_found(&db, &emb_d3, t_d3, s_d3, "ordinary/reopen_d3");
             assert_vector_hit_found(&db, &emb_d4, t_d4, s_d4, "ordinary/reopen_d4");
+        }
+    }
+}
+
+fn run_delete_user_nobody_preserves_width_case(case_label: &str, cut_vectors_instead: bool) {
+    use std::path::Path;
+    use trajectdb::model::span::{SpanKind, SpanStatus};
+
+    let dir = TempDirGuard::new(&format!("del_nobody_{case_label}"));
+    let obj_dir = dir.0.join("obj_store");
+    let data_dir = dir.0.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let prefix = format!("del_nobody_{case_label}");
+    let open_primary = |d: &Path| {
+        let mut cfg = DbConfig::new(d);
+        cfg.cold_store = Some(store.clone());
+        cfg.object_store_prefix = prefix.clone();
+        cfg.object_store_primary = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let mk_user_span = |user_id: &str, tid: TraceId, sid: SpanId, name: &str, emb: Vec<f32>, ts: u64| Span {
+        trace_id: tid,
+        span_id: sid,
+        user_id: user_id.into(),
+        name: name.into(),
+        kind: SpanKind::Llm,
+        status: SpanStatus::Ok,
+        start_ns: ts,
+        end_ns: ts + 1_000_000,
+        embedding: Some(emb),
+        ..Span::default()
+    };
+
+    let t_a = TraceId::new_random();
+    let s_a = SpanId::new_random();
+    let emb_a = vec![1.0f32, 0.0f32, 0.0f32];
+    let t_b = TraceId::new_random();
+    let s_b = SpanId::new_random();
+    let emb_b = vec![0.0f32, 1.0f32, 0.0f32];
+    let q_128 = vec![1.0f32; 128];
+
+    {
+        let db = open_primary(&data_dir);
+        db.ingest_span(mk_user_span("alice", t_a, s_a, "alice_a", emb_a.clone(), 1_700_000_000_400_000_000))
+            .unwrap();
+        db.flush().unwrap();
+        assert!(
+            db.search_vector_raw(&q_128, 5).unwrap().is_empty(),
+            "{case_label}: primary 128-wide index must stay empty"
+        );
+    }
+
+    let idx_dir = data_dir.join("indexes");
+    let d3_path = idx_dir.join("vectors_d3.thnsw");
+    assert!(d3_path.exists(), "{case_label}: vectors_d3.thnsw must exist after first flush");
+
+    if cut_vectors_instead {
+        let thnsw_path = idx_dir.join("vectors.thnsw");
+        let raw = fs::read(&thnsw_path).unwrap();
+        assert!(raw.len() >= 2);
+        fs::write(&thnsw_path, &raw[..raw.len() / 2]).unwrap();
+    } else {
+        fs::remove_file(idx_dir.join("fulltext.tidx")).unwrap();
+    }
+
+    {
+        let db = open_primary(&data_dir);
+        assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/open_a"));
+
+        db.ingest_span(mk_user_span("alice", t_b, s_b, "alice_b", emb_b.clone(), 1_700_000_000_401_000_000))
+            .unwrap();
+        db.flush().unwrap();
+
+        db.query("DELETE USER 'nobody'").unwrap();
+        db.flush().unwrap();
+
+        assert!(
+            d3_path.exists(),
+            "{case_label}: vectors_d3.thnsw must survive DELETE USER 'nobody' and flush"
+        );
+        assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/after_delete_a"));
+        assert_vector_hit_found(&db, &emb_b, t_b, s_b, &format!("{case_label}/after_delete_b"));
+    }
+
+    {
+        let db = open_primary(&data_dir);
+        assert!(
+            d3_path.exists(),
+            "{case_label}: vectors_d3.thnsw must still exist on reopen"
+        );
+        assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/reopen_a"));
+        assert_vector_hit_found(&db, &emb_b, t_b, s_b, &format!("{case_label}/reopen_b"));
+
+        // Re-running DELETE USER after reopen confirms the flushed stamp matches both files.
+        db.query("DELETE USER 'nobody'").unwrap();
+        db.flush().unwrap();
+        assert!(d3_path.exists(), "{case_label}: vectors_d3.thnsw must survive second DELETE USER");
+        assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/reopen_after_delete_a"));
+        assert_vector_hit_found(&db, &emb_b, t_b, s_b, &format!("{case_label}/reopen_after_delete_b"));
+    }
+}
+
+#[test]
+fn delete_user_nobody_preserves_width_after_missing_fulltext() {
+    run_delete_user_nobody_preserves_width_case("missing_fulltext", false);
+}
+
+#[test]
+fn delete_user_nobody_preserves_width_after_truncated_vectors() {
+    run_delete_user_nobody_preserves_width_case("truncated_vectors", true);
+}
+
+#[test]
+fn delete_user_bob_preserves_alice_after_partial_primary_index_failure() {
+    use std::path::Path;
+    use trajectdb::model::span::{SpanKind, SpanStatus};
+
+    let dir = TempDirGuard::new("del_bob_keep_alice");
+    let mk_user_span = |user_id: &str, tid: TraceId, sid: SpanId, name: &str, emb: Vec<f32>, ts: u64| Span {
+        trace_id: tid,
+        span_id: sid,
+        user_id: user_id.into(),
+        name: name.into(),
+        kind: SpanKind::Llm,
+        status: SpanStatus::Ok,
+        start_ns: ts,
+        end_ns: ts + 1_000_000,
+        embedding: Some(emb),
+        ..Span::default()
+    };
+
+    for (case_label, cut_vectors_instead) in [
+        ("missing_fulltext", false),
+        ("truncated_vectors", true),
+    ] {
+        let case_root = dir.0.join(case_label);
+        let obj_dir = case_root.join("obj_store");
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = format!("del_bob_{case_label}");
+        let open_primary = |d: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.cold_store = Some(store.clone());
+            cfg.object_store_prefix = prefix.clone();
+            cfg.object_store_primary = true;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let t_a = TraceId::new_random();
+        let s_a = SpanId::new_random();
+        let emb_a = vec![1.0f32, 0.0f32, 0.0f32];
+        let t_b = TraceId::new_random();
+        let s_b = SpanId::new_random();
+        let emb_b = vec![0.0f32, 1.0f32, 0.0f32];
+        let t_bob = TraceId::new_random();
+        let s_bob = SpanId::new_random();
+        let emb_bob = vec![0.0f32, 0.0f32, 1.0f32];
+        let q_128 = vec![1.0f32; 128];
+
+        {
+            let db = open_primary(&data_dir);
+            db.ingest_span(mk_user_span("alice", t_a, s_a, "alice_a", emb_a.clone(), 1_700_000_000_410_000_000))
+                .unwrap();
+            db.flush().unwrap();
+            db.ingest_span(mk_user_span("bob", t_bob, s_bob, "bob_span", emb_bob.clone(), 1_700_000_000_411_000_000))
+                .unwrap();
+            db.flush().unwrap();
+            assert!(
+                db.search_vector_raw(&q_128, 5).unwrap().is_empty(),
+                "{case_label}: primary 128-wide index must stay empty"
+            );
+        }
+
+        let idx_dir = data_dir.join("indexes");
+        let d3_path = idx_dir.join("vectors_d3.thnsw");
+        assert!(d3_path.exists());
+
+        if cut_vectors_instead {
+            let thnsw_path = idx_dir.join("vectors.thnsw");
+            let raw = fs::read(&thnsw_path).unwrap();
+            assert!(raw.len() >= 2);
+            fs::write(&thnsw_path, &raw[..raw.len() / 2]).unwrap();
+        } else {
+            fs::remove_file(idx_dir.join("fulltext.tidx")).unwrap();
+        }
+
+        {
+            let db = open_primary(&data_dir);
+            assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/open_alice_a"));
+            assert_vector_hit_found(&db, &emb_bob, t_bob, s_bob, &format!("{case_label}/open_bob"));
+
+            db.ingest_span(mk_user_span("alice", t_b, s_b, "alice_b", emb_b.clone(), 1_700_000_000_412_000_000))
+                .unwrap();
+            db.flush().unwrap();
+
+            db.query("DELETE USER 'bob'").unwrap();
+            db.flush().unwrap();
+
+            assert!(d3_path.exists(), "{case_label}: vectors_d3.thnsw must survive DELETE USER 'bob'");
+            let bob_hits = db.search_vector_raw(&emb_bob, 5).unwrap();
+            assert!(
+                !bob_hits.iter().any(|h| h.trace_id == t_bob && h.span_id == s_bob),
+                "{case_label}: bob must not be found after DELETE USER 'bob', got {bob_hits:?}"
+            );
+            assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/after_del_bob_alice_a"));
+            assert_vector_hit_found(&db, &emb_b, t_b, s_b, &format!("{case_label}/after_del_bob_alice_b"));
+        }
+
+        {
+            let db = open_primary(&data_dir);
+            assert!(d3_path.exists(), "{case_label}: vectors_d3.thnsw must exist on reopen");
+            let bob_hits = db.search_vector_raw(&emb_bob, 5).unwrap();
+            assert!(
+                !bob_hits.iter().any(|h| h.trace_id == t_bob && h.span_id == s_bob),
+                "{case_label}: bob must stay absent after reopen, got {bob_hits:?}"
+            );
+            assert_vector_hit_found(&db, &emb_a, t_a, s_a, &format!("{case_label}/reopen_alice_a"));
+            assert_vector_hit_found(&db, &emb_b, t_b, s_b, &format!("{case_label}/reopen_alice_b"));
         }
     }
 }
