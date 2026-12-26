@@ -18534,8 +18534,9 @@ fn handle_admin_compact(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
         && !table.eq_ignore_ascii_case("spans")
     {
         // On a Multi-Raft replica this request runs on one node only, so it must not remove rows
-        // the other replicas keep: it compacts the layout and leaves TTL to compactions applied
-        // through the Raft log (`OPTIMIZE TABLE`, `VACUUM`, `SYSTEM COMPACT`).
+        // or rewrite `SummingMergeTree` / `CollapsingMergeTree` / `VersionedCollapsingMergeTree`
+        // files: it compacts layout only (no TTL) for other engines and leaves those three engines
+        // untouched (`merge_left_to_log: true`) for compactions applied through the Raft log.
         let opts = if db.is_multi_raft_replica_guard()
             && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
         {
@@ -18549,6 +18550,9 @@ fn handle_admin_compact(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
                 m.insert("status".into(), JsonValue::String("compacted".into()));
                 m.insert("table".into(), JsonValue::String(table));
                 m.insert("ttl_skipped".into(), JsonValue::Bool(report.ttl_skipped));
+                if report.merge_left_to_log {
+                    m.insert("merge_left_to_log".into(), JsonValue::Bool(true));
+                }
                 m.insert("details".into(), JsonValue::String(format!("{report:?}")));
                 HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
             }
@@ -36600,6 +36604,7 @@ mod admin_compact_tests {
         assert_eq!(resp.status, 200);
         let body = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
         assert_eq!(body.get("ttl_skipped"), Some(&JsonValue::Bool(true)));
+        assert_eq!(body.get("merge_left_to_log"), None);
         assert_eq!(count(&db), 2, "a node-local compaction on a replica must not apply TTL");
 
         db.set_multi_raft_replica_guard(false);
@@ -36607,8 +36612,76 @@ mod admin_compact_tests {
         assert_eq!(resp.status, 200);
         let body = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
         assert_eq!(body.get("ttl_skipped"), Some(&JsonValue::Bool(false)));
+        assert_eq!(body.get("merge_left_to_log"), None);
         assert_eq!(count(&db), 1, "a standalone node applies TTL");
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `POST /api/v1/admin/compact` on a Multi-Raft replica must not merge rows for
+    /// `CollapsingMergeTree` or `SummingMergeTree`, so the compacted replica matches an
+    /// uncompacted peer after subsequent writes, `FINAL` queries, `UPDATE`, and `DELETE`.
+    #[test]
+    fn admin_compact_keeps_merging_engine_rows_unmerged_on_a_multi_raft_replica() {
+        let dir = std::env::temp_dir().join(format!(
+            "admin_compact_merge_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db_a = TrajectDb::open(crate::DbConfig::new(dir.join("a"))).unwrap();
+        let db_b = TrajectDb::open(crate::DbConfig::new(dir.join("b"))).unwrap();
+        for db in [&db_a, &db_b] {
+            db.query("CREATE TABLE cmt (id Int64, sign Int8) ENGINE = CollapsingMergeTree(sign) ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO cmt VALUES (1, 1)").unwrap();
+            db.query("INSERT INTO cmt VALUES (1, 1)").unwrap();
+            db.query("CREATE TABLE smt (id Int64, amount Int64) ENGINE = SummingMergeTree(amount) ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO smt VALUES (1, 10)").unwrap();
+            db.query("INSERT INTO smt VALUES (1, 20)").unwrap();
+        }
+
+        db_a.set_multi_raft_replica_guard(true);
+        let resp_c = handle_admin_compact(&db_a, &compact_request("cmt"));
+        assert_eq!(resp_c.status, 200);
+        let body_c = json::parse(std::str::from_utf8(&resp_c.body).unwrap()).unwrap();
+        assert_eq!(body_c.get("status"), Some(&JsonValue::String("compacted".into())));
+        assert_eq!(body_c.get("merge_left_to_log"), Some(&JsonValue::Bool(true)));
+        let resp_s = handle_admin_compact(&db_a, &compact_request("smt"));
+        assert_eq!(resp_s.status, 200);
+        let body_s = json::parse(std::str::from_utf8(&resp_s.body).unwrap()).unwrap();
+        assert_eq!(body_s.get("status"), Some(&JsonValue::String("compacted".into())));
+        assert_eq!(body_s.get("merge_left_to_log"), Some(&JsonValue::Bool(true)));
+        db_a.set_multi_raft_replica_guard(false);
+
+        assert_eq!(db_a.custom_tables().scan_rows("cmt", false).unwrap().len(), 2);
+        assert_eq!(db_a.custom_tables().scan_rows("smt", false).unwrap().len(), 2);
+
+        for db in [&db_a, &db_b] {
+            db.query("INSERT INTO cmt VALUES (1, -1)").unwrap();
+        }
+        let c_a = db_a.query("SELECT id, sign FROM cmt FINAL ORDER BY id").unwrap().rows;
+        let c_b = db_b.query("SELECT id, sign FROM cmt FINAL ORDER BY id").unwrap().rows;
+        assert_eq!(c_a, vec![vec![JsonValue::Int(1), JsonValue::Int(1)]]);
+        assert_eq!(c_a, c_b);
+
+        for db in [&db_a, &db_b] {
+            db.query("DELETE FROM smt WHERE amount = 10").unwrap();
+        }
+        let s_a = db_a.query("SELECT id, amount FROM smt FINAL ORDER BY id").unwrap().rows;
+        let s_b = db_b.query("SELECT id, amount FROM smt FINAL ORDER BY id").unwrap().rows;
+        assert_eq!(s_a, vec![vec![JsonValue::Int(1), JsonValue::Int(20)]]);
+        assert_eq!(s_a, s_b);
+
+        // Standalone node (guard off) still merges CollapsingMergeTree rows and omits merge_left_to_log.
+        let resp_standalone = handle_admin_compact(&db_a, &compact_request("cmt"));
+        assert_eq!(resp_standalone.status, 200);
+        let body_standalone =
+            json::parse(std::str::from_utf8(&resp_standalone.body).unwrap()).unwrap();
+        assert_eq!(body_standalone.get("merge_left_to_log"), None);
+        assert_eq!(db_a.custom_tables().scan_rows("cmt", false).unwrap().len(), 1);
+
+        drop(db_a);
+        drop(db_b);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
