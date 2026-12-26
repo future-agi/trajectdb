@@ -1641,43 +1641,9 @@ fn parse_uuid_metadata_version(name: &str) -> Option<i64> {
     prefix.parse::<i64>().ok().filter(|v| *v >= 0)
 }
 
-/// Exact `v1.13.2` metadata filename selection used during replicated apply below
-/// [`LEVEL_ICEBERG_GZIP_METADATA`]: choose the highest `N` where the entire text between `v` and
-/// `.metadata.json` parses as `i64` (ignoring `.gz` and UUID-numbered filenames), else take the
-/// last `.metadata.json` filename in lexical order.
-fn v1132_metadata_filename(names: impl IntoIterator<Item = String>) -> Option<String> {
-    let mut best_num: Option<(i64, String)> = None;
-    let mut best_lex: Option<String> = None;
-
-    for fname in names {
-        if fname.is_empty() || fname.starts_with('.') || !fname.ends_with(".metadata.json") {
-            continue;
-        }
-        if let Some(num) = fname
-            .strip_prefix('v')
-            .and_then(|s| s.strip_suffix(".metadata.json"))
-            .and_then(|s| s.parse::<i64>().ok())
-        {
-            if best_num
-                .as_ref()
-                .is_none_or(|(b_num, b_name)| num > *b_num || (num == *b_num && fname < *b_name))
-            {
-                best_num = Some((num, fname));
-            }
-        } else if best_lex.as_ref().is_none_or(|b| fname > *b) {
-            best_lex = Some(fname);
-        }
-    }
-
-    best_num.map(|(_, n)| n).or(best_lex)
-}
-
 pub(crate) fn pick_latest_metadata_filename(
     names: impl IntoIterator<Item = String>,
 ) -> Option<String> {
-    if crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active() {
-        return v1132_metadata_filename(names);
-    }
     let mut best_num: Option<(i64, bool, String)> = None;
     let mut best_lex: Option<String> = None;
 
@@ -2319,7 +2285,6 @@ fn resolve_store_artifact_key(uri: &str, table_prefix: &str, location: &str) -> 
     Ok(key)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_incremental_metadata(
     existing_meta: &JsonValue,
     prev_meta_location: &str,
@@ -2338,10 +2303,22 @@ fn build_incremental_metadata(
         .get("current-snapshot-id")
         .and_then(|v| v.as_i64())
         .filter(|&id| id > 0);
+    let monotonic_ts = crate::cluster::apply_level::iceberg_monotonic_timestamps_active();
+    if monotonic_ts {
+        crate::storage::iceberg_catalog::repair_unsorted_iceberg_logs(&mut meta);
+    }
     let prev_updated_ms = meta
         .get("last-updated-ms")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
+    let main_ts_ms = if monotonic_ts {
+        let base_ts_ms = crate::engine::replicated_apply_floor_ns()
+            .map(|ns| (ns / 1_000_000) as i64)
+            .unwrap_or(ts_ms);
+        crate::storage::iceberg_catalog::main_snapshot_timestamp_ms(&meta, base_ts_ms)
+    } else {
+        ts_ms
+    };
     let cur_schema_id = meta
         .get("current-schema-id")
         .and_then(|v| v.as_i64())
@@ -2353,7 +2330,7 @@ fn build_incremental_metadata(
     if let Some(pid) = prev_snap_id {
         snap.insert("parent-snapshot-id".into(), JsonValue::Int(pid));
     }
-    snap.insert("timestamp-ms".into(), JsonValue::Int(ts_ms));
+    snap.insert("timestamp-ms".into(), JsonValue::Int(main_ts_ms));
     snap.insert("summary".into(), JsonValue::Object(summary));
     snap.insert("manifest-list".into(), JsonValue::String(manifest_list_uri));
     snap.insert("schema-id".into(), JsonValue::Int(cur_schema_id));
@@ -2372,7 +2349,7 @@ fn build_incremental_metadata(
         .map(<[JsonValue]>::to_vec)
         .unwrap_or_default();
     let mut log_entry = BTreeMap::new();
-    log_entry.insert("timestamp-ms".into(), JsonValue::Int(ts_ms));
+    log_entry.insert("timestamp-ms".into(), JsonValue::Int(main_ts_ms));
     log_entry.insert("snapshot-id".into(), JsonValue::Int(new_snapshot_id));
     snap_log.push(JsonValue::Object(log_entry));
     meta.insert("snapshot-log".into(), JsonValue::Array(snap_log));
@@ -2402,9 +2379,21 @@ fn build_incremental_metadata(
     refs.insert("main".into(), JsonValue::Object(main_ref));
     meta.insert("refs".into(), JsonValue::Object(refs));
 
+    if monotonic_ts {
+        crate::storage::iceberg_catalog::repair_unsorted_iceberg_logs(&mut meta);
+    }
+    let final_updated_ms = if monotonic_ts {
+        crate::storage::iceberg_catalog::monotonic_last_updated_ms(
+            &meta,
+            main_ts_ms,
+            prev_updated_ms,
+        )
+    } else {
+        main_ts_ms
+    };
     meta.insert("format-version".into(), JsonValue::Int(2));
     meta.insert("last-sequence-number".into(), JsonValue::Int(new_seq));
-    meta.insert("last-updated-ms".into(), JsonValue::Int(ts_ms));
+    meta.insert("last-updated-ms".into(), JsonValue::Int(final_updated_ms));
     meta.insert("current-snapshot-id".into(), JsonValue::Int(new_snapshot_id));
 
     Ok(JsonValue::Object(meta).to_canonical_string())

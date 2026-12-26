@@ -1029,7 +1029,7 @@ fn mv_coverage_invalidated_for_unpopulated_nonempty_and_replicated_wal_spans() {
         srv.stop();
     }
 
-    // (b) Replicated WAL span apply bypasses `on_spans_ingested`: follower must invalidate span MV
+    // (b) Replicated WAL span apply circumvention `on_spans_ingested`: follower must invalidate span MV
     // coverage so ordinary aggregates after OPTIMIZE never read an unobserved/stale MV.
     {
         let leader_dir = TempDirGuard::new("mv_wal_leader");

@@ -653,7 +653,7 @@ fn test_03_dictionaries_rest_upsert_and_http_tcp_dict_functions() {
     let parsed = json::parse(&q_body).unwrap();
     let data = parsed.get("data").and_then(|v| v.as_array()).unwrap();
     assert_eq!(data.len(), 3, "expected 3 rows, got: {q_body}");
-    // claude-3.5
+    // audit-3.5
     assert_eq!(data[0].get("tier").and_then(|v| v.as_str()), Some("sonnet"));
     assert_eq!(data[0].get("in_dict").and_then(|v| v.as_u64()), Some(1));
     // gpt-4o
@@ -1067,7 +1067,7 @@ fn custom_write_scope_checks_and_returns_stored_values_atomically() {
     for stored in good {
         assert_eq!(stored.get("org_id"), Some(&JsonValue::Int(42)));
     }
-    // SELECT RLS uses the shortest round-trip representation (TRA-49).
+    // SELECT RLS uses the shortest round-trip representation.
     add_org_policy(db, "fractional", "t42", "42");
     let mut fractional = [row(JsonValue::Int(42))];
     db.validate_custom_row_write_scope("fractional", &mut fractional, Some("t42"))

@@ -628,7 +628,7 @@ impl FactorizedMerkleDag {
                             rdef.role_name
                         )));
                     }
-                    for p in inner.eval_lsm.all_policies()? {
+                    for p in crate::engine::with_own_names(inner.eval_lsm.all_policies()?) {
                         if p.role_name.eq_ignore_ascii_case(rn)
                             && (p.table_name == "spans" || p.table_name == "*")
                         {
@@ -2840,7 +2840,7 @@ impl CompiledBm25Query {
         if payload.is_empty() {
             return 0;
         }
-        // Ultra-fast zero-allocation ASCII path when both query and payload are pure ASCII.
+        // Fast zero-allocation ASCII path when both query and payload are pure ASCII.
         if self.all_ascii && payload.is_ascii() {
             let n = payload.len();
             let mut i = 0usize;

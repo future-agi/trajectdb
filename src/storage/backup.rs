@@ -167,6 +167,8 @@ impl Drop for DataDirLock {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
+            // SAFETY: `self.lock_file` holds an open file descriptor until `Drop` finishes;
+            // `flock(fd, LOCK_UN)` is a best-effort advisory unlock.
             let _ = unsafe { flock(self.lock_file.as_raw_fd(), LOCK_UN) };
         }
         if let Ok(mut held) = active_data_dir_locks().lock() {
@@ -276,6 +278,149 @@ impl MaterializedView {
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
         Self::from_json(&json::parse(s)?)
+    }
+
+    /// Extract only `owner_role` from an encoded [`MaterializedView`] JSON object without
+    /// deserializing its `rows` array. Canonical JSON emitted by [`Self::encode_bin`] stores
+    /// top-level keys in lexicographical order, so `"owner_role"` always precedes `"rows"`; when
+    /// canonical ordering is observed and `"rows"` is reached first, scanning stops immediately
+    /// without touching the row payload. Non-canonical JSON falls back to zero-allocation value
+    /// skipping so any trailing `"owner_role"` is still found.
+    pub fn decode_owner_role_header(data: &[u8]) -> Result<Option<String>> {
+        let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
+        let bytes = s.as_bytes();
+        let skip_ws = |mut i: usize| -> usize {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            i
+        };
+        let scan_string_end = |start: usize| -> Result<usize> {
+            if bytes.get(start) != Some(&b'"') {
+                return Err(DbError::Codec("expected JSON string".into()));
+            }
+            let mut i = start + 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => {
+                        i += 2;
+                    }
+                    b'"' => return Ok(i + 1),
+                    _ => i += 1,
+                }
+            }
+            Err(DbError::Codec("unterminated JSON string".into()))
+        };
+        let skip_value = |start: usize| -> Result<usize> {
+            let i = skip_ws(start);
+            let Some(&b) = bytes.get(i) else {
+                return Err(DbError::Codec("unexpected EOF in JSON value".into()));
+            };
+            match b {
+                b'"' => scan_string_end(i),
+                b'{' | b'[' => {
+                    let mut depth = 0usize;
+                    let mut cur = i;
+                    while cur < bytes.len() {
+                        match bytes[cur] {
+                            b'"' => cur = scan_string_end(cur)?,
+                            b'{' | b'[' => {
+                                depth += 1;
+                                cur += 1;
+                            }
+                            b'}' | b']' => {
+                                depth = depth.saturating_sub(1);
+                                cur += 1;
+                                if depth == 0 {
+                                    return Ok(cur);
+                                }
+                            }
+                            _ => cur += 1,
+                        }
+                    }
+                    Err(DbError::Codec("unterminated JSON container".into()))
+                }
+                _ => {
+                    let mut cur = i;
+                    while cur < bytes.len()
+                        && !bytes[cur].is_ascii_whitespace()
+                        && bytes[cur] != b','
+                        && bytes[cur] != b'}'
+                    {
+                        cur += 1;
+                    }
+                    Ok(cur)
+                }
+            }
+        };
+
+        let mut pos = skip_ws(0);
+        if bytes.get(pos) != Some(&b'{') {
+            return Err(DbError::Codec("materialized view header is not a JSON object".into()));
+        }
+        pos += 1;
+        let mut prev_key: Option<String> = None;
+        let mut strictly_sorted = true;
+        let mut canonical_header_mask: u8 = 0;
+        loop {
+            pos = skip_ws(pos);
+            match bytes.get(pos) {
+                Some(&b'}') => return Ok(None),
+                Some(&b'"') => {}
+                _ => return Err(DbError::Codec("malformed materialized view header".into())),
+            }
+            let key_end = scan_string_end(pos)?;
+            let raw_key = &s[pos..key_end];
+            let key = if raw_key.contains('\\') {
+                json::parse(raw_key)?
+                    .as_str()
+                    .ok_or_else(|| DbError::Codec("invalid JSON key".into()))?
+                    .to_string()
+            } else {
+                raw_key[1..raw_key.len() - 1].to_string()
+            };
+            if let Some(ref pk) = prev_key
+                && key.as_str() <= pk.as_str()
+            {
+                strictly_sorted = false;
+            }
+            match key.as_str() {
+                "columns" => canonical_header_mask |= 1 << 0,
+                "created_ns" => canonical_header_mask |= 1 << 1,
+                "last_refreshed_ns" => canonical_header_mask |= 1 << 2,
+                "name" => canonical_header_mask |= 1 << 3,
+                "query_sql" => canonical_header_mask |= 1 << 4,
+                "row_count" => canonical_header_mask |= 1 << 5,
+                _ => {}
+            }
+            pos = skip_ws(key_end);
+            if bytes.get(pos) != Some(&b':') {
+                return Err(DbError::Codec("expected colon in materialized view header".into()));
+            }
+            pos = skip_ws(pos + 1);
+            if key == "owner_role" {
+                let val_end = skip_value(pos)?;
+                let v = json::parse(&s[pos..val_end])?;
+                return Ok(v
+                    .as_str()
+                    .filter(|owner| !owner.is_empty())
+                    .map(|owner| owner.to_ascii_lowercase()));
+            }
+            // In canonical JSON emitted by `encode_bin`, all 6 non-row header keys appear in
+            // lexicographical order before `"rows"`, and `"owner_role"` (when present) precedes
+            // `"query_sql"`, `"row_count"`, and `"rows"`.
+            if key == "rows" && strictly_sorted && canonical_header_mask == 0b11_1111 {
+                return Ok(None);
+            }
+            pos = skip_value(pos)?;
+            pos = skip_ws(pos);
+            prev_key = Some(key);
+            match bytes.get(pos) {
+                Some(&b',') => pos += 1,
+                Some(&b'}') => return Ok(None),
+                _ => return Err(DbError::Codec("expected comma or closing brace in materialized view header".into())),
+            }
+        }
     }
 }
 
@@ -657,9 +802,14 @@ fn capture_tapes(
         .map(|rel| rel.to_lowercase())
         .filter(|rel| rel.starts_with("backups/archived_tapes/"))
         .collect();
+    let cap_outside_name = use_short_backup_staging_name();
     let mut next = 0usize;
     for (path, aliases) in external {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("archive.ttape");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !cap_outside_name || n.len() <= 241)
+            .unwrap_or("archive.ttape");
         let rel = loop {
             let candidate = format!("backups/archived_tapes/{next}_{name}");
             next += 1;
@@ -689,10 +839,20 @@ fn validate_safe_rel_path(rel: &str) -> Result<()> {
     Ok(())
 }
 
-fn temp_restore_path(dst_file: &Path) -> PathBuf {
-    let mut os: OsString = dst_file.as_os_str().to_os_string();
-    os.push(".restore.tmp");
-    PathBuf::from(os)
+fn use_short_backup_staging_name() -> bool {
+    crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_BACKUP_STAGING_NAME,
+    )
+}
+
+fn temp_restore_path(dst_file: &Path, staging_name: Option<&str>) -> PathBuf {
+    if let Some(name) = staging_name {
+        dst_file.with_file_name(name)
+    } else {
+        let mut os: OsString = dst_file.as_os_str().to_os_string();
+        os.push(".restore.tmp");
+        PathBuf::from(os)
+    }
 }
 
 fn sync_directory_tree(dir: &Path) -> Result<()> {
@@ -828,8 +988,10 @@ fn stream_copy_and_hash(src_file: &Path, dst_tmp: &Path) -> Result<(u64, String)
     stream_reader_and_hash(File::open(src_file)?, dst_tmp)
 }
 
-fn stream_reader_and_hash(mut reader: impl Read, dst_tmp: &Path) -> Result<(u64, String)> {
-    let mut writer = File::create(dst_tmp)?;
+fn stream_reader_to_file_and_hash(
+    mut reader: impl Read,
+    mut writer: File,
+) -> Result<(u64, String)> {
     let mut hasher = Blake3Hasher::new();
     let mut buf = [0u8; STREAM_BUF_BYTES];
     let mut total = 0u64;
@@ -844,6 +1006,21 @@ fn stream_reader_and_hash(mut reader: impl Read, dst_tmp: &Path) -> Result<(u64,
     }
     writer.sync_data()?;
     Ok((total, Hash256(hasher.finalize()).to_hex()))
+}
+
+fn stream_reader_and_hash(reader: impl Read, dst_tmp: &Path) -> Result<(u64, String)> {
+    stream_reader_to_file_and_hash(reader, File::create(dst_tmp)?)
+}
+
+fn stream_reader_and_hash_new(reader: impl Read, dst_tmp: &Path) -> Result<(u64, String)> {
+    let writer = OpenOptions::new().write(true).create_new(true).open(dst_tmp)?;
+    match stream_reader_to_file_and_hash(reader, writer) {
+        Ok(pair) => Ok(pair),
+        Err(e) => {
+            let _ = fs::remove_file(dst_tmp);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -939,6 +1116,7 @@ pub(crate) struct BackupSnapshot {
     pending: PendingManifest,
     files: Vec<CapturedFile>,
     archived_tapes: BTreeMap<String, JsonValue>,
+    staging_name: Option<String>,
     _pins: Option<BackupPins>,
 }
 
@@ -962,6 +1140,11 @@ fn pin_is_append_only(path: &Path) -> bool {
 }
 
 #[cfg(test)]
+type ListingHook = Box<dyn FnOnce()>;
+#[cfg(test)]
+type CaptureFileHook = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
 thread_local! {
     static FORCE_HARD_LINK_ERROR: std::cell::Cell<Option<std::io::ErrorKind>> =
         const { std::cell::Cell::new(None) };
@@ -969,6 +1152,50 @@ thread_local! {
     /// unlink would remove them.
     static VANISH_AFTER_LISTING: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Runs once on the capturing thread after the file list is collected and
+    /// before files are pinned.
+    static AFTER_LISTING_HOOK: std::cell::RefCell<Option<ListingHook>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs on the capturing thread after each file is pinned in the capture
+    /// loop, receiving its relative path.
+    static AFTER_CAPTURE_FILE_HOOK: std::cell::RefCell<Option<CaptureFileHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct BackupCaptureHookGuard {
+    clear_listing: bool,
+    clear_capture: bool,
+}
+
+#[cfg(test)]
+impl Drop for BackupCaptureHookGuard {
+    fn drop(&mut self) {
+        if self.clear_listing {
+            AFTER_LISTING_HOOK.with_borrow_mut(|slot| *slot = None);
+        }
+        if self.clear_capture {
+            AFTER_CAPTURE_FILE_HOOK.with_borrow_mut(|slot| *slot = None);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn on_after_listing(f: impl FnOnce() + 'static) -> BackupCaptureHookGuard {
+    AFTER_LISTING_HOOK.with_borrow_mut(|slot| *slot = Some(Box::new(f)));
+    BackupCaptureHookGuard {
+        clear_listing: true,
+        clear_capture: false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn on_after_capture_file(f: impl FnMut(&str) + 'static) -> BackupCaptureHookGuard {
+    AFTER_CAPTURE_FILE_HOOK.with_borrow_mut(|slot| *slot = Some(Box::new(f)));
+    BackupCaptureHookGuard {
+        clear_listing: false,
+        clear_capture: true,
+    }
 }
 
 fn try_hard_link_pin(source: &Path, pin: &Path) -> std::io::Result<()> {
@@ -1197,6 +1424,19 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
     }
     let archived_tapes = capture_tapes(&src_canon, &mut sources)?;
     let tape_files: HashSet<_> = archived_tapes.values().filter_map(JsonValue::as_str).collect();
+    let staging_name = use_short_backup_staging_name().then(|| loop {
+        let candidate = format!(
+            ".copy-{}.restore.tmp",
+            crate::model::ids::SpanId::new_random().to_hex()
+        );
+        if !sources.keys().any(|rel| {
+            rel.rsplit('/')
+                .next()
+                .is_some_and(|f| f.eq_ignore_ascii_case(&candidate))
+        }) {
+            break candidate;
+        }
+    });
 
     #[cfg(test)]
     VANISH_AFTER_LISTING.with_borrow_mut(|rels| {
@@ -1204,6 +1444,10 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
             let _ = fs::remove_file(src.join(rel));
         }
     });
+    #[cfg(test)]
+    if let Some(hook) = AFTER_LISTING_HOOK.with_borrow_mut(Option::take) {
+        hook();
+    }
     let pins = if online {
         let root = src.join(format!(".backup-pins-{}.tmp", crate::model::ids::SpanId::new_random().to_hex()));
         fs::create_dir(&root)?;
@@ -1235,12 +1479,27 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
             (CapturedSource::Path(path), len)
         };
         captured.push(CapturedFile { rel, source, len });
+        #[cfg(test)]
+        {
+            let mut hook = AFTER_CAPTURE_FILE_HOOK.with_borrow_mut(Option::take);
+            if let Some(f) = hook.as_mut() {
+                if let Some(entry) = captured.last() {
+                    f(&entry.rel);
+                }
+                AFTER_CAPTURE_FILE_HOOK.with_borrow_mut(|slot| {
+                    if slot.is_none() {
+                        *slot = hook;
+                    }
+                });
+            }
+        }
     }
     Ok(BackupSnapshot {
         dst: dst.to_path_buf(),
         pending,
         files: captured,
         archived_tapes,
+        staging_name,
         _pins: pins,
     })
 }
@@ -1248,14 +1507,14 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
 #[cfg(test)]
 thread_local! {
     /// Runs once on the copying thread after the first file is published under the
-    /// destination and before `BACKUP_MANIFEST.json` exists (`TRA-242` checks 1-4 and 6).
+    /// destination and before `BACKUP_MANIFEST.json` exists ( checks 1-4 and 6).
     static COPY_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-#[path = "backup_tra242_tests.rs"]
-mod tra242_tests;
+#[path = "backup_online_copy_tests.rs"]
+mod online_copy_tests;
 
 impl BackupSnapshot {
     /// Stream and sync independent copies before publishing the manifest.
@@ -1270,21 +1529,30 @@ impl BackupSnapshot {
             if let Some(p) = dst_file.parent() {
                 fs::create_dir_all(p)?;
             }
-            let tmp = temp_restore_path(&dst_file);
+            let tmp = temp_restore_path(&dst_file, self.staging_name.as_deref());
+            if tmp == dst_file
+                || self.staging_name.as_deref().is_some_and(|staging| {
+                    dst_file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(staging))
+                })
+            {
+                return Err(DbError::Corruption(format!(
+                    "backup entry '{rel}' collides with staging file '{}'",
+                    tmp.display()
+                )));
+            }
             let reader = match file.source {
                 CapturedSource::Path(path) => File::open(path)?,
                 CapturedSource::Tape(file) => file,
             }
             .take(file.len);
-            let (file_bytes, hash) = match stream_reader_and_hash(reader, &tmp) {
-                Ok(pair) if pair.0 == file.len => pair,
-                Ok(_) => {
+            let (file_bytes, hash) = match stream_reader_and_hash_new(reader, &tmp)? {
+                pair if pair.0 == file.len => pair,
+                _ => {
                     let _ = fs::remove_file(&tmp);
                     return Err(DbError::Storage(format!("backup input '{rel}' was truncated")));
-                }
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e);
                 }
             };
             if let Err(err) = fs::rename(&tmp, &dst_file) {
@@ -2747,6 +3015,134 @@ mod tests {
         ] {
             assert!(!should_skip_backup_rel(kept), "{kept}");
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn test_materialized_view_decode_owner_role_header() {
+        let big_rows: Vec<Vec<JsonValue>> = (0..256)
+            .map(|i| {
+                vec![
+                    JsonValue::Int(i),
+                    JsonValue::String(r#"{"owner_role":"decoy_in_row"}"#.into()),
+                ]
+            })
+            .collect();
+        let owned = MaterializedView {
+            name: "mv_owned".into(),
+            query_sql: r#"SELECT 1, "owner_role":"decoy_in_sql""#.into(),
+            columns: vec!["id".into(), "payload".into()],
+            rows: big_rows.clone(),
+            created_ns: 100,
+            last_refreshed_ns: 200,
+            owner_role: Some("Role_Alpha".into()),
+        };
+        let owned_bytes = owned.encode_bin();
+        assert_eq!(
+            MaterializedView::decode_owner_role_header(&owned_bytes).unwrap(),
+            Some("role_alpha".into())
+        );
+
+        let unowned = MaterializedView {
+            owner_role: None,
+            ..owned
+        };
+        let unowned_bytes = unowned.encode_bin();
+        assert_eq!(
+            MaterializedView::decode_owner_role_header(&unowned_bytes).unwrap(),
+            None
+        );
+
+        // Non-canonical JSON with `owner_role` placed after `rows` still decodes accurately.
+        let non_canonical = br#"{"name":"mv_nc","rows":[[1,"{"owner_role":"nested"}"]],"owner_role":"Late_Owner"}"#;
+        assert_eq!(
+            MaterializedView::decode_owner_role_header(non_canonical).unwrap(),
+            Some("late_owner".into())
+        );
+    }
+
+    #[test]
+    fn backup_staging_name_respects_apply_level_and_guards_collisions() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_BACKUP_STAGING_NAME};
+
+        assert_eq!(LEVEL_BACKUP_STAGING_NAME, 3);
+        let sample = Path::new("exports/file.csv");
+        assert_eq!(
+            temp_restore_path(sample, Some(".copy-0123456789abcdef.restore.tmp")),
+            Path::new("exports/.copy-0123456789abcdef.restore.tmp")
+        );
+        assert_eq!(
+            temp_restore_path(sample, None),
+            Path::new("exports/file.csv.restore.tmp")
+        );
+        assert!(should_skip_backup_rel("exports/.copy-0123456789abcdef.restore.tmp"));
+
+        let root = std::env::temp_dir().join(format!(
+            "backup-staging-guard-{}",
+            SpanId::new_random().to_hex()
+        ));
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("payload.bin");
+        fs::write(&src_file, b"important").unwrap();
+
+        // Capture below LEVEL_BACKUP_STAGING_NAME keeps the legacy `<file>.restore.tmp` rule.
+        {
+            let _l2 = ApplyLevelScope::enter(LEVEL_BACKUP_STAGING_NAME - 1);
+            let snap_l2 = capture_backup(&src_dir, &root.join("cap-l2"), false).unwrap();
+            assert!(snap_l2.staging_name.is_none());
+        }
+        // Capture at LEVEL_BACKUP_STAGING_NAME (and direct calls) uses `.copy-<16 hex>.restore.tmp`.
+        for scoped in [false, true] {
+            let _guard = scoped.then(|| ApplyLevelScope::enter(LEVEL_BACKUP_STAGING_NAME));
+            let dst = root.join(format!("cap-l3-{scoped}"));
+            let snap = capture_backup(&src_dir, &dst, false).unwrap();
+            let name = snap.staging_name.as_deref().expect("random staging name");
+            let token = name
+                .strip_prefix(".copy-")
+                .and_then(|s| s.strip_suffix(".restore.tmp"))
+                .expect("expected .copy-<16 hex>.restore.tmp shape");
+            assert_eq!(token.len(), 16, "{name}");
+            assert!(token.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+        }
+
+        // Direct BackupSnapshot::copy rejects any entry whose basename matches staging_name.
+        let staging = ".copy-0123456789abcdef.restore.tmp";
+        for colliding in [
+            format!("backups/{staging}"),
+            format!("backups/{}", staging.to_ascii_uppercase()),
+        ] {
+            let dst = root.join(format!("dst-{}", SpanId::new_random().to_hex()));
+            fs::create_dir_all(&dst).unwrap();
+            let pending = PendingManifest::reserve(&dst).unwrap();
+            let snapshot = BackupSnapshot {
+                dst: dst.clone(),
+                pending,
+                files: vec![CapturedFile {
+                    rel: colliding,
+                    source: CapturedSource::Path(src_file.clone()),
+                    len: 9,
+                }],
+                archived_tapes: BTreeMap::new(),
+                staging_name: Some(staging.to_string()),
+                _pins: None,
+            };
+            let err = snapshot.copy().unwrap_err();
+            assert!(matches!(err, DbError::Corruption(_)), "{err}");
+            assert!(!dst.join("BACKUP_MANIFEST.json").exists());
+            assert!(!dst.join("BACKUP_MANIFEST.json.tmp").exists());
+        }
+
+        // Atomic create_new staging never overwrites or removes a pre-existing file.
+        let existing = root.join(staging);
+        fs::write(&existing, b"keep-me").unwrap();
+        let err = stream_reader_and_hash_new(std::io::Cursor::new(b"overwrite"), &existing)
+            .unwrap_err();
+        assert!(
+            matches!(&err, DbError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{err}"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
         fs::remove_dir_all(root).unwrap();
     }
 }
