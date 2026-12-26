@@ -88218,6 +88218,46 @@ mod routed_replication_tests {
                     .is_err(),
                 "direct query with non-UTC currentUser() timezone must still fail per row"
             );
+            // Findings 2, 3, 5: pure-constant evaluator must treat computed temporal casts/literals
+            // and implicit-row search functions as non-constant (None), and bound range() memory.
+            let parse_proj_expr = |expr_sql: &str| -> crate::query::ast::Expr {
+                let sql = format!("SELECT {expr_sql} FROM spans");
+                let crate::query::ast::Statement::Select(sel) =
+                    crate::query::parser::parse_query(&sql).unwrap()
+                else {
+                    panic!("expected select");
+                };
+                let crate::query::ast::SelectItem::Expr { expr, .. } = &sel.projections[0] else {
+                    panic!("expected expr");
+                };
+                expr.clone()
+            };
+            for non_pure in [
+                "CAST(concat('to', 'day') AS Date)",
+                "DATE_LIT(lower('TODAY'))",
+                "date_lit(concat('to', 'day'))",
+                "SEARCH_TEXT('east')",
+                "TEXT_SEARCH('east')",
+                "ANY_ATTR_CONTAINS('east')",
+                "SEARCH_ALL_ATTRS('east')",
+                "PHRASE_SEARCH('east')",
+                "FUZZY_SEARCH('east')",
+                "database()",
+                "schema()",
+            ] {
+                let expr = parse_proj_expr(non_pure);
+                assert!(
+                    crate::query::executor::eval_pure_constant_expr_for_test(&expr).is_none(),
+                    "`{non_pure}` must NOT be treated as a pure statement constant"
+                );
+            }
+            let huge_range = parse_proj_expr("toString(range(100000000))");
+            match crate::query::executor::eval_pure_constant_expr_for_test(&huge_range) {
+                Some(Err(DbError::ResourceExhausted(_))) => {}
+                other => panic!(
+                    "eval_pure_constant_expr must fail closed with ResourceExhausted on huge range(), got: {other:?}"
+                ),
+            }
         }
 
         // 4. Level 1 & 2 HTTP INSERT INTO spans ... toDateTime64(..., 'America/New_York') is accepted
@@ -88289,6 +88329,9 @@ mod routed_replication_tests {
                 "toHour(ts, concat('America/', 'New_York')) = 3",
                 "toHour(ts, tz) = 3",
                 "toHour(ts, concat(tz, '')) = 3",
+                "toDayOfWeek(ts, tz) = 1",
+                "toDayOfWeek(ts, concat(tz, '')) = 1",
+                "toDayOfWeek(ts, concat('America/', 'New_York')) = 1",
             ] {
                 let create_sql = format!(
                     "CREATE TABLE t_bad (id Int64, ts DateTime, tz String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE {bad_where}"
@@ -88311,6 +88354,10 @@ mod routed_replication_tests {
                 "toHour(ts, NULL) = 3",
                 "toHour(ts, 'UTC') = 3",
                 "toHour(ts, concat('Etc/', 'UTC')) = 3",
+                "toDateTime(1767225600, 'America/New_York') >= 0",
+                "toDateTime64(1767225600, 3, 'America/New_York') >= 0",
+                "toDayOfWeek(ts, 1) = 1",
+                "toDayOfWeek(ts, 'UTC') = 1",
                 "toStartOfWeek(ts, 0, 'GMT') >= 0",
             ] {
                 let modify_sql = format!(

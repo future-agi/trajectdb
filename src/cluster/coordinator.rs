@@ -56626,38 +56626,82 @@ mod route_fence_cutover_tests {
         assert_eq!(refused_unreadable.status, 503);
         drop(coord_u);
 
-        // 2. Per-column ALTER enum skip in coordinator pre-check:
-        //    MODIFY COLUMN state Enum8(..., 'timeout'=2), UPDATE state = 'timeout' passes,
-        //    ADD COLUMN x Int64, UPDATE state = 'err' passes,
+        // 2. Per-column ALTER enum skip in coordinator pre-check with real HTTP 200 /health
+        //    advertising `X-TrajectDB-Apply-Level`:
+        //    At level 3: MODIFY COLUMN state Enum8(..., 'timeout'=2), UPDATE state = 'timeout'
+        //    passes (proving container + enum loops run with per-column skip),
+        //    ADD COLUMN x Int64, UPDATE state = 'err' passes, and
         //    ADD COLUMN x Int64, UPDATE state = 'timeout' is refused with 400.
-        // Return non-200 on /health so probe_shards_apply_level falls back to APPLY_LEVEL_MAX (3).
-        let (enum_ep, _) = spawn_route_stub(|req| {
-            if req.starts_with("GET /health") {
-                (503, r#"{"status":"unavailable"}"#.to_string())
-            } else {
-                (200, r#"{"applied":false}"#.to_string())
-            }
-        });
-        let (coord_e, _stale_e) = stale_ring_coordinator(&enum_ep);
-        let endpoints_e = [(0u32, enum_ep)];
+        //    At level 2: ADD COLUMN x Int64, UPDATE state = 'timeout' is allowed.
+        let spawn_health_level_stub = |apply_level: u32| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let _ = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut s) = stream else { continue };
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (body, extra_hdr) = if req.starts_with("GET /health") {
+                        (
+                            r#"{"status":"ok"}"#,
+                            format!("X-TrajectDB-Apply-Level: {apply_level}
+"),
+                        )
+                    } else {
+                        (r#"{"applied":false}"#, String::new())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK
+Content-Type: application/json
+{extra_hdr}Content-Length: {}
+Connection: close
+
+{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            url
+        };
+        let enum_ep_l3 = spawn_health_level_stub(3);
+        let (coord_e, _stale_e) = stale_ring_coordinator(&enum_ep_l3);
+        let endpoints_e = [(0u32, enum_ep_l3)];
         let ok_modify = br#"{"version":"v_e1","statements":["CREATE TABLE jobs (id Int64, state Enum8('ok'=0, 'err'=1)) ENGINE = MergeTree ORDER BY id","ALTER TABLE jobs MODIFY COLUMN state Enum8('ok'=0, 'err'=1, 'timeout'=2), UPDATE state = 'timeout' WHERE id = 1"]}"#;
         assert!(
             central_migration_value_check(coord_e.state(), &endpoints_e, &[], ok_modify, "v_e1")
                 .is_none(),
-            "coordinator must allow MODIFY COLUMN state + UPDATE state = 'timeout'"
+            "coordinator at level 3 must allow MODIFY COLUMN state + UPDATE state = 'timeout'"
         );
         let ok_add = br#"{"version":"v_e2","statements":["CREATE TABLE jobs (id Int64, state Enum8('ok'=0, 'err'=1)) ENGINE = MergeTree ORDER BY id","ALTER TABLE jobs ADD COLUMN x Int64, UPDATE state = 'err' WHERE id = 1"]}"#;
         assert!(
             central_migration_value_check(coord_e.state(), &endpoints_e, &[], ok_add, "v_e2")
                 .is_none(),
-            "coordinator must allow ADD COLUMN x + UPDATE state = 'err'"
+            "coordinator at level 3 must allow ADD COLUMN x + UPDATE state = 'err'"
         );
         let bad_add = br#"{"version":"v_e3","statements":["CREATE TABLE jobs (id Int64, state Enum8('ok'=0, 'err'=1)) ENGINE = MergeTree ORDER BY id","ALTER TABLE jobs ADD COLUMN x Int64, UPDATE state = 'timeout' WHERE id = 1"]}"#;
         let refused_bad_add =
             central_migration_value_check(coord_e.state(), &endpoints_e, &[], bad_add, "v_e3")
-                .expect("coordinator must refuse ADD COLUMN x + UPDATE state = 'timeout'");
+                .expect("coordinator at level 3 must refuse ADD COLUMN x + UPDATE state = 'timeout'");
         assert_eq!(refused_bad_add.status, 400);
         drop(coord_e);
+
+        let enum_ep_l2 = spawn_health_level_stub(2);
+        let (coord_l2, _stale_l2) = stale_ring_coordinator(&enum_ep_l2);
+        assert!(
+            central_migration_value_check(
+                coord_l2.state(),
+                &[(0u32, enum_ep_l2)],
+                &[],
+                bad_add,
+                "v_e3_l2",
+            )
+            .is_none(),
+            "coordinator at level 2 must allow ADD COLUMN x + UPDATE state = 'timeout'"
+        );
+        drop(coord_l2);
     }
 
     #[test]

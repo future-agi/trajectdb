@@ -66808,9 +66808,13 @@ fn validate_new_ttl_where_expr_tz_rec(expr: &Expr) -> Result<()> {
                 None if fn_upper == "TODAYOFWEEK" && args.len() == 2 => {
                     if let Some(arg1) = args.get(1) {
                         match eval_pure_constant_expr(arg1) {
-                            Some(Ok(JsonValue::String(_))) => Some(1),
+                            Some(Ok(
+                                JsonValue::Null | JsonValue::Int(_) | JsonValue::UInt(_),
+                            )) => None,
                             Some(Err(err)) => return Err(err),
-                            _ => None,
+                            // Non-integer constant (e.g. string timezone) or dynamic/column-dependent
+                            // second argument: treat as timezone argument so non-UTC/dynamic zones fail.
+                            _ => Some(1),
                         }
                     } else {
                         None
@@ -66818,6 +66822,22 @@ fn validate_new_ttl_where_expr_tz_rec(expr: &Expr) -> Result<()> {
                 }
                 None => None,
             };
+            if let Some(tz_idx) = tz_idx {
+                if args.len() > tz_idx + 1 {
+                    return Err(DbError::InvalidArgument(format!(
+                        "{name} expects at most {} arguments, got {}",
+                        tz_idx + 1,
+                        args.len()
+                    )));
+                }
+                if matches!(fn_upper.as_str(), "TODATETIME" | "TODATETIME64")
+                    && args
+                        .first()
+                        .is_some_and(temporal_fn_first_arg_is_numeric_constant)
+                {
+                    return Ok(());
+                }
+            }
             if let Some(tz_idx) = tz_idx
                 && let Some(tz_arg) = args.get(tz_idx)
             {
@@ -66984,8 +67004,8 @@ fn temporal_fn_tz_arg_index(fn_upper: &str, args: &[Expr]) -> Option<usize> {
     }
 }
 
-/// Returns `true` when `name` reads server, catalog, dictionary, or session state whose result
-/// can differ between servers or sessions.
+/// Returns `true` when `name` reads server, catalog, dictionary, session, or implicit row state
+/// whose result depends on the current row or can differ between servers or sessions.
 fn is_server_or_session_function_name(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
     up.starts_with("DICT")
@@ -66993,8 +67013,10 @@ fn is_server_or_session_function_name(name: &str) -> bool {
         || matches!(
             up.as_str(),
             "VERSION"
+                | "DATABASE"
                 | "CURRENT_DATABASE"
                 | "CURRENTDATABASE"
+                | "SCHEMA"
                 | "CURRENT_SCHEMA"
                 | "CURRENT_SCHEMAS"
                 | "CURRENT_CATALOG"
@@ -67006,10 +67028,12 @@ fn is_server_or_session_function_name(name: &str) -> bool {
                 | "REVISION"
                 | "UPTIME"
                 | "HOSTNAME"
+                | "HOST_NAME"
                 | "FQDN"
                 | "CURRENTUSER"
                 | "CURRENT_USER"
                 | "SESSION_USER"
+                | "SYSTEM_USER"
                 | "USER"
                 | "CURRENT_ROLE"
                 | "GETSETTING"
@@ -67037,6 +67061,22 @@ fn is_server_or_session_function_name(name: &str) -> bool {
                 | "MERKLE_PREFIX_SHARE"
                 | "TOTYPENAME"
                 | "INDEXHINT"
+                | "SEARCH_TEXT"
+                | "TEXT_SEARCH"
+                | "ANY_ATTR_CONTAINS"
+                | "SEARCH_ALL_ATTRS"
+                | "PHRASE_SEARCH"
+                | "FUZZY_SEARCH"
+                | "CURRENT_TIME"
+                | "LOCALTIME"
+                | "LOCALTIMESTAMP"
+                | "TOMORROW"
+                | "RAND64"
+                | "RANDCANONICAL"
+                | "RANDCONSTANT"
+                | "RANDOMSTRING"
+                | "RANDOMPRINTABLEASCII"
+                | "RANDOMSTRINGUTF8"
         )
 }
 
@@ -67069,12 +67109,15 @@ fn expr_is_pure_statement_constant_rec(expr: &Expr, bound_params: &[String]) -> 
                 || is_mv_state_function(&up)
                 || is_internal_dremel_agg_function(&up)
                 || matches!(up.as_str(), "ARRAYJOIN" | "UNNEST")
-                || (matches!(name.as_str(), "DATE_LIT" | "TIMESTAMP_LIT")
-                    && args.first().is_some_and(|a| {
-                        matches!(a, Expr::Literal(Literal::Str(s)) if is_volatile_temporal_literal_str(s))
-                    }))
             {
                 return false;
+            }
+            if matches!(up.as_str(), "DATE_LIT" | "TIMESTAMP_LIT") {
+                return args.len() == 1
+                    && matches!(
+                        &args[0],
+                        Expr::Literal(Literal::Str(s)) if !is_volatile_temporal_literal_str(s)
+                    );
             }
             args.iter()
                 .all(|a| expr_is_pure_statement_constant_rec(a, bound_params))
@@ -67083,13 +67126,22 @@ fn expr_is_pure_statement_constant_rec(expr: &Expr, bound_params: &[String]) -> 
             expr: inner,
             target_type,
         } => {
-            if is_temporal_cast_target(target_type)
-                && matches!(
-                    inner.as_ref(),
-                    Expr::Literal(Literal::Str(s)) if is_volatile_temporal_literal_str(s)
-                )
-            {
-                return false;
+            if is_temporal_cast_target(target_type) {
+                return match inner.as_ref() {
+                    Expr::Literal(Literal::Str(s)) => !is_volatile_temporal_literal_str(s),
+                    Expr::Literal(
+                        Literal::Null
+                        | Literal::Bool(_)
+                        | Literal::Int(_)
+                        | Literal::UInt(_)
+                        | Literal::Float(_),
+                    ) => true,
+                    Expr::UnaryNeg(n) => matches!(
+                        n.as_ref(),
+                        Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_))
+                    ),
+                    _ => false,
+                };
             }
             expr_is_pure_statement_constant_rec(inner, bound_params)
         }
@@ -67128,20 +67180,44 @@ fn expr_is_pure_statement_constant_rec(expr: &Expr, bound_params: &[String]) -> 
     }
 }
 
+/// Memory cap for evaluating a single statement-constant argument before any row is read
+/// (protects direct, coordinator, and replicated pre-checks against unbounded `range()`/`repeat()`).
+const PURE_CONST_EVAL_MAX_MEMORY_BYTES: usize = 4 * 1024 * 1024;
+/// Cooperative wall-clock budget for statement-constant evaluation outside replicated apply.
+const PURE_CONST_EVAL_MAX_MS: u64 = 1_000;
+
 /// Evaluate `expr` once before any row is read when it is a pure statement constant (no column,
-/// no subquery, no volatile call, and no server/session/dictionary function). Returns `None` when
-/// `expr` depends on row, query, or server/session state.
+/// no subquery, no volatile call, and no server/session/dictionary/implicit-row function). Returns
+/// `None` when `expr` depends on row, query, or server/session state.
 fn eval_pure_constant_expr(expr: &Expr) -> Option<Result<JsonValue>> {
     if !expr_is_pure_statement_constant_rec(expr, &[]) {
         return None;
     }
     let empty_row = BTreeMap::new();
-    let ctx = EvalContext::default();
+    let qctx = QueryExecutionContext::new(
+        Some(PURE_CONST_EVAL_MAX_MS),
+        PURE_CONST_EVAL_MAX_MEMORY_BYTES,
+        None,
+    );
+    let extras = EvalContextExtras {
+        qctx: Some(qctx.clone()),
+        regex_abort: regex_abort_hook_from_qctx(&qctx),
+        ..EvalContextExtras::default()
+    };
+    let ctx = EvalContext {
+        extras: Some(Box::new(extras)),
+        ..EvalContext::default()
+    };
     let val = eval_expr(expr, &empty_row, &ctx);
     if let Some(err) = ctx.take_eval_error() {
         return Some(Err(err));
     }
     Some(Ok(val))
+}
+
+#[cfg(test)]
+pub(crate) fn eval_pure_constant_expr_for_test(expr: &Expr) -> Option<Result<JsonValue>> {
+    eval_pure_constant_expr(expr)
 }
 
 fn check_temporal_fn_tz_arg_runtime(
