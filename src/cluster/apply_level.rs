@@ -747,8 +747,9 @@ pub const LEVEL_VOICE_SESSION_ALL_MATCH_AUTH: u32 = 3;
 /// folding.
 pub const LEVEL_BOOL_IDENTITY_LITERAL_FOLD: u32 = 3;
 
-/// First level at which Multi-Raft apply refuses non-UTC timezone arguments to temporal SQL
-/// functions (such as `formatDateTime`, `toDateTime`, `toHour`, and `date_trunc`). Below it
+/// First level at which Multi-Raft apply refuses non-UTC timezone arguments written as text to
+/// temporal SQL functions (such as `formatDateTime`, `toDateTime`, `toHour`, and `date_trunc`)
+/// and enables extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`. Below it
 /// (levels 1 and 2, including on scoped worker pool threads), replicated apply keeps `v1.13.2`
 /// behavior and ignores extra timezone arguments.
 pub const LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG: u32 = 3;
@@ -1699,6 +1700,24 @@ pub(crate) fn legacy_merge_combinator_check_active() -> bool {
 pub(crate) fn legacy_pre_projection_limit_active() -> bool {
     !apply_semantics_at_least(LEVEL_PRE_PROJECTION_LIMIT)
         || WORKER_LEGACY_PRE_PROJECTION_LIMIT.with(Cell::get)
+}
+
+/// Run `f` with this thread's [`legacy_strict_temporal_timezone_arg_active`] flag set to
+/// `legacy`, restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_legacy_strict_temporal_timezone_arg<R>(
+    legacy: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_STRICT_TEMPORAL_TIMEZONE_ARG.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(
+        WORKER_LEGACY_STRICT_TEMPORAL_TIMEZONE_ARG.with(|c| c.replace(legacy)),
+    );
+    f()
 }
 
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic

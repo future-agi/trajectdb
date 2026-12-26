@@ -11599,6 +11599,20 @@ impl TrajectDb {
             .unwrap_or_default()
     }
 
+    /// Return `true` when `col_name` is already a core column or registered extension column of
+    /// built-in table `table` (case-insensitive).
+    pub(crate) fn builtin_column_exists(&self, table: &str, col_name: &str) -> bool {
+        let Some(canonical) = normalize_builtin_ext_table(table) else {
+            return false;
+        };
+        let trimmed = col_name.trim();
+        is_core_builtin_column(canonical, trimmed)
+            || self
+                .builtin_table_extensions(canonical)
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case(trimmed))
+    }
+
     fn check_builtin_schema_write_rbac(&self, table: &str, role: Option<&str>) -> Result<()> {
         let Some(role_name) = role else {
             return Ok(());
