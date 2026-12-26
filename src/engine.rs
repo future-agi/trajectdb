@@ -42603,6 +42603,10 @@ impl TrajectDb {
                             }
                         }
                     } else {
+                        let client_pointer = sp
+                            .attributes
+                            .values()
+                            .any(attr_contains_forged_cdc_prefix);
                         // If the incoming span carries an incomplete partial mask, merge older
                         // candidates in strictly descending `(version, is_deleted, rank)` order
                         // stopping at any tombstone barrier before checking identical-retry
@@ -42657,6 +42661,15 @@ impl TrajectDb {
                             sp.replaced_eqver_ambiguous_cost = true;
                         }
                         let kept_refs = crate::storage::merkle_dag::span_merkle_refs(&sp);
+                        if !client_pointer
+                            && sp.attributes.values().any(attr_contains_forged_cdc_prefix)
+                            && (in_snapshot_install()
+                                || crate::cluster::apply_level::apply_semantics_at_least(
+                                    crate::cluster::apply_level::LEVEL_SPAN_MERGE_LONG_VALUES,
+                                ))
+                        {
+                            hydrate_span_with_handle(&mut sp, &merkle_handle)?;
+                        }
                         applied_versions.push((key.clone(), in_ver));
                         live_to_insert.push(sp);
                         live_updates_to_prune.insert(key.clone(), in_ver);

@@ -929,13 +929,13 @@ fn lww_tombstone_watermark_blocks_pre_delete_field_resurrection_on_partial_updat
     assert_eq!(root_sp.output_text, "post_resurrect");
 }
 
-fn post_spans_http(db: &TrajectDb, body: &str) -> (u16, String) {
+fn post_spans_http(db: &TrajectDb, query: &str, body: &str) -> (u16, String) {
     let resp = trajectdb::server::routes::handle_request(
         db,
         &trajectdb::server::http::HttpRequest {
             method: "POST".into(),
             path: "/api/v1/spans".into(),
-            query: String::new(),
+            query: query.to_string(),
             headers: HashMap::from([("content-type".into(), "application/json".into())]),
             body: body.as_bytes().to_vec(),
         },
@@ -1013,6 +1013,7 @@ fn two_unflushed_parts_survive_reopen() {
         // Plain two-part HTTP POST /api/v1/spans (no _version).
         let (st1, b1) = post_spans_http(
             &db,
+            "",
             &format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid_plain}","name":"agent_turn","model":"gpt-5","session_id":"sess-wal-01","input":"summarize quarterly results","start_ns":1700000001000000000,"attributes":{{"project_id":"tenant_a","tier":"gold","stage":"start"}}}}"#
             ),
@@ -1020,6 +1021,7 @@ fn two_unflushed_parts_survive_reopen() {
         assert_eq!(st1, 201, "plain part 1 failed: {b1}");
         let (st2, b2) = post_spans_http(
             &db,
+            "",
             &format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid_plain}","output":"quarterly revenue grew 18%","end_ns":1700000005000000000,"status":"OK","attributes":{{"project_id":"tenant_a","stage":"complete"}}}}"#
             ),
@@ -1029,6 +1031,7 @@ fn two_unflushed_parts_survive_reopen() {
         // Part 2 omits both start_ns and end_ns: arrival timestamp must not overwrite Part 1's start_ns.
         let (st3, b3) = post_spans_http(
             &db,
+            "",
             &format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid_no_ts}","name":"follow_up","model":"gpt-5-mini","start_ns":1700000010000000000}}"#
             ),
@@ -1036,6 +1039,7 @@ fn two_unflushed_parts_survive_reopen() {
         assert_eq!(st3, 201, "no_ts part 1 failed: {b3}");
         let (st4, b4) = post_spans_http(
             &db,
+            "",
             &format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid_no_ts}","output":"done_without_ts","status":"OK"}}"#
             ),
@@ -1045,6 +1049,7 @@ fn two_unflushed_parts_survive_reopen() {
         // Same explicit _version: 7 on both parts.
         let (st5, b5) = post_spans_http(
             &db,
+            "",
             &format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid_v7}","name":"v7_turn","model":"claude-4","session_id":"sess-v7","input":"v7 prompt body","start_ns":1700000020000000000,"_version":7,"attributes":{{"project_id":"tenant_a","tier":"silver"}}}}"#
             ),
@@ -1052,6 +1057,7 @@ fn two_unflushed_parts_survive_reopen() {
         assert_eq!(st5, 201, "v7 part 1 failed: {b5}");
         let (st6, b6) = post_spans_http(
             &db,
+            "",
             &format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid_v7}","output":"v7 output body","end_ns":1700000026000000000,"status":"OK","_version":7,"attributes":{{"project_id":"tenant_a"}}}}"#
             ),
@@ -1140,6 +1146,7 @@ fn two_unflushed_parts_survive_reopen() {
 
         let (st7, b7) = post_spans_http(
             &reopened,
+            "",
             &format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid_plain}","cost_usd":0.12,"attributes":{{"project_id":"tenant_a"}}}}"#
             ),
@@ -1541,6 +1548,7 @@ fn different_version_parts_survive_reopen_both_orders() {
         // 1. Rising versions: A v1 then P v2
         let (st, b) = post_spans_http(
             &db,
+            "",
             &format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid_rising}","name":"rising_call","model":"gpt-5","session_id":"sess-rise","input":"zebra rising prompt","start_ns":1700000001000000000,"_version":1,"attributes":{{"project_id":"tenant_a","tier":"gold","stage":"start"}}}}"#
             ),
@@ -1548,6 +1556,7 @@ fn different_version_parts_survive_reopen_both_orders() {
         assert_eq!(st, 201, "rising v1 failed: {b}");
         let (st, b) = post_spans_http(
             &db,
+            "",
             &format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid_rising}","output":"rising_output","end_ns":1700000005000000000,"status":"OK","_version":2,"attributes":{{"project_id":"tenant_a","stage":"done"}}}}"#
             ),
@@ -1557,6 +1566,7 @@ fn different_version_parts_survive_reopen_both_orders() {
         // 2. Reversed versions: P v2 first, late A v1 second
         let (st, b) = post_spans_http(
             &db,
+            "",
             &format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid_reversed}","output":"reversed_output","end_ns":1700000006000000000,"status":"OK","_version":2,"attributes":{{"project_id":"tenant_a","stage":"done"}}}}"#
             ),
@@ -1564,6 +1574,7 @@ fn different_version_parts_survive_reopen_both_orders() {
         assert_eq!(st, 201, "reversed v2 failed: {b}");
         let (st, b) = post_spans_http(
             &db,
+            "",
             &format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid_reversed}","name":"reversed_call","model":"claude-4","session_id":"sess-rev","input":"zebra reversed prompt","start_ns":1700000001000000000,"_version":1,"attributes":{{"project_id":"tenant_a","tier":"silver","stage":"start"}}}}"#
             ),
@@ -1739,4 +1750,507 @@ fn cross_segment_intermediate_version_beats_late_lower_wal_row() {
         assert_eq!(rows[0][4].as_i64(), Some(1_700_000_006_000_000_000));
         assert_eq!(rows[0][5].as_str(), Some("OK"));
     }
+}
+
+fn assert_long_merged_span(
+    db: &TrajectDb,
+    tid: &str,
+    sid: &str,
+    expected_long: (&str, &str, &str),
+    expected_cost: f64,
+    label: &str,
+) {
+    let (long_a, long_b, long_c) = expected_long;
+    let rows = db
+        .query(&format!(
+            "SELECT name, output_text, status, start_ns, end_ns, cost_usd, \
+             attributes->'input', attributes->'p' \
+             FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        ))
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1, "{label}: expected 1 SQL row, got {}", rows.len());
+    assert_eq!(rows[0][0].as_str(), Some("chat"), "{label}: name");
+    assert_eq!(rows[0][1].as_str(), Some("4"), "{label}: output_text");
+    assert_eq!(rows[0][2].as_str(), Some("OK"), "{label}: status");
+    assert_eq!(
+        rows[0][3].as_i64(),
+        Some(1_760_000_000_000_000_000),
+        "{label}: start_ns"
+    );
+    assert_eq!(
+        rows[0][4].as_i64(),
+        Some(1_760_000_001_000_000_000),
+        "{label}: end_ns"
+    );
+    let cost = rows[0][5].as_f64().unwrap_or(f64::NAN);
+    assert!(
+        (cost - expected_cost).abs() < 1e-9,
+        "{label}: expected cost_usd={expected_cost}, got {cost}"
+    );
+    assert_eq!(rows[0][6].as_str(), Some(long_a), "{label}: SQL input attr");
+    assert_eq!(rows[0][7].as_str(), Some(long_b), "{label}: SQL p attr");
+
+    let hydrated = db.get_trace_spans_hydrated_by_str(tid).unwrap();
+    let matches: Vec<&Span> = hydrated
+        .iter()
+        .filter(|s| s.span_id.to_hex() == sid)
+        .collect();
+    assert_eq!(matches.len(), 1, "{label}: expected 1 hydrated span");
+    let sp = matches[0];
+    assert_eq!(sp.name, "chat", "{label}: hydrated name");
+    assert_eq!(sp.output_text, "4", "{label}: hydrated output");
+    assert_eq!(sp.status, SpanStatus::Ok, "{label}: hydrated status");
+    assert_eq!(
+        sp.attributes.get("input").and_then(|v| v.as_str()),
+        Some(long_a),
+        "{label}: hydrated input"
+    );
+    assert_eq!(
+        sp.attributes.get("p").and_then(|v| v.as_str()),
+        Some(long_b),
+        "{label}: hydrated p"
+    );
+    assert_eq!(
+        sp.attributes
+            .get("doc")
+            .and_then(|v| v.get("body"))
+            .and_then(|v| v.as_str()),
+        Some(long_c),
+        "{label}: hydrated doc.body"
+    );
+    let canon = sp.to_json().to_canonical_string();
+    assert!(
+        !canon.contains("__tdb_cdc__"),
+        "{label}: hydrated span must not contain CDC pointers"
+    );
+}
+
+#[test]
+fn partial_span_merge_preserves_long_input_and_attributes_across_http_and_sql() {
+    let long_a = "a".repeat(3_000);
+    let long_b = "b".repeat(3_000);
+    let long_c = "c".repeat(3_000);
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+    // (a) Default settings, HTTP ?dedup_span_id=1 without flush, plus reopen.
+    {
+        let dir = TempDirGuard::new("long_val_http_default");
+        let sid = "00f067aa0ba902b7";
+        {
+            let db = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+            let (st1, b1) = post_spans_http(
+                &db,
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"input":"{long_a}","attributes":{{"p":"{long_b}","doc":{{"body":"{long_c}"}}}}}}"#
+                ),
+            );
+            assert_eq!(st1, 201, "part 1 failed: {b1}");
+            let (st2, b2) = post_spans_http(
+                &db,
+                "dedup_span_id=1",
+                &format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000}}"#
+                ),
+            );
+            assert_eq!(st2, 201, "part 2 failed: {b2}");
+            assert_long_merged_span(&db, tid, sid, (&long_a, &long_b, &long_c), 0.0, "default live");
+        }
+        {
+            let db = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+            assert_long_merged_span(
+                &db,
+                tid,
+                sid,
+                (&long_a, &long_b, &long_c),
+                0.0,
+                "default reopen",
+            );
+        }
+    }
+
+    // (b) Flush between part 1 and part 2, plus third part (cost_usd: 0.1), plus reopen.
+    {
+        let dir = TempDirGuard::new("long_val_http_flush_part3");
+        let sid = "00f067aa0ba902b8";
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let (st1, b1) = post_spans_http(
+                &db,
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"input":"{long_a}","attributes":{{"p":"{long_b}","doc":{{"body":"{long_c}"}}}}}}"#
+                ),
+            );
+            assert_eq!(st1, 201, "flushed part 1 failed: {b1}");
+            db.flush().unwrap();
+            let (st2, b2) = post_spans_http(
+                &db,
+                "dedup_span_id=1",
+                &format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000}}"#
+                ),
+            );
+            assert_eq!(st2, 201, "flushed part 2 failed: {b2}");
+            assert_long_merged_span(&db, tid, sid, (&long_a, &long_b, &long_c), 0.0, "flushed part 2");
+            let (st3, b3) = post_spans_http(
+                &db,
+                "dedup_span_id=1",
+                &format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","cost_usd":0.1}}"#),
+            );
+            assert_eq!(st3, 201, "part 3 failed: {b3}");
+            assert_long_merged_span(
+                &db,
+                tid,
+                sid,
+                (&long_a, &long_b, &long_c),
+                0.1,
+                "flushed part 3 live",
+            );
+        }
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            assert_long_merged_span(
+                &db,
+                tid,
+                sid,
+                (&long_a, &long_b, &long_c),
+                0.1,
+                "flushed part 3 reopen",
+            );
+        }
+    }
+
+    // (c) Explicit _version 1 and 2 (both unflushed and with flush in between), plus part 3 (_version 3).
+    for flush_between in [false, true] {
+        let dir = TempDirGuard::new(if flush_between {
+            "long_val_ver_flush"
+        } else {
+            "long_val_ver_mem"
+        });
+        let sid = "00f067aa0ba902b9";
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let (st1, b1) = post_spans_http(
+                &db,
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"input":"{long_a}","_version":1,"attributes":{{"p":"{long_b}","doc":{{"body":"{long_c}"}}}}}}"#
+                ),
+            );
+            assert_eq!(st1, 201, "versioned part 1 failed: {b1}");
+            if flush_between {
+                db.flush().unwrap();
+            }
+            let (st2, b2) = post_spans_http(
+                &db,
+                "dedup_span_id=1",
+                &format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000,"_version":2}}"#
+                ),
+            );
+            assert_eq!(st2, 201, "versioned part 2 failed: {b2}");
+            assert_long_merged_span(
+                &db,
+                tid,
+                sid,
+                (&long_a, &long_b, &long_c),
+                0.0,
+                "versioned part 2 live",
+            );
+            let (st3, b3) = post_spans_http(
+                &db,
+                "dedup_span_id=1",
+                &format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","cost_usd":0.1,"_version":3}}"#
+                ),
+            );
+            assert_eq!(st3, 201, "versioned part 3 failed: {b3}");
+            assert_long_merged_span(
+                &db,
+                tid,
+                sid,
+                (&long_a, &long_b, &long_c),
+                0.1,
+                "versioned part 3 live",
+            );
+        }
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            assert_long_merged_span(
+                &db,
+                tid,
+                sid,
+                (&long_a, &long_b, &long_c),
+                0.1,
+                "versioned reopen",
+            );
+        }
+    }
+
+    // (d) Via SQL INSERT INTO spans (unflushed and with flush in between, plus third part and reopen).
+    for flush_between in [false, true] {
+        let dir = TempDirGuard::new(if flush_between {
+            "long_val_sql_flush"
+        } else {
+            "long_val_sql_mem"
+        });
+        let sid = "00f067aa0ba902ba";
+        let meta_json = format!(r#"{{"p":"{long_b}","doc":{{"body":"{long_c}"}}}}"#);
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            db.query(&format!(
+                "INSERT INTO spans (trace_id, span_id, name, start_ns, input, metadata) \
+                 VALUES ('{tid}', '{sid}', 'chat', 1760000000000000000, '{long_a}', '{meta_json}')"
+            ))
+            .expect("SQL part 1 INSERT INTO spans");
+            if flush_between {
+                db.flush().unwrap();
+            }
+            db.query(&format!(
+                "INSERT INTO spans (trace_id, span_id, output, status, end_ns) \
+                 VALUES ('{tid}', '{sid}', '4', 'OK', 1760000001000000000)"
+            ))
+            .expect("SQL part 2 INSERT INTO spans");
+            assert_long_merged_span(
+                &db,
+                tid,
+                sid,
+                (&long_a, &long_b, &long_c),
+                0.0,
+                "SQL part 2 live",
+            );
+            db.query(&format!(
+                "INSERT INTO spans (trace_id, span_id, cost_usd) \
+                 VALUES ('{tid}', '{sid}', 0.1)"
+            ))
+            .expect("SQL part 3 INSERT INTO spans");
+            assert_long_merged_span(
+                &db,
+                tid,
+                sid,
+                (&long_a, &long_b, &long_c),
+                0.1,
+                "SQL part 3 live",
+            );
+        }
+        {
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            assert_long_merged_span(&db, tid, sid, (&long_a, &long_b, &long_c), 0.1, "SQL reopen");
+        }
+    }
+
+    // (e) Chat `input` of 3,000 characters whose message carries a `cache_control` field.
+    for flush_between in [false, true] {
+        let dir = TempDirGuard::new(if flush_between {
+            "long_val_chat_cache_ctrl_flush"
+        } else {
+            "long_val_chat_cache_ctrl_mem"
+        });
+        let sid = "00f067aa0ba902bb";
+        let verify_chat = |db: &TrajectDb, label: &str| {
+            let rows = db
+                .query(&format!(
+                    "SELECT name, output_text, status, start_ns, end_ns \
+                     FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 1, "{label}: expected 1 row");
+            assert_eq!(rows[0][0].as_str(), Some("chat"), "{label}: name");
+            assert_eq!(rows[0][1].as_str(), Some("4"), "{label}: output_text");
+            assert_eq!(rows[0][2].as_str(), Some("OK"), "{label}: status");
+            assert_eq!(rows[0][3].as_i64(), Some(1_760_000_000_000_000_000), "{label}: start_ns");
+            assert_eq!(rows[0][4].as_i64(), Some(1_760_000_001_000_000_000), "{label}: end_ns");
+
+            let hydrated = db.get_trace_spans_hydrated_by_str(tid).unwrap();
+            let matches: Vec<&Span> = hydrated
+                .iter()
+                .filter(|s| s.span_id.to_hex() == sid)
+                .collect();
+            assert_eq!(matches.len(), 1, "{label}: expected 1 hydrated span");
+            let sp = matches[0];
+            assert_eq!(sp.output_text, "4", "{label}: hydrated output");
+            assert_eq!(sp.status, SpanStatus::Ok, "{label}: hydrated status");
+            let canon = sp.to_json().to_canonical_string();
+            assert!(
+                canon.contains(&long_a),
+                "{label}: hydrated chat input must contain full 3,000-char prompt"
+            );
+            assert!(
+                !canon.contains("__tdb_cdc__"),
+                "{label}: hydrated chat span must not contain CDC pointers"
+            );
+        };
+        {
+            let db = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+            let (st1, b1) = post_spans_http(
+                &db,
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"input":[{{"role":"user","content":"{long_a}","cache_control":{{"type":"ephemeral"}}}}]}}"#
+                ),
+            );
+            assert_eq!(st1, 201, "chat cache_control part 1 failed: {b1}");
+            if flush_between {
+                db.flush().unwrap();
+            }
+            let (st2, b2) = post_spans_http(
+                &db,
+                "dedup_span_id=1",
+                &format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000}}"#
+                ),
+            );
+            assert_eq!(st2, 201, "chat cache_control part 2 failed: {b2}");
+            verify_chat(&db, "chat cache_control live");
+        }
+        {
+            let db = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+            verify_chat(&db, "chat cache_control reopen");
+        }
+    }
+}
+
+#[test]
+fn partial_span_merge_long_attribute_feeds_materialized_view_with_full_value() {
+    const CREATE_PROMPTS: &str = "CREATE MATERIALIZED VIEW prompts ENGINE = AggregatingMergeTree \
+        ORDER BY prompt AS SELECT attributes->'p' AS prompt, count() AS n FROM spans GROUP BY attributes->'p'";
+
+    let long_a = "a".repeat(3_000);
+    let long_b = "b".repeat(3_000);
+    let long_c = "c".repeat(3_000);
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid = "00f067aa0ba902b7";
+
+    for flush_between in [false, true] {
+        let dir = TempDirGuard::new(if flush_between {
+            "long_val_mv_flush"
+        } else {
+            "long_val_mv_mem"
+        });
+        {
+            let db = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+            db.query(CREATE_PROMPTS).expect("create prompts view");
+            let (st1, b1) = post_spans_http(
+                &db,
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"input":"{long_a}","attributes":{{"p":"{long_b}","doc":{{"body":"{long_c}"}}}}}}"#
+                ),
+            );
+            assert_eq!(st1, 201, "mv part 1 failed: {b1}");
+            if flush_between {
+                db.flush().unwrap();
+            }
+            let (st2, b2) = post_spans_http(
+                &db,
+                "dedup_span_id=1",
+                &format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000}}"#
+                ),
+            );
+            assert_eq!(st2, 201, "mv part 2 failed: {b2}");
+
+            let rows = db.query("SELECT * FROM prompts").unwrap().rows;
+            assert_eq!(rows.len(), 1, "prompts view must contain exactly 1 row: {rows:?}");
+            assert_eq!(rows[0][0].as_str(), Some(long_b.as_str()));
+            assert_eq!(rows[0][1].as_i64(), Some(1));
+        }
+        {
+            let db = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+            let rows = db.query("SELECT * FROM prompts").unwrap().rows;
+            assert_eq!(rows.len(), 1, "reopened prompts view must contain 1 row: {rows:?}");
+            assert_eq!(rows[0][0].as_str(), Some(long_b.as_str()));
+            assert_eq!(rows[0][1].as_i64(), Some(1));
+        }
+    }
+}
+
+#[test]
+fn partial_span_merge_rejects_client_supplied_cdc_pointer() {
+    let dir = TempDirGuard::new("long_val_reject_client_ptr");
+    let db = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+
+    // First store another span with a long text attribute so a real internal CDC pointer exists.
+    let other_tid = "5bf92f3577b34da6a3ce929d0e0e4736";
+    let other_sid = "00f067aa0ba902ff";
+    let other_text = "s".repeat(3_000);
+    let (st_other, b_other) = post_spans_http(
+        &db,
+        "",
+        &format!(
+            r#"{{"trace_id":"{other_tid}","span_id":"{other_sid}","name":"other","start_ns":1760000000000000000,"attributes":{{"other_body":"{other_text}"}}}}"#
+        ),
+    );
+    assert_eq!(st_other, 201, "other span ingest failed: {b_other}");
+    let raw_other = db
+        .get_trace_spans(&TraceId::parse_flexible(other_tid).unwrap())
+        .unwrap();
+    assert_eq!(raw_other.len(), 1);
+    let stored_ptr = raw_other[0]
+        .attributes
+        .get("other_body")
+        .and_then(|v| v.as_str())
+        .expect("other span long attribute must be stored as CDC pointer")
+        .to_string();
+    assert!(
+        stored_ptr.starts_with("__tdb_cdc__:"),
+        "expected __tdb_cdc__: pointer, got {stored_ptr}"
+    );
+
+    // Target span part 1 has legitimate long stored values.
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid = "00f067aa0ba902b7";
+    let long_a = "a".repeat(3_000);
+    let long_b = "b".repeat(3_000);
+    let long_c = "c".repeat(3_000);
+    let (st1, b1) = post_spans_http(
+        &db,
+        "",
+        &format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"input":"{long_a}","attributes":{{"p":"{long_b}","doc":{{"body":"{long_c}"}}}}}}"#
+        ),
+    );
+    assert_eq!(st1, 201, "target part 1 failed: {b1}");
+
+    // Part 2 includes a client-supplied CDC pointer pointing to the other span's text.
+    let (st2, b2) = post_spans_http(
+        &db,
+        "dedup_span_id=1",
+        &format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000,"attributes":{{"x":"{stored_ptr}"}}}}"#
+        ),
+    );
+    assert_eq!(st2, 400, "client-supplied CDC pointer must return 400, got {st2}: {b2}");
+    assert!(
+        b2.contains("reserved internal FastCDC blob pointer prefix"),
+        "expected reserved prefix error message, got: {b2}"
+    );
+
+    // Nothing from part 2 (and none of the other span's text) may be stored on the target span.
+    let hydrated = db.get_trace_spans_hydrated_by_str(tid).unwrap();
+    assert_eq!(hydrated.len(), 1);
+    let sp = &hydrated[0];
+    assert_eq!(sp.name, "chat");
+    assert_eq!(sp.output_text, "");
+    assert_eq!(sp.end_ns, 1_760_000_000_000_000_000);
+    assert!(!sp.attributes.contains_key("x"));
+    assert_eq!(
+        sp.attributes.get("input").and_then(|v| v.as_str()),
+        Some(long_a.as_str())
+    );
+    assert_eq!(
+        sp.attributes.get("p").and_then(|v| v.as_str()),
+        Some(long_b.as_str())
+    );
+    assert_eq!(
+        sp.attributes
+            .get("doc")
+            .and_then(|v| v.get("body"))
+            .and_then(|v| v.as_str()),
+        Some(long_c.as_str())
+    );
+    assert!(!sp.to_json().to_canonical_string().contains(&other_text));
 }

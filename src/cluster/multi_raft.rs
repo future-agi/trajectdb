@@ -37126,6 +37126,113 @@ mod tests {
         Ok(())
     }
 
+    /// Full-copy streamed snapshot install carrying two partial span parts (`_version` 1 and 2)
+    /// across separate chunks where part 1 holds 3,000-byte values must hydrate stored pointers
+    /// during snapshot import (which runs at level 1) and converge to one complete row on both
+    /// empty and non-empty followers.
+    #[test]
+    fn streamed_snapshot_install_merges_two_versioned_parts_with_long_values() -> Result<()> {
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let (part1, part2, long_a, long_b, long_c) =
+            make_long_value_span_parts(tid, sid, true);
+
+        for non_empty_follower in [false, true] {
+            let dir = temp_dir(if non_empty_follower {
+                "stream_snap_long_parts_non_empty"
+            } else {
+                "stream_snap_long_parts_empty"
+            });
+            let db_dir = dir.join("db");
+            {
+                let group = purge_test_group(&dir)?;
+                if non_empty_follower {
+                    let existing = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "local_before_install".into(),
+                        start_ns: 1_750_000_000_000_000_000,
+                        end_ns: 1_750_000_001_000_000_000,
+                        ..Span::default()
+                    };
+                    group.db.ingest_spans(vec![existing])?;
+                }
+
+                let req = |seq: usize, spans: Vec<Span>| {
+                    let chunk = SnapshotStreamChunk {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 7,
+                        chunk_seq: seq,
+                        total_chunks: 0,
+                        applied_index: 2,
+                        fencing_term: 1,
+                        fencing_leader_id: 2,
+                        spans,
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        custom_tables_chunk_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        active_features: BTreeMap::new(),
+                        catalog_part: None,
+                        lww_tombstones: Vec::new(),
+                    };
+                    InstallSnapshotReq {
+                        term: 1,
+                        leader_id: 2,
+                        last_included_index: 2,
+                        last_included_term: 1,
+                        data: chunk.to_bytes(),
+                    }
+                };
+
+                let first = req(0, vec![part1.clone()]);
+                assert!(group.handle_install_snapshot_chunk(&first, 0, 2, false)?.success);
+                let second = req(1, vec![part2.clone()]);
+                assert!(group.handle_install_snapshot_chunk(&second, 1, 2, true)?.success);
+                assert_eq!(group.status()?.snapshot_index, 2);
+
+                assert_complete_long_value_span(
+                    &group.db,
+                    tid,
+                    sid,
+                    &long_a,
+                    &long_b,
+                    &long_c,
+                    if non_empty_follower {
+                        "streamed snapshot non-empty live"
+                    } else {
+                        "streamed snapshot empty live"
+                    },
+                )?;
+                drop(group);
+            }
+
+            // Reopen the follower DB and verify the merged row survived durably.
+            {
+                let reopened = TrajectDb::open(DbConfig::new(&db_dir))?;
+                assert_complete_long_value_span(
+                    &reopened,
+                    tid,
+                    sid,
+                    &long_a,
+                    &long_b,
+                    &long_c,
+                    if non_empty_follower {
+                        "streamed snapshot non-empty reopen"
+                    } else {
+                        "streamed snapshot empty reopen"
+                    },
+                )?;
+            }
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
     /// MV and dictionary state travel as bounded parts to a follower that advertises
     /// `SNAPSHOT_STREAM_V3_CAPABILITY`, and as rebuilt single chunks to one that does not. Both
     /// followers end with the same catalog, and neither shows it before the last chunk.
@@ -52171,6 +52278,585 @@ mod tests {
         drop(group2);
         drop(db2);
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    const LONG_VAL_FAIL_CHILD_DIR_ENV: &str = "TDB_LONG_VAL_LWW_SEG_DEL_CHILD_DIR";
+    const LONG_VAL_FAIL_CHILD_VER_ENV: &str = "TDB_LONG_VAL_LWW_SEG_DEL_CHILD_VER";
+
+    fn make_long_value_span_parts(
+        tid: &str,
+        sid: &str,
+        versioned: bool,
+    ) -> (Span, Span, String, String, String) {
+        let long_a = "a".repeat(3_000);
+        let long_b = "b".repeat(3_000);
+        let long_c = "c".repeat(3_000);
+        let v1 = if versioned { r#","_version":1"# } else { "" };
+        let v2 = if versioned { r#","_version":2"# } else { "" };
+        let p1_json = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"input":"{long_a}"{v1},"attributes":{{"p":"{long_b}","doc":{{"body":"{long_c}"}}}}}}"#
+        );
+        let p2_json = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000{v2}}}"#
+        );
+        let p1 = Span::from_json(&json::parse(&p1_json).unwrap()).unwrap();
+        let p2 = Span::from_json(&json::parse(&p2_json).unwrap()).unwrap();
+        (p1, p2, long_a, long_b, long_c)
+    }
+
+    fn assert_complete_long_value_span(
+        db: &TrajectDb,
+        tid: &str,
+        sid: &str,
+        long_a: &str,
+        long_b: &str,
+        long_c: &str,
+        label: &str,
+    ) -> Result<()> {
+        let rows = db
+            .query(&format!(
+                "SELECT name, output_text, status, start_ns, end_ns,                  attributes->'input', attributes->'p'                  FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))?
+            .rows;
+        assert_eq!(rows.len(), 1, "{label}: expected 1 row, got {}", rows.len());
+        assert_eq!(rows[0][0].as_str(), Some("chat"), "{label}: name");
+        assert_eq!(rows[0][1].as_str(), Some("4"), "{label}: output_text");
+        assert_eq!(rows[0][2].as_str(), Some("OK"), "{label}: status");
+        assert_eq!(rows[0][3].as_i64(), Some(1_760_000_000_000_000_000), "{label}: start_ns");
+        assert_eq!(rows[0][4].as_i64(), Some(1_760_000_001_000_000_000), "{label}: end_ns");
+        assert_eq!(rows[0][5].as_str(), Some(long_a), "{label}: SQL input");
+        assert_eq!(rows[0][6].as_str(), Some(long_b), "{label}: SQL p");
+
+        let hydrated = db.get_trace_spans_hydrated_by_str(tid)?;
+        let matches: Vec<&Span> = hydrated
+            .iter()
+            .filter(|s| s.span_id.to_hex() == sid)
+            .collect();
+        assert_eq!(matches.len(), 1, "{label}: expected 1 hydrated span");
+        let sp = matches[0];
+        assert_eq!(sp.attributes.get("input").and_then(|v| v.as_str()), Some(long_a));
+        assert_eq!(sp.attributes.get("p").and_then(|v| v.as_str()), Some(long_b));
+        assert_eq!(
+            sp.attributes
+                .get("doc")
+                .and_then(|v| v.get("body"))
+                .and_then(|v| v.as_str()),
+            Some(long_c)
+        );
+        assert!(
+            !sp.to_json().to_canonical_string().contains("__tdb_cdc__"),
+            "{label}: hydrated span must not expose CDC pointers"
+        );
+        Ok(())
+    }
+
+    /// Child process of [`level3_replicated_partial_span_merge_long_values_and_recovery`] that
+    /// injects a failure at `lww_segment_delete` during part 2 and then re-applies the level-3
+    /// Raft entry. Run directly by the test harness, it does nothing.
+    #[test]
+    fn level3_partial_span_merge_lww_segment_delete_child() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_SPAN_MERGE_LONG_VALUES,
+        };
+
+        let Some(dir_os) = std::env::var_os(LONG_VAL_FAIL_CHILD_DIR_ENV) else {
+            return;
+        };
+        let versioned = std::env::var(LONG_VAL_FAIL_CHILD_VER_ENV).as_deref() == Ok("1");
+        let dir = PathBuf::from(dir_os);
+        let db_dir = dir.join("db");
+        let raft_dir = dir.join("raft");
+        let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&persist_dir).unwrap();
+        fs::write(
+            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_SPAN_MERGE_LONG_VALUES),
+        )
+        .unwrap();
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let (part1, part2, long_a, long_b, long_c) =
+            make_long_value_span_parts(tid, sid, versioned);
+        let entry1 = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[part1])
+                .to_log_bytes(LEVEL_SPAN_MERGE_LONG_VALUES),
+        };
+        let entry2 = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, std::slice::from_ref(&part2))
+                .to_log_bytes(LEVEL_SPAN_MERGE_LONG_VALUES),
+        };
+
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir.clone(),
+                Arc::clone(&db),
+            ))
+            .unwrap();
+            let o1 = group.apply_single_entry(&entry1, false).unwrap();
+            assert!(o1.apply_error.is_none(), "part 1 apply_error: {:?}", o1.apply_error);
+            db.flush().unwrap();
+
+            // Trigger the exact post-WAL / pre-segment-delete failure state at `lww_segment_delete`.
+            let err = db
+                .ingest_spans_lww_trusted(vec![part2])
+                .expect_err("expected injected lww_segment_delete failure");
+            assert!(
+                err.to_string().contains("lww_segment_delete"),
+                "unexpected error: {err:?}"
+            );
+            drop(group);
+            drop(db);
+        }
+
+        // Reopen and apply the second Raft entry cleanly -> must converge to 1 complete row.
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir.clone(),
+                Arc::clone(&db),
+            ))
+            .unwrap();
+            let o2 = group.apply_single_entry(&entry2, false).unwrap();
+            assert!(
+                o2.apply_error.is_none(),
+                "replay after lww_segment_delete failed: {:?}",
+                o2.apply_error
+            );
+            assert_complete_long_value_span(
+                &db,
+                tid,
+                sid,
+                &long_a,
+                &long_b,
+                &long_c,
+                "after lww_segment_delete replay",
+            )
+            .unwrap();
+            drop(group);
+            drop(db);
+        }
+
+        // Final reopen check.
+        {
+            let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+            assert_complete_long_value_span(
+                &db,
+                tid,
+                sid,
+                &long_a,
+                &long_b,
+                &long_c,
+                "after lww_segment_delete final reopen",
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn level3_replicated_partial_span_merge_long_values_and_recovery() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_SPAN_MERGE_LONG_VALUES,
+        };
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+
+        // 1. Levels 1 and 2, with _version 1 & 2 and without:
+        //    - Level 1 without _version: part 2 skipped (equal-version live does not replace at level 1).
+        //    - Level 1 with _version 1 & 2, and Level 2 with/without _version: recorded client error.
+        for level in [1u32, 2u32] {
+            for versioned in [false, true] {
+                let dir = temp_dir(&format!("long_val_l{level}_v{}", usize::from(versioned)));
+                let db_dir = dir.join("db");
+                let raft_dir = dir.join("raft");
+                let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+                fs::create_dir_all(&persist_dir)?;
+                fs::write(
+                    persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(level),
+                )?;
+
+                let (part1, part2, long_a, long_b, long_c) =
+                    make_long_value_span_parts(tid, sid, versioned);
+                let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+                let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    raft_dir,
+                    Arc::clone(&db),
+                ))?;
+                let e1 = RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[part1]).to_log_bytes(level),
+                };
+                let e2 = RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[part2]).to_log_bytes(level),
+                };
+
+                let o1 = group.apply_single_entry(&e1, false)?;
+                assert!(o1.apply_error.is_none(), "level {level} v={versioned} part 1 failed");
+                let o2 = group.apply_single_entry(&e2, false)?;
+                if level == 1 && !versioned {
+                    assert!(
+                        o2.apply_error.is_none(),
+                        "level 1 without _version must skip part 2 without error, got {:?}",
+                        o2.apply_error
+                    );
+                } else {
+                    assert!(
+                        o2.apply_error.is_some(),
+                        "level {level} v={versioned} must record client error on part 2"
+                    );
+                }
+                let hydrated = db.get_trace_spans_hydrated_by_str(tid)?;
+                assert_eq!(hydrated.len(), 1);
+                assert_eq!(hydrated[0].name, "chat");
+                assert_eq!(hydrated[0].output_text, "");
+                assert_eq!(hydrated[0].end_ns, 1_760_000_000_000_000_000);
+                assert_eq!(
+                    hydrated[0].attributes.get("input").and_then(|v| v.as_str()),
+                    Some(long_a.as_str())
+                );
+                assert_eq!(
+                    hydrated[0].attributes.get("p").and_then(|v| v.as_str()),
+                    Some(long_b.as_str())
+                );
+                assert_eq!(
+                    hydrated[0]
+                        .attributes
+                        .get("doc")
+                        .and_then(|v| v.get("body"))
+                        .and_then(|v| v.as_str()),
+                    Some(long_c.as_str())
+                );
+
+                drop(group);
+                drop(db);
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+
+        // 2. Level 3 on two servers (both with _version 1 & 2 and without): complete on both servers.
+        {
+            let dir = temp_dir("long_val_l3_two_servers");
+            let mut addrs: HashMap<u64, String> = HashMap::new();
+            for nid in 1u64..=2 {
+                let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+                addrs.insert(nid, probe.local_addr()?.to_string());
+                drop(probe);
+            }
+            let mut dbs: Vec<Arc<TrajectDb>> = Vec::new();
+            let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::new();
+            for (nid, eto) in [(1u64, 140u64), (2u64, 400u64)] {
+                let mut db_cfg = DbConfig::new(dir.join(format!("db_{nid}")));
+                db_cfg.auto_sketch_embeddings = false;
+                db_cfg.async_secondary_indexing = false;
+                let db = Arc::new(TrajectDb::open(db_cfg)?);
+                let mut ncfg = MultiRaftNodeConfig::new(
+                    nid,
+                    addrs[&nid].clone(),
+                    dir.join(format!("raft_{nid}")),
+                );
+                ncfg.heartbeat_ms = 30;
+                ncfg.election_timeout_ms = eto;
+                ncfg.preserve_downgrade = Some(false);
+                let node = MultiRaftClusterNode::spawn(ncfg)?;
+                let mut peers = addrs.clone();
+                peers.remove(&nid);
+                node.add_shard(0, peers, Arc::clone(&db), None)?;
+                dbs.push(db);
+                nodes.push(node);
+            }
+
+            fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !cond() {
+                    assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+            let find_leader = |nodes: &[Arc<MultiRaftClusterNode>]| -> Option<usize> {
+                nodes.iter().position(|n| {
+                    n.shard_status(0)
+                        .is_ok_and(|s| s.role == RaftRole::Leader)
+                })
+            };
+            wait_until("2-server leader elected and level 3 adopted", || {
+                find_leader(&nodes).is_some()
+                    && nodes.iter().all(|n| {
+                        n.shard_status(0)
+                            .is_ok_and(|s| s.apply_level >= LEVEL_SPAN_MERGE_LONG_VALUES)
+                    })
+            });
+
+            let propose = |cmd: MultiRaftCmd| -> u64 {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    if let Some(li) = find_leader(&nodes) {
+                        let group = nodes[li].manager().get_group(0).expect("shard 0 group");
+                        match group.propose_cmd_local(cmd.clone(), None) {
+                            Ok(Ok((idx, _, _))) => {
+                                nodes[li].manager().wake_peers();
+                                return idx;
+                            }
+                            Ok(Err(_)) => {}
+                            Err(e) => panic!("propose failed: {e:?}"),
+                        }
+                    }
+                    assert!(Instant::now() < deadline, "timed out proposing command");
+                    thread::sleep(Duration::from_millis(25));
+                }
+            };
+
+            let sid_unver = "00f067aa0ba902c1";
+            let sid_ver = "00f067aa0ba902c2";
+            let (u1, u2, long_a, long_b, long_c) =
+                make_long_value_span_parts(tid, sid_unver, false);
+            let (v1, v2, _, _, _) = make_long_value_span_parts(tid, sid_ver, true);
+
+            let idx1 = propose(MultiRaftCmd::from_spans(0, &[u1]));
+            let idx2 = propose(MultiRaftCmd::from_spans(0, &[u2]));
+            let idx3 = propose(MultiRaftCmd::from_spans(0, &[v1]));
+            let idx4 = propose(MultiRaftCmd::from_spans(0, &[v2]));
+            assert!(idx4 > idx3 && idx3 > idx2 && idx2 > idx1);
+
+            wait_until("both servers apply all 4 entries", || {
+                nodes.iter().all(|n| {
+                    n.shard_status(0)
+                        .is_ok_and(|s| s.last_applied >= idx4 && s.last_apply_error.is_none())
+                })
+            });
+
+            for (i, db) in dbs.iter().enumerate() {
+                assert_complete_long_value_span(
+                    db,
+                    tid,
+                    sid_unver,
+                    &long_a,
+                    &long_b,
+                    &long_c,
+                    &format!("server {} unversioned", i + 1),
+                )?;
+                assert_complete_long_value_span(
+                    db,
+                    tid,
+                    sid_ver,
+                    &long_a,
+                    &long_b,
+                    &long_c,
+                    &format!("server {} versioned", i + 1),
+                )?;
+            }
+
+            for n in nodes {
+                n.stop();
+            }
+            drop(dbs);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // 3. Level 3: second entry applied again directly, and after a stop at `lww_segment_delete`.
+        for versioned in [false, true] {
+            let dir = temp_dir(&format!("long_val_l3_replay_v{}", usize::from(versioned)));
+            let db_dir = dir.join("db");
+            let raft_dir = dir.join("raft");
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_SPAN_MERGE_LONG_VALUES),
+            )?;
+
+            let (part1, part2, long_a, long_b, long_c) =
+                make_long_value_span_parts(tid, sid, versioned);
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir,
+                Arc::clone(&db),
+            ))?;
+            let e1 = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[part1])
+                    .to_log_bytes(LEVEL_SPAN_MERGE_LONG_VALUES),
+            };
+            let e2 = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[part2])
+                    .to_log_bytes(LEVEL_SPAN_MERGE_LONG_VALUES),
+            };
+            assert!(group.apply_single_entry(&e1, false)?.apply_error.is_none());
+            db.flush()?;
+            assert!(group.apply_single_entry(&e2, false)?.apply_error.is_none());
+            // Apply entry 2 a second time (idempotent replay).
+            assert!(group.apply_single_entry(&e2, false)?.apply_error.is_none());
+            assert_complete_long_value_span(
+                &db,
+                tid,
+                sid,
+                &long_a,
+                &long_b,
+                &long_c,
+                &format!("direct replay v={versioned}"),
+            )?;
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(dir);
+
+            // Child process stop at `lww_segment_delete`, then replay entry 2.
+            let child_dir = temp_dir(&format!("long_val_l3_seg_del_v{}", usize::from(versioned)));
+            let exact = match module_path!().split_once("::") {
+                Some((_, module)) => {
+                    format!("{module}::level3_partial_span_merge_lww_segment_delete_child")
+                }
+                None => "level3_partial_span_merge_lww_segment_delete_child".to_string(),
+            };
+            let out = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+                .env(LONG_VAL_FAIL_CHILD_DIR_ENV, &child_dir)
+                .env(LONG_VAL_FAIL_CHILD_VER_ENV, if versioned { "1" } else { "0" })
+                .env(crate::fault_hooks::FAIL_ONCE_AT_ENV, "lww_segment_delete")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success()
+                    && stderr.contains("fail point 'lww_segment_delete' reached")
+                    && stdout.contains("1 passed"),
+                "child must hit lww_segment_delete and pass (v={versioned}); status {:?}, stdout: {stdout}, stderr: {stderr}",
+                out.status
+            );
+            let _ = fs::remove_dir_all(child_dir);
+        }
+
+        // 4. Level 3 without the `chunks` folder: apply halts with sanitized DbError::Storage.
+        for versioned in [false, true] {
+            let dir = temp_dir(&format!("long_val_l3_missing_chunks_v{}", usize::from(versioned)));
+            let db_dir = dir.join("db");
+            let raft_dir = dir.join("raft");
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_SPAN_MERGE_LONG_VALUES),
+            )?;
+
+            let (part1, part2, long_a, long_b, long_c) =
+                make_long_value_span_parts(tid, sid, versioned);
+            let e1 = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[part1])
+                    .to_log_bytes(LEVEL_SPAN_MERGE_LONG_VALUES),
+            };
+            let e2 = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[part2])
+                    .to_log_bytes(LEVEL_SPAN_MERGE_LONG_VALUES),
+            };
+
+            {
+                let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+                let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    raft_dir.clone(),
+                    Arc::clone(&db),
+                ))?;
+                assert!(group.apply_single_entry(&e1, false)?.apply_error.is_none());
+                db.flush()?;
+            }
+
+            let chunks_dir = db_dir.join("chunks");
+            let chunks_bak = dir.join("chunks.bak");
+            assert!(chunks_dir.exists(), "expected Merkle chunks directory");
+            fs::rename(&chunks_dir, &chunks_bak)?;
+
+            {
+                let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+                let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    raft_dir.clone(),
+                    Arc::clone(&db),
+                ))?;
+                let err = match group.apply_single_entry(&e2, false) {
+                    Err(e) => e,
+                    Ok(out) => panic!(
+                        "missing chunks folder during level-3 merge must halt apply (v={versioned}), got Ok({:?})",
+                        out.apply_error
+                    ),
+                };
+                match err {
+                    DbError::Storage(msg) => {
+                        assert_eq!(
+                            msg,
+                            crate::engine::REPLICATED_HYDRATION_STORAGE_MSG,
+                            "halt error must use sanitized storage message, got: {msg}"
+                        );
+                    }
+                    other => panic!("expected sanitized DbError::Storage halt, got {other:?}"),
+                }
+            }
+
+            if chunks_dir.exists() {
+                fs::remove_dir_all(&chunks_dir)?;
+            }
+            fs::rename(&chunks_bak, &chunks_dir)?;
+            {
+                let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+                let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    raft_dir,
+                    Arc::clone(&db),
+                ))?;
+                assert!(group.apply_single_entry(&e2, false)?.apply_error.is_none());
+                assert_complete_long_value_span(
+                    &db,
+                    tid,
+                    sid,
+                    &long_a,
+                    &long_b,
+                    &long_c,
+                    &format!("after chunks restored v={versioned}"),
+                )?;
+            }
+            let _ = fs::remove_dir_all(dir);
+        }
+
         Ok(())
     }
 
