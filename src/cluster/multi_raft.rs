@@ -90856,6 +90856,12 @@ mod routed_replication_tests {
                     "direct query with `{cast_tz}` must be refused at start even on 0 rows"
                 );
             }
+            // Text-cast numeric literal in 2-arg toDayOfWeek is a text timezone, not a mode.
+            assert!(
+                db.query("SELECT toDayOfWeek(ts, 1::text) FROM ts_q WHERE 1 = 0")
+                    .is_err(),
+                "toDayOfWeek(ts, 1::text) must be refused at start even on 0 rows"
+            );
 
             // Syntactic `zone_cannot_matter` matrix as SELECT and as INSERT into a table.
             db.query(
@@ -91574,6 +91580,59 @@ mod routed_replication_tests {
             .is_err(),
             "CREATE TABLE IF NOT EXISTS Events next to events must be refused"
         );
+
+        // 3b. Level-2 multi-action ALTER TABLE ADD COLUMN IF NOT EXISTS with a non-UTC week
+        //     function DEFAULT aborts before running later actions (matching v1.13.2), while a
+        //     non-week toDateTime DEFAULT on an already-existing column stays accepted.
+        db.query(
+            "ALTER TABLE events ADD COLUMN IF NOT EXISTS a DateTime DEFAULT toDateTime('2026-01-01 00:00:00', 'America/New_York')",
+        )
+        .unwrap_or_else(|e| panic!("ADD COLUMN IF NOT EXISTS on existing col with toDateTime DEFAULT must succeed: {e}"));
+        {
+            let mut l2_cfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19990".to_string())]),
+                dir.join("l2_alter_week_raft"),
+                db.clone(),
+            );
+            l2_cfg.apply_level_max_override = Some(2);
+            let group_l2 = ShardRaftGroup::open(l2_cfg).unwrap();
+            let entry_l2 = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(
+                    1,
+                    "ALTER TABLE events ADD COLUMN IF NOT EXISTS a DateTime DEFAULT toStartOfWeek(toDateTime('2026-01-01 00:00:00'), 1, 'America/New_York'), ADD COLUMN b Int64".into(),
+                    None,
+                )
+                .to_log_bytes(2),
+            };
+            let ae_l2 = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![entry_l2],
+                leader_commit: 1,
+            };
+            let (resp_l2, should_apply_l2) =
+                group_l2.handle_append_entries_deferred(&ae_l2).unwrap();
+            assert!(resp_l2.success && should_apply_l2);
+            group_l2.apply_committed().unwrap();
+            assert!(!db.is_multi_raft_apply_halted());
+            assert!(
+                !db.custom_tables()
+                    .describe_table("events")
+                    .unwrap()
+                    .columns
+                    .iter()
+                    .any(|c| c.name == "b"),
+                "level-2 ALTER ADD COLUMN IF NOT EXISTS with non-UTC week DEFAULT must abort without adding subsequent column b"
+            );
+            drop(group_l2);
+        }
 
         // 4. Multi-action ALTER: `ADD COLUMN IF NOT EXISTS a Int64, MODIFY TTL ...` with `a` present
         //    must still REFUSE the new non-UTC TTL rule!

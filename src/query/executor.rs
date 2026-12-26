@@ -11380,7 +11380,8 @@ fn execute_statement_inner_body(
                     let empty_row = BTreeMap::new();
                     for c in columns {
                         let col_type = CustomColType::parse_ch_type(&c.ch_type)?;
-                        let col_exists = db.builtin_column_exists(builtin_tbl, &c.name);
+                        let col_exists =
+                            if_not_exists && db.builtin_column_exists(builtin_tbl, &c.name);
                         let (default_value, default_expr) = match c.default_expr {
                             Some(ref dexpr) if expr_is_dynamic_default(dexpr) => {
                                 (None, Some(expr_to_sql(dexpr)))
@@ -11768,14 +11769,7 @@ fn execute_statement_inner_body(
                                         validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
                                         eval_expr(dexpr, &empty_row, &ctx)
                                     };
-                                    if let Some(err) = ctx.take_eval_error()
-                                        && !(col_exists
-                                            && matches!(
-                                                &err,
-                                                DbError::InvalidArgument(msg)
-                                                    if msg.contains("non-UTC timezone argument")
-                                            ))
-                                    {
+                                    if let Some(err) = ctx.take_eval_error() {
                                         return Err(err);
                                     }
                                     def = def.with_default(val);
@@ -12272,14 +12266,7 @@ fn execute_statement_inner_body(
                                         validate_temporal_fn_tz_args_in_expr(dexpr, false)?;
                                         eval_expr(dexpr, &empty_row, &ctx)
                                     };
-                                    if let Some(err) = ctx.take_eval_error()
-                                        && !(col_exists
-                                            && matches!(
-                                                &err,
-                                                DbError::InvalidArgument(msg)
-                                                    if msg.contains("non-UTC timezone argument")
-                                            ))
-                                    {
+                                    if let Some(err) = ctx.take_eval_error() {
                                         return Err(err);
                                     }
                                     (Some(val), None)
@@ -67193,7 +67180,12 @@ fn validate_temporal_fn_tz_arg_static(
     match written_literal(tz_arg) {
         Some(Literal::Null) => {}
         Some(Literal::Str(tz)) if is_utc_timezone_name(tz) => {}
-        Some(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_)) if is_dow_2arg => {}
+        Some(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_))
+            if is_dow_2arg
+                && matches!(
+                    tz_arg,
+                    Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_))
+                ) => {}
         Some(_) => {
             return Err(DbError::InvalidArgument(format!(
                 "{fn_name} non-UTC timezone argument is not supported"
