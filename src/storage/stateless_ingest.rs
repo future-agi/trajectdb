@@ -2762,6 +2762,7 @@ impl StatelessIngestorCore {
                 allow_mmap: false,
                 build_fst: true,
                 profile: crate::codec::compress::CompressionProfile::Balanced,
+                replaces_segment_id: None,
             },
         )
         .map_err(segment_encode_error)?;

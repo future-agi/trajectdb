@@ -1929,7 +1929,7 @@ impl StatelessCompactor {
         let (sorted_indices, raw_runs, run_issues) =
             crate::storage::columnar_seg::write_order_runs(
                 &raw_base_segments,
-                |s| (s.min_lsn, s.max_lsn, s.segment_id),
+                |s| (s.min_lsn, (s.max_lsn, s.segment_id, s.segment_id)),
                 |s| {
                     (s.row_count < self.target_segment_rows
                         && !self.is_segment_pinned(s.segment_id))
@@ -3401,7 +3401,7 @@ where
 
     let (all_sorted, runs, run_issues) = crate::storage::columnar_seg::write_order_runs(
         segments,
-        |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
+        |s| (s.zonemap.min_lsn, crate::storage::columnar_seg::segment_write_order_key(s)),
         |s| {
             if !s.is_cold_remote() && !is_pinned(s.zonemap.segment_id) && is_mixed_tenant_segment(s)
             {
@@ -3557,7 +3557,7 @@ where
     } else {
         let (all_sorted, runs, run_issues) = crate::storage::columnar_seg::write_order_runs(
             &snapshot,
-            |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
+            |s| (s.zonemap.min_lsn, crate::storage::columnar_seg::segment_write_order_key(s)),
             |s| {
                 if !s.is_cold_remote()
                     && !is_pinned(s.zonemap.segment_id)
@@ -3802,7 +3802,7 @@ where
     } else {
         let (all_sorted, raw_runs, run_issues) = crate::storage::columnar_seg::write_order_runs(
             &snapshot,
-            |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
+            |s| (s.zonemap.min_lsn, crate::storage::columnar_seg::segment_write_order_key(s)),
             |s| {
                 if !s.is_cold_remote() && !is_pinned(s.zonemap.segment_id) {
                     crate::storage::columnar_seg::segment_watermark_bucket(
@@ -4237,10 +4237,10 @@ where
             if write_order {
                 crate::storage::columnar_seg::segment_write_order_key(s)
             } else {
-                (0, s.zonemap.segment_id)
+                (0, 0, s.zonemap.segment_id)
             }
         };
-        let mut ordered_selected: Vec<((u64, u64), usize)> = selected
+        let mut ordered_selected: Vec<(crate::storage::columnar_seg::SegmentWriteOrderKey, usize)> = selected
             .iter()
             .enumerate()
             .map(|(i, s)| (order_key_of(s), i))
@@ -4345,7 +4345,7 @@ where
                 continue;
             }
 
-            let mut ordered_seg_rids: Vec<((u64, u64), usize, Vec<u32>)> = per_seg_rids
+            let mut ordered_seg_rids: Vec<(crate::storage::columnar_seg::SegmentWriteOrderKey, usize, Vec<u32>)> = per_seg_rids
                 .into_iter()
                 .map(|(idx, mut rids)| {
                     rids.sort_unstable();
@@ -4361,7 +4361,7 @@ where
             }
             let mut merged: HashMap<SpanLwwKey, RepackMergedRow> = HashMap::new();
             let mut rank = 0usize;
-            for &((_, src_seg_id), seg_idx, ref rids) in &ordered_seg_rids {
+            for &((_, _, src_seg_id), seg_idx, ref rids) in &ordered_seg_rids {
                 let seg = &selected[seg_idx];
                 for chunk_rids in rids.chunks(8_192) {
                     let live_chunk: Vec<usize> = chunk_rids.iter().map(|&r| r as usize).collect();
@@ -4526,6 +4526,7 @@ where
                         allow_mmap,
                         build_fst: true,
                         profile: compression_profile,
+                        replaces_segment_id: None,
                     },
                 )?;
                 let aligned_sources: Vec<(u64, u32)> =

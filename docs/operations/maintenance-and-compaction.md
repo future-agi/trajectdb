@@ -131,7 +131,7 @@ Set the client's (and any proxy's) request timeout above the duration of that st
 - merges are paused (`SYSTEM STOP MERGES`);
 - one tenant scope's rows land in more than one project group of the pass.
 
-In the first two cases the statement skips the full rewrite and runs only the ordinary compaction, which still merges small segments. With an incremental Iceberg schedule, FINAL rewrites the files on each side of the watermark separately, leaves files that cross it unchanged, and no ordinary compaction follows. While merges are paused, the statement merges nothing at all: the full rewrite is skipped and the ordinary compaction does nothing either. In the last case the full pass has already rewritten every local hot segment, so no ordinary compaction follows; dedup stays on and reads stay correct.
+In the first two cases the statement skips the full rewrite and runs only the ordinary compaction; with a pending cold segment, a single server merges nothing until the cold store is attached, while otherwise ordinary compaction still merges small segments. With an incremental Iceberg schedule, FINAL rewrites the files on each side of the watermark separately, leaves files that cross it unchanged, and no ordinary compaction follows. While merges are paused, the statement merges nothing at all: the full rewrite is skipped and the ordinary compaction does nothing either. In the last case the full pass has already rewritten every local hot segment, so no ordinary compaction follows; dedup stays on and reads stay correct.
 
 #### Offline alternative
 

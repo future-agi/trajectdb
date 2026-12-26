@@ -18226,6 +18226,7 @@ impl TrajectDb {
                                     allow_mmap: job.allow_mmap,
                                     build_fst: true,
                                     profile: job.compression_profile,
+                                    replaces_segment_id: None,
                                 },
                             );
                         let seg = match write_res {
@@ -23018,8 +23019,6 @@ impl TrajectDb {
             keep_spans: Vec<Span>,
             kept_tier: StorageTier,
             drop_ids: Vec<[u8; 24]>,
-            min_lsn: u64,
-            max_lsn: u64,
         }
         let mut mixed_rewrites: Vec<MixedRetentionRewrite> = Vec::new();
         let mut mixed_pinned_soft_deletes: Vec<(u64, Vec<u32>, Vec<[u8; 24]>)> = Vec::new();
@@ -23098,8 +23097,6 @@ impl TrajectDb {
                 continue;
             };
             let max_start_seg = seg.zonemap.max_start_ns;
-            let min_lsn = seg.zonemap.min_lsn;
-            let max_lsn = seg.zonemap.max_lsn;
             let mut keep_spans = Vec::new();
             let mut drop_ids = Vec::new();
             let mut drop_row_indices: Vec<u32> = Vec::new();
@@ -23155,7 +23152,7 @@ impl TrajectDb {
                 mixed_pinned_soft_deletes.push((sid, drop_row_indices, drop_ids));
             } else {
                 protected_spans_count += keep_spans.len();
-                mixed_rewrites.push(MixedRetentionRewrite { old_sid: sid, keep_spans, kept_tier: warmest_keep, drop_ids, min_lsn, max_lsn });
+                mixed_rewrites.push(MixedRetentionRewrite { old_sid: sid, keep_spans, kept_tier: warmest_keep, drop_ids });
             }
         }
         let mut expire_unlink_sids = Vec::new();
@@ -23293,13 +23290,12 @@ impl TrajectDb {
         }
         let mut mixed_segment_swaps: Vec<(u64, u64, StorageTier)> = Vec::new();
         for mr in mixed_rewrites {
-            let (old_sid, keep_spans, kept_tier, min_lsn, max_lsn) = (mr.old_sid, mr.keep_spans, mr.kept_tier, mr.min_lsn, mr.max_lsn);
+            let (old_sid, keep_spans, kept_tier) = (mr.old_sid, mr.keep_spans, mr.kept_tier);
             let db_ref = &mut *db;
             let (new_sid, fname, min_s, max_s, fsz, rcnt) = {
-                let new_seg = db_ref.columnar.flush_spans_with_merkle(
+                let new_seg = db_ref.columnar.flush_single_segment_replacement(
+                    old_sid,
                     &keep_spans,
-                    min_lsn,
-                    max_lsn,
                     Some(&db_ref.merkle),
                 )?;
                 let fname = new_seg
@@ -41136,9 +41132,13 @@ impl TrajectDb {
                     .filter(|s| !s.is_cold_remote())
                     .cloned()
                     .collect();
-                candidate_segs.sort_unstable_by_key(|s| {
-                    std::cmp::Reverse((s.zonemap.max_lsn, s.zonemap.segment_id))
-                });
+                if db.columnar.write_order() {
+                    candidate_segs.sort_unstable_by_key(|s| {
+                        std::cmp::Reverse(crate::storage::columnar_seg::segment_write_order_key(s))
+                    });
+                } else {
+                    candidate_segs.sort_unstable_by_key(|s| std::cmp::Reverse(s.zonemap.segment_id));
+                }
                 candidate_segs
             };
             break segs;
@@ -84227,9 +84227,12 @@ mod tests {
             leader
                 .ingest_spans(vec![sd_v3, gdpr_v3, inwal_v3])
                 .unwrap();
-            leader
-                .query("DELETE FROM spans WHERE status = 'OK'")
-                .unwrap();
+            {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+                leader
+                    .query("DELETE FROM spans WHERE status = 'OK'")
+                    .unwrap();
+            }
             let lsn_before_purge = leader.wal_last_lsn();
             let pre_purge_entries = leader.wal_entries_since(0, 10_000).unwrap();
             assert!(

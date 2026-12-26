@@ -45,15 +45,15 @@ pub(super) fn backfill(
         )
     };
     drop(cut);
-    type SourceOrder = (u8, u64, u64);
+    type SourceOrder = (u8, crate::storage::columnar_seg::SegmentWriteOrderKey);
     let seg_source_order = |seg: &ColumnarSegment| -> SourceOrder {
         if write_order {
-            (0, seg.zonemap.max_lsn, seg.zonemap.segment_id)
+            (0, crate::storage::columnar_seg::segment_write_order_key(seg))
         } else {
-            (0, 0, seg.zonemap.segment_id)
+            (0, (0, 0, seg.zonemap.segment_id))
         }
     };
-    const MEM_SOURCE_ORDER: SourceOrder = (1, 0, 0);
+    const MEM_SOURCE_ORDER: SourceOrder = (1, (0, 0, 0));
     let mut ranks = HashMap::new();
     let mut index = |span: &Span, source: SourceOrder, pos: usize| -> Result<()> {
         ctx.check()?;
