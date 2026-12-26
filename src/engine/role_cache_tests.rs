@@ -2231,3 +2231,456 @@ fn oidc_signin_trims_tenant_column_whitespace_without_rewriting_policy() {
     assert_eq!(matching[0].filter_column, "project_id ");
     assert_eq!(matching[0].filter_value, "acme");
 }
+
+
+fn bearer_get_raw_blob_req(hash: &str, token: &str) -> crate::server::http::HttpRequest {
+    let mut req = bearer_req("GET", &format!("/api/v1/blobs/{hash}"), token, "");
+    req.query = "raw=1".to_string();
+    req
+}
+
+#[test]
+fn oidc_revoked_role_cannot_download_media_by_hash_while_api_key_role_keeps_behavior() {
+    let dir = Directory::new();
+    let db = dir.open_for_symmetric_oidc();
+    db.configure_oidc(oidc_writer_config()).unwrap();
+
+    let writer_tok = signed_role_token("writer", "acme");
+    let viewer_tok = signed_role_token("viewer", "acme");
+    let viewer_select_tok = signed_role_token("auditor", "acme");
+    let other_tenant_viewer_tok = signed_role_token("viewer", "beta");
+
+    // Acme's writer uploads a blob ("abc") and a lossless raw 2x2 gray8 image.
+    let blob_put = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/blobs", &writer_tok, r#"{"data_b64":"YWJj"}"#),
+    );
+    assert_eq!(
+        blob_put.status,
+        201,
+        "writer blob upload failed: {}",
+        String::from_utf8_lossy(&blob_put.body)
+    );
+    let blob_hash = crate::codec::json::parse(&String::from_utf8_lossy(&blob_put.body))
+        .unwrap()
+        .get("blob_hash")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    let img_put = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/media/image",
+            &writer_tok,
+            r#"{"width":2,"height":2,"pixel_format":"gray8","pixels_b64":"AQIDBA=="}"#,
+        ),
+    );
+    assert_eq!(
+        img_put.status,
+        201,
+        "writer image upload failed: {}",
+        String::from_utf8_lossy(&img_put.body)
+    );
+    let image_hash = crate::codec::json::parse(&String::from_utf8_lossy(&img_put.body))
+        .unwrap()
+        .get("media_hash")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    let unknown_hash = "ff".repeat(32);
+
+    let fetch_all_three = |token: &str, b_hash: &str, i_hash: &str| {
+        let r_blob =
+            crate::server::routes::handle_request(&db, &bearer_get_raw_blob_req(b_hash, token));
+        let r_media = crate::server::routes::handle_request(
+            &db,
+            &bearer_req("GET", &format!("/api/v1/media/{b_hash}"), token, ""),
+        );
+        let r_img = crate::server::routes::handle_request(
+            &db,
+            &bearer_req("GET", &format!("/api/v1/media/image/{i_hash}"), token, ""),
+        );
+        (r_blob, r_media, r_img)
+    };
+
+    // Baseline: acme viewer reads all three routes with 200, and unknown hash returns 403.
+    let (v_blob, v_media, v_img) = fetch_all_three(&viewer_tok, &blob_hash, &image_hash);
+    assert_eq!(v_blob.status, 200);
+    assert_eq!(v_blob.body, b"abc");
+    assert_eq!(v_media.status, 200);
+    assert!(!v_media.body.is_empty());
+    assert_eq!(v_img.status, 200);
+    assert_eq!(
+        crate::codec::json::parse(&String::from_utf8_lossy(&v_img.body))
+            .unwrap()
+            .get("media_hash")
+            .and_then(|v| v.as_str()),
+        Some(image_hash.as_str())
+    );
+
+    let (unk_blob, unk_media, unk_img) = fetch_all_three(&viewer_tok, &unknown_hash, &unknown_hash);
+    assert_eq!(unk_blob.status, 403);
+    assert_eq!(unk_media.status, 403);
+    assert_eq!(unk_img.status, 403);
+
+    let assert_403_matches_unknown = |label: &str, token: &str, b_hash: &str, i_hash: &str| {
+        let (r_blob, r_media, r_img) = fetch_all_three(token, b_hash, i_hash);
+        assert_eq!(
+            r_blob.status,
+            403,
+            "{label}: GET /api/v1/blobs?raw=1 expected 403, got {}: {}",
+            r_blob.status,
+            String::from_utf8_lossy(&r_blob.body)
+        );
+        assert_eq!(
+            r_blob.body, unk_blob.body,
+            "{label}: blob 403 body must match unknown hash"
+        );
+        assert_eq!(
+            r_media.status,
+            403,
+            "{label}: GET /api/v1/media expected 403, got {}: {}",
+            r_media.status,
+            String::from_utf8_lossy(&r_media.body)
+        );
+        assert_eq!(
+            r_media.body, unk_media.body,
+            "{label}: media 403 body must match unknown hash"
+        );
+        assert_eq!(
+            r_img.status,
+            403,
+            "{label}: GET /api/v1/media/image expected 403, got {}: {}",
+            r_img.status,
+            String::from_utf8_lossy(&r_img.body)
+        );
+        assert_eq!(
+            r_img.body, unk_img.body,
+            "{label}: image 403 body must match unknown hash"
+        );
+    };
+
+    let assert_all_200 =
+        |label: &str, token: &str, b_hash: &str, i_hash: &str, expected_blob: &[u8]| {
+            let (r_blob, r_media, r_img) = fetch_all_three(token, b_hash, i_hash);
+            assert_eq!(
+                r_blob.status,
+                200,
+                "{label}: GET /api/v1/blobs?raw=1 expected 200, got {}: {}",
+                r_blob.status,
+                String::from_utf8_lossy(&r_blob.body)
+            );
+            assert_eq!(r_blob.body, expected_blob);
+            assert_eq!(
+                r_media.status,
+                200,
+                "{label}: GET /api/v1/media expected 200, got {}: {}",
+                r_media.status,
+                String::from_utf8_lossy(&r_media.body)
+            );
+            assert_eq!(
+                r_img.status,
+                200,
+                "{label}: GET /api/v1/media/image expected 200, got {}: {}",
+                r_img.status,
+                String::from_utf8_lossy(&r_img.body)
+            );
+        };
+
+    // 1a. Viewer after REVOKE ALL ON *: 403 with exact unknown-hash body; GRANT SELECT ON spans -> 200.
+    let (viewer_role, _) = expected_oidc_names("viewer", false, "acme");
+    db.query(&format!("REVOKE ALL ON * FROM {viewer_role}"))
+        .unwrap();
+    assert_403_matches_unknown(
+        "viewer after REVOKE ALL ON *",
+        &viewer_tok,
+        &blob_hash,
+        &image_hash,
+    );
+
+    db.query(&format!("GRANT SELECT ON spans TO {viewer_role}"))
+        .unwrap();
+    assert_all_200(
+        "viewer after GRANT SELECT ON spans",
+        &viewer_tok,
+        &blob_hash,
+        &image_hash,
+        b"abc",
+    );
+
+    // 1b. Separately, fresh viewer after REVOKE SELECT ON *: 403 matching unknown hash; GRANT SELECT ON spans -> 200.
+    assert_all_200(
+        "auditor baseline",
+        &viewer_select_tok,
+        &blob_hash,
+        &image_hash,
+        b"abc",
+    );
+    let (auditor_role, _) = expected_oidc_names("auditor", false, "acme");
+    db.query(&format!("REVOKE SELECT ON * FROM {auditor_role}"))
+        .unwrap();
+    assert_403_matches_unknown(
+        "auditor after REVOKE SELECT ON *",
+        &viewer_select_tok,
+        &blob_hash,
+        &image_hash,
+    );
+
+    db.query(&format!("GRANT SELECT ON spans TO {auditor_role}"))
+        .unwrap();
+    assert_all_200(
+        "auditor after GRANT SELECT ON spans",
+        &viewer_select_tok,
+        &blob_hash,
+        &image_hash,
+        b"abc",
+    );
+
+    // 2. Writer after REVOKE SELECT ON *: 200 (write right counts); after REVOKE ALL ON *: 403.
+    let (writer_role, _) = expected_oidc_names("writer", true, "acme");
+    db.query(&format!("REVOKE SELECT ON * FROM {writer_role}"))
+        .unwrap();
+    assert_all_200(
+        "writer after REVOKE SELECT ON *",
+        &writer_tok,
+        &blob_hash,
+        &image_hash,
+        b"abc",
+    );
+
+    db.query(&format!("REVOKE ALL ON * FROM {writer_role}"))
+        .unwrap();
+    assert_403_matches_unknown(
+        "writer after REVOKE ALL ON *",
+        &writer_tok,
+        &blob_hash,
+        &image_hash,
+    );
+
+    // Restoring a narrow write grant (INSERT ON spans) also restores download access.
+    db.query(&format!("GRANT INSERT ON spans TO {writer_role}"))
+        .unwrap();
+    assert_all_200(
+        "writer after GRANT INSERT ON spans",
+        &writer_tok,
+        &blob_hash,
+        &image_hash,
+        b"abc",
+    );
+    db.query(&format!("REVOKE ALL ON * FROM {writer_role}"))
+        .unwrap();
+    assert_403_matches_unknown(
+        "writer after second REVOKE ALL ON *",
+        &writer_tok,
+        &blob_hash,
+        &image_hash,
+    );
+
+    // 3. Viewer of another tenant: 403 on all three routes.
+    assert_403_matches_unknown(
+        "beta viewer on acme assets",
+        &other_tenant_viewer_tok,
+        &blob_hash,
+        &image_hash,
+    );
+
+    // 4. API-key role `loader` with WRITE uploads its own different blob.
+    // Reading it stays 200 even after REVOKE ALL ON *, and returns 401 after DROP ROLE.
+    let loader_key = "loader_secret_key_for_media_download";
+    db.query(&format!("CREATE ROLE loader WRITE API_KEY '{loader_key}'"))
+        .unwrap();
+
+    let loader_blob_put = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/blobs", loader_key, r#"{"data_b64":"eHl6"}"#),
+    );
+    assert_eq!(
+        loader_blob_put.status,
+        201,
+        "loader blob upload failed: {}",
+        String::from_utf8_lossy(&loader_blob_put.body)
+    );
+    let loader_blob_hash =
+        crate::codec::json::parse(&String::from_utf8_lossy(&loader_blob_put.body))
+            .unwrap()
+            .get("blob_hash")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+    assert_ne!(loader_blob_hash, blob_hash);
+
+    let r_loader_blob = crate::server::routes::handle_request(
+        &db,
+        &bearer_get_raw_blob_req(&loader_blob_hash, loader_key),
+    );
+    assert_eq!(r_loader_blob.status, 200);
+    assert_eq!(r_loader_blob.body, b"xyz");
+    let r_loader_media = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("GET", &format!("/api/v1/media/{loader_blob_hash}"), loader_key, ""),
+    );
+    assert_eq!(r_loader_media.status, 200);
+
+    db.query("REVOKE ALL ON * FROM loader").unwrap();
+    let r_loader_blob_revoked = crate::server::routes::handle_request(
+        &db,
+        &bearer_get_raw_blob_req(&loader_blob_hash, loader_key),
+    );
+    assert_eq!(r_loader_blob_revoked.status, 200);
+    assert_eq!(r_loader_blob_revoked.body, b"xyz");
+    let r_loader_media_revoked = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("GET", &format!("/api/v1/media/{loader_blob_hash}"), loader_key, ""),
+    );
+    assert_eq!(r_loader_media_revoked.status, 200);
+    assert_403_matches_unknown("loader on acme assets", loader_key, &blob_hash, &image_hash);
+
+    db.query("DROP ROLE loader").unwrap();
+    let (dropped_blob, dropped_media, dropped_img) =
+        fetch_all_three(loader_key, &loader_blob_hash, &image_hash);
+    assert_eq!(dropped_blob.status, 401);
+    assert_eq!(dropped_media.status, 401);
+    assert_eq!(dropped_img.status, 401);
+
+    // Policy-scoped API-key role also keeps image download access after REVOKE ALL ON *,
+    // and returns 401 after DROP ROLE.
+    let img_loader_key = "img_loader_secret_key_for_media_download";
+    db.query(&format!("CREATE ROLE img_loader WRITE API_KEY '{img_loader_key}'"))
+        .unwrap();
+    db.query("CREATE POLICY img_loader_rls ON media_assets FOR img_loader USING (project_id = 'gamma')")
+        .unwrap();
+    let img_loader_put = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/media/image",
+            img_loader_key,
+            r#"{"width":2,"height":2,"pixel_format":"gray8","pixels_b64":"CQkICQ=="}"#,
+        ),
+    );
+    assert_eq!(
+        img_loader_put.status,
+        201,
+        "img_loader image upload failed: {}",
+        String::from_utf8_lossy(&img_loader_put.body)
+    );
+    let loader_image_hash =
+        crate::codec::json::parse(&String::from_utf8_lossy(&img_loader_put.body))
+            .unwrap()
+            .get("media_hash")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+    assert_ne!(loader_image_hash, image_hash);
+
+    let r_img_before = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "GET",
+            &format!("/api/v1/media/image/{loader_image_hash}"),
+            img_loader_key,
+            "",
+        ),
+    );
+    assert_eq!(r_img_before.status, 200);
+
+    db.query("REVOKE ALL ON * FROM img_loader").unwrap();
+    let r_img_revoked = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "GET",
+            &format!("/api/v1/media/image/{loader_image_hash}"),
+            img_loader_key,
+            "",
+        ),
+    );
+    assert_eq!(r_img_revoked.status, 200);
+
+    db.query("DROP ROLE img_loader").unwrap();
+    let r_img_dropped = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "GET",
+            &format!("/api/v1/media/image/{loader_image_hash}"),
+            img_loader_key,
+            "",
+        ),
+    );
+    assert_eq!(r_img_dropped.status, 401);
+}
+
+#[test]
+fn oidc_unscoped_admin_can_still_download_media_by_hash() {
+    let dir = Directory::new();
+    let db = dir.open_for_symmetric_oidc();
+    let mut cfg = oidc_writer_config();
+    cfg.admin_roles = vec!["platform_admin".into()];
+    db.configure_oidc(cfg).unwrap();
+
+    let writer_tok = signed_role_token("writer", "acme");
+    let blob_put = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/blobs", &writer_tok, r#"{"data_b64":"YWJj"}"#),
+    );
+    assert_eq!(blob_put.status, 201);
+    let blob_hash = crate::codec::json::parse(&String::from_utf8_lossy(&blob_put.body))
+        .unwrap()
+        .get("blob_hash")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    let img_put = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/media/image",
+            &writer_tok,
+            r#"{"width":2,"height":2,"pixel_format":"gray8","pixels_b64":"AQIDBA=="}"#,
+        ),
+    );
+    assert_eq!(img_put.status, 201);
+    let image_hash = crate::codec::json::parse(&String::from_utf8_lossy(&img_put.body))
+        .unwrap()
+        .get("media_hash")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let mut claims = BTreeMap::new();
+    claims.insert("iss".to_string(), JsonValue::String(OIDC_ISSUER.into()));
+    claims.insert("aud".to_string(), JsonValue::String(OIDC_AUDIENCE.into()));
+    claims.insert("sub".to_string(), JsonValue::String("admin-user".into()));
+    claims.insert("exp".to_string(), JsonValue::Int(exp as i64));
+    claims.insert("role".to_string(), JsonValue::String("platform_admin".into()));
+    let admin_tok = crate::security::sign_jwt_hs256(None, &claims, OIDC_SECRET.as_bytes());
+
+    let p = db.authenticate_http_bearer(Some(&admin_tok)).unwrap();
+    assert_eq!(p.auth_method, "oidc_jwt");
+    assert!(p.resolved_role.is_none());
+
+    let r_blob = crate::server::routes::handle_request(
+        &db,
+        &bearer_get_raw_blob_req(&blob_hash, &admin_tok),
+    );
+    let r_media = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("GET", &format!("/api/v1/media/{blob_hash}"), &admin_tok, ""),
+    );
+    let r_img = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("GET", &format!("/api/v1/media/image/{image_hash}"), &admin_tok, ""),
+    );
+    assert_eq!(r_blob.status, 200);
+    assert_eq!(r_blob.body, b"abc");
+    assert_eq!(r_media.status, 200);
+    assert_eq!(r_img.status, 200);
+}

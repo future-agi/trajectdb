@@ -26957,6 +26957,26 @@ impl TrajectDb {
         principal.unscoped_single_tenant && !self.media_acl.has_entry(media_hash)
     }
 
+    /// Fail-closed check for content-addressed media and blob download routes.
+    ///
+    /// Tenant-scoped OIDC roles must retain at least one privilege on the stored role
+    /// (`SELECT` on any table or any write privilege) in addition to tenant media ACL
+    /// ownership. API-key roles keep the existing media ACL check.
+    pub(crate) fn can_download_media_for_principal(
+        &self,
+        media_hash: &str,
+        p: &AuthenticatedPrincipal,
+    ) -> bool {
+        let has_right = p.auth_method != "oidc_jwt"
+            || p.resolved_role.as_deref().is_none_or(|name| {
+                matches!(
+                    self.lookup_cached_role_by_name(name),
+                    Ok(Some(r)) if r.can_write || !r.grants.allowed_tables.is_empty()
+                )
+            });
+        has_right && self.can_read_media_for_principal(media_hash, p)
+    }
+
     /// Record `principal` as an authorized owner of `media_hash` in durable `media_acl.json`.
     pub fn record_media_owner_for_principal(
         &self,

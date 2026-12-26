@@ -2882,7 +2882,7 @@ fn handle_dynamic_routes(
             return HttpResponse::error_json(400, "invalid blake3 hex hash");
         };
         let hash_hex = h.to_hex();
-        if !db.can_read_media_for_principal(&hash_hex, principal) {
+        if !db.can_download_media_for_principal(&hash_hex, principal) {
             let _ = db.audit_logger().log_event(
                 &principal.actor,
                 principal.resolved_role.as_deref().unwrap_or("none"),
@@ -3115,7 +3115,7 @@ fn handle_get_blob_fastcdc(
         return HttpResponse::error_json(400, "invalid 64-hex blob hash");
     };
     let canonical_hex = hash.to_hex();
-    if !db.can_read_media_for_principal(&canonical_hex, principal) {
+    if !db.can_download_media_for_principal(&canonical_hex, principal) {
         let _ = db.audit_logger().log_event(
             &principal.actor,
             principal.resolved_role.as_deref().unwrap_or("none"),
@@ -3602,7 +3602,7 @@ fn handle_get_raw_image_lossless(
         return HttpResponse::error_json(400, "invalid 64-hex media hash");
     };
     let canonical_hex = hash.to_hex();
-    if !db.can_read_media_for_principal(&canonical_hex, principal) {
+    if !db.can_download_media_for_principal(&canonical_hex, principal) {
         let _ = db.audit_logger().log_event(
             &principal.actor,
             principal.resolved_role.as_deref().unwrap_or("none"),
