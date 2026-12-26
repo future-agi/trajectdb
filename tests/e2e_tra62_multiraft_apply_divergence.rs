@@ -2319,10 +2319,40 @@ fn test_multiraft_refused_bad_input_phrases_do_not_halt_and_survive_restart() {
             ("content-type".into(), "application/json".into()),
         ])
     };
+    // Seed Iceberg namespace `acme` and table `t` so CommitTableRequest reaches update validation.
+    let ns_receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/v1/namespaces".into(),
+            String::new(),
+            br#"{"namespace":["acme"]}"#,
+            admin_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("create acme namespace");
+    assert_eq!(ns_receipt.http_status, Some(200));
+    wait_all_replicas_applied(&nodes, ns_receipt.index, Duration::from_secs(5));
+    let tbl_receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/v1/namespaces/acme/tables".into(),
+            String::new(),
+            br#"{"name":"t"}"#,
+            admin_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("create acme.t table");
+    assert_eq!(tbl_receipt.http_status, Some(200));
+    wait_all_replicas_applied(&nodes, tbl_receipt.index, Duration::from_secs(5));
+
     let phrases = [
-        ("read-only replica", "read-only%20replica"),
-        ("key ring is locked", "key%20ring%20is%20locked"),
-        ("keyring is locked", "keyring%20is%20locked"),
+        "read-only replica",
+        "key ring is locked",
+        "keyring is locked",
     ];
 
     let max_commit_index = |nodes: &[Arc<MultiRaftClusterNode>]| {
@@ -2333,87 +2363,85 @@ fn test_multiraft_refused_bad_input_phrases_do_not_halt_and_survive_restart() {
             .unwrap()
     };
 
-    for (phrase, encoded) in phrases {
-        // 1. POST /api/v1/branches/merge
-        let before_merge = max_commit_index(&nodes);
-        let merge_body = format!(r#"{{"source":"{phrase}","target":"main","tenant_id":"default"}}"#);
-        let merge_receipt = router
+    for phrase in phrases {
+        // 1. POST /api/v1/internal/shuffle (standard JSON 400 echoing phrase)
+        let before_q = max_commit_index(&nodes);
+        let q_body = format!(
+            r#"{{"mode":{}}}"#,
+            JsonValue::String(phrase.into()).to_canonical_string()
+        );
+        let q_receipt = router
             .propose_local_http_write_quorum(
                 0,
                 "POST".into(),
-                "/api/v1/branches/merge".into(),
+                "/api/v1/internal/shuffle".into(),
                 String::new(),
-                merge_body.as_bytes(),
+                q_body.as_bytes(),
                 admin_headers(),
                 None,
                 Duration::from_secs(5),
             )
-            .unwrap_or_else(|e| panic!("branches/merge with {phrase:?} must return 400, got {e:?}"));
+            .unwrap_or_else(|e| panic!("shuffle with {phrase:?} must return 400, got {e:?}"));
         assert_eq!(
-            merge_receipt.http_status,
+            q_receipt.http_status,
             Some(400),
-            "branches/merge with {phrase:?} must return HTTP 400"
+            "shuffle with {phrase:?} must return HTTP 400"
+        );
+        let q_resp_body = String::from_utf8_lossy(
+            &trajectdb::codec::base64::base64_decode(
+                q_receipt.http_body_b64.as_deref().unwrap_or(""),
+            )
+            .expect("decode q_receipt body"),
+        )
+        .into_owned();
+        assert!(
+            q_resp_body.contains(phrase),
+            "shuffle 400 body must echo {phrase:?}, got {q_resp_body}"
         );
         assert!(
-            merge_receipt.index > before_merge && max_commit_index(&nodes) > before_merge,
-            "branches/merge with {phrase:?} must advance commit_index past {before_merge}"
+            q_receipt.index > before_q && max_commit_index(&nodes) > before_q,
+            "shuffle with {phrase:?} must advance commit_index past {before_q}"
         );
 
-        // 2. DELETE /v1/namespaces/<encoded> (admin key)
-        let before_ns = max_commit_index(&nodes);
-        let ns_receipt = router
+        // 2. POST /v1/namespaces/acme/tables/t with unsupported update action (Iceberg JSON 400 echoing phrase)
+        let before_upd = max_commit_index(&nodes);
+        let upd_body = format!(
+            r#"{{"updates":[{{"action":{}}}]}}"#,
+            JsonValue::String(phrase.into()).to_canonical_string()
+        );
+        let upd_receipt = router
             .propose_local_http_write_quorum(
                 0,
-                "DELETE".into(),
-                format!("/v1/namespaces/{encoded}"),
+                "POST".into(),
+                "/v1/namespaces/acme/tables/t".into(),
                 String::new(),
-                &[],
+                upd_body.as_bytes(),
                 admin_headers(),
                 None,
                 Duration::from_secs(5),
             )
             .unwrap_or_else(|e| {
-                panic!("DELETE /v1/namespaces/{encoded} must return 400, got {e:?}")
+                panic!("table commit update with {phrase:?} must return 400, got {e:?}")
             });
         assert_eq!(
-            ns_receipt.http_status,
+            upd_receipt.http_status,
             Some(400),
-            "DELETE /v1/namespaces/{encoded} must return HTTP 400"
+            "table commit update with {phrase:?} must return HTTP 400"
         );
-        assert!(
-            ns_receipt.index > before_ns && max_commit_index(&nodes) > before_ns,
-            "DELETE /v1/namespaces/{encoded} must advance commit_index past {before_ns}"
-        );
-
-        // 3. ALTER TABLE scores DELETE WHERE name = '<phrase>'
-        let before_alter = max_commit_index(&nodes);
-        let alter_sql = format!("ALTER TABLE scores DELETE WHERE name = '{phrase}'");
-        let alter_body = format!(
-            r#"{{"query":{}}}"#,
-            JsonValue::String(alter_sql).to_canonical_string()
-        );
-        let alter_receipt = router
-            .propose_local_http_write_quorum(
-                0,
-                "POST".into(),
-                "/api/v1/query".into(),
-                String::new(),
-                alter_body.as_bytes(),
-                admin_headers(),
-                None,
-                Duration::from_secs(5),
+        let upd_resp_body = String::from_utf8_lossy(
+            &trajectdb::codec::base64::base64_decode(
+                upd_receipt.http_body_b64.as_deref().unwrap_or(""),
             )
-            .unwrap_or_else(|e| {
-                panic!("ALTER TABLE scores DELETE with {phrase:?} must return 400, got {e:?}")
-            });
-        assert_eq!(
-            alter_receipt.http_status,
-            Some(400),
-            "ALTER TABLE scores DELETE with {phrase:?} must return HTTP 400"
+            .expect("decode upd_receipt body"),
+        )
+        .into_owned();
+        assert!(
+            upd_resp_body.contains(phrase),
+            "table commit update 400 body must echo {phrase:?}, got {upd_resp_body}"
         );
         assert!(
-            alter_receipt.index > before_alter && max_commit_index(&nodes) > before_alter,
-            "ALTER TABLE scores DELETE with {phrase:?} must advance commit_index past {before_alter}"
+            upd_receipt.index > before_upd && max_commit_index(&nodes) > before_upd,
+            "table commit update with {phrase:?} must advance commit_index past {before_upd}"
         );
     }
 
@@ -2849,7 +2877,7 @@ fn test_multiraft_untagged_400_embedded_fault_phrases_do_not_halt_and_survive_re
         ])
     };
 
-    // Create namespace `acme` so `POST /v1/namespaces/acme/tables` reaches table-name validation.
+    // Create namespace `acme` and table `t` so CommitTableRequest reaches update validation.
     let ns_receipt = router
         .propose_local_http_write_quorum(
             0,
@@ -2864,6 +2892,20 @@ fn test_multiraft_untagged_400_embedded_fault_phrases_do_not_halt_and_survive_re
         .expect("create acme namespace");
     assert_eq!(ns_receipt.http_status, Some(200), "expected HTTP 200 creating namespace acme");
     wait_all_replicas_applied(&nodes, ns_receipt.index, Duration::from_secs(5));
+    let seed_tbl = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/v1/namespaces/acme/tables".into(),
+            String::new(),
+            br#"{"name":"t"}"#,
+            admin_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("create acme.t table");
+    assert_eq!(seed_tbl.http_status, Some(200), "expected HTTP 200 creating table acme.t");
+    wait_all_replicas_applied(&nodes, seed_tbl.index, Duration::from_secs(5));
 
     let phrases = [
         "storage error: x",
@@ -2885,52 +2927,74 @@ fn test_multiraft_untagged_400_embedded_fault_phrases_do_not_halt_and_survive_re
     };
 
     for phrase in phrases {
-        // 1. POST /v1/namespaces/acme/tables
+        // 1. POST /v1/namespaces/acme/tables/t with unsupported update action (Iceberg JSON 400)
         let before_tbl = max_commit_index(&nodes);
         let tbl_body = format!(
-            r#"{{"name":{}}}"#,
+            r#"{{"updates":[{{"action":{}}}]}}"#,
             JsonValue::String(phrase.into()).to_canonical_string()
         );
         let tbl_receipt = router
             .propose_local_http_write_quorum(
                 0,
                 "POST".into(),
-                "/v1/namespaces/acme/tables".into(),
+                "/v1/namespaces/acme/tables/t".into(),
                 String::new(),
                 tbl_body.as_bytes(),
                 admin_headers(),
                 None,
                 Duration::from_secs(5),
             )
-            .unwrap_or_else(|e| panic!("tables create with {phrase:?} must return 400, got {e:?}"));
-        assert_eq!(tbl_receipt.http_status, Some(400), "tables create with {phrase:?}");
+            .unwrap_or_else(|e| panic!("table commit update with {phrase:?} must return 400, got {e:?}"));
+        assert_eq!(tbl_receipt.http_status, Some(400), "table commit update with {phrase:?}");
+        let tbl_resp_body = String::from_utf8_lossy(
+            &trajectdb::codec::base64::base64_decode(
+                tbl_receipt.http_body_b64.as_deref().unwrap_or(""),
+            )
+            .expect("decode tbl_receipt body"),
+        )
+        .into_owned();
+        assert!(
+            tbl_resp_body.contains(phrase),
+            "table commit update 400 body must echo {phrase:?}, got {tbl_resp_body}"
+        );
         assert!(
             tbl_receipt.index > before_tbl && max_commit_index(&nodes) > before_tbl,
-            "tables create with {phrase:?} must advance commit_index past {before_tbl}"
+            "table commit update with {phrase:?} must advance commit_index past {before_tbl}"
         );
 
-        // 2. POST /api/v1/branches/merge
-        let before_merge = max_commit_index(&nodes);
-        let merge_body = format!(
-            r#"{{"source":{},"target":"main","tenant_id":"default"}}"#,
+        // 2. POST /api/v1/internal/shuffle (standard JSON 400 echoing phrase)
+        let before_q = max_commit_index(&nodes);
+        let q_body = format!(
+            r#"{{"mode":{}}}"#,
             JsonValue::String(phrase.into()).to_canonical_string()
         );
-        let merge_receipt = router
+        let q_receipt = router
             .propose_local_http_write_quorum(
                 0,
                 "POST".into(),
-                "/api/v1/branches/merge".into(),
+                "/api/v1/internal/shuffle".into(),
                 String::new(),
-                merge_body.as_bytes(),
+                q_body.as_bytes(),
                 admin_headers(),
                 None,
                 Duration::from_secs(5),
             )
-            .unwrap_or_else(|e| panic!("branches/merge with {phrase:?} must return 400, got {e:?}"));
-        assert_eq!(merge_receipt.http_status, Some(400), "branches/merge with {phrase:?}");
+            .unwrap_or_else(|e| panic!("shuffle with {phrase:?} must return 400, got {e:?}"));
+        assert_eq!(q_receipt.http_status, Some(400), "shuffle with {phrase:?}");
+        let q_resp_body = String::from_utf8_lossy(
+            &trajectdb::codec::base64::base64_decode(
+                q_receipt.http_body_b64.as_deref().unwrap_or(""),
+            )
+            .expect("decode q_receipt body"),
+        )
+        .into_owned();
         assert!(
-            merge_receipt.index > before_merge && max_commit_index(&nodes) > before_merge,
-            "branches/merge with {phrase:?} must advance commit_index past {before_merge}"
+            q_resp_body.contains(phrase),
+            "shuffle 400 body must echo {phrase:?}, got {q_resp_body}"
+        );
+        assert!(
+            q_receipt.index > before_q && max_commit_index(&nodes) > before_q,
+            "shuffle with {phrase:?} must advance commit_index past {before_q}"
         );
     }
 
@@ -3811,4 +3875,830 @@ fn test_delete_user_unattributed_media_bytes_level2_vs_level3() {
 
     run_cluster_at_level(2);
     run_cluster_at_level(3);
+}
+
+
+#[test]
+fn test_leader_precheck_refuses_invalid_branch_lake_media_and_builtin_alter_across_levels() {
+    use std::collections::HashSet;
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::security::{RlsPolicy, RoleDef};
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::{authenticate_http_request, handle_request_with_principal};
+
+    let propose_err_to_coord_http = |err: DbError| -> (u16, String) {
+        match err {
+            DbError::PermissionDenied(msg) => {
+                if let Some(rest) = msg.strip_prefix("HTTP 401:") {
+                    let t = rest.trim();
+                    let body = if t.starts_with('{') {
+                        t.to_string()
+                    } else {
+                        format!(
+                            r#"{{"error":{}}}"#,
+                            JsonValue::String(t.to_string()).to_canonical_string()
+                        )
+                    };
+                    (401, body)
+                } else {
+                    let body = if msg.trim().starts_with('{') {
+                        msg
+                    } else {
+                        format!(
+                            r#"{{"error":{}}}"#,
+                            JsonValue::String(msg).to_canonical_string()
+                        )
+                    };
+                    (403, body)
+                }
+            }
+            DbError::InvalidArgument(msg)
+            | DbError::QueryParse(msg)
+            | DbError::QueryExec(msg) => {
+                let body = if msg.trim().starts_with('{') {
+                    msg
+                } else {
+                    format!(
+                        r#"{{"error":{}}}"#,
+                        JsonValue::String(msg).to_canonical_string()
+                    )
+                };
+                (400, body)
+            }
+            DbError::PayloadTooLarge(msg) => (
+                413,
+                format!(
+                    r#"{{"error":{}}}"#,
+                    JsonValue::String(msg).to_canonical_string()
+                ),
+            ),
+            other => panic!("unexpected leader pre-check error variant: {other:?}"),
+        }
+    };
+
+    let direct_handler_http = |db: &TrajectDb,
+                               method: &str,
+                               path: &str,
+                               query: &str,
+                               body: &[u8],
+                               token: &str,
+                               target_level: u32|
+     -> (u16, String) {
+        let mut headers = HashMap::new();
+        headers.insert("authorization".into(), format!("Bearer {token}"));
+        headers.insert("content-type".into(), "application/json".into());
+        let req = HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: query.into(),
+            headers,
+            body: body.to_vec(),
+        };
+        let _lvl = ApplyLevelScope::enter(target_level);
+        let principal = authenticate_http_request(db, &req)
+            .expect("direct handler auth must succeed for test caller");
+        let resp = handle_request_with_principal(db, &req, principal);
+        (resp.status, String::from_utf8_lossy(&resp.body).into_owned())
+    };
+
+    let run_cluster_at_level = |target_level: u32| {
+        let dir = make_temp_dir(&format!("leader_precheck_values_lvl{target_level}"));
+        let mut nodes = Vec::new();
+        for node_id in 1..=3u64 {
+            let mut cfg = MultiRaftNodeConfig::new(
+                node_id,
+                "127.0.0.1:0",
+                dir.join(format!("node_{node_id}")),
+            );
+            cfg.heartbeat_ms = 35;
+            cfg.election_timeout_ms = 260;
+            nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+        }
+
+        let admin_key = "k-precheck-admin-0123456789";
+        let writer_key = "k-precheck-writer-acme-01234";
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+
+        let mut dbs = Vec::new();
+        for node in &nodes {
+            let peers = peer_map_for(&nodes, node.node_id());
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(
+                    dir.join(format!("db_n{}_s0", node.node_id())),
+                ))
+                .expect("open db"),
+            );
+            db.set_api_key(vec![admin_key.to_string()]).unwrap();
+            db.create_role(RoleDef {
+                role_name: "writer_acme".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: HashSet::from(["*".into()]),
+                api_key: Some(writer_key.into()),
+                created_ns: now_ns,
+            })
+            .unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: "p_writer_acme".into(),
+                table_name: "spans".into(),
+                role_name: "writer_acme".into(),
+                filter_column: "project_id".into(),
+                filter_value: "acme".into(),
+                created_ns: now_ns,
+            })
+            .unwrap();
+
+            let mut scfg = ShardRaftConfig::new(
+                0,
+                node.node_id(),
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("node_{}/shard_0", node.node_id())),
+                db.clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 260;
+            scfg.apply_level_max_override = Some(target_level);
+            node.add_shard_with_config(scfg).expect("add shard 0");
+            dbs.push(db);
+        }
+
+        let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+        let tracker = Arc::new(ShardLeaderTracker::new());
+        let endpoints: Vec<ShardReplicaEndpoint> = nodes
+            .iter()
+            .map(|n| ShardReplicaEndpoint {
+                node_id: n.node_id(),
+                shard_id: 0,
+                http_addr: String::new(),
+                raft_addr: n.addr().to_string(),
+            })
+            .collect();
+        tracker.register_shard(0, endpoints);
+        let transport = Arc::new(MultiRaftTransport::new(None, "localhost"));
+        let router = ShardLeaderRouter::new(tracker, transport);
+        let _ = router.discover_leader(0);
+
+        let settle_dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            let statuses: Vec<ShardGroupStatus> = nodes
+                .iter()
+                .map(|n| n.shard_status(0).expect("status"))
+                .collect();
+            let lc = statuses
+                .iter()
+                .find(|s| s.role == RaftRole::Leader)
+                .map(|s| s.commit_index);
+            if let Some(lc) = lc
+                && lc > 0
+                && statuses
+                    .iter()
+                    .all(|s| s.apply_level == target_level && s.last_applied >= lc)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < settle_dl,
+                "shard did not settle at apply level {target_level}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let auth_hdrs = |tok: &str| {
+            BTreeMap::from([
+                ("authorization".into(), format!("Bearer {tok}")),
+                ("content-type".into(), "application/json".into()),
+            ])
+        };
+
+        // Seed Iceberg namespace `acme` and table `t` so table/ref checks run against real state.
+        let ns_res = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/v1/namespaces".into(),
+                String::new(),
+                br#"{"namespace":["acme"]}"#,
+                auth_hdrs(admin_key),
+                Some(admin_key.into()),
+                Duration::from_secs(5),
+            )
+            .expect("create acme namespace");
+        assert_eq!(ns_res.http_status, Some(200));
+        wait_all_replicas_applied(&nodes, ns_res.index, Duration::from_secs(8));
+
+        let tbl_res = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/v1/namespaces/acme/tables".into(),
+                String::new(),
+                br#"{"name":"t"}"#,
+                auth_hdrs(admin_key),
+                Some(admin_key.into()),
+                Duration::from_secs(5),
+            )
+            .expect("create acme.t table");
+        assert_eq!(tbl_res.http_status, Some(200));
+        wait_all_replicas_applied(&nodes, tbl_res.index, Duration::from_secs(8));
+
+        let leader_log_len = || {
+            let (lidx, st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+            (lidx, st.log_len)
+        };
+        let assert_healthy = |ctx: &str| {
+            for (i, n) in nodes.iter().enumerate() {
+                let st = n.shard_status(0).expect("status");
+                assert!(
+                    st.last_apply_error.is_none() && st.apply_error_count == 0,
+                    "level {target_level} [{ctx}]: replica {i} halted or errored: {:?}",
+                    st.last_apply_error
+                );
+            }
+        };
+
+        // Clean helper: assert proposal fails without growing the Raft log, zero halted replicas,
+        // and matches the direct handler's HTTP status and exact JSON body.
+        let check_refused_http = |label: &str,
+                                  method: &str,
+                                  path: &str,
+                                  query: &str,
+                                  body: &[u8],
+                                  token: &str| {
+            let (lidx, before_len) = leader_log_len();
+            let err = router
+                .propose_local_http_write_quorum(
+                    0,
+                    method.into(),
+                    path.into(),
+                    query.into(),
+                    body,
+                    auth_hdrs(token),
+                    Some(token.into()),
+                    Duration::from_secs(5),
+                )
+                .expect_err(&format!(
+                    "level {target_level} [{label}]: expected leader pre-check refusal"
+                ));
+            let after_len = nodes[lidx].shard_status(0).unwrap().log_len;
+            assert_eq!(
+                after_len, before_len,
+                "level {target_level} [{label}]: Raft log grew on refused write ({before_len} -> {after_len})"
+            );
+            assert_healthy(label);
+            let got = propose_err_to_coord_http(err);
+            let expected =
+                direct_handler_http(&dbs[lidx], method, path, query, body, token, target_level);
+            assert_eq!(
+                got, expected,
+                "level {target_level} [{label}]: HTTP status/body mismatch with direct handler"
+            );
+            got
+        };
+
+        // --- 1. Built-in ALTER TABLE (DELETE on scores, UPDATE on spans/scores) ---
+        for (label, sql) in [
+            (
+                "alter_scores_delete_phrase",
+                "ALTER TABLE scores DELETE WHERE name = 'read-only replica'",
+            ),
+            (
+                "alter_scores_delete_bad_name",
+                "ALTER TABLE scores DELETE WHERE name = 'bad name'",
+            ),
+            (
+                "alter_annotations_delete_bad_name",
+                "ALTER TABLE annotations DELETE WHERE name = 'bad name'",
+            ),
+            (
+                "alter_spans_update_phrase",
+                "ALTER TABLE spans UPDATE name = 'read-only replica' WHERE name = 'x'",
+            ),
+            (
+                "alter_spans_update_bad_name",
+                "ALTER TABLE spans UPDATE name = 'bad name' WHERE name = 'x'",
+            ),
+            (
+                "alter_scores_update_bad_name",
+                "ALTER TABLE scores UPDATE name = 'bad name' WHERE name = 'x'",
+            ),
+        ] {
+            // Direct ExecuteDdl proposal path
+            let (lidx, before_len) = leader_log_len();
+            let ddl_err = router
+                .propose_ddl_quorum(0, sql.to_string(), None, Duration::from_secs(5))
+                .expect_err(&format!(
+                    "level {target_level} [{label}]: ExecuteDdl must refuse before log"
+                ));
+            assert_eq!(
+                nodes[lidx].shard_status(0).unwrap().log_len,
+                before_len,
+                "level {target_level} [{label}]: ExecuteDdl grew Raft log"
+            );
+            let expected_err = dbs[lidx]
+                .query(sql)
+                .expect_err("direct executor must refuse unsupported built-in ALTER");
+            assert_eq!(
+                ddl_err.to_string(),
+                expected_err.to_string(),
+                "level {target_level} [{label}]: ExecuteDdl error text mismatch"
+            );
+            assert_healthy(label);
+
+            // Replicated HTTP `/api/v1/query` path
+            let qbody = format!(
+                r#"{{"query":{}}}"#,
+                JsonValue::String(sql.to_string()).to_canonical_string()
+            );
+            let (st, _) = check_refused_http(
+                &format!("{label}_http"),
+                "POST",
+                "/api/v1/query",
+                "",
+                qbody.as_bytes(),
+                admin_key,
+            );
+            assert_eq!(st, 400);
+        }
+
+        // --- 2. Branch create, merge, drop, and branch span writes ---
+        let (st, _) = check_refused_http(
+            "branch_merge_phrase",
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            br#"{"source":"read-only replica","target":"main"}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "branch_merge_bad_name",
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            br#"{"source":"bad name","target":"main"}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "branch_merge_bad_policy",
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            br#"{"source":"src","target":"main","policy":"bad name"}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "branch_merge_bad_tenant_scope",
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            br#"{"source":"src","target":"main","tenant":"other_tenant"}"#,
+            writer_key,
+        );
+        assert_eq!(st, 403);
+
+        let (st, _) = check_refused_http(
+            "branch_create_phrase",
+            "POST",
+            "/api/v1/branches",
+            "",
+            br#"{"name":"read-only replica"}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "branch_create_bad_name",
+            "POST",
+            "/api/v1/branches",
+            "",
+            br#"{"name":"bad name"}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "branch_create_bad_parent",
+            "POST",
+            "/api/v1/branches",
+            "",
+            br#"{"name":"ok_branch","parent":"bad name"}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "branch_create_bad_tenant_scope",
+            "POST",
+            "/api/v1/branches",
+            "",
+            br#"{"name":"ok_branch","tenant":"other_tenant"}"#,
+            writer_key,
+        );
+        assert_eq!(st, 403);
+
+        let (st, _) = check_refused_http(
+            "branch_drop_post_bad_name",
+            "POST",
+            "/api/v1/branches/drop",
+            "",
+            br#"{"name":"bad name"}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "branch_drop_delete_bad_name",
+            "DELETE",
+            "/api/v1/branches/bad%20name",
+            "",
+            b"",
+            admin_key,
+        );
+        assert_eq!(st, 400);
+
+        // Non-empty branch span write with invalid branch name is refused before log.
+        let one_span = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"sp1"}}]"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex()
+        );
+        let (st, _) = check_refused_http(
+            "branch_spans_phrase",
+            "POST",
+            "/api/v1/branches/read-only%20replica/spans",
+            "",
+            one_span.as_bytes(),
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "branch_spans_bad_name",
+            "POST",
+            "/api/v1/branches/bad%20name/spans",
+            "",
+            one_span.as_bytes(),
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let body_branch_span = format!(
+            r#"{{"branch":"bad name","spans":[{{"trace_id":"{}","span_id":"{}","name":"sp2"}}]}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex()
+        );
+        let (st, _) = check_refused_http(
+            "spans_with_body_bad_branch",
+            "POST",
+            "/api/v1/spans",
+            "",
+            body_branch_span.as_bytes(),
+            admin_key,
+        );
+        assert_eq!(st, 400);
+
+        // CRITICAL: Empty span batch (`[]` and `{"spans":[]}`) accepts any branch name today.
+        for (label, path, body) in [
+            (
+                "empty_array_branch_spans",
+                "/api/v1/branches/bad%20name/spans",
+                &b"[]"[..],
+            ),
+            (
+                "empty_obj_branch_spans",
+                "/api/v1/branches/read-only%20replica/spans",
+                &br#"{"spans":[]}"#[..],
+            ),
+            (
+                "empty_obj_spans_with_body_branch",
+                "/api/v1/spans",
+                &br#"{"branch":"bad name","spans":[]}"#[..],
+            ),
+        ] {
+            let ok_res = router
+                .propose_local_http_write_quorum(
+                    0,
+                    "POST".into(),
+                    path.into(),
+                    String::new(),
+                    body,
+                    auth_hdrs(admin_key),
+                    Some(admin_key.into()),
+                    Duration::from_secs(5),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("level {target_level} [{label}]: empty spans must be accepted, got {e:?}")
+                });
+            assert_eq!(
+                ok_res.http_status,
+                Some(201),
+                "level {target_level} [{label}]: expected 201 for empty span write"
+            );
+            wait_all_replicas_applied(&nodes, ok_res.index, Duration::from_secs(8));
+            assert_healthy(label);
+        }
+
+        // --- 3. Iceberg Lake namespaces, tables, refs, and level 2+ schema/partition/sort-order ---
+        let (st, body) = check_refused_http(
+            "lake_create_table_phrase",
+            "POST",
+            "/v1/namespaces/acme/tables",
+            "",
+            br#"{"name":"storage error: x"}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let parsed_ice = trajectdb::codec::json::parse(&body).expect("valid Iceberg JSON");
+        assert_eq!(
+            parsed_ice
+                .get("error")
+                .and_then(|e| e.get("type"))
+                .and_then(JsonValue::as_str),
+            Some("BadRequestException"),
+            "level {target_level}: must preserve Iceberg structured error body: {body}"
+        );
+
+        let (st, body) = check_refused_http(
+            "lake_create_table_bad_name",
+            "POST",
+            "/v1/namespaces/acme/tables",
+            "",
+            br#"{"name":"bad name"}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        assert!(
+            body.contains("\"BadRequestException\"") && body.contains("\"code\":400"),
+            "level {target_level}: expected Iceberg error JSON shape, got {body}"
+        );
+
+        let (st, _) = check_refused_http(
+            "lake_create_ns_phrase",
+            "POST",
+            "/v1/namespaces",
+            "",
+            br#"{"namespace":["storage error: x"]}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "lake_create_ns_bad_name",
+            "POST",
+            "/v1/namespaces",
+            "",
+            br#"{"namespace":["bad name"]}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "lake_ns_not_allowed_create_ns",
+            "POST",
+            "/v1/namespaces",
+            "",
+            br#"{"namespace":["other_ns"]}"#,
+            writer_key,
+        );
+        assert_eq!(st, 403);
+        let (st, _) = check_refused_http(
+            "lake_ns_not_allowed_create_table",
+            "POST",
+            "/v1/namespaces/other_ns/tables",
+            "",
+            br#"{"name":"t1"}"#,
+            writer_key,
+        );
+        assert_eq!(st, 403);
+        let (st, _) = check_refused_http(
+            "lake_delete_ns_bad_name",
+            "DELETE",
+            "/v1/namespaces/bad%20name",
+            "",
+            b"",
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "lake_delete_table_bad_name",
+            "DELETE",
+            "/v1/namespaces/acme/tables/bad%20name",
+            "",
+            b"",
+            admin_key,
+        );
+        assert_eq!(st, 400);
+
+        let (st, _) = check_refused_http(
+            "lake_set_ref_bad_name",
+            "POST",
+            "/api/v1/iceberg/v1/namespaces/acme/tables/t/refs",
+            "",
+            br#"{"ref_name":"bad name","ref_type":"branch","snapshot_id":1}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "lake_set_ref_bad_type",
+            "POST",
+            "/api/v1/iceberg/v1/namespaces/acme/tables/t/refs",
+            "",
+            br#"{"ref_name":"v1","ref_type":"bad name","snapshot_id":1}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "lake_delete_ref_bad_name",
+            "DELETE",
+            "/api/v1/iceberg/v1/namespaces/acme/tables/t/refs/bad%20name",
+            "",
+            b"",
+            admin_key,
+        );
+        assert_eq!(st, 400);
+
+        if target_level >= 2 {
+            let (st, body) = check_refused_http(
+                "lake_create_table_bad_schema",
+                "POST",
+                "/v1/namespaces/acme/tables",
+                "",
+                br#"{"name":"t_schema","schema":{"type":"bad name","fields":[{"id":1,"name":"id","type":"string"}]}}"#,
+                admin_key,
+            );
+            assert_eq!(st, 400);
+            assert!(body.contains("\"BadRequestException\""), "{body}");
+
+            let (st, body) = check_refused_http(
+                "lake_create_table_bad_partition_spec_phrase",
+                "POST",
+                "/v1/namespaces/acme/tables",
+                "",
+                br#"{"name":"t_part","partition-spec":{"fields":[{"source-id":1,"name":"storage error: x","transform":"identity"},{"source-id":1,"name":"storage error: x","transform":"identity"}]}}"#,
+                admin_key,
+            );
+            assert_eq!(st, 400);
+            assert!(body.contains("\"BadRequestException\""), "{body}");
+
+            let (st, body) = check_refused_http(
+                "lake_create_table_bad_partition_spec_unknown_source",
+                "POST",
+                "/v1/namespaces/acme/tables",
+                "",
+                br#"{"name":"t_part_src","partition-spec":{"fields":[{"source-id":999,"name":"bad name","transform":"identity"}]}}"#,
+                admin_key,
+            );
+            assert_eq!(st, 400);
+            assert!(body.contains("\"BadRequestException\""), "{body}");
+
+            let (st, body) = check_refused_http(
+                "lake_create_table_bad_write_order_phrase",
+                "POST",
+                "/v1/namespaces/acme/tables",
+                "",
+                br#"{"name":"t_sort_phrase","write-order":{"fields":[{"source-id":1,"transform":"identity","direction":"read-only replica","null-order":"nulls-first"}]}}"#,
+                admin_key,
+            );
+            assert_eq!(st, 400);
+            assert!(body.contains("\"BadRequestException\""), "{body}");
+
+            let (st, body) = check_refused_http(
+                "lake_create_table_bad_write_order",
+                "POST",
+                "/v1/namespaces/acme/tables",
+                "",
+                br#"{"name":"t_sort","write-order":{"fields":[{"source-id":1,"transform":"identity","direction":"bad name","null-order":"nulls-first"}]}}"#,
+                admin_key,
+            );
+            assert_eq!(st, 400);
+            assert!(body.contains("\"BadRequestException\""), "{body}");
+        } else {
+            // Level 1 ignores partition-spec and write-order on table creation.
+            let l1_res = router
+                .propose_local_http_write_quorum(
+                    0,
+                    "POST".into(),
+                    "/v1/namespaces/acme/tables".into(),
+                    String::new(),
+                    br#"{"name":"t_l1_compat","partition-spec":{"fields":[{"source-id":999,"name":"p","transform":"identity"}]}}"#,
+                    auth_hdrs(admin_key),
+                    Some(admin_key.into()),
+                    Duration::from_secs(5),
+                )
+                .expect("level 1 table creation must ignore partition-spec");
+            assert_eq!(l1_res.http_status, Some(200));
+            wait_all_replicas_applied(&nodes, l1_res.index, Duration::from_secs(8));
+            assert_healthy("lake_l1_compat");
+        }
+
+        // --- 4. Edge-sync `chunk_hashes` and mode ---
+        let (st, _) = check_refused_http(
+            "edge_sync_manifest_chunk_hashes_phrase",
+            "POST",
+            "/api/v1/edge/sync",
+            "",
+            br#"{"mode":"manifest","chunk_hashes":["read-only replica"]}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "edge_sync_manifest_chunk_hashes_bad_name",
+            "POST",
+            "/api/v1/edge/sync",
+            "",
+            br#"{"mode":"manifest","chunk_hashes":["bad name"]}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "edge_sync_push_chunk_hash_bad_name",
+            "POST",
+            "/api/v1/edge/sync",
+            "",
+            br#"{"mode":"push","chunks":[{"hash":"bad name","data_b64":""}]}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "edge_sync_bad_mode",
+            "POST",
+            "/api/v1/edge/sync",
+            "",
+            br#"{"mode":"bad name"}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+
+        // --- 5. Robotics video `codec` ---
+        let (st, _) = check_refused_http(
+            "video_codec_phrase",
+            "POST",
+            "/api/v1/robotics/video/ingest",
+            "",
+            br#"{"track_id":"vid1","camera_name":"front","codec":"read-only replica","raw_b64":"AAAA"}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+        let (st, _) = check_refused_http(
+            "video_codec_bad_name",
+            "POST",
+            "/api/v1/robotics/video/ingest",
+            "",
+            br#"{"track_id":"vid1","camera_name":"front","codec":"bad name","raw_b64":"AAAA"}"#,
+            admin_key,
+        );
+        assert_eq!(st, 400);
+
+        // --- 6. Positive control: normal span text containing those phrases is accepted cleanly
+        //        and reaches all 3 replicas after every refusal above. ---
+        let phrase_tid = TraceId::new_random();
+        let phrase_sid = SpanId::new_random();
+        let phrase_span_body = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"read-only replica","output_text":"storage error: x"}}]"#,
+            phrase_tid.to_hex(),
+            phrase_sid.to_hex()
+        );
+        let span_ok = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/spans".into(),
+                String::new(),
+                phrase_span_body.as_bytes(),
+                auth_hdrs(admin_key),
+                Some(admin_key.into()),
+                Duration::from_secs(5),
+            )
+            .expect("normal span containing literal phrases must be accepted");
+        assert_eq!(span_ok.http_status, Some(201));
+        wait_all_replicas_applied(&nodes, span_ok.index, Duration::from_secs(8));
+        assert_healthy("post_refusal_span_write");
+
+        let _ = leader_idx;
+        for (i, db) in dbs.iter().enumerate() {
+            let res = db
+                .query("SELECT name, output_text FROM spans WHERE name = 'read-only replica'")
+                .expect("query span on replica");
+            assert_eq!(
+                res.rows.len(),
+                1,
+                "level {target_level}: replica {i} missing normal span with literal phrase"
+            );
+            assert_eq!(
+                res.rows[0].get(1).and_then(JsonValue::as_str),
+                Some("storage error: x"),
+                "level {target_level}: replica {i} output_text mismatch"
+            );
+        }
+
+        for n in &nodes {
+            n.stop();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+
+    for level in [1u32, 2, 3] {
+        run_cluster_at_level(level);
+    }
 }

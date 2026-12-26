@@ -52973,7 +52973,7 @@ fn hash_per_sample_id(s: &str) -> u64 {
     u64::from_le_bytes(d[0..8].try_into().unwrap())
 }
 
-fn validate_store_label(label: &str, value: &str) -> Result<String> {
+pub(crate) fn validate_store_label(label: &str, value: &str) -> Result<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.len() > 256 {
         return Err(DbError::InvalidArgument(format!(
@@ -54956,7 +54956,7 @@ fn reencrypt_training_per_stores(
     Ok(())
 }
 
-fn iceberg_status_to_result(status: u16, body: JsonValue) -> Result<JsonValue> {
+pub(crate) fn iceberg_status_to_result(status: u16, body: JsonValue) -> Result<JsonValue> {
     if (200..300).contains(&status) {
         return Ok(body);
     }

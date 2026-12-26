@@ -14461,12 +14461,7 @@ impl ShardRaftGroup {
         if method == "POST" && path == "/api/v1/robotics/mcap" {
             crate::server::routes::precheck_robotics_mcap_request(&self.db, req, principal)?;
         }
-        if method == "POST"
-            && matches!(
-                path,
-                "/api/v1/robotics/video/ingest" | "/api/v1/robotics/spatial/ingest"
-            )
-        {
+        if method == "POST" && path == "/api/v1/robotics/spatial/ingest" {
             crate::server::routes::precheck_robotics_json_tenant_and_geo(&self.db, req, principal)?;
         }
         if method == "POST"
@@ -14616,7 +14611,7 @@ impl ShardRaftGroup {
                             .iter()
                             .find(|s| !s.starts_with("rls:") && !s.is_empty())
                             .map(String::as_str);
-                        if self.pre_check_leader_sql_objects_at_level(
+                        match self.pre_check_leader_sql_objects_at_level(
                             &stmt,
                             principal.resolved_role.as_deref(),
                             Some(principal.is_admin || principal.is_superuser),
@@ -14624,8 +14619,17 @@ impl ShardRaftGroup {
                             explicit_db.as_deref(),
                             dialect,
                             apply_level,
-                        )? {
-                            analyze_prechecked = true;
+                        ) {
+                            Ok(true) => analyze_prechecked = true,
+                            Ok(false) => {}
+                            Err(ref e @ DbError::InvalidArgument(ref m))
+                                if path == "/api/v1/query"
+                                    && m.starts_with("ALTER TABLE action ") =>
+                            {
+                                let resp = crate::server::routes::query_error_response(e);
+                                return Err(http_error_resp_to_precheck_err(resp));
+                            }
+                            Err(e) => return Err(e),
                         }
                     }
                     Err(parse_err) => {
@@ -14859,7 +14863,16 @@ impl ShardRaftGroup {
             ));
         }
 
-        Ok(if analyze_prechecked {
+        let values_level_dependent =
+            crate::server::routes::precheck_local_http_write_values(
+                &self.db,
+                req,
+                principal,
+                apply_level,
+            )
+            .map_err(http_error_resp_to_precheck_err)?;
+
+        Ok(if analyze_prechecked || values_level_dependent {
             crate::query::executor::DdlPreCheckOutcome::ProceedPinned
         } else {
             crate::query::executor::DdlPreCheckOutcome::Proceed
@@ -15256,10 +15269,26 @@ impl ShardRaftGroup {
                     // Legacy relational user table: preserve dev pre-check behavior across databases.
                 } else if !eff_db.eq_ignore_ascii_case("default") {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
-                } else if crate::query::executor::normalize_builtin_extensible_table(table)
-                    .is_some()
+                } else if let Some(builtin_tbl) =
+                    crate::query::executor::normalize_builtin_extensible_table(table)
                 {
-                    // Built-in extensible tables (`spans`/`scores` aliases) in `default`.
+                    // Built-in extensible tables (`spans`/`scores` aliases) in `default`:
+                    // refuse actions that the executor always rejects on the table.
+                    for act in actions {
+                        match act {
+                            AlterTableAction::Update { .. } => {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "ALTER TABLE action {act:?} is not supported on built-in table '{builtin_tbl}'"
+                                )));
+                            }
+                            AlterTableAction::DeleteWhere { .. } if builtin_tbl == "scores" => {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "ALTER TABLE action {act:?} is not supported on built-in table '{builtin_tbl}'"
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
                 } else if is_known_builtin_or_mv(table)? {
                     return Err(DbError::InvalidArgument(format!(
                         "ALTER TABLE is not supported on table '{table}'"
@@ -16799,6 +16828,21 @@ impl ShardRaftGroup {
                         403 => DbError::PermissionDenied(msg),
                         _ => DbError::InvalidArgument(msg),
                     })?;
+                    let edge_resolve_blobs = resolve_blobs
+                        && !(auth_req
+                            .headers
+                            .contains_key(crate::server::route_fence::ROUTE_EPOCH_HEADER)
+                            && !auth_req.headers.iter().any(|(k, v)| {
+                                k.eq_ignore_ascii_case("x-trajectdb-edge-sync-resolution")
+                                    && v.trim() == "1"
+                            }));
+                    crate::server::routes::precheck_edge_sync_push_chunks(
+                        &self.db,
+                        &auth_req.body,
+                        &verified,
+                        edge_resolve_blobs,
+                    )
+                    .map_err(http_error_resp_to_precheck_err)?;
                     crate::server::routes::pre_check_replicated_edge_sync_memory_sizes(
                         &self.db,
                         &auth_req.body,
@@ -27408,6 +27452,26 @@ fn materialize_migration_temporal_keywords_body(db: &TrajectDb, body: &[u8]) -> 
 
 /// Refuse query request bodies on `/` or `/api/v1/query` that carry top-level keys with the
 /// reserved `_tdb_raft_materialized_` prefix.
+/// Map a handler's exact HTTP error response from a leader value pre-check into `DbError`,
+/// carrying the handler's JSON body intact so the coordinator passes it straight through
+/// (including structured Iceberg error objects). For HTTP 413, unwrap the `"error"` message so
+/// the coordinator's `PayloadTooLarge` wrapper produces the exact same JSON body.
+fn http_error_resp_to_precheck_err(resp: HttpResponse) -> DbError {
+    let body = String::from_utf8_lossy(&resp.body).into_owned();
+    match resp.status {
+        401 => DbError::PermissionDenied(format!("HTTP 401: {body}")),
+        403 => DbError::PermissionDenied(body),
+        413 => {
+            let msg = json::parse(&body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or(body);
+            DbError::PayloadTooLarge(msg)
+        }
+        _ => DbError::InvalidArgument(body),
+    }
+}
+
 fn reject_reserved_materialized_body_keys(path: &str, body: &[u8]) -> Result<()> {
     if (path == "/api/v1/query" || path == "/")
         && let Ok(body_str) = std::str::from_utf8(body)
@@ -44594,11 +44658,14 @@ mod tests {
     fn leader_marks_owned_edge_sync_pushes_and_pauses_them_while_a_replica_lacks_the_capability() {
         let admin_token = "edge-owner-capability-admin";
         let (dir, db, group) = elected_leader_with_admin_key("edge_owner_capability", admin_token);
+        let empty_chunk_hash = crate::model::ids::Hash256(crate::crypto::blake3::hash(b"")).to_hex();
         let push = |owner: &str| {
             admin_http_post(
                 admin_token,
                 "/api/v1/edge/sync",
-                &format!(r#"{{"mode":"push",{owner}"chunks":[{{"hash":"00","data_b64":""}}]}}"#),
+                &format!(
+                    r#"{{"mode":"push",{owner}"chunks":[{{"hash":"{empty_chunk_hash}","data_b64":""}}]}}"#
+                ),
             )
         };
         let logged_marked = |idx: u64| -> bool {

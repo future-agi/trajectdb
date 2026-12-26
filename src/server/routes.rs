@@ -4486,6 +4486,928 @@ pub(crate) fn precheck_robotics_mcap_request(
     Ok(())
 }
 
+/// Leader-side pre-check for replicated HTTP write values (branches, Iceberg catalog/refs,
+/// edge-sync manifest `chunk_hashes` / mode, and robotics video `codec`).
+///
+/// Runs the route handler's exact validation checks in handler order under `apply_level`,
+/// returning `Ok(true)` when a level-sensitive rule was evaluated (so callers pin
+/// `pre_check_apply_level`), `Ok(false)` when level-independent or not applicable, and
+/// `Err(resp)` containing the handler's exact HTTP status and JSON error body.
+pub(crate) fn precheck_local_http_write_values(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    apply_level: u32,
+) -> std::result::Result<bool, HttpResponse> {
+    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+    let method = req.method.as_str();
+    let path = req.path.trim_end_matches('/');
+    let trimmed = req
+        .path
+        .strip_prefix('/')
+        .unwrap_or(req.path.as_str())
+        .trim_end_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+
+    // 1. Branches: create, merge, drop, delete, and branch span writes.
+    if method == "POST" && path == "/api/v1/branches" {
+        if !principal_can_write_globally(db, principal) {
+            return Err(HttpResponse::error_json(
+                403,
+                "forbidden: role lacks write privileges",
+            ));
+        }
+        let val = parse_http_json_object_or_empty(req)?;
+        let name = json_req_str(&val, &["name", "branch", "branch_name"], "name")
+            .map_err(db_err_to_http_resp)?;
+        let parent = val
+            .get("parent")
+            .or_else(|| val.get("parent_branch"))
+            .or_else(|| val.get("from"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let description = val
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if description.len() > 4096 {
+            return Err(db_err_to_http_resp(crate::error::DbError::InvalidArgument(
+                "branch description exceeds 4096 bytes".into(),
+            )));
+        }
+        let req_tenant = json_opt_tenant(&val).map_err(db_err_to_http_resp)?;
+        let eff_scope = resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref())
+            .map_err(db_err_to_http_resp)?;
+        let parent_tenant = parent
+            .map(|p| db.resolve_existing_branch_tenant(p, &eff_scope))
+            .unwrap_or_else(|| eff_scope.canonical.clone());
+        crate::storage::branching::validate_branch_name(name).map_err(db_err_to_http_resp)?;
+        crate::storage::branching::validate_tenant_id(&eff_scope.canonical)
+            .map_err(db_err_to_http_resp)?;
+        crate::storage::branching::validate_tenant_id(&parent_tenant)
+            .map_err(db_err_to_http_resp)?;
+        if name == crate::storage::branching::MAIN_BRANCH {
+            return Err(db_err_to_http_resp(crate::error::DbError::InvalidArgument(
+                "cannot create reserved root branch 'main' (it always exists)".into(),
+            )));
+        }
+        if let Some(p) = parent {
+            crate::storage::branching::validate_branch_name(p).map_err(db_err_to_http_resp)?;
+        }
+        return Ok(true);
+    }
+
+    if method == "POST" && path == "/api/v1/branches/merge" {
+        if !principal_can_write_globally(db, principal) {
+            return Err(HttpResponse::error_json(
+                403,
+                "forbidden: role lacks write privileges",
+            ));
+        }
+        let val = parse_http_json_object_or_empty(req)?;
+        let source = json_req_str(&val, &["source", "source_branch"], "source")
+            .map_err(db_err_to_http_resp)?;
+        let target = json_req_str(&val, &["target", "target_branch"], "target")
+            .map_err(db_err_to_http_resp)?;
+        let _policy = parse_merge_policy_json(&val).map_err(db_err_to_http_resp)?;
+        let req_tenant = json_opt_tenant(&val).map_err(db_err_to_http_resp)?;
+        let eff_scope = resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref())
+            .map_err(db_err_to_http_resp)?;
+        let source_tenant = db.resolve_existing_branch_tenant(source, &eff_scope);
+        let target_tenant = db.resolve_existing_branch_tenant(target, &eff_scope);
+        crate::storage::branching::validate_branch_name(source).map_err(db_err_to_http_resp)?;
+        crate::storage::branching::validate_branch_name(target).map_err(db_err_to_http_resp)?;
+        crate::storage::branching::validate_tenant_id(&source_tenant)
+            .map_err(db_err_to_http_resp)?;
+        crate::storage::branching::validate_tenant_id(&target_tenant)
+            .map_err(db_err_to_http_resp)?;
+        if source == target {
+            return Err(db_err_to_http_resp(crate::error::DbError::InvalidArgument(
+                format!("cannot merge branch '{source}' into itself"),
+            )));
+        }
+        return Ok(true);
+    }
+
+    if method == "POST" && path == "/api/v1/branches/drop" {
+        if !principal.is_admin {
+            return Err(HttpResponse::error_json(
+                403,
+                "forbidden: admin/superuser privilege required",
+            ));
+        }
+        let val = parse_http_json_object_or_empty(req)?;
+        let name = json_req_str(&val, &["name", "branch", "branch_name"], "name")
+            .map_err(db_err_to_http_resp)?;
+        let req_tenant = json_opt_tenant(&val).map_err(db_err_to_http_resp)?;
+        let _if_exists = json_opt_bool(&val, "if_exists", false).map_err(db_err_to_http_resp)?;
+        let clean_name = name.trim();
+        let eff_scope = resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref())
+            .map_err(db_err_to_http_resp)?;
+        let eff_tenant = db.resolve_existing_branch_tenant(clean_name, &eff_scope);
+        crate::storage::branching::validate_branch_name(clean_name)
+            .map_err(db_err_to_http_resp)?;
+        crate::storage::branching::validate_tenant_id(&eff_tenant).map_err(db_err_to_http_resp)?;
+        if clean_name == crate::storage::branching::MAIN_BRANCH {
+            return Err(db_err_to_http_resp(crate::error::DbError::InvalidArgument(
+                "cannot drop protected root branch 'main'".into(),
+            )));
+        }
+        return Ok(true);
+    }
+
+    if method == "DELETE" && req.path.starts_with("/api/v1/branches/") {
+        if !principal.is_admin {
+            return Err(HttpResponse::error_json(
+                403,
+                "forbidden: admin/superuser privilege required",
+            ));
+        }
+        let raw_name = req.path["/api/v1/branches/".len()..].trim_end_matches('/');
+        let name = url_decode_path_segment(raw_name);
+        let req_tenant = parse_query_param(&req.query, "tenant")
+            .or_else(|| parse_query_param(&req.query, "tenant_id"));
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(db_err_to_http_resp(crate::error::DbError::InvalidArgument(
+                "missing required branch 'name'".into(),
+            )));
+        }
+        let eff_scope = resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref())
+            .map_err(db_err_to_http_resp)?;
+        let eff_tenant = db.resolve_existing_branch_tenant(clean_name, &eff_scope);
+        crate::storage::branching::validate_branch_name(clean_name)
+            .map_err(db_err_to_http_resp)?;
+        crate::storage::branching::validate_tenant_id(&eff_tenant).map_err(db_err_to_http_resp)?;
+        if clean_name == crate::storage::branching::MAIN_BRANCH {
+            return Err(db_err_to_http_resp(crate::error::DbError::InvalidArgument(
+                "cannot drop protected root branch 'main'".into(),
+            )));
+        }
+        return Ok(true);
+    }
+
+    if method == "POST"
+        && segs.len() == 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "branches"
+        && segs[4] == "spans"
+    {
+        let branch_name = url_decode_path_segment(segs[3]);
+        return precheck_branch_span_write(db, req, principal, Some(&branch_name));
+    }
+
+    if method == "POST" && matches!(path, "/api/v1/spans" | "/api/v1/spans/batch") {
+        let may_target_branch = resolve_request_branch_opt(req, None)
+            .is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH)
+            || req
+                .body
+                .windows(8)
+                .any(|w| w == b"\"branch\"" || w == b"\"branch_");
+        if may_target_branch {
+            return precheck_branch_span_write(db, req, principal, None);
+        }
+        return Ok(false);
+    }
+
+    if method == "POST"
+        && path == "/v1/traces"
+        && let Some(br) = resolve_request_branch_opt(req, None)
+            .filter(|b| b != crate::storage::branching::MAIN_BRANCH)
+    {
+        return precheck_otlp_branch_span_write(db, req, principal, &br);
+    }
+
+    // 2. Iceberg REST Catalog namespaces, tables, commits, and v2 snapshot refs.
+    if method == "POST" && matches!(path, "/v1/namespaces" | "/v1/trajectdb/namespaces") {
+        let v2_semantics = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+        );
+        if path == "/v1/trajectdb/namespaces" && !v2_semantics {
+            return Ok(true);
+        }
+        if !principal_can_write_globally(db, principal) {
+            return Err(HttpResponse::error_json(
+                403,
+                "forbidden: role lacks write privileges",
+            ));
+        }
+        let Ok(body_str) = std::str::from_utf8(&req.body) else {
+            return Err(HttpResponse::error_json(400, "invalid UTF-8 JSON body"));
+        };
+        let parsed = json::parse(body_str)
+            .map_err(|e| HttpResponse::error_json(400, &format!("invalid JSON: {e}")))?;
+        let ns_name = parsed
+            .get("namespace")
+            .and_then(|v| match v {
+                JsonValue::Array(arr) => arr.first().and_then(|x| x.as_str()).map(str::to_string),
+                JsonValue::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if ns_name.is_empty() {
+            return Err(HttpResponse::error_json(
+                400,
+                "missing required field 'namespace'",
+            ));
+        }
+        if !crate::storage::iceberg_catalog::IcebergRestCatalog::namespace_allowed(
+            &ns_name,
+            principal.is_admin,
+            &principal.tenant_scopes,
+        ) {
+            return Err(HttpResponse::error_json(
+                403,
+                &format!("forbidden: namespace '{ns_name}' outside tenant scope"),
+            ));
+        }
+        if let Err(e) = crate::storage::iceberg_catalog::validate_iceberg_ident(&ns_name) {
+            let (st, val) = crate::storage::iceberg_catalog::iceberg_error(
+                400,
+                "BadRequestException",
+                e.to_string(),
+            );
+            return Err(HttpResponse::json(st, val.to_canonical_string()));
+        }
+        return Ok(true);
+    }
+
+    let lake_segs: Option<(&[&str], bool)> =
+        if segs.len() >= 3 && segs[0] == "v1" && segs[1] == "namespaces" {
+            Some((&segs[1..], false))
+        } else if segs.len() >= 4
+            && segs[0] == "v1"
+            && segs[1] == "trajectdb"
+            && segs[2] == "namespaces"
+        {
+            Some((&segs[2..], true))
+        } else {
+            None
+        };
+    if let Some((lsegs, is_prefixed)) = lake_segs {
+        return precheck_iceberg_rest_dynamic(db, req, lsegs, is_prefixed, principal);
+    }
+
+    if segs.len() >= 9
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "iceberg"
+        && segs[3] == "v1"
+        && segs[4] == "namespaces"
+        && segs[6] == "tables"
+        && segs[8] == "refs"
+    {
+        return precheck_iceberg_v2_refs_route(db, req, &segs, principal);
+    }
+
+    // 3. Edge-sync mode and manifest `chunk_hashes`.
+    if method == "POST" && path == "/api/v1/edge/sync" {
+        if !principal.can_write {
+            return Err(HttpResponse::error_json(
+                403,
+                "forbidden: role lacks edge sync privileges",
+            ));
+        }
+        if req.body.len() > MAX_EDGE_SYNC_BODY_BYTES {
+            return Err(HttpResponse::error_json(
+                413,
+                "edge sync request body exceeds 32 MiB safety cap",
+            ));
+        }
+        if req.body.is_empty() {
+            return Ok(false);
+        }
+        let Ok(body_str) = std::str::from_utf8(&req.body) else {
+            return Err(HttpResponse::error_json(400, "invalid utf8 body"));
+        };
+        let val = json::parse(body_str)
+            .map_err(|e| HttpResponse::error_json(400, &format!("invalid JSON: {e}")))?;
+        let Some(mode) = val.get("mode").and_then(|v| v.as_str()) else {
+            return Err(HttpResponse::error_json(
+                400,
+                "missing required string field 'mode' ('manifest' or 'push')",
+            ));
+        };
+        match mode {
+            "manifest" => {
+                if let Err((code, msg)) = parse_edge_sync_manifest_chunk_hashes(&val) {
+                    return Err(HttpResponse::error_json(code, &msg));
+                }
+            }
+            "push" => {}
+            other => {
+                return Err(HttpResponse::error_json(
+                    400,
+                    &format!("unsupported edge sync mode '{other}' (expected 'manifest' or 'push')"),
+                ));
+            }
+        }
+        return Ok(false);
+    }
+
+    // 4. Robotics video ingest (`codec`, payload fields, store labels, and geo-residency).
+    if method == "POST" && path == "/api/v1/robotics/video/ingest" {
+        precheck_robotics_video_ingest(db, req, principal)?;
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+fn precheck_branch_span_write(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    branch_override: Option<&str>,
+) -> std::result::Result<bool, HttpResponse> {
+    if let Err(e) = db.check_span_write_rbac(principal.resolved_role.as_deref()) {
+        return Err(match e {
+            crate::error::DbError::PermissionDenied(msg) => HttpResponse::error_json(403, &msg),
+            other => HttpResponse::error_json(other.http_status(), &other.to_string()),
+        });
+    }
+    if let Err(msg) = requested_lww_scope(parse_query_param(&req.query, "lww_scope"), principal) {
+        return Err(HttpResponse::error_json(403, &msg));
+    }
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return Err(HttpResponse::error_json(400, "invalid utf8 body"));
+    };
+    let mut val = json::parse(body_str)
+        .map_err(|e| HttpResponse::error_json(400, &e.to_string()))?;
+    let resolved_branch = branch_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| resolve_request_branch_opt(req, Some(&val)))
+        .filter(|b| b != crate::storage::branching::MAIN_BRANCH);
+    let Some(ref br) = resolved_branch else {
+        return Ok(false);
+    };
+
+    let mut spans = parse_ingest_spans_from_val(db, &mut val, principal, false)?;
+    let body_tenant = json_opt_tenant(&val).ok().flatten();
+    let q_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let scope = resolve_branch_tenant_required_scoped(
+        db,
+        principal,
+        body_tenant.as_deref().or(q_tenant.as_deref()),
+    )
+    .map_err(db_err_to_http_resp)?;
+    let eff_tenant = db.resolve_existing_branch_tenant(br, &scope);
+    let effective_role = if principal.is_superuser {
+        None
+    } else {
+        principal.resolved_role.as_deref()
+    };
+    db.validate_span_write_scope(&mut spans, effective_role)
+        .map_err(db_err_to_http_resp)?;
+    // Preserve exact engine semantics: a branch write with zero spans accepts any branch name.
+    if !spans.is_empty() {
+        crate::storage::branching::validate_branch_name(br).map_err(db_err_to_http_resp)?;
+        crate::storage::branching::validate_tenant_id(&eff_tenant).map_err(db_err_to_http_resp)?;
+    }
+    Ok(true)
+}
+
+fn precheck_otlp_branch_span_write(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    branch_name: &str,
+) -> std::result::Result<bool, HttpResponse> {
+    if let Err(e) = db.check_span_write_rbac(principal.resolved_role.as_deref()) {
+        return Err(otlp_ingest_err_to_http_resp(e));
+    }
+    if let Err(msg) = requested_lww_scope(parse_query_param(&req.query, "lww_scope"), principal) {
+        return Err(HttpResponse::error_json(403, &msg));
+    }
+    let body_cow: std::borrow::Cow<'_, [u8]> = if let Some(ce) = req.headers.get("content-encoding")
+    {
+        match crate::server::http::decompress_http_request_body(
+            &req.body,
+            ce,
+            crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+        ) {
+            Ok(decompressed) => std::borrow::Cow::Owned(decompressed),
+            Err((status, msg)) => return Err(HttpResponse::error_json(status, &msg)),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(&req.body)
+    };
+    let body_bytes: &[u8] = body_cow.as_ref();
+    let parsed_spans = if req.is_otlp_protobuf() {
+        crate::ingest::otlp::parse_otlp_protobuf(body_bytes)
+    } else {
+        match std::str::from_utf8(body_bytes) {
+            Ok(s) => {
+                if s.contains("__trajectdb_raw_") {
+                    match json::parse(s) {
+                        Ok(mut parsed) => {
+                            strip_spoofed_otlp_json_value(&mut parsed);
+                            crate::ingest::otlp::parse_otlp_json(&parsed.to_canonical_string())
+                        }
+                        Err(e) => return Err(HttpResponse::error_json(400, &e.to_string())),
+                    }
+                } else {
+                    crate::ingest::otlp::parse_otlp_json(s)
+                }
+            }
+            Err(e) => return Err(HttpResponse::error_json(400, &format!("invalid utf8: {e}"))),
+        }
+    };
+    let mut spans = parsed_spans.map_err(otlp_ingest_err_to_http_resp)?;
+    if let Err(msg) = check_span_write_rls_scope(db, principal, &mut spans) {
+        return Err(HttpResponse::error_json(403, &msg));
+    }
+    if !principal.can_write {
+        return Err(HttpResponse::error_json(
+            403,
+            "forbidden: role lacks write privileges",
+        ));
+    }
+    let req_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let scope = resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref())
+        .map_err(otlp_ingest_err_to_http_resp)?;
+    let eff_tenant = db.resolve_existing_branch_tenant(branch_name, &scope);
+    let role_opt = if principal.is_superuser {
+        None
+    } else {
+        principal.resolved_role.as_deref()
+    };
+    db.validate_span_write_scope(&mut spans, role_opt)
+        .map_err(otlp_ingest_err_to_http_resp)?;
+    if !spans.is_empty() {
+        crate::storage::branching::validate_branch_name(branch_name)
+            .map_err(otlp_ingest_err_to_http_resp)?;
+        crate::storage::branching::validate_tenant_id(&eff_tenant)
+            .map_err(otlp_ingest_err_to_http_resp)?;
+    }
+    Ok(true)
+}
+
+fn precheck_iceberg_rest_dynamic(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    segs: &[&str],
+    is_prefixed: bool,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<bool, HttpResponse> {
+    let v2_semantics = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+    );
+    if is_prefixed && !v2_semantics {
+        return Ok(true);
+    }
+    let ns = url_decode_path_segment(segs[1]);
+    if !crate::storage::iceberg_catalog::IcebergRestCatalog::namespace_allowed(
+        &ns,
+        principal.is_admin,
+        &principal.tenant_scopes,
+    ) {
+        return Err(HttpResponse::error_json(
+            403,
+            &format!("forbidden: namespace '{ns}' outside tenant scope"),
+        ));
+    }
+    let ident_err = |e: crate::error::DbError| {
+        let (st, val) = crate::storage::iceberg_catalog::iceberg_error(
+            400,
+            "BadRequestException",
+            e.to_string(),
+        );
+        HttpResponse::json(st, val.to_canonical_string())
+    };
+    match (req.method.as_str(), segs.len()) {
+        ("DELETE", 2) => {
+            if !principal_can_write_globally(db, principal) {
+                return Err(HttpResponse::error_json(
+                    403,
+                    "forbidden: role lacks write privileges",
+                ));
+            }
+            crate::storage::iceberg_catalog::validate_iceberg_ident(&ns).map_err(ident_err)?;
+        }
+        ("POST", 3) if segs[2] == "tables" => {
+            if !principal_can_write_globally(db, principal) {
+                return Err(HttpResponse::error_json(
+                    403,
+                    "forbidden: role lacks write privileges",
+                ));
+            }
+            let Ok(body_str) = std::str::from_utf8(&req.body) else {
+                return Err(HttpResponse::error_json(400, "invalid UTF-8 JSON body"));
+            };
+            let parsed = json::parse(body_str)
+                .map_err(|e| HttpResponse::error_json(400, &format!("invalid JSON: {e}")))?;
+            let Some(tname) = parsed.get("name").and_then(|v| v.as_str()) else {
+                return Err(HttpResponse::error_json(400, "missing required field 'name'"));
+            };
+            let location = if principal.is_admin {
+                parsed.get("location").and_then(|v| v.as_str())
+            } else {
+                None
+            };
+            let validation = if !v2_semantics {
+                let fields = build_v1_iceberg_create_table_fields(&parsed);
+                let mut schema_obj = BTreeMap::new();
+                schema_obj.insert("type".into(), JsonValue::String("struct".into()));
+                schema_obj.insert("schema-id".into(), JsonValue::Int(0));
+                schema_obj.insert(
+                    "fields".into(),
+                    JsonValue::Array(
+                        fields
+                            .iter()
+                            .map(crate::storage::iceberg_catalog::IcebergFieldDef::to_json)
+                            .collect(),
+                    ),
+                );
+                let schema_val = JsonValue::Object(schema_obj);
+                crate::storage::iceberg_catalog::validate_create_table_spec(
+                    &ns,
+                    tname,
+                    Some(&schema_val),
+                    None,
+                    None,
+                    location,
+                )
+            } else {
+                let schema_opt = parsed.get("schema").filter(|s| {
+                    s.get("fields")
+                        .and_then(|f| f.as_array())
+                        .is_some_and(|arr| !arr.is_empty())
+                });
+                let partition_spec_opt = parsed
+                    .get("partition-spec")
+                    .filter(|v| !matches!(v, JsonValue::Null));
+                let write_order_opt = parsed
+                    .get("write-order")
+                    .filter(|v| !matches!(v, JsonValue::Null));
+                crate::storage::iceberg_catalog::validate_create_table_spec(
+                    &ns,
+                    tname,
+                    schema_opt,
+                    partition_spec_opt,
+                    write_order_opt,
+                    location,
+                )
+            };
+            if let Err((st, val)) = validation {
+                return Err(HttpResponse::json(st, val.to_canonical_string()));
+            }
+        }
+        ("POST", 4) if segs[2] == "tables" => {
+            if !principal_can_write_globally(db, principal) {
+                return Err(HttpResponse::error_json(
+                    403,
+                    "forbidden: role lacks write privileges",
+                ));
+            }
+            let table = url_decode_path_segment(segs[3]);
+            let Ok(body_str) = std::str::from_utf8(&req.body) else {
+                return Err(HttpResponse::error_json(400, "invalid UTF-8 JSON body"));
+            };
+            let parsed = json::parse(body_str)
+                .map_err(|e| HttpResponse::error_json(400, &format!("invalid JSON: {e}")))?;
+            if !v2_semantics {
+                if !principal.is_admin {
+                    crate::storage::iceberg_catalog::validate_iceberg_ident(&ns)
+                        .map_err(ident_err)?;
+                    crate::storage::iceberg_catalog::validate_iceberg_ident(&table)
+                        .map_err(ident_err)?;
+                    return Ok(true);
+                }
+                let mut commit_opt: Option<crate::storage::iceberg_catalog::IcebergSnapshotCommit> =
+                    None;
+                if let Some(JsonValue::Array(updates)) = parsed.get("updates") {
+                    for u in updates {
+                        if u.get("action").and_then(|v| v.as_str()) == Some("add-snapshot")
+                            && let Some(snap) = u.get("snapshot")
+                        {
+                            let sid = snap.get("snapshot-id").and_then(|v| v.as_i64()).unwrap_or(1);
+                            let mlist = snap
+                                .get("manifest-list")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if mlist.contains('\0')
+                                || mlist.bytes().any(|b| b < 0x20 || b == 0x7f)
+                            {
+                                return Err(HttpResponse::error_json(
+                                    400,
+                                    "invalid manifest-list URI: NUL and control characters are forbidden",
+                                ));
+                            }
+                            commit_opt = Some(
+                                crate::storage::iceberg_catalog::IcebergSnapshotCommit::append(
+                                    sid, mlist,
+                                ),
+                            );
+                        }
+                    }
+                }
+                let Some(commit) = commit_opt else {
+                    return Err(HttpResponse::error_json(
+                        400,
+                        "missing 'add-snapshot' action in CommitTableRequest updates",
+                    ));
+                };
+                if let Err((st, val)) =
+                    crate::storage::iceberg_catalog::validate_commit_table_snapshot_args(
+                        &ns, &table, &commit,
+                    )
+                {
+                    return Err(HttpResponse::json(st, val.to_canonical_string()));
+                }
+            } else {
+                match parsed.get("requirements") {
+                    Some(JsonValue::Array(_)) | Some(JsonValue::Null) | None => {}
+                    Some(_) => {
+                        return Err(HttpResponse::error_json(
+                            400,
+                            "'requirements' must be a JSON array",
+                        ));
+                    }
+                }
+                let updates: &[JsonValue] = match parsed.get("updates") {
+                    Some(JsonValue::Array(u)) => u.as_slice(),
+                    Some(JsonValue::Null) | None => &[],
+                    Some(_) => {
+                        return Err(HttpResponse::error_json(
+                            400,
+                            "'updates' must be a JSON array",
+                        ));
+                    }
+                };
+                let has_add_snapshot = updates
+                    .iter()
+                    .any(|u| u.get("action").and_then(|v| v.as_str()) == Some("add-snapshot"));
+                if !principal.is_admin && has_add_snapshot {
+                    crate::storage::iceberg_catalog::validate_iceberg_ident(&ns)
+                        .map_err(ident_err)?;
+                    crate::storage::iceberg_catalog::validate_iceberg_ident(&table)
+                        .map_err(ident_err)?;
+                    return Ok(true);
+                }
+                for u in updates {
+                    let action = u.get("action").and_then(|v| v.as_str());
+                    if !principal.is_admin && action == Some("set-location") {
+                        return Err(HttpResponse::error_json(
+                            403,
+                            "forbidden: non-admin callers cannot modify Iceberg table location",
+                        ));
+                    }
+                    if action == Some("add-snapshot")
+                        && let Some(snap) = u.get("snapshot")
+                    {
+                        let mlist = snap
+                            .get("manifest-list")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if mlist.contains('\0') || mlist.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                            return Err(HttpResponse::error_json(
+                                400,
+                                "invalid manifest-list URI: NUL and control characters are forbidden",
+                            ));
+                        }
+                    }
+                }
+                crate::storage::iceberg_catalog::validate_iceberg_ident(&ns).map_err(ident_err)?;
+                crate::storage::iceberg_catalog::validate_iceberg_ident(&table)
+                    .map_err(ident_err)?;
+            }
+        }
+        ("DELETE", 4) if segs[2] == "tables" => {
+            if !principal_can_write_globally(db, principal) {
+                return Err(HttpResponse::error_json(
+                    403,
+                    "forbidden: role lacks write privileges",
+                ));
+            }
+            let table = url_decode_path_segment(segs[3]);
+            crate::storage::iceberg_catalog::validate_iceberg_ident(&ns).map_err(ident_err)?;
+            crate::storage::iceberg_catalog::validate_iceberg_ident(&table).map_err(ident_err)?;
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+fn precheck_iceberg_v2_refs_route(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    segs: &[&str],
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<bool, HttpResponse> {
+    if !principal_can_write_globally(db, principal) {
+        return Err(HttpResponse::error_json(
+            403,
+            "forbidden: role lacks write privileges",
+        ));
+    }
+    let ns = url_decode_path_segment(segs[5]);
+    let tbl = url_decode_path_segment(segs[7]);
+    if !crate::storage::iceberg_catalog::IcebergRestCatalog::namespace_allowed(
+        &ns,
+        principal.is_admin,
+        &principal.tenant_scopes,
+    ) {
+        return Err(HttpResponse::error_json(
+            403,
+            &format!("forbidden: namespace '{ns}' outside tenant scope"),
+        ));
+    }
+    match req.method.as_str() {
+        "POST" if segs.len() == 9 => {
+            let parsed = parse_iceberg_v2_set_ref_req(req)?;
+            if let Err((st, body)) = crate::storage::iceberg_catalog::validate_set_snapshot_ref_args(
+                &ns,
+                &tbl,
+                &parsed.ref_name,
+                &parsed.ref_type,
+                parsed.snapshot_id,
+                parsed.min_snapshots_to_keep,
+                parsed.max_ref_age_ms,
+            ) {
+                let err = crate::engine::iceberg_status_to_result(st, body).unwrap_err();
+                return Err(db_err_to_http_resp(err));
+            }
+        }
+        "DELETE" => {
+            let ref_name = parse_iceberg_v2_remove_ref_name(req, segs)?;
+            if let Err((st, body)) =
+                crate::storage::iceberg_catalog::validate_remove_snapshot_ref_args(
+                    &ns, &tbl, &ref_name,
+                )
+            {
+                let err = crate::engine::iceberg_status_to_result(st, body).unwrap_err();
+                return Err(db_err_to_http_resp(err));
+            }
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+fn precheck_robotics_video_ingest(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<(), HttpResponse> {
+    if !principal_can_write_globally(db, principal) {
+        return Err(HttpResponse::error_json(
+            403,
+            "forbidden: role lacks write privileges",
+        ));
+    }
+    if req.body.len() > MAX_HTTP_VIDEO_BODY_BYTES {
+        return Err(HttpResponse::error_json(
+            413,
+            "video ingest request body exceeds 32 MiB safety limit",
+        ));
+    }
+    let parsed = parse_robotics_video_ingest_body(db, req, principal)?;
+    let tenant = crate::engine::validate_store_label("tenant_id", &parsed.eff_tenant)
+        .map_err(db_err_to_http_resp)?;
+    if db.geo_residency_enforcement_active() {
+        db.enforce_geo_residency_for_tenants(std::slice::from_ref(&tenant))
+            .map_err(db_err_to_http_resp)?;
+    }
+    let _ = crate::engine::validate_store_label("track_id", &parsed.track_id)
+        .map_err(db_err_to_http_resp)?;
+    let _ = crate::engine::validate_store_label("camera_name", &parsed.camera_name)
+        .map_err(db_err_to_http_resp)?;
+    if let Some(ref r) = parsed.rig_id
+        && !r.trim().is_empty()
+    {
+        let _ = crate::engine::validate_store_label("rig_id", r).map_err(db_err_to_http_resp)?;
+    }
+    Ok(())
+}
+
+/// Leader-side pre-check for `POST /api/v1/edge/sync` with `mode == "push"`, invoked after
+/// `check_replicated_edge_sync_owner_for_level` so chunk-owner checks retain precedence while
+/// invalid chunk hashes and blob-recipe `chunk_hashes` are refused before entering the Raft log.
+pub(crate) fn precheck_edge_sync_push_chunks(
+    db: &TrajectDb,
+    body: &[u8],
+    principal: &AuthenticatedPrincipal,
+    resolve_blobs: bool,
+) -> std::result::Result<(), HttpResponse> {
+    let Some(val) = std::str::from_utf8(body).ok().and_then(|s| json::parse(s).ok()) else {
+        return Ok(());
+    };
+    if val.get("mode").and_then(|v| v.as_str()) != Some("push") {
+        return Ok(());
+    }
+    if let Some(arr) = val.get("chunks").and_then(|v| v.as_array()) {
+        if arr.len() > MAX_EDGE_SYNC_CHUNKS {
+            return Err(HttpResponse::error_json(
+                413,
+                &format!("push exceeds maximum {MAX_EDGE_SYNC_CHUNKS} chunks per request"),
+            ));
+        }
+        if !arr.is_empty() && !principal_can_upload(db, principal, "blobs") {
+            return Err(HttpResponse::error_json(
+                403,
+                "forbidden: role lacks write access to blobs",
+            ));
+        }
+        if let Err((code, msg)) = decode_edge_sync_chunks(arr) {
+            return Err(HttpResponse::error_json(code, &msg));
+        }
+    }
+    if resolve_blobs {
+        if let Err((code, msg)) = edge_sync_reject_client_derived_chunks(&val) {
+            return Err(HttpResponse::error_json(code, &msg));
+        }
+        if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
+            if arr.len() > MAX_EDGE_SYNC_SPANS {
+                return Err(HttpResponse::error_json(
+                    413,
+                    &format!("push exceeds maximum {MAX_EDGE_SYNC_SPANS} spans per request"),
+                ));
+            }
+            if !arr.is_empty()
+                && let Err(e) = db.check_span_write_rbac(principal.resolved_role.as_deref())
+            {
+                return Err(HttpResponse::error_json(e.http_status(), &e.to_string()));
+            }
+        }
+        if let Some(arr) = val.get("memories").and_then(|v| v.as_array()) {
+            if arr.len() > MAX_EDGE_SYNC_MEMORIES {
+                return Err(HttpResponse::error_json(
+                    413,
+                    &format!("push exceeds maximum {MAX_EDGE_SYNC_MEMORIES} memories per request"),
+                ));
+            }
+            if !arr.is_empty() {
+                match principal_can_access_memories_table(db, principal) {
+                    Ok(true) if principal_can_write_table(db, principal, "memories") => {}
+                    Ok(_) => {
+                        let role_label = principal.resolved_role.as_deref().unwrap_or("unknown");
+                        return Err(HttpResponse::error_json(
+                            403,
+                            &format!(
+                                "forbidden: role '{role_label}' is not granted write access to table 'memories'"
+                            ),
+                        ));
+                    }
+                    Err((code, msg)) => return Err(HttpResponse::error_json(code, &msg)),
+                }
+            }
+        }
+        if let Some(arr) = val.get("blobs").and_then(|v| v.as_array()) {
+            if arr.len() > MAX_EDGE_SYNC_PAGE_ITEMS {
+                return Err(HttpResponse::error_json(
+                    413,
+                    "push exceeds maximum blob recipes per request",
+                ));
+            }
+            for item in arr {
+                let h = match edge_sync_hash_field(item, "hash") {
+                    Ok(Some(h)) => h,
+                    Ok(None) => {
+                        return Err(HttpResponse::error_json(
+                            400,
+                            "blob recipe missing required 'hash' string",
+                        ));
+                    }
+                    Err((code, msg)) => return Err(HttpResponse::error_json(code, &msg)),
+                };
+                let _ = h;
+                let Some(ch_arr) = item.get("chunk_hashes").and_then(|v| v.as_array()) else {
+                    return Err(HttpResponse::error_json(
+                        400,
+                        "blob recipe missing required 'chunk_hashes' array",
+                    ));
+                };
+                if ch_arr.is_empty() {
+                    return Err(HttpResponse::error_json(
+                        400,
+                        "blob recipe 'chunk_hashes' must not be empty",
+                    ));
+                }
+                for ch in ch_arr {
+                    if ch.as_str().and_then(|s| Hash256::from_hex(s).ok()).is_none() {
+                        return Err(HttpResponse::error_json(
+                            400,
+                            "blob recipe 'chunk_hashes' must be 64-hex strings",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Leader-side pre-check for `POST /api/v1/robotics/video/ingest` and
 /// `POST /api/v1/robotics/spatial/ingest` before proposing to Raft.
 pub(crate) fn precheck_robotics_json_tenant_and_geo(
@@ -6911,6 +7833,124 @@ fn apply_score_builtin_extensions(db: &TrajectDb, rows: &mut [JsonValue]) {
     }
 }
 
+fn parse_ingest_spans_from_val(
+    db: &TrajectDb,
+    val: &mut JsonValue,
+    principal: &AuthenticatedPrincipal,
+    preserve_internal_rls_scope: bool,
+) -> std::result::Result<Vec<Span>, HttpResponse> {
+    const MAX_INGEST_BATCH_SPANS: usize = 10_000;
+    let raw_rls_policies = if preserve_internal_rls_scope {
+        Vec::new()
+    } else {
+        resolve_span_raw_json_rls_policies(db, principal)
+            .map_err(|msg| HttpResponse::error_json(403, &msg))?
+    };
+    let raw_rls_role = principal.resolved_role.as_deref().unwrap_or("");
+    let span_exts = db.builtin_table_extensions("spans");
+    let mut spans = Vec::new();
+    if let JsonValue::Array(arr) = val {
+        if arr.len() > MAX_INGEST_BATCH_SPANS {
+            return Err(HttpResponse::error_json(
+                413,
+                &format!("batch exceeds maximum {MAX_INGEST_BATCH_SPANS} spans per request"),
+            ));
+        }
+        spans.reserve(arr.len());
+        for item in arr.iter_mut() {
+            if !preserve_internal_rls_scope
+                && !raw_rls_policies.is_empty()
+                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
+                    item,
+                    &raw_rls_policies,
+                    raw_rls_role,
+                )
+            {
+                return Err(HttpResponse::error_json(403, &e.to_string()));
+            }
+            let parsed = if preserve_internal_rls_scope {
+                Span::from_internal_json(item)
+            } else {
+                strip_spoofed_internal_raw_id_attrs(item);
+                Span::from_json(item)
+            };
+            match parsed {
+                Ok(mut s) => {
+                    apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
+                    spans.push(s);
+                }
+                Err(e) => return Err(HttpResponse::error_json(400, &e.to_string())),
+            }
+        }
+    } else if let JsonValue::Object(obj) = val
+        && let Some(JsonValue::Array(arr)) = obj.get_mut("spans")
+    {
+        if arr.len() > MAX_INGEST_BATCH_SPANS {
+            return Err(HttpResponse::error_json(
+                413,
+                &format!("batch exceeds maximum {MAX_INGEST_BATCH_SPANS} spans per request"),
+            ));
+        }
+        spans.reserve(arr.len());
+        for item in arr.iter_mut() {
+            if !preserve_internal_rls_scope
+                && !raw_rls_policies.is_empty()
+                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
+                    item,
+                    &raw_rls_policies,
+                    raw_rls_role,
+                )
+            {
+                return Err(HttpResponse::error_json(403, &e.to_string()));
+            }
+            let parsed = if preserve_internal_rls_scope {
+                Span::from_internal_json(item)
+            } else {
+                strip_spoofed_internal_raw_id_attrs(item);
+                Span::from_json(item)
+            };
+            match parsed {
+                Ok(mut s) => {
+                    apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
+                    spans.push(s);
+                }
+                Err(e) => return Err(HttpResponse::error_json(400, &e.to_string())),
+            }
+        }
+    } else {
+        if !preserve_internal_rls_scope
+            && !raw_rls_policies.is_empty()
+            && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
+                val,
+                &raw_rls_policies,
+                raw_rls_role,
+            )
+        {
+            return Err(HttpResponse::error_json(403, &e.to_string()));
+        }
+        let parsed = if preserve_internal_rls_scope {
+            Span::from_internal_json(val)
+        } else {
+            strip_spoofed_internal_raw_id_attrs(val);
+            Span::from_json(val)
+        };
+        match parsed {
+            Ok(mut s) => {
+                apply_span_builtin_extensions_with_exts(&span_exts, val, &mut s);
+                spans.push(s);
+            }
+            Err(e) => return Err(HttpResponse::error_json(400, &e.to_string())),
+        }
+    }
+
+    if !preserve_internal_rls_scope
+        && let Err(msg) = check_span_write_rls_scope(db, principal, &mut spans)
+    {
+        return Err(HttpResponse::error_json(403, &msg));
+    }
+    Ok(spans)
+}
+
 fn handle_ingest_spans_impl(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -6941,118 +7981,15 @@ fn handle_ingest_spans_impl(
         Ok(v) => v,
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
-    const MAX_INGEST_BATCH_SPANS: usize = 10_000;
-    let raw_rls_policies = if preserve_internal_rls_scope {
-        Vec::new()
-    } else {
-        match resolve_span_raw_json_rls_policies(db, principal) {
-            Ok(p) => p,
-            Err(msg) => return HttpResponse::error_json(403, &msg),
-        }
+    let spans = match parse_ingest_spans_from_val(
+        db,
+        &mut val,
+        principal,
+        preserve_internal_rls_scope,
+    ) {
+        Ok(s) => s,
+        Err(resp) => return resp,
     };
-    let raw_rls_role = principal.resolved_role.as_deref().unwrap_or("");
-    // Look the span extensions up once per request rather than once per span.
-    let span_exts = db.builtin_table_extensions("spans");
-    let mut spans = Vec::new();
-    if let JsonValue::Array(ref mut arr) = val {
-        if arr.len() > MAX_INGEST_BATCH_SPANS {
-            return HttpResponse::error_json(
-                413,
-                &format!("batch exceeds maximum {MAX_INGEST_BATCH_SPANS} spans per request"),
-            );
-        }
-        spans.reserve(arr.len());
-        for item in arr.iter_mut() {
-            if !preserve_internal_rls_scope
-                && !raw_rls_policies.is_empty()
-                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
-                    item,
-                    &raw_rls_policies,
-                    raw_rls_role,
-                )
-            {
-                return HttpResponse::error_json(403, &e.to_string());
-            }
-            let parsed = if preserve_internal_rls_scope {
-                Span::from_internal_json(item)
-            } else {
-                strip_spoofed_internal_raw_id_attrs(item);
-                Span::from_json(item)
-            };
-            match parsed {
-                Ok(mut s) => {
-                    apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
-                    spans.push(s);
-                }
-                Err(e) => return HttpResponse::error_json(400, &e.to_string()),
-            }
-        }
-    } else if let JsonValue::Object(ref mut obj) = val
-        && let Some(JsonValue::Array(arr)) = obj.get_mut("spans")
-    {
-        if arr.len() > MAX_INGEST_BATCH_SPANS {
-            return HttpResponse::error_json(
-                413,
-                &format!("batch exceeds maximum {MAX_INGEST_BATCH_SPANS} spans per request"),
-            );
-        }
-        spans.reserve(arr.len());
-        for item in arr.iter_mut() {
-            if !preserve_internal_rls_scope
-                && !raw_rls_policies.is_empty()
-                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
-                    item,
-                    &raw_rls_policies,
-                    raw_rls_role,
-                )
-            {
-                return HttpResponse::error_json(403, &e.to_string());
-            }
-            let parsed = if preserve_internal_rls_scope {
-                Span::from_internal_json(item)
-            } else {
-                strip_spoofed_internal_raw_id_attrs(item);
-                Span::from_json(item)
-            };
-            match parsed {
-                Ok(mut s) => {
-                    apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
-                    spans.push(s);
-                }
-                Err(e) => return HttpResponse::error_json(400, &e.to_string()),
-            }
-        }
-    } else {
-        if !preserve_internal_rls_scope
-            && !raw_rls_policies.is_empty()
-            && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
-                &val,
-                &raw_rls_policies,
-                raw_rls_role,
-            )
-        {
-            return HttpResponse::error_json(403, &e.to_string());
-        }
-        let parsed = if preserve_internal_rls_scope {
-            Span::from_internal_json(&val)
-        } else {
-            strip_spoofed_internal_raw_id_attrs(&mut val);
-            Span::from_json(&val)
-        };
-        match parsed {
-            Ok(mut s) => {
-                apply_span_builtin_extensions_with_exts(&span_exts, &val, &mut s);
-                spans.push(s);
-            }
-            Err(e) => return HttpResponse::error_json(400, &e.to_string()),
-        }
-    }
-
-    if !preserve_internal_rls_scope
-        && let Err(msg) = check_span_write_rls_scope(db, principal, &mut spans)
-    {
-        return HttpResponse::error_json(403, &msg);
-    }
 
     let mut display_id_map: std::collections::HashMap<(TraceId, SpanId), (String, String)> =
         std::collections::HashMap::with_capacity(spans.len());
@@ -21043,6 +21980,43 @@ fn handle_iceberg_create_namespace(
     HttpResponse::json(status, val.to_canonical_string())
 }
 
+fn build_v1_iceberg_create_table_fields(
+    parsed: &JsonValue,
+) -> Vec<crate::storage::iceberg_catalog::IcebergFieldDef> {
+    let mut fields = Vec::new();
+    if let Some(JsonValue::Array(farr)) = parsed.get("schema").and_then(|s| s.get("fields")) {
+        for (idx, f) in farr.iter().enumerate() {
+            let id = f
+                .get("id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or((idx + 1) as i64) as i32;
+            let fname = f
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("col")
+                .to_string();
+            let ftype = f
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("string")
+                .to_string();
+            let required = f
+                .get("required")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            fields.push(crate::storage::iceberg_catalog::IcebergFieldDef::new(
+                id, fname, ftype, required,
+            ));
+        }
+    }
+    if fields.is_empty() {
+        fields.push(crate::storage::iceberg_catalog::IcebergFieldDef::new(
+            1, "id", "string", false,
+        ));
+    }
+    fields
+}
+
 fn handle_iceberg_rest_dynamic(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -21136,39 +22110,7 @@ fn handle_iceberg_rest_dynamic(
                 None
             };
             let (status, val) = if !v2_semantics {
-                let mut fields = Vec::new();
-                if let Some(JsonValue::Array(farr)) =
-                    parsed.get("schema").and_then(|s| s.get("fields"))
-                {
-                    for (idx, f) in farr.iter().enumerate() {
-                        let id = f
-                            .get("id")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or((idx + 1) as i64) as i32;
-                        let fname = f
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("col")
-                            .to_string();
-                        let ftype = f
-                            .get("type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("string")
-                            .to_string();
-                        let required = f
-                            .get("required")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        fields.push(crate::storage::iceberg_catalog::IcebergFieldDef::new(
-                            id, fname, ftype, required,
-                        ));
-                    }
-                }
-                if fields.is_empty() {
-                    fields.push(crate::storage::iceberg_catalog::IcebergFieldDef::new(
-                        1, "id", "string", false,
-                    ));
-                }
+                let fields = build_v1_iceberg_create_table_fields(&parsed);
                 cat.create_table(&ns, tname, fields, props, location)
             } else {
                 let coord_table_uuid =
@@ -24267,33 +25209,43 @@ fn handle_edge_sync(
     }
 }
 
+fn parse_edge_sync_manifest_chunk_hashes(
+    val: &JsonValue,
+) -> EdgeSyncResult<Vec<(Hash256, String)>> {
+    let mut parsed_hashes: Vec<(Hash256, String)> = Vec::new();
+    if let Some(arr) = val.get("chunk_hashes").and_then(|v| v.as_array()) {
+        if arr.len() > MAX_EDGE_SYNC_MANIFEST_HASHES {
+            return Err((
+                413,
+                format!("manifest exceeds maximum {MAX_EDGE_SYNC_MANIFEST_HASHES} chunk_hashes"),
+            ));
+        }
+        parsed_hashes.reserve(arr.len());
+        for item in arr {
+            let Some(hex_str) = item.as_str() else {
+                return Err((400, "all 'chunk_hashes' entries must be hex strings".into()));
+            };
+            let Ok(h) = Hash256::from_hex(hex_str) else {
+                return Err((
+                    400,
+                    format!("invalid 64-hex BLAKE3 chunk hash '{hex_str}'"),
+                ));
+            };
+            parsed_hashes.push((h, h.to_hex()));
+        }
+    }
+    Ok(parsed_hashes)
+}
+
 fn handle_edge_sync_manifest(
     db: &TrajectDb,
     val: &JsonValue,
     principal: &AuthenticatedPrincipal,
 ) -> HttpResponse {
-    let mut parsed_hashes: Vec<(Hash256, String)> = Vec::new();
-    if let Some(arr) = val.get("chunk_hashes").and_then(|v| v.as_array()) {
-        if arr.len() > MAX_EDGE_SYNC_MANIFEST_HASHES {
-            return HttpResponse::error_json(
-                413,
-                &format!("manifest exceeds maximum {MAX_EDGE_SYNC_MANIFEST_HASHES} chunk_hashes"),
-            );
-        }
-        parsed_hashes.reserve(arr.len());
-        for item in arr {
-            let Some(hex_str) = item.as_str() else {
-                return HttpResponse::error_json(400, "all 'chunk_hashes' entries must be hex strings");
-            };
-            let Ok(h) = Hash256::from_hex(hex_str) else {
-                return HttpResponse::error_json(
-                    400,
-                    &format!("invalid 64-hex BLAKE3 chunk hash '{hex_str}'"),
-                );
-            };
-            parsed_hashes.push((h, h.to_hex()));
-        }
-    }
+    let parsed_hashes = match parse_edge_sync_manifest_chunk_hashes(val) {
+        Ok(h) => h,
+        Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+    };
 
     let merkle_handle = {
         let Ok(guard) = db.inner.read() else {
@@ -28980,6 +29932,99 @@ fn handle_security_attestation_key(db: &TrajectDb) -> HttpResponse {
     }
 }
 
+struct ParsedRoboticsVideoIngest {
+    eff_tenant: String,
+    track_id: String,
+    camera_name: String,
+    rig_id: Option<String>,
+    codec: crate::codec::video_gop::VideoCodec,
+    raw_bytes: Vec<u8>,
+    frame_timestamps_ns: Vec<u64>,
+}
+
+fn parse_robotics_video_ingest_body(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<ParsedRoboticsVideoIngest, HttpResponse> {
+    let val = parse_http_json_object_or_empty(req)?;
+    let req_tenant = json_opt_tenant(&val).map_err(db_err_to_http_resp)?;
+    let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())
+        .map_err(db_err_to_http_resp)?;
+    let track_id = json_req_str(&val, &["track_id"], "track_id")
+        .map_err(db_err_to_http_resp)?
+        .to_string();
+    let camera_name = json_req_str(&val, &["camera_name"], "camera_name")
+        .map_err(db_err_to_http_resp)?
+        .to_string();
+    let rig_id = match val.get("rig_id") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(JsonValue::String(_)) => None,
+        Some(_) => return Err(HttpResponse::error_json(400, "'rig_id' must be a string")),
+    };
+    let codec_str = match val.get("codec") {
+        None | Some(JsonValue::Null) => "h264",
+        Some(JsonValue::String(s)) if !s.trim().is_empty() => s.trim(),
+        Some(_) => {
+            return Err(HttpResponse::error_json(
+                400,
+                "'codec' must be one of 'h264', 'h265', or 'av1'",
+            ));
+        }
+    };
+    let codec = crate::codec::video_gop::VideoCodec::from_str_name(codec_str)
+        .map_err(db_err_to_http_resp)?;
+    let raw_b64 = json_req_str(&val, &["raw_b64", "video_b64", "data_b64"], "raw_b64")
+        .map_err(db_err_to_http_resp)?;
+    let raw_bytes = base64::base64_decode(raw_b64.trim())
+        .map_err(|e| HttpResponse::error_json(400, &format!("invalid raw_b64: {e}")))?;
+    if raw_bytes.is_empty() {
+        return Err(HttpResponse::error_json(
+            400,
+            "decoded video stream must not be empty",
+        ));
+    }
+    if raw_bytes.len() > MAX_HTTP_VIDEO_BODY_BYTES {
+        return Err(HttpResponse::error_json(
+            413,
+            "decoded video stream exceeds 32 MiB safety limit",
+        ));
+    }
+    let mut frame_timestamps_ns = Vec::new();
+    if let Some(ts_val) = val.get("frame_timestamps_ns")
+        && !matches!(ts_val, JsonValue::Null)
+    {
+        let Some(arr) = ts_val.as_array() else {
+            return Err(HttpResponse::error_json(
+                400,
+                "'frame_timestamps_ns' must be an array of non-negative integers",
+            ));
+        };
+        if arr.len() > MAX_HTTP_VIDEO_TIMESTAMPS {
+            return Err(HttpResponse::error_json(
+                413,
+                "'frame_timestamps_ns' exceeds 1000000 element safety limit",
+            ));
+        }
+        frame_timestamps_ns.reserve(arr.len());
+        for item in arr {
+            let ts = json_parse_u64_strict(item, "frame_timestamps_ns")
+                .map_err(db_err_to_http_resp)?;
+            frame_timestamps_ns.push(ts);
+        }
+    }
+    Ok(ParsedRoboticsVideoIngest {
+        eff_tenant,
+        track_id,
+        camera_name,
+        rig_id,
+        codec,
+        raw_bytes,
+        frame_timestamps_ns,
+    })
+}
+
 fn handle_robotics_video_ingest(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -28999,90 +30044,19 @@ fn handle_robotics_video_ingest(
     else {
         return query_governor_busy_json();
     };
-    let val = match parse_http_json_object_or_empty(req) {
-        Ok(v) => v,
+    let parsed = match parse_robotics_video_ingest_body(db, req, principal) {
+        Ok(p) => p,
         Err(resp) => return resp,
     };
-    let req_tenant = match json_opt_tenant(&val) {
-        Ok(t) => t,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    let eff_tenant = match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
-        Ok(t) => t,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    let track_id = match json_req_str(&val, &["track_id"], "track_id") {
-        Ok(s) => s,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    let camera_name = match json_req_str(&val, &["camera_name"], "camera_name") {
-        Ok(s) => s,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    let rig_id = match val.get("rig_id") {
-        None | Some(JsonValue::Null) => None,
-        Some(JsonValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        Some(JsonValue::String(_)) => None,
-        Some(_) => return HttpResponse::error_json(400, "'rig_id' must be a string"),
-    };
-    let codec_str = match val.get("codec") {
-        None | Some(JsonValue::Null) => "h264",
-        Some(JsonValue::String(s)) if !s.trim().is_empty() => s.trim(),
-        Some(_) => {
-            return HttpResponse::error_json(400, "'codec' must be one of 'h264', 'h265', or 'av1'");
-        }
-    };
-    let codec = match crate::codec::video_gop::VideoCodec::from_str_name(codec_str) {
-        Ok(c) => c,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    let raw_b64 = match json_req_str(&val, &["raw_b64", "video_b64", "data_b64"], "raw_b64") {
-        Ok(s) => s,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    let raw_bytes = match base64::base64_decode(raw_b64.trim()) {
-        Ok(b) => b,
-        Err(e) => return HttpResponse::error_json(400, &format!("invalid raw_b64: {e}")),
-    };
-    if raw_bytes.is_empty() {
-        return HttpResponse::error_json(400, "decoded video stream must not be empty");
-    }
-    if raw_bytes.len() > MAX_HTTP_VIDEO_BODY_BYTES {
-        return HttpResponse::error_json(413, "decoded video stream exceeds 32 MiB safety limit");
-    }
-    let mut frame_timestamps_ns = Vec::new();
-    if let Some(ts_val) = val.get("frame_timestamps_ns")
-        && !matches!(ts_val, JsonValue::Null)
-    {
-        let Some(arr) = ts_val.as_array() else {
-            return HttpResponse::error_json(
-                400,
-                "'frame_timestamps_ns' must be an array of non-negative integers",
-            );
-        };
-        if arr.len() > MAX_HTTP_VIDEO_TIMESTAMPS {
-            return HttpResponse::error_json(
-                413,
-                "'frame_timestamps_ns' exceeds 1000000 element safety limit",
-            );
-        }
-        frame_timestamps_ns.reserve(arr.len());
-        for item in arr {
-            match json_parse_u64_strict(item, "frame_timestamps_ns") {
-                Ok(ts) => frame_timestamps_ns.push(ts),
-                Err(e) => return db_err_to_http_resp(e),
-            }
-        }
-    }
 
     match db.ingest_video_track(
-        &eff_tenant,
-        track_id,
-        camera_name,
-        rig_id.as_deref(),
-        codec,
-        &raw_bytes,
-        &frame_timestamps_ns,
+        &parsed.eff_tenant,
+        &parsed.track_id,
+        &parsed.camera_name,
+        parsed.rig_id.as_deref(),
+        parsed.codec,
+        &parsed.raw_bytes,
+        &parsed.frame_timestamps_ns,
     ) {
         Ok(out) => HttpResponse::json(201, out.to_canonical_string()),
         Err(e) => db_err_to_http_resp(e),
@@ -30097,6 +31071,125 @@ fn handle_training_stream_stats(
     }
 }
 
+struct ParsedIcebergV2SetRef {
+    ref_name: String,
+    ref_type: String,
+    snapshot_id: i64,
+    min_snapshots_to_keep: Option<i32>,
+    max_ref_age_ms: Option<i64>,
+}
+
+fn parse_iceberg_v2_set_ref_req(
+    req: &HttpRequest,
+) -> std::result::Result<ParsedIcebergV2SetRef, HttpResponse> {
+    if req.body.len() > MAX_HTTP_V110_CONTROL_BODY_BYTES {
+        return Err(HttpResponse::error_json(
+            413,
+            "Iceberg ref request body exceeds 1 MiB safety limit",
+        ));
+    }
+    let val = parse_http_json_object_or_empty(req)?;
+    let ref_name = json_req_str(&val, &["ref_name", "name", "ref"], "ref_name")
+        .map_err(db_err_to_http_resp)?
+        .to_string();
+    let ref_type = match val.get("ref_type").or_else(|| val.get("type")) {
+        None | Some(JsonValue::Null) => "branch".to_string(),
+        Some(JsonValue::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(_) => {
+            return Err(HttpResponse::error_json(
+                400,
+                "'ref_type' must be 'branch' or 'tag'",
+            ));
+        }
+    };
+    let snapshot_id = match val
+        .get("snapshot_id")
+        .or_else(|| val.get("snapshot-id"))
+        .filter(|v| !matches!(v, JsonValue::Null))
+    {
+        Some(v) => json_parse_i64_strict(v, "snapshot_id").map_err(db_err_to_http_resp)?,
+        None => {
+            return Err(HttpResponse::error_json(
+                400,
+                "missing required integer field 'snapshot_id'",
+            ));
+        }
+    };
+    let min_snapshots_to_keep = match val
+        .get("min_snapshots_to_keep")
+        .or_else(|| val.get("min-snapshots-to-keep"))
+    {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => match json_parse_i64_strict(v, "min_snapshots_to_keep") {
+            Ok(n) if n >= i32::MIN as i64 && n <= i32::MAX as i64 => Some(n as i32),
+            Ok(_) => {
+                return Err(HttpResponse::error_json(
+                    400,
+                    "'min_snapshots_to_keep' out of 32-bit integer range",
+                ));
+            }
+            Err(e) => return Err(db_err_to_http_resp(e)),
+        },
+    };
+    let max_ref_age_ms = match val
+        .get("max_ref_age_ms")
+        .or_else(|| val.get("max-ref-age-ms"))
+    {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(json_parse_i64_strict(v, "max_ref_age_ms").map_err(db_err_to_http_resp)?),
+    };
+    Ok(ParsedIcebergV2SetRef {
+        ref_name,
+        ref_type,
+        snapshot_id,
+        min_snapshots_to_keep,
+        max_ref_age_ms,
+    })
+}
+
+fn parse_iceberg_v2_remove_ref_name(
+    req: &HttpRequest,
+    segs: &[&str],
+) -> std::result::Result<String, HttpResponse> {
+    let ref_from_path = if segs.len() >= 10 {
+        let raw_tail = segs[9..].join("/");
+        let decoded = url_decode_path_segment(&raw_tail);
+        if decoded.trim().is_empty() {
+            None
+        } else {
+            Some(decoded)
+        }
+    } else {
+        None
+    };
+    let ref_from_query = parse_query_param(&req.query, "ref")
+        .or_else(|| parse_query_param(&req.query, "ref_name"))
+        .filter(|s| !s.trim().is_empty());
+    let ref_from_body = if ref_from_path.is_none()
+        && ref_from_query.is_none()
+        && !req.body.is_empty()
+    {
+        if req.body.len() > MAX_HTTP_V110_CONTROL_BODY_BYTES {
+            return Err(HttpResponse::error_json(
+                413,
+                "Iceberg ref delete request body exceeds 1 MiB safety limit",
+            ));
+        }
+        let val = parse_http_json_object_or_empty(req)?;
+        let s = json_req_str(&val, &["ref_name", "ref", "name"], "ref_name")
+            .map_err(db_err_to_http_resp)?;
+        Some(s.to_string())
+    } else {
+        None
+    };
+    ref_from_path.or(ref_from_query).or(ref_from_body).ok_or_else(|| {
+        HttpResponse::error_json(
+            400,
+            "missing required Iceberg ref name (provide in path /refs/{ref}, query ?ref=..., or JSON body 'ref_name')",
+        )
+    })
+}
+
 fn handle_iceberg_v2_refs_route(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -30121,126 +31214,27 @@ fn handle_iceberg_v2_refs_route(
 
     match req.method.as_str() {
         "POST" if segs.len() == 9 => {
-            if req.body.len() > MAX_HTTP_V110_CONTROL_BODY_BYTES {
-                return HttpResponse::error_json(
-                    413,
-                    "Iceberg ref request body exceeds 1 MiB safety limit",
-                );
-            }
-            let val = match parse_http_json_object_or_empty(req) {
-                Ok(v) => v,
+            let parsed = match parse_iceberg_v2_set_ref_req(req) {
+                Ok(p) => p,
                 Err(resp) => return resp,
-            };
-            let ref_name = match json_req_str(&val, &["ref_name", "name", "ref"], "ref_name") {
-                Ok(s) => s,
-                Err(e) => return db_err_to_http_resp(e),
-            };
-            let ref_type = match val.get("ref_type").or_else(|| val.get("type")) {
-                None | Some(JsonValue::Null) => "branch",
-                Some(JsonValue::String(s)) if !s.trim().is_empty() => s.trim(),
-                Some(_) => {
-                    return HttpResponse::error_json(
-                        400,
-                        "'ref_type' must be 'branch' or 'tag'",
-                    );
-                }
-            };
-            let snapshot_id = match val
-                .get("snapshot_id")
-                .or_else(|| val.get("snapshot-id"))
-                .filter(|v| !matches!(v, JsonValue::Null))
-            {
-                Some(v) => match json_parse_i64_strict(v, "snapshot_id") {
-                    Ok(id) => id,
-                    Err(e) => return db_err_to_http_resp(e),
-                },
-                None => {
-                    return HttpResponse::error_json(
-                        400,
-                        "missing required integer field 'snapshot_id'",
-                    );
-                }
-            };
-            let min_snapshots_to_keep = match val
-                .get("min_snapshots_to_keep")
-                .or_else(|| val.get("min-snapshots-to-keep"))
-            {
-                None | Some(JsonValue::Null) => None,
-                Some(v) => match json_parse_i64_strict(v, "min_snapshots_to_keep") {
-                    Ok(n) if n >= i32::MIN as i64 && n <= i32::MAX as i64 => Some(n as i32),
-                    Ok(_) => {
-                        return HttpResponse::error_json(
-                            400,
-                            "'min_snapshots_to_keep' out of 32-bit integer range",
-                        );
-                    }
-                    Err(e) => return db_err_to_http_resp(e),
-                },
-            };
-            let max_ref_age_ms = match val
-                .get("max_ref_age_ms")
-                .or_else(|| val.get("max-ref-age-ms"))
-            {
-                None | Some(JsonValue::Null) => None,
-                Some(v) => match json_parse_i64_strict(v, "max_ref_age_ms") {
-                    Ok(n) => Some(n),
-                    Err(e) => return db_err_to_http_resp(e),
-                },
             };
             match db.iceberg_set_snapshot_ref(
                 &ns,
                 &tbl,
-                ref_name,
-                ref_type,
-                snapshot_id,
-                min_snapshots_to_keep,
-                max_ref_age_ms,
+                &parsed.ref_name,
+                &parsed.ref_type,
+                parsed.snapshot_id,
+                parsed.min_snapshots_to_keep,
+                parsed.max_ref_age_ms,
             ) {
                 Ok(out) => HttpResponse::json(200, out.to_canonical_string()),
                 Err(e) => db_err_to_http_resp(e),
             }
         }
         "DELETE" => {
-            let ref_from_path = if segs.len() >= 10 {
-                let raw_tail = segs[9..].join("/");
-                let decoded = url_decode_path_segment(&raw_tail);
-                if decoded.trim().is_empty() {
-                    None
-                } else {
-                    Some(decoded)
-                }
-            } else {
-                None
-            };
-            let ref_from_query = parse_query_param(&req.query, "ref")
-                .or_else(|| parse_query_param(&req.query, "ref_name"))
-                .filter(|s| !s.trim().is_empty());
-            let ref_from_body = if ref_from_path.is_none()
-                && ref_from_query.is_none()
-                && !req.body.is_empty()
-            {
-                if req.body.len() > MAX_HTTP_V110_CONTROL_BODY_BYTES {
-                    return HttpResponse::error_json(
-                        413,
-                        "Iceberg ref delete request body exceeds 1 MiB safety limit",
-                    );
-                }
-                let val = match parse_http_json_object_or_empty(req) {
-                    Ok(v) => v,
-                    Err(resp) => return resp,
-                };
-                match json_req_str(&val, &["ref_name", "ref", "name"], "ref_name") {
-                    Ok(s) => Some(s.to_string()),
-                    Err(e) => return db_err_to_http_resp(e),
-                }
-            } else {
-                None
-            };
-            let Some(ref_name) = ref_from_path.or(ref_from_query).or(ref_from_body) else {
-                return HttpResponse::error_json(
-                    400,
-                    "missing required Iceberg ref name (provide in path /refs/{ref}, query ?ref=..., or JSON body 'ref_name')",
-                );
+            let ref_name = match parse_iceberg_v2_remove_ref_name(req, segs) {
+                Ok(r) => r,
+                Err(resp) => return resp,
             };
             match db.iceberg_remove_snapshot_ref(&ns, &tbl, &ref_name) {
                 Ok(out) => HttpResponse::json(200, out.to_canonical_string()),

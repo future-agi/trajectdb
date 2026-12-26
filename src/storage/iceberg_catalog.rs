@@ -434,7 +434,7 @@ pub(crate) fn resolve_snapshot_from_metadata_with_mode(
     }
 }
 
-fn reject_control_and_nul(s: &str, label: &str) -> Result<()> {
+pub(crate) fn reject_control_and_nul(s: &str, label: &str) -> Result<()> {
     if s.is_empty() {
         return Err(DbError::InvalidArgument(format!("{label} cannot be empty")));
     }
@@ -1869,7 +1869,7 @@ impl<'a> ProtectedPathTracker<'a> {
     }
 }
 
-fn iceberg_error(code: u16, err_type: &str, message: impl Into<String>) -> (u16, JsonValue) {
+pub(crate) fn iceberg_error(code: u16, err_type: &str, message: impl Into<String>) -> (u16, JsonValue) {
     let mut inner = BTreeMap::new();
     inner.insert("message".into(), JsonValue::String(message.into()));
     inner.insert("type".into(), JsonValue::String(err_type.into()));
@@ -1925,7 +1925,7 @@ fn extract_current_snapshot_id(metadata: &JsonValue, ref_name: &str) -> Option<i
         .filter(|&id| id >= 0)
 }
 
-fn validate_catalog_location_uri(loc: &str) -> Result<()> {
+pub(crate) fn validate_catalog_location_uri(loc: &str) -> Result<()> {
     reject_control_and_nul(loc, "table location")?;
     if loc.contains("..") {
         return Err(DbError::InvalidArgument(
@@ -1949,6 +1949,259 @@ fn validate_catalog_location_uri(loc: &str) -> Result<()> {
                 "file:// table location must be an absolute path (file:///...)".into(),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validated, normalized components of an Iceberg REST `CreateTableRequest`.
+pub(crate) struct ValidatedCreateTableSpec {
+    pub(crate) v2_semantics: bool,
+    pub(crate) normalized_schema: JsonValue,
+    pub(crate) last_column_id: i32,
+    pub(crate) normalized_spec: JsonValue,
+    pub(crate) last_partition_id: i32,
+    pub(crate) default_spec_id: i64,
+    pub(crate) sort_orders: Vec<JsonValue>,
+    pub(crate) default_sort_order_id: i64,
+}
+
+/// Validate and normalize Iceberg table creation parameters (identifiers, optional location URI,
+/// schema, partition spec, and sort order) under the active apply level.
+/// Shared between [`IcebergRestCatalog::create_table_from_spec_with_uuid`] and leader pre-checks
+/// so both enforce the exact same validation rules and return identical Iceberg JSON errors.
+pub(crate) fn validate_create_table_spec(
+    namespace: &str,
+    name: &str,
+    schema_json: Option<&JsonValue>,
+    partition_spec_json: Option<&JsonValue>,
+    write_order_json: Option<&JsonValue>,
+    location: Option<&str>,
+) -> std::result::Result<ValidatedCreateTableSpec, (u16, JsonValue)> {
+    if let Err(e) = validate_iceberg_ident(namespace) {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    if let Err(e) = validate_iceberg_ident(name) {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    if let Some(loc) = location
+        && let Err(e) = validate_catalog_location_uri(loc)
+    {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+
+    let v2_semantics = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+    );
+
+    let default_schema = {
+        let mut m = BTreeMap::new();
+        m.insert("type".into(), JsonValue::String("struct".into()));
+        m.insert("schema-id".into(), JsonValue::Int(0));
+        m.insert(
+            "fields".into(),
+            JsonValue::Array(vec![IcebergFieldDef::new(1, "id", "string", false).to_json()]),
+        );
+        JsonValue::Object(m)
+    };
+    let effective_schema_in = schema_json.unwrap_or(&default_schema);
+    let (normalized_schema, last_column_id, schema_field_ids) =
+        match normalize_iceberg_schema_json_with_reservation(
+            effective_schema_in,
+            Some(0),
+            v2_semantics,
+        ) {
+            Ok(v) => v,
+            Err(e) => return Err(iceberg_error(400, "BadRequestException", e.to_string())),
+        };
+
+    let (normalized_spec, last_partition_id, default_spec_id) = match partition_spec_json {
+        Some(ps) => match normalize_iceberg_partition_spec_json(ps, &schema_field_ids, None, 999) {
+            Ok((spec_val, max_pid)) => {
+                let sid = spec_val
+                    .get("spec-id")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                (spec_val, max_pid, sid)
+            }
+            Err(e) => return Err(iceberg_error(400, "BadRequestException", e.to_string())),
+        },
+        None => {
+            let mut pspec = BTreeMap::new();
+            pspec.insert("spec-id".into(), JsonValue::Int(0));
+            pspec.insert("fields".into(), JsonValue::Array(Vec::new()));
+            (JsonValue::Object(pspec), 999, 0)
+        }
+    };
+
+    let mut sort_orders = Vec::new();
+    let default_sort_order_id = match write_order_json {
+        Some(wo) => match normalize_iceberg_sort_order_json(wo, 1) {
+            Ok((order_val, oid)) => {
+                if oid != 0 {
+                    let mut unsorted = BTreeMap::new();
+                    unsorted.insert("order-id".into(), JsonValue::Int(0));
+                    unsorted.insert("fields".into(), JsonValue::Array(Vec::new()));
+                    sort_orders.push(JsonValue::Object(unsorted));
+                }
+                sort_orders.push(order_val);
+                oid
+            }
+            Err(e) => return Err(iceberg_error(400, "BadRequestException", e.to_string())),
+        },
+        None => {
+            let mut sort_order = BTreeMap::new();
+            sort_order.insert("order-id".into(), JsonValue::Int(0));
+            sort_order.insert("fields".into(), JsonValue::Array(Vec::new()));
+            sort_orders.push(JsonValue::Object(sort_order));
+            0
+        }
+    };
+
+    Ok(ValidatedCreateTableSpec {
+        v2_semantics,
+        normalized_schema,
+        last_column_id,
+        normalized_spec,
+        last_partition_id,
+        default_spec_id,
+        sort_orders,
+        default_sort_order_id,
+    })
+}
+
+/// Validate stateless parameters of a level-1 `POST /v1/namespaces/{ns}/tables/{table}` snapshot
+/// commit request. Shared between [`IcebergRestCatalog::commit_table_snapshot`] and leader
+/// pre-checks.
+pub(crate) fn validate_commit_table_snapshot_args(
+    namespace: &str,
+    name: &str,
+    new_snapshot: &IcebergSnapshotCommit,
+) -> std::result::Result<String, (u16, JsonValue)> {
+    if let Err(e) = validate_iceberg_ident(namespace) {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    if let Err(e) = validate_iceberg_ident(name) {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    if new_snapshot.snapshot_id <= 0 {
+        return Err(iceberg_error(
+            400,
+            "BadRequestException",
+            "snapshot_id must be a positive 64-bit integer",
+        ));
+    }
+    if let Err(e) = reject_control_and_nul(&new_snapshot.manifest_list, "manifest_list") {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    if !new_snapshot.manifest_list.is_empty()
+        && let Err(e) = validate_catalog_location_uri(&new_snapshot.manifest_list)
+    {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    let ref_name = new_snapshot
+        .ref_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    if let Err(e) = validate_iceberg_ref_name(ref_name) {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    Ok(ref_name.to_string())
+}
+
+/// Validate stateless parameters of `set_snapshot_ref`. Shared between
+/// [`IcebergRestCatalog::set_snapshot_ref`] and leader pre-checks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_set_snapshot_ref_args(
+    namespace: &str,
+    table: &str,
+    ref_name: &str,
+    ref_type: &str,
+    snapshot_id: i64,
+    min_snapshots_to_keep: Option<i32>,
+    max_ref_age_ms: Option<i64>,
+) -> std::result::Result<String, (u16, JsonValue)> {
+    if let Err(e) = validate_iceberg_ident(namespace) {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    if let Err(e) = validate_iceberg_ident(table) {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    if let Err(e) = validate_iceberg_ref_name(ref_name) {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    let normalized_type = ref_type.trim().to_ascii_lowercase();
+    if normalized_type != "branch" && normalized_type != "tag" {
+        return Err(iceberg_error(
+            400,
+            "BadRequestException",
+            format!("invalid Iceberg ref_type '{ref_type}': expected 'branch' or 'tag'"),
+        ));
+    }
+    if ref_name == "main" && normalized_type != "branch" {
+        return Err(iceberg_error(
+            400,
+            "BadRequestException",
+            "protected ref 'main' must have type 'branch'",
+        ));
+    }
+    if snapshot_id <= 0 {
+        return Err(iceberg_error(
+            400,
+            "BadRequestException",
+            "snapshot_id must be a positive 64-bit integer",
+        ));
+    }
+    if let Some(min_k) = min_snapshots_to_keep {
+        if normalized_type != "branch" {
+            return Err(iceberg_error(
+                400,
+                "BadRequestException",
+                "min_snapshots_to_keep is only valid on Iceberg branch refs, not tags",
+            ));
+        }
+        if min_k <= 0 {
+            return Err(iceberg_error(
+                400,
+                "BadRequestException",
+                "min_snapshots_to_keep must be > 0",
+            ));
+        }
+    }
+    if let Some(age_ms) = max_ref_age_ms
+        && age_ms <= 0
+    {
+        return Err(iceberg_error(
+            400,
+            "BadRequestException",
+            "max_ref_age_ms must be > 0",
+        ));
+    }
+    Ok(normalized_type)
+}
+
+/// Validate stateless parameters of `remove_snapshot_ref`. Shared between
+/// [`IcebergRestCatalog::remove_snapshot_ref`] and leader pre-checks.
+pub(crate) fn validate_remove_snapshot_ref_args(
+    namespace: &str,
+    table: &str,
+    ref_name: &str,
+) -> std::result::Result<(), (u16, JsonValue)> {
+    if let Err(e) = validate_iceberg_ident(namespace) {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    if let Err(e) = validate_iceberg_ident(table) {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    if let Err(e) = validate_iceberg_ref_name(ref_name) {
+        return Err(iceberg_error(400, "BadRequestException", e.to_string()));
+    }
+    if ref_name == "main" {
+        return Err(iceberg_error(
+            400,
+            "BadRequestException",
+            "cannot remove protected Iceberg 'main' branch ref",
+        ));
     }
     Ok(())
 }
@@ -2352,85 +2605,25 @@ impl IcebergRestCatalog {
         location: Option<String>,
         table_uuid_override: Option<&str>,
     ) -> (u16, JsonValue) {
-        if let Err(e) = validate_iceberg_ident(namespace) {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-        if let Err(e) = validate_iceberg_ident(name) {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-        if let Some(ref loc) = location
-            && let Err(e) = validate_catalog_location_uri(loc)
-        {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-
-        let v2_semantics = crate::cluster::apply_level::apply_semantics_at_least(
-            crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
-        );
-
-        let default_schema = {
-            let mut m = BTreeMap::new();
-            m.insert("type".into(), JsonValue::String("struct".into()));
-            m.insert("schema-id".into(), JsonValue::Int(0));
-            m.insert(
-                "fields".into(),
-                JsonValue::Array(vec![IcebergFieldDef::new(1, "id", "string", false).to_json()]),
-            );
-            JsonValue::Object(m)
-        };
-        let effective_schema_in = schema_json.unwrap_or(&default_schema);
-        let (normalized_schema, last_column_id, schema_field_ids) =
-            match normalize_iceberg_schema_json_with_reservation(
-                effective_schema_in,
-                Some(0),
-                v2_semantics,
-            ) {
-                Ok(v) => v,
-                Err(e) => return iceberg_error(400, "BadRequestException", e.to_string()),
-            };
-
-        let (normalized_spec, last_partition_id, default_spec_id) = match partition_spec_json {
-            Some(ps) => match normalize_iceberg_partition_spec_json(ps, &schema_field_ids, None, 999)
-            {
-                Ok((spec_val, max_pid)) => {
-                    let sid = spec_val
-                        .get("spec-id")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    (spec_val, max_pid, sid)
-                }
-                Err(e) => return iceberg_error(400, "BadRequestException", e.to_string()),
-            },
-            None => {
-                let mut pspec = BTreeMap::new();
-                pspec.insert("spec-id".into(), JsonValue::Int(0));
-                pspec.insert("fields".into(), JsonValue::Array(Vec::new()));
-                (JsonValue::Object(pspec), 999, 0)
-            }
-        };
-
-        let mut sort_orders = Vec::new();
-        let default_sort_order_id = match write_order_json {
-            Some(wo) => match normalize_iceberg_sort_order_json(wo, 1) {
-                Ok((order_val, oid)) => {
-                    if oid != 0 {
-                        let mut unsorted = BTreeMap::new();
-                        unsorted.insert("order-id".into(), JsonValue::Int(0));
-                        unsorted.insert("fields".into(), JsonValue::Array(Vec::new()));
-                        sort_orders.push(JsonValue::Object(unsorted));
-                    }
-                    sort_orders.push(order_val);
-                    oid
-                }
-                Err(e) => return iceberg_error(400, "BadRequestException", e.to_string()),
-            },
-            None => {
-                let mut sort_order = BTreeMap::new();
-                sort_order.insert("order-id".into(), JsonValue::Int(0));
-                sort_order.insert("fields".into(), JsonValue::Array(Vec::new()));
-                sort_orders.push(JsonValue::Object(sort_order));
-                0
-            }
+        let ValidatedCreateTableSpec {
+            v2_semantics,
+            normalized_schema,
+            last_column_id,
+            normalized_spec,
+            last_partition_id,
+            default_spec_id,
+            sort_orders,
+            default_sort_order_id,
+        } = match validate_create_table_spec(
+            namespace,
+            name,
+            schema_json,
+            partition_spec_json,
+            write_order_json,
+            location.as_deref(),
+        ) {
+            Ok(v) => v,
+            Err(err) => return err,
         };
 
         let mut guard = match self.state.write() {
@@ -2752,35 +2945,11 @@ impl IcebergRestCatalog {
         expected_snapshot_id: Option<i64>,
         new_snapshot: IcebergSnapshotCommit,
     ) -> (u16, JsonValue) {
-        if let Err(e) = validate_iceberg_ident(namespace) {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-        if let Err(e) = validate_iceberg_ident(name) {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-        if new_snapshot.snapshot_id <= 0 {
-            return iceberg_error(
-                400,
-                "BadRequestException",
-                "snapshot_id must be a positive 64-bit integer",
-            );
-        }
-        if let Err(e) = reject_control_and_nul(&new_snapshot.manifest_list, "manifest_list") {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-        if !new_snapshot.manifest_list.is_empty()
-            && let Err(e) = validate_catalog_location_uri(&new_snapshot.manifest_list)
-        {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-        let ref_name = new_snapshot
-            .ref_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("main");
-        if let Err(e) = validate_iceberg_ref_name(ref_name) {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
+        let ref_name_owned = match validate_commit_table_snapshot_args(namespace, name, &new_snapshot) {
+            Ok(r) => r,
+            Err(err) => return err,
+        };
+        let ref_name = ref_name_owned.as_str();
 
         let mut guard = match self.state.write() {
             Ok(g) => g,
@@ -4412,58 +4581,18 @@ impl IcebergRestCatalog {
         min_snapshots_to_keep: Option<i32>,
         max_ref_age_ms: Option<i64>,
     ) -> (u16, JsonValue) {
-        if let Err(e) = validate_iceberg_ident(namespace) {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-        if let Err(e) = validate_iceberg_ident(table) {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-        if let Err(e) = validate_iceberg_ref_name(ref_name) {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-        let normalized_type = ref_type.trim().to_ascii_lowercase();
-        if normalized_type != "branch" && normalized_type != "tag" {
-            return iceberg_error(
-                400,
-                "BadRequestException",
-                format!("invalid Iceberg ref_type '{ref_type}': expected 'branch' or 'tag'"),
-            );
-        }
-        if ref_name == "main" && normalized_type != "branch" {
-            return iceberg_error(
-                400,
-                "BadRequestException",
-                "protected ref 'main' must have type 'branch'",
-            );
-        }
-        if snapshot_id <= 0 {
-            return iceberg_error(
-                400,
-                "BadRequestException",
-                "snapshot_id must be a positive 64-bit integer",
-            );
-        }
-        if let Some(min_k) = min_snapshots_to_keep {
-            if normalized_type != "branch" {
-                return iceberg_error(
-                    400,
-                    "BadRequestException",
-                    "min_snapshots_to_keep is only valid on Iceberg branch refs, not tags",
-                );
-            }
-            if min_k <= 0 {
-                return iceberg_error(
-                    400,
-                    "BadRequestException",
-                    "min_snapshots_to_keep must be > 0",
-                );
-            }
-        }
-        if let Some(age_ms) = max_ref_age_ms
-            && age_ms <= 0
-        {
-            return iceberg_error(400, "BadRequestException", "max_ref_age_ms must be > 0");
-        }
+        let normalized_type = match validate_set_snapshot_ref_args(
+            namespace,
+            table,
+            ref_name,
+            ref_type,
+            snapshot_id,
+            min_snapshots_to_keep,
+            max_ref_age_ms,
+        ) {
+            Ok(t) => t,
+            Err(err) => return err,
+        };
 
         let mut guard = match self.state.write() {
             Ok(g) => g,
@@ -4638,21 +4767,8 @@ impl IcebergRestCatalog {
         table: &str,
         ref_name: &str,
     ) -> (u16, JsonValue) {
-        if let Err(e) = validate_iceberg_ident(namespace) {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-        if let Err(e) = validate_iceberg_ident(table) {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-        if let Err(e) = validate_iceberg_ref_name(ref_name) {
-            return iceberg_error(400, "BadRequestException", e.to_string());
-        }
-        if ref_name == "main" {
-            return iceberg_error(
-                400,
-                "BadRequestException",
-                "cannot remove protected Iceberg 'main' branch ref",
-            );
+        if let Err(err) = validate_remove_snapshot_ref_args(namespace, table, ref_name) {
+            return err;
         }
 
         let mut guard = match self.state.write() {
