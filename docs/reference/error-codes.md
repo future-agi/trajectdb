@@ -45,9 +45,12 @@ The [PGwire handler](https://github.com/future-agi/trajectdb/blob/main/src/serve
 | --- | --- | --- |
 | `08P01`, `0A000` | Protocol violation or unsupported feature | Fix the driver request or use a supported operation. |
 | `22P02`, `42000` | Invalid text representation or general SQL failure | Correct the input or statement. |
+| `23502` | `NOT NULL` or non-Nullable column constraint violation | Supply a non-null value for the named column before retrying. |
+| `23505` | `UNIQUE` or `PRIMARY KEY` constraint violation (including at transaction `COMMIT`) | Handle the conflict or choose a distinct key before retrying. |
 | `25006` | Read-only replica or transaction | Choose a writable target or transaction for an authorized write. |
 | `25P02` | Transaction is in a failed state | Roll back before retrying a corrected transaction. |
 | `28P01`, `42501` | Bad password or insufficient privilege | Check [login mode](../interfaces/pgwire-and-flight-sql.md#credentials-by-subcommand) and grants. |
+| `40001` | Serialization or concurrent transaction write conflict at `COMMIT` | Roll back and retry the transaction from the start. |
 | `40003` | Statement completion unknown: a write that may already have been applied, for example a Multi-Raft write whose earlier attempt may have committed | Check whether the write took effect before resending a non-idempotent write. |
 | `42804` | A value of the wrong type for an `Array`, `Tuple` or `Map` column | Correct the value. The same statement fails again until then. |
 | `53100` | Disk full or disk quota exhausted | Free space on the named volume, then retry. The same write fails again until then. |

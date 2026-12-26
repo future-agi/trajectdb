@@ -1,17 +1,17 @@
-//! End-to-End Test Suite for TrajectDB v1.11.0 Track 4:
+//! End-to-End Test Suite for TrajectDB v1.11.0:
 //! Library-API Shard Split (`ShardSplitController`) / Epoch-Fenced Online Rebalancer & K8s Operational Readiness.
 //!
 //! `ShardSplitController`, `SkewDetector` and the `TRBL01` journal are library types that these tests
 //! construct directly. By default `trajectdb coordinator` offers only the manual
 //! `POST /api/v1/cluster/rebalance` endpoint; it builds them only in the opt-in
-//! `--auto-split-target` mode covered by `e2e_tra27_automatic_span_split.rs`.
+//! `--auto-split-target` mode covered by `e2e_automatic_span_split.rs`.
 //!
 //! Covers:
 //! 1. `SkewDetector` accuracy (hot shard skew > 1.6x, capacity caps, min-bytes guard, oscillation cooldown, balanced cluster).
 //! 2. Live multi-shard concurrent zero-downtime split against real `TrajectDb` shards (BOTH in-process AND real HTTP!)
 //!    under continuous concurrent writers and concurrent readers (`SELECT COUNT(*)` + trace lookups):
 //!    ZERO write errors, ZERO read errors, ZERO lost spans, ZERO duplicate spans, 100% BLAKE3 digest match.
-//! 3. Fault-injection abort (mid-backfill target import failure AND verify digest mismatch) -> fail-closed `Aborted`
+//! 3. Fault-input validation abort (mid-backfill target import failure AND verify digest mismatch) -> fail-closed `Aborted`
 //!    clean rollback (original ring intact, target wiped, zero data loss) -> subsequent retry succeeds.
 //! 4. Crash recovery of KMS-encrypted `TRBL01` + CRC32C journal (`0600` perms, zero plaintext, fail-closed tamper/wrong-key,
 //!    clean resume from checkpoints AND clean post-crash rollback).
@@ -956,7 +956,7 @@ fn test_helm_templates_and_grafana_cluster_ops_dashboard() {
     ] {
         assert!(prom_yaml.contains(required_alert));
     }
-    // TRA-27: the coordinator bumps the splits-aborted counter only when a manual
+    // the coordinator bumps the splits-aborted counter only when a manual
     // `POST /api/v1/cluster/rebalance` fails before cutover or an operator aborts it. The
     // alert text must say so, not describe a library-driven split or a rebalancer journal
     // that the server never writes.

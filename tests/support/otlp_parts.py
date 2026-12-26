@@ -1,4 +1,4 @@
-"""TRA-184. Exercise the shipped binary with grpcio and opentelemetry-proto."""
+"""Exercise the shipped binary with grpcio and opentelemetry-proto."""
 
 import http.client
 import json

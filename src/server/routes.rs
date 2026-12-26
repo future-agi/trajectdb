@@ -386,7 +386,7 @@ pub(crate) fn authenticate_http_request_with_policy(
             || (req.method == "GET" && parse_query_param(&req.query, "query").is_some()));
     let supplied_key = extract_supplied_api_key(req, is_clickhouse_sql);
     // Reject non-canonical paths defensively even if `handle_request` is called directly in-process,
-    // including trailing `/.`, `/..`, percent-encoded dot segments, or control bytes (`[RT5-P1-6]`).
+    // including trailing `/.`, `/..`, percent-encoded dot segments, or control bytes.
     let has_forbidden_segment = req.path.split('/').any(|seg| {
         if seg == "." || seg == ".." {
             return true;
@@ -413,38 +413,58 @@ pub(crate) fn authenticate_http_request_with_policy(
     // local-dev mode), `authenticate_http_bearer` permits an anonymous local superuser, while
     // `HttpOriginPolicy` + `check_cross_site_request_with_policy` (`src/server/http.rs`) block
     // cross-origin, Origin-less `Sec-Fetch-Site: cross-site|same-site` mutating/SQL, and DNS-rebinding
-    // requests, and `GET /?query=` / `GET /api/v1/query` enforce read-only SQL (`TRA-52`).
+    // requests, and `GET /?query=` / `GET /api/v1/query` enforce read-only SQL.
     let (is_health_or_metrics_probe, is_public_ui) = public_probe_or_ui_route(req);
     let is_public_probe_or_ui = is_health_or_metrics_probe || is_public_ui;
     let is_protected = !is_public_probe_or_ui;
 
     // Cross-origin browser request protection (`Origin`, `Sec-Fetch-Site`, `Sec-Fetch-Mode`,
-    // non-simple browser write proof, and loopback `Host` DNS-rebinding guard) BEFORE executing
-    // any route or SQL query!
-    if let Err(msg) = crate::server::http::check_cross_site_request_with_policy(
+    // non-simple browser write proof headers, and loopback `Host` DNS-rebinding guard) BEFORE
+    // executing any route or SQL query. When only the same-origin read-only `POST /` browser SQL
+    // exception could admit the request, defer body parsing until after authentication succeeds.
+    let needs_read_only_browser_sql_check = match crate::server::http::check_cross_site_request_with_policy(
         req,
         db.requires_auth(),
         is_health_or_metrics_probe,
         is_public_ui,
         policy,
     ) {
-        if is_clickhouse_sql {
-            let qid = resolve_clickhouse_query_id(req);
-            let fmt = resolve_clickhouse_default_format(req);
-            return Err(clickhouse_http_error(
-                403,
-                crate::server::clickhouse_tcp::CH_ERR_ACCESS_DENIED,
-                &msg,
-                &qid,
-                canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),
-            ));
+        Ok(flag) => flag,
+        Err(msg) => {
+            if is_clickhouse_sql {
+                let qid = resolve_clickhouse_query_id(req);
+                let fmt = resolve_clickhouse_default_format(req);
+                return Err(clickhouse_http_error(
+                    403,
+                    crate::server::clickhouse_tcp::CH_ERR_ACCESS_DENIED,
+                    &msg,
+                    &qid,
+                    canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),
+                ));
+            }
+            return Err(HttpResponse::error_json(403, &msg));
         }
-        return Err(HttpResponse::error_json(403, &msg));
-    }
+    };
 
     if is_protected {
         match db.authenticate_http_bearer(supplied_key.as_deref()) {
             Ok(p) => {
+                if needs_read_only_browser_sql_check
+                    && let Err(msg) = crate::server::http::check_read_only_browser_sql(req)
+                {
+                    if is_clickhouse_sql {
+                        let qid = resolve_clickhouse_query_id(req);
+                        let fmt = resolve_clickhouse_default_format(req);
+                        return Err(clickhouse_http_error(
+                            403,
+                            crate::server::clickhouse_tcp::CH_ERR_ACCESS_DENIED,
+                            &msg,
+                            &qid,
+                            canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),
+                        ));
+                    }
+                    return Err(HttpResponse::error_json(403, &msg));
+                }
                 // Record each API-key or OIDC JWT request in the SIEM ledger before it runs (skip
                 // audit-read endpoints so `/audit/verify` stays read-only). This runs on the node
                 // that receives the request, before any Raft proposal; replicated apply never
@@ -618,7 +638,7 @@ fn check_multi_raft_replica_http_write_guard(req: &HttpRequest) -> Option<HttpRe
             }
             // Classify the text the handler runs: it strips a trailing `FORMAT <fmt>` /
             // `SETTINGS ...` first, which would otherwise make a write fail to parse here and
-            // pass the first-word fallback (`TRA-15`). The unstripped text is checked too.
+            // pass the first-word fallback. The unstripped text is checked too.
             let (handler_sql, _) = strip_trailing_clickhouse_format(&sql_text);
             !sql_text.trim().is_empty()
                 && (!crate::query::executor::is_read_only_sql_allow_parse_err(&sql_text)
@@ -895,6 +915,7 @@ fn is_route_fence_read_post(path: &str) -> bool {
             | "/api/v1/cluster"
             | "/api/v1/failures/cluster"
             | "/api/v1/internal/dremel/query"
+            | "/api/v1/internal/resolve-tables"
     )
 }
 
@@ -935,7 +956,7 @@ fn principal_is_unscoped_admin_for_apply(
 }
 /// Dispatch an HTTP request using an already-verified [`AuthenticatedPrincipal`].
 /// Called both by [`handle_request`] (after external listener guards) and directly by
-/// Multi-Raft deterministic state-machine apply (`MultiRaftCmd::ApplyLocalHttpWrite`, `TRA-15`).
+/// Multi-Raft deterministic state-machine apply (`MultiRaftCmd::ApplyLocalHttpWrite`).
 pub fn handle_request_with_principal(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -1004,11 +1025,11 @@ pub fn handle_request_with_principal(
 
     // A read-only request never creates attestation key material: for the rest of this request
     // the key helpers only load existing keys (GET /api/v1/security/attestation-key, read-only SQL
-    // such as `SHOW ATTESTATION PUBLIC KEY` / `PROVE TRACE`) and otherwise return 403 (`TRA-74`).
+    // such as `SHOW ATTESTATION PUBLIC KEY` / `PROVE TRACE`) and otherwise return 403.
     let _ro_key_scope =
         request_is_read_only(req).then(crate::engine::ReadOnlyKeyMaterialScope::enter);
 
-    // Server-side `X-TrajectDB-Read-Only: 1` enforcement (`TRA-74`):
+    // Server-side `X-TrajectDB-Read-Only: 1` enforcement:
     // Block all non-read-only mutating HTTP routes (including POST /api/v1/branches, POST /api/v1/spans,
     // POST /mcp, DELETE/PUT/PATCH, etc.) with HTTP 403 while permitting GET/HEAD/OPTIONS and read-only
     // SQL/export endpoints (whose SQL handlers enforce `is_read_only_sql_stmt` on the AST).
@@ -1023,6 +1044,7 @@ pub fn handle_request_with_principal(
                     | "/api/v1/arrow/query"
                     | "/api/v1/internal/shuffle"
                     | "/api/v1/internal/dremel/query"
+                    | "/api/v1/internal/resolve-tables"
             );
         if !is_safe_method && !is_ro_sql_or_export_post {
             let _ = db.audit_logger().log_event(
@@ -1153,7 +1175,8 @@ pub fn handle_request_with_principal(
             || is_iceberg_rest_catalog_path(&req.path)
             || (req.method == "POST"
                 && (req.path == "/api/v1/internal/shuffle"
-                    || req.path == "/api/v1/internal/dremel/query"))
+                    || req.path == "/api/v1/internal/dremel/query"
+                    || req.path == "/api/v1/internal/resolve-tables"))
             || req.path == "/api/v1/autocomplete"
             || req.path == "/api/v1/attributes/values"
             || req.path == "/api/v1/cluster"
@@ -1656,6 +1679,25 @@ fn dispatch_http_route(
                 Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
             }
         }
+        ("GET", "/api/v1/internal/shard/rebalance_inventory") => {
+            if !is_admin {
+                return HttpResponse::error_json(403, "forbidden: admin role required");
+            }
+            match principal_is_unscoped_admin(db, principal) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return HttpResponse::error_json(
+                        403,
+                        "forbidden: shard rebalance inventory is not filtered by row-level security; it requires a superuser or an admin role without row-level security policies",
+                    );
+                }
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+            }
+            match db.rebalance_inventory() {
+                Ok(inv) => HttpResponse::json(200, inv.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+            }
+        }
         ("POST", "/api/v1/internal/shard/prune_traces") => {
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required");
@@ -1790,6 +1832,10 @@ fn dispatch_http_route(
         // Internal Coordinator-to-Shard read-only Dremel leaf SQL endpoint (permits `__MV_STATE_MERGE__`)
         ("POST", "/api/v1/internal/dremel/query") => {
             handle_internal_dremel_query(db, req, principal)
+        }
+        // Internal Coordinator-to-Shard lightweight metadata-only table routing probe (loads zero rows)
+        ("POST", "/api/v1/internal/resolve-tables") => {
+            handle_internal_resolve_tables(db, req, principal)
         }
         // Multimodal Media, FastCDC Lossless Blobs, Lossless Raw Images & Computer-Use Telemetry
         ("POST", "/api/v1/blobs" | "/api/v1/media/image")
@@ -3133,6 +3179,8 @@ fn image_body_names_owner(val: &JsonValue) -> bool {
     })
 }
 
+pub(crate) type StampedImageOwnerResult = std::result::Result<(Option<Vec<u8>>, bool), (u16, String)>;
+
 /// Leader side of a replicated `POST /api/v1/media/image`. Resolves the owner as a single node
 /// does (the body's fields, else the caller's policy scopes), with the same `400` and `403`
 /// checks, and writes the resolved `user_id` and `attributes` into the body. A
@@ -3140,12 +3188,11 @@ fn image_body_names_owner(val: &JsonValue) -> bool {
 /// changed, and whether the image has an owner; the caller marks an owned entry in the Raft log
 /// envelope, which the body cannot do. A body that is not a JSON object is left unchanged; apply
 /// rejects it on every replica.
-#[allow(clippy::type_complexity)]
 pub(crate) fn stamp_replicated_image_owner(
     db: &TrajectDb,
     body: &[u8],
     principal: &AuthenticatedPrincipal,
-) -> std::result::Result<(Option<Vec<u8>>, bool), (u16, String)> {
+) -> StampedImageOwnerResult {
     let Some(JsonValue::Object(mut fields)) =
         std::str::from_utf8(body).ok().and_then(|s| json::parse(s).ok())
     else {
@@ -5961,7 +6008,7 @@ fn handle_otlp_traces(
     }
 }
 
-/// Map `db.ingest_spans` errors to OTLP/HTTP-compliant status codes (`TRA-55`).
+/// Map `db.ingest_spans` errors to OTLP/HTTP-compliant status codes.
 ///
 /// Per the OTLP/HTTP specification, exporters retry ONLY `429`, `502`, `503`, and `504` (treating
 /// `400` and `500` as permanent drops). Client payload/argument errors stay `400`, authz errors
@@ -6942,117 +6989,16 @@ fn handle_ingest_spans_impl(
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
     const MAX_INGEST_BATCH_SPANS: usize = 10_000;
-    let raw_rls_policies = if preserve_internal_rls_scope {
-        Vec::new()
-    } else {
-        match resolve_span_raw_json_rls_policies(db, principal) {
-            Ok(p) => p,
-            Err(msg) => return HttpResponse::error_json(403, &msg),
-        }
+    let spans = match parse_http_ingest_spans_from_json(
+        db,
+        &mut val,
+        principal,
+        preserve_internal_rls_scope,
+        MAX_INGEST_BATCH_SPANS,
+    ) {
+        Ok(s) => s,
+        Err((status, msg)) => return HttpResponse::error_json(status, &msg),
     };
-    let raw_rls_role = principal.resolved_role.as_deref().unwrap_or("");
-    // Look the span extensions up once per request rather than once per span.
-    let span_exts = db.builtin_table_extensions("spans");
-    let mut spans = Vec::new();
-    if let JsonValue::Array(ref mut arr) = val {
-        if arr.len() > MAX_INGEST_BATCH_SPANS {
-            return HttpResponse::error_json(
-                413,
-                &format!("batch exceeds maximum {MAX_INGEST_BATCH_SPANS} spans per request"),
-            );
-        }
-        spans.reserve(arr.len());
-        for item in arr.iter_mut() {
-            if !preserve_internal_rls_scope
-                && !raw_rls_policies.is_empty()
-                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
-                    item,
-                    &raw_rls_policies,
-                    raw_rls_role,
-                )
-            {
-                return HttpResponse::error_json(403, &e.to_string());
-            }
-            let parsed = if preserve_internal_rls_scope {
-                Span::from_internal_json(item)
-            } else {
-                strip_spoofed_internal_raw_id_attrs(item);
-                Span::from_json(item)
-            };
-            match parsed {
-                Ok(mut s) => {
-                    apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
-                    spans.push(s);
-                }
-                Err(e) => return HttpResponse::error_json(400, &e.to_string()),
-            }
-        }
-    } else if let JsonValue::Object(ref mut obj) = val
-        && let Some(JsonValue::Array(arr)) = obj.get_mut("spans")
-    {
-        if arr.len() > MAX_INGEST_BATCH_SPANS {
-            return HttpResponse::error_json(
-                413,
-                &format!("batch exceeds maximum {MAX_INGEST_BATCH_SPANS} spans per request"),
-            );
-        }
-        spans.reserve(arr.len());
-        for item in arr.iter_mut() {
-            if !preserve_internal_rls_scope
-                && !raw_rls_policies.is_empty()
-                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
-                    item,
-                    &raw_rls_policies,
-                    raw_rls_role,
-                )
-            {
-                return HttpResponse::error_json(403, &e.to_string());
-            }
-            let parsed = if preserve_internal_rls_scope {
-                Span::from_internal_json(item)
-            } else {
-                strip_spoofed_internal_raw_id_attrs(item);
-                Span::from_json(item)
-            };
-            match parsed {
-                Ok(mut s) => {
-                    apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
-                    spans.push(s);
-                }
-                Err(e) => return HttpResponse::error_json(400, &e.to_string()),
-            }
-        }
-    } else {
-        if !preserve_internal_rls_scope
-            && !raw_rls_policies.is_empty()
-            && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
-                &val,
-                &raw_rls_policies,
-                raw_rls_role,
-            )
-        {
-            return HttpResponse::error_json(403, &e.to_string());
-        }
-        let parsed = if preserve_internal_rls_scope {
-            Span::from_internal_json(&val)
-        } else {
-            strip_spoofed_internal_raw_id_attrs(&mut val);
-            Span::from_json(&val)
-        };
-        match parsed {
-            Ok(mut s) => {
-                apply_span_builtin_extensions_with_exts(&span_exts, &val, &mut s);
-                spans.push(s);
-            }
-            Err(e) => return HttpResponse::error_json(400, &e.to_string()),
-        }
-    }
-
-    if !preserve_internal_rls_scope
-        && let Err(msg) = check_span_write_rls_scope(db, principal, &mut spans)
-    {
-        return HttpResponse::error_json(403, &msg);
-    }
 
     let mut display_id_map: std::collections::HashMap<(TraceId, SpanId), (String, String)> =
         std::collections::HashMap::with_capacity(spans.len());
@@ -7101,7 +7047,7 @@ fn handle_ingest_spans_impl(
     } else if dedup_span_id {
         if preserve_internal_rls_scope {
             // Authenticated admin `/api/v1/internal/shard/import` carries server-stamped
-            // `__trajectdb_rls_scope` from the source shard (`TRA-13`); preserve it intact!
+            // `__trajectdb_rls_scope` from the source shard; preserve it intact!
             let span_count = spans.len();
             // The import trusts the stamps in the batch, so it starts only after its audit intent
             // is recorded: a batch whose intent cannot be written is refused and imports nothing.
@@ -7202,6 +7148,693 @@ fn handle_ingest_spans_impl(
             HttpResponse::json(201, JsonValue::Object(m).to_canonical_string())
         }
         Err(e) => db_err_to_http_resp(e),
+    }
+}
+
+fn parse_http_ingest_spans_from_json(
+    db: &TrajectDb,
+    val: &mut JsonValue,
+    principal: &AuthenticatedPrincipal,
+    preserve_internal_rls_scope: bool,
+    max_batch_spans: usize,
+) -> std::result::Result<Vec<Span>, (u16, String)> {
+    let raw_rls_policies = if preserve_internal_rls_scope {
+        Vec::new()
+    } else {
+        resolve_span_raw_json_rls_policies(db, principal).map_err(|msg| (403, msg))?
+    };
+    let raw_rls_role = principal.resolved_role.as_deref().unwrap_or("");
+    // Look the span extensions up once per request rather than once per span.
+    let span_exts = db.builtin_table_extensions("spans");
+    let parse_item = |item: &mut JsonValue| -> std::result::Result<Span, (u16, String)> {
+        if !preserve_internal_rls_scope
+            && !raw_rls_policies.is_empty()
+            && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
+                item,
+                &raw_rls_policies,
+                raw_rls_role,
+            )
+        {
+            return Err((403, e.to_string()));
+        }
+        let parsed = if preserve_internal_rls_scope {
+            Span::from_internal_json(item)
+        } else {
+            strip_spoofed_internal_raw_id_attrs(item);
+            Span::from_json(item)
+        };
+        let mut s = parsed.map_err(|e| (400, e.to_string()))?;
+        apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
+        Ok(s)
+    };
+    let mut spans = Vec::new();
+    if let JsonValue::Array(ref mut arr) = *val {
+        if arr.len() > max_batch_spans {
+            return Err((
+                413,
+                format!("batch exceeds maximum {max_batch_spans} spans per request"),
+            ));
+        }
+        spans.reserve(arr.len());
+        for item in arr.iter_mut() {
+            spans.push(parse_item(item)?);
+        }
+    } else if let JsonValue::Object(ref mut obj) = *val
+        && let Some(JsonValue::Array(arr)) = obj.get_mut("spans")
+    {
+        if arr.len() > max_batch_spans {
+            return Err((
+                413,
+                format!("batch exceeds maximum {max_batch_spans} spans per request"),
+            ));
+        }
+        spans.reserve(arr.len());
+        for item in arr.iter_mut() {
+            spans.push(parse_item(item)?);
+        }
+    } else {
+        spans.push(parse_item(val)?);
+    }
+
+    if !preserve_internal_rls_scope
+        && let Err(msg) = check_span_write_rls_scope(db, principal, &mut spans)
+    {
+        return Err((403, msg));
+    }
+    Ok(spans)
+}
+
+/// Return `true` only when a span-ingest JSON body can carry a top-level `branch` or `branch_name`
+/// key: its first non-whitespace byte must be `{` (JSON arrays never name a top-level branch), and
+/// it must contain either ASCII `branch` or a JSON `\u` escape sequence.
+fn body_may_name_branch(body: &[u8]) -> bool {
+    let first_non_ws = body
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    if first_non_ws != Some(b'{') {
+        return false;
+    }
+    body.windows(6).any(|w| w == b"branch") || body.windows(2).any(|w| w == b"\\u")
+}
+
+/// Normalize an error from a handler helper formatted through [`db_err_to_http_resp`] or
+/// [`otlp_ingest_err_to_http_resp`]:
+/// - `PermissionDenied` becomes `PermissionDenied(err.to_string())` so `/propose` preserves the
+///   `"Permission denied: ..."` prefix emitted by the handler.
+/// - `InvalidArgument` whose lower-case message contains `"permission denied"` also becomes
+///   `PermissionDenied(err.to_string())`, matching `db_err_to_http_resp`'s 403 classification
+///   (`"Invalid argument: ..."`) before the request enters the Raft log.
+/// - Any other `InvalidArgument` returns `Ok(pass_through)` so normal handler validation answers
+///   400.
+/// - `NotFound` and all other errors are returned unchanged.
+fn map_precheck_db_err(
+    err: crate::error::DbError,
+    pass_through: bool,
+) -> crate::error::Result<bool> {
+    match &err {
+        crate::error::DbError::PermissionDenied(_) => {
+            Err(crate::error::DbError::PermissionDenied(err.to_string()))
+        }
+        crate::error::DbError::InvalidArgument(msg) => {
+            if msg.to_ascii_lowercase().contains("permission denied") {
+                Err(crate::error::DbError::PermissionDenied(err.to_string()))
+            } else {
+                Ok(pass_through)
+            }
+        }
+        _ => Err(err),
+    }
+}
+
+/// Fast predicate for replicated HTTP writes whose tenant scope and branch/rollup names are
+/// pre-checked on the shard leader by [`pre_check_local_http_write_branch_rollup_priority`].
+pub(crate) fn is_branch_rollup_or_priority_http_write(req: &HttpRequest) -> bool {
+    let trimmed = req
+        .path
+        .strip_prefix('/')
+        .unwrap_or(req.path.as_str())
+        .trim_end_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+    match req.method.as_str() {
+        "POST" => match req.path.as_str() {
+            "/api/v1/branches"
+            | "/api/v1/branches/merge"
+            | "/api/v1/branches/drop"
+            | "/api/v1/streaming/rollups"
+            | "/api/v1/training/per/priorities" => true,
+            "/api/v1/spans" | "/api/v1/spans/batch" => match resolve_request_branch_opt(req, None) {
+                Some(b) => b != crate::storage::branching::MAIN_BRANCH,
+                None => body_may_name_branch(&req.body),
+            },
+            "/v1/traces" => resolve_request_branch_opt(req, None)
+                .is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH),
+            _ => {
+                segs.len() == 5
+                    && segs[0] == "api"
+                    && segs[1] == "v1"
+                    && segs[2] == "branches"
+                    && segs[4] == "spans"
+            }
+        },
+        "DELETE" => {
+            req.path.starts_with("/api/v1/branches/")
+                || (segs.len() == 5
+                    && segs[0] == "api"
+                    && segs[1] == "v1"
+                    && segs[2] == "streaming"
+                    && segs[3] == "rollups")
+        }
+        _ => false,
+    }
+}
+
+fn pre_check_branch_spans_ingest(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    branch_override: Option<&str>,
+) -> crate::error::Result<bool> {
+    db.check_span_write_rbac(principal.resolved_role.as_deref())?;
+    if let Err(msg) = requested_lww_scope(parse_query_param(&req.query, "lww_scope"), principal) {
+        return Err(crate::error::DbError::PermissionDenied(msg));
+    }
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return Ok(false);
+    };
+    let Ok(mut val) = json::parse(body_str) else {
+        return Ok(false);
+    };
+    let resolved_branch = branch_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| resolve_request_branch_opt(req, Some(&val)))
+        .filter(|b| b != crate::storage::branching::MAIN_BRANCH);
+    let Some(br) = resolved_branch else {
+        return Ok(false);
+    };
+    // Matches `MAX_INGEST_BATCH_SPANS` in `handle_ingest_spans_impl`.
+    const MAX_PRECHECK_INGEST_BATCH_SPANS: usize = 10_000;
+    let spans = match parse_http_ingest_spans_from_json(
+        db,
+        &mut val,
+        principal,
+        false,
+        MAX_PRECHECK_INGEST_BATCH_SPANS,
+    ) {
+        Ok(s) => s,
+        Err((403, msg)) => return Err(crate::error::DbError::PermissionDenied(msg)),
+        Err(_) => return Ok(false),
+    };
+    let body_tenant = json_opt_tenant(&val).ok().flatten();
+    let q_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let scope = match resolve_branch_tenant_required_scoped(
+        db,
+        principal,
+        body_tenant.as_deref().or(q_tenant.as_deref()),
+    ) {
+        Ok(s) => s,
+        Err(e) => return map_precheck_db_err(e, true),
+    };
+    if !spans.is_empty() {
+        let t = db.resolve_existing_branch_tenant(&br, &scope);
+        if let Err(e) = db.branches.check_branch_exists(&br, &t) {
+            return map_precheck_db_err(e, true);
+        }
+    }
+    Ok(true)
+}
+
+fn pre_check_otlp_branch_ingest(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<bool> {
+    let Some(br) = resolve_request_branch_opt(req, None)
+        .filter(|b| b != crate::storage::branching::MAIN_BRANCH)
+    else {
+        return Ok(false);
+    };
+    if let Err(e) = db.check_span_write_rbac(principal.resolved_role.as_deref()) {
+        return map_precheck_db_err(e, false);
+    }
+    if let Err(msg) = requested_lww_scope(parse_query_param(&req.query, "lww_scope"), principal) {
+        return Err(crate::error::DbError::PermissionDenied(msg));
+    }
+    let body_cow: std::borrow::Cow<'_, [u8]> = if let Some(ce) = req.headers.get("content-encoding")
+    {
+        match crate::server::http::decompress_http_request_body(
+            &req.body,
+            ce,
+            crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+        ) {
+            Ok(decompressed) => std::borrow::Cow::Owned(decompressed),
+            Err(_) => return Ok(false),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(&req.body)
+    };
+    let body_bytes: &[u8] = body_cow.as_ref();
+    let parsed_spans = if req.is_otlp_protobuf() {
+        crate::ingest::otlp::parse_otlp_protobuf(body_bytes)
+    } else {
+        let Ok(s) = std::str::from_utf8(body_bytes) else {
+            return Ok(false);
+        };
+        if s.contains("__trajectdb_raw_") {
+            let Ok(mut parsed) = json::parse(s) else {
+                return Ok(false);
+            };
+            strip_spoofed_otlp_json_value(&mut parsed);
+            crate::ingest::otlp::parse_otlp_json(&parsed.to_canonical_string())
+        } else {
+            crate::ingest::otlp::parse_otlp_json(s)
+        }
+    };
+    let mut spans = match parsed_spans {
+        Ok(s) => s,
+        Err(e @ crate::error::DbError::InvalidArgument(_)) => {
+            return map_precheck_db_err(e, false);
+        }
+        Err(_) => return Ok(false),
+    };
+    if let Err(msg) = check_span_write_rls_scope(db, principal, &mut spans) {
+        return Err(crate::error::DbError::PermissionDenied(msg));
+    }
+    if !principal.can_write {
+        return Err(crate::error::DbError::PermissionDenied(
+            "forbidden: role lacks write privileges".into(),
+        ));
+    }
+    let req_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let scope = match resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return map_precheck_db_err(e, true),
+    };
+    if !spans.is_empty() {
+        let eff_tenant = db.resolve_existing_branch_tenant(&br, &scope);
+        if let Err(e) = db.branches.check_branch_exists(&br, &eff_tenant) {
+            return map_precheck_db_err(e, true);
+        }
+    }
+    Ok(true)
+}
+
+/// Read-only leader pre-check for branch, streaming rollup, and training-priority REST writes.
+///
+/// Reuses the route handlers' tenant-scope and object-lookup functions so caller tenant refusals
+/// (403) and missing branch/parent/rollup refusals (404, honoring `if_exists`) are answered before
+/// entering the Multi-Raft log. Unreadable or invalid request payloads pass through untouched so
+/// normal handler validation produces the exact client error.
+///
+/// Returns `Ok(true)` when a catalog- or apply-level-dependent check ran for the request, and
+/// `Ok(false)` when the request did not require this check (or had an unreadable payload).
+pub(crate) fn pre_check_local_http_write_branch_rollup_priority(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<bool> {
+    let trimmed = req
+        .path
+        .strip_prefix('/')
+        .unwrap_or(req.path.as_str())
+        .trim_end_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+
+    let pass_invalid = |res: crate::error::Result<()>| -> crate::error::Result<bool> {
+        match res {
+            Ok(()) => Ok(true),
+            Err(e) => map_precheck_db_err(e, true),
+        }
+    };
+
+    match req.method.as_str() {
+        "POST" => match req.path.as_str() {
+            "/api/v1/branches" => {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let name = match json_req_str(&val, &["name", "branch", "branch_name"], "name") {
+                    Ok(n) => n,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let description = val
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if description.len() > 4096 {
+                    return Ok(false);
+                }
+                let req_tenant = match json_opt_tenant(&val) {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let eff_scope = match resolve_branch_tenant_required_scoped(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                if eff_scope
+                    .legacy_bare
+                    .as_deref()
+                    .is_some_and(|legacy| db.branches.has_branch(name, legacy))
+                {
+                    return map_precheck_db_err(
+                        crate::error::DbError::InvalidArgument(format!(
+                            "branch '{name}' already exists for tenant '{}'",
+                            eff_scope.canonical
+                        )),
+                        true,
+                    );
+                }
+                let parent = val
+                    .get("parent")
+                    .or_else(|| val.get("parent_branch"))
+                    .or_else(|| val.get("from"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let parent_tenant = parent
+                    .map(|p| db.resolve_existing_branch_tenant(p, &eff_scope))
+                    .unwrap_or_else(|| eff_scope.canonical.clone());
+                if let Err(e) = crate::storage::branching::validate_branch_name(name) {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) =
+                    crate::storage::branching::validate_tenant_id(&eff_scope.canonical)
+                {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) = crate::storage::branching::validate_tenant_id(&parent_tenant) {
+                    return map_precheck_db_err(e, true);
+                }
+                if name == crate::storage::branching::MAIN_BRANCH {
+                    return Ok(true);
+                }
+                if let Some(p) = parent
+                    && let Err(e) = crate::storage::branching::validate_branch_name(p)
+                {
+                    return map_precheck_db_err(e, true);
+                }
+                if db.branches.has_branch(name, &eff_scope.canonical) {
+                    return map_precheck_db_err(
+                        crate::error::DbError::InvalidArgument(format!(
+                            "branch '{name}' already exists for tenant '{}'",
+                            eff_scope.canonical
+                        )),
+                        true,
+                    );
+                }
+                if let Some(p) = parent
+                    && p != crate::storage::branching::MAIN_BRANCH
+                    && !db.branches.has_branch(p, &parent_tenant)
+                {
+                    return Err(crate::error::DbError::NotFound(format!(
+                        "parent branch '{p}' not found for tenant '{}'",
+                        eff_scope.canonical
+                    )));
+                }
+                Ok(true)
+            }
+            "/api/v1/branches/merge" => {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let source = match json_req_str(&val, &["source", "source_branch"], "source") {
+                    Ok(s) => s,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let target = match json_req_str(&val, &["target", "target_branch"], "target") {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                if let Err(e) = parse_merge_policy_json(&val) {
+                    return map_precheck_db_err(e, false);
+                }
+                let req_tenant = match json_opt_tenant(&val) {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let eff_scope = match resolve_branch_tenant_required_scoped(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                let source_tenant = db.resolve_existing_branch_tenant(source, &eff_scope);
+                let target_tenant = db.resolve_existing_branch_tenant(target, &eff_scope);
+                if let Err(e) = crate::storage::branching::validate_branch_name(source) {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) = crate::storage::branching::validate_branch_name(target) {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) = crate::storage::branching::validate_tenant_id(&source_tenant) {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) = crate::storage::branching::validate_tenant_id(&target_tenant) {
+                    return map_precheck_db_err(e, true);
+                }
+                if source == target {
+                    return Ok(true);
+                }
+                pass_invalid(
+                    db.branches
+                        .check_branch_exists(source, &source_tenant)
+                        .and_then(|()| db.branches.check_branch_exists(target, &target_tenant)),
+                )
+            }
+            "/api/v1/branches/drop" => {
+                if !principal.is_admin {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: admin/superuser privilege required".into(),
+                    ));
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let name = match json_req_str(&val, &["name", "branch", "branch_name"], "name") {
+                    Ok(n) => n,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let req_tenant = match json_opt_tenant(&val) {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let if_exists = match json_opt_bool(&val, "if_exists", false) {
+                    Ok(b) => b,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    return Ok(false);
+                }
+                let eff_scope = match resolve_branch_tenant_required_scoped(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                let eff_tenant = db.resolve_existing_branch_tenant(clean_name, &eff_scope);
+                if let Err(e) = crate::storage::branching::validate_branch_name(clean_name) {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) = crate::storage::branching::validate_tenant_id(&eff_tenant) {
+                    return map_precheck_db_err(e, true);
+                }
+                if if_exists || clean_name == crate::storage::branching::MAIN_BRANCH {
+                    return Ok(true);
+                }
+                pass_invalid(db.branches.check_branch_exists(clean_name, &eff_tenant))
+            }
+            "/api/v1/streaming/rollups" => {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                if req.body.len() > MAX_HTTP_V110_CONTROL_BODY_BYTES {
+                    return Ok(false);
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let req_tenant = match json_opt_tenant(&val) {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let eff_tenant = match resolve_v190_tenant_filter(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(t) => t.unwrap_or_default(),
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                let (def, if_not_exists) = match parse_rollup_view_create_input(&val, eff_tenant, 0)
+                {
+                    Ok(v) => v,
+                    Err(crate::error::DbError::PayloadTooLarge(_)) => return Ok(true),
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                if if_not_exists && db.has_rollup_view(&def.name, &def.tenant_id)? {
+                    return Ok(true);
+                }
+                if let Err(e) = def.validate() {
+                    return map_precheck_db_err(e, true);
+                }
+                if !if_not_exists && db.has_rollup_view(&def.name, &def.tenant_id)? {
+                    return map_precheck_db_err(
+                        crate::error::DbError::InvalidArgument(format!(
+                            "rollup view '{}' already exists for tenant '{}'",
+                            def.name, def.tenant_id
+                        )),
+                        true,
+                    );
+                }
+                Ok(true)
+            }
+            "/api/v1/training/per/priorities" => {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                if req.body.len() > MAX_HTTP_PER_BODY_BYTES {
+                    return Ok(false);
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let req_tenant = match json_opt_tenant(&val) {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                pass_invalid(
+                    resolve_v190_tenant_required(db, principal, req_tenant.as_deref()).map(|_| ()),
+                )
+            }
+            "/api/v1/spans" | "/api/v1/spans/batch" => {
+                pre_check_branch_spans_ingest(db, req, principal, None)
+            }
+            "/v1/traces" => pre_check_otlp_branch_ingest(db, req, principal),
+            _ if segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "branches"
+                && segs[4] == "spans" =>
+            {
+                let name = url_decode_path_segment(segs[3]);
+                pre_check_branch_spans_ingest(db, req, principal, Some(&name))
+            }
+            _ => Ok(false),
+        },
+        "DELETE" => {
+            if req.path.starts_with("/api/v1/branches/") {
+                if !principal.is_admin {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: admin/superuser privilege required".into(),
+                    ));
+                }
+                let raw_name = req.path["/api/v1/branches/".len()..].trim_end_matches('/');
+                let name = url_decode_path_segment(raw_name);
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    return Ok(false);
+                }
+                let req_tenant = parse_query_param(&req.query, "tenant")
+                    .or_else(|| parse_query_param(&req.query, "tenant_id"));
+                let if_exists = matches!(
+                    parse_query_param(&req.query, "if_exists").as_deref(),
+                    Some("1") | Some("true") | Some("TRUE")
+                );
+                let eff_scope = match resolve_branch_tenant_required_scoped(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                let eff_tenant = db.resolve_existing_branch_tenant(clean_name, &eff_scope);
+                if let Err(e) = crate::storage::branching::validate_branch_name(clean_name) {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) = crate::storage::branching::validate_tenant_id(&eff_tenant) {
+                    return map_precheck_db_err(e, true);
+                }
+                if if_exists || clean_name == crate::storage::branching::MAIN_BRANCH {
+                    return Ok(true);
+                }
+                return pass_invalid(db.branches.check_branch_exists(clean_name, &eff_tenant));
+            }
+            if segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "streaming"
+                && segs[3] == "rollups"
+            {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                let name = url_decode_path_segment(segs[4]);
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    return Ok(false);
+                }
+                let req_tenant = parse_query_param(&req.query, "tenant_id")
+                    .or_else(|| parse_query_param(&req.query, "tenant"));
+                let if_exists = parse_query_bool_flag(&req.query, "if_exists", false);
+                let tenant_scope = match resolve_v190_tenant_filter(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                return pass_invalid(
+                    db.resolve_rollup_view_drop_slot(
+                        clean_name,
+                        tenant_scope.as_deref(),
+                        if_exists,
+                        !principal.is_admin,
+                    )
+                    .map(|_| ()),
+                );
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -8538,7 +9171,7 @@ fn handle_query_get(
         .get("x-trajectdb-exclude-migrated-to")
         .and_then(|v| crate::query::executor::RebalanceExcludeFilter::parse_header(v))
         .map(std::sync::Arc::new);
-    // HTTP `GET /api/v1/query` is always strictly read-only (`TRA-52`): browsers omit `Origin`
+    // HTTP `GET /api/v1/query` is always strictly read-only: browsers omit `Origin`
     // on no-cors GETs, so mutating SQL must use `POST`.
     let read_only = true;
     let branch_opt = resolve_request_branch_opt(req, None);
@@ -8869,6 +9502,7 @@ fn execute_audited_http_query_with_filter(
     let eff_branch = branch
         .map(str::trim)
         .filter(|b| !b.is_empty() && *b != crate::storage::branching::MAIN_BRANCH);
+    let width_report_scope = want_tdbr.then(crate::query::executor::WidthReportScope::enter);
     let (query_res, saw_named_encrypted_col) =
         crate::storage::custom_tables::track_named_encrypted_col_reads(|| {
             crate::query::executor::with_internal_dremel_aggs_allowed(
@@ -8994,11 +9628,15 @@ fn execute_audited_http_query_with_filter(
                 normalize_custom_table_datetime_int_cells(db, sql, active_db, &mut res);
                 HttpResponse::json(200, res.to_json().to_canonical_string())
             };
-            if saw_named_encrypted_col {
+            let mut resp = if saw_named_encrypted_col {
                 resp.with_header("X-TrajectDB-No-Coord-Cache", "1")
             } else {
                 resp
+            };
+            if let Some(hdr) = width_report_scope.as_ref().and_then(|s| s.header_value()) {
+                resp = resp.with_header(crate::query::executor::VECTOR_WIDTH_REPORT_HEADER, hdr);
             }
+            resp
         }
         Err(e) => query_error_response(&e),
     }
@@ -9020,7 +9658,7 @@ pub(crate) fn query_error_response(e: &crate::error::DbError) -> HttpResponse {
 }
 
 /// HTTP status and `X-TrajectDB-Error-Class` value for a `DbError`, decided by the error
-/// variant (shared by the SQL route and the ClickHouse HTTP write legs, `TRA-62`/`TRA-63`).
+/// variant (shared by the SQL route and the ClickHouse HTTP write legs).
 pub(crate) fn db_error_http_class(e: &crate::error::DbError) -> (u16, &'static str) {
     use crate::error::DbError;
     match e {
@@ -9387,7 +10025,7 @@ pub(crate) fn detect_array_param_context(before: &str, after: &str) -> ArrayPara
 fn sql_quote_string_literal(s: &str) -> String {
     // Escape backslashes FIRST so substituted ClickHouse HTTP parameters are 100% SQL-injection-proof
     // under `SqlDialect::ClickHouse` (where `\'`, `\\`, `\0` are decoded), while keeping `''` for
-    // single quotes (`TRA-21`).
+    // single quotes.
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -9874,7 +10512,7 @@ fn push_ch_http_sql_bounded(
 /// Safely substitute ClickHouse HTTP `{param:Type}` (including `{ name : Type }`) and `%(param)s`
 /// placeholders from `?param_*` query params ONLY outside SQL string literals & comments, using
 /// the exact same ClickHouse literal scanner (`lexer::scan_clickhouse_quoted_literal`) shared with
-/// Native TCP (`:9000`) and `SqlDialect::ClickHouse` (`TRA-21`).
+/// Native TCP (`:9000`) and `SqlDialect::ClickHouse`.
 pub(crate) fn substitute_clickhouse_params(
     sql: &str,
     params: &BTreeMap<String, String>,
@@ -9890,14 +10528,23 @@ pub(crate) fn substitute_clickhouse_params_with_max_bytes(
     params: &BTreeMap<String, String>,
     max_out_bytes: Option<usize>,
 ) -> std::result::Result<String, String> {
+    let legacy_param_binding = crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING,
+    );
+    substitute_clickhouse_params_with_options(sql, params, max_out_bytes, legacy_param_binding)
+}
+
+fn substitute_clickhouse_params_with_options(
+    sql: &str,
+    params: &BTreeMap<String, String>,
+    max_out_bytes: Option<usize>,
+    legacy_param_binding: bool,
+) -> std::result::Result<String, String> {
     if let Some(limit) = max_out_bytes
         && sql.len() > limit
     {
         return Err(format!("SQL query exceeds {limit} byte limit"));
     }
-    let legacy_param_binding = crate::cluster::apply_level::replicated_apply_below(
-        crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING,
-    );
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let cap = match max_out_bytes {
@@ -10448,7 +11095,7 @@ fn clickhouse_http_error(
 }
 
 /// ClickHouse HTTP error for a failed write leg, tagged with `X-TrajectDB-Error-Class` from the
-/// error variant (`TRA-62`, `TRA-63`). Multi-Raft `ApplyLocalHttpWrite` apply halts on a
+/// error variant. Multi-Raft `ApplyLocalHttpWrite` apply halts on a
 /// node-local class instead of recording the error and skipping the committed entry, so an error
 /// raised after the rows became durable (MV feed, stateless sync) is retried on that replica,
 /// where the Raft step cursors skip the durable insert and feed each MV exactly once.
@@ -10479,7 +11126,7 @@ fn clickhouse_write_db_error(
         .with_header("X-TrajectDB-Error-Class", cls)
 }
 
-/// `map_db_error_to_clickhouse_http` response for a failed write leg (`TRA-62`).
+/// `map_db_error_to_clickhouse_http` response for a failed write leg.
 /// - A 400 carries the variant's `X-TrajectDB-Error-Class`, so Multi-Raft apply never scans a
 ///   client error body that echoes caller text.
 /// - A 5xx carries a class only for node-local variants. A 5xx for any other variant (for
@@ -11019,7 +11666,7 @@ pub(crate) fn replace_current_database_calls(
             out.push_str(&sql[start..i]);
             continue;
         }
-        // Single-quoted strings: honor ClickHouse backslash escaping on ClickHouse endpoints (`TRA-21`),
+        // Single-quoted strings: honor ClickHouse backslash escaping on ClickHouse endpoints,
         // and standard-conforming strings (`\` literal) on Standard SQL endpoints!
         if b == b'\'' {
             let start = i;
@@ -11524,7 +12171,7 @@ fn join_clickhouse_http_sql(q_param: String, body_str: &str) -> String {
 /// substitution are not applied. `None` when the handler takes the request as a `FORMAT Native`
 /// / `JSONEachRow` insert (its rows are not SQL), or when it refuses the body (it does not
 /// decompress or is not UTF-8). The Multi-Raft leader's checks read this text so they judge the
-/// statement replicas run (`TRA-21`, `TRA-181`).
+/// statement replicas run.
 pub(crate) fn clickhouse_http_handler_sql(req: &HttpRequest) -> Option<String> {
     let body: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
         Some(ce) => std::borrow::Cow::Owned(
@@ -11544,6 +12191,23 @@ pub(crate) fn clickhouse_http_handler_sql(req: &HttpRequest) -> Option<String> {
     let body_str = std::str::from_utf8(&body).ok()?;
     let sql = join_clickhouse_http_sql(q_param, body_str);
     Some(strip_trailing_clickhouse_format(&sql).0)
+}
+
+/// Return the ClickHouse HTTP SQL text after applying `?param_*` substitution using the exact
+/// `legacy_param_binding` mode that replicas will use at apply time. Returns `None` for non-SQL
+/// (`FORMAT Native` / `JSONEachRow`) inserts or bodies that fail decompression / UTF-8 decoding.
+pub(crate) fn clickhouse_http_substituted_sql(
+    req: &HttpRequest,
+    legacy_param_binding: bool,
+) -> Option<std::result::Result<String, String>> {
+    let stripped = clickhouse_http_handler_sql(req)?;
+    let ch_params = extract_clickhouse_query_params(&req.query);
+    Some(substitute_clickhouse_params_with_options(
+        &stripped,
+        &ch_params,
+        Some(MAX_EXPANDED_SQL_BYTES),
+        legacy_param_binding,
+    ))
 }
 
 /// Extracted LWW span batch from an HTTP write request for Multi-Raft pre-propose gating.
@@ -12577,7 +13241,7 @@ enum ClickHouseHttpInsertTarget {
 /// Resolve the target of a ClickHouse HTTP `INSERT ... FORMAT` to its insert kind and stored
 /// name, exactly as `handle_clickhouse_http` writes it. `target_low` is the lowercased bare name
 /// and `table_name` the case-preserved bare name. Shared with the Multi-Raft leader pre-check so
-/// both agree on what exists (`TRA-62`).
+/// both agree on what exists.
 fn resolve_clickhouse_http_insert_target(
     db: &TrajectDb,
     target_low: &str,
@@ -12614,7 +13278,7 @@ fn resolve_clickhouse_http_insert_target(
 }
 
 /// Leader-side existence check for a ClickHouse HTTP `INSERT ... FORMAT` that is about to be
-/// proposed to Multi-Raft as `ApplyLocalHttpWrite` (`TRA-62`). It resolves the table exactly as
+/// proposed to Multi-Raft as `ApplyLocalHttpWrite`. It resolves the table exactly as
 /// `handle_clickhouse_http` does at apply time and returns `InvalidArgument` when it is missing on
 /// the leader, so the write never enters the Raft log:
 /// - a typo or a table missing on every replica never makes every follower halt;
@@ -16151,7 +16815,7 @@ fn handle_cdc_stream(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(100);
     let fmt = parse_query_param(&req.query, "format").unwrap_or_else(|| "sse".into());
-    // TRA-365: the head header is read under the same bus lock as the page. A second read
+    // the head header is read under the same bus lock as the page. A second read
     // after the poll could include an event published in between that is not in the page.
     let polled = db.poll_events_checked_with_head(channel.as_deref(), since_seq, limit);
     let (events, page_head_seq) = match polled {
@@ -16786,7 +17450,7 @@ fn handle_vectors_search(
         Err(msg) => return HttpResponse::error_json(400, msg),
     };
 
-    // Fail-closed RBAC + RLS tenant enforcement (`TRA-149` / `TRA-46`).
+    // Fail-closed RBAC + RLS tenant enforcement.
     // Only superuser (including open-mode anonymous and static/OIDC admin) bypasses table ACL & RLS.
     let eff_tenant: Option<String> = if principal.is_superuser {
         req_tenant.map(str::to_string)
@@ -17383,7 +18047,7 @@ fn handle_get_annotations(
 
 /// Value of the first `key` parameter in a raw query string. The name and the value are each
 /// percent-decoded once (`+` is a space) before the name is compared, case-sensitively. Every
-/// leader-side check of a request must find parameters this way, as the handler does (`TRA-364`).
+/// leader-side check of a request must find parameters this way, as the handler does.
 pub(crate) fn parse_query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
@@ -17407,7 +18071,7 @@ pub(crate) struct QueryStringCredentials {
     pub(crate) clean_query: String,
 }
 
-/// Split the `?password=` and `?user=` credentials out of a raw query string (`TRA-364`): decoded
+/// Split the `?password=` and `?user=` credentials out of a raw query string: decoded
 /// name, exact case, first pair, as [`extract_supplied_api_key`] reads them for ClickHouse SQL
 /// requests. The Multi-Raft leader and the coordinator use this before proposing, without the
 /// handler's ClickHouse-SQL-only check, and they drop every credential-named pair from the query
@@ -18703,6 +19367,59 @@ fn build_autocomplete_json(
     Ok(JsonValue::Object(root))
 }
 
+/// Metadata-only coordinator-to-shard table routing probe (`POST /api/v1/internal/resolve-tables`).
+/// Classifies each requested table name in the active database using the caller's exact
+/// authenticated principal (`"customer"`, `"single_shard"`, or `"not_found"`) without loading rows
+/// or listing unrelated catalog entries.
+fn handle_internal_resolve_tables(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return HttpResponse::error_json(400, "invalid utf8 in resolve-tables request");
+    };
+    let Ok(val) = json::parse(body_str) else {
+        return HttpResponse::error_json(400, "invalid JSON in resolve-tables request");
+    };
+    let active_db = val
+        .get("database")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let Some(arr) = val.get("tables").and_then(|v| v.as_array()) else {
+        return HttpResponse::error_json(400, "missing 'tables' array in resolve-tables request");
+    };
+    if arr.len() > 1024 {
+        return HttpResponse::error_json(400, "too many tables in resolve-tables request");
+    }
+    let mut names = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return HttpResponse::error_json(400, "all entries in 'tables' must be strings");
+        };
+        names.push(s.to_string());
+    }
+    match crate::query::executor::resolve_table_routing_kinds_for_principal(
+        db,
+        principal,
+        active_db,
+        &names,
+    ) {
+        Ok(kinds) => {
+            let mut tbl_map = BTreeMap::new();
+            for (k, v) in kinds {
+                tbl_map.insert(k, JsonValue::String(v.to_string()));
+            }
+            let mut out = BTreeMap::new();
+            out.insert("tables".into(), JsonValue::Object(tbl_map));
+            HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
+        }
+        Err(e) => db_err_json_resp(&e),
+    }
+}
+
 /// Internal Distributed Arrow IPC Shuffle Streaming endpoint (`POST /api/v1/internal/shuffle`).
 /// Streams Arrow IPC batches for cross-shard JOINs (`table_scan`), cross-shard `users` /
 /// `conversations` entity rollups (`entity_accumulators`), and orphan-score trace lookups
@@ -18984,7 +19701,7 @@ fn handle_admin_record_migration(
     }
 
     // The statements below run as replicated apply, which skips the per-statement intent, so the
-    // whole migration takes one intent before anything runs (`TRA-88`). Applying a replicated
+    // whole migration takes one intent before anything runs. Applying a replicated
     // copy of this request skips it, as any replicated apply does.
     if let Err(e) = db.require_audit_intent(role, &format!("migration.record:{version}")) {
         return HttpResponse::error_json(e.http_status(), &e.to_string());
@@ -19192,10 +19909,10 @@ fn handle_admin_record_migration(
             }
         }
         // Role for the DML correlation check, normalized as the statement's execution normalizes
-        // it (`TRA-181`).
+        // it.
         let dml_role = role.map(str::to_ascii_lowercase);
         // A `down` statement also runs in replicated-apply mode, with the newer DML correlation
-        // checks off, so it gets the full check (`TRA-181`). Each inverse is checked right before
+        // checks off, so it gets the full check. Each inverse is checked right before
         // it runs, below. When it can be judged against the schema it will run on, it is also
         // checked here, so a refused `down` entry rejects the request before any statement runs:
         // the statements must all keep the schema, and the `down` entries are walked in the order
@@ -19261,6 +19978,35 @@ fn handle_admin_record_migration(
                 Ok(n) => n,
                 Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
             };
+        if !replicated {
+            let mut batch: Vec<crate::query::ast::Statement> =
+                parsed_stmts[resume_from..].to_vec();
+            if let Some(ref down) = down_stmts {
+                for down_sql in down.iter().skip(resume_from).rev() {
+                    if !down_sql.is_empty()
+                        && let Ok(parsed_down) = crate::query::parser::parse_query(down_sql)
+                    {
+                        batch.push(parsed_down);
+                    }
+                }
+            }
+            if let Err(e) = crate::query::executor::pre_check_search_predicates_batch(
+                &batch,
+                crate::query::lexer::SqlDialect::Standard,
+                |name| db.get_prepared_statement_with_dialect(role, name).ok().flatten(),
+            ) {
+                let err_msg = format!("migration '{version}' refused: {e}");
+                let _ = db.audit_logger().log_event(
+                    role.unwrap_or("admin"),
+                    role.unwrap_or("admin"),
+                    "*",
+                    "migration.failed",
+                    err_msg.clone(),
+                    "error",
+                );
+                return HttpResponse::error_json(e.http_status(), &err_msg);
+            }
+        }
         if prior_steps.iter().any(|s| s.irreversible) {
             has_irreversible = true;
         }
@@ -19321,11 +20067,11 @@ fn handle_admin_record_migration(
             // `__default__`). They run in autocommit: on error only an open explicit transaction is
             // rolled back, and statements that completed before the failing one STAY applied. On
             // failure this node drops the objects it newly created and the reply reports them
-            // (`created_inverses`, `rolled_back_inverses`, `TRA-418`), so the coordinator can also
+            // (`created_inverses`, `rolled_back_inverses`), so the coordinator can also
             // compensate this shard through `/api/v1/admin/migrations/rollback` instead of leaving
             // unrecorded objects behind. Replicated apply runs with the newer DML correlation
             // checks off, so the full check runs first unless this request is itself being
-            // applied from a replicated log (`TRA-181`). It checks the caller's subquery table
+            // applied from a replicated log. It checks the caller's subquery table
             // grants first, with the role normalized as the statement's execution normalizes it.
             let run = crate::query::executor::pre_check_dml_correlation(
                 db,
@@ -19583,7 +20329,7 @@ fn handle_admin_record_migration(
 /// Run one inverse of a failed migration run (an automatic inverse or a user `down` statement) in
 /// the run's session. It runs in replicated-apply mode, where the newer DML correlation checks are
 /// off, so the full check runs first, against the schema it runs on, with the caller's role
-/// normalized as `dml_role` (`TRA-181`); the check does nothing while a replicated entry is
+/// normalized as `dml_role`; the check does nothing while a replicated entry is
 /// applied. Text that does not parse is left to execution, which reports the parse error.
 fn run_migration_inverse(
     db: &TrajectDb,
@@ -19872,7 +20618,7 @@ fn is_node_local_query_exec_message(msg: &str) -> bool {
 ///
 /// `deterministic_client` marks an error that follows from the statements and the replicated
 /// catalog. Multi-Raft apply records a migration reply tagged `deterministic_client` as the
-/// entry's outcome, also at HTTP 500 (`QueryExec`), at every apply level (`TRA-15`), so only
+/// entry's outcome, also at HTTP 500 (`QueryExec`), at every apply level, so only
 /// errors that fail the same way on every replica of one build may carry it. Local resources
 /// (I/O, storage, a full volume, an unavailable node, budgets, deadlines, locks) never do. `Codec` errors come from decoding data stored or encoded
 /// on this replica (for example a Bloom filter, a Merkle DAG node or the catalog file), so they
@@ -20271,7 +21017,7 @@ fn handle_admin_rollback_migration(
     let Ok(_mig_lock) = db.migration_exec_lock().lock() else {
         return HttpResponse::error_json(500, "migration execution lock poisoned");
     };
-    // One intent before any inverse statement runs or the record is removed (`TRA-88`).
+    // One intent before any inverse statement runs or the record is removed.
     if let Err(e) = db.require_audit_intent(role, &format!("migration.rollback:{version}")) {
         return HttpResponse::error_json(e.http_status(), &e.to_string());
     }
@@ -20304,6 +21050,13 @@ fn handle_admin_rollback_migration(
         ) {
             return HttpResponse::error_json(e.http_status(), &e.to_string());
         }
+        if let Err(e) = crate::query::executor::pre_check_search_predicates_batch(
+            &parsed_inverses,
+            crate::query::lexer::SqlDialect::Standard,
+            |name| db.get_prepared_statement_with_dialect(role, name).ok().flatten(),
+        ) {
+            return HttpResponse::error_json(e.http_status(), &e.to_string());
+        }
     }
     let mut rolled_back_stmts = 0usize;
     let rb_session = format!(
@@ -20315,7 +21068,7 @@ fn handle_admin_rollback_migration(
     let dml_role = role.map(str::to_ascii_lowercase);
     for (idx, sql) in inverse_sqls.iter().enumerate() {
         // Replicated apply runs with the newer DML correlation checks off, so the full check runs
-        // first unless this request is itself being applied from a replicated log (`TRA-181`).
+        // first unless this request is itself being applied from a replicated log.
         // It checks the caller's subquery table grants first, with the role normalized as the
         // statement's execution normalizes it.
         let run = crate::query::parser::parse_query(sql)
@@ -25698,7 +26451,7 @@ fn handle_edge_sync_push_with_compat(
             }
         }
         {
-            // TRA-19: take the Merkle write lock through the engine helper so the read-only
+            // take the Merkle write lock through the engine helper so the read-only
             // latches (including `forced_read_only` after a failed tape restore) are checked
             // while the lock is held, never through a stale pack descriptor.
             let mut guard = match db.merkle_write_lock() {
@@ -30762,7 +31515,7 @@ fn handle_security_compliance_report(
     }
 }
 
-/// `POST /api/v1/security/compliance-report/verify` (`TRA-72`): re-check a stored compliance
+/// `POST /api/v1/security/compliance-report/verify`: re-check a stored compliance
 /// bundle, or a saved `GET /api/v1/security/compliance-report` envelope, against this node's
 /// verified audit ledger. Read-only; superuser only.
 fn handle_security_compliance_verify(
@@ -30984,22 +31737,14 @@ pub(crate) fn pre_check_rollup_view_json(
     crate::streaming::incremental_mv::validate_rollup_group_by_fields(&group_by_fields)
 }
 
-fn exec_create_rollup_view_json(
-    db: &TrajectDb,
+fn parse_rollup_view_create_input(
     val: &JsonValue,
-    principal: &AuthenticatedPrincipal,
-) -> crate::error::Result<JsonValue> {
+    eff_tenant: String,
+    created_ns: u64,
+) -> crate::error::Result<(crate::streaming::incremental_mv::RollupViewDef, bool)> {
     use crate::streaming::incremental_mv::{
         RollupFilter, RollupViewDef, DEFAULT_MAX_GROUPS_PER_VIEW,
     };
-    if !principal_can_write_globally(db, principal) {
-        return Err(crate::error::DbError::PermissionDenied(
-            "forbidden: role lacks write privileges to create rollup views".into(),
-        ));
-    }
-    let req_tenant = json_opt_tenant(val)?;
-    let eff_tenant = resolve_v190_tenant_filter(db, principal, req_tenant.as_deref())?
-        .unwrap_or_default();
     let name = json_req_str(val, &["name", "view_name"], "name")?.trim().to_string();
     let if_not_exists = json_opt_bool(val, "if_not_exists", false)?;
 
@@ -31080,31 +31825,58 @@ fn exec_create_rollup_view_json(
         1_000_000,
     )?;
 
+    Ok((
+        RollupViewDef {
+            name,
+            tenant_id: eff_tenant,
+            time_bucket_ns,
+            group_by_fields,
+            where_filters,
+            metrics,
+            max_groups_per_view,
+            created_ns,
+        },
+        if_not_exists,
+    ))
+}
+
+fn exec_create_rollup_view_json(
+    db: &TrajectDb,
+    val: &JsonValue,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<JsonValue> {
+    if !principal_can_write_globally(db, principal) {
+        return Err(crate::error::DbError::PermissionDenied(
+            "forbidden: role lacks write privileges to create rollup views".into(),
+        ));
+    }
+    let req_tenant = json_opt_tenant(val)?;
+    let eff_tenant = resolve_v190_tenant_filter(db, principal, req_tenant.as_deref())?
+        .unwrap_or_default();
+    let (def, if_not_exists) = parse_rollup_view_create_input(
+        val,
+        eff_tenant,
+        crate::model::ids::now_unix_nanos(),
+    )?;
+
     if if_not_exists {
-        let existing = db.list_rollup_views(Some(&eff_tenant))?;
+        let existing = db.list_rollup_views(Some(&def.tenant_id))?;
         if let Some(found) = existing
             .into_iter()
-            .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+            .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(def.name.as_str()))
         {
             let mut m = BTreeMap::new();
             m.insert("status".into(), JsonValue::String("exists".into()));
-            m.insert("name".into(), JsonValue::String(name));
-            m.insert("tenant_id".into(), JsonValue::String(eff_tenant));
+            m.insert("name".into(), JsonValue::String(def.name));
+            m.insert("tenant_id".into(), JsonValue::String(def.tenant_id));
             m.insert("view".into(), found);
             return Ok(JsonValue::Object(m));
         }
     }
 
-    let def = RollupViewDef {
-        name: name.clone(),
-        tenant_id: eff_tenant.clone(),
-        time_bucket_ns,
-        group_by_fields,
-        where_filters,
-        metrics,
-        max_groups_per_view,
-        created_ns: crate::model::ids::now_unix_nanos(),
-    };
+    let name = def.name.clone();
+    let eff_tenant = def.tenant_id.clone();
+    let time_bucket_ns = def.time_bucket_ns;
     let view_json = def.to_json();
     let metrics_count = def.metrics.len();
     db.create_rollup_view(def)?;
@@ -31613,7 +32385,7 @@ fn parse_cdc_sink_def_json(
                         ));
                     };
                     // Auto-promote sensitive headers to `secret_headers` so credentials passed via
-                    // `headers` are ALWAYS redacted and KMS-protected (`[RT5-P1-3]`).
+                    // `headers` are ALWAYS redacted and KMS-protected.
                     if is_sensitive_webhook_header_name(k) {
                         secret_headers.insert(k.clone(), SecretString::new(s));
                     } else {
@@ -31876,7 +32648,7 @@ fn handle_register_stream_source(
     // Fail closed at registration time if broker endpoints violate SSRF policy.
     // Note: do NOT persist `allow_private_endpoints_for_test = true` onto the stored source
     // definition; the runtime `--allow-private-stream-brokers` flag is checked dynamically at
-    // registration and connect time while link-local/cloud-metadata IPs remain permanently blocked (`TRA-4`).
+    // registration and connect time while link-local/cloud-metadata IPs remain permanently blocked.
     let allow_private = db.allow_private_stream_brokers();
     if let Err(e) = validate_stream_source_ssrf_for_http(&def, allow_private) {
         return db_err_to_http_resp(e);
@@ -32645,7 +33417,7 @@ fn parse_external_time_travel_json(
 }
 
 /// Fail-closed HTTP/MCP tenant + explicit `allowed_tables` resolver for external lakehouse
-/// listing and querying (`[RT5-P0-1]` & `[RT5-P0-3]`).
+/// listing and querying.
 fn resolve_lake_tenant_scope_http(
     db: &TrajectDb,
     principal: &AuthenticatedPrincipal,
@@ -34305,7 +35077,7 @@ mod edge_sync_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TRA-181: a `down` statement runs in replicated-apply mode, with the newer DML correlation
+    /// a `down` statement runs in replicated-apply mode, with the newer DML correlation
     /// checks off, so it gets the full check. When every statement keeps the schema, a correlated
     /// `down` entry rejects the request before any statement runs. Otherwise it is checked right
     /// before it would run, and refused there: it is listed but not rolled back. An uncorrelated
@@ -37670,6 +38442,126 @@ mod route_fence_http_tests {
 
         drop(stateless_db);
         drop(local_db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn branch_span_write_predicate_checks_leading_brace_and_unicode_escapes() {
+        let make_req = |path: &str, query: &str, body: &str, branch_hdr: Option<&str>| {
+            let mut headers = HashMap::new();
+            if let Some(b) = branch_hdr {
+                headers.insert("x-trajectdb-branch".into(), b.into());
+            }
+            HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            }
+        };
+
+        // JSON arrays cannot carry a top-level `branch` key, even if `"branch"` appears in a span body.
+        assert!(!is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans/batch",
+            "",
+            r#"[{"trace_id":"01","name":"mentions branch and \u0062ranch"}]"#,
+            None,
+        )));
+        // Header or query branch on an array batch still triggers pre-check (unless main).
+        assert!(is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans/batch",
+            "",
+            r#"[{"trace_id":"01","name":"plain"}]"#,
+            Some("typo"),
+        )));
+        assert!(is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans",
+            "branch=typo",
+            r#"[{"trace_id":"01"}]"#,
+            None,
+        )));
+        assert!(!is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans/batch",
+            "branch=main",
+            r#"{"branch":"typo","spans":[]}"#,
+            None,
+        )));
+        // JSON objects carrying `branch` or a `\u` escape (with optional leading JSON whitespace) trigger pre-check.
+        assert!(is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans",
+            "",
+            r#"{"branch":"typo","trace_id":"01"}"#,
+            None,
+        )));
+        assert!(is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans",
+            "",
+            "  \n\t{\"\\u0062ranch\":\"typo\",\"trace_id\":\"01\"}",
+            None,
+        )));
+        assert!(!is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans",
+            "",
+            r#"{"trace_id":"01","name":"plain"}"#,
+            None,
+        )));
+    }
+
+    #[test]
+    fn rollup_drop_checks_tenant_before_read_only_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_rollup_drop_ro_order_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["admin-key".into()];
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE ROLE w WRITE API_KEY 'w-key'").unwrap();
+        db.set_forced_read_only_for_test(true);
+
+        let make_delete = |key: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("x-api-key".into(), key.into());
+            HttpRequest {
+                method: "DELETE".into(),
+                path: "/api/v1/streaming/rollups/missing_rv".into(),
+                query: String::new(),
+                headers,
+                body: Vec::new(),
+            }
+        };
+
+        // Non-admin role lacking spans SELECT fails the tenant check BEFORE `ensure_writable()`.
+        let resp_w = handle_request(&db, &make_delete("w-key"));
+        assert_eq!(resp_w.status, 403, "resp_w body={}", String::from_utf8_lossy(&resp_w.body));
+        let body_w = String::from_utf8_lossy(&resp_w.body);
+        assert!(
+            body_w.contains("lacks SELECT privilege on table 'spans'"),
+            "expected tenant RBAC error before read-only error, got {body_w}"
+        );
+
+        // Admin passes tenant check and hits `ensure_writable()` BEFORE searching for the missing view (503, not 404).
+        let resp_admin = handle_request(&db, &make_delete("admin-key"));
+        assert_eq!(
+            resp_admin.status,
+            503,
+            "expected ensure_writable 503 before missing-view 404, got {}",
+            String::from_utf8_lossy(&resp_admin.body)
+        );
+        let body_admin = String::from_utf8_lossy(&resp_admin.body);
+        assert!(
+            body_admin.contains("read-only"),
+            "expected read-only error for admin, got {body_admin}"
+        );
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

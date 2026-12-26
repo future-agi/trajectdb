@@ -56,6 +56,12 @@ const MAX_JOURNAL_HISTORY: usize = 256;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+struct PairDigestError {
+    message: String,
+    source_digest: Option<PartitionDigest>,
+    target_digest: Option<PartitionDigest>,
+}
+
 // ── Backwards-Compatible Coordinator Rebalance State ──────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +69,7 @@ pub enum RebalancePhase {
     Preparing,
     Backfilling,
     Verifying,
-    /// Post-cutover roll-forward state (`TRA-18`): `target_ring` is live, source shards still
+    /// Post-cutover roll-forward state: `target_ring` is live, source shards still
     /// hold unpruned migrated traces, scatter-gather applies `X-TrajectDB-Exclude-Migrated-To`
     /// on all `pending_prune_sources`, and roll-forward retries until every source confirms prune.
     Pruning,
@@ -111,13 +117,13 @@ pub struct ActiveMigration {
     pub source_traces_pruned: u64,
     pub started_ns: u64,
     pub completed_ns: Option<u64>,
-    /// All pre-cutover source shards involved in this migration (`TRA-18`).
+    /// All pre-cutover source shards involved in this migration.
     pub source_shards: Vec<(u32, Vec<String>)>,
-    /// Source shards whose post-cutover final delta + prune have NOT yet completed (`TRA-18`).
+    /// Source shards whose post-cutover final delta + prune have NOT yet completed.
     pub pending_prune_sources: Vec<(u32, Vec<String>)>,
     /// Whether source pruning was requested on this rebalance (`true` by default).
     pub prune_source: bool,
-    /// Coordinator `route_epoch` stamped atomically at cutover (`TRA-18`).
+    /// Coordinator `route_epoch` stamped atomically at cutover.
     pub cutover_epoch: u64,
     /// Last transient post-cutover roll-forward error while remaining in `RebalancePhase::Pruning`.
     pub last_error: Option<String>,
@@ -1407,7 +1413,7 @@ impl JournalSnapshot {
 }
 
 /// Epochs are `u64`. Values above `i64::MAX` are written as exact decimal strings so a reload
-/// keeps them instead of a wrapped negative integer (`TRA-65`). Smaller values keep the JSON
+/// keeps them instead of a wrapped negative integer. Smaller values keep the JSON
 /// integer form, and the `as_u64` readers accept both.
 fn epoch_json(epoch: u64) -> JsonValue {
     match i64::try_from(epoch) {
@@ -3057,7 +3063,7 @@ pub struct ShardSplitController<T: ShardSplitTransport> {
 }
 
 /// A migration takes one route epoch on entry and one more at cutover or rollback, and one ring
-/// epoch at cutover. Reserve them before publishing dual-write state (`TRA-65`).
+/// epoch at cutover. Reserve them before publishing dual-write state.
 fn check_migration_epochs(route: u64, ring: u64) -> Result<()> {
     if route.checked_add(2).is_none() || ring.checked_add(1).is_none() {
         return Err(DbError::Storage("migration route or ring epoch exhausted".into()));
@@ -4152,9 +4158,9 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
             &mut migrated_traces,
         ) {
             Ok(pair) => pair,
-            Err((err_msg, sd, td)) => {
-                let aborted = self.abort_and_rollback(rec, err_msg)?;
-                return Ok(self.build_aborted_report(aborted, sd, td, started));
+            Err(err) => {
+                let aborted = self.abort_and_rollback(rec, err.message)?;
+                return Ok(self.build_aborted_report(aborted, err.source_digest, err.target_digest, started));
             }
         };
 
@@ -4188,10 +4194,8 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         // pruning executes OUTSIDE `route_epoch.write()`; until it finishes, `route_scatter_query`
         // excludes the unpruned migrated traces on source shards for the query shapes
         // `inject_exclude_trace_ids_sql` can rewrite.
-        type VerifyOutcome = std::result::Result<
-            (PartitionDigest, PartitionDigest),
-            (String, Option<PartitionDigest>, Option<PartitionDigest>),
-        >;
+        type VerifyOutcome =
+            std::result::Result<(PartitionDigest, PartitionDigest), Box<PairDigestError>>;
         let verify_result: VerifyOutcome = {
             let mut ep_w = self
                 .route_epoch
@@ -4199,13 +4203,17 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
             if !self.drain_all_in_flight(self.config.quiescence_timeout) {
-                Err((
-                    "timed out waiting for in-flight dual-writers before cutover".into(),
-                    None,
-                    None,
-                ))
+                Err(Box::new(PairDigestError {
+                    message: "timed out waiting for in-flight dual-writers before cutover".into(),
+                    source_digest: None,
+                    target_digest: None,
+                }))
             } else if let Some(dw_err) = self.take_dual_write_error() {
-                Err((dw_err, None, None))
+                Err(Box::new(PairDigestError {
+                    message: dw_err,
+                    source_digest: None,
+                    target_digest: None,
+                }))
             } else {
                 // Fold every trace dual-written during Phases 2-3 into `migrated_traces`.
                 if let Ok(mut dwt) = self.dual_written_traces.lock() {
@@ -4232,14 +4240,14 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                         .transport
                         .flush_shard(rec.new_shard_id, &rec.new_endpoints)
                     {
-                        Err(e) => Err((
-                            format!(
+                        Err(e) => Err(Box::new(PairDigestError {
+                            message: format!(
                                 "target shard {} verify flush failed: {e}",
                                 rec.new_shard_id
                             ),
-                            None,
-                            None,
-                        )),
+                            source_digest: None,
+                            target_digest: None,
+                        })),
                         Ok(()) => self.compute_pair_digests(
                             &source_endpoints,
                             &rec,
@@ -4255,8 +4263,8 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                     Err(e) => Err(e),
                     Ok((source_digest, target_digest)) => {
                         if !source_digest.matches(&target_digest) {
-                            Err((
-                                format!(
+                            Err(Box::new(PairDigestError {
+                                message: format!(
                                     "verification mismatch (fail-closed): source(spans={}, traces={}, blake3={}) != target(spans={}, traces={}, blake3={})",
                                     source_digest.span_count,
                                     source_digest.trace_count,
@@ -4265,9 +4273,9 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                                     target_digest.trace_count,
                                     target_digest.blake3_hex
                                 ),
-                                Some(source_digest),
-                                Some(target_digest),
-                            ))
+                                source_digest: Some(source_digest),
+                                target_digest: Some(target_digest),
+                            }))
                         } else {
                             let new_ring_epoch = self.ring_epoch.load(Ordering::Acquire) + 1;
                             rec.migrated_traces_by_source = migrated_traces
@@ -4297,11 +4305,11 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                                 new_ring_epoch,
                                 &rec.target_ring,
                             ) {
-                                Err(e) => Err((
-                                    format!("failed to persist Committed journal snapshot: {e}"),
-                                    Some(source_digest),
-                                    Some(target_digest),
-                                )),
+                                Err(e) => Err(Box::new(PairDigestError {
+                                    message: format!("failed to persist Committed journal snapshot: {e}"),
+                                    source_digest: Some(source_digest),
+                                    target_digest: Some(target_digest),
+                                })),
                                 Ok(next_records) => {
                                     // O(1) atomic in-memory cutover!
                                     {
@@ -4389,9 +4397,9 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                     record: rec,
                 })
             }
-            Err((reason, sd, td)) => {
-                let aborted = self.abort_and_rollback(rec, reason)?;
-                Ok(self.build_aborted_report(aborted, sd, td, started))
+            Err(err) => {
+                let aborted = self.abort_and_rollback(rec, err.message)?;
+                Ok(self.build_aborted_report(aborted, err.source_digest, err.target_digest, started))
             }
         }
     }
@@ -4571,7 +4579,6 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         Ok(())
     }
 
-    #[allow(clippy::type_complexity, clippy::result_large_err)]
     fn compute_pair_digests(
         &self,
         source_endpoints: &[(u32, Vec<String>)],
@@ -4580,12 +4587,13 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         tag: &str,
         max_attempts: u32,
         migrated_traces: &mut BTreeMap<u32, BTreeSet<String>>,
-    ) -> std::result::Result<
-        (PartitionDigest, PartitionDigest),
-        (String, Option<PartitionDigest>, Option<PartitionDigest>),
-    > {
+    ) -> std::result::Result<(PartitionDigest, PartitionDigest), Box<PairDigestError>> {
         if let Err(msg) = self.verify_spans_clear_modes_compatible(source_endpoints, rec) {
-            return Err((msg, None, None));
+            return Err(Box::new(PairDigestError {
+                message: msg,
+                source_digest: None,
+                target_digest: None,
+            }));
         }
         let mut source_parts = Vec::with_capacity(source_endpoints.len());
         for (src_sid, src_eps) in source_endpoints {
@@ -4619,11 +4627,13 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                     source_parts.push(d);
                 }
                 Err(e) => {
-                    return Err((
-                        format!("source shard {src_sid} verification digest failed: {e}"),
-                        None,
-                        None,
-                    ));
+                    return Err(Box::new(PairDigestError {
+                        message: format!(
+                            "source shard {src_sid} verification digest failed: {e}"
+                        ),
+                        source_digest: None,
+                        target_digest: None,
+                    }));
                 }
             }
         }
@@ -4650,14 +4660,14 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
             )
         };
         match tgt_res {
-            Err(e) => Err((
-                format!(
+            Err(e) => Err(Box::new(PairDigestError {
+                message: format!(
                     "target shard {} verification digest failed: {e}",
                     rec.new_shard_id
                 ),
-                Some(source_digest),
-                None,
-            )),
+                source_digest: Some(source_digest),
+                target_digest: None,
+            })),
             Ok(target_digest) => Ok((source_digest, target_digest)),
         }
     }
@@ -4988,7 +4998,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: journal and record epochs keep their exact value across a save and reload,
+    /// journal and record epochs keep their exact value across a save and reload,
     /// including values above `i64::MAX` that a JSON integer cannot hold.
     #[test]
     fn tra65_journal_epochs_survive_reload() {
@@ -5032,7 +5042,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: a migration reserves its route and ring epochs before it starts.
+    /// a migration reserves its route and ring epochs before it starts.
     #[test]
     fn tra65_migration_reserves_route_and_ring_epochs() {
         assert!(check_migration_epochs(0, 0).is_ok());
