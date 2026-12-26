@@ -11403,16 +11403,19 @@ fn execute_statement_inner_body(
                                     return Err(DbError::PermissionDenied(msg.clone()));
                                 }
                                 if let Some(err) = empty_ctx.take_eval_error()
-                                    && !in_replicated_apply_context()
-                                    && (matches!(
-                                        err,
-                                        DbError::Timeout(_) | DbError::QueryCancelled(_)
-                                    ) || (!col_exists
+                                    && ((!in_replicated_apply_context()
                                         && matches!(
-                                            &err,
-                                            DbError::InvalidArgument(msg)
-                                                if msg.contains("non-UTC timezone argument")
-                                        )))
+                                            err,
+                                            DbError::Timeout(_) | DbError::QueryCancelled(_)
+                                        ))
+                                        || (crate::cluster::apply_level::forwarded_apply_level()
+                                            .is_none()
+                                            && !col_exists
+                                            && matches!(
+                                                &err,
+                                                DbError::InvalidArgument(msg)
+                                                    if msg.contains("non-UTC timezone argument")
+                                            )))
                                 {
                                     return Err(err);
                                 }
@@ -11553,9 +11556,10 @@ fn execute_statement_inner_body(
                             return Err(DbError::PermissionDenied(msg.clone()));
                         }
                         if let Some(err) = empty_ctx.take_eval_error()
-                            && !in_replicated_apply_context()
-                            && (matches!(err, DbError::Timeout(_) | DbError::QueryCancelled(_))
-                                || (!table_exists
+                            && ((!in_replicated_apply_context()
+                                && matches!(err, DbError::Timeout(_) | DbError::QueryCancelled(_)))
+                                || (crate::cluster::apply_level::forwarded_apply_level().is_none()
+                                    && !table_exists
                                     && matches!(
                                         &err,
                                         DbError::InvalidArgument(msg)
@@ -56470,14 +56474,14 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         Expr::CountDistinct(_) | Expr::Lambda { .. } => JsonValue::Null,
         Expr::Function { name, args } => {
             let fn_upper = name.to_ascii_uppercase();
-            if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
-                && crate::cluster::apply_level::forwarded_apply_level().is_none()
-                && !stored_ttl_allow_non_utc_tz_active()
-                && !matches!(fn_upper.as_str(), "TODATETIME" | "TODATETIME64")
-                && !(is_zone_ignorable_parse_fn(&fn_upper)
-                    && args.first().is_some_and(zone_cannot_matter))
+            if !matches!(fn_upper.as_str(), "TODATETIME" | "TODATETIME64")
                 && let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
                 && let Some(tz_arg) = args.get(tz_idx)
+                && !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
+                && crate::cluster::apply_level::forwarded_apply_level().is_none()
+                && !stored_ttl_allow_non_utc_tz_active()
+                && !(is_zone_ignorable_parse_fn(&fn_upper)
+                    && args.first().is_some_and(zone_cannot_matter))
                 && !check_temporal_fn_tz_arg_runtime(name, &fn_upper, args.len(), tz_arg, row, ctx)
             {
                 return JsonValue::Null;
@@ -59074,13 +59078,13 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 };
                 let v = eval_expr(a, row, ctx);
-                if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
+                if let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
+                    && let Some(tz_arg) = args.get(tz_idx)
+                    && !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
                     && crate::cluster::apply_level::forwarded_apply_level().is_none()
                     && !stored_ttl_allow_non_utc_tz_active()
                     && !zone_cannot_matter(a)
                     && !runtime_val_zone_cannot_matter(&v)
-                    && let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
-                    && let Some(tz_arg) = args.get(tz_idx)
                     && !check_temporal_fn_tz_arg_runtime(
                         name,
                         &fn_upper,
@@ -66853,9 +66857,9 @@ pub(crate) fn with_stored_ttl_allow_non_utc_tz<R>(f: impl FnOnce() -> R) -> R {
 
 /// Enforce strict timezone validation for newly defined `TTL ... DELETE WHERE` rules: when
 /// non-UTC timezone refusal is active (direct DDL or apply level 3+), a temporal function's
-/// timezone argument must be omitted, `NULL`, or a pure constant evaluating to `NULL` or a UTC
-/// timezone name. Column-dependent or non-constant timezone arguments are refused so new delete
-/// rules cannot silently delete the wrong rows.
+/// timezone argument must be omitted, `NULL`, or a UTC timezone name written as text (including
+/// casts to text types). Computed, column-dependent, or non-UTC timezone arguments are refused so
+/// new delete rules cannot silently delete the wrong rows.
 pub(crate) fn validate_new_ttl_where_expr_tz(expr: &Expr) -> Result<()> {
     validate_temporal_fn_tz_args_in_expr(expr, true)
 }
@@ -66967,33 +66971,76 @@ fn is_epoch_digit_str(s: &str) -> bool {
         && t.parse::<i64>().is_ok()
 }
 
-fn is_timestamp_str_with_explicit_offset(s: &str) -> bool {
-    let t = s.trim();
-    let Some(sep_idx) = t.find(['T', 't', ' ']) else {
-        return false;
-    };
-    let date_part = &t[..sep_idx];
-    let time_and_tz = t[sep_idx + 1..].trim_start();
-    if date_part.len() < 8 || !time_and_tz.contains(':') {
-        return false;
-    }
-    if time_and_tz.ends_with('Z') || time_and_tz.ends_with('z') {
+fn is_valid_offset_tail(tail: &str) -> bool {
+    let tail = tail.trim();
+    if tail.eq_ignore_ascii_case("Z") {
         return true;
     }
-    let bytes = time_and_tz.as_bytes();
-    if bytes.len() >= 6 {
-        let suffix = &bytes[bytes.len() - 6..];
-        if matches!(suffix[0], b'+' | b'-')
-            && suffix[1].is_ascii_digit()
-            && suffix[2].is_ascii_digit()
-            && suffix[3] == b':'
-            && suffix[4].is_ascii_digit()
-            && suffix[5].is_ascii_digit()
-        {
-            return true;
-        }
+    let Some(rest) = tail.strip_prefix('+').or_else(|| tail.strip_prefix('-')) else {
+        return false;
+    };
+    let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
+        (h, m)
+    } else if rest.len() == 4 {
+        (&rest[0..2], &rest[2..4])
+    } else if rest.len() == 2 {
+        (rest, "00")
+    } else {
+        return false;
+    };
+    if hh.len() != 2
+        || mm.len() != 2
+        || !hh.bytes().all(|b| b.is_ascii_digit())
+        || !mm.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
     }
-    false
+    let (Ok(tzh), Ok(tzm)) = (hh.parse::<u8>(), mm.parse::<u8>()) else {
+        return false;
+    };
+    tzh <= 23 && tzm <= 59
+}
+
+fn is_timestamp_str_with_explicit_offset(s: &str) -> bool {
+    let t = s.trim();
+    if !t.is_ascii() {
+        return false;
+    }
+    let after_time = if t.len() >= 15
+        && matches!(t.as_bytes()[8], b'T' | b't')
+        && t[..8].bytes().all(|b| b.is_ascii_digit())
+        && t[9..15].bytes().all(|b| b.is_ascii_digit())
+    {
+        &t[15..]
+    } else {
+        let Some(sep_idx) = t.find(['T', 't', ' ']) else {
+            return false;
+        };
+        let date_part = &t[..sep_idx];
+        let time_and_tz = t[sep_idx + 1..].trim_start();
+        if date_part.len() < 8 || !time_and_tz.contains(':') {
+            return false;
+        }
+        let bytes = time_and_tz.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b':') {
+            i += 1;
+        }
+        if i < 5 {
+            return false;
+        }
+        &time_and_tz[i..]
+    };
+    let tail = if let Some(rest) = after_time.strip_prefix('.') {
+        let frac_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len == 0 {
+            return false;
+        }
+        &rest[frac_len..]
+    } else {
+        after_time
+    };
+    is_valid_offset_tail(tail)
 }
 
 fn expr_is_syntactic_number(expr: &Expr) -> bool {
@@ -67047,12 +67094,62 @@ fn expr_is_syntactic_number(expr: &Expr) -> bool {
     }
 }
 
+fn expr_is_written_interval(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function { name, args }
+            if name.eq_ignore_ascii_case("INTERVAL") && args.len() >= 2 =>
+        {
+            let count_ok = match &args[0] {
+                Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_)) => true,
+                Expr::UnaryNeg(inner) => matches!(
+                    inner.as_ref(),
+                    Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_))
+                ),
+                _ => false,
+            };
+            count_ok && matches!(args.get(1), Some(Expr::Literal(Literal::Str(_))))
+        }
+        _ => false,
+    }
+}
+
+fn expr_is_now_or_number(expr: &Expr) -> bool {
+    if expr_is_syntactic_number(expr) {
+        return true;
+    }
+    matches!(
+        expr,
+        Expr::Function { name, .. }
+            if matches!(name.to_ascii_uppercase().as_str(), "NOW" | "NOW64")
+    )
+}
+
+fn expr_is_now_number_or_offset(expr: &Expr) -> bool {
+    if expr_is_now_or_number(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinOp::Add | BinOp::Sub,
+            right,
+        } => {
+            (expr_is_now_number_or_offset(left)
+                && (expr_is_syntactic_number(right) || expr_is_written_interval(right)))
+                || ((expr_is_syntactic_number(left) || expr_is_written_interval(left))
+                    && expr_is_now_number_or_offset(right))
+        }
+        _ => false,
+    }
+}
+
 /// Syntactic-only check (no evaluation) for `toDateTime`, `toDateTime64`, and the
 /// `parseDateTime*BestEffort*` family: returns `true` when the first argument's instant is
 /// independent of any timezone argument (NULL, `now()`, `now64(...)`, numeric expressions,
-/// epoch-digit strings, or timestamp strings with an explicit offset).
+/// `now`/`now64`/number `+/-` number or written `INTERVAL`, epoch-digit strings, or timestamp
+/// strings with an explicit offset).
 fn zone_cannot_matter(expr: &Expr) -> bool {
-    if expr_is_syntactic_number(expr) {
+    if expr_is_now_number_or_offset(expr) {
         return true;
     }
     match expr {
@@ -67067,10 +67164,6 @@ fn zone_cannot_matter(expr: &Expr) -> bool {
             }
             _ => false,
         },
-        Expr::Function { name, .. } => {
-            let up = name.to_ascii_uppercase();
-            matches!(up.as_str(), "NOW" | "NOW64")
-        }
         _ => false,
     }
 }
@@ -77984,7 +78077,7 @@ fn try_eval_scores_fast_agg(
                     return Ok(None);
                 }
             }
-            Expr::Function { name, args } if name == "DATE_TRUNC" && args.len() >= 2 => {
+            Expr::Function { name, args } if name == "DATE_TRUNC" && args.len() == 2 => {
                 if let (Expr::Literal(Literal::Str(unit)), Expr::Column(c)) = (&args[0], &args[1])
                     && unit.eq_ignore_ascii_case("hour")
                     && matches!(strip_alias(c).as_str(), "created_at" | "created_ns")

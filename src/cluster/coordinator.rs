@@ -58208,31 +58208,68 @@ mod route_fence_cutover_tests {
         }
         assert!(!trace_for_shard1.is_empty(), "must find a trace_id routed to shard 1");
 
-        // 1. All 8 `zone_cannot_matter` expressions with `'America/New_York'` must succeed as
-        //    INSERT INTO spans through the 2-shard coordinator and land on the shard of the trace.
-        let ok_first_args = [
-            "1767225600 + 3600",
-            "'1767225600'",
-            "CAST('1767225600' AS Int64)",
-            "toInt64('1767225600')",
-            "intDiv(1767225600000, 1000)",
-            "NULL",
-            "now64(3)",
-            "'2026-12-18T12:34:56.789Z'",
+        // 1. All `zone_cannot_matter` expressions with `'America/New_York'` must succeed as
+        //    INSERT INTO spans through the 2-shard coordinator, land on the shard of the trace,
+        //    and store the exact expected timestamp values.
+        let ok_first_args: &[(&str, Option<i64>)] = &[
+            ("1767225600 + 3600", Some(1_767_229_200_000_000_000)),
+            ("'1767225600'", Some(1_767_225_600_000_000_000)),
+            ("CAST('1767225600' AS Int64)", Some(1_767_225_600_000_000_000)),
+            ("toInt64('1767225600')", Some(1_767_225_600_000_000_000)),
+            ("intDiv(1767225600000, 1000)", Some(1_767_225_600_000_000_000)),
+            ("NULL", None),
+            ("now64(3)", Some(-1)),
+            ("now64(3) - INTERVAL 5 MINUTE", Some(-1)),
+            ("'2026-12-18T12:34:56.789Z'", Some(1_797_597_296_789_000_000)),
+            ("'2026-12-18 12:34:56+0530'", Some(1_797_577_496_000_000_000)),
+            ("'2026-12-18 12:34:56+05'", Some(1_797_579_296_000_000_000)),
+            ("'20261218T123456Z'", Some(1_797_597_296_000_000_000)),
         ];
-        for (i, arg0) in ok_first_args.iter().enumerate() {
+        for (i, (arg0, _)) in ok_first_args.iter().enumerate() {
             let sid_hex = format!("{:016x}", i + 1);
             let sql = format!(
-                "INSERT INTO spans (trace_id, span_id, name, start_time) VALUES ('{trace_for_shard1}', '{sid_hex}', 'ok_{i}', toDateTime64({arg0}, 3, 'America/New_York'))"
+                "INSERT INTO spans (trace_id, span_id, name, start_time) VALUES ('{trace_for_shard1}', '{sid_hex}', 'ok_{i:02}', toDateTime64({arg0}, 3, 'America/New_York'))"
             );
             let (code, body) = post_query(&sql);
             assert_eq!(code, 200, "coord INSERT INTO spans ({arg0}) must succeed: {body}");
         }
+        let stored_spans = dbs[1]
+            .query("SELECT name, start_ns FROM spans ORDER BY name")
+            .unwrap()
+            .rows;
         assert_eq!(
-            dbs[1].query("SELECT count(*) FROM spans").unwrap().rows,
-            vec![vec![JsonValue::Int(ok_first_args.len() as i64)]],
-            "all 8 spans must land on shard 1 (owner of trace_for_shard1)"
+            stored_spans.len(),
+            ok_first_args.len(),
+            "all spans must land on shard 1 (owner of trace_for_shard1)"
         );
+        for (i, ((arg0, expected), row)) in ok_first_args.iter().zip(&stored_spans).enumerate() {
+            assert_eq!(row[0], JsonValue::String(format!("ok_{i:02}")));
+            match expected {
+                None => {
+                    // Span::from_json fills null start_time with current wall clock or 0;
+                    // verify an integer start_ns was stored on the trace's shard.
+                    assert!(
+                        matches!(row[1], JsonValue::Int(_) | JsonValue::UInt(_)),
+                        "span ok_{i:02} ({arg0}) expected integer start_ns, got {:?}",
+                        row[1]
+                    );
+                }
+                Some(-1) => {
+                    let ns = row[1].as_i64().unwrap_or(0);
+                    assert!(
+                        ns > 1_700_000_000_000_000_000,
+                        "span ok_{i:02} ({arg0}) expected recent timestamp, got {ns}"
+                    );
+                }
+                Some(exp_ns) => {
+                    assert_eq!(
+                        row[1].as_i64(),
+                        Some(*exp_ns),
+                        "span ok_{i:02} ({arg0}) stored start_ns mismatch"
+                    );
+                }
+            }
+        }
         assert_eq!(
             dbs[0].query("SELECT count(*) FROM spans").unwrap().rows,
             vec![vec![JsonValue::Int(0)]],

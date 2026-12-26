@@ -90621,7 +90621,7 @@ mod routed_replication_tests {
         let old_ts_ns: u64 = 1_756_890_000_000_000_000;
         let view_sql = "CREATE MATERIALIZED VIEW ny_calc_mv AS             SELECT span_id FROM spans             WHERE formatDateTime(start_time, '%H', concat('America/', 'New_York')) = '09'               AND start_time >= '2026-12-01'";
 
-        for (apply_level, expect_view_created) in [(1u32, true), (2u32, true), (3u32, true)] {
+        for apply_level in [1u32, 2u32, 3u32] {
             for flushed in [false, true] {
                 let label = format!("calc_mv_l{apply_level}_{}", if flushed { "disk" } else { "mem" });
                 let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join(&label))).unwrap());
@@ -90668,18 +90668,11 @@ mod routed_replication_tests {
                 group.apply_committed().unwrap();
                 assert!(!db.is_multi_raft_apply_halted());
 
-                let query_mv = db.query("SELECT span_id FROM ny_calc_mv");
-                if expect_view_created {
-                    let rows = query_mv
-                        .unwrap_or_else(|e| panic!("{label}: expected MV to exist: {e}"))
-                        .rows;
-                    assert!(rows.is_empty(), "{label}: old span before 2026-12-01 should be filtered");
-                } else {
-                    assert!(
-                        query_mv.is_err(),
-                        "{label}: level-3 MV with calculated non-UTC timezone must be refused"
-                    );
-                }
+                let rows = db
+                    .query("SELECT span_id FROM ny_calc_mv")
+                    .unwrap_or_else(|e| panic!("{label}: expected MV to exist: {e}"))
+                    .rows;
+                assert!(rows.is_empty(), "{label}: old span before 2026-12-01 should be filtered");
                 drop(group);
             }
         }
@@ -90705,6 +90698,23 @@ mod routed_replication_tests {
                 )
                 .is_err(),
                 "CREATE TABLE with calculated non-UTC toDateTime DEFAULT must fail"
+            );
+            // Single-server migration (`query_in_session_replicated_apply` with no forwarded apply
+            // level): calculated non-UTC DEFAULT must be refused and no table created (not DEFAULT NULL).
+            assert!(
+                db.query_in_session_replicated_apply(
+                    "CREATE TABLE mig_bad_def (id Int64, d Nullable(DateTime) DEFAULT toDateTime('2026-01-01 00:00:00', concat('America/', 'New_York'))) ENGINE = MergeTree ORDER BY id",
+                    None,
+                    "mig-tz-def",
+                )
+                .is_err(),
+                "single-server migration CREATE TABLE with calculated non-UTC DEFAULT must fail"
+            );
+            assert!(
+                !db.custom_tables()
+                    .table_exists_in_database_exact("mig_bad_def", "default")
+                    .unwrap(),
+                "refused migration CREATE TABLE must not create mig_bad_def"
             );
 
             // Direct CREATE TABLE with numeric toDateTime DEFAULT succeeds and stores non-NULL timestamp.
@@ -90863,22 +90873,29 @@ mod routed_replication_tests {
                 "toDayOfWeek(ts, 1::text) must be refused at start even on 0 rows"
             );
 
-            // Syntactic `zone_cannot_matter` matrix as SELECT and as INSERT into a table.
+            // Syntactic `zone_cannot_matter` matrix as SELECT and as INSERT into a table,
+            // checking stored values (not just row counts) including Point 3 forms.
             db.query(
                 "CREATE TABLE zcm_ins (id Int64, ts Nullable(DateTime64(3))) ENGINE = MergeTree ORDER BY id",
             )
             .unwrap();
-            let ok_first_args = [
-                "1767225600 + 3600",
-                "'1767225600'",
-                "CAST('1767225600' AS Int64)",
-                "toInt64('1767225600')",
-                "intDiv(1767225600000, 1000)",
-                "NULL",
-                "now64(3)",
-                "'2026-12-18T12:34:56.789Z'",
+            // Expected stored ns for deterministic rows (None means Null, Some(-1) means recent now64).
+            let ok_first_args: &[(&str, Option<i64>)] = &[
+                ("1767225600 + 3600", Some(1_767_229_200_000_000_000)),
+                ("'1767225600'", Some(1_767_225_600_000_000_000)),
+                ("CAST('1767225600' AS Int64)", Some(1_767_225_600_000_000_000)),
+                ("toInt64('1767225600')", Some(1_767_225_600_000_000_000)),
+                ("intDiv(1767225600000, 1000)", Some(1_767_225_600_000_000_000)),
+                ("NULL", None),
+                ("now64(3)", Some(-1)),
+                ("now64(3) - INTERVAL 5 MINUTE", Some(-1)),
+                ("1767225600000000000 - INTERVAL 5 MINUTE", Some(1_767_225_300_000_000_000)),
+                ("'2026-12-18T12:34:56.789Z'", Some(1_797_597_296_789_000_000)),
+                ("'2026-12-18 12:34:56+0530'", Some(1_797_577_496_000_000_000)),
+                ("'2026-12-18 12:34:56+05'", Some(1_797_579_296_000_000_000)),
+                ("'20261218T123456Z'", Some(1_797_597_296_000_000_000)),
             ];
-            for (idx, arg0) in ok_first_args.iter().enumerate() {
+            for (idx, (arg0, _)) in ok_first_args.iter().enumerate() {
                 let row_id = (idx + 1) as i64;
                 db.query(&format!("SELECT toDateTime({arg0}, 'America/New_York')"))
                     .unwrap_or_else(|e| panic!("SELECT toDateTime({arg0}, NY) must succeed: {e}"));
@@ -90891,9 +90908,35 @@ mod routed_replication_tests {
                 ))
                 .unwrap_or_else(|e| panic!("INSERT toDateTime64({arg0}, 3, NY) must succeed: {e}"));
             }
+            let zcm_rows = db
+                .query("SELECT id, ts FROM zcm_ins ORDER BY id")
+                .unwrap()
+                .rows;
+            assert_eq!(zcm_rows.len(), ok_first_args.len());
+            for (idx, ((arg0, expected), row)) in ok_first_args.iter().zip(&zcm_rows).enumerate() {
+                assert_eq!(row[0], JsonValue::Int((idx + 1) as i64));
+                match expected {
+                    None => assert_eq!(row[1], JsonValue::Null, "zcm_ins[{arg0}] expected Null"),
+                    Some(-1) => match row[1] {
+                        JsonValue::Int(ns) => assert!(
+                            ns > 1_700_000_000_000_000_000,
+                            "zcm_ins[{arg0}] expected recent timestamp, got {ns}"
+                        ),
+                        ref other => panic!("zcm_ins[{arg0}] expected Int timestamp, got {other:?}"),
+                    },
+                    Some(exp_ns) => assert_eq!(
+                        row[1],
+                        JsonValue::Int(*exp_ns),
+                        "zcm_ins[{arg0}] stored value mismatch"
+                    ),
+                }
+            }
+            // parseDateTimeBestEffort with explicit-offset string is answered with exact UTC value.
             assert_eq!(
-                db.query("SELECT count(*) FROM zcm_ins").unwrap().rows,
-                vec![vec![JsonValue::Int(ok_first_args.len() as i64)]]
+                db.query("SELECT parseDateTimeBestEffort('2026-12-18T12:34:56Z', 'America/New_York')")
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(1_797_597_296_000_000_000)]]
             );
             for bad_arg0 in ["toDate('2026-01-01')", "'2026-12-18 12:34:56'"] {
                 assert!(
@@ -90934,6 +90977,42 @@ mod routed_replication_tests {
                 db.query("SELECT toDayOfWeek(ts, tz_txt) FROM tz_cols WHERE id = 1")
                     .is_err(),
                 "toDayOfWeek(ts, tz_txt) with non-UTC text column must be refused"
+            );
+            // Per-row zone_cannot_matter rule: Nullable(Int64) column with number & NULL row,
+            // plus text column with explicit-offset vs naive timestamp and a zone column.
+            db.query(
+                "CREATE TABLE tz_row_vals (id Int64, n Nullable(Int64), txt String, tz String) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query(
+                "INSERT INTO tz_row_vals VALUES                  (1, 1767225600, '2026-12-18T12:34:56Z', 'America/New_York'),                  (2, NULL, '2026-12-18 12:34:56', 'America/New_York')",
+            )
+            .unwrap();
+            assert_eq!(
+                db.query("SELECT id, toDateTime(n, tz), toDateTime64(n, 3, tz) FROM tz_row_vals ORDER BY id")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![
+                        JsonValue::Int(1),
+                        JsonValue::Int(1_767_225_600_000_000_000),
+                        JsonValue::Int(1_767_225_600_000_000_000),
+                    ],
+                    vec![JsonValue::Int(2), JsonValue::Null, JsonValue::Null],
+                ],
+                "per-row toDateTime(n, tz) and toDateTime64(n, 3, tz) must answer for number and NULL rows"
+            );
+            assert_eq!(
+                db.query("SELECT toDateTime(txt, tz) FROM tz_row_vals WHERE id = 1")
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(1_797_597_296_000_000_000)]],
+                "per-row toDateTime(txt, tz) must answer for explicit-offset timestamp text"
+            );
+            assert!(
+                db.query("SELECT toDateTime(txt, tz) FROM tz_row_vals WHERE id = 2")
+                    .is_err(),
+                "per-row toDateTime(txt, tz) must refuse naive timestamp text with non-UTC zone column"
             );
 
             // LIMIT BY and ARRAY JOIN with a written zone in a level-3 entry,
@@ -91500,34 +91579,97 @@ mod routed_replication_tests {
         crate::query::executor::execute_statement_with_ctx(&db, ch_stmt, None, "", &ch_qctx)
         .unwrap_or_else(|e| panic!("ClickHouse-dialect CREATE TABLE IF NOT EXISTS on existing table with TTL must succeed: {e}"));
 
-        // Level-3 replicated entry for the same IF NOT EXISTS DDL must succeed without halting.
-        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        // Level-3 replicated leader entries for the same IF NOT EXISTS DDL (both standard SQL
+        // and ClickHouse HTTP dialect with TTL) AND standalone `ADD COLUMN IF NOT EXISTS a` must
+        // return Ok (checking the actual statement result, not merely `!is_multi_raft_apply_halted`).
+        let leader_l3 = ShardRaftGroup::open(ShardRaftConfig::new(
             0,
-            2,
+            1,
             "127.0.0.1:0",
-            HashMap::from([(1u64, "127.0.0.1:19991".to_string())]),
+            HashMap::new(),
             dir.join("l3_ine_raft"),
             db.clone(),
         ))
         .unwrap();
-        let entry_ine = RaftLogEntry {
-            index: 1,
-            term: 1,
-            command: MultiRaftCmd::execute_ddl(1, ine_def.into(), None).to_log_bytes(3),
-        };
-        let ae_ine = AppendEntriesReq {
-            term: 1,
-            leader_id: 1,
-            prev_log_index: 0,
-            prev_log_term: 0,
-            entries: vec![entry_ine],
-            leader_commit: 1,
-        };
-        let (resp_ine, should_apply_ine) = group.handle_append_entries_deferred(&ae_ine).unwrap();
-        assert!(resp_ine.success && should_apply_ine);
-        group.apply_committed().unwrap();
+        let _ = leader_l3.trigger_election().unwrap();
+        leader_l3.apply_committed().unwrap();
+        let _ = leader_l3.maybe_propose_apply_level_adoption().unwrap();
+        leader_l3.apply_committed().unwrap();
+        assert_eq!(leader_l3.apply_level(), 3);
+        let (idx_ine, _, _) = leader_l3
+            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, ine_def.into(), None), None)
+            .unwrap_or_else(|e| panic!("level-3 CREATE TABLE IF NOT EXISTS propose failed: {e}"))
+            .unwrap();
+        leader_l3.apply_committed().unwrap();
+        {
+            let rt = leader_l3.runtime.lock().unwrap();
+            assert_eq!(rt.persisted_applied_index, idx_ine);
+            assert!(
+                !rt.applied_errors.contains_key(&idx_ine),
+                "level-3 CREATE TABLE IF NOT EXISTS must succeed with no apply error: {:?}",
+                rt.applied_errors.get(&idx_ine)
+            );
+        }
+        let (idx_ch, _, _) = leader_l3
+            .propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(ine_def.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: None,
+                },
+                None,
+            )
+            .unwrap_or_else(|e| panic!("level-3 ClickHouse-dialect IF NOT EXISTS propose failed: {e}"))
+            .unwrap();
+        leader_l3.apply_committed().unwrap();
+        {
+            let rt = leader_l3.runtime.lock().unwrap();
+            assert_eq!(rt.persisted_applied_index, idx_ch);
+            assert!(
+                !rt.applied_errors.contains_key(&idx_ch),
+                "level-3 ClickHouse-dialect IF NOT EXISTS must have no apply error: {:?}",
+                rt.applied_errors.get(&idx_ch)
+            );
+            let (status, body) = rt
+                .applied_http_responses
+                .get(&idx_ch)
+                .cloned()
+                .expect("expected HTTP response for ClickHouse-dialect IF NOT EXISTS");
+            assert_eq!(
+                status,
+                200,
+                "level-3 ClickHouse-dialect IF NOT EXISTS with TTL must return HTTP 200: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let (idx_add, _, _) = leader_l3
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "ALTER TABLE events ADD COLUMN IF NOT EXISTS a Int64 DEFAULT toDateTime('2026-01-01 00:00:00', 'America/New_York')".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("level-3 standalone ADD COLUMN IF NOT EXISTS a propose failed: {e}"))
+            .unwrap();
+        leader_l3.apply_committed().unwrap();
+        {
+            let rt = leader_l3.runtime.lock().unwrap();
+            assert_eq!(rt.persisted_applied_index, idx_add);
+            assert!(
+                !rt.applied_errors.contains_key(&idx_add),
+                "level-3 standalone ADD COLUMN IF NOT EXISTS a must succeed with no apply error: {:?}",
+                rt.applied_errors.get(&idx_add)
+            );
+        }
         assert!(!db.is_multi_raft_apply_halted());
-        drop(group);
+        drop(leader_l3);
 
         // 2. Built-in `spans`: existing extension and core column `start_time` -> OK;
         //    new column with non-UTC zone DEFAULT -> refused and NOT added!
@@ -91581,25 +91723,26 @@ mod routed_replication_tests {
             "CREATE TABLE IF NOT EXISTS Events next to events must be refused"
         );
 
-        // 3b. Level-2 multi-action ALTER TABLE ADD COLUMN IF NOT EXISTS with a non-UTC week
-        //     function DEFAULT aborts before running later actions (matching v1.13.2), while a
-        //     non-week toDateTime DEFAULT on an already-existing column stays accepted.
+        // 3b. Multi-action ALTER TABLE ADD COLUMN IF NOT EXISTS with a non-UTC week function
+        //     DEFAULT aborts before running later actions at levels 1, 2, and 3 for BOTH custom
+        //     table `events` and built-in `spans` (with existing extension `ext_ts`), while a
+        //     standalone non-week toDateTime DEFAULT on an already-existing column stays accepted.
         db.query(
             "ALTER TABLE events ADD COLUMN IF NOT EXISTS a DateTime DEFAULT toDateTime('2026-01-01 00:00:00', 'America/New_York')",
         )
         .unwrap_or_else(|e| panic!("ADD COLUMN IF NOT EXISTS on existing col with toDateTime DEFAULT must succeed: {e}"));
-        {
-            let mut l2_cfg = ShardRaftConfig::new(
+        for level in [1u32, 2u32, 3u32] {
+            let mut l_cfg = ShardRaftConfig::new(
                 0,
                 2,
                 "127.0.0.1:0",
                 HashMap::from([(1u64, "127.0.0.1:19990".to_string())]),
-                dir.join("l2_alter_week_raft"),
+                dir.join(format!("l{level}_alter_week_raft")),
                 db.clone(),
             );
-            l2_cfg.apply_level_max_override = Some(2);
-            let group_l2 = ShardRaftGroup::open(l2_cfg).unwrap();
-            let entry_l2 = RaftLogEntry {
+            l_cfg.apply_level_max_override = Some(level);
+            let group_l = ShardRaftGroup::open(l_cfg).unwrap();
+            let e_custom = RaftLogEntry {
                 index: 1,
                 term: 1,
                 command: MultiRaftCmd::execute_ddl(
@@ -91607,21 +91750,42 @@ mod routed_replication_tests {
                     "ALTER TABLE events ADD COLUMN IF NOT EXISTS a DateTime DEFAULT toStartOfWeek(toDateTime('2026-01-01 00:00:00'), 1, 'America/New_York'), ADD COLUMN b Int64".into(),
                     None,
                 )
-                .to_log_bytes(2),
+                .to_log_bytes(level),
             };
-            let ae_l2 = AppendEntriesReq {
+            let e_spans = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(
+                    1,
+                    "ALTER TABLE spans ADD COLUMN IF NOT EXISTS ext_ts DateTime DEFAULT toStartOfWeek(toDateTime('2026-01-01 00:00:00'), 1, 'America/New_York'), ADD COLUMN b Int64".into(),
+                    None,
+                )
+                .to_log_bytes(level),
+            };
+            let ae_l = AppendEntriesReq {
                 term: 1,
                 leader_id: 1,
                 prev_log_index: 0,
                 prev_log_term: 0,
-                entries: vec![entry_l2],
-                leader_commit: 1,
+                entries: vec![e_custom, e_spans],
+                leader_commit: 2,
             };
-            let (resp_l2, should_apply_l2) =
-                group_l2.handle_append_entries_deferred(&ae_l2).unwrap();
-            assert!(resp_l2.success && should_apply_l2);
-            group_l2.apply_committed().unwrap();
+            let (resp_l, should_apply_l) =
+                group_l.handle_append_entries_deferred(&ae_l).unwrap();
+            assert!(resp_l.success && should_apply_l);
+            group_l.apply_committed().unwrap();
             assert!(!db.is_multi_raft_apply_halted());
+            {
+                let rt = group_l.runtime.lock().unwrap();
+                assert!(
+                    rt.applied_errors.contains_key(&1),
+                    "level-{level} custom ALTER ADD COLUMN IF NOT EXISTS with non-UTC week DEFAULT must record an apply error"
+                );
+                assert!(
+                    rt.applied_errors.contains_key(&2),
+                    "level-{level} spans ALTER ADD COLUMN IF NOT EXISTS with non-UTC week DEFAULT must record an apply error"
+                );
+            }
             assert!(
                 !db.custom_tables()
                     .describe_table("events")
@@ -91629,9 +91793,15 @@ mod routed_replication_tests {
                     .columns
                     .iter()
                     .any(|c| c.name == "b"),
-                "level-2 ALTER ADD COLUMN IF NOT EXISTS with non-UTC week DEFAULT must abort without adding subsequent column b"
+                "level-{level} custom ALTER ADD COLUMN IF NOT EXISTS with non-UTC week DEFAULT must abort without adding b"
             );
-            drop(group_l2);
+            assert!(
+                !db.builtin_table_extensions("spans")
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case("b")),
+                "level-{level} spans ALTER ADD COLUMN IF NOT EXISTS with non-UTC week DEFAULT must abort without adding b"
+            );
+            drop(group_l);
         }
 
         // 4. Multi-action ALTER: `ADD COLUMN IF NOT EXISTS a Int64, MODIFY TTL ...` with `a` present
