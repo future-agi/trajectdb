@@ -460,11 +460,12 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
             ));
         }
         let _audit = crate::engine::audit::AuditRequest::enter(principal);
-        self.db.query_in_clickhouse_database(
+        self.db.query_in_clickhouse_database_with_mode(
             sql,
             principal.resolved_role.as_deref(),
             session_id,
             (!database.eq_ignore_ascii_case("default")).then_some(database),
+            !principal.can_write,
         )
     }
 
@@ -501,12 +502,13 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
             ));
         }
         let _audit = crate::engine::audit::AuditRequest::enter(principal);
-        self.db.query_in_clickhouse_database_cancellable(
+        self.db.query_in_clickhouse_database_cancellable_with_mode(
             sql,
             principal.resolved_role.as_deref(),
             session_id,
             (!database.eq_ignore_ascii_case("default")).then_some(database),
             cancel,
+            !principal.can_write,
         )
     }
 

@@ -1263,3 +1263,643 @@ fn role_index_tombstone_blocks_older_version_write() {
         assert!(inner.eval_lsm.get_role("cli_ops").unwrap().is_none());
     }
 }
+
+fn oidc_writer_config() -> OidcConfig {
+    let mut cfg = signed_oidc_config();
+    cfg.write_roles = vec!["writer".into()];
+    cfg
+}
+
+fn signed_role_token(role: &str, tenant: &str) -> String {
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let mut claims = BTreeMap::new();
+    claims.insert("iss".to_string(), JsonValue::String(OIDC_ISSUER.into()));
+    claims.insert("aud".to_string(), JsonValue::String(OIDC_AUDIENCE.into()));
+    claims.insert(
+        "sub".to_string(),
+        JsonValue::String(format!("user-{role}-{tenant}")),
+    );
+    claims.insert("exp".to_string(), JsonValue::Int(exp as i64));
+    claims.insert("role".to_string(), JsonValue::String(role.into()));
+    claims.insert("project_id".to_string(), JsonValue::String(tenant.into()));
+    crate::security::sign_jwt_hs256(None, &claims, OIDC_SECRET.as_bytes())
+}
+
+fn expected_oidc_names(role: &str, effective_can_write: bool, tenant: &str) -> (String, String) {
+    let col_norm = "project_id";
+    let role_ident = super::sanitize_oidc_role_ident(role);
+    let mut h = crate::crypto::blake3::Blake3Hasher::new();
+    h.update(b"trajectdb-oidc-role-v1:");
+    h.update(role_ident.as_bytes());
+    h.update(b":");
+    h.update(if effective_can_write { b"rw" } else { b"ro" });
+    h.update(b":");
+    h.update(col_norm.as_bytes());
+    h.update(b":");
+    h.update(tenant.as_bytes());
+    let short = crate::codec::base64::hex_encode(&h.finalize())[..12].to_string();
+    (format!("oidc_{role_ident}_{short}"), format!("oidc_rls_{short}"))
+}
+
+fn bearer_req(
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+) -> crate::server::http::HttpRequest {
+    let mut headers = HashMap::new();
+    headers.insert("authorization".to_string(), format!("Bearer {token}"));
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    crate::server::http::HttpRequest {
+        method: method.to_string(),
+        path: path.to_string(),
+        query: String::new(),
+        headers,
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+fn sql_query_body(sql: &str) -> String {
+    let mut obj = BTreeMap::new();
+    obj.insert("query".to_string(), JsonValue::String(sql.to_string()));
+    JsonValue::Object(obj).to_canonical_string()
+}
+
+fn mcp_sql_body(id: i64, sql: &str) -> String {
+    let mut args = BTreeMap::new();
+    args.insert("query".to_string(), JsonValue::String(sql.to_string()));
+    let mut params = BTreeMap::new();
+    params.insert(
+        "name".to_string(),
+        JsonValue::String("trajectdb_query_sql".to_string()),
+    );
+    params.insert("arguments".to_string(), JsonValue::Object(args));
+    let mut root = BTreeMap::new();
+    root.insert("jsonrpc".to_string(), JsonValue::String("2.0".to_string()));
+    root.insert("id".to_string(), JsonValue::Int(id));
+    root.insert("method".to_string(), JsonValue::String("tools/call".to_string()));
+    root.insert("params".to_string(), JsonValue::Object(params));
+    JsonValue::Object(root).to_canonical_string()
+}
+
+#[test]
+fn oidc_signin_preserves_revoke_all_and_narrow_table_grants() {
+    let dir = Directory::new();
+    let db = dir.open_for_symmetric_oidc();
+    db.configure_oidc(oidc_writer_config()).unwrap();
+
+    let writer_tok = signed_role_token("writer", "acme");
+    let first = db.authenticate_http_bearer(Some(&writer_tok)).unwrap();
+    assert!(first.can_write);
+    let writer_role = first.resolved_role.clone().unwrap();
+
+    // Seed a span for acme via REST while initial grants are active.
+    let span_body = r#"{"name":"initial_ok","attributes":{"project_id":"acme"}}"#;
+    let r = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/spans", &writer_tok, span_body),
+    );
+    assert!(
+        (200..300).contains(&r.status),
+        "initial span ingest should succeed, got {}: {}",
+        r.status,
+        String::from_utf8_lossy(&r.body)
+    );
+
+    // 1. REVOKE ALL ON * persists across subsequent sign-ins: no write or table read rights.
+    db.query(&format!("REVOKE ALL ON * FROM {writer_role}"))
+        .unwrap();
+    let lsn_after_revoke = db.wal_last_lsn();
+    let after_revoke = db.authenticate_http_bearer(Some(&writer_tok)).unwrap();
+    assert!(!after_revoke.can_write);
+    assert_eq!(after_revoke.resolved_role.as_deref(), Some(writer_role.as_str()));
+    assert_eq!(db.wal_last_lsn(), lsn_after_revoke);
+
+    let revoked_span = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/spans", &writer_tok, span_body),
+    );
+    assert_eq!(revoked_span.status, 403);
+
+    let insert_span_sql = "INSERT INTO spans (trace_id, span_id, name, project_id) VALUES (\x2700000000000000000000000000000001\x27, \x270000000000000001\x27, \x27blocked\x27, \x27acme\x27)";
+    let revoked_sql_ins = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/query", &writer_tok, &sql_query_body(insert_span_sql)),
+    );
+    assert_eq!(
+        revoked_sql_ins.status,
+        403,
+        "revoked SQL INSERT must return 403: {}",
+        String::from_utf8_lossy(&revoked_sql_ins.body)
+    );
+
+    let revoked_sql_sel = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/query",
+            &writer_tok,
+            &sql_query_body("SELECT COUNT(*) FROM spans"),
+        ),
+    );
+    assert_eq!(revoked_sql_sel.status, 403);
+
+    let revoked_mcp = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/mcp",
+            &writer_tok,
+            &mcp_sql_body(1, "SELECT COUNT(*) FROM spans"),
+        ),
+    );
+    let mcp_json = crate::codec::json::parse(&String::from_utf8_lossy(&revoked_mcp.body)).unwrap();
+    assert_eq!(
+        mcp_json
+            .get("result")
+            .and_then(|v| v.get("isError"))
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    // 2. GRANT INSERT ON spans allows writes ONLY on spans; other tables and DDL stay refused.
+    db.query(&format!("GRANT INSERT ON spans TO {writer_role}"))
+        .unwrap();
+    let lsn_after_grant = db.wal_last_lsn();
+    let after_grant = db.authenticate_http_bearer(Some(&writer_tok)).unwrap();
+    assert!(after_grant.can_write);
+    assert_eq!(db.wal_last_lsn(), lsn_after_grant);
+
+    let stored = db
+        .list_roles()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role_name == writer_role)
+        .unwrap();
+    assert!(!stored.definition.can_write);
+    assert!(stored.write_tables.contains("spans"));
+    assert_eq!(stored.write_tables.len(), 1);
+    assert!(!stored.allowed_tables.contains("*"));
+
+    let spans_ok = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/spans",
+            &writer_tok,
+            r#"{"name":"narrow_ok","attributes":{"project_id":"acme"}}"#,
+        ),
+    );
+    assert!(
+        (200..300).contains(&spans_ok.status),
+        "span ingest after GRANT INSERT ON spans should succeed, got {}: {}",
+        spans_ok.status,
+        String::from_utf8_lossy(&spans_ok.body)
+    );
+
+    let narrow_sql = "INSERT INTO spans (trace_id, span_id, name, project_id) VALUES (\x2700000000000000000000000000000002\x27, \x270000000000000002\x27, \x27narrow_sql_ok\x27, \x27acme\x27)";
+    let sql_spans_ok = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/query", &writer_tok, &sql_query_body(narrow_sql)),
+    );
+    assert_eq!(
+        sql_spans_ok.status,
+        200,
+        "SQL INSERT into spans should succeed, got {}: {}",
+        sql_spans_ok.status,
+        String::from_utf8_lossy(&sql_spans_ok.body)
+    );
+
+    let scores_denied = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/scores",
+            &writer_tok,
+            r#"{"span_id":"0000000000000001","trace_id":"00000000000000000000000000000001","name":"s","value":1.0}"#,
+        ),
+    );
+    assert_eq!(scores_denied.status, 403);
+
+    let memories_denied = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/memories",
+            &writer_tok,
+            r#"{"user_id":"u1","content":"hello","attributes":{"project_id":"acme"}}"#,
+        ),
+    );
+    assert_eq!(memories_denied.status, 403);
+
+    let scores_sql_denied = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/query",
+            &writer_tok,
+            &sql_query_body("SELECT COUNT(*) FROM scores"),
+        ),
+    );
+    assert_eq!(scores_sql_denied.status, 403);
+
+    let ddl_denied = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/query",
+            &writer_tok,
+            &sql_query_body("CREATE TABLE not_allowed (id Int64) ENGINE = MergeTree ORDER BY id"),
+        ),
+    );
+    assert_eq!(ddl_denied.status, 403);
+
+    // 3. DROP ROLE removes the record so the next sign-in provisions default initial rights again.
+    db.drop_role(&writer_role).unwrap();
+    let after_drop = db.authenticate_http_bearer(Some(&writer_tok)).unwrap();
+    assert!(after_drop.can_write);
+    let restored = db
+        .list_roles()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role_name == writer_role)
+        .unwrap();
+    assert!(restored.definition.can_write);
+    assert!(restored.allowed_tables.contains("*"));
+}
+
+#[test]
+fn oidc_reader_token_stays_read_only_across_rest_sql_and_mcp_after_grant() {
+    let dir = Directory::new();
+    let db = dir.open_for_symmetric_oidc();
+    db.configure_oidc(oidc_writer_config()).unwrap();
+
+    let reader_tok = signed_role_token("viewer", "acme");
+    let first = db.authenticate_http_bearer(Some(&reader_tok)).unwrap();
+    assert!(!first.can_write);
+    let reader_role = first.resolved_role.clone().unwrap();
+
+    // Grant INSERT ON spans on the stored role.
+    db.query(&format!("GRANT INSERT ON spans TO {reader_role}"))
+        .unwrap();
+    let lsn_after_grant = db.wal_last_lsn();
+
+    // Subsequent reader sign-in preserves the stored grant but keeps principal.can_write == false.
+    let second = db.authenticate_http_bearer(Some(&reader_tok)).unwrap();
+    assert!(!second.can_write);
+    assert_eq!(db.wal_last_lsn(), lsn_after_grant);
+
+    // REST POST /api/v1/spans -> 403
+    let rest_resp = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/spans",
+            &reader_tok,
+            r#"{"name":"reader_rest_denied","attributes":{"project_id":"acme"}}"#,
+        ),
+    );
+    assert_eq!(
+        rest_resp.status,
+        403,
+        "REST span ingest must return 403 for reader token: {}",
+        String::from_utf8_lossy(&rest_resp.body)
+    );
+
+    // SQL POST /api/v1/query INSERT -> 403
+    let insert_sql = "INSERT INTO spans (trace_id, span_id, name, project_id) VALUES (\x2700000000000000000000000000000003\x27, \x270000000000000003\x27, \x27reader_sql_denied\x27, \x27acme\x27)";
+    let sql_resp = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/query", &reader_tok, &sql_query_body(insert_sql)),
+    );
+    assert_eq!(
+        sql_resp.status,
+        403,
+        "SQL INSERT must return 403 for reader token: {}",
+        String::from_utf8_lossy(&sql_resp.body)
+    );
+
+    // ClickHouse HTTP POST / INSERT -> 403
+    let ch_resp = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/", &reader_tok, insert_sql),
+    );
+    assert_eq!(
+        ch_resp.status,
+        403,
+        "ClickHouse HTTP INSERT must return 403 for reader token: {}",
+        String::from_utf8_lossy(&ch_resp.body)
+    );
+
+    // ClickHouse Native TCP SQL INSERT -> PermissionDenied
+    {
+        use crate::server::clickhouse_tcp::{ClickHouseTcpHandler, LocalDbClickHouseHandler};
+        let handler = LocalDbClickHouseHandler::new(db.clone());
+        let ch_tcp_err = handler
+            .execute_query(insert_sql, &second)
+            .expect_err("ClickHouse TCP SQL INSERT must be refused for reader token");
+        assert!(
+            matches!(ch_tcp_err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied from ClickHouse TCP, got {ch_tcp_err:?}"
+        );
+    }
+
+    // MCP POST /mcp trajectdb_query_sql INSERT -> refused with permission denied (read-only request)
+    let mcp_ins = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/mcp", &reader_tok, &mcp_sql_body(7, insert_sql)),
+    );
+    let mcp_ins_body = String::from_utf8_lossy(&mcp_ins.body);
+    let mcp_ins_json = crate::codec::json::parse(&mcp_ins_body).unwrap();
+    assert_eq!(
+        mcp_ins_json
+            .get("result")
+            .and_then(|v| v.get("isError"))
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "MCP trajectdb_query_sql INSERT must be refused for reader token: {mcp_ins_body}"
+    );
+    assert!(
+        mcp_ins_body.to_ascii_lowercase().contains("read-only request")
+            || mcp_ins_body.to_ascii_lowercase().contains("permission denied"),
+        "expected read-only/permission refusal from MCP: {mcp_ins_body}"
+    );
+
+    // Positive control: reader SELECT via /api/v1/query and MCP still succeeds, and 0 rows were written.
+    let sql_sel = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/query",
+            &reader_tok,
+            &sql_query_body("SELECT COUNT(*) FROM spans"),
+        ),
+    );
+    assert_eq!(sql_sel.status, 200);
+    let mcp_sel = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/mcp",
+            &reader_tok,
+            &mcp_sql_body(8, "SELECT COUNT(*) FROM spans"),
+        ),
+    );
+    let mcp_sel_json = crate::codec::json::parse(&String::from_utf8_lossy(&mcp_sel.body)).unwrap();
+    assert_eq!(
+        mcp_sel_json
+            .get("result")
+            .and_then(|v| v.get("isError"))
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0)
+    );
+
+    // Grant on the stored role remains unchanged.
+    let stored = db
+        .list_roles()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role_name == reader_role)
+        .unwrap();
+    assert!(stored.write_tables.contains("spans"));
+    assert!(stored.allows_write("spans"));
+}
+
+#[test]
+fn oidc_signin_replaces_preexisting_superuser_and_admin_roles() {
+    let dir = Directory::new();
+    let db = dir.open_for_symmetric_oidc();
+    db.configure_oidc(oidc_writer_config()).unwrap();
+
+    // 1. Pre-existing SUPERUSER role with the exact oidc_* name is replaced.
+    let (writer_role, _) = expected_oidc_names("writer", true, "acme");
+    db.create_role(RoleDef {
+        role_name: writer_role.clone(),
+        is_superuser: true,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    let writer_tok = signed_role_token("writer", "acme");
+    let p = db.authenticate_http_bearer(Some(&writer_tok)).unwrap();
+    assert!(!p.is_superuser);
+    assert!(!p.is_admin);
+    assert!(p.can_write);
+    let stored = db
+        .list_roles_with_origin()
+        .unwrap()
+        .into_iter()
+        .find(|(r, _)| r.role_name == writer_role)
+        .unwrap();
+    assert!(!stored.0.is_superuser);
+    assert!(!stored.0.can_admin);
+    assert_eq!(stored.1, RoleOrigin::OidcScoped);
+
+    // 2. Pre-existing non-superuser can_admin role is also replaced.
+    let (viewer_role, _) = expected_oidc_names("viewer", false, "acme");
+    db.create_role(RoleDef {
+        role_name: viewer_role.clone(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    let viewer_tok = signed_role_token("viewer", "acme");
+    let pv = db.authenticate_http_bearer(Some(&viewer_tok)).unwrap();
+    assert!(!pv.is_superuser);
+    assert!(!pv.is_admin);
+    assert!(!pv.can_write);
+    let stored_v = db
+        .list_roles()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role_name == viewer_role)
+        .unwrap();
+    assert!(!stored_v.is_superuser);
+    assert!(!stored_v.can_admin);
+}
+
+#[test]
+fn oidc_signin_replaces_mismatched_policy_even_with_future_version_or_delete_mark() {
+    let dir = Directory::new();
+    let db = dir.open_for_symmetric_oidc();
+    db.configure_oidc(oidc_writer_config()).unwrap();
+
+    let (writer_role, pol_name) = expected_oidc_names("writer", true, "acme");
+    let writer_tok = signed_role_token("writer", "acme");
+    let one_hour_ns: u64 = 3_600 * 1_000_000_000;
+
+    // 1. Pre-existing policy of the same name scoped to beta with a version 1 hour ahead.
+    db.create_policy(RlsPolicy {
+        policy_name: pol_name.clone(),
+        role_name: writer_role.clone(),
+        table_name: "*".into(),
+        filter_column: "project_id".into(),
+        filter_value: "beta".into(),
+        created_ns: now_unix_nanos().saturating_add(one_hour_ns),
+    })
+    .unwrap();
+
+    let p = db.authenticate_http_bearer(Some(&writer_tok)).unwrap();
+    assert_eq!(p.resolved_role.as_deref(), Some(writer_role.as_str()));
+    let pol = db
+        .list_policies()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.policy_name == pol_name)
+        .unwrap();
+    assert_eq!(pol.filter_value, "acme");
+    assert_eq!(pol.role_name, writer_role);
+
+    // 2. Revoke the role and drop the policy with a delete mark 1 hour ahead:
+    //    next sign-in restores the acme policy WITHOUT overwriting the revoked role.
+    db.query(&format!("REVOKE ALL ON * FROM {writer_role}"))
+        .unwrap();
+    {
+        let mut inner = db.inner.write().unwrap();
+        let future_del = pol.created_ns.saturating_add(one_hour_ns);
+        inner.eval_lsm.delete_policy(&pol_name, future_del).unwrap();
+        db.rebuild_auth_cache_locked(&inner);
+    }
+    let after = db.authenticate_http_bearer(Some(&writer_tok)).unwrap();
+    assert!(!after.can_write, "revoked role must stay revoked when policy is restored");
+    let restored_pol = db
+        .list_policies()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.policy_name == pol_name)
+        .unwrap();
+    assert_eq!(restored_pol.filter_value, "acme");
+    let stored_role = db
+        .list_roles()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role_name == writer_role)
+        .unwrap();
+    assert!(stored_role.allowed_tables.is_empty());
+    assert!(!stored_role.definition.can_write);
+
+    // 3. Read-only reopen: a durable revoked viewer role + beta policy restores acme in memory
+    //    while keeping the revoked role intact.
+    let (viewer_role, viewer_pol_name) = expected_oidc_names("viewer", false, "acme");
+    let viewer_tok = signed_role_token("viewer", "acme");
+    db.authenticate_http_bearer(Some(&viewer_tok)).unwrap();
+    db.query(&format!("REVOKE ALL ON * FROM {viewer_role}"))
+        .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: viewer_pol_name.clone(),
+        role_name: viewer_role.clone(),
+        table_name: "*".into(),
+        filter_column: "project_id".into(),
+        filter_value: "beta".into(),
+        created_ns: now_unix_nanos().saturating_add(one_hour_ns),
+    })
+    .unwrap();
+    db.flush().unwrap();
+    drop(db);
+
+    let mut ro_cfg = dir.config().with_read_only(true);
+    ro_cfg.oidc_config = Some(oidc_writer_config());
+    let ro_db = TrajectDb::open(ro_cfg).unwrap();
+    let ro_p = ro_db.authenticate_http_bearer(Some(&viewer_tok)).unwrap();
+    assert!(!ro_p.can_write);
+    let ro_pol = ro_db
+        .list_policies()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.policy_name == viewer_pol_name)
+        .unwrap();
+    assert_eq!(ro_pol.filter_value, "acme");
+    let ro_role = ro_db
+        .list_roles()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role_name == viewer_role)
+        .unwrap();
+    assert!(ro_role.allowed_tables.is_empty());
+}
+
+#[test]
+fn oidc_signin_refused_when_role_has_future_delete_mark() {
+    let dir = Directory::new();
+    let db = dir.open_for_symmetric_oidc();
+    db.configure_oidc(oidc_writer_config()).unwrap();
+
+    let (writer_role, pol_name) = expected_oidc_names("writer", true, "acme");
+    let writer_tok = signed_role_token("writer", "acme");
+    let one_hour_ns: u64 = 3_600 * 1_000_000_000;
+    let future_ver = now_unix_nanos().saturating_add(one_hour_ns);
+
+    // 1. Delete mark 1 hour ahead in memtable: sign-in is refused and writes no orphan policy.
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.eval_lsm.delete_role(&writer_role, future_ver).unwrap();
+        db.rebuild_auth_cache_locked(&inner);
+    }
+    let err = db
+        .authenticate_http_bearer(Some(&writer_tok))
+        .expect_err("sign-in must be refused when role delete mark is 1 hour ahead");
+    assert!(
+        matches!(err, HttpAuthFailure::Forbidden(_)),
+        "expected Forbidden, got {err:?}"
+    );
+    assert!(!db.role_exists(&writer_role));
+    assert!(
+        db.list_policies()
+            .unwrap()
+            .iter()
+            .all(|p| p.policy_name != pol_name),
+        "refused sign-in must not leave an orphan policy"
+    );
+    let http_resp = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/query", &writer_tok, &sql_query_body("SELECT 1")),
+    );
+    assert_eq!(http_resp.status, 403);
+
+    // 2. Delete mark 1 hour ahead flushed to SST: sign-in stays refused.
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.eval_lsm.flush().unwrap();
+        db.rebuild_auth_cache_locked(&inner);
+    }
+    let err_sst = db
+        .authenticate_http_bearer(Some(&writer_tok))
+        .expect_err("sign-in must stay refused after delete mark flushes to SST");
+    assert!(matches!(err_sst, HttpAuthFailure::Forbidden(_)));
+    assert!(!db.role_exists(&writer_role));
+
+    // 3. Read-only reopen with the flushed 1-hour-ahead delete mark on a viewer role: refused too.
+    let (viewer_role, _) = expected_oidc_names("viewer", false, "acme");
+    let viewer_tok = signed_role_token("viewer", "acme");
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.eval_lsm.delete_role(&viewer_role, future_ver).unwrap();
+        inner.eval_lsm.flush().unwrap();
+        db.rebuild_auth_cache_locked(&inner);
+    }
+    drop(db);
+
+    let mut ro_cfg = dir.config().with_read_only(true);
+    ro_cfg.oidc_config = Some(oidc_writer_config());
+    let ro_db = TrajectDb::open(ro_cfg).unwrap();
+    let err_ro = ro_db
+        .authenticate_http_bearer(Some(&viewer_tok))
+        .expect_err("read-only sign-in must be refused when durable delete mark is 1 hour ahead");
+    assert!(matches!(err_ro, HttpAuthFailure::Forbidden(_)));
+    assert!(!ro_db.role_exists(&viewer_role));
+}

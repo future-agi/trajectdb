@@ -2180,7 +2180,12 @@ impl DbInner {
             by_name.insert(p.policy_name.to_ascii_lowercase(), p);
         }
         for (k, p) in &self.ephemeral_policies {
-            by_name.entry(k.clone()).or_insert_with(|| p.clone());
+            match by_name.get(k) {
+                Some(existing) if existing.created_ns > p.created_ns => {}
+                _ => {
+                    by_name.insert(k.clone(), p.clone());
+                }
+            }
         }
         Ok(by_name.into_values().collect())
     }
@@ -2193,12 +2198,18 @@ impl DbInner {
         if self.ephemeral_policies.is_empty() {
             return Ok(pols);
         }
-        let durable_names: HashSet<String> = pols
+        pols.retain(|durable| {
+            let k = durable.policy_name.to_ascii_lowercase();
+            self.ephemeral_policies
+                .get(&k)
+                .is_none_or(|eph| durable.created_ns > eph.created_ns)
+        });
+        let kept_names: HashSet<String> = pols
             .iter()
             .map(|p| p.policy_name.to_ascii_lowercase())
             .collect();
         for (k, p) in &self.ephemeral_policies {
-            if p.role_name.eq_ignore_ascii_case(role_name) && !durable_names.contains(k) {
+            if p.role_name.eq_ignore_ascii_case(role_name) && !kept_names.contains(k) {
                 pols.push(p.clone());
             }
         }
@@ -2218,13 +2229,10 @@ impl DbInner {
 
     /// O(1) check whether `role_name` (case-insensitive) has any effective RLS policy.
     pub(crate) fn has_policy_for_role_effective(&self, role_name: &str) -> Result<bool> {
-        if self.eval_lsm.has_policy_for_role(role_name)? {
-            return Ok(true);
+        if self.ephemeral_policies.is_empty() {
+            return self.eval_lsm.has_policy_for_role(role_name);
         }
-        Ok(self
-            .ephemeral_policies
-            .values()
-            .any(|p| p.role_name.eq_ignore_ascii_case(role_name)))
+        Ok(!self.policies_for_role_effective(role_name)?.is_empty())
     }
 
     /// O(1) check whether any effective RLS policy exists in the store.
@@ -27170,27 +27178,31 @@ impl TrajectDb {
             let scoped_role = format!("oidc_{role_ident}_{short}");
             let policy_name = format!("oidc_rls_{short}");
 
-            let provisioned = |cache: &AuthLookupCache| {
-                cache.roles_by_name.get(&scoped_role).is_some_and(|role| {
-                    !role.is_superuser
-                        && !role.can_admin
-                        && role.can_write == effective_can_write
-                        && role.rls_policies.iter().any(|p| {
-                            p.table_name == "*"
-                                && p.filter_column.eq_ignore_ascii_case(&col_norm)
-                                && p.filter_value == *tenant
-                        })
+            let has_matching_policy = |policies: &[RlsPolicy]| {
+                policies.iter().any(|p| {
+                    p.table_name == "*"
+                        && p.filter_column.eq_ignore_ascii_case(&col_norm)
+                        && p.filter_value == *tenant
                 })
             };
-            while !self
+            let provisioned = |cache: &AuthLookupCache| -> Option<bool> {
+                cache.roles_by_name.get(&scoped_role).and_then(|role| {
+                    (!role.is_superuser
+                        && !role.can_admin
+                        && has_matching_policy(&role.rls_policies))
+                    .then_some(role.can_write)
+                })
+            };
+
+            let mut stored_can_write = self
                 .with_auth_cache(provisioned)
-                .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?
-            {
+                .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
+            while stored_can_write.is_none() {
                 let mut db = self
                     .inner
                     .write()
                     .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
-                {
+                let (need_role, need_policy) = {
                     // Another first use can have committed while we waited.
                     // Never call with_auth_cache while holding inner.write().
                     let cache = self
@@ -27198,51 +27210,135 @@ impl TrajectDb {
                         .read()
                         .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
                     if !cache.valid {
+                        drop(cache);
+                        drop(db);
+                        stored_can_write = self
+                            .with_auth_cache(provisioned)
+                            .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
                         continue;
                     }
-                    if provisioned(&cache) {
+                    if let Some(can_write) = provisioned(&cache) {
+                        stored_can_write = Some(can_write);
                         break;
                     }
-                }
-                let role = GrantedRole::from(RoleDef {
-                    role_name: scoped_role.clone(),
-                    is_superuser: false,
-                    can_write: effective_can_write,
-                    can_admin: false,
-                    allowed_tables: HashSet::from(["*".to_string()]),
-                    api_key: None,
-                    created_ns: now_unix_nanos(),
-                });
-                let policy = RlsPolicy {
-                    policy_name: policy_name.clone(),
-                    table_name: "*".into(),
-                    role_name: scoped_role.clone(),
-                    filter_column: claims.tenant_rls_column.clone(),
-                    filter_value: tenant.clone(),
-                    created_ns: now_unix_nanos(),
+                    match cache.roles_by_name.get(&scoped_role) {
+                        Some(existing) => (
+                            existing.is_superuser || existing.can_admin,
+                            !has_matching_policy(&existing.rls_policies),
+                        ),
+                        None => (
+                            true,
+                            !cache
+                                .pending_policies
+                                .get(&scoped_role)
+                                .is_some_and(|ps| has_matching_policy(ps)),
+                        ),
+                    }
                 };
-                let effective = if self.read_only {
-                    db.ephemeral_revoked_roles.remove(&scoped_role);
-                    db.ephemeral_roles
-                        .insert(scoped_role.clone(), (role.clone(), RoleOrigin::OidcScoped));
-                    db.ephemeral_policies
-                        .insert(policy_name.clone(), policy.clone());
-                    Ok(true)
+
+                let role_opt = need_role.then(|| {
+                    GrantedRole::from(RoleDef {
+                        role_name: scoped_role.clone(),
+                        is_superuser: false,
+                        can_write: effective_can_write,
+                        can_admin: false,
+                        allowed_tables: HashSet::from(["*".to_string()]),
+                        api_key: None,
+                        created_ns: now_unix_nanos(),
+                    })
+                });
+                let policy_opt = if need_policy {
+                    let stored_ver = db
+                        .eval_lsm
+                        .policy_exact_revision_ns(&policy_name)
+                        .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
+                    let eph_ver = db
+                        .ephemeral_policies
+                        .get(&policy_name)
+                        .map(|p| p.created_ns);
+                    let prev_ver = match (stored_ver, eph_ver) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    let created_ns = match prev_ver {
+                        Some(v) => now_unix_nanos().max(v.saturating_add(1)),
+                        None => now_unix_nanos(),
+                    };
+                    Some(RlsPolicy {
+                        policy_name: policy_name.clone(),
+                        table_name: "*".into(),
+                        role_name: scoped_role.clone(),
+                        filter_column: claims.tenant_rls_column.clone(),
+                        filter_value: tenant.clone(),
+                        created_ns,
+                    })
+                } else {
+                    None
+                };
+
+                let effective: Result<bool> = if self.read_only {
+                    (|| -> Result<bool> {
+                        let role_superseded = if let Some(ref role) = role_opt {
+                            db.eval_lsm
+                                .role_exact_revision_ns(&scoped_role)?
+                                .is_some_and(|v| v > role.created_ns)
+                        } else {
+                            false
+                        };
+                        if role_superseded {
+                            Ok(false)
+                        } else {
+                            if let Some(ref role) = role_opt {
+                                db.ephemeral_revoked_roles.remove(&scoped_role);
+                                db.ephemeral_roles.insert(
+                                    scoped_role.clone(),
+                                    (role.clone(), RoleOrigin::OidcScoped),
+                                );
+                            }
+                            if let Some(ref policy) = policy_opt {
+                                db.ephemeral_policies
+                                    .insert(policy_name.clone(), policy.clone());
+                            }
+                            Ok(role_opt.is_some() && policy_opt.is_some())
+                        }
+                    })()
                 } else {
                     (|| -> Result<bool> {
-                        db.wal.append(
-                            WalRecordType::RolePut,
-                            &role.encode_bin_with_origin(RoleOrigin::OidcScoped),
-                        )?;
-                        db.eval_lsm
-                            .put_role_with_origin(&role, RoleOrigin::OidcScoped)?;
-                        db.wal
-                            .append(WalRecordType::PolicyPut, &policy.encode_bin())?;
-                        db.eval_lsm.put_policy(&policy)?;
+                        if let Some(ref role) = role_opt {
+                            // Keep the wall clock for the role so a newer DROP ROLE delete mark
+                            // continues to supersede sign-in.
+                            if db
+                                .eval_lsm
+                                .role_exact_revision_ns(&scoped_role)?
+                                .is_some_and(|v| v > role.created_ns)
+                            {
+                                return Ok(false);
+                            }
+                            db.wal.append(
+                                WalRecordType::RolePut,
+                                &role.encode_bin_with_origin(RoleOrigin::OidcScoped),
+                            )?;
+                            db.eval_lsm
+                                .put_role_with_origin(role, RoleOrigin::OidcScoped)?;
+                            if !db.eval_lsm.role_is_current(role)? {
+                                db.data_generation.fetch_add(1, Ordering::Relaxed);
+                                return Ok(false);
+                            }
+                        }
+                        if let Some(ref policy) = policy_opt {
+                            db.wal
+                                .append(WalRecordType::PolicyPut, &policy.encode_bin())?;
+                            db.eval_lsm.put_policy(policy)?;
+                        }
                         db.data_generation.fetch_add(1, Ordering::Relaxed);
                         // A newer tombstone can beat a put in either namespace.
-                        Ok(!db.ephemeral_revoked_roles.contains(&scoped_role)
-                            && db.eval_lsm.scoped_pair_is_current(&role, &policy)?)
+                        match (&role_opt, &policy_opt) {
+                            (Some(role), Some(policy)) => {
+                                Ok(!db.ephemeral_revoked_roles.contains(&scoped_role)
+                                    && db.eval_lsm.scoped_pair_is_current(role, policy)?)
+                            }
+                            _ => Ok(false),
+                        }
                     })()
                 };
 
@@ -27258,16 +27354,43 @@ impl TrajectDb {
                         cache.valid = false;
                         return Err(HttpAuthFailure::Unavailable(e.to_string()));
                     }
-                    Ok(true) if cache.insert_scoped_pair(&role, policy) => {}
-                    Ok(_) => {
+                    Ok(true) => {
+                        if let (Some(role), Some(policy)) = (&role_opt, policy_opt)
+                            && cache.insert_scoped_pair(role, policy)
+                        {
+                            stored_can_write = provisioned(&cache);
+                        } else {
+                            cache.valid = false;
+                            drop(cache);
+                            stored_can_write = self
+                                .with_auth_cache(provisioned)
+                                .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
+                        }
+                    }
+                    Ok(false) => {
                         cache.valid = false;
                         drop(cache);
-                        self.with_auth_cache(|_| ())
+                        stored_can_write = self
+                            .with_auth_cache(provisioned)
                             .map_err(|e| HttpAuthFailure::Unavailable(e.to_string()))?;
                     }
                 }
                 break;
             }
+
+            let Some(stored_can_write) = stored_can_write else {
+                let _ = self.audit_logger.log_event(
+                    &claims.sub,
+                    &scoped_role,
+                    "none",
+                    "auth.oidc.denied",
+                    "oidc_scoped_role_not_active",
+                    "deny",
+                );
+                return Err(HttpAuthFailure::Forbidden(format!(
+                    "forbidden: OIDC scoped role '{scoped_role}' is not active"
+                )));
+            };
 
             let scope = format!("rls:{col_norm}={tenant}");
             return Ok(AuthenticatedPrincipal {
@@ -27275,7 +27398,7 @@ impl TrajectDb {
                 resolved_role: Some(scoped_role),
                 is_admin: false,
                 is_superuser: false,
-                can_write: effective_can_write,
+                can_write: effective_can_write && stored_can_write,
                 tenant_scopes: vec![scope],
                 unscoped_single_tenant: false,
                 auth_method: "oidc_jwt",
@@ -36555,9 +36678,20 @@ impl TrajectDb {
         session_id: &str,
         database: Option<&str>,
     ) -> Result<QueryResult> {
+        self.query_in_clickhouse_database_with_mode(sql, role, session_id, database, false)
+    }
+
+    pub(crate) fn query_in_clickhouse_database_with_mode(
+        &self,
+        sql: &str,
+        role: Option<&str>,
+        session_id: &str,
+        database: Option<&str>,
+        read_only_request: bool,
+    ) -> Result<QueryResult> {
         let _restore = ThreadRoleRestoreGuard::save(self.instance_id);
         let normalized = role.map(|r| r.to_ascii_lowercase());
-        self.query_inner_with_cancel_and_context_dialect(
+        self.query_inner_with_cancel_and_context_dialect_filter_and_ro(
             sql,
             normalized.as_deref(),
             session_id,
@@ -36568,20 +36702,24 @@ impl TrajectDb {
             None,
             false,
             crate::query::lexer::SqlDialect::ClickHouse,
+            None,
+            read_only_request,
+            false,
         )
     }
 
-    pub(crate) fn query_in_clickhouse_database_cancellable(
+    pub(crate) fn query_in_clickhouse_database_cancellable_with_mode(
         &self,
         sql: &str,
         role: Option<&str>,
         session_id: &str,
         database: Option<&str>,
         cancel: Arc<AtomicBool>,
+        read_only_request: bool,
     ) -> Result<QueryResult> {
         let _restore = ThreadRoleRestoreGuard::save(self.instance_id);
         let normalized = role.map(|r| r.to_ascii_lowercase());
-        self.query_inner_with_cancel_and_context_dialect(
+        self.query_inner_with_cancel_and_context_dialect_filter_and_ro(
             sql,
             normalized.as_deref(),
             session_id,
@@ -36592,6 +36730,9 @@ impl TrajectDb {
             None,
             false,
             crate::query::lexer::SqlDialect::ClickHouse,
+            None,
+            read_only_request,
+            false,
         )
     }
 

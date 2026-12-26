@@ -14701,6 +14701,14 @@ impl ShardRaftGroup {
                         crate::query::parser::parse_query_with_dialect(trimmed, dialect)
                     };
                     if let Ok(stmt) = parsed_stmt {
+                        if !principal.can_write
+                            && !crate::query::executor::is_read_only_sql_stmt(&stmt)
+                        {
+                            return Err(DbError::PermissionDenied(
+                                "read-only request: write and DDL statements are not permitted"
+                                    .into(),
+                            ));
+                        }
                         let require_no_row_policies = apply_level
                             < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
                         if let crate::query::executor::DdlPreCheckOutcome::ExistingRelationNoOp {
@@ -14782,6 +14790,12 @@ impl ShardRaftGroup {
                                     .flatten()
                             },
                         )?;
+                    } else if !principal.can_write
+                        && !crate::query::executor::is_read_only_sql_allow_parse_err(trimmed)
+                    {
+                        return Err(DbError::PermissionDenied(
+                            "read-only request: write and DDL statements are not permitted".into(),
+                        ));
                     }
                 }
             } else if tool == Some("manage_rollup_view")

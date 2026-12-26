@@ -3876,8 +3876,20 @@ pub(crate) fn check_rest_write_grant(
     let role = principal.resolved_role.as_deref();
     let refusal = |e: crate::error::DbError| (e.http_status(), e.to_string());
     match grant {
-        RestWriteGrant::Spans => db.check_span_write_rbac(role).map_err(refusal),
-        RestWriteGrant::Scores => db.check_score_write_rbac(role).map_err(refusal),
+        RestWriteGrant::Spans => {
+            if !principal.can_write {
+                Err((403, "forbidden: role lacks write privileges".into()))
+            } else {
+                db.check_span_write_rbac(role).map_err(refusal)
+            }
+        }
+        RestWriteGrant::Scores => {
+            if !principal.can_write {
+                Err((403, "forbidden: role lacks write privileges".into()))
+            } else {
+                db.check_score_write_rbac(role).map_err(refusal)
+            }
+        }
         RestWriteGrant::Table(table) => check_ingest_table_write_grant(db, principal, table),
         RestWriteGrant::AllTables(tables) => {
             if principal.can_write && db.role_can_write(role, tables) {
@@ -8473,7 +8485,7 @@ fn handle_query_impl(
         .get("x-trajectdb-exclude-migrated-to")
         .and_then(|v| crate::query::executor::RebalanceExcludeFilter::parse_header(v))
         .map(std::sync::Arc::new);
-    let read_only = force_read_only || request_is_read_only(req);
+    let read_only = force_read_only || request_is_read_only(req) || !principal.can_write;
     let dialect = if clickhouse_dialect {
         crate::query::lexer::SqlDialect::ClickHouse
     } else {
@@ -15278,7 +15290,7 @@ fn handle_clickhouse_http(
                 canon_fmt,
             );
         }
-        let read_only = effective_ro.is_active() || req.method == "GET";
+        let read_only = effective_ro.is_active() || req.method == "GET" || !can_write;
         let idemp_key = receipt.key.clone();
         match crate::engine::with_http_idempotency_key(idemp_key.as_deref(), || {
             db.execute_sql_with_database_role_dialect_filter_and_read_only(
@@ -17583,7 +17595,20 @@ fn handle_mcp_rpc(
                     if sql.trim().is_empty() {
                         return mcp_tool_result(id, "missing required 'query' argument".into(), true);
                     }
-                    match super::with_query_permit(sql, || db.query_stateless_as_role(sql, resolved_role)) {
+                    match super::with_query_permit(sql, || {
+                        if !can_write {
+                            db.execute_sql_with_database_role_dialect_filter_and_read_only(
+                                sql,
+                                None,
+                                principal,
+                                crate::query::lexer::SqlDialect::Standard,
+                                None,
+                                true,
+                            )
+                        } else {
+                            db.query_stateless_as_role(sql, resolved_role)
+                        }
+                    }) {
                         Ok(qr) => mcp_tool_result(id, qr.to_json().to_canonical_string(), false),
                         Err(e) => {
                             let msg = e.to_string();
