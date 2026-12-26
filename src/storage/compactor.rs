@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1078,6 +1078,103 @@ impl ManifestCatalog {
         )
     }
 
+    /// Verify that every segment entry being committed is neither already queued in
+    /// `base.retired_segments` nor missing from the object store.
+    ///
+    /// Called on every CAS attempt after `load_latest()` so a writer that raced with
+    /// retirement or deletion refuses the commit rather than publishing a dangling entry.
+    /// Existence probes are bounded to at most 8 concurrent requests.
+    fn validate_new_segments_for_commit(
+        &self,
+        base: &ObjectStoreManifest,
+        new_segments: &[ManifestSegmentEntry],
+    ) -> Result<()> {
+        if new_segments.is_empty() {
+            return Ok(());
+        }
+
+        let retired_keys: HashSet<&str> = base
+            .retired_segments
+            .iter()
+            .map(|r| r.object_key.as_str())
+            .collect();
+
+        let mut seen_keys: HashSet<&str> = HashSet::with_capacity(new_segments.len());
+        let mut unique_keys: Vec<&str> = Vec::with_capacity(new_segments.len());
+        for seg in new_segments {
+            let key = seg.object_key.as_str();
+            if retired_keys.contains(key) {
+                return Err(DbError::Storage(format!(
+                    "manifest CAS commit refused: segment '{key}' is already listed in retired_segments"
+                )));
+            }
+            if seen_keys.insert(key) {
+                unique_keys.push(key);
+            }
+        }
+
+        if unique_keys.len() == 1 {
+            let key = unique_keys[0];
+            if !self.store.exists(key)? {
+                return Err(DbError::Storage(format!(
+                    "manifest CAS commit refused: segment object '{key}' does not exist in object store"
+                )));
+            }
+            return Ok(());
+        }
+
+        let workers = unique_keys.len().min(8);
+        let next_idx = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let store_ref = self.store.as_ref();
+        let keys_ref = unique_keys.as_slice();
+        let next_idx_ref = &next_idx;
+        let failed_ref = &failed;
+
+        let worker_results: Vec<Result<()>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(move || -> Result<()> {
+                    while !failed_ref.load(Ordering::Acquire) {
+                        let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= keys_ref.len() {
+                            break;
+                        }
+                        let key = keys_ref[idx];
+                        match store_ref.exists(key) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                failed_ref.store(true, Ordering::Release);
+                                return Err(DbError::Storage(format!(
+                                    "manifest CAS commit refused: segment object '{key}' does not exist in object store"
+                                )));
+                            }
+                            Err(e) => {
+                                failed_ref.store(true, Ordering::Release);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().map_err(|_| {
+                        DbError::Io(std::io::Error::other(
+                            "segment existence check worker panicked",
+                        ))
+                    })?
+                })
+                .collect()
+        });
+        for res in worker_results {
+            res?;
+        }
+        Ok(())
+    }
+
     /// Atomically append newly uploaded remote `.tseg` segments, Eval LSM `.tsst` entries, AND an
     /// incrementally published `CatalogV3` root (`catalog_v3_root_key`) via CAS!
     #[allow(clippy::too_many_arguments)]
@@ -1112,6 +1209,7 @@ impl ManifestCatalog {
             {
                 return Ok(base);
             }
+            self.validate_new_segments_for_commit(&base, new_segments)?;
             let next_epoch = base.epoch + 1;
             let mut merged = base.segments.clone();
             let existing_keys: HashSet<&str> =
@@ -1280,6 +1378,7 @@ impl ManifestCatalog {
                     self.prefix
                 )));
             };
+            self.validate_new_segments_for_commit(&base, add_segments)?;
             let next_epoch = base.epoch + 1;
             let now_ns = now_unix_nanos();
             let mut kept_part_refs: Vec<String> = Vec::with_capacity(base.segment_list_refs.len());
