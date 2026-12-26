@@ -6943,7 +6943,19 @@ pub(crate) struct PromoteTargetCheck {
     pub(crate) policies: Vec<RlsPolicy>,
     pub(crate) has_explicit_datasets_write: bool,
     pub(crate) dataset_mutation_gen: u64,
+    pub(crate) expected_version: Option<u32>,
     pub(crate) used_grant: bool,
+    pub(crate) was_scanned: bool,
+}
+
+/// Shared incremental ownership checker used by both direct single-server promotes and
+/// Multi-Raft leader pre-scans. When a dataset version advances between attempts and the prior
+/// item prefix and sorted caller policies are unchanged, checks only newly appended items.
+#[derive(Default)]
+pub(crate) struct PromoteOwnershipState {
+    checked_prefix: Vec<(String, Option<TraceId>)>,
+    checked_policies: Vec<RlsPolicy>,
+    saw_own: bool,
 }
 
 pub(crate) fn role_span_rls_policies(
@@ -6992,7 +7004,7 @@ pub(crate) fn role_promote_scope(
     if role.is_superuser {
         return Ok(None);
     }
-    let policies: Vec<RlsPolicy> = guard
+    let mut policies: Vec<RlsPolicy> = guard
         .policies_for_role_effective(role_name)?
         .into_iter()
         .filter(|p| p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*")
@@ -7000,6 +7012,7 @@ pub(crate) fn role_promote_scope(
     if policies.is_empty() {
         return Ok(None);
     }
+    policies.sort_by(|a, b| a.policy_name.cmp(&b.policy_name));
     let has_explicit_datasets_write = role.has_explicit_table_write("datasets");
     Ok(Some(PromoteRoleScope {
         policies,
@@ -7007,95 +7020,162 @@ pub(crate) fn role_promote_scope(
     }))
 }
 
-pub(crate) fn check_promote_target(
-    db: &TrajectDb,
-    name: &str,
-    active_role: Option<&str>,
-    grant_ok: bool,
-    qctx: &QueryExecutionContext,
-) -> Result<PromoteTargetCheck> {
-    let Some(role_name) = active_role else {
-        return Ok(PromoteTargetCheck {
-            policies: Vec::new(),
-            has_explicit_datasets_write: false,
-            dataset_mutation_gen: 0,
-            used_grant: false,
-        });
-    };
-    let (policies, has_explicit_datasets_write, dataset_mutation_gen, prev) = {
-        let guard = db
-            .inner
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let dataset_mutation_gen = guard.eval_lsm.dataset_mutation_gen();
-        let Some(role) = guard.get_role_effective(role_name)? else {
-            return Err(DbError::PermissionDenied(format!(
-                "permission denied: unknown role '{role_name}'"
-            )));
-        };
-        if role.is_superuser {
+impl PromoteOwnershipState {
+    /// Incrementally check dataset target ownership against the caller's sorted span policies.
+    /// Captures the per-dataset generation counter atomically alongside reading the latest
+    /// snapshot, skips already-checked leading items when the prefix and policies match, and
+    /// calls `acquire_large_scan` before scanning when more than 64 distinct new traces must be
+    /// checked.
+    pub(crate) fn check_target_with_gate<G>(
+        &mut self,
+        db: &TrajectDb,
+        name: &str,
+        active_role: Option<&str>,
+        grant_ok: bool,
+        qctx: &QueryExecutionContext,
+        acquire_large_scan: impl FnOnce() -> Result<G>,
+    ) -> Result<PromoteTargetCheck> {
+        let Some(role_name) = active_role else {
             return Ok(PromoteTargetCheck {
                 policies: Vec::new(),
                 has_explicit_datasets_write: false,
-                dataset_mutation_gen,
+                dataset_mutation_gen: 0,
+                expected_version: None,
                 used_grant: false,
+                was_scanned: false,
             });
-        }
-        let policies: Vec<RlsPolicy> = guard
-            .policies_for_role_effective(role_name)?
-            .into_iter()
-            .filter(|p| p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*")
-            .collect();
-        if policies.is_empty() {
-            return Ok(PromoteTargetCheck {
+        };
+        let (policies, has_explicit_datasets_write, dataset_mutation_gen, prev) = {
+            let guard = db
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let dataset_mutation_gen = guard.eval_lsm.dataset_mutation_gen(name);
+            let Some(role) = guard.get_role_effective(role_name)? else {
+                return Err(DbError::PermissionDenied(format!(
+                    "permission denied: unknown role '{role_name}'"
+                )));
+            };
+            if role.is_superuser {
+                return Ok(PromoteTargetCheck {
+                    policies: Vec::new(),
+                    has_explicit_datasets_write: false,
+                    dataset_mutation_gen,
+                    expected_version: None,
+                    used_grant: false,
+                    was_scanned: false,
+                });
+            }
+            let mut policies: Vec<RlsPolicy> = guard
+                .policies_for_role_effective(role_name)?
+                .into_iter()
+                .filter(|p| p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*")
+                .collect();
+            if policies.is_empty() {
+                return Ok(PromoteTargetCheck {
+                    policies,
+                    has_explicit_datasets_write: false,
+                    dataset_mutation_gen,
+                    expected_version: None,
+                    used_grant: false,
+                    was_scanned: false,
+                });
+            }
+            policies.sort_by(|a, b| a.policy_name.cmp(&b.policy_name));
+            let has_explicit_datasets_write = role.has_explicit_table_write("datasets");
+            if grant_ok && has_explicit_datasets_write {
+                // Explicit `GRANT WRITE ON datasets` is permitted at this level, so we only
+                // capture the atomic dataset generation without reading SSTs or scanning spans.
+                return Ok(PromoteTargetCheck {
+                    policies,
+                    has_explicit_datasets_write,
+                    dataset_mutation_gen,
+                    expected_version: None,
+                    used_grant: true,
+                    was_scanned: false,
+                });
+            }
+            let prev = guard.eval_lsm.get_dataset(name, None)?;
+            (
                 policies,
-                has_explicit_datasets_write: false,
+                has_explicit_datasets_write,
                 dataset_mutation_gen,
-                used_grant: false,
-            });
-        }
-        let has_explicit_datasets_write = role.has_explicit_table_write("datasets");
-        let prev = if grant_ok && has_explicit_datasets_write {
-            // Explicit `GRANT WRITE ON datasets` is permitted at this level, so we only capture
-            // the atomic dataset mutation generation without reading SSTs or scanning spans.
+                prev,
+            )
+        };
+        let Some(snap) = prev else {
+            self.checked_prefix.clear();
+            self.checked_policies.clear();
+            self.saw_own = false;
             return Ok(PromoteTargetCheck {
                 policies,
                 has_explicit_datasets_write,
                 dataset_mutation_gen,
-                used_grant: true,
+                expected_version: None,
+                used_grant: false,
+                was_scanned: true,
             });
-        } else {
-            guard.eval_lsm.get_dataset(name, None)?
         };
-        (policies, has_explicit_datasets_write, dataset_mutation_gen, prev)
-    };
-    let Some(snap) = prev else {
-        return Ok(PromoteTargetCheck {
-            policies,
-            has_explicit_datasets_write,
-            dataset_mutation_gen,
-            used_grant: false,
-        });
-    };
-    if snap.items.is_empty() {
-        return Ok(PromoteTargetCheck {
-            policies,
-            has_explicit_datasets_write,
-            dataset_mutation_gen,
-            used_grant: false,
-        });
-    }
-    match linked_rls::check_dataset_items_ownership(db, &snap.items, &policies, qctx)? {
-        linked_rls::DatasetOwnershipOutcome::Clean { has_own: true } => Ok(PromoteTargetCheck {
-            policies,
-            has_explicit_datasets_write,
-            dataset_mutation_gen,
-            used_grant: false,
-        }),
-        linked_rls::DatasetOwnershipOutcome::Clean { has_own: false }
-        | linked_rls::DatasetOwnershipOutcome::Foreign => {
-            Err(DbError::PermissionDenied(PROMOTE_TARGET_DENIED_MSG.into()))
+        if snap.items.is_empty() {
+            self.checked_prefix.clear();
+            self.checked_policies.clear();
+            self.saw_own = false;
+            return Ok(PromoteTargetCheck {
+                policies,
+                has_explicit_datasets_write,
+                dataset_mutation_gen,
+                expected_version: Some(snap.version),
+                used_grant: false,
+                was_scanned: true,
+            });
         }
+        let prefix_matches = self.checked_policies == policies
+            && snap.items.len() >= self.checked_prefix.len()
+            && snap
+                .items
+                .iter()
+                .zip(self.checked_prefix.iter())
+                .all(|(it, (id, tid))| it.item_id == *id && it.source_trace_id == *tid);
+        let start_idx = if prefix_matches {
+            self.checked_prefix.len()
+        } else {
+            self.checked_prefix.clear();
+            self.checked_policies = policies.clone();
+            self.saw_own = false;
+            0
+        };
+        let new_items = &snap.items[start_idx..];
+        if !new_items.is_empty() {
+            match linked_rls::check_dataset_items_ownership_with_gate(
+                db,
+                new_items,
+                &policies,
+                qctx,
+                acquire_large_scan,
+            )? {
+                linked_rls::DatasetOwnershipOutcome::Clean { has_own } => {
+                    self.saw_own |= has_own;
+                    for item in new_items {
+                        self.checked_prefix
+                            .push((item.item_id.clone(), item.source_trace_id));
+                    }
+                }
+                linked_rls::DatasetOwnershipOutcome::Foreign => {
+                    return Err(DbError::PermissionDenied(PROMOTE_TARGET_DENIED_MSG.into()));
+                }
+            }
+        }
+        if !self.saw_own {
+            return Err(DbError::PermissionDenied(PROMOTE_TARGET_DENIED_MSG.into()));
+        }
+        Ok(PromoteTargetCheck {
+            policies,
+            has_explicit_datasets_write,
+            dataset_mutation_gen,
+            expected_version: Some(snap.version),
+            used_grant: false,
+            was_scanned: true,
+        })
     }
 }
 
@@ -7111,88 +7191,23 @@ pub(crate) fn promote_dataset_checked_single_server(
     active_role: Option<&str>,
     qctx: &QueryExecutionContext,
 ) -> Result<(crate::model::eval::DatasetSnapshot, Vec<RlsPolicy>)> {
-    let mut checked_prefix: Vec<(String, Option<TraceId>)> = Vec::new();
-    let mut checked_policies: Vec<RlsPolicy> = Vec::new();
-    let mut saw_own = false;
+    let mut checker = PromoteOwnershipState::default();
 
     for attempt in 0..MAX_PROMOTE_VERSION_RETRIES {
         qctx.check()?;
-        let Some(scope) = role_promote_scope(db, active_role)? else {
+        let chk = checker.check_target_with_gate(db, name, active_role, true, qctx, || Ok(()))?;
+        if chk.policies.is_empty() || chk.used_grant {
             let snap = db.promote_dataset_with_ids(name, tids.iter().cloned(), description)?;
-            return Ok((snap, Vec::new()));
-        };
-        if scope.has_explicit_datasets_write {
-            let snap = db.promote_dataset_with_ids(name, tids.iter().cloned(), description)?;
-            return Ok((snap, scope.policies));
+            return Ok((snap, chk.policies));
         }
-        let expected_ver = {
-            let prev = db.get_dataset(name, None)?;
-            match prev {
-                None => {
-                    checked_prefix.clear();
-                    checked_policies.clear();
-                    saw_own = false;
-                    None
-                }
-                Some(snap) => {
-                    if !snap.items.is_empty() {
-                        let prefix_matches = checked_policies == scope.policies
-                            && snap.items.len() >= checked_prefix.len()
-                            && snap.items.iter().zip(checked_prefix.iter()).all(
-                                |(it, (id, tid))| it.item_id == *id && it.source_trace_id == *tid,
-                            );
-                        let start_idx = if prefix_matches {
-                            checked_prefix.len()
-                        } else {
-                            checked_prefix.clear();
-                            checked_policies = scope.policies.clone();
-                            saw_own = false;
-                            0
-                        };
-                        let new_items = &snap.items[start_idx..];
-                        if !new_items.is_empty() {
-                            match linked_rls::check_dataset_items_ownership(
-                                db,
-                                new_items,
-                                &scope.policies,
-                                qctx,
-                            )? {
-                                linked_rls::DatasetOwnershipOutcome::Clean { has_own } => {
-                                    saw_own |= has_own;
-                                    for item in new_items {
-                                        checked_prefix
-                                            .push((item.item_id.clone(), item.source_trace_id));
-                                    }
-                                }
-                                linked_rls::DatasetOwnershipOutcome::Foreign => {
-                                    return Err(DbError::PermissionDenied(
-                                        PROMOTE_TARGET_DENIED_MSG.into(),
-                                    ));
-                                }
-                            }
-                        }
-                        if !saw_own {
-                            return Err(DbError::PermissionDenied(
-                                PROMOTE_TARGET_DENIED_MSG.into(),
-                            ));
-                        }
-                    } else {
-                        checked_prefix.clear();
-                        checked_policies.clear();
-                        saw_own = false;
-                    }
-                    Some(snap.version)
-                }
-            }
-        };
 
         if let Some(snap) = db.promote_dataset_with_ids_if_version(
             name,
             tids.iter().cloned(),
             description,
-            Some(expected_ver),
+            Some(chk.expected_version),
         )? {
-            return Ok((snap, scope.policies));
+            return Ok((snap, chk.policies));
         }
 
         if attempt + 1 < MAX_PROMOTE_VERSION_RETRIES {

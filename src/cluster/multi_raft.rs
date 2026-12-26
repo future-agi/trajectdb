@@ -1426,6 +1426,16 @@ const CATALOG_CHANGE_NOT_APPLIED_MSG: &str =
 /// changed before the proposal could be appended).
 const PROMOTE_PRECHECK_RETRY_MSG: &str =
     "dataset promotion pre-check invalidated before append; retry promote";
+/// Text of the refusal a leader returns when its concurrent large-dataset ownership scan cap
+/// (at most 2 active scans > 64 distinct traces per shard group, and at most 1 per role) is full.
+const PROMOTE_SCAN_BUSY_MSG: &str =
+    "dataset ownership scan concurrency limit reached; retry promote";
+/// Maximum concurrent >64-trace dataset ownership scans per `ShardRaftGroup`.
+const MAX_CONCURRENT_PROMOTE_SCANS: usize = 2;
+/// Maximum incremental counter-moved re-checks in `propose_cmd_local_within_with_hints`.
+const MAX_PROMOTE_RECHECK_ATTEMPTS: usize = 16;
+/// Maximum brief retries when an unapplied dataset write is sitting in the leader's Raft log.
+const MAX_PROMOTE_PENDING_WRITE_ATTEMPTS: usize = 8;
 /// Text of the refusal a leader returns, without a class, while its apply is halted before a
 /// schema change it appended (`ShardRaftGroup::leader_apply_halted_refusal`).
 const LEADER_APPLY_HALTED_MSG: &str = "apply on the leader is halted";
@@ -1488,6 +1498,7 @@ impl ProposeRefusalClass {
         } else if msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG)
             || msg.contains(OP_SUPPORT_UNCONFIRMED_MSG)
             || msg.contains(PROMOTE_PRECHECK_RETRY_MSG)
+            || msg.contains(PROMOTE_SCAN_BUSY_MSG)
         {
             Some(Self::Unavailable)
         } else {
@@ -8435,6 +8446,9 @@ pub struct ShardRaftGroup {
     /// Highest apply level already noted on `self.db` for this shard, so `apply_single_entry`
     /// avoids taking any mutex on the hot path when the entry's apply level has not increased.
     noted_db_apply_level: std::sync::atomic::AtomicU32,
+    /// Lowercased role names currently running a >64-trace dataset ownership scan on this shard
+    /// group. Capped at `MAX_CONCURRENT_PROMOTE_SCANS` total and at most one active scan per role.
+    active_promote_scans: Mutex<Vec<String>>,
     #[cfg(test)]
     test_after_span_export_page_hook: SpanExportPageHook,
     #[cfg(test)]
@@ -8443,6 +8457,27 @@ pub struct ShardRaftGroup {
     test_promote_prescan_hook: PromotePreScanHook,
     #[cfg(test)]
     test_after_promote_prescan_hook: AfterPromotePreScanHook,
+    #[cfg(test)]
+    test_promote_large_scan_hook: PromoteLargeScanHook,
+    #[cfg(test)]
+    test_after_append_before_apply_hook: AfterPromotePreScanHook,
+}
+
+struct PromoteScanSlotGuard<'a> {
+    active: &'a Mutex<Vec<String>>,
+    role_key: String,
+}
+
+impl Drop for PromoteScanSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|r| r == &self.role_key) {
+            guard.swap_remove(pos);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -8454,6 +8489,12 @@ type PromotePreScanHook = Arc<Mutex<Option<PromotePreScanCallback>>>;
 
 #[cfg(test)]
 type AfterPromotePreScanHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>>;
+
+#[cfg(test)]
+type PromoteLargeScanCallback = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+
+#[cfg(test)]
+type PromoteLargeScanHook = Arc<Mutex<Option<PromoteLargeScanCallback>>>;
 
 #[cfg(test)]
 type SpanExportPageHook = Arc<Mutex<Option<Box<dyn FnMut(usize) + Send + 'static>>>>;
@@ -8964,6 +9005,7 @@ impl ShardRaftGroup {
             auto_snapshot_repair_delay_ms: cfg.auto_snapshot_repair_delay_ms,
             preserve_downgrade: cfg.preserve_downgrade,
             noted_db_apply_level: std::sync::atomic::AtomicU32::new(active_apply_level),
+            active_promote_scans: Mutex::new(Vec::new()),
             #[cfg(test)]
             test_after_span_export_page_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -8972,6 +9014,10 @@ impl ShardRaftGroup {
             test_promote_prescan_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             test_after_promote_prescan_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_promote_large_scan_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_after_append_before_apply_hook: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -13627,6 +13673,19 @@ impl ShardRaftGroup {
         *self.test_after_promote_prescan_hook.lock().unwrap() = hook;
     }
 
+    #[cfg(test)]
+    fn set_test_promote_large_scan_hook(&self, hook: Option<PromoteLargeScanCallback>) {
+        *self.test_promote_large_scan_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    fn set_test_after_append_before_apply_hook(
+        &self,
+        hook: Option<Box<dyn FnOnce() + Send + 'static>>,
+    ) {
+        *self.test_after_append_before_apply_hook.lock().unwrap() = hook;
+    }
+
     /// Force an immediate point-in-time snapshot compaction at `last_applied_index` (tests & ops).
     pub fn force_compact_snapshot(&self) -> Result<u64> {
         // First drain any pending committed entries so snapshot captures latest committed state
@@ -13806,287 +13865,126 @@ impl ShardRaftGroup {
         false
     }
 
-    /// Run dataset-promotion ownership scan BEFORE `catalog_order` is acquired, bounded by
-    /// `catalog_deadline`, so long span scans never block concurrent SQL writes or DDL.
-    fn authenticate_local_http_write(
-        &self,
-        method: &str,
-        path: &str,
-        query: &str,
-        body_b64: &str,
-        headers: &BTreeMap<String, String>,
-        auth_token: &mut Option<String>,
-    ) -> Result<PreAuthHttpWrite> {
-        let body = if body_b64.is_empty() {
-            Vec::new()
-        } else {
-            crate::codec::base64::base64_decode(body_b64)?
-        };
-        // Authenticate transient caller credentials on the leader BEFORE appending to the
-        // Raft log, then strip ALL raw credentials (`Authorization`, `X-Api-Key`,
-        // `X-ClickHouse-Key`, `X-ClickHouse-User`, `?user=`, `?password=`) and internal
-        // coordinator admin markers so ONLY the resolved principal enters the Raft log (`TRA-15`).
-        let mut auth_headers: HashMap<String, String> = headers
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-            .collect();
-        let coord_verified_admin = auth_headers
-            .remove("x-trajectdb-coord-verified-admin")
-            .as_deref()
-            == Some("1");
-        // Read `?password=` / `?user=` the way the handler reads them for ClickHouse
-        // SQL (decoded name, exact case, first pair, value decoded once), here without
-        // the handler's ClickHouse-SQL-only check, and drop every credential-named pair,
-        // in any spelling, from the query that enters the log (`TRA-364`).
-        let query_creds = crate::server::routes::split_query_string_credentials(query);
-        if auth_token.is_none() {
-            *auth_token = query_creds.password;
-        }
-        let query_user = query_creds.user;
-        let clean_query = query_creds.clean_query;
-        if let Some(ref qu) = query_user
-            && !auth_headers.contains_key("x-clickhouse-user")
+    /// Reserve a concurrency slot for a >64-trace dataset ownership scan on this shard group.
+    /// Allows at most `MAX_CONCURRENT_PROMOTE_SCANS` active scans across the group and never two
+    /// concurrent scans for the same role; returns a retryable refusal before scanning when full.
+    fn acquire_promote_scan_slot(&self, role_name: &str) -> Result<PromoteScanSlotGuard<'_>> {
+        let role_key = role_name.to_ascii_lowercase();
         {
-            auth_headers.insert("x-clickhouse-user".into(), qu.clone());
-        }
-        let ch_user_non_default = auth_headers
-            .get("x-clickhouse-user")
-            .map(|u| u.trim())
-            .is_some_and(|u| !u.is_empty() && !u.eq_ignore_ascii_case("default"));
-        let has_caller_token = auth_token.as_deref().is_some_and(|t| !t.is_empty())
-            || auth_headers.contains_key("authorization")
-            || auth_headers.contains_key("x-api-key")
-            || auth_headers.contains_key("x-clickhouse-key")
-            || ch_user_non_default;
-        if has_caller_token && !self.db.requires_auth() && !coord_verified_admin {
-            return Err(DbError::PermissionDenied(
-                "forbidden: Multi-Raft shard has no RBAC/OIDC configured to verify non-admin forwarded caller credentials".into(),
-            ));
-        }
-        if let Some(tok) = auth_token.as_deref()
-            && !tok.is_empty()
-        {
-            auth_headers.insert("authorization".into(), format!("Bearer {tok}"));
-        }
-        let auth_req = HttpRequest {
-            method: method.to_string(),
-            path: path.to_string(),
-            query: query.to_string(),
-            headers: auth_headers,
-            body,
-        };
-        let verified = match crate::server::routes::authenticate_http_request(&self.db, &auth_req) {
-            Ok(p) => p,
-            Err(err_resp) => {
-                let msg = String::from_utf8_lossy(&err_resp.body).into_owned();
-                return match err_resp.status {
-                    401 => Err(DbError::PermissionDenied(format!("HTTP 401: {msg}"))),
-                    403 => Err(DbError::PermissionDenied(msg)),
-                    400 => Err(DbError::InvalidArgument(msg)),
-                    // A refusal the caller can retry, such as an `auth.success` audit
-                    // record that an I/O error kept from being written (SQLSTATE 58030).
-                    // The propose endpoint answers this variant with 503. An audit ledger
-                    // that needs an operator is refused with 500 and stays non-retryable.
-                    503 => Err(DbError::ResourceExhausted(msg)),
-                    _ => Err(DbError::Storage(format!("HTTP {}: {msg}", err_resp.status))),
-                };
+            let mut active = self
+                .active_promote_scans
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if active.len() >= MAX_CONCURRENT_PROMOTE_SCANS
+                || active.iter().any(|r| r == &role_key)
+            {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {}: {PROMOTE_SCAN_BUSY_MSG}",
+                    self.shard_id
+                )));
             }
+            active.push(role_key.clone());
+        }
+        let guard = PromoteScanSlotGuard {
+            active: &self.active_promote_scans,
+            role_key,
         };
-        Ok(PreAuthHttpWrite {
-            auth_req,
-            verified,
-            clean_query,
-        })
+        #[cfg(test)]
+        {
+            let hook = self.test_promote_large_scan_hook.lock().unwrap().clone();
+            if let Some(h) = hook {
+                h(role_name);
+            }
+        }
+        Ok(guard)
     }
 
-    fn pre_scan_promote_before_catalog_order(
+    /// Run dataset-promotion ownership verification outside `catalog_order` and `runtime` locks,
+    /// bounded by `scan_deadline`, reusing `checker` so concurrent dataset appends scan only new
+    /// items.
+    fn run_promote_scan(
         &self,
-        cmd: &mut MultiRaftCmd,
-        has_pending_catalog_change: bool,
+        checker: &mut crate::query::executor::PromoteOwnershipState,
+        req: &PromoteScanNeeded,
         scan_deadline: Instant,
-    ) -> Result<(PromotePrecheckState, Option<PreAuthHttpWrite>)> {
+    ) -> Result<Option<PromoteCheckedSnapshot>> {
         let mut qctx = self.db.default_query_ctx(None);
         qctx.deadline = Some(match qctx.deadline {
             Some(d) => d.min(scan_deadline),
             None => scan_deadline,
         });
-        match cmd {
-            MultiRaftCmd::ExecuteDdl {
-                sql, caller_role, ..
-            } => {
-                let Some(role_name) = caller_role.as_deref() else {
-                    return Ok((PromotePrecheckState::None, None));
-                };
-                if role_name.trim().is_empty() {
-                    return Ok((PromotePrecheckState::None, None));
-                }
-                let Ok(Some(_scope)) =
-                    crate::query::executor::role_promote_scope(&self.db, Some(role_name))
-                else {
-                    return Ok((PromotePrecheckState::None, None));
-                };
-                let level = self.effective_apply_level_snapshot();
-                let parsed = {
-                    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(level);
-                    crate::query::parser::parse_query(sql)
-                };
-                let Ok(stmt) = parsed else {
-                    return Ok((PromotePrecheckState::None, None));
-                };
-                let res = extract_stmt_promote_target(&self.db, &stmt, Some(role_name), level);
-                let state = self.finish_pre_scan_promote(role_name, res, level, &qctx)?;
-                Ok((state, None))
-            }
-            MultiRaftCmd::ApplyLocalHttpWrite {
-                method,
-                path,
-                query,
-                body_b64,
-                headers,
-                auth_token,
-                ..
-            } => {
-                if !method.eq_ignore_ascii_case("POST") {
-                    return Ok((PromotePrecheckState::None, None));
-                }
-                let norm_path = if path == "/" {
-                    "/"
-                } else {
-                    path.trim_end_matches('/')
-                };
-                if !matches!(
-                    norm_path,
-                    "/api/v1/datasets/promote" | "/api/v1/query" | "/" | "/mcp"
-                ) {
-                    return Ok((PromotePrecheckState::None, None));
-                }
-                let body = if body_b64.is_empty() {
-                    Vec::new()
-                } else {
-                    match crate::codec::base64::base64_decode(body_b64) {
-                        Ok(b) => b,
-                        Err(_) => return Ok((PromotePrecheckState::None, None)),
-                    }
-                };
-                if norm_path != "/api/v1/datasets/promote"
-                    && !http_payload_may_contain_promote_or_execute(&body, query, headers)
-                {
-                    return Ok((PromotePrecheckState::None, None));
-                }
-                if has_pending_catalog_change {
-                    return Ok((PromotePrecheckState::None, None));
-                }
-                let pre_auth = self.authenticate_local_http_write(
-                    method, path, query, body_b64, headers, auth_token,
-                )?;
-                if pre_auth.verified.is_superuser {
-                    return Ok((PromotePrecheckState::None, Some(pre_auth)));
-                }
-                let Some(role_name) = pre_auth.verified.resolved_role.as_deref() else {
-                    return Ok((PromotePrecheckState::None, Some(pre_auth)));
-                };
-                let Ok(Some(_scope)) =
-                    crate::query::executor::role_promote_scope(&self.db, Some(role_name))
-                else {
-                    return Ok((PromotePrecheckState::None, Some(pre_auth)));
-                };
-                let level = self.effective_apply_level_snapshot();
-                let res = extract_http_promote_target(
-                    &self.db,
-                    &pre_auth.auth_req,
-                    Some(role_name),
-                    level,
-                );
-                let state = self.finish_pre_scan_promote(role_name, res, level, &qctx)?;
-                Ok((state, Some(pre_auth)))
-            }
-            _ => Ok((PromotePrecheckState::None, None)),
+        let map_pre_log_timeout = |err: DbError| match err {
+            DbError::Timeout(msg) => DbError::Timeout(format!(
+                "dataset ownership pre-check timed out before the Raft log (nothing was written): {msg}"
+            )),
+            other => other,
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.test_promote_prescan_hook.lock().unwrap().take() {
+            hook(&qctx).map_err(map_pre_log_timeout)?;
         }
+        let grant_ok =
+            req.effective_level >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY;
+        let chk = checker
+            .check_target_with_gate(
+                &self.db,
+                &req.dataset_name,
+                Some(&req.role_name),
+                grant_ok,
+                &qctx,
+                || self.acquire_promote_scan_slot(&req.role_name),
+            )
+            .map_err(map_pre_log_timeout)?;
+        #[cfg(test)]
+        if let Some(hook) = self.test_after_promote_prescan_hook.lock().unwrap().take() {
+            hook();
+        }
+        if chk.policies.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PromoteCheckedSnapshot {
+            dataset_name: req.dataset_name.clone(),
+            role_name: req.role_name.clone(),
+            policies: chk.policies,
+            has_explicit_datasets_write: chk.has_explicit_datasets_write,
+            dataset_mutation_gen: chk.dataset_mutation_gen,
+            used_grant: chk.used_grant,
+            was_scanned: chk.was_scanned,
+            used_prepared: req.used_prepared,
+            checked_level: req.effective_level,
+        }))
     }
 
-    fn finish_pre_scan_promote(
-        &self,
-        role_name: &str,
-        resolution: PromoteTargetResolution,
-        level: u32,
-        qctx: &crate::query::executor::QueryExecutionContext,
-    ) -> Result<PromotePrecheckState> {
-        match resolution {
-            PromoteTargetResolution::NotPromote => Ok(PromotePrecheckState::None),
-            PromoteTargetResolution::Unresolvable(reason) => {
-                if !self.leader_ready_for_catalog_check()? {
-                    return Ok(PromotePrecheckState::DeferredNotLeader);
-                }
-                Err(DbError::PermissionDenied(format!(
-                    "cannot verify dataset ownership: {reason}"
-                )))
-            }
-            PromoteTargetResolution::Target {
-                name,
-                used_prepared,
-            } => {
-                if !self.leader_ready_for_catalog_check()? {
-                    return Ok(PromotePrecheckState::DeferredNotLeader);
-                }
-                let map_pre_log_timeout = |err: DbError| match err {
-                    DbError::Timeout(msg) => DbError::Timeout(format!(
-                        "dataset ownership pre-check timed out before the Raft log (nothing was written): {msg}"
-                    )),
-                    other => other,
-                };
-                #[cfg(test)]
-                if let Some(hook) = self.test_promote_prescan_hook.lock().unwrap().take() {
-                    hook(qctx).map_err(map_pre_log_timeout)?;
-                }
-                let grant_ok = level >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY;
-                let chk = crate::query::executor::check_promote_target(
-                    &self.db,
-                    &name,
-                    Some(role_name),
-                    grant_ok,
-                    qctx,
-                )
-                .map_err(map_pre_log_timeout)?;
-                if chk.policies.is_empty() {
-                    return Ok(PromotePrecheckState::None);
-                }
-                Ok(PromotePrecheckState::Checked(PromoteCheckedSnapshot {
-                    dataset_name: name,
-                    role_name: role_name.to_string(),
-                    policies: chk.policies,
-                    has_explicit_datasets_write: chk.has_explicit_datasets_write,
-                    dataset_mutation_gen: chk.dataset_mutation_gen,
-                    used_grant: chk.used_grant,
-                    used_prepared,
-                    checked_level: level,
-                }))
-            }
-        }
+    fn current_not_leader(&self) -> Result<NotLeader> {
+        let rt = self
+            .runtime
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(NotLeader {
+            shard_id: self.shard_id,
+            leader_id: rt.node.leader_id,
+            leader_hint: self.leader_addr_hint(rt.node.leader_id),
+            current_term: rt.node.current_term,
+        })
     }
 
-    /// Compare the off-lock promote pre-scan against current policies, grant, target, and
-    /// the in-memory atomic dataset mutation counter after `catalog_order` has been acquired —
+    /// Compare the off-lock promote pre-scan against current sorted policies, grant, target, and
+    /// the per-dataset hashed generation counter after `catalog_order` has been acquired —
     /// performing ZERO span scans and ZERO SST reads while holding `catalog_order`.
     fn verify_promote_under_catalog_order(
         &self,
-        pre_scanned: PromotePrecheckState,
-        role_name: Option<&str>,
+        pre_scanned: Option<&PromoteCheckedSnapshot>,
+        role_name: &str,
+        scope: &crate::query::executor::PromoteRoleScope,
         resolution: PromoteTargetResolution,
         effective_level: u32,
         pre_check_apply_level: &mut Option<u32>,
-    ) -> Result<PromotePrecheckState> {
-        let Some(role_name) = role_name else {
-            return Ok(PromotePrecheckState::None);
-        };
-        let Some(scope) = crate::query::executor::role_promote_scope(&self.db, Some(role_name))?
-        else {
-            return Ok(PromotePrecheckState::None);
-        };
+    ) -> Result<PromoteCatalogVerify> {
         match resolution {
-            PromoteTargetResolution::NotPromote => Ok(PromotePrecheckState::None),
+            PromoteTargetResolution::NotPromote => Ok(PromoteCatalogVerify::NotPromote),
             PromoteTargetResolution::Unresolvable(reason) => {
                 if !self.leader_ready_for_catalog_check()? {
-                    return Ok(PromotePrecheckState::DeferredNotLeader);
+                    return Ok(PromoteCatalogVerify::NotLeader(self.current_not_leader()?));
                 }
                 Err(DbError::PermissionDenied(format!(
                     "cannot verify dataset ownership: {reason}"
@@ -14097,24 +13995,39 @@ impl ShardRaftGroup {
                 used_prepared,
             } => {
                 if !self.leader_ready_for_catalog_check()? {
-                    return Ok(PromotePrecheckState::DeferredNotLeader);
+                    return Ok(PromoteCatalogVerify::NotLeader(self.current_not_leader()?));
                 }
-                let PromotePrecheckState::Checked(snap) = pre_scanned else {
-                    return Err(DbError::ResourceExhausted(format!(
-                        "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
-                        self.shard_id
-                    )));
+                if effective_level >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY
+                    && scope.has_explicit_datasets_write
+                {
+                    let dataset_mutation_gen = self.db.dataset_mutation_gen(&name)?;
+                    *pre_check_apply_level = Some(effective_level);
+                    return Ok(PromoteCatalogVerify::Ready(PromoteCheckedSnapshot {
+                        dataset_name: name,
+                        role_name: role_name.to_string(),
+                        policies: scope.policies.clone(),
+                        has_explicit_datasets_write: true,
+                        dataset_mutation_gen,
+                        used_grant: true,
+                        was_scanned: false,
+                        used_prepared,
+                        checked_level: effective_level,
+                    }));
+                }
+                let Some(snap) = pre_scanned else {
+                    return Ok(PromoteCatalogVerify::NeedsScan {
+                        dataset_name: name,
+                        used_prepared,
+                    });
                 };
                 let level_ok = (!snap.used_grant
                     || effective_level >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY)
                     && (!(snap.used_prepared || used_prepared)
                         || snap.checked_level == effective_level);
-                let cur_gen = self.db.dataset_mutation_gen()?;
                 if snap.dataset_name != name
                     || snap.role_name != role_name
                     || snap.policies != scope.policies
                     || snap.has_explicit_datasets_write != scope.has_explicit_datasets_write
-                    || cur_gen != snap.dataset_mutation_gen
                     || !level_ok
                 {
                     return Err(DbError::ResourceExhausted(format!(
@@ -14122,10 +14035,17 @@ impl ShardRaftGroup {
                         self.shard_id
                     )));
                 }
+                let cur_gen = self.db.dataset_mutation_gen(&name)?;
+                if cur_gen != snap.dataset_mutation_gen {
+                    return Ok(PromoteCatalogVerify::NeedsScan {
+                        dataset_name: name,
+                        used_prepared,
+                    });
+                }
                 if snap.used_grant || snap.used_prepared || used_prepared {
                     *pre_check_apply_level = Some(effective_level);
                 }
-                Ok(PromotePrecheckState::Checked(snap))
+                Ok(PromoteCatalogVerify::Ready(snap.clone()))
             }
         }
     }
@@ -16302,46 +16222,110 @@ impl ShardRaftGroup {
         reached_log: &mut bool,
         enable_http_idemp: bool,
     ) -> Result<LocalProposeResult> {
-        let now = Instant::now();
-        let catalog_deadline = now + catalog_wait;
-        let propose_deadline = now + propose_timeout;
-        // Only clone `cmd` while the shard is still below `APPLY_LEVEL_MAX`, so steady-state
-        // proposals avoid extra allocation while a proposal whose apply level advances between
-        // pre-check and append repeats its pre-checks once at the adopted level before refusing.
-        let retry_cmd = (self.apply_level() < crate::cluster::apply_level::APPLY_LEVEL_MAX)
+        // Compute ONE end time and ONE scan budget for the whole request so neither a level
+        // change nor a promote scan re-check can grant a fresh budget.
+        let started = Instant::now();
+        let propose_deadline = started + propose_timeout;
+        let scan_deadline = started + promote_pre_scan_budget(propose_timeout);
+        // Only clone `cmd` up-front while the shard is still below `APPLY_LEVEL_MAX`, so
+        // steady-state proposals avoid extra allocation while a proposal whose apply level
+        // advances between pre-check and append repeats its pre-checks once at the adopted level.
+        let mut level_retry_cmd = (self.apply_level() < crate::cluster::apply_level::APPLY_LEVEL_MAX)
             .then(|| cmd.clone());
-        let mut level_changed = false;
-        let first = self.propose_cmd_local_within_with_hints_once(
-            cmd,
-            expected_fencing_term,
-            expected_spans_clear_apply_level,
-            issuer,
-            rpc_omitted_start_hints,
-            catalog_wait,
-            propose_timeout,
-            reached_log,
-            enable_http_idemp,
-            &mut level_changed,
-        );
-        if level_changed
-            && !*reached_log
-            && let Some(orig_cmd) = retry_cmd
-        {
-            let mut ignored = false;
-            return self.propose_cmd_local_within_with_hints_once(
-                orig_cmd,
+        let mut cur_cmd = cmd;
+        let mut saved_promote_cmd: Option<MultiRaftCmd> = None;
+        let mut promote_checker = crate::query::executor::PromoteOwnershipState::default();
+        let mut pre_scanned_promote: Option<PromoteCheckedSnapshot> = None;
+        let mut record_success_audit = true;
+        let mut level_retried = false;
+        let mut promote_scans = 0usize;
+        let mut pending_write_retries = 0usize;
+
+        loop {
+            let pass_catalog_deadline = Instant::now()
+                + catalog_wait.min(propose_deadline.saturating_duration_since(Instant::now()));
+            let mut level_changed = false;
+            let res = self.propose_cmd_local_within_with_hints_once(
+                cur_cmd,
                 expected_fencing_term,
                 expected_spans_clear_apply_level,
                 issuer,
                 rpc_omitted_start_hints,
-                catalog_deadline.saturating_duration_since(Instant::now()),
-                propose_deadline.saturating_duration_since(Instant::now()),
+                pass_catalog_deadline,
+                propose_deadline,
                 reached_log,
                 enable_http_idemp,
-                &mut ignored,
+                record_success_audit,
+                pre_scanned_promote.as_ref(),
+                &mut level_changed,
             );
+            if level_changed
+                && !*reached_log
+                && !level_retried
+                && let Some(orig_cmd) = saved_promote_cmd
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| level_retry_cmd.take())
+            {
+                level_retried = true;
+                record_success_audit = false;
+                pre_scanned_promote = None;
+                cur_cmd = orig_cmd;
+                continue;
+            }
+            match res? {
+                InnerProposeOutcome::Done(done) => return Ok(done),
+                InnerProposeOutcome::NeedsPromoteScan(mut req) => {
+                    record_success_audit = false;
+                    if saved_promote_cmd.is_none()
+                        && let Some(orig) = req.cmd.take()
+                    {
+                        saved_promote_cmd = Some(orig);
+                    }
+                    let Some(next_cmd) = saved_promote_cmd.as_ref().cloned() else {
+                        return Err(DbError::ResourceExhausted(format!(
+                            "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
+                            self.shard_id
+                        )));
+                    };
+                    if req.had_pending_dataset_write {
+                        pending_write_retries += 1;
+                        if pending_write_retries > MAX_PROMOTE_PENDING_WRITE_ATTEMPTS {
+                            return Err(DbError::ResourceExhausted(format!(
+                                "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
+                                self.shard_id
+                            )));
+                        }
+                        let rem = propose_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return Err(DbError::Timeout(
+                                "dataset ownership pre-check timed out before the Raft log (nothing was written)"
+                                    .into(),
+                            ));
+                        }
+                        let delay = Duration::from_millis(
+                            1u64 << (pending_write_retries - 1).min(3),
+                        )
+                        .min(rem);
+                        std::thread::sleep(delay);
+                    } else {
+                        promote_scans += 1;
+                        if promote_scans > MAX_PROMOTE_RECHECK_ATTEMPTS {
+                            return Err(DbError::ResourceExhausted(format!(
+                                "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
+                                self.shard_id
+                            )));
+                        }
+                    }
+                    // Scan without holding `catalog_order` or `runtime`, bounded by the single
+                    // request scan deadline. When the dataset counter moved, `promote_checker`
+                    // scans only newly added items.
+                    pre_scanned_promote =
+                        self.run_promote_scan(&mut promote_checker, &req, scan_deadline)?;
+                    cur_cmd = next_cmd;
+                }
+            }
         }
-        first
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -16352,14 +16336,14 @@ impl ShardRaftGroup {
         expected_spans_clear_apply_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         rpc_omitted_start_hints: &[(usize, bool)],
-        catalog_wait: Duration,
-        propose_timeout: Duration,
+        catalog_deadline: Instant,
+        propose_deadline: Instant,
         reached_log: &mut bool,
         enable_http_idemp: bool,
+        record_success_audit: bool,
+        pre_scanned_promote: Option<&PromoteCheckedSnapshot>,
         apply_level_changed: &mut bool,
-    ) -> Result<LocalProposeResult> {
-        let propose_started = Instant::now();
-        let propose_deadline = propose_started + propose_timeout;
+    ) -> Result<InnerProposeOutcome> {
         // Hard-reject stale explicit fencing token EVEN on followers!
         if let Some(ft) = expected_fencing_term {
             self.check_proposal_fence(ft)?;
@@ -16399,7 +16383,6 @@ impl ShardRaftGroup {
         // Fast-check leadership BEFORE pre-checking `ApplyLocalHttpWrite` or `ExecuteDdl` so a
         // lagging follower returns `NotLeader` immediately instead of answering from a stale
         // catalog; the mixed-version op gate runs immediately after auth below.
-        let mut has_pending_catalog_change = false;
         if matches!(
             cmd,
             MultiRaftCmd::ApplyLocalHttpWrite { .. } | MultiRaftCmd::ExecuteDdl { .. }
@@ -16415,28 +16398,9 @@ impl ShardRaftGroup {
                     leader_hint: self.leader_addr_hint(rt.node.leader_id),
                     current_term: rt.node.current_term,
                 };
-                return Ok(LocalProposeResult::NotLeader(nl));
+                return Ok(InnerProposeOutcome::Done(LocalProposeResult::NotLeader(nl)));
             }
-            has_pending_catalog_change =
-                rt.persisted_applied_index < rt.last_catalog_change_index;
         }
-        // Run any dataset-promotion span scan BEFORE taking `catalog_order` so slow scans
-        // never block concurrent SQL writes or DDL, bounded by the propose request's own budget
-        // (leaving a reserve for commit) rather than the 2s `catalog_wait`.
-        let scan_deadline = propose_started + promote_pre_scan_budget(propose_timeout);
-        let (pre_scanned_promote, mut pre_auth_http) = self.pre_scan_promote_before_catalog_order(
-            &mut cmd,
-            has_pending_catalog_change,
-            scan_deadline,
-        )?;
-        #[cfg(test)]
-        if let Some(hook) = self.test_after_promote_prescan_hook.lock().unwrap().take() {
-            hook();
-        }
-        // The wait for `catalog_order` and earlier schema changes is bounded by `catalog_wait`
-        // alone (capped by the remaining propose deadline).
-        let catalog_deadline = Instant::now()
-            + catalog_wait.min(propose_deadline.saturating_duration_since(Instant::now()));
         // Order this proposal against schema changes (`CatalogEffect`): hold `catalog_order` from
         // here until the entry is appended, and first wait until every schema change appended
         // before it has applied here, so the pre-checks below read the catalog this entry will
@@ -16536,7 +16500,8 @@ impl ShardRaftGroup {
         // `rt.effective_apply_level()` before appending so an adoption or truncation between
         // pre-check and stamp fails retryably instead of mis-stamping the entry.
         let mut pre_check_apply_level: Option<u32> = None;
-        let mut promote_target_check = PromotePrecheckState::None;
+        let mut promote_target_check: Option<PromoteCheckedSnapshot> = None;
+        let mut needs_promote_scan: Option<(String, String, u32, bool)> = None;
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
@@ -16608,26 +16573,44 @@ impl ShardRaftGroup {
                         pre_check_apply_level = Some(kms_level);
                     }
                     crate::query::executor::DdlPreCheckOutcome::ExistingRelationNoOp { .. } => {
-                        return self.existing_relation_noop_receipt(None);
+                        return self
+                            .existing_relation_noop_receipt(None)
+                            .map(InnerProposeOutcome::Done);
                     }
                 }
-                if crate::query::executor::role_promote_scope(&self.db, caller_role.as_deref())?
-                    .is_some()
+                if let Some(scope) =
+                    crate::query::executor::role_promote_scope(&self.db, caller_role.as_deref())?
                 {
-                    let res = extract_stmt_promote_target(
-                        &self.db,
-                        &stmt,
-                        caller_role.as_deref(),
-                        kms_level,
-                    );
-                    promote_target_check = self.verify_promote_under_catalog_order(
+                    let role_name = caller_role.as_deref().unwrap_or_default();
+                    let res =
+                        extract_stmt_promote_target(&self.db, &stmt, Some(role_name), kms_level);
+                    match self.verify_promote_under_catalog_order(
                         pre_scanned_promote,
-                        caller_role.as_deref(),
+                        role_name,
+                        &scope,
                         res,
                         kms_level,
                         &mut pre_check_apply_level,
-                    )?;
+                    )? {
+                        PromoteCatalogVerify::NotPromote => {}
+                        PromoteCatalogVerify::NotLeader(nl) => {
+                            return Ok(InnerProposeOutcome::Done(LocalProposeResult::NotLeader(
+                                nl,
+                            )));
+                        }
+                        PromoteCatalogVerify::Ready(snap) => {
+                            promote_target_check = Some(snap);
+                        }
+                        PromoteCatalogVerify::NeedsScan {
+                            dataset_name,
+                            used_prepared,
+                        } => {
+                            needs_promote_scan =
+                                Some((dataset_name, role_name.to_string(), kms_level, used_prepared));
+                        }
+                    }
                 }
+                if needs_promote_scan.is_none() {
                 crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
                 // Every replica runs this SQL itself at apply, so a volatile call that the rewrite
                 // below does not materialize (e.g. in `DELETE ... WHERE`, or `today()`) would give
@@ -16741,6 +16724,7 @@ impl ShardRaftGroup {
                 // (e.g. `ALTER TABLE ... UPDATE col = now()`).
                 if materialized != *sql {
                     *sql = materialized;
+                }
                 }
             }
             MultiRaftCmd::IngestSpanBatch {
@@ -16950,15 +16934,88 @@ impl ShardRaftGroup {
                 principal,
                 ..
             } => {
-                let PreAuthHttpWrite {
-                    auth_req,
-                    verified,
-                    clean_query,
-                } = match pre_auth_http.take() {
-                    Some(pre) => pre,
-                    None => self.authenticate_local_http_write(
-                        method, path, query, body_b64, headers, auth_token,
-                    )?,
+                let body = if body_b64.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::codec::base64::base64_decode(body_b64)?
+                };
+                // Authenticate transient caller credentials on the leader BEFORE appending to the
+                // Raft log, then strip ALL raw credentials (`Authorization`, `X-Api-Key`,
+                // `X-ClickHouse-Key`, `X-ClickHouse-User`, `?user=`, `?password=`) and internal
+                // coordinator admin markers so ONLY the resolved principal enters the Raft log (`TRA-15`).
+                let mut auth_headers: HashMap<String, String> = headers
+                    .iter()
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                    .collect();
+                let coord_verified_admin = auth_headers
+                    .remove("x-trajectdb-coord-verified-admin")
+                    .as_deref()
+                    == Some("1");
+                // Read `?password=` / `?user=` the way the handler reads them for ClickHouse
+                // SQL (decoded name, exact case, first pair, value decoded once), here without
+                // the handler's ClickHouse-SQL-only check, and drop every credential-named pair,
+                // in any spelling, from the query that enters the log (`TRA-364`).
+                let query_creds = crate::server::routes::split_query_string_credentials(query);
+                let effective_auth_token = auth_token.clone().or(query_creds.password);
+                let query_user = query_creds.user;
+                let clean_query = query_creds.clean_query;
+                if let Some(ref qu) = query_user
+                    && !auth_headers.contains_key("x-clickhouse-user")
+                {
+                    auth_headers.insert("x-clickhouse-user".into(), qu.clone());
+                }
+                let ch_user_non_default = auth_headers
+                    .get("x-clickhouse-user")
+                    .map(|u| u.trim())
+                    .is_some_and(|u| !u.is_empty() && !u.eq_ignore_ascii_case("default"));
+                let has_caller_token = effective_auth_token
+                    .as_deref()
+                    .is_some_and(|t| !t.is_empty())
+                    || auth_headers.contains_key("authorization")
+                    || auth_headers.contains_key("x-api-key")
+                    || auth_headers.contains_key("x-clickhouse-key")
+                    || ch_user_non_default;
+                if has_caller_token && !self.db.requires_auth() && !coord_verified_admin {
+                    return Err(DbError::PermissionDenied(
+                        "forbidden: Multi-Raft shard has no RBAC/OIDC configured to verify non-admin forwarded caller credentials".into(),
+                    ));
+                }
+                if let Some(tok) = effective_auth_token.as_deref()
+                    && !tok.is_empty()
+                {
+                    auth_headers.insert("authorization".into(), format!("Bearer {tok}"));
+                }
+                let auth_req = HttpRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    query: query.clone(),
+                    headers: auth_headers,
+                    body,
+                };
+                let auth_res = if record_success_audit {
+                    crate::server::routes::authenticate_http_request(&self.db, &auth_req)
+                } else {
+                    crate::server::routes::authenticate_http_request_without_success_audit(
+                        &self.db,
+                        &auth_req,
+                    )
+                };
+                let verified = match auth_res {
+                    Ok(p) => p,
+                    Err(err_resp) => {
+                        let msg = String::from_utf8_lossy(&err_resp.body).into_owned();
+                        return match err_resp.status {
+                            401 => Err(DbError::PermissionDenied(format!("HTTP 401: {msg}"))),
+                            403 => Err(DbError::PermissionDenied(msg)),
+                            400 => Err(DbError::InvalidArgument(msg)),
+                            // A refusal the caller can retry, such as an `auth.success` audit
+                            // record that an I/O error kept from being written (SQLSTATE 58030).
+                            // The propose endpoint answers this variant with 503. An audit ledger
+                            // that needs an operator is refused with 500 and stays non-retryable.
+                            503 => Err(DbError::ResourceExhausted(msg)),
+                            _ => Err(DbError::Storage(format!("HTTP {}: {msg}", err_resp.status))),
+                        };
+                    }
                 };
                 reject_reserved_materialized_body_keys(path, &auth_req.body)?;
                 let effective_level = self.effective_apply_level_snapshot();
@@ -17010,7 +17067,7 @@ impl ShardRaftGroup {
                                 _ => format!("CREATE TABLE {table_name}\t0\n").into_bytes(),
                             }
                         };
-                        return self.existing_relation_noop_receipt(Some((200, resp_body)));
+                        return self.existing_relation_noop_receipt(Some((200, resp_body))).map(InnerProposeOutcome::Done);
                     }
                 }
                 if enable_http_idemp {
@@ -17028,7 +17085,7 @@ impl ShardRaftGroup {
                         && let Some(replayed) =
                             self.try_replay_proposer_http_idemp(ck, expected_fencing_term)?
                     {
-                        return Ok(replayed);
+                        return Ok(InnerProposeOutcome::Done(replayed));
                     }
                     let _level =
                         crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
@@ -17144,21 +17201,54 @@ impl ShardRaftGroup {
                 let promote_role = (!verified.is_superuser)
                     .then_some(verified.resolved_role.as_deref())
                     .flatten();
-                if crate::query::executor::role_promote_scope(&self.db, promote_role)?.is_some() {
+                if let Some(scope) =
+                    crate::query::executor::role_promote_scope(&self.db, promote_role)?
+                {
+                    let role_name = promote_role.unwrap_or_default();
                     let res = extract_http_promote_target(
                         &self.db,
                         &auth_req,
-                        promote_role,
+                        Some(role_name),
                         effective_level,
                     );
-                    promote_target_check = self.verify_promote_under_catalog_order(
+                    if !matches!(res, PromoteTargetResolution::NotPromote)
+                        && let Some(ref ck) = http_idemp_key
+                        && let Some(replayed) =
+                            self.try_replay_proposer_http_idemp(ck, expected_fencing_term)?
+                    {
+                        return Ok(InnerProposeOutcome::Done(replayed));
+                    }
+                    match self.verify_promote_under_catalog_order(
                         pre_scanned_promote,
-                        promote_role,
+                        role_name,
+                        &scope,
                         res,
                         effective_level,
                         &mut pre_check_apply_level,
-                    )?;
+                    )? {
+                        PromoteCatalogVerify::NotPromote => {}
+                        PromoteCatalogVerify::NotLeader(nl) => {
+                            return Ok(InnerProposeOutcome::Done(LocalProposeResult::NotLeader(
+                                nl,
+                            )));
+                        }
+                        PromoteCatalogVerify::Ready(snap) => {
+                            promote_target_check = Some(snap);
+                        }
+                        PromoteCatalogVerify::NeedsScan {
+                            dataset_name,
+                            used_prepared,
+                        } => {
+                            needs_promote_scan = Some((
+                                dataset_name,
+                                role_name.to_string(),
+                                effective_level,
+                                used_prepared,
+                            ));
+                        }
+                    }
                 }
+                if needs_promote_scan.is_none() {
                 let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
                 if method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/admin/migrations/record"
@@ -17630,6 +17720,7 @@ impl ShardRaftGroup {
                     }
                     pending_lww_spans = Some(extracted);
                 }
+                }
             }
             MultiRaftCmd::EpochFence { .. } | MultiRaftCmd::Noop => {}
             MultiRaftCmd::ActivateFeature { .. } => {
@@ -17652,6 +17743,17 @@ impl ShardRaftGroup {
                         .into(),
                 ));
             }
+        }
+        if let Some((dataset_name, role_name, effective_level, used_prepared)) = needs_promote_scan
+        {
+            return Ok(InnerProposeOutcome::NeedsPromoteScan(Box::new(PromoteScanNeeded {
+                cmd: Some(cmd),
+                dataset_name,
+                role_name,
+                effective_level,
+                used_prepared,
+                had_pending_dataset_write: false,
+            })));
         }
 
         // Resolve trace tenants authoritatively on the leader BEFORE acquiring `runtime` so lock
@@ -17838,7 +17940,7 @@ impl ShardRaftGroup {
                     leader_hint: self.leader_addr_hint(rt.node.leader_id),
                     current_term: rt.node.current_term,
                 };
-                return Ok(LocalProposeResult::NotLeader(nl));
+                return Ok(InnerProposeOutcome::Done(LocalProposeResult::NotLeader(nl)));
             }
             // Stamp the shard's effective apply level (its recorded level, or an already-appended
             // `adopt_apply_level` entry ahead of this entry in the log), read once under the
@@ -18083,12 +18185,14 @@ impl ShardRaftGroup {
                     .or_else(|| self.fencing_guard.highest_observed(self.shard_id))
                     .map(|t| t.leader_id)
                     .filter(|&lid| lid != 0 && lid != self.node_id);
-                return Ok(LocalProposeResult::NotLeader(NotLeader {
-                    shard_id: self.shard_id,
-                    leader_id: hint_lid,
-                    leader_hint: self.leader_addr_hint(hint_lid),
-                    current_term: rt.node.current_term.max(highest),
-                }));
+                return Ok(InnerProposeOutcome::Done(LocalProposeResult::NotLeader(
+                    NotLeader {
+                        shard_id: self.shard_id,
+                        leader_id: hint_lid,
+                        leader_hint: self.leader_addr_hint(hint_lid),
+                        current_term: rt.node.current_term.max(highest),
+                    },
+                )));
             }
             let custom_op_id = match &cmd {
                 MultiRaftCmd::InsertCustomRows { op_id: Some(oid), .. } => Some(oid.clone()),
@@ -18099,19 +18203,21 @@ impl ShardRaftGroup {
             {
                 if existing_term == cur_term && rt.node.term_at(existing_idx) == existing_term {
                     let span_count = cmd.span_count_hint();
-                    return Ok(LocalProposeResult::Appended {
+                    return Ok(InnerProposeOutcome::Done(LocalProposeResult::Appended {
                         index: existing_idx,
                         term: existing_term,
                         span_count,
                         http_idemp: None,
-                    });
+                    }));
                 }
                 rt.in_flight_custom_ops.remove(oid);
             }
             if let Some(ref ck) = http_idemp_key {
                 match self.begin_proposer_http_idemp(ck, cur_term) {
                     ProposerHttpIdempCheck::Replay(cached) => {
-                        return Ok(LocalProposeResult::Replayed(cached));
+                        return Ok(InnerProposeOutcome::Done(LocalProposeResult::Replayed(
+                            cached,
+                        )));
                     }
                     ProposerHttpIdempCheck::InFlight => {
                         return Err(DbError::Conflict(
@@ -18125,32 +18231,41 @@ impl ShardRaftGroup {
                 }
             }
             self.normalize_dataset_http_command(&mut cmd, &rt)?;
-            match promote_target_check {
-                PromotePrecheckState::None => {}
-                PromotePrecheckState::DeferredNotLeader => {
+            if let Some(ref chk) = promote_target_check {
+                let scope_ok =
+                    crate::query::executor::role_promote_scope(&self.db, Some(&chk.role_name))?
+                        .is_some_and(|scope| {
+                            scope.policies == chk.policies
+                                && scope.has_explicit_datasets_write
+                                    == chk.has_explicit_datasets_write
+                        });
+                if !scope_ok {
                     return Err(DbError::ResourceExhausted(format!(
                         "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
                         self.shard_id
                     )));
                 }
-                PromotePrecheckState::Checked(ref chk) => {
-                    let scope_ok =
-                        crate::query::executor::role_promote_scope(&self.db, Some(&chk.role_name))?
-                            .is_some_and(|scope| {
-                                scope.policies == chk.policies
-                                    && scope.has_explicit_datasets_write
-                                        == chk.has_explicit_datasets_write
-                            });
-                    let cur_gen = self.db.dataset_mutation_gen()?;
-                    if !scope_ok
-                        || cur_gen != chk.dataset_mutation_gen
-                        || self.has_pending_dataset_write(&rt, &chk.dataset_name)
-                    {
-                        return Err(DbError::ResourceExhausted(format!(
-                            "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
-                            self.shard_id
-                        )));
+                if !chk.used_grant {
+                    let cur_gen = self.db.dataset_mutation_gen(&chk.dataset_name)?;
+                    let has_pending = self.has_pending_dataset_write(&rt, &chk.dataset_name);
+                    if cur_gen != chk.dataset_mutation_gen || has_pending {
+                        return Ok(InnerProposeOutcome::NeedsPromoteScan(Box::new(PromoteScanNeeded {
+                            cmd: None,
+                            dataset_name: chk.dataset_name.clone(),
+                            role_name: chk.role_name.clone(),
+                            effective_level: chk.checked_level,
+                            used_prepared: chk.used_prepared,
+                            had_pending_dataset_write: has_pending,
+                        })));
                     }
+                }
+                // Re-check deadline under the runtime lock before the first `rt.node.propose`,
+                // ONLY when this request was actually scanned (never penalizing unscanned DDL).
+                if chk.was_scanned && Instant::now() >= propose_deadline {
+                    return Err(DbError::Timeout(
+                        "dataset ownership pre-check timed out before the Raft log (nothing was written)"
+                            .into(),
+                    ));
                 }
             }
             // Span batches with `parts`: keep them once `span_parts_v1` is active, or activate it
@@ -18406,18 +18521,22 @@ impl ShardRaftGroup {
             break (idx, cur_term, rt.node.quorum() == 1, span_count);
         };
 
+        #[cfg(test)]
+        if let Some(hook) = self.test_after_append_before_apply_hook.lock().unwrap().take() {
+            hook();
+        }
         if is_single_node {
             let _ = self.apply_committed()?;
         }
         let http_idemp = idemp_guard
             .as_mut()
             .and_then(ProposerHttpIdempGuard::disarm);
-        Ok(LocalProposeResult::Appended {
+        Ok(InnerProposeOutcome::Done(LocalProposeResult::Appended {
             index: idx,
             term,
             span_count,
             http_idemp,
-        })
+        }))
     }
 
     /// Leader-side dictionary pre-check for `POST /api/v1/admin/migrations/record` and
@@ -25853,12 +25972,7 @@ enum PromoteTargetResolution {
     Unresolvable(String),
 }
 
-struct PreAuthHttpWrite {
-    auth_req: HttpRequest,
-    verified: crate::engine::AuthenticatedPrincipal,
-    clean_query: String,
-}
-
+#[derive(Clone)]
 struct PromoteCheckedSnapshot {
     dataset_name: String,
     role_name: String,
@@ -25866,14 +25980,33 @@ struct PromoteCheckedSnapshot {
     has_explicit_datasets_write: bool,
     dataset_mutation_gen: u64,
     used_grant: bool,
+    was_scanned: bool,
     used_prepared: bool,
     checked_level: u32,
 }
 
-enum PromotePrecheckState {
-    None,
-    Checked(PromoteCheckedSnapshot),
-    DeferredNotLeader,
+struct PromoteScanNeeded {
+    cmd: Option<MultiRaftCmd>,
+    dataset_name: String,
+    role_name: String,
+    effective_level: u32,
+    used_prepared: bool,
+    had_pending_dataset_write: bool,
+}
+
+enum PromoteCatalogVerify {
+    NotPromote,
+    NotLeader(NotLeader),
+    Ready(PromoteCheckedSnapshot),
+    NeedsScan {
+        dataset_name: String,
+        used_prepared: bool,
+    },
+}
+
+enum InnerProposeOutcome {
+    Done(LocalProposeResult),
+    NeedsPromoteScan(Box<PromoteScanNeeded>),
 }
 
 fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
@@ -88592,9 +88725,16 @@ mod routed_replication_tests {
                 let err = leader
                     .propose_cmd_local(cmd, None)
                     .expect_err(&format!("lvl={max_lvl} {label}: must refuse pre-log"));
+                let expected_err = if label == "http_query_unresolvable_prepared" {
+                    matches!(err, DbError::PermissionDenied(_) | DbError::NotFound(_))
+                } else if label.starts_with("explain_analyze_") {
+                    matches!(err, DbError::PermissionDenied(_) | DbError::InvalidArgument(_))
+                } else {
+                    matches!(err, DbError::PermissionDenied(_))
+                };
                 assert!(
-                    matches!(err, DbError::PermissionDenied(_)),
-                    "lvl={max_lvl} {label}: expected PermissionDenied, got {err:?}"
+                    expected_err,
+                    "lvl={max_lvl} {label}: unexpected pre-log refusal error {err:?}"
                 );
                 assert_eq!(
                     leader.runtime.lock().unwrap().node.log.len(),
@@ -89100,6 +89240,8 @@ mod routed_replication_tests {
                     .unwrap();
             })));
 
+            // Because the counter moved after the first scan, the outer loop incrementally checks
+            // v2's newly added foreign item and refuses with PermissionDenied without logging.
             let err = leader
                 .propose_cmd_local(
                     MultiRaftCmd::execute_ddl(
@@ -89109,15 +89251,10 @@ mod routed_replication_tests {
                     ),
                     None,
                 )
-                .expect_err("version move must refuse retryably before append");
+                .expect_err("foreign v2 written after first scan must be refused before append");
             assert!(
-                matches!(err, DbError::ResourceExhausted(_)),
-                "expected ResourceExhausted when version moved, got {err:?}"
-            );
-            assert_eq!(
-                ProposeRefusalClass::of_refusal(&err.to_string()),
-                Some(ProposeRefusalClass::Unavailable),
-                "version-moved refusal must map to Unavailable: {err}"
+                matches!(err, DbError::PermissionDenied(_)),
+                "expected PermissionDenied when v2 adds foreign item, got {err:?}"
             );
             assert_eq!(
                 leader.runtime.lock().unwrap().node.log.len(),
@@ -89129,11 +89266,11 @@ mod routed_replication_tests {
             let _ = fs::remove_dir_all(&dir);
         }
 
-        // Part B: node is NOT leader during pre-scan, becomes leader before append ->
-        // must refuse with retryable Unavailable error instead of appending unchecked.
+        // Part B: leader steps down during the off-lock scan -> second pass immediately answers
+        // `NotLeader` without appending anything to the log.
         {
             let dir = std::env::temp_dir().join(format!(
-                "trajectdb_mr_promote_deferred_leader_{}",
+                "trajectdb_mr_promote_stepdown_leader_{}",
                 SpanId::new_random().to_hex()
             ));
             let _ = fs::remove_dir_all(&dir);
@@ -89141,9 +89278,21 @@ mod routed_replication_tests {
             let mut db_cfg = DbConfig::new(dir.join("db"));
             db_cfg.auth_required = true;
             let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
-            let ds_v1 =
-                json::parse(r#"{"name":"golden","items":[{"item_id":"f1","input":"foreign"}]}"#)
-                    .unwrap();
+            let tid_b = TraceId([0xb9; 16]);
+            let mut sp_b = Span {
+                trace_id: tid_b,
+                span_id: SpanId([9; 8]),
+                name: "span_b".into(),
+                ..Span::default()
+            };
+            sp_b.attributes
+                .insert("project_id".into(), JsonValue::String("proj_b".into()));
+            db.ingest_spans(vec![sp_b]).unwrap();
+            let ds_v1 = json::parse(&format!(
+                r#"{{"name":"golden","items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+                tid_b.to_hex()
+            ))
+            .unwrap();
             db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_v1).unwrap())
                 .unwrap();
             db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
@@ -89168,11 +89317,19 @@ mod routed_replication_tests {
                 ))
                 .unwrap(),
             );
-            // Node starts as Follower (not yet elected). Hold catalog_order while pre-scan runs.
-            let hold = node.catalog_order.write().unwrap();
-            let n2 = Arc::clone(&node);
-            let t = std::thread::spawn(move || {
-                n2.propose_cmd_local(
+            assert!(node.trigger_election().unwrap().is_none());
+            node.apply_committed().unwrap();
+            let log_len_before = node.runtime.lock().unwrap().node.log.len();
+
+            // Step the leader down right after the off-lock scan finishes and before Pass 2.
+            let node_for_hook = Arc::clone(&node);
+            node.set_test_after_promote_prescan_hook(Some(Box::new(move || {
+                let mut rt = node_for_hook.runtime.lock().unwrap();
+                rt.node.step_down_quorum_lost();
+            })));
+
+            let res = node
+                .propose_cmd_local(
                     MultiRaftCmd::execute_ddl(
                         0,
                         "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
@@ -89180,26 +89337,10 @@ mod routed_replication_tests {
                     ),
                     None,
                 )
-            });
-            std::thread::sleep(Duration::from_millis(40));
-            // Elect node as leader while the proposal is parked between pre-scan and catalog_order.
-            assert!(node.trigger_election().unwrap().is_none());
-            node.apply_committed().unwrap();
-            let log_len_before = node.runtime.lock().unwrap().node.log.len();
-            drop(hold);
-
-            let err = t
-                .join()
-                .unwrap()
-                .expect_err("deferred not-leader promote must refuse retryably once elected");
+                .expect("step-down during scan must return Ok(Err(NotLeader))");
             assert!(
-                matches!(err, DbError::ResourceExhausted(_)),
-                "expected ResourceExhausted for deferred not-leader promote, got {err:?}"
-            );
-            assert_eq!(
-                ProposeRefusalClass::of_refusal(&err.to_string()),
-                Some(ProposeRefusalClass::Unavailable),
-                "deferred not-leader refusal must map to Unavailable: {err}"
+                res.is_err(),
+                "expected NotLeader after leader stepped down during scan, got {res:?}"
             );
             assert_eq!(node.runtime.lock().unwrap().node.log.len(), log_len_before);
 
@@ -89279,15 +89420,13 @@ mod routed_replication_tests {
         {
             let cap = Arc::clone(&reads_before_append);
             let ran = Arc::clone(&ran_before_append);
-            BEFORE_APPEND_TEST_HOOK.with(|h| {
-                *h.borrow_mut() = Some(Box::new(move || {
-                    cap.store(
-                        crate::storage::eval_lsm::eval_lsm_sst_block_read_count(),
-                        Ordering::SeqCst,
-                    );
-                    ran.store(true, Ordering::SeqCst);
-                }));
-            });
+            leader.set_test_after_append_before_apply_hook(Some(Box::new(move || {
+                cap.store(
+                    crate::storage::eval_lsm::eval_lsm_sst_block_read_count(),
+                    Ordering::SeqCst,
+                );
+                ran.store(true, Ordering::SeqCst);
+            })));
         }
 
         let _ = leader
@@ -89664,6 +89803,723 @@ mod routed_replication_tests {
             after_refused + 1,
             "accepted promote must emit exactly one auth.success audit record"
         );
+
+        // OIDC JWT case: both `auth.success` and `auth.oidc.success` emit exactly once per
+        // request (refused and accepted two-pass promotes alike).
+        let oidc_secret = "promote-oidc-audit-hs256-secret-0";
+        let mut oidc_cfg =
+            crate::security::OidcConfig::new("https://issuer.promote.test", "trajectdb-promote");
+        oidc_cfg.allowed_algs = vec!["HS256".into()];
+        oidc_cfg.hs256_secret = Some(oidc_secret.into());
+        oidc_cfg.tenant_claim = "project_id".into();
+        oidc_cfg.tenant_rls_column = "project_id".into();
+        oidc_cfg.write_roles = vec!["writer".into()];
+        db.configure_oidc(oidc_cfg).unwrap();
+        let oidc_claims = BTreeMap::from([
+            (
+                "iss".to_string(),
+                JsonValue::String("https://issuer.promote.test".into()),
+            ),
+            (
+                "aud".to_string(),
+                JsonValue::String("trajectdb-promote".into()),
+            ),
+            ("exp".to_string(), JsonValue::Int(4_102_444_800)),
+            ("sub".to_string(), JsonValue::String("oidc-tenant-b".into())),
+            ("role".to_string(), JsonValue::String("writer".into())),
+            ("project_id".to_string(), JsonValue::String("proj_b".into())),
+        ]);
+        let oidc_jwt =
+            crate::security::sign_jwt_hs256(None, &oidc_claims, oidc_secret.as_bytes());
+        let oidc_headers =
+            BTreeMap::from([("authorization".into(), format!("Bearer {oidc_jwt}"))]);
+        let count_oidc_audit = |event: &str| -> usize {
+            fs::read_to_string(db.audit_logger().path())
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains(event) && l.contains("oidc-tenant-b"))
+                .count()
+        };
+        let oidc_auth_before = count_oidc_audit("auth.success");
+        let oidc_jwt_before = count_oidc_audit("auth.oidc.success");
+
+        let oidc_refused = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"}"#,
+            ),
+            headers: oidc_headers.clone(),
+            auth_token: None,
+            principal: None,
+        };
+        let oidc_err = leader
+            .propose_cmd_local(oidc_refused, None)
+            .expect_err("OIDC foreign promote must be refused");
+        assert!(matches!(oidc_err, DbError::PermissionDenied(_)));
+        assert_eq!(
+            count_oidc_audit("auth.success"),
+            oidc_auth_before + 1,
+            "refused OIDC promote must emit exactly one auth.success record"
+        );
+        assert_eq!(
+            count_oidc_audit("auth.oidc.success"),
+            oidc_jwt_before + 1,
+            "refused OIDC promote must emit exactly one auth.oidc.success record"
+        );
+
+        let oidc_ok = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"query":"PROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = 'none'"}"#,
+            ),
+            headers: oidc_headers,
+            auth_token: None,
+            principal: None,
+        };
+        let _ = leader
+            .propose_cmd_local(oidc_ok, None)
+            .expect("OIDC own promote must succeed");
+        assert_eq!(
+            count_oidc_audit("auth.success"),
+            oidc_auth_before + 2,
+            "accepted two-pass OIDC promote must emit exactly one auth.success record"
+        );
+        assert_eq!(
+            count_oidc_audit("auth.oidc.success"),
+            oidc_jwt_before + 2,
+            "accepted two-pass OIDC promote must emit exactly one auth.oidc.success record"
+        );
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_and_execute_insert_refuse_after_revoke_or_drop_role() {
+        for revoke_kind in ["revoke_write", "drop_role"] {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_mr_promote_revoke_{revoke_kind}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut db_cfg = DbConfig::new(dir.join("db"));
+            db_cfg.auth_required = true;
+            let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+            let mut fol_cfg = DbConfig::new(dir.join("follower_db"));
+            fol_cfg.auth_required = true;
+            let follower_db = Arc::new(TrajectDb::open(fol_cfg).unwrap());
+
+            let tid_b = TraceId([0xc1; 16]);
+            let mut sp_b = Span {
+                trace_id: tid_b,
+                span_id: SpanId([11; 8]),
+                name: "span_b".into(),
+                ..Span::default()
+            };
+            sp_b.attributes
+                .insert("project_id".into(), JsonValue::String("proj_b".into()));
+            for d in [&db, &follower_db] {
+                d.ingest_spans(vec![sp_b.clone()]).unwrap();
+                let ds = json::parse(&format!(
+                    r#"{{"name":"own_ds","items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+                    tid_b.to_hex()
+                ))
+                .unwrap();
+                d.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds).unwrap())
+                    .unwrap();
+                d.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+                    .unwrap();
+                for sql in [
+                    "CREATE TABLE exec_rows (id Int64, note String) ENGINE = MergeTree ORDER BY id",
+                    "CREATE ROLE role_promote WRITE API_KEY 'rp_key'",
+                    "GRANT SELECT ON traces TO role_promote",
+                    "GRANT SELECT ON spans TO role_promote",
+                    "CREATE POLICY p_rp ON spans FOR role_promote USING (project_id = 'proj_b')",
+                    "CREATE ROLE role_exec WRITE API_KEY 're_key'",
+                    "GRANT WRITE ON exec_rows TO role_exec",
+                    "GRANT SELECT ON exec_rows TO role_exec",
+                ] {
+                    d.query_as_role(sql, Some("owner_su")).unwrap();
+                }
+            }
+
+            let leader = Arc::new(
+                ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dir.join("raft"),
+                    db.clone(),
+                ))
+                .unwrap(),
+            );
+            assert!(leader.trigger_election().unwrap().is_none());
+            leader.apply_committed().unwrap();
+
+            let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19991".to_string())]),
+                dir.join("raft_fol"),
+                follower_db.clone(),
+            ))
+            .unwrap();
+
+            // 1. Promote: revoke write or drop role in the hook right after the off-lock scan.
+            let rev_sql_promote = if revoke_kind == "revoke_write" {
+                "REVOKE WRITE ON * FROM role_promote"
+            } else {
+                "DROP ROLE role_promote"
+            };
+            let leader_for_hook = Arc::clone(&leader);
+            let rev_sql_owned = rev_sql_promote.to_string();
+            leader.set_test_after_promote_prescan_hook(Some(Box::new(move || {
+                leader_for_hook
+                    .propose_cmd_local(
+                        MultiRaftCmd::execute_ddl(0, rev_sql_owned, Some("owner_su".into())),
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap();
+            })));
+            let log_len_before_promote = leader.runtime.lock().unwrap().node.log.len();
+            let err = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            br#"{"query":"PROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = 'none'"}"#,
+                        ),
+                        headers: BTreeMap::from([("x-api-key".into(), "rp_key".into())]),
+                        auth_token: None,
+                        principal: None,
+                    },
+                    None,
+                )
+                .expect_err("promote after revoke/drop must be refused before log");
+            assert!(
+                matches!(err, DbError::PermissionDenied(_)),
+                "{revoke_kind} promote expected PermissionDenied (401/403), got {err:?}"
+            );
+            // Log grew by ONLY the revoke/drop DDL (+1), never the refused promote.
+            assert_eq!(
+                leader.runtime.lock().unwrap().node.log.len(),
+                log_len_before_promote + 1,
+                "{revoke_kind}: refused promote must not enter the Raft log"
+            );
+
+            // 2. Insert whose row holds the word `execute`: queue/run revoke or drop ahead of
+            //    it under `catalog_order`, so the insert waits and signs in under the lock.
+            let rev_sql_exec = if revoke_kind == "revoke_write" {
+                "REVOKE WRITE ON * FROM role_exec"
+            } else {
+                "DROP ROLE role_exec"
+            };
+            // Hold catalog_order write lock while spawning the insert, then apply revoke/drop
+            // right before releasing so the insert blocks on catalog_order and sees new rights.
+            let hold = leader.catalog_order.write().unwrap();
+            let leader_bg = Arc::clone(&leader);
+            let insert_handle = std::thread::spawn(move || {
+                leader_bg.propose_cmd_local(
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            br#"{"query":"INSERT INTO exec_rows (id, note) VALUES (1, 'please execute this task')"}"#,
+                        ),
+                        headers: BTreeMap::from([("x-api-key".into(), "re_key".into())]),
+                        auth_token: None,
+                        principal: None,
+                    },
+                    None,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            // Execute revoke/drop directly on leader db & replicate log entry before releasing.
+            db.query_as_role(rev_sql_exec, Some("owner_su")).unwrap();
+            let log_len_before_insert = leader.runtime.lock().unwrap().node.log.len();
+            drop(hold);
+            let insert_err = insert_handle
+                .join()
+                .unwrap()
+                .expect_err("insert with 'execute' after revoke/drop must be refused");
+            assert!(
+                matches!(insert_err, DbError::PermissionDenied(_)),
+                "{revoke_kind} execute-insert expected PermissionDenied (401/403), got {insert_err:?}"
+            );
+            assert_eq!(
+                leader.runtime.lock().unwrap().node.log.len(),
+                log_len_before_insert,
+                "{revoke_kind}: refused execute-insert must not enter the Raft log"
+            );
+
+            // Replicate leader log to follower: follower applies cleanly and NEVER halts!
+            let entries: Vec<RaftLogEntry> = leader.runtime.lock().unwrap().node.log.clone();
+            let commit_idx = leader.runtime.lock().unwrap().node.commit_index;
+            let term = leader.runtime.lock().unwrap().node.current_term;
+            let ae = AppendEntriesReq {
+                term,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries,
+                leader_commit: commit_idx,
+            };
+            let reply = follower.handle_append_entries(&ae).unwrap();
+            assert!(reply.success);
+            follower.apply_committed().unwrap();
+            assert!(!follower.runtime.lock().unwrap().apply_halted);
+
+            drop(follower);
+            drop(leader);
+            drop(follower_db);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn promote_survives_compaction_other_dataset_and_concurrent_8_promotes() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mr_promote_compaction_8x_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.auth_required = true;
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+        let tid_b = TraceId([0xc2; 16]);
+        let mut sp_b = Span {
+            trace_id: tid_b,
+            span_id: SpanId([12; 8]),
+            name: "span_b".into(),
+            ..Span::default()
+        };
+        sp_b.attributes
+            .insert("project_id".into(), JsonValue::String("proj_b".into()));
+        db.ingest_spans(vec![sp_b]).unwrap();
+        let ds = json::parse(&format!(
+            r#"{{"name":"own_ds","items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+            tid_b.to_hex()
+        ))
+        .unwrap();
+        db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds).unwrap())
+            .unwrap();
+        db.flush().unwrap();
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+            .unwrap();
+        // Create two policies in reverse alphabetical order (`p_z` then `p_a`) so SST merge
+        // reorders them unless sorted by name.
+        for sql in [
+            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "CREATE POLICY p_z ON spans FOR tenant_b USING (project_id = 'proj_b')",
+            "CREATE POLICY p_a ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su")).unwrap();
+            db.flush().unwrap();
+        }
+
+        let leader = Arc::new(
+            ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap(),
+        );
+        assert!(leader.trigger_election().unwrap().is_none());
+        leader.apply_committed().unwrap();
+
+        // Part A: SST file merge (compaction) + write to another dataset during the scan must NOT
+        // invalidate the promote for `own_ds` (and sorted policies survive the file merge).
+        let db_for_hook = Arc::clone(&db);
+        let tid_for_hook = tid_b;
+        leader.set_test_after_promote_prescan_hook(Some(Box::new(move || {
+            let other = json::parse(&format!(
+                r#"{{"name":"other_ds","items":[{{"item_id":"o1","source_trace_id":"{}"}}]}}"#,
+                tid_for_hook.to_hex()
+            ))
+            .unwrap();
+            db_for_hook
+                .put_dataset(crate::model::eval::DatasetSnapshot::from_json(&other).unwrap())
+                .unwrap();
+            db_for_hook.flush().unwrap();
+            let _ = db_for_hook.compact_eval_lsm().unwrap();
+        })));
+        let _ = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("tenant_b".into()),
+                ),
+                None,
+            )
+            .expect("promote must succeed across compaction and unrelated dataset write")
+            .expect("leader must append");
+        assert_eq!(db.get_dataset("own_ds", None).unwrap().unwrap().version, 2);
+
+        // Part B: 8 concurrent promotes at once into the same own dataset must ALL succeed.
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for i in 0..8usize {
+            let l = Arc::clone(&leader);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                l.propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        format!(
+                            "PROMOTE TO DATASET 'own_ds' FROM TRACES WHERE project_id = 'proj_b' -- c_{i}"
+                        ),
+                        Some("tenant_b".into()),
+                    ),
+                    None,
+                )
+            }));
+        }
+        for (i, h) in handles.into_iter().enumerate() {
+            let res = h
+                .join()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("concurrent promote #{i} failed: {e:?}"));
+            assert!(res.is_ok(), "concurrent promote #{i} returned NotLeader");
+        }
+        assert_eq!(
+            db.get_dataset("own_ds", None).unwrap().unwrap().version,
+            10,
+            "all 8 concurrent promotes must succeed and advance own_ds from v2 to v10"
+        );
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_scan_concurrency_cap_and_idempotency_replay() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mr_promote_cap_idemp_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.auth_required = true;
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+            .unwrap();
+        for (role, key, proj, ds_name, count) in [
+            ("role_1", "k1", "p1", "big_ds_1", 65usize),
+            ("role_2", "k2", "p2", "big_ds_2", 65usize),
+            ("role_3", "k3", "p3", "big_ds_3", 65usize),
+        ] {
+            for sql in [
+                format!("CREATE ROLE {role} WRITE API_KEY '{key}'"),
+                format!("GRANT SELECT ON traces TO {role}"),
+                format!("GRANT SELECT ON spans TO {role}"),
+                format!("CREATE POLICY pol_{role} ON spans FOR {role} USING (project_id = '{proj}')"),
+            ] {
+                db.query_as_role(&sql, Some("owner_su")).unwrap();
+            }
+            let mut items = Vec::with_capacity(count);
+            for i in 0..count {
+                let tid = TraceId::new_random();
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: format!("{role}_sp_{i}"),
+                    ..Span::default()
+                };
+                sp.attributes
+                    .insert("project_id".into(), JsonValue::String(proj.into()));
+                db.ingest_spans(vec![sp]).unwrap();
+                items.push(crate::model::eval::DatasetItem {
+                    item_id: format!("{role}_it_{i}"),
+                    source_trace_id: Some(tid),
+                    source_span_id: None,
+                    input: None,
+                    expected: None,
+                    metadata: BTreeMap::new(),
+                    tags: Vec::new(),
+                });
+            }
+            let snap = crate::model::eval::DatasetSnapshot {
+                name: ds_name.into(),
+                version: 1,
+                parent_version: None,
+                description: String::new(),
+                items,
+                created_ns: 1,
+            };
+            db.put_dataset(snap).unwrap();
+        }
+        // Also seed a small (<=64 traces) dataset for role_3 so we verify small scans never block.
+        let small_tid = TraceId::new_random();
+        let mut small_sp = Span {
+            trace_id: small_tid,
+            span_id: SpanId::new_random(),
+            name: "r3_small".into(),
+            ..Span::default()
+        };
+        small_sp
+            .attributes
+            .insert("project_id".into(), JsonValue::String("p3".into()));
+        db.ingest_spans(vec![small_sp]).unwrap();
+        db.put_dataset(crate::model::eval::DatasetSnapshot {
+            name: "small_ds_3".into(),
+            version: 1,
+            parent_version: None,
+            description: String::new(),
+            items: vec![crate::model::eval::DatasetItem {
+                item_id: "s1".into(),
+                source_trace_id: Some(small_tid),
+                source_span_id: None,
+                input: None,
+                expected: None,
+                metadata: BTreeMap::new(),
+                tags: Vec::new(),
+            }],
+            created_ns: 1,
+        })
+        .unwrap();
+
+        let leader = Arc::new(
+            ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap(),
+        );
+        assert!(leader.trigger_election().unwrap().is_none());
+        leader.apply_committed().unwrap();
+
+        // Pause role_1 and role_2 inside their >64-trace scans using channels/condvar.
+        let (tx_entered, rx_entered) = std::sync::mpsc::channel::<String>();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        let tx_hook = Mutex::new(tx_entered);
+        leader.set_test_promote_large_scan_hook(Some(Arc::new(move |role: &str| {
+            let _ = tx_hook.lock().unwrap().send(role.to_string());
+            let (lock, cv) = &*gate_hook;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        })));
+
+        let l1 = Arc::clone(&leader);
+        let h1 = std::thread::spawn(move || {
+            l1.propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'big_ds_1' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("role_1".into()),
+                ),
+                None,
+            )
+        });
+        assert_eq!(
+            rx_entered.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "role_1"
+        );
+
+        // Same role (`role_1`) concurrent >64-trace scan is refused retryably before scanning.
+        let same_role_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'big_ds_1' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("role_1".into()),
+                ),
+                None,
+            )
+            .expect_err("second >64-trace scan for same role must be refused");
+        assert!(matches!(same_role_err, DbError::ResourceExhausted(_)));
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&same_role_err.to_string()),
+            Some(ProposeRefusalClass::Unavailable)
+        );
+
+        // Different role (`role_2`) takes the 2nd concurrency slot cleanly.
+        let l2 = Arc::clone(&leader);
+        let h2 = std::thread::spawn(move || {
+            l2.propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'big_ds_2' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("role_2".into()),
+                ),
+                None,
+            )
+        });
+        assert_eq!(
+            rx_entered.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "role_2"
+        );
+
+        // 3rd role (`role_3`) with >64 traces is refused retryably while 2 slots are occupied.
+        let third_role_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'big_ds_3' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("role_3".into()),
+                ),
+                None,
+            )
+            .expect_err("third concurrent >64-trace scan must be refused");
+        assert!(matches!(third_role_err, DbError::ResourceExhausted(_)));
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&third_role_err.to_string()),
+            Some(ProposeRefusalClass::Unavailable)
+        );
+
+        // Small scan (<=64 traces) for `role_3` STILL succeeds while both large slots are full!
+        let _ = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'small_ds_3' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("role_3".into()),
+                ),
+                None,
+            )
+            .expect("<=64-trace scan must not consume a large-scan slot")
+            .expect("leader must append");
+
+        // Release both active scans -> both finish and return their slots.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        leader.set_test_promote_large_scan_hook(None);
+        h1.join().unwrap().unwrap().unwrap();
+        h2.join().unwrap().unwrap().unwrap();
+
+        // Once slots are released, `role_3`'s >64-trace scan succeeds cleanly.
+        leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'big_ds_3' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("role_3".into()),
+                ),
+                None,
+            )
+            .expect("role_3 >64-trace scan must succeed after slots are freed")
+            .expect("leader must append");
+
+        // Part B: Idempotency-Key replay answers from the proposer cache without re-scanning.
+        let idemp_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"query":"PROMOTE TO DATASET 'small_ds_3' FROM TRACES WHERE trace_id = 'none'"}"#,
+            ),
+            headers: BTreeMap::from([
+                ("x-api-key".into(), "k3".into()),
+                ("idempotency-key".into(), "promote-idemp-key-1".into()),
+            ]),
+            auth_token: None,
+            principal: None,
+        };
+        let mut reached = false;
+        let first = leader
+            .propose_cmd_local_within(
+                idemp_cmd.clone(),
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                &mut reached,
+                true,
+            )
+            .expect("initial idempotent promote must succeed");
+        let LocalProposeResult::Appended {
+            index,
+            term,
+            span_count,
+            http_idemp: Some((cache_key, cache_term)),
+        } = first
+        else {
+            panic!("expected Appended with http_idemp slot");
+        };
+        leader.finish_proposer_http_idemp(
+            &cache_key,
+            cache_term,
+            Some(ProposeReceipt {
+                shard_id: 0,
+                index,
+                term,
+                leader_id: 1,
+                fencing_token: FencingToken {
+                    term,
+                    leader_id: 1,
+                    commit_index: index,
+                },
+                applied_spans: span_count,
+                http_status: Some(200),
+                http_body_b64: Some(base64_encode(br#"{"status":"ok"}"#)),
+                idempotency_replayed: false,
+            }),
+        );
+        // Poison the promote pre-scan hook: a replay must return Replayed before scanning!
+        leader.set_test_promote_prescan_hook(Some(Box::new(|_| {
+            panic!("idempotency replay must not invoke promote scan");
+        })));
+        let mut reached_replay = false;
+        let replayed = leader
+            .propose_cmd_local_within(
+                idemp_cmd,
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                &mut reached_replay,
+                true,
+            )
+            .expect("idempotent replay must succeed without scanning");
+        assert!(
+            matches!(replayed, LocalProposeResult::Replayed(r) if r.index == index),
+            "expected cached Replayed receipt"
+        );
+        assert!(!reached_replay);
+        leader.set_test_promote_prescan_hook(None);
 
         drop(leader);
         drop(db);

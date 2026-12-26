@@ -837,13 +837,22 @@ pub(super) enum DatasetOwnershipOutcome {
     Foreign,
 }
 
+pub(super) const PROMOTE_LARGE_SCAN_TRACE_THRESHOLD: usize = 64;
+const PROMOTE_PREFIX_TRACES: usize = 73; // 1 + 8 + 64
+const MAX_OWNERSHIP_TRACE_CHUNK: usize = 2_048;
+
 /// Check dataset item ownership against `policies`, stopping at the first `Foreign` item
-/// instead of scanning every trace in the dataset.
-pub(super) fn check_dataset_items_ownership(
+/// instead of scanning every trace in the dataset. After the first 73 distinct traces (`1`, `8`,
+/// `64`), sorts the remainder by `TraceId` and scans in chunks of at most 2,048 traces, halving a
+/// chunk and retrying on memory-limit errors (refusing only if a single trace does not fit).
+/// When more than 64 distinct traces must be scanned, invokes `acquire_large_scan` before reading
+/// spans and holds the returned guard until the scan completes.
+pub(super) fn check_dataset_items_ownership_with_gate<G>(
     db: &TrajectDb,
     items: &[crate::model::eval::DatasetItem],
     policies: &[RlsPolicy],
     qctx: &QueryExecutionContext,
+    acquire_large_scan: impl FnOnce() -> Result<G>,
 ) -> Result<DatasetOwnershipOutcome> {
     if items.is_empty() {
         return Ok(DatasetOwnershipOutcome::Clean { has_own: false });
@@ -863,49 +872,95 @@ pub(super) fn check_dataset_items_ownership(
             ordered_traces.push(tid);
         }
     }
+    let _large_scan_guard = if ordered_traces.len() > PROMOTE_LARGE_SCAN_TRACE_THRESHOLD {
+        Some(acquire_large_scan()?)
+    } else {
+        None
+    };
     let mut has_own = false;
     let mut offset = 0usize;
-    let mut chunk_len = 1usize;
+    let mut prefix_step = 1usize;
+    let mut bulk_cap = MAX_OWNERSHIP_TRACE_CHUNK;
+    let mut sorted_tail = false;
     while offset < ordered_traces.len() {
         qctx.check()?;
-        let end = (offset + chunk_len).min(ordered_traces.len());
-        let mut chunk_traces: HashSet<TraceId> = HashSet::with_capacity(end - offset);
-        let mut seen: HashMap<TraceId, (bool, bool)> = HashMap::with_capacity(end - offset);
-        for &tid in &ordered_traces[offset..end] {
-            chunk_traces.insert(tid);
-            seen.insert(tid, (false, false));
-        }
-        let scope = Scope::Traces(&chunk_traces);
-        let snapshot = Snapshot::new(db, policies, scope, qctx)?;
-        let project = |sp: &Span| (sp.trace_id, visible(sp, policies));
-        let mut apply = |(tid, allowed): (TraceId, bool)| -> Result<()> {
-            if let Some((saw_allowed, saw_denied)) = seen.get_mut(&tid) {
-                if allowed {
-                    *saw_allowed = true;
+        let target = if offset < PROMOTE_PREFIX_TRACES {
+            prefix_step
+                .min(PROMOTE_PREFIX_TRACES - offset)
+                .min(ordered_traces.len() - offset)
+        } else {
+            if !sorted_tail {
+                ordered_traces[offset..].sort_unstable();
+                sorted_tail = true;
+            }
+            bulk_cap.min(ordered_traces.len() - offset)
+        };
+        let mut step_len = target.max(1);
+        let mut halved = false;
+        loop {
+            qctx.check()?;
+            let end = offset + step_len;
+            let mut chunk_traces: HashSet<TraceId> = HashSet::with_capacity(step_len);
+            let mut seen: HashMap<TraceId, (bool, bool)> = HashMap::with_capacity(step_len);
+            for &tid in &ordered_traces[offset..end] {
+                chunk_traces.insert(tid);
+                seen.insert(tid, (false, false));
+            }
+            let scan_res: Result<()> = (|| {
+                let scope = Scope::Traces(&chunk_traces);
+                let snapshot = Snapshot::new(db, policies, scope, qctx)?;
+                let project = |sp: &Span| (sp.trace_id, visible(sp, policies));
+                let mut apply = |(tid, allowed): (TraceId, bool)| -> Result<()> {
+                    if let Some((saw_allowed, saw_denied)) = seen.get_mut(&tid) {
+                        if allowed {
+                            *saw_allowed = true;
+                        } else {
+                            *saw_denied = true;
+                        }
+                    }
+                    Ok(())
+                };
+                if !snapshot.lww {
+                    snapshot.visit(scope, |_, sp| apply(project(sp)))?;
                 } else {
-                    *saw_denied = true;
+                    snapshot.winners(&chunk_traces, project, apply)?;
                 }
+                Ok(())
+            })();
+            match scan_res {
+                Ok(()) => {
+                    for &tid in &ordered_traces[offset..end] {
+                        match seen.get(&tid).copied().unwrap_or((false, false)) {
+                            (false, true) => return Ok(DatasetOwnershipOutcome::Foreign),
+                            (true, _) => has_own = true,
+                            (false, false) => {}
+                        }
+                    }
+                    offset = end;
+                    break;
+                }
+                Err(DbError::ResourceExhausted(ref msg))
+                    if step_len > 1 && msg.contains("memory") =>
+                {
+                    step_len = (step_len / 2).max(1);
+                    halved = true;
+                }
+                Err(err) => return Err(err),
             }
-            Ok(())
-        };
-        if !snapshot.lww {
-            snapshot.visit(scope, |_, sp| apply(project(sp)))?;
-        } else {
-            snapshot.winners(&chunk_traces, project, apply)?;
         }
-        for &tid in &ordered_traces[offset..end] {
-            match seen.get(&tid).copied().unwrap_or((false, false)) {
-                (false, true) => return Ok(DatasetOwnershipOutcome::Foreign),
-                (true, _) => has_own = true,
-                (false, false) => {}
+        if offset < PROMOTE_PREFIX_TRACES {
+            if halved {
+                prefix_step = step_len.min(64);
+            } else if offset >= 9 {
+                prefix_step = 64;
+            } else if offset >= 1 {
+                prefix_step = 8;
             }
-        }
-        offset = end;
-        chunk_len = if chunk_len < 64 {
-            chunk_len.saturating_mul(8)
+        } else if halved {
+            bulk_cap = step_len.saturating_mul(2).min(MAX_OWNERSHIP_TRACE_CHUNK);
         } else {
-            ordered_traces.len().saturating_sub(offset)
-        };
+            bulk_cap = bulk_cap.saturating_mul(2).min(MAX_OWNERSHIP_TRACE_CHUNK);
+        }
     }
     Ok(DatasetOwnershipOutcome::Clean { has_own })
 }
@@ -1122,5 +1177,115 @@ fn catalog_keys_preserve_scope_and_lossless_ids() -> Result<()> {
         assert_eq!(index.record(k.clone(), 99, 0, &qctx)?.copied(), Some(i));
     }
     assert_eq!(index.charged, charged);
+    Ok(())
+}
+
+#[test]
+fn promote_large_dataset_sorted_chunk_and_memory_halving() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_linked_rls_chunk_halving_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(crate::DbConfig::new(&dir))?;
+    // Create 120 distinct traces (> 73 prefix and > 64 large-scan gate) with unsorted IDs.
+    let mut items = Vec::with_capacity(120);
+    for i in (0u16..120).rev() {
+        let mut raw = [0u8; 16];
+        raw[0] = (i >> 8) as u8;
+        raw[1] = (i & 0xff) as u8;
+        raw[15] = 0xaa;
+        let tid = TraceId(raw);
+        let mut sp = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: format!("sp_{i}"),
+            ..Span::default()
+        };
+        sp.attributes
+            .insert("project_id".into(), JsonValue::String("proj_b".into()));
+        db.ingest_spans(vec![sp])?;
+        items.push(crate::model::eval::DatasetItem {
+            item_id: format!("it_{i}"),
+            source_trace_id: Some(tid),
+            source_span_id: None,
+            input: None,
+            expected: None,
+            metadata: BTreeMap::new(),
+            tags: Vec::new(),
+        });
+    }
+    db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+    db.query_as_role("CREATE ROLE tenant_b WRITE API_KEY 'tb_key'", Some("owner_su"))?;
+    db.query_as_role(
+        "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        Some("owner_su"),
+    )?;
+    let policies = role_promote_scope(&db, Some("tenant_b"))?
+        .expect("tenant_b has span policy")
+        .policies;
+
+    // 1. Normal scan of 120 traces triggers the >64 large-scan gate and succeeds across the
+    //    sorted tail (after the first 73 traces).
+    let qctx_full = QueryExecutionContext::default();
+    let mut gate_calls = 0usize;
+    let out = check_dataset_items_ownership_with_gate(&db, &items, &policies, &qctx_full, || {
+        gate_calls += 1;
+        Ok(())
+    })?;
+    assert_eq!(gate_calls, 1, ">64 distinct traces must invoke large-scan gate once");
+    assert!(matches!(out, DatasetOwnershipOutcome::Clean { has_own: true }));
+
+    // 2. <=64 distinct traces never invokes the large-scan gate.
+    let mut small_gate_calls = 0usize;
+    let out_small =
+        check_dataset_items_ownership_with_gate(&db, &items[..64], &policies, &qctx_full, || {
+            small_gate_calls += 1;
+            Ok(())
+        })?;
+    assert_eq!(small_gate_calls, 0);
+    assert!(matches!(out_small, DatasetOwnershipOutcome::Clean { has_own: true }));
+
+    // 3. Tight memory budget where a 64-trace chunk exceeds max_query_memory_bytes forces step
+    //    halving and still succeeds cleanly.
+    //    First flush so spans are read via LWW/memtable/segment accounting with predictable memory.
+    // Ingest an updated LWW span version so `Snapshot::winners` is active and reserves per-span
+    // scratch memory, forcing a 64-trace step to halve and succeed while a tiny budget that
+    // cannot fit even 1 trace refuses cleanly.
+    let mut sp0_v2 = Span {
+        trace_id: items[0].source_trace_id.unwrap(),
+        span_id: SpanId::new_random(),
+        name: "sp_lww_trigger".into(),
+        ..Span::default()
+    };
+    sp0_v2
+        .attributes
+        .insert("project_id".into(), JsonValue::String("proj_b".into()));
+    sp0_v2
+        .attributes
+        .insert("_version".into(), JsonValue::Int(2));
+    db.ingest_spans(vec![sp0_v2])?;
+    // 120 * 48 = 5760 bytes for the trace list + ~220 bytes per span in `winners`: 9 KiB fits a
+    // halved chunk (<= 12 traces) but cannot hold 64 traces at once, forcing step halving.
+    let qctx_tight = QueryExecutionContext {
+        max_memory_bytes: 9 * 1024,
+        ..QueryExecutionContext::default()
+    };
+    let out_tight =
+        check_dataset_items_ownership_with_gate(&db, &items, &policies, &qctx_tight, || Ok(()))?;
+    assert!(matches!(out_tight, DatasetOwnershipOutcome::Clean { has_own: true }));
+
+    // 4. Budget too small for even a single trace refuses cleanly with ResourceExhausted.
+    let qctx_tiny = QueryExecutionContext {
+        max_memory_bytes: 128,
+        ..QueryExecutionContext::default()
+    };
+    let err =
+        check_dataset_items_ownership_with_gate(&db, &items[..1], &policies, &qctx_tiny, || Ok(()))
+            .expect_err("single trace exceeding memory budget must be refused");
+    assert!(matches!(err, DbError::ResourceExhausted(_)), "got {err:?}");
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

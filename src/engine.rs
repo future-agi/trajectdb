@@ -26562,6 +26562,14 @@ impl TrajectDb {
         &self,
         supplied: Option<&str>,
     ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
+        self.authenticate_http_bearer_with_audit(supplied, true)
+    }
+
+    pub(crate) fn authenticate_http_bearer_with_audit(
+        &self,
+        supplied: Option<&str>,
+        record_success_audit: bool,
+    ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
         let mut result = (|| -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
             if let Some(tok) = supplied
                 && self.oidc.is_configured()
@@ -26570,14 +26578,16 @@ impl TrajectDb {
                 match self.oidc.verify_jwt_for_auth(tok) {
                     Ok(claims) => {
                         let principal = self.resolve_oidc_principal(&claims)?;
-                        let _ = self.audit_logger.log_event(
-                            &principal.actor,
-                            principal.resolved_role.as_deref().unwrap_or("admin"),
-                            principal.tenant_label(),
-                            "auth.oidc.success",
-                            format!("alg={},iss={}", claims.alg, claims.iss),
-                            "allow",
-                        );
+                        if record_success_audit {
+                            let _ = self.audit_logger.log_event(
+                                &principal.actor,
+                                principal.resolved_role.as_deref().unwrap_or("admin"),
+                                principal.tenant_label(),
+                                "auth.oidc.success",
+                                format!("alg={},iss={}", claims.alg, claims.iss),
+                                "allow",
+                            );
+                        }
                         return Ok(principal);
                     }
                     Err(err) => {
@@ -32257,14 +32267,15 @@ impl TrajectDb {
         db.eval_lsm.get_dataset(name, version)
     }
 
-    /// Monotonic counter incremented on every stored, rewritten, deleted, or reloaded dataset
-    /// version in `EvalLsmStore` (O(1) atomic read, zero SST/file I/O).
-    pub(crate) fn dataset_mutation_gen(&self) -> Result<u64> {
+    /// Per-dataset hashed generation counter in `EvalLsmStore` (O(1) atomic read, zero SST/file
+    /// I/O). Increments on mutations to `name` (or remote SST mounts), never on compaction or
+    /// unrelated datasets in other hash buckets.
+    pub(crate) fn dataset_mutation_gen(&self, name: &str) -> Result<u64> {
         let db = self
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        Ok(db.eval_lsm.dataset_mutation_gen())
+        Ok(db.eval_lsm.dataset_mutation_gen(name))
     }
 
     pub fn resolve_dataset_item_messages(&self, item: &DatasetItem) -> Result<Vec<ChatMessage>> {
@@ -82005,10 +82016,12 @@ mod tests {
             .expect("matching version must succeed");
         assert_eq!(snap.version, 2);
         assert_eq!(db.get_dataset("ver_ds", None).unwrap().unwrap().version, 2);
-        let gen_after_v2 = db.dataset_mutation_gen().unwrap();
+        let gen_after_v2 = db.dataset_mutation_gen("ver_ds").unwrap();
         assert!(gen_after_v2 > 0);
+        let sib_gen_before = db.dataset_mutation_gen("ver_ds:variant").unwrap();
 
-        // Storing another dataset increments the in-memory mutation counter.
+        // Storing another dataset (whose name contains `:`) advances its own hashed counter
+        // without moving `ver_ds`.
         let sib_json = crate::codec::json::parse(&format!(
             r#"{{"name":"ver_ds:variant","version":9,"items":[{{"item_id":"s1","source_trace_id":"{}"}}]}}"#,
             tid.to_hex()
@@ -82016,14 +82029,14 @@ mod tests {
         .unwrap();
         db.put_dataset(DatasetSnapshot::from_json(&sib_json).unwrap())
             .unwrap();
-        let gen_after_sib = db.dataset_mutation_gen().unwrap();
-        assert!(gen_after_sib > gen_after_v2);
+        assert_eq!(db.dataset_mutation_gen("ver_ds").unwrap(), gen_after_v2);
+        assert!(db.dataset_mutation_gen("ver_ds:variant").unwrap() > sib_gen_before);
 
         // Flush to SST: reading `dataset_mutation_gen` performs zero SST block reads,
-        // and writing v3 advances the counter again.
+        // compaction/flush leaves the counter unchanged, and writing v3 advances it.
         db.flush().unwrap();
         let sst_reads_before = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
-        assert_eq!(db.dataset_mutation_gen().unwrap(), gen_after_sib);
+        assert_eq!(db.dataset_mutation_gen("ver_ds").unwrap(), gen_after_v2);
         assert_eq!(
             crate::storage::eval_lsm::eval_lsm_sst_block_read_count(),
             sst_reads_before
@@ -82033,7 +82046,7 @@ mod tests {
             .unwrap()
             .expect("v3 after flush must succeed");
         assert_eq!(snap3.version, 3);
-        assert!(db.dataset_mutation_gen().unwrap() > gen_after_sib);
+        assert!(db.dataset_mutation_gen("ver_ds").unwrap() > gen_after_v2);
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);

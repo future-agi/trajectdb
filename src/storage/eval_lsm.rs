@@ -2325,10 +2325,10 @@ pub struct EvalLsmStore {
     /// Generation-guarded exact entity inventory counts across all namespaces (`TRA-377`).
     inventory_cache: Arc<RwLock<Option<(u64, EvalInventoryCounts)>>>,
     inventory_gen: Arc<AtomicU64>,
-    /// Monotonic counter incremented whenever any `LsmNamespace::Dataset` entry is stored,
-    /// rewritten, deleted, or bulk-reloaded, enabling O(1) lock-held staleness checks with zero
-    /// SST reads.
-    dataset_mutation_gen: Arc<AtomicU64>,
+    /// Fixed table of 256 per-dataset generation counters hashed by dataset name, incremented on
+    /// dataset puts, deletes, and remote SST mounts (never on compaction or unrelated datasets),
+    /// enabling O(1) lock-held staleness checks with zero SST reads.
+    dataset_mutation_gens: Arc<[AtomicU64; 256]>,
     /// Multi-Raft shard ownership metadata for shared databases.
     shard_ownership: ShardKeyOwnership,
 }
@@ -2462,7 +2462,7 @@ impl EvalLsmStore {
             voice_session_index: RwLock::new(None),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
             inventory_gen: Arc::new(AtomicU64::new(0)),
-            dataset_mutation_gen: Arc::new(AtomicU64::new(0)),
+            dataset_mutation_gens: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
             shard_ownership: ShardKeyOwnership {
                 configured_shared: shared_raft_store,
                 ..ShardKeyOwnership::default()
@@ -2592,7 +2592,6 @@ impl EvalLsmStore {
         self.invalidate_role_index();
         self.invalidate_policy_index();
         self.inventory_gen.fetch_add(1, Ordering::AcqRel);
-        self.dataset_mutation_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inventory_cache.write() {
             *slot = None;
         }
@@ -2601,11 +2600,40 @@ impl EvalLsmStore {
         }
     }
 
-    /// Monotonic generation counter incremented on every stored, rewritten, deleted, or reloaded
-    /// dataset version. Reading it performs zero SST or disk I/O.
     #[inline]
-    pub(crate) fn dataset_mutation_gen(&self) -> u64 {
-        self.dataset_mutation_gen.load(Ordering::Acquire)
+    fn dataset_gen_bucket(name: &str) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in name.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (h & 0xff) as usize
+    }
+
+    #[inline]
+    fn dataset_name_from_raw_key(raw_key: &str) -> &str {
+        raw_key.rsplit_once(":v").map_or(raw_key, |(name, _)| name)
+    }
+
+    #[inline]
+    fn bump_dataset_gen(&self, raw_key: &str) {
+        let name = Self::dataset_name_from_raw_key(raw_key);
+        self.dataset_mutation_gens[Self::dataset_gen_bucket(name)]
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn bump_all_dataset_gens(&self) {
+        for slot in self.dataset_mutation_gens.iter() {
+            slot.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Per-dataset hashed generation counter incremented on puts, deletes, and remote SST mounts
+    /// (never on SST merges or writes to unrelated datasets). Performs zero SST or disk I/O.
+    #[inline]
+    pub(crate) fn dataset_mutation_gen(&self, name: &str) -> u64 {
+        self.dataset_mutation_gens[Self::dataset_gen_bucket(name)].load(Ordering::Acquire)
     }
 
     #[inline]
@@ -3075,6 +3103,7 @@ impl EvalLsmStore {
         self.next_sst_id = max_next_sst_id;
         self.invalidate_score_cache();
         self.invalidate_inventory_cache();
+        self.bump_all_dataset_gens();
         Ok(newly_mounted)
     }
 
@@ -3196,7 +3225,7 @@ impl EvalLsmStore {
             } else if ns == LsmNamespace::VoiceSession {
                 self.update_voice_session_index_on_put(key);
             } else if ns == LsmNamespace::Dataset {
-                self.dataset_mutation_gen.fetch_add(1, Ordering::AcqRel);
+                self.bump_dataset_gen(key);
             }
             if ns == LsmNamespace::Role
                 && let Ok(slot) = self.role_index.get_mut()
@@ -3294,11 +3323,12 @@ impl EvalLsmStore {
                         *slot = None;
                     }
                 } else if ns == LsmNamespace::Dataset {
-                    self.dataset_mutation_gen.fetch_add(1, Ordering::AcqRel);
+                    self.bump_dataset_gen(raw_key);
                 }
                 self.update_inventory_on_write(ns, &ck, true);
             } else {
                 self.invalidate_inventory_cache();
+                self.bump_all_dataset_gens();
             }
             self.memtable_bytes += ck.len() + 16;
             self.memtable.insert(

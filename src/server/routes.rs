@@ -348,6 +348,18 @@ pub fn authenticate_http_request(
     )
 }
 
+pub(crate) fn authenticate_http_request_without_success_audit(
+    db: &TrajectDb,
+    req: &HttpRequest,
+) -> std::result::Result<AuthenticatedPrincipal, HttpResponse> {
+    authenticate_http_request_with_policy_and_audit(
+        db,
+        req,
+        &crate::server::http::HttpSecurityPolicy::default(),
+        false,
+    )
+}
+
 /// Classify the public routes that [`authenticate_http_request_with_policy`] serves as the
 /// unprivileged anonymous principal: `(health_or_metrics_probe, static_ui)`. All of them are
 /// `GET` routes whose handlers never read the request body.
@@ -380,6 +392,15 @@ pub(crate) fn authenticate_http_request_with_policy(
     db: &TrajectDb,
     req: &HttpRequest,
     policy: &crate::server::http::HttpSecurityPolicy,
+) -> std::result::Result<AuthenticatedPrincipal, HttpResponse> {
+    authenticate_http_request_with_policy_and_audit(db, req, policy, true)
+}
+
+fn authenticate_http_request_with_policy_and_audit(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    policy: &crate::server::http::HttpSecurityPolicy,
+    record_success_audit: bool,
 ) -> std::result::Result<AuthenticatedPrincipal, HttpResponse> {
     let is_clickhouse_sql = req.path == "/"
         && (req.method == "POST"
@@ -443,13 +464,14 @@ pub(crate) fn authenticate_http_request_with_policy(
     }
 
     if is_protected {
-        match db.authenticate_http_bearer(supplied_key.as_deref()) {
+        match db.authenticate_http_bearer_with_audit(supplied_key.as_deref(), record_success_audit) {
             Ok(p) => {
                 // Record each API-key or OIDC JWT request in the SIEM ledger before it runs (skip
                 // audit-read endpoints so `/audit/verify` stays read-only). This runs on the node
                 // that receives the request, before any Raft proposal; replicated apply never
                 // calls this function, so a follower's audit state cannot change an apply result.
-                if (p.auth_method == "api_key" || p.auth_method == "oidc_jwt")
+                if record_success_audit
+                    && (p.auth_method == "api_key" || p.auth_method == "oidc_jwt")
                     && !req.path.starts_with("/api/v1/audit/")
                     && let Err(err) = db.audit_logger().log_event(
                         &p.actor,
