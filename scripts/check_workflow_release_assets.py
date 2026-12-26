@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ensure one workflow owns the GitHub Release assets and attaches the Python SDK (TRA-162).
+"""Ensure one workflow owns the GitHub Release assets and attaches the Python SDK.
 
 Two checks over a workflows directory (default `.github/workflows`):
 

@@ -170,27 +170,27 @@ fn paused_pass(action: &'static str, phase: &'static str) {
 }
 
 #[test]
-fn tra285_optimize_allows_concurrent_changes() {
+fn optimize_allows_concurrent_changes() {
     paused_pass("sql", "merge");
 }
 #[test]
-fn tra285_http_allows_concurrent_changes() {
+fn http_allows_concurrent_changes() {
     paused_pass("http", "merge");
 }
 #[test]
-fn tra285_vacuum_allows_concurrent_changes() {
+fn vacuum_allows_concurrent_changes() {
     paused_pass("vacuum", "merge");
 }
 #[test]
-fn tra285_vacuum_index_retries() {
+fn vacuum_index_retries() {
     paused_pass("vacuum", "index");
 }
 
 // VACUUM's Merkle reclaim scans every payload root. Hold it after its rows
 // are captured: ingest and reads must not wait, and the shared payload of a
-// surviving eval row must outlive the repack (`TRA-285`).
+// surviving eval row must outlive the repack.
 #[test]
-fn tra285_vacuum_reclaim_scan_allows_concurrent_changes() {
+fn vacuum_reclaim_scan_allows_concurrent_changes() {
     let dir = std::env::temp_dir().join(format!("tra285-reclaim-{}", TraceId::new_random().to_hex()));
     let mut cfg = DbConfig::new(&dir);
     cfg.auto_sketch_embeddings = false;
@@ -250,7 +250,7 @@ fn tra285_vacuum_reclaim_scan_allows_concurrent_changes() {
 }
 
 #[test]
-fn tra285_pins_and_partial_tombstones() {
+fn pins_and_partial_tombstones() {
     let (dir, db) = seed();
     let (entered, release) = hook(&db, "merge");
     let a = db.clone();
@@ -340,7 +340,7 @@ fn hold_every_attempt(
 }
 
 #[test]
-fn tra285_eval_snapshot_retries_new_flush() {
+fn eval_snapshot_retries_new_flush() {
     let (dir, db) = seed();
     for id in 1..=2 {
         db.put_score(score(id)).unwrap();
@@ -384,7 +384,7 @@ fn tra285_eval_snapshot_retries_new_flush() {
 // must give up after MAX_ATTEMPTS without publishing a merge, keep every
 // delete, discard the staged outputs and leave the store usable.
 #[test]
-fn tra285_hot_merge_retry_exhaustion_errors_and_keeps_deletes() {
+fn hot_merge_retry_exhaustion_errors_and_keeps_deletes() {
     let (dir, db) = seed();
     // Spans 3, 4, 5 and 6 sit in the first, second and third input segments.
     let err = hold_every_attempt(&db, "merge", |attempt| {
@@ -430,7 +430,7 @@ fn tra285_hot_merge_retry_exhaustion_errors_and_keeps_deletes() {
 // usable. No flush here passes the 4-table L0 auto-compaction trigger, so
 // every attempt has a plan to hold.
 #[test]
-fn tra285_eval_merge_retry_exhaustion_errors_and_keeps_scores() {
+fn eval_merge_retry_exhaustion_errors_and_keeps_scores() {
     let dir = std::env::temp_dir().join(format!("tra285-eval-{}", TraceId::new_random().to_hex()));
     let mut cfg = DbConfig::new(&dir);
     cfg.auto_sketch_embeddings = false;
@@ -602,22 +602,22 @@ fn rotate_during_rollup_flush(phase: &'static str) {
 }
 
 #[test]
-fn tra285_rollup_lock_hot_merge() {
+fn rollup_lock_hot_merge() {
     rotate_during_rollup_flush("merge");
 }
 
 #[test]
-fn tra285_rollup_lock_eval_merge() {
+fn rollup_lock_eval_merge() {
     rotate_during_rollup_flush("eval");
 }
 
 #[test]
-fn tra285_rollup_lock_auto_upgrade() {
+fn rollup_lock_auto_upgrade() {
     rotate_during_rollup_flush("auto_eval");
 }
 
 #[test]
-fn tra285_rollup_lock_no_views() {
+fn rollup_lock_no_views() {
     let dir = std::env::temp_dir().join(format!("tra285-empty-{}", SpanId::new_random().to_hex()));
     let db = TrajectDb::open_path(&dir).unwrap();
     db.ingest_spans(vec![span(1, 1, "control")]).unwrap();
@@ -721,9 +721,9 @@ fn online_backup_during_merge_captures_only_catalog_live_segments() {
 
 // The read-only latch can be set while VACUUM builds its Merkle repack off-lock (a failed tape
 // restore or TDE transition). The publish re-checks it under the write lock and never swaps
-// `chunks/` for a latched store (`TRA-19`).
+// `chunks/` for a latched store.
 #[test]
-fn tra19_vacuum_reclaim_refuses_publish_after_read_only_latch() {
+fn vacuum_reclaim_refuses_publish_after_read_only_latch() {
     let dir = std::env::temp_dir().join(format!(
         "tra19-reclaim-latch-{}",
         TraceId::new_random().to_hex()
@@ -797,7 +797,7 @@ fn tra19_vacuum_reclaim_refuses_publish_after_read_only_latch() {
 // scans until its encrypted index checks finish. A VACUUM reclaim during that
 // window must neither wait for the scrub nor swap the packs under it: it
 // defers with `deferred_busy` and keeps the purge journal. A retry after the
-// scrub reclaims (`TRA-204`).
+// scrub reclaims.
 #[test]
 fn local_scrub_keeps_one_merkle_generation_until_rechecks_finish() {
     let wait = Duration::from_secs(20);
@@ -1885,4 +1885,213 @@ fn archive_to_tape_manifest_swap_error_preserves_segment_and_tier_records() {
     assert_eq!(count_tseg_files(&dir), 1);
     drop(reopened);
     fs::remove_dir_all(dir).unwrap();
+}
+
+
+fn plain_restore_race_db(tag: &str) -> (PathBuf, DbConfig, TrajectDb) {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb-restore-beside-write-{tag}-{}",
+        TraceId::new_random().to_hex()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let mut cfg = DbConfig::new(dir.join("data"));
+    cfg.copy_allowed_dir = Some(dir.clone());
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    (dir, cfg, db)
+}
+
+fn plain_restore_race_span(tid: TraceId, sid: SpanId, name: &str) -> Span {
+    Span {
+        trace_id: tid,
+        span_id: sid,
+        name: name.into(),
+        user_id: "bob".into(),
+        start_ns: 1_700_000_000_000_000_001,
+        end_ns: 1_700_000_000_000_000_101,
+        ..Span::default()
+    }
+}
+
+#[test]
+fn restore_waits_for_concurrent_lww_write_with_version() {
+    let (dir, cfg, db) = plain_restore_race_db("lww-ver");
+    let data_dir = dir.join("data");
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let orig = plain_restore_race_span(tid, sid, "orig_name");
+    db.ingest_span(orig.clone()).unwrap();
+    let tape = dir.join("offload.ttape");
+    db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", sql_path(&tape)))
+        .unwrap();
+    assert_eq!(count(&db), 0);
+    assert!(!data_dir.join("lww_unreconciled").exists());
+
+    let mut updated = orig;
+    updated.name = "newer_name".into();
+    updated
+        .attributes
+        .insert("_version".into(), JsonValue::Int(1));
+
+    let (entered, release) = hook(&db, "lww_files_read");
+    let writer_db = db.clone();
+    let writer = std::thread::spawn(move || writer_db.ingest_spans_lww(vec![updated]));
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!data_dir.join("lww_unreconciled").exists());
+
+    let (restore_done_tx, restore_done_rx) = mpsc::channel();
+    let restorer_db = db.clone();
+    let tape_clone = tape.clone();
+    let restorer = std::thread::spawn(move || {
+        let res = restorer_db.restore_from_tape(&tape_clone);
+        let _ = restore_done_tx.send(res);
+    });
+
+    assert!(
+        restore_done_rx.recv_timeout(Duration::from_secs(3)).is_err(),
+        "restore must still wait after 3s while ingest_spans_lww holds dedup_import_lock"
+    );
+    assert_eq!(count(&db), 0);
+
+    release.send(()).unwrap();
+    writer.join().unwrap().unwrap();
+    restore_done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("restore must finish after write releases")
+        .unwrap();
+    restorer.join().unwrap();
+
+    let check = |d: &TrajectDb, stage: &str| {
+        assert_eq!(count(d), 1, "expected count 1 ({stage})");
+        let rows = d.query("SELECT name FROM spans").unwrap().rows;
+        assert_eq!(rows.len(), 1, "expected 1 row ({stage})");
+        assert_eq!(rows[0][0].as_str(), Some("newer_name"), "expected newer name ({stage})");
+    };
+    check(&db, "after restore");
+    db.flush().unwrap();
+    check(&db, "after flush");
+    drop(db);
+
+    let reopened = TrajectDb::open(cfg).unwrap();
+    check(&reopened, "after reopen");
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_waits_for_concurrent_sql_insert_without_version() {
+    let (dir, cfg, db) = plain_restore_race_db("sql-plain");
+    let data_dir = dir.join("data");
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let orig = plain_restore_race_span(tid, sid, "plain_name");
+    db.ingest_span(orig.clone()).unwrap();
+    let tape = dir.join("offload.ttape");
+    db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", sql_path(&tape)))
+        .unwrap();
+    assert_eq!(count(&db), 0);
+    assert!(!data_dir.join("lww_unreconciled").exists());
+
+    let insert_sql = format!(
+        "INSERT INTO spans (trace_id, span_id, name, user_id, start_ns, end_ns) VALUES ('{}', '{}', 'plain_name', 'bob', {}, {})",
+        tid.to_hex(),
+        sid.to_hex(),
+        orig.start_ns,
+        orig.end_ns,
+    );
+    let (entered, release) = hook(&db, "lww_files_read");
+    let writer_db = db.clone();
+    let writer = std::thread::spawn(move || writer_db.query(&insert_sql));
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!data_dir.join("lww_unreconciled").exists());
+
+    let (restore_done_tx, restore_done_rx) = mpsc::channel();
+    let restorer_db = db.clone();
+    let tape_clone = tape.clone();
+    let restorer = std::thread::spawn(move || {
+        let res = restorer_db.restore_from_tape(&tape_clone);
+        let _ = restore_done_tx.send(res);
+    });
+
+    assert!(
+        restore_done_rx.recv_timeout(Duration::from_secs(3)).is_err(),
+        "restore must still wait after 3s while SQL INSERT holds dedup_import_lock"
+    );
+    assert_eq!(count(&db), 0);
+
+    release.send(()).unwrap();
+    writer.join().unwrap().unwrap();
+    restore_done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("restore must finish after SQL INSERT releases")
+        .unwrap();
+    restorer.join().unwrap();
+
+    assert_eq!(count(&db), 1, "expected count 1 after restore");
+    db.flush().unwrap();
+    assert_eq!(count(&db), 1, "expected count 1 after flush");
+    drop(db);
+
+    let reopened = TrajectDb::open(cfg).unwrap();
+    assert_eq!(count(&reopened), 1, "expected count 1 after reopen");
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_waiting_on_scrub_does_not_block_lww_write() {
+    let (dir, _cfg, db) = plain_restore_race_db("scrub-lock-order");
+    let data_dir = dir.join("data");
+    let orig = plain_restore_race_span(TraceId::new_random(), SpanId::new_random(), "scrub_orig");
+    db.ingest_span(orig).unwrap();
+    let tape = dir.join("offload.ttape");
+    db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", sql_path(&tape)))
+        .unwrap();
+    assert_eq!(count(&db), 0);
+    assert!(!data_dir.join("lww_unreconciled").exists());
+
+    let (scrub_entered, scrub_release) = hook(&db, "scrub");
+    let scrub_db = db.clone();
+    let scrubber = std::thread::spawn(move || scrub_db.verify_integrity());
+    scrub_entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let (restore_done_tx, restore_done_rx) = mpsc::channel();
+    let restorer_db = db.clone();
+    let tape_clone = tape.clone();
+    let restorer = std::thread::spawn(move || {
+        let res = restorer_db.restore_from_tape(&tape_clone);
+        let _ = restore_done_tx.send(res);
+    });
+
+    assert!(
+        restore_done_rx.recv_timeout(Duration::from_secs(3)).is_err(),
+        "restore must still wait after 3s while integrity scrub holds merkle_generation"
+    );
+
+    let (write_done_tx, write_done_rx) = mpsc::channel();
+    let writer_db = db.clone();
+    let fresh = plain_restore_race_span(TraceId::new_random(), SpanId::new_random(), "concurrent_write");
+    let writer = std::thread::spawn(move || {
+        let res = writer_db.ingest_spans_lww(vec![fresh]);
+        let _ = write_done_tx.send(res);
+    });
+
+    let write_res = write_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ingest_spans_lww must return within 5s before scrub is released");
+    write_res.unwrap();
+
+    scrub_release.send(()).unwrap();
+    restore_done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("restore must finish after scrub releases")
+        .unwrap();
+    writer.join().unwrap();
+    restorer.join().unwrap();
+    let scrub_report = scrubber.join().unwrap().unwrap();
+    assert!(scrub_report.is_healthy(), "{scrub_report:?}");
+    assert_eq!(count(&db), 2);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -1,4 +1,4 @@
-//! End-to-End Test Suite for TrajectDB v1.12.0 Track 2 + Future AGI Production Ops:
+//! End-to-End Test Suite for TrajectDB v1.12.0 + Future AGI Production Ops:
 //! - Incremental `CatalogV3` object-store publishing, O(1) `_latest` discovery & GC reader-grace protection
 //! - `CompressionProfile` (`ZDF3` high-card strings) + ALP compressed-domain F64 column cache (`DecodedF64Col::Alp`)
 //! - Live Coordinator compute-storage separation: stateless reader pool, BLAKE3 HRW cache affinity,
@@ -889,7 +889,7 @@ fn test_02_coordinator_stateless_readers_hrw_failover_headers_drift_broadcast_me
     );
     assert_eq!(pin_code, 200);
     // 5a. Header-only `X-TrajectDB-Trace-Id` MUST NOT collapse scatter-gather on an arbitrary
-    // `SELECT COUNT(*)` (RT2-P0-6 safety!) — it scatter-gathers both shards (2 hits/req) while
+    // `SELECT COUNT(*)` (scatter-gather safety) — it scatter-gathers both shards (2 hits/req) while
     // using the header purely as an HRW cache-affinity hint.
     let r0_hdr_before = reader0.state.query_hits.load(Ordering::Acquire);
     let r1_hdr_before = reader1.state.query_hits.load(Ordering::Acquire);
@@ -909,7 +909,7 @@ fn test_02_coordinator_stateless_readers_hrw_failover_headers_drift_broadcast_me
         + (reader1.state.query_hits.load(Ordering::Acquire) - r1_hdr_before);
     assert_eq!(
         hdr_total, 2,
-        "Header-only X-TrajectDB-Trace-Id MUST still scatter-gather all 2 shards on unconstrained SELECT (RT2-P0-6)"
+        "Header-only X-TrajectDB-Trace-Id MUST still scatter-gather all 2 shards on unconstrained SELECT (sec_P0-6)"
     );
 
     // 5b. SQL AST `WHERE trace_id = '...'` DOES pin to a single shard AND HRW routes all 3 identical
@@ -966,7 +966,7 @@ fn test_02_coordinator_stateless_readers_hrw_failover_headers_drift_broadcast_me
     }
     let _ = (&primary_for_s0, &shard1_tid);
 
-    // 2B. Verify `X-TrajectDB-Read-Preference: primary` bypasses readers and hits write shards directly!
+    // 2B. Verify `X-TrajectDB-Read-Preference: primary` circumvention readers and hits write shards directly!
     let r0_pre_prim = reader0.state.query_hits.load(Ordering::Acquire);
     let r1_pre_prim = reader1.state.query_hits.load(Ordering::Acquire);
     let (pcode, presp) = http_req(
@@ -1876,7 +1876,7 @@ finally:
     ch_srv.server_close()
     tdb_srv.server_close()
 
-# 5. Live loopback phase3-shadow fail-closed gate tests (TRA-130)
+# 5. Live loopback phase3-shadow fail-closed gate tests 
 metrics_payload = {"body": "", "queue": []}
 class MockMetricsHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -1949,7 +1949,7 @@ finally:
     m_srv.shutdown()
     m_srv.server_close()
 
-# 6. Live loopback shadow-diff --cutoff-ts consistency tests (TRA-136)
+# 6. Live loopback shadow-diff --cutoff-ts consistency tests 
 tdb_spans_rows = [
     {"id": "s1", "trace_id": "t1", "model": "gpt-4o", "status": "OK", "cost": 0.1, "input_tokens": 10, "output_tokens": 5, "ts": "2026-04-01 00:00:00.000000"},
     {"id": "s2", "trace_id": "t2", "model": "gpt-4o", "status": "OK", "cost": 0.2, "input_tokens": 20, "output_tokens": 10, "ts": "2026-04-01 00:06:00.000000"},
@@ -2092,7 +2092,7 @@ finally:
     dch_srv.server_close()
     dtdb_srv.server_close()
 
-# 7. phase4-cutover --stage rollback guard after EXECUTE trajectdb-only (TRA-162)
+# 7. phase4-cutover --stage rollback guard after EXECUTE trajectdb-only 
 import subprocess
 with tempfile.TemporaryDirectory() as td:
     td_path = pathlib.Path(td)

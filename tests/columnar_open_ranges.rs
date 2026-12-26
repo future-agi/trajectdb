@@ -1,4 +1,4 @@
-//! TRA-80 compatibility and range accounting for initial and repeated cold opens.
+//! Compatibility and range accounting for initial and repeated cold opens.
 //! Inputs are assembled in memory so neither object-store nor file caches mask I/O.
 
 use std::collections::BTreeMap;
