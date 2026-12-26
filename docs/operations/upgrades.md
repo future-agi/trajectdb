@@ -120,6 +120,8 @@ Builds earlier than `1.13` (`1.12.0` and earlier) do not read `apply_level.state
 
 **Stream sources registered through a coordinator before the upgrade.** A stream source registered through a multi-shard coordinator before the upgrade continues running on every shard and duplicates ingestion across shards. Upgrade all coordinators, list stream sources with `GET /api/v1/streaming/sources` through a coordinator (each entry includes `shard_id`), and delete each source present on more than one shard with `DELETE /api/v1/streaming/sources/<id>` (passing `?if_exists=true` on `--multi-raft-shards` clusters).
 
+**Branch-scoped span writes through a coordinator.** Coordinators now forward the requested branch tenant on branch-targeted span and OTLP writes (including retries), matching single-server routing. Earlier shard builds already read the forwarded `tenant` query parameter, so coordinators and shards can be upgraded in either order. Spans written to a branch without a tenant prior to upgrade remain in that branch.
+
 ### Replicated-entry features {#replicated-entry-features}
 
 Each shard replica advertises the replicated-entry features its build applies, after its command names, in `supported_ops` of its Raft replies and of `GET /raft/group/<shard_id>/status`. This release applies two features, `span_parts_v1` and `non_finite_float_v1`. A shard group switches to each feature once, through a replicated `activate_feature` entry, and never switches back:

@@ -17139,18 +17139,23 @@ impl ShardRaftGroup {
                                         crate::query::executor::MaterializedBuiltinInsert::Scores {
                                             items,
                                         } => {
-                                            let arr: Vec<JsonValue> = items
-                                                .into_iter()
-                                                .map(|(sc, is_del)| {
-                                                    let mut m = BTreeMap::new();
-                                                    m.insert("score".into(), sc.to_json());
-                                                    m.insert(
-                                                        "is_deleted".into(),
-                                                        JsonValue::Bool(is_del),
-                                                    );
-                                                    JsonValue::Object(m)
-                                                })
-                                                .collect();
+                                            let mut scores = Vec::with_capacity(items.len());
+                                            let mut arr = Vec::with_capacity(items.len());
+                                            for (sc, is_del) in items {
+                                                if self.db.score_needs_trace_tenant_geo_lookup(&sc)
+                                                {
+                                                    geo_trace_ids.insert(sc.trace_id);
+                                                }
+                                                let mut m = BTreeMap::new();
+                                                m.insert("score".into(), sc.to_json());
+                                                m.insert(
+                                                    "is_deleted".into(),
+                                                    JsonValue::Bool(is_del),
+                                                );
+                                                arr.push(JsonValue::Object(m));
+                                                scores.push(sc);
+                                            }
+                                            geo_precheck_scores = Some(scores);
                                             env.insert(
                                                 "_tdb_raft_materialized_scores".into(),
                                                 JsonValue::Array(arr),

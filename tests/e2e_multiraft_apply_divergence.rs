@@ -3812,3 +3812,751 @@ fn test_delete_user_unattributed_media_bytes_level2_vs_level3() {
     run_cluster_at_level(2);
     run_cluster_at_level(3);
 }
+
+
+fn coord_http_request(
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect(addr).expect("connect coordinator http");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("set read timeout");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    let mut has_ct = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            has_ct = true;
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_ct && !body.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).expect("write request head");
+    if !body.is_empty() {
+        stream.write_all(body).expect("write request body");
+    }
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).expect("read response");
+    let resp_str = String::from_utf8_lossy(&resp).to_string();
+    let mut parts = resp_str.splitn(2, "\r\n\r\n");
+    let head = parts.next().unwrap_or("");
+    let resp_body = parts.next().unwrap_or("").to_string();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, resp_body)
+}
+
+#[test]
+fn test_coordinator_branch_span_and_otlp_tenant_routing_all_levels() {
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::server::http::spawn_server;
+    use trajectdb::storage::branching::DEFAULT_TENANT_ID;
+
+    let run_at_level = |target_level: u32| {
+        let dir = make_temp_dir(&format!("coord_branch_tenant_lvl{target_level}"));
+        let admin_key = "k_branch_tenant_admin";
+
+        let mut nodes = Vec::new();
+        for node_id in 1..=3u64 {
+            let mut cfg = MultiRaftNodeConfig::new(
+                node_id,
+                "127.0.0.1:0",
+                dir.join(format!("node_{node_id}")),
+            );
+            cfg.heartbeat_ms = 35;
+            cfg.election_timeout_ms = 260;
+            nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+        }
+
+        let mut dbs = Vec::new();
+        let mut servers = Vec::new();
+        for node in &nodes {
+            let peers = peer_map_for(&nodes, node.node_id());
+            let mut db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())));
+            db_cfg.api_keys = vec![admin_key.into()];
+            let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
+            let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn shard http");
+            let mut scfg = ShardRaftConfig::new(
+                0,
+                node.node_id(),
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("node_{}/shard_0", node.node_id())),
+                db.clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 260;
+            scfg.apply_level_max_override = Some(target_level);
+            node.add_shard_with_config(scfg).expect("add shard 0");
+            dbs.push(db);
+            servers.push(srv);
+        }
+
+        let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+        let settle_dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            let statuses: Vec<ShardGroupStatus> = nodes
+                .iter()
+                .map(|n| n.shard_status(0).expect("status"))
+                .collect();
+            let lc = statuses
+                .iter()
+                .find(|s| s.role == RaftRole::Leader)
+                .map(|s| s.commit_index);
+            if let Some(lc) = lc
+                && lc > 0
+                && statuses
+                    .iter()
+                    .all(|s| s.apply_level == target_level && s.last_applied >= lc)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < settle_dl,
+                "level {target_level}: shard did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let replicas: Vec<ShardReplicaEndpoint> = nodes
+            .iter()
+            .zip(servers.iter())
+            .map(|(n, srv)| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", srv.addr),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let mut rep_map = HashMap::new();
+        rep_map.insert(0u32, replicas);
+        let router = Arc::new(ShardLeaderRouter::with_replicas(rep_map, None, "localhost"));
+        let _ = router.discover_leader(0);
+
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(
+            0,
+            servers
+                .iter()
+                .map(|s| format!("http://{}", s.addr))
+                .collect(),
+        );
+        let coord_cfg =
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(Arc::clone(&router));
+        let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coordinator");
+        let coord_addr = coord.addr.to_string();
+        let auth_val = format!("Bearer {admin_key}");
+        let hdrs = [("Authorization", auth_val.as_str())];
+
+        let sync_all = |label: &str| {
+            let (_, st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+            wait_all_replicas_applied(&nodes, st.commit_index, Duration::from_secs(8));
+            for (i, n) in nodes.iter().enumerate() {
+                let s = n.shard_status(0).expect("status");
+                assert!(
+                    s.last_apply_error.is_none(),
+                    "level {target_level} ({label}): replica {i} halted: {:?}",
+                    s.last_apply_error
+                );
+                assert!(
+                    !dbs[i].is_multi_raft_apply_halted(),
+                    "level {target_level} ({label}): replica {i} db halted"
+                );
+            }
+        };
+
+        // 1. Create `exp` for tenant `acme` BEFORE any untenant'd `exp` exists.
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/branches",
+            &hdrs,
+            br#"{"name":"exp","tenant":"acme"}"#,
+        );
+        assert_eq!(st, 201, "level {target_level}: create acme exp: {body}");
+        sync_all("create acme exp");
+
+        // Write via query `?tenant=acme` when ONLY `acme`'s `exp` exists -> must succeed (201).
+        let t1 = TraceId::new_random().to_hex();
+        let s1 = SpanId::new_random().to_hex();
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/branches/exp/spans?tenant=acme",
+            &hdrs,
+            format!(r#"{{"trace_id":"{t1}","span_id":"{s1}","name":"acme_only_query"}}"#).as_bytes(),
+        );
+        assert_eq!(
+            st, 201,
+            "level {target_level}: POST /api/v1/branches/exp/spans?tenant=acme failed: {body}"
+        );
+        sync_all("acme_only_query");
+
+        // 2. Now ALSO create an untenant'd `exp` and a special-char tenant `a&b%` `exp`.
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/branches",
+            &hdrs,
+            br#"{"name":"exp"}"#,
+        );
+        assert_eq!(st, 201, "level {target_level}: create default exp: {body}");
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/branches",
+            &hdrs,
+            br#"{"name":"exp","tenant":"a&b%"}"#,
+        );
+        assert_eq!(st, 201, "level {target_level}: create a&b% exp: {body}");
+        sync_all("create default and special exp");
+
+        // Query `?tenant=acme` while untenant'd `exp` also exists.
+        let t2 = TraceId::new_random().to_hex();
+        let s2 = SpanId::new_random().to_hex();
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/branches/exp/spans?tenant=acme",
+            &hdrs,
+            format!(r#"{{"trace_id":"{t2}","span_id":"{s2}","name":"acme_coexist_query"}}"#)
+                .as_bytes(),
+        );
+        assert_eq!(st, 201, "level {target_level}: acme coexist query: {body}");
+
+        // Wrapper `{"spans":[...],"tenant":"acme"}` (no query tenant).
+        let t3 = TraceId::new_random().to_hex();
+        let s3 = SpanId::new_random().to_hex();
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/branches/exp/spans",
+            &hdrs,
+            format!(
+                r#"{{"spans":[{{"trace_id":"{t3}","span_id":"{s3}","name":"acme_wrapper"}}],"tenant":"acme"}}"#
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st, 201, "level {target_level}: acme wrapper: {body}");
+
+        // Special-char tenant `a&b%` via query `?tenant=a%26b%25` and via wrapper JSON.
+        let t4 = TraceId::new_random().to_hex();
+        let s4 = SpanId::new_random().to_hex();
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/branches/exp/spans?tenant=a%26b%25",
+            &hdrs,
+            format!(r#"{{"trace_id":"{t4}","span_id":"{s4}","name":"special_query"}}"#).as_bytes(),
+        );
+        assert_eq!(st, 201, "level {target_level}: special query: {body}");
+
+        let t5 = TraceId::new_random().to_hex();
+        let s5 = SpanId::new_random().to_hex();
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/branches/exp/spans",
+            &hdrs,
+            format!(
+                r#"{{"spans":[{{"trace_id":"{t5}","span_id":"{s5}","name":"special_wrapper"}}],"tenant":"a&b%"}}"#
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st, 201, "level {target_level}: special wrapper: {body}");
+
+        // OTLP writes targeting branch `exp` for `acme` and `a&b%` via query string.
+        let t6 = TraceId::new_random().to_hex();
+        let s6 = SpanId::new_random().to_hex();
+        let otlp_acme = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{t6}","spanId":"{s6}","name":"otlp_acme","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000"}}]}}]}}]}}"#
+        );
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/v1/traces?branch=exp&tenant=acme",
+            &hdrs,
+            otlp_acme.as_bytes(),
+        );
+        assert_eq!(st, 200, "level {target_level}: otlp acme: {body}");
+
+        let t7 = TraceId::new_random().to_hex();
+        let s7 = SpanId::new_random().to_hex();
+        let otlp_special = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{t7}","spanId":"{s7}","name":"otlp_special","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000"}}]}}]}}]}}"#
+        );
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/v1/traces?branch=exp&tenant=a%26b%25",
+            &hdrs,
+            otlp_special.as_bytes(),
+        );
+        assert_eq!(st, 200, "level {target_level}: otlp special: {body}");
+        sync_all("all tenanted branch writes");
+
+        // Verify strict branch-tenant isolation across all 3 replicas.
+        for (i, db) in dbs.iter().enumerate() {
+            let acme_names: Vec<String> = db
+                .list_branch_spans("exp", "acme", None)
+                .expect("list acme exp")
+                .into_iter()
+                .map(|sp| sp.name)
+                .collect();
+            for expected in [
+                "acme_only_query",
+                "acme_coexist_query",
+                "acme_wrapper",
+                "otlp_acme",
+            ] {
+                assert!(
+                    acme_names.iter().any(|n| n == expected),
+                    "level {target_level} replica {i}: missing '{expected}' in acme exp: {acme_names:?}"
+                );
+            }
+            assert_eq!(
+                acme_names.len(),
+                4,
+                "level {target_level} replica {i}: unexpected spans in acme exp: {acme_names:?}"
+            );
+
+            let special_names: Vec<String> = db
+                .list_branch_spans("exp", "a&b%", None)
+                .expect("list a&b% exp")
+                .into_iter()
+                .map(|sp| sp.name)
+                .collect();
+            for expected in ["special_query", "special_wrapper", "otlp_special"] {
+                assert!(
+                    special_names.iter().any(|n| n == expected),
+                    "level {target_level} replica {i}: missing '{expected}' in a&b% exp: {special_names:?}"
+                );
+            }
+            assert_eq!(
+                special_names.len(),
+                3,
+                "level {target_level} replica {i}: unexpected spans in a&b% exp: {special_names:?}"
+            );
+
+            let default_names: Vec<String> = db
+                .list_branch_spans("exp", DEFAULT_TENANT_ID, None)
+                .expect("list default exp")
+                .into_iter()
+                .map(|sp| sp.name)
+                .collect();
+            assert!(
+                default_names.is_empty(),
+                "level {target_level} replica {i}: untenant'd exp must stay empty, got: {default_names:?}"
+            );
+        }
+
+        // 3. Guard: a lone span with `"tenant_id":"acme"` sent to a branch without a tenant must
+        // stay 201 and land in that untenant'd branch (never treat lone-span `tenant_id` as the
+        // branch tenant).
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/branches",
+            &hdrs,
+            br#"{"name":"plain_only"}"#,
+        );
+        assert_eq!(st, 201, "level {target_level}: create plain_only: {body}");
+        sync_all("create plain_only");
+
+        let t8 = TraceId::new_random().to_hex();
+        let s8 = SpanId::new_random().to_hex();
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/branches/plain_only/spans",
+            &hdrs,
+            format!(
+                r#"{{"trace_id":"{t8}","span_id":"{s8}","name":"lone_span_attr_guard","tenant_id":"acme"}}"#
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            st, 201,
+            "level {target_level}: lone span with tenant_id attr to untenant'd branch must stay 201: {body}"
+        );
+        sync_all("lone_span_attr_guard");
+        for (i, db) in dbs.iter().enumerate() {
+            let names: Vec<String> = db
+                .list_branch_spans("plain_only", DEFAULT_TENANT_ID, None)
+                .expect("list plain_only")
+                .into_iter()
+                .map(|sp| sp.name)
+                .collect();
+            assert_eq!(
+                names,
+                vec!["lone_span_attr_guard".to_string()],
+                "level {target_level} replica {i}: plain_only must hold lone span"
+            );
+        }
+
+        // 4. Normal span write after all branch cases reaches all 3 servers cleanly.
+        let t_ok = TraceId::new_random().to_hex();
+        let s_ok = SpanId::new_random().to_hex();
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans",
+            &hdrs,
+            format!(r#"{{"trace_id":"{t_ok}","span_id":"{s_ok}","name":"after_branch_ok"}}"#)
+                .as_bytes(),
+        );
+        assert_eq!(st, 201, "level {target_level}: normal span write: {body}");
+        sync_all("after_branch_ok");
+        for (i, db) in dbs.iter().enumerate() {
+            assert_eq!(
+                query_count_where(db, "SELECT count() FROM spans WHERE name = 'after_branch_ok'"),
+                1,
+                "level {target_level} replica {i}: missing normal span after branch writes"
+            );
+        }
+
+        drop(coord);
+        drop(servers);
+        for n in &nodes {
+            n.stop();
+        }
+        drop(nodes);
+        drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+
+    for level in [1u32, 2, 3] {
+        run_at_level(level);
+    }
+}
+
+#[test]
+fn test_sql_insert_into_scores_with_current_database_geo_residency_levels_2_and_3() {
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::server::http::spawn_server;
+
+    let run_at_level = |target_level: u32| {
+        let dir = make_temp_dir(&format!("sql_scores_geo_lvl{target_level}"));
+        let admin_key = "k_sql_scores_geo_admin";
+
+        let mut nodes = Vec::new();
+        for node_id in 1..=3u64 {
+            let mut cfg = MultiRaftNodeConfig::new(
+                node_id,
+                "127.0.0.1:0",
+                dir.join(format!("node_{node_id}")),
+            );
+            cfg.heartbeat_ms = 35;
+            cfg.election_timeout_ms = 260;
+            nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+        }
+
+        let mut dbs = Vec::new();
+        let mut servers = Vec::new();
+        for node in &nodes {
+            let peers = peer_map_for(&nodes, node.node_id());
+            let mut db_cfg =
+                DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id()))).with_region_id("us-east-1");
+            db_cfg.api_keys = vec![admin_key.into()];
+            let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
+            let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn shard http");
+            let mut scfg = ShardRaftConfig::new(
+                0,
+                node.node_id(),
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("node_{}/shard_0", node.node_id())),
+                db.clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 260;
+            scfg.apply_level_max_override = Some(target_level);
+            node.add_shard_with_config(scfg).expect("add shard 0");
+            dbs.push(db);
+            servers.push(srv);
+        }
+
+        let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+        let settle_dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            let statuses: Vec<ShardGroupStatus> = nodes
+                .iter()
+                .map(|n| n.shard_status(0).expect("status"))
+                .collect();
+            let lc = statuses
+                .iter()
+                .find(|s| s.role == RaftRole::Leader)
+                .map(|s| s.commit_index);
+            if let Some(lc) = lc
+                && lc > 0
+                && statuses
+                    .iter()
+                    .all(|s| s.apply_level == target_level && s.last_applied >= lc)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < settle_dl,
+                "level {target_level}: shard did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let replicas: Vec<ShardReplicaEndpoint> = nodes
+            .iter()
+            .zip(servers.iter())
+            .map(|(n, srv)| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", srv.addr),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let mut rep_map = HashMap::new();
+        rep_map.insert(0u32, replicas);
+        let router = Arc::new(ShardLeaderRouter::with_replicas(rep_map, None, "localhost"));
+        let _ = router.discover_leader(0);
+
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(
+            0,
+            servers
+                .iter()
+                .map(|s| format!("http://{}", s.addr))
+                .collect(),
+        );
+        let coord_cfg =
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(Arc::clone(&router));
+        let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coordinator");
+        let coord_addr = coord.addr.to_string();
+        let auth_val = format!("Bearer {admin_key}");
+        let hdrs = [("Authorization", auth_val.as_str())];
+
+        let sync_all = |label: &str| {
+            let (_, st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+            wait_all_replicas_applied(&nodes, st.commit_index, Duration::from_secs(8));
+            for (i, n) in nodes.iter().enumerate() {
+                let s = n.shard_status(0).expect("status");
+                assert!(
+                    s.last_apply_error.is_none(),
+                    "level {target_level} ({label}): replica {i} halted: {:?}",
+                    s.last_apply_error
+                );
+                assert!(
+                    !dbs[i].is_multi_raft_apply_halted(),
+                    "level {target_level} ({label}): replica {i} db halted"
+                );
+            }
+        };
+
+        // Seed two traces BEFORE enabling strict geo policies so both exist in durable storage
+        // on all 3 replicas: `allowed_tid` belongs to `acme`, `forbidden_tid` belongs to `eu_only`.
+        let allowed_tid = TraceId::new_random().to_hex();
+        let forbidden_tid = TraceId::new_random().to_hex();
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans/batch",
+            &hdrs,
+            format!(
+                r#"[{{"trace_id":"{allowed_tid}","span_id":"{}","name":"seed_acme","tenant_id":"acme"}},{{"trace_id":"{forbidden_tid}","span_id":"{}","name":"seed_eu","tenant_id":"eu_only"}}]"#,
+                SpanId::new_random().to_hex(),
+                SpanId::new_random().to_hex(),
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st, 201, "level {target_level}: seed spans: {body}");
+        sync_all("seed traces");
+        for db in &dbs {
+            db.flush().expect("flush seeded spans");
+        }
+
+        // Enable strict geo residency policies on all 3 replicas (`us-east-1` allows `acme`,
+        // forbids `eu_only`).
+        for db in &dbs {
+            db.query(
+                "SET GEO RESIDENCY POLICY 'acme' REGION 'us-east-1' ALLOWED 'us-east-1' MODE STRICT",
+            )
+            .expect("set acme geo policy");
+            db.query(
+                "SET GEO RESIDENCY POLICY 'eu_only' REGION 'eu-west-1' ALLOWED 'eu-west-1' MODE STRICT",
+            )
+            .expect("set eu_only geo policy");
+        }
+
+        // 1. Forbidden trace tenant via POST /api/v1/query (`INSERT INTO scores ... currentDatabase()`):
+        // must return 403, leave leader `log_len` unchanged, and never halt followers.
+        let (_, before_st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        let forbid_sql = format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{forbidden_tid}', 'forbid_json', 0.1, currentDatabase())"
+        );
+        let forbid_body = format!(r#"{{"query":"{forbid_sql}"}}"#);
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/query",
+            &hdrs,
+            forbid_body.as_bytes(),
+        );
+        assert_eq!(
+            st, 403,
+            "level {target_level}: forbidden SQL score insert (/api/v1/query) must return 403, got {st}: {body}"
+        );
+        let (_, after_st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        assert_eq!(
+            after_st.log_len, before_st.log_len,
+            "level {target_level}: forbidden SQL score insert (/api/v1/query) must not append to Raft log"
+        );
+        sync_all("after forbidden /api/v1/query score");
+
+        // 2. Forbidden trace tenant via ClickHouse HTTP POST /:
+        // must return 403, leave leader `log_len` unchanged, and never halt followers.
+        let (_, before_ch_st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        let forbid_ch_sql = format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{forbidden_tid}', 'forbid_ch', 0.1, currentDatabase())"
+        );
+        let ch_hdrs = [
+            ("Authorization", auth_val.as_str()),
+            ("Content-Type", "text/plain"),
+        ];
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/",
+            &ch_hdrs,
+            forbid_ch_sql.as_bytes(),
+        );
+        assert_eq!(
+            st, 403,
+            "level {target_level}: forbidden SQL score insert (CH HTTP) must return 403, got {st}: {body}"
+        );
+        let (_, after_ch_st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        assert_eq!(
+            after_ch_st.log_len, before_ch_st.log_len,
+            "level {target_level}: forbidden SQL score insert (CH HTTP) must not append to Raft log"
+        );
+        sync_all("after forbidden CH HTTP score");
+
+        // 3. Allowed trace tenant via POST /api/v1/query (`INSERT INTO scores ... currentDatabase()`):
+        // must succeed and store on all 3 replicas without refusal or halt.
+        let allow_sql = format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{allowed_tid}', 'allow_json', 0.9, currentDatabase())"
+        );
+        let allow_body = format!(r#"{{"query":"{allow_sql}"}}"#);
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/query",
+            &hdrs,
+            allow_body.as_bytes(),
+        );
+        assert_eq!(
+            st, 200,
+            "level {target_level}: allowed SQL score insert (/api/v1/query) must succeed, got {st}: {body}"
+        );
+        sync_all("after allowed /api/v1/query score");
+
+        // 4. Allowed trace tenant via ClickHouse HTTP POST /:
+        let allow_ch_sql = format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{allowed_tid}', 'allow_ch', 0.8, currentDatabase())"
+        );
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/",
+            &ch_hdrs,
+            allow_ch_sql.as_bytes(),
+        );
+        assert_eq!(
+            st, 200,
+            "level {target_level}: allowed SQL score insert (CH HTTP) must succeed, got {st}: {body}"
+        );
+        sync_all("after allowed CH HTTP score");
+
+        for (i, db) in dbs.iter().enumerate() {
+            assert_eq!(
+                query_count_where(db, "SELECT count() FROM scores WHERE name = 'allow_json'"),
+                1,
+                "level {target_level} replica {i}: missing allow_json score"
+            );
+            assert_eq!(
+                query_count_where(db, "SELECT count() FROM scores WHERE name = 'allow_ch'"),
+                1,
+                "level {target_level} replica {i}: missing allow_ch score"
+            );
+            assert_eq!(
+                query_count_where(
+                    db,
+                    "SELECT count() FROM scores WHERE name IN ('forbid_json', 'forbid_ch')"
+                ),
+                0,
+                "level {target_level} replica {i}: forbidden score must not be stored"
+            );
+        }
+
+        // 5. Normal allowed span write reaches all 3 servers cleanly after every case.
+        let t_ok = TraceId::new_random().to_hex();
+        let s_ok = SpanId::new_random().to_hex();
+        let (st, body) = coord_http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans",
+            &hdrs,
+            format!(
+                r#"{{"trace_id":"{t_ok}","span_id":"{s_ok}","name":"after_sql_score_ok","tenant_id":"acme"}}"#
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st, 201, "level {target_level}: normal span write: {body}");
+        sync_all("after_sql_score_ok");
+        for (i, db) in dbs.iter().enumerate() {
+            assert_eq!(
+                query_count_where(
+                    db,
+                    "SELECT count() FROM spans WHERE name = 'after_sql_score_ok'"
+                ),
+                1,
+                "level {target_level} replica {i}: missing normal span after SQL score cases"
+            );
+        }
+
+        drop(coord);
+        drop(servers);
+        for n in &nodes {
+            n.stop();
+        }
+        drop(nodes);
+        drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+
+    for level in [2u32, 3] {
+        run_at_level(level);
+    }
+}
