@@ -2548,7 +2548,7 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_traces_computed_lazily_only_for_candidate_unattributed_media_or_frames() {
+    fn exclusive_traces_computed_lazily_only_for_candidate_unattributed_frames() {
         let dir = std::env::temp_dir().join(format!(
             "tdb_lazy_exclusive_traces_{}_{}",
             std::process::id(),
@@ -2593,9 +2593,8 @@ mod tests {
             "DELETE USER without unattributed media or sensor frames must not scan segments for exclusive_traces"
         );
 
-        // Case 2: Replay without precomputed exclusive_traces on a candidate trace that has
-        // unattributed media on BOTH an exclusive trace and a shared trace computes
-        // exclusive_traces lazily ONCE, erasing only the exclusive-trace asset.
+        // Case 2: sensor frames on an exclusive and on a shared trace; media without a user stay
+        // when no keys are passed.
         let carol_tid = TraceId::new_random();
         let shared_tid = TraceId::new_random();
         db.ingest_spans(vec![

@@ -24044,6 +24044,7 @@ impl TrajectDb {
             && !user_id.is_empty()
             && !crate::cluster::apply_level::legacy_gdpr_trace_linked_media_byte_erasure_active()
             && (crate::cluster::apply_level::in_scoped_apply_level()
+                || matches!(overlay_request, BranchOverlayEraseRequest::Restore(_))
                 || !self.shard_apply_level_below(
                     crate::cluster::apply_level::LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE,
                 ));
@@ -82393,7 +82394,14 @@ mod tests {
             )
         };
 
-        let run_case = |label: &str, shard_level: Option<u32>, unstamped_raft: bool| {
+        #[derive(Clone, Copy)]
+        enum ExecMode {
+            ShardMigration,
+            UnstampedRaftEntry,
+            ScopedRaft,
+            StandaloneDirect,
+        }
+        let run_case = |label: &str, shard_level: Option<u32>, mode: ExecMode| {
             let base = std::env::temp_dir().join(format!(
                 "tdb_media_lvl_gate_{label}_{}_{}",
                 std::process::id(),
@@ -82416,31 +82424,44 @@ mod tests {
             copy_dir_recursive(&dir_live, &dir_crash);
             copy_dir_recursive(&dir_live, &dir_follower);
 
-            let expect_erased = !unstamped_raft
-                && shard_level
-                    .is_none_or(|lvl| lvl >= LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
-            let expect_marker = !unstamped_raft
-                && shard_level
-                    .is_some_and(|lvl| lvl >= LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
+            let expect_erased = match mode {
+                ExecMode::ShardMigration | ExecMode::UnstampedRaftEntry => false,
+                ExecMode::ScopedRaft => {
+                    shard_level.is_some_and(|lvl| lvl >= LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE)
+                }
+                ExecMode::StandaloneDirect => true,
+            };
+            let expect_marker = matches!(mode, ExecMode::ScopedRaft)
+                && shard_level.is_some_and(|lvl| lvl >= LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
 
             // 1. Live path + inspect emitted GdprPurgeUser WAL record.
             let purge_entry = {
                 let db = TrajectDb::open(DbConfig::new(&dir_live)).unwrap();
                 let lsn_before = db.inner.read().unwrap().wal.last_lsn();
-                if unstamped_raft {
-                    let _apply = ReplicatedApplyGuard::enter(0);
-                    db.delete_user_data("alice").unwrap();
-                } else if let Some(lvl) = shard_level {
-                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(
-                        0,
-                        u64::from(lvl),
-                        || {
-                            let _scope = ApplyLevelScope::enter(lvl);
+                match mode {
+                    ExecMode::ShardMigration => {
+                        let _apply = ReplicatedApplyGuard::enter(0);
+                        db.delete_user_data("alice").unwrap();
+                    }
+                    ExecMode::UnstampedRaftEntry => {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
                             db.delete_user_data("alice").unwrap();
-                        },
-                    );
-                } else {
-                    db.delete_user_data("alice").unwrap();
+                        });
+                    }
+                    ExecMode::ScopedRaft => {
+                        let lvl = shard_level.unwrap();
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                            0,
+                            u64::from(lvl),
+                            || {
+                                let _scope = ApplyLevelScope::enter(lvl);
+                                db.delete_user_data("alice").unwrap();
+                            },
+                        );
+                    }
+                    ExecMode::StandaloneDirect => {
+                        db.delete_user_data("alice").unwrap();
+                    }
                 }
                 db.vacuum().unwrap();
 
@@ -82573,11 +82594,12 @@ mod tests {
             let _ = fs::remove_dir_all(&base);
         };
 
-        run_case("shard_unstamped", Some(1), true);
-        run_case("shard_l1", Some(1), false);
-        run_case("shard_l2", Some(2), false);
-        run_case("shard_l3", Some(3), false);
-        run_case("standalone_direct", None, false);
+        run_case("shard_migration", Some(1), ExecMode::ShardMigration);
+        run_case("shard_unstamped_raft", Some(1), ExecMode::UnstampedRaftEntry);
+        run_case("shard_l1", Some(1), ExecMode::ScopedRaft);
+        run_case("shard_l2", Some(2), ExecMode::ScopedRaft);
+        run_case("shard_l3", Some(3), ExecMode::ScopedRaft);
+        run_case("standalone_direct", None, ExecMode::StandaloneDirect);
 
         // 4. Stateless S3 redrive path (`redrive_pending_stateless_purges`).
         for (label, shard_level, expect_erased) in [
@@ -83050,13 +83072,22 @@ mod tests {
             let _ = fs::remove_dir_all(&base);
         }
 
-        // 7. `DELETE USER ''` at level 1, in an unstamped entry, AND in a migration on one server:
+        // 7. `DELETE USER ''` at level 1, in a migration on a shard folder, in a real unstamped
+        //    Raft entry (without a level scope), AND in a migration on one server:
         //    matches `v1.13.2` (`user == ""`) so unattributed asset & track bytes and ACL entries
         //    are erased live, after reopen, and on a WAL follower.
-        for (label, shard_lvl, use_migration) in [
-            ("empty_user_l1", Some(1u32), false),
-            ("empty_user_unstamped", Some(1u32), true),
-            ("empty_user_single_migration", None, true),
+        #[derive(Clone, Copy)]
+        enum EmptyUserMode {
+            ScopedLevel1,
+            ShardMigration,
+            UnstampedRaftEntry,
+            SingleServerMigration,
+        }
+        for (label, shard_lvl, empty_mode) in [
+            ("empty_user_l1", Some(1u32), EmptyUserMode::ScopedLevel1),
+            ("empty_user_shard_migration", Some(1u32), EmptyUserMode::ShardMigration),
+            ("empty_user_unstamped_raft", Some(1u32), EmptyUserMode::UnstampedRaftEntry),
+            ("empty_user_single_migration", None, EmptyUserMode::SingleServerMigration),
         ] {
             let base = std::env::temp_dir().join(format!(
                 "tdb_media_{label}_{}_{}",
@@ -83083,14 +83114,22 @@ mod tests {
             let purge_entry = {
                 let db = TrajectDb::open(DbConfig::new(&dir_live)).unwrap();
                 let lsn_before = db.inner.read().unwrap().wal.last_lsn();
-                if use_migration {
-                    db.query_in_session_replicated_apply("DELETE USER ''", None, "mig-empty")
-                        .unwrap();
-                } else {
-                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
-                        let _scope = ApplyLevelScope::enter(1);
-                        db.delete_user_data("").unwrap();
-                    });
+                match empty_mode {
+                    EmptyUserMode::ShardMigration | EmptyUserMode::SingleServerMigration => {
+                        db.query_in_session_replicated_apply("DELETE USER ''", None, "mig-empty")
+                            .unwrap();
+                    }
+                    EmptyUserMode::UnstampedRaftEntry => {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                            db.delete_user_data("").unwrap();
+                        });
+                    }
+                    EmptyUserMode::ScopedLevel1 => {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                            let _scope = ApplyLevelScope::enter(1);
+                            db.delete_user_data("").unwrap();
+                        });
+                    }
                 }
                 db.vacuum().unwrap();
                 assert!(
@@ -83389,6 +83428,88 @@ mod tests {
             "open must reject trace_linked_media_erase marker on GdprPurgeTrace: {open_err:?}"
         );
         let _ = fs::remove_dir_all(&bad_dir);
+
+        // 11. Restoring a backup taken at apply level 2 (and without shard state) using
+        //     `restore_from_backup_with_erasure_ledger` after `DELETE USER 'alice'` at level 3
+        //     must erase unattributed image & track bytes and both ACL entries, and keep them
+        //     erased after reopening the restored folder a second time.
+        for (label, with_shard_state) in [
+            ("restore_l2_backup_after_l3_erasure_shard", true),
+            ("restore_backup_after_erasure_no_shard", false),
+        ] {
+            let base = std::env::temp_dir().join(format!(
+                "tdb_media_{label}_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let live_dir = base.join("live");
+            let backup_dir = base.join("backup");
+            let restore_dir = base.join("restored");
+            let _ = fs::remove_dir_all(&base);
+            let master_cfg = |path: &Path| {
+                let mut cfg = DbConfig::new(path);
+                cfg.key_ring = Some(KeyRing::new(1, [0x39; 32]));
+                cfg
+            };
+            let now = now_unix_nanos();
+
+            let (unattr_chunk, unattr_asset, explicit_chunk) = {
+                let db = TrajectDb::open(master_cfg(&live_dir)).unwrap();
+                if with_shard_state {
+                    db.note_raft_apply_level(0, 2).unwrap();
+                }
+                let (_, uc, ua, ec) = seed_store(&db, now);
+                db.backup_to(&backup_dir).unwrap();
+                if with_shard_state {
+                    db.note_raft_apply_level(0, 3).unwrap();
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 3, || {
+                        let _scope = ApplyLevelScope::enter(3);
+                        db.delete_user_data("alice").unwrap();
+                    });
+                } else {
+                    db.delete_user_data("alice").unwrap();
+                }
+                (uc, ua, ec)
+            };
+
+            let report = TrajectDb::restore_from_backup_with_erasure_ledger(
+                &backup_dir,
+                &live_dir,
+                master_cfg(&restore_dir),
+            )
+            .unwrap();
+            assert!(report.erasure_history_checked);
+            assert_eq!(report.user_erasures_reapplied, 1);
+
+            for open_round in 1..=2 {
+                let restored = TrajectDb::open(master_cfg(&restore_dir)).unwrap();
+                assert!(
+                    restored.get_media_blob(unattr_chunk).is_err(),
+                    "{label} open#{open_round}: unattributed track chunk bytes must be erased after ledger restore"
+                );
+                assert!(
+                    restored.get_media_blob(unattr_asset).is_err(),
+                    "{label} open#{open_round}: unattributed asset bytes must be erased after ledger restore"
+                );
+                assert!(
+                    restored.get_media_blob(explicit_chunk).is_err(),
+                    "{label} open#{open_round}: explicit track chunk bytes must be erased after ledger restore"
+                );
+                assert!(
+                    !restored.media_acl().has_entry("media_track:call-7"),
+                    "{label} open#{open_round}: unattributed track ACL must be revoked after ledger restore"
+                );
+                assert!(
+                    !restored.media_acl().has_entry(&unattr_asset.to_hex()),
+                    "{label} open#{open_round}: unattributed asset ACL must be revoked after ledger restore"
+                );
+                assert!(
+                    !restored.media_acl().has_entry("media_track:explicit-alice"),
+                    "{label} open#{open_round}: explicit track ACL must be revoked after ledger restore"
+                );
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 
     #[test]
