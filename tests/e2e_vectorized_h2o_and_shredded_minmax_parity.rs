@@ -1929,6 +1929,236 @@ fn left_join_date_stored_numeric_days() {
 }
 
 #[test]
+fn left_join_date_text_column() {
+    use trajectdb::storage::custom_tables::CustomRow;
+
+    let (_dir, db) = open_no_cache_db("lj_date_text_col");
+
+    db.query(
+        "CREATE TABLE l (id Int64, s String, created_at String, s_tz String, s_eod String) ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "CREATE TABLE r (id Int64, d Date, d32 Date32, nd Nullable(Date), ld LowCardinality(Date), updated_at String) ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO l VALUES (1, '2026-01-05 00:00:00', '2026-03-08 12:00:00', '2026-01-05T02:00:00+02:00', '2026-01-05 23:59:59')",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO r VALUES (1, '2026-01-05', '2026-01-05', '2026-01-05', '2026-01-05', '2026-03-08T10:00:00Z')",
+    )
+    .unwrap();
+
+    db.query("CREATE TABLE l_null (id Int64, s String) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE r_null (id Int64, nd Nullable(Date)) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO l_null VALUES (1, '2026-01-05 00:00:00'), (2, '2026-01-05 00:00:00')")
+        .unwrap();
+    db.query("INSERT INTO r_null VALUES (1, NULL)").unwrap();
+
+    let where_cases: &[(&str, &str, i64)] = &[
+        ("r_d_ge_l_s", "r.d >= l.s", 1),
+        ("r_d_eq_l_s", "r.d = l.s", 1),
+        ("r_updated_at_gt_l_created_at", "r.updated_at > l.created_at", 0),
+        ("r_d_lt_l_s", "r.d < l.s", 0),
+        ("l_s_le_r_d", "l.s <= r.d", 1),
+        ("l_s_eq_r_d", "l.s = r.d", 1),
+        ("r_d32_ge_l_s", "r.d32 >= l.s", 1),
+        ("r_nd_ge_l_s", "r.nd >= l.s", 1),
+        ("r_ld_ge_l_s", "r.ld >= l.s", 1),
+        ("r_d_eq_l_s_tz", "r.d = l.s_tz", 1),
+        ("r_d_le_l_s_eod", "r.d <= l.s_eod", 1),
+        ("r_d_ge_l_s_eod", "r.d >= l.s_eod", 0),
+    ];
+
+    let null_cases: &[(&str, &str, i64)] = &[
+        ("null_r_nd_ge_l_s", "r.nd >= l.s", 0),
+        ("null_not_r_nd_lt_l_s", "NOT (r.nd < l.s)", 0),
+    ];
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            for t in ["l", "r", "l_null", "r_null"] {
+                db.custom_tables().flush_table(t).unwrap();
+            }
+        }
+        for &(name, pred, exp) in where_cases {
+            let fast_sql = format!(
+                "SELECT COUNT(*) AS n FROM l AS l LEFT JOIN r AS r ON l.id = r.id WHERE {pred}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r) SELECT COUNT(*) AS n FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                true,
+            );
+            assert_eq!(rows, vec![vec![JsonValue::Int(exp)]], "{phase}_{name}_expected");
+        }
+
+        let on_fast =
+            "SELECT COUNT(r.id) AS n FROM l AS l LEFT JOIN r AS r ON l.id = r.id AND r.d >= l.s";
+        let on_cte =
+            "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r) SELECT COUNT(r.id) AS n FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id AND r.d >= l.s";
+        let rows = run_left_join_parity_case(
+            &db,
+            &format!("{phase}_on_r_d_ge_l_s"),
+            on_fast,
+            on_cte,
+            true,
+        );
+        assert_eq!(
+            rows,
+            vec![vec![JsonValue::Int(1)]],
+            "{phase}_on_r_d_ge_l_s_expected"
+        );
+
+        for &(name, pred, exp) in null_cases {
+            let fast_sql = format!(
+                "SELECT COUNT(*) AS n FROM l_null AS l LEFT JOIN r_null AS r ON l.id = r.id WHERE {pred}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l_null), lr AS (SELECT * FROM r_null) SELECT COUNT(*) AS n FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                true,
+            );
+            assert_eq!(rows, vec![vec![JsonValue::Int(exp)]], "{phase}_{name}_expected");
+        }
+    }
+
+    // Flushed Date columns inserted via `insert_rows`:
+    // numeric nanosecond Date vs ISO string Date, two numeric nanosecond Dates,
+    // two numeric day-count Dates, and mixed day-count vs nanosecond Dates.
+    db.query("CREATE TABLE l_ns_str (id Int64, d Date) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE r_ns_str (id Int64, d Date) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    let mut r1 = CustomRow::new();
+    r1.insert("id".into(), JsonValue::Int(1));
+    r1.insert("d".into(), JsonValue::Int(1_767_571_200_000_000_000));
+    db.custom_tables().insert_rows("l_ns_str", vec![r1]).unwrap();
+    let mut r2 = CustomRow::new();
+    r2.insert("id".into(), JsonValue::Int(1));
+    r2.insert("d".into(), JsonValue::String("2026-01-05".into()));
+    db.custom_tables().insert_rows("r_ns_str", vec![r2]).unwrap();
+
+    db.query("CREATE TABLE l_ns_ns (id Int64, d Date) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE r_ns_ns (id Int64, d Date) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    let mut r3 = CustomRow::new();
+    r3.insert("id".into(), JsonValue::Int(1));
+    r3.insert("d".into(), JsonValue::Int(86_400_000_000_000));
+    db.custom_tables().insert_rows("l_ns_ns", vec![r3]).unwrap();
+    let mut r4 = CustomRow::new();
+    r4.insert("id".into(), JsonValue::Int(1));
+    r4.insert("d".into(), JsonValue::Int(31_536_000_000_000_000));
+    db.custom_tables().insert_rows("r_ns_ns", vec![r4]).unwrap();
+
+    db.query("CREATE TABLE l_days (id Int64, d Date) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE r_days (id Int64, d Date) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    let mut r5 = CustomRow::new();
+    r5.insert("id".into(), JsonValue::Int(1));
+    r5.insert("d".into(), JsonValue::Int(20_457));
+    db.custom_tables().insert_rows("l_days", vec![r5]).unwrap();
+    let mut r6 = CustomRow::new();
+    r6.insert("id".into(), JsonValue::Int(1));
+    r6.insert("d".into(), JsonValue::Int(20_458));
+    db.custom_tables().insert_rows("r_days", vec![r6]).unwrap();
+
+    for t in [
+        "l_ns_str",
+        "r_ns_str",
+        "l_ns_ns",
+        "r_ns_ns",
+        "l_days",
+        "r_days",
+    ] {
+        db.custom_tables().flush_table(t).unwrap();
+    }
+
+    for (name, pred) in [
+        ("flushed_date_ns_eq_iso_str", "l.d = r.d"),
+        ("flushed_date_iso_str_eq_ns", "r.d = l.d"),
+    ] {
+        let fast_sql = format!(
+            "SELECT COUNT(*) AS n FROM l_ns_str AS l LEFT JOIN r_ns_str AS r ON l.id = r.id WHERE {pred}"
+        );
+        let cte_sql = format!(
+            "WITH lx AS (SELECT * FROM l_ns_str), lr AS (SELECT * FROM r_ns_str) SELECT COUNT(*) AS n FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+        );
+        let rows = run_left_join_parity_case(&db, name, &fast_sql, &cte_sql, true);
+        assert_eq!(rows, vec![vec![JsonValue::Int(1)]], "{name}_expected");
+    }
+
+    // Direct fast-path check for two numeric nanosecond Date columns (both >= 10_000_000).
+    let before = vectorized_perf_path_hits();
+    let res = db
+        .query(
+            "SELECT COUNT(*) AS n FROM l_ns_ns AS l LEFT JOIN r_ns_ns AS r ON l.id = r.id WHERE l.d < r.d",
+        )
+        .unwrap();
+    let after = vectorized_perf_path_hits();
+    assert_eq!(
+        after.ct_left_join_agg_hits,
+        before.ct_left_join_agg_hits + 1,
+        "flushed_date_ns_lt_ns: expected LEFT JOIN aggregate fast path hit"
+    );
+    assert_eq!(
+        res.rows,
+        vec![vec![JsonValue::Int(1)]],
+        "flushed_date_ns_lt_ns_expected"
+    );
+
+    let days_fast =
+        "SELECT COUNT(*) AS n FROM l_days AS l LEFT JOIN r_days AS r ON l.id = r.id WHERE l.d < r.d";
+    let days_cte =
+        "WITH lx AS (SELECT * FROM l_days), lr AS (SELECT * FROM r_days) SELECT COUNT(*) AS n FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE l.d < r.d";
+    let rows = run_left_join_parity_case(
+        &db,
+        "flushed_date_days_lt_days",
+        days_fast,
+        days_cte,
+        true,
+    );
+    assert_eq!(
+        rows,
+        vec![vec![JsonValue::Int(1)]],
+        "flushed_date_days_lt_days_expected"
+    );
+
+    let mixed_fast =
+        "SELECT COUNT(*) AS n FROM l_ns_str AS l LEFT JOIN r_days AS r ON l.id = r.id WHERE l.d = r.d";
+    let mixed_cte =
+        "WITH lx AS (SELECT * FROM l_ns_str), lr AS (SELECT * FROM r_days) SELECT COUNT(*) AS n FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE l.d = r.d";
+    let rows = run_left_join_parity_case(
+        &db,
+        "flushed_date_ns_eq_days",
+        mixed_fast,
+        mixed_cte,
+        true,
+    );
+    assert_eq!(
+        rows,
+        vec![vec![JsonValue::Int(1)]],
+        "flushed_date_ns_eq_days_expected"
+    );
+}
+
+#[test]
 fn left_join_int64_above_2p53_float_literal() {
     let (_dir, db) = open_no_cache_db("lj_int64_float_lit");
     db.query(
