@@ -2917,7 +2917,7 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         st_after_retry.last_applied
     );
 
-    // 8g. Structured-route HTTP 403 echo bypass guard: on the second follower, enable
+    // 8g. Structured-route HTTP 403 echo circumvention guard: on the second follower, enable
     //     default-deny for unregistered tenants while the leader leaves it off. A write to
     //     `POST /api/v1/memories` carrying `tenant_id: "cross-tenant x"` succeeds on the leader
     //     (201) and returns HTTP 403 (`unregistered tenant 'cross-tenant x' denied`) tagged

@@ -102,6 +102,7 @@ pub const fn mask_for_bw(bit_width: u8) -> u64 {
 
 // ── 1. Scalar 128-Element 2-Lane Interleaved Bit-Packing & Unpacking ─────────────────────────────
 
+#[cfg(not(target_arch = "aarch64"))]
 #[inline]
 fn pack_block_128_u64_scalar_bw<const BW: u32>(input: &[u64; BP128_BLOCK], out: &mut [u8]) {
     let mask = (1u64 << BW) - 1;
@@ -792,8 +793,16 @@ pub fn pack_block_128_u64(input: &[u64; BP128_BLOCK], bit_width: u8, out: &mut [
     if bit_width == 0 {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64; `out.len() >= 16 * bit_width`.
+        unsafe {
+            neon_bp128::pack_block_128_u64_neon(input, bit_width, out);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 checked at runtime; `out.len() >= 16 * bit_width`.
             unsafe {
@@ -801,17 +810,6 @@ pub fn pack_block_128_u64(input: &[u64; BP128_BLOCK], bit_width: u8, out: &mut [
             }
             return;
         }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64; `out.len() >= 16 * bit_width`.
-        unsafe {
-            neon_bp128::pack_block_128_u64_neon(input, bit_width, out);
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
-    {
         macro_rules! dispatch_scalar_pack {
             ($($bw:literal),* $(,)?) => {
                 match bit_width {
@@ -840,8 +838,16 @@ pub fn unpack_block_128_u64(packed: &[u8], bit_width: u8, out: &mut [u64; BP128_
         out.fill(0);
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64; `packed.len() >= 16 * bit_width`.
+        unsafe {
+            neon_bp128::unpack_block_128_u64_neon(packed, bit_width, out);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 checked at runtime; `packed.len() >= 16 * bit_width`.
             unsafe {
@@ -849,17 +855,8 @@ pub fn unpack_block_128_u64(packed: &[u8], bit_width: u8, out: &mut [u64; BP128_
             }
             return;
         }
+        unpack_block_128_u64_scalar(packed, bit_width, out);
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64; `packed.len() >= 16 * bit_width`.
-        unsafe {
-            neon_bp128::unpack_block_128_u64_neon(packed, bit_width, out);
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
-    unpack_block_128_u64_scalar(packed, bit_width, out);
 }
 
 #[inline]
@@ -867,8 +864,16 @@ fn add_base_128_hw(buf: &mut [u64; BP128_BLOCK], base: u64) {
     if base == 0 {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            neon_bp128::add_base_128_neon(buf, base);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 checked at runtime.
             unsafe {
@@ -876,25 +881,24 @@ fn add_base_128_hw(buf: &mut [u64; BP128_BLOCK], base: u64) {
             }
             return;
         }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        unsafe {
-            neon_bp128::add_base_128_neon(buf, base);
+        for x in buf.iter_mut() {
+            *x = x.wrapping_add(base);
         }
-        return;
-    }
-    #[allow(unreachable_code)]
-    for x in buf.iter_mut() {
-        *x = x.wrapping_add(base);
     }
 }
 
 #[inline]
 fn delta_for_reconstruct_128_hw(buf: &mut [u64; BP128_BLOCK], first_val: u64, delta_base: u64) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            neon_bp128::delta_for_reconstruct_128_neon(buf, first_val, delta_base);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 checked at runtime.
             unsafe {
@@ -902,17 +906,6 @@ fn delta_for_reconstruct_128_hw(buf: &mut [u64; BP128_BLOCK], first_val: u64, de
             }
             return;
         }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        unsafe {
-            neon_bp128::delta_for_reconstruct_128_neon(buf, first_val, delta_base);
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
-    {
         let mut acc = first_val;
         buf[0] = acc;
         for slot in buf.iter_mut().skip(1) {

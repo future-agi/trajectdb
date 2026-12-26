@@ -1104,7 +1104,7 @@ fn experiments_pareto_and_diff_handle_ungraded_metric() {
     );
     assert_eq!(pareto_resp.status, 200);
     let pareto_json = json::parse(&String::from_utf8_lossy(&pareto_resp.body)).unwrap();
-    let frontier: Vec<&str> = pareto_json
+    let production: Vec<&str> = pareto_json
         .get("pareto_frontier")
         .and_then(JsonValue::as_array)
         .unwrap()
@@ -1112,13 +1112,13 @@ fn experiments_pareto_and_diff_handle_ungraded_metric() {
         .filter_map(JsonValue::as_str)
         .collect();
     assert!(
-        !frontier.contains(&"exp_ungraded"),
-        "ungraded experiment must NOT join Pareto frontier: {frontier:?}"
+        !production.contains(&"exp_ungraded"),
+        "ungraded experiment must NOT join Pareto production: {production:?}"
     );
-    assert!(frontier.contains(&"exp_graded"), "graded run must be on frontier: {frontier:?}");
+    assert!(production.contains(&"exp_graded"), "graded run must be on production: {production:?}");
     assert!(
-        frontier.contains(&"exp_zero_score"),
-        "genuinely 0.0-scored cheaper run must remain eligible for frontier: {frontier:?}"
+        production.contains(&"exp_zero_score"),
+        "genuinely 0.0-scored cheaper run must remain eligible for production: {production:?}"
     );
 
     let exps = pareto_json
@@ -1454,7 +1454,7 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
     }
 
     // 3. Level-1 Multi-Raft apply matches dev for spec 0x0F DataEnd and linked-block LZ4:
-    //    both fail at level 1 (500) and succeed at level 2 (201).
+    //    both fail at level 1 (400) and succeed at level 2 (201).
     let mut w_spec = McapWriter::new(
         McapHeader::default(),
         McapWriteOptions {
@@ -1492,7 +1492,7 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
         );
         assert_eq!(
             resp_0f.status,
-            500,
+            400,
             "level-1 apply must reject spec 0x0F DataEnd like v1.12.0"
         );
         let resp_legacy = handle_request(
@@ -1587,7 +1587,7 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
             );
             assert_eq!(
                 r.status,
-                500,
+                400,
                 "unstamped level-1 MCAP apply must reject {label} like v1.12.0, got {}: {}",
                 r.status,
                 String::from_utf8_lossy(&r.body)
@@ -1672,7 +1672,7 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
                 body: linked_mcap_lvl1,
             },
         );
-        assert_eq!(resp.status, 500);
+        assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
         assert!(
             body.contains("B.Indep=0"),
@@ -2267,7 +2267,7 @@ fn official_writer_mcap_fixture_lz4_linked_and_spec_opcodes() {
     assert_eq!(first_msg.get("step_index").and_then(JsonValue::as_u64), Some(0));
     assert_eq!(last_msg.get("step_index").and_then(JsonValue::as_u64), Some(159));
 
-    // 3. HTTP direct write, level-1 unstamped (500), level-2 (201), and real Multi-Raft shard (201).
+    // 3. HTTP direct write, level-1 unstamped (400), level-2 (201), and real Multi-Raft shard (201).
     let dir = TempDir::new("official_mcap_fixture");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
     let mut headers = HashMap::new();
@@ -2303,7 +2303,7 @@ fn official_writer_mcap_fixture_lz4_linked_and_spec_opcodes() {
             },
         );
         assert_eq!(
-            resp.status, 500,
+            resp.status, 400,
             "unstamped level-1 apply must reject official linked-LZ4/0x0F fixture like v1.12.0"
         );
     }
@@ -2719,7 +2719,7 @@ fn multiraft_level2_geo_trace_tenant_stamping_is_replica_deterministic() {
     dbs[leader_idx].flush().unwrap();
     dbs[leader_idx].purge_trace(&deleted_tid).unwrap();
     // Contested trace on leader: one eu-corp span + one us-corp span (written with US policy
-    // bypassed only via direct span seed? Wait: use eu-corp + eu-corp-2 both pinned to eu-west-1
+    // circumvention only via direct span seed? Wait: use eu-corp + eu-corp-2 both pinned to eu-west-1
     // so both spans ingest cleanly in eu-west-1 while still contesting the trace across 2 tenants!).
     let eu_reg = RegionId::new("eu-west-1").unwrap();
     for db in &dbs {
@@ -5295,4 +5295,189 @@ fn multiraft_level2_edge_sync_manifest_with_memories_is_accepted_while_push_enfo
         log_len_before,
         "refused push mode edge/sync must not append to Raft log"
     );
+}
+
+#[test]
+fn sensor_frame_omitted_pose_and_control_hz_are_absent_not_fabricated() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::robotics::SensorFrame;
+
+    let dir = TempDir::new("sensor_frame_optional_pose_hz");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    // Guide sample omitting both ee_pose and control_hz, plus a second frame with explicit nulls.
+    let r1 = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"aa112233445566778899aabbccddeeff","frame_id":"sample-frame","embodiment_id":"arm-west","episode_id":"demo_absent","step_index":0,"joint_positions":[0.4,-0.2],"vla_latency_ms":7.5}"#.to_vec(),
+        },
+    );
+    assert_eq!(r1.status, 201, "absent pose/hz frame failed: {}", String::from_utf8_lossy(&r1.body));
+    let r2 = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"aa112233445566778899aabbccddeeff","frame_id":"null-frame","embodiment_id":"arm-west","episode_id":"demo_absent","step_index":1,"control_hz":null,"ee_pose":null,"joint_positions":[0.5,-0.1]}"#.to_vec(),
+        },
+    );
+    assert_eq!(r2.status, 201, "explicit null pose/hz frame failed: {}", String::from_utf8_lossy(&r2.body));
+
+    // Positive control: explicit control_hz=15.0 and 7-element ee_pose are preserved accurately.
+    let r_ctrl = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"aa112233445566778899aabbccddeeff","frame_id":"explicit-frame","embodiment_id":"arm-west","episode_id":"demo_explicit","step_index":0,"control_hz":15.0,"ee_pose":[0.1,0.2,0.3,0.0,0.0,0.0,1.0],"joint_positions":[0.4,-0.2]}"#.to_vec(),
+        },
+    );
+    assert_eq!(r_ctrl.status, 201);
+
+    // Numeric string control_hz ("15.0") must still be accepted with 201 (matching v1.13.2
+    // as_f64() text-number coercion), while non-finite strings ("NaN", "inf") must return 400.
+    let r_str_hz = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"aa112233445566778899aabbccddeeff","frame_id":"str-hz-frame","embodiment_id":"arm-west","episode_id":"demo_str_hz","step_index":0,"control_hz":"15.0","joint_positions":[0.4]}"#.to_vec(),
+        },
+    );
+    assert_eq!(
+        r_str_hz.status,
+        201,
+        "stringified numeric control_hz \"15.0\" must be accepted with 201, got {}: {}",
+        r_str_hz.status,
+        String::from_utf8_lossy(&r_str_hz.body)
+    );
+    for bad_hz in [r#""NaN""#, r#""inf""#, r#""not-a-number""#] {
+        let bad_body = format!(
+            r#"{{"episode_id":"demo_bad_hz","frame_id":"bad-hz","control_hz":{bad_hz},"joint_positions":[0.4]}}"#
+        );
+        let r_bad = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/frames".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: bad_body.into_bytes(),
+            },
+        );
+        assert_eq!(
+            r_bad.status,
+            400,
+            "control_hz={bad_hz} must be rejected with 400, got {}",
+            r_bad.status
+        );
+    }
+
+    // Short ee_pose (< 7 elements) must be refused with 400 rather than padded with zeros.
+    let r_short = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"episode_id":"demo_short","frame_id":"short-pose","ee_pose":[0.1,0.2,0.3]}"#.to_vec(),
+        },
+    );
+    assert_eq!(
+        r_short.status,
+        400,
+        "ee_pose with fewer than 7 elements must be rejected with 400, got {}",
+        r_short.status
+    );
+
+    // Verify both live and across WAL reopen!
+    drop(db);
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen db");
+
+    // SQL control_hz must return NULL for demo_absent and 15.0 for demo_explicit.
+    let sql_abs = db
+        .query("SELECT control_hz FROM sensor_frames WHERE episode_id = 'demo_absent' ORDER BY step_index")
+        .unwrap();
+    assert_eq!(
+        sql_abs.rows,
+        vec![vec![JsonValue::Null], vec![JsonValue::Null]],
+        "omitted/null control_hz must return NULL in SQL, not fabricated 50 Hz"
+    );
+    let sql_exp = db
+        .query("SELECT control_hz FROM sensor_frames WHERE episode_id = 'demo_explicit'")
+        .unwrap();
+    assert_eq!(sql_exp.rows, vec![vec![JsonValue::Float(15.0)]]);
+    let sql_str_hz = db
+        .query("SELECT control_hz FROM sensor_frames WHERE episode_id = 'demo_str_hz'")
+        .unwrap();
+    assert_eq!(
+        sql_str_hz.rows,
+        vec![vec![JsonValue::Float(15.0)]],
+        "stringified control_hz \"15.0\" must read back as 15.0 in SQL"
+    );
+    let desc = db.query("DESCRIBE sensor_frames").unwrap();
+    let hz_col = desc
+        .rows
+        .iter()
+        .find(|r| r.first().and_then(JsonValue::as_str) == Some("control_hz"))
+        .expect("DESCRIBE sensor_frames must include control_hz");
+    assert_eq!(
+        hz_col.get(1).and_then(JsonValue::as_str),
+        Some("Nullable(Float64)"),
+        "DESCRIBE sensor_frames control_hz must report Nullable(Float64)"
+    );
+
+    // LeRobot export for demo_absent must omit fps and omit observation.ee_pose on both steps.
+    let ep_abs = db.export_lerobot_episode("demo_absent").unwrap();
+    assert!(
+        ep_abs.get("fps").is_none(),
+        "LeRobot export must omit fps when control_hz is absent, got {:?}",
+        ep_abs.get("fps")
+    );
+    let steps = ep_abs.get("steps").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(steps.len(), 2);
+    for (i, st) in steps.iter().enumerate() {
+        assert!(
+            st.get("observation.ee_pose").is_none(),
+            "step {i} must omit observation.ee_pose when ee_pose was absent/null, got {:?}",
+            st.get("observation.ee_pose")
+        );
+    }
+
+    // Positive control export keeps fps=15.0 and observation.ee_pose.
+    let ep_exp = db.export_lerobot_episode("demo_explicit").unwrap();
+    assert_eq!(ep_exp.get("fps"), Some(&JsonValue::Float(15.0)));
+    assert!(
+        ep_exp.get("steps").and_then(JsonValue::as_array).unwrap()[0]
+            .get("observation.ee_pose")
+            .is_some()
+    );
+
+    // Rolling-upgrade parity: pre-upgrade level-2 record (only nan_positional=true) still decodes
+    // with 50.0 Hz and [0.0; 7], and apply level 2 preserves legacy defaults during replicated apply.
+    let legacy_l2_bytes = br#"{"nan_positional":true,"frame_id":"l2","episode_id":"ep_l2","joint_positions":[0.4,-0.2]}"#;
+    let decoded_l2 = SensorFrame::decode_bin(legacy_l2_bytes).unwrap();
+    assert_eq!(decoded_l2.control_hz, 50.0);
+    assert_eq!(decoded_l2.ee_pose, [0.0; 7]);
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let parsed_l2 = SensorFrame::from_json(
+            &json::parse(r#"{"frame_id":"l2_apply","episode_id":"ep_l2","ee_pose":[0.1,0.2,0.3]}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed_l2.control_hz, 50.0);
+        assert_eq!(parsed_l2.ee_pose, [0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 0.0]);
+    }
 }
