@@ -36206,6 +36206,415 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn replicated_delete_reading_hll_rollup_matches_after_follower_reopen_without_flush()
+        -> Result<()>
+    {
+        use crate::cluster::apply_level::APPLY_LEVEL_MAX;
+
+        let dir = temp_dir("rollup_hll_reopen_delete_parity");
+        let open_copy = |root: &std::path::Path| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(root.join("db")))?);
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                7,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                root.join("raft"),
+                Arc::clone(&db),
+            ))?;
+            Ok((db, group))
+        };
+
+        let dir_a = dir.join("copy_a");
+        let dir_b = dir.join("copy_b");
+        let (db_a, group_a) = open_copy(&dir_a)?;
+        let (db_b, group_b) = open_copy(&dir_b)?;
+
+        let start_ns = 1_760_000_000_000_000_000u64;
+        let tid = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+        let sid = SpanId::from_hex("00f067aa0ba902b7").unwrap();
+        let part1 = Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "chat".into(),
+            start_ns,
+            ..Span::default()
+        };
+        let part2 = Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "chat".into(),
+            start_ns,
+            end_ns: start_ns + 2_000_000_000,
+            user_id: "u1".into(),
+            ..Span::default()
+        };
+
+        let setup_entries = [
+            RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "CREATE TABLE t (n Int64) ENGINE = MergeTree ORDER BY n".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(APPLY_LEVEL_MAX),
+            },
+            RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::insert_custom_rows(
+                    1,
+                    "t".into(),
+                    r#"[{"n":5}]"#.into(),
+                    None,
+                )
+                .to_log_bytes(APPLY_LEVEL_MAX),
+            },
+            RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(APPLY_LEVEL_MAX),
+            },
+            RaftLogEntry {
+                index: 4,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[part1]).to_log_bytes(APPLY_LEVEL_MAX),
+            },
+            RaftLogEntry {
+                index: 5,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[part2]).to_log_bytes(APPLY_LEVEL_MAX),
+            },
+            RaftLogEntry {
+                index: 6,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(APPLY_LEVEL_MAX),
+            },
+        ];
+
+        for entry in &setup_entries {
+            assert!(group_a.apply_single_entry(entry, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(entry, false)?.apply_error.is_none());
+            if entry.index == 3 || entry.index == 6 {
+                db_a.wait_for_pending_rollup_backfills();
+                db_b.wait_for_pending_rollup_backfills();
+            }
+        }
+
+        for db in [&db_a, &db_b] {
+            let rv = db.query("SELECT count, uniq_user_id FROM rollup('v')")?;
+            assert_eq!(rv.rows.len(), 1);
+            assert_eq!(rv.rows[0][0].as_i64(), Some(1));
+            assert_eq!(rv.rows[0][1].as_i64(), Some(1));
+            let tbl = db.query("SELECT n FROM t ORDER BY n")?;
+            assert_eq!(tbl.rows.len(), 1);
+            assert_eq!(tbl.rows[0][0].as_i64(), Some(5));
+        }
+
+        // Reopen copy_b without a flush.
+        drop(group_b);
+        drop(db_b);
+        let (db_b, group_b) = open_copy(&dir_b)?;
+
+        let del_entry = RaftLogEntry {
+            index: 7,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: "DELETE FROM t WHERE n > (SELECT uniq_user_id FROM rollup('v'))".into(),
+                caller_role: None,
+            }
+            .to_log_bytes(APPLY_LEVEL_MAX),
+        };
+        assert!(group_a.apply_single_entry(&del_entry, true)?.apply_error.is_none());
+        assert!(group_b.apply_single_entry(&del_entry, false)?.apply_error.is_none());
+
+        let rows_a = db_a.query("SELECT n FROM t ORDER BY n")?.rows;
+        let rows_b = db_b.query("SELECT n FROM t ORDER BY n")?.rows;
+        assert_eq!(rows_a, rows_b, "reopened replica must keep identical rows after DELETE");
+        assert!(rows_a.is_empty(), "expected row 5 to be deleted on both replicas");
+
+        for db in [&db_a, &db_b] {
+            let rv = db.query("SELECT count, uniq_user_id FROM rollup('v')")?;
+            assert_eq!(rv.rows.len(), 1);
+            assert_eq!(rv.rows[0][0].as_i64(), Some(1));
+            assert_eq!(rv.rows[0][1].as_i64(), Some(1));
+        }
+
+        drop(group_a);
+        drop(group_b);
+        drop(db_a);
+        drop(db_b);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_delete_reading_refused_hll_rollup_after_value_change_matches_across_reopen()
+        -> Result<()>
+    {
+        use crate::cluster::apply_level::APPLY_LEVEL_MAX;
+
+        for use_flush in [true, false] {
+            let dir = temp_dir(&format!("rollup_hll_refused_delete_parity_{use_flush}"));
+            let open_copy =
+                |root: &std::path::Path| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+                    let db = Arc::new(TrajectDb::open(DbConfig::new(root.join("db")))?);
+                    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                        7,
+                        1,
+                        "127.0.0.1:0",
+                        HashMap::new(),
+                        root.join("raft"),
+                        Arc::clone(&db),
+                    ))?;
+                    Ok((db, group))
+                };
+
+            let dir_a = dir.join("copy_a");
+            let dir_b = dir.join("copy_b");
+            let (mut db_a, mut group_a) = open_copy(&dir_a)?;
+            let (mut db_b, mut group_b) = open_copy(&dir_b)?;
+
+            let start_ns = 1_760_000_000_000_000_000u64;
+            let tid = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+            let sid = SpanId::from_hex("00f067aa0ba902b7").unwrap();
+            let make_sp = |end_offset: u64, user: &str| Span {
+                trace_id: tid,
+                span_id: sid,
+                name: "chat".into(),
+                start_ns,
+                end_ns: start_ns + end_offset,
+                user_id: user.into(),
+                ..Span::default()
+            };
+
+            let phase1 = [
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: "CREATE TABLE t (n Int64) ENGINE = MergeTree ORDER BY n".into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::insert_custom_rows(
+                        1,
+                        "t".into(),
+                        r#"[{"n":5}]"#.into(),
+                        None,
+                    )
+                    .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+                RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: "CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)".into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+                RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[make_sp(1_000_000, "u1")])
+                        .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+            ];
+            for entry in &phase1 {
+                assert!(group_a.apply_single_entry(entry, true)?.apply_error.is_none());
+                assert!(group_b.apply_single_entry(entry, false)?.apply_error.is_none());
+                if entry.index == 3 {
+                    db_a.wait_for_pending_rollup_backfills();
+                    db_b.wait_for_pending_rollup_backfills();
+                }
+            }
+
+            if use_flush {
+                db_a.flush()?;
+                db_b.flush()?;
+            } else {
+                drop(group_a);
+                drop(db_a);
+                drop(group_b);
+                drop(db_b);
+                (db_a, group_a) = open_copy(&dir_a)?;
+                (db_b, group_b) = open_copy(&dir_b)?;
+            }
+
+            let phase2 = [
+                RaftLogEntry {
+                    index: 5,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[make_sp(2_000_000, "u2")])
+                        .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+                RaftLogEntry {
+                    index: 6,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[make_sp(1_000_000, "u1")])
+                        .to_log_bytes(APPLY_LEVEL_MAX),
+                },
+            ];
+            for entry in &phase2 {
+                assert!(group_a.apply_single_entry(entry, true)?.apply_error.is_none());
+                assert!(group_b.apply_single_entry(entry, false)?.apply_error.is_none());
+            }
+
+            // Reopen follower without flush.
+            drop(group_b);
+            drop(db_b);
+            (db_b, group_b) = open_copy(&dir_b)?;
+
+            let del_entry = RaftLogEntry {
+                index: 7,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "DELETE FROM t WHERE n > (SELECT uniq_user_id FROM rollup('v'))".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(APPLY_LEVEL_MAX),
+            };
+            let out_a = group_a.apply_single_entry(&del_entry, true)?;
+            let out_b = group_b.apply_single_entry(&del_entry, false)?;
+            assert!(out_a.apply_error.is_some(), "leader must refuse stale rollup read");
+            assert!(out_b.apply_error.is_some(), "reopened follower must also refuse");
+
+            let rows_a = db_a.query("SELECT n FROM t ORDER BY n")?.rows;
+            let rows_b = db_b.query("SELECT n FROM t ORDER BY n")?.rows;
+            assert_eq!(rows_a, rows_b, "both replicas must keep identical rows");
+            assert_eq!(rows_a.len(), 1);
+            assert_eq!(rows_a[0][0].as_i64(), Some(5));
+
+            drop(group_a);
+            drop(group_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn level1_shard_two_part_span_hll_keeps_first_part_across_reopen() -> Result<()> {
+        use crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED;
+
+        let dir = temp_dir("rollup_hll_level1_shard");
+        let db_path = dir.join("db");
+        let raft_path = dir.join("raft");
+        let start_ns = 1_760_000_000_000_000_000u64;
+        let tid = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+        let sid = SpanId::from_hex("00f067aa0ba902b7").unwrap();
+        let part1 = Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "chat".into(),
+            start_ns,
+            ..Span::default()
+        };
+        let part2 = Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "chat".into(),
+            start_ns,
+            end_ns: start_ns + 2_000_000_000,
+            user_id: "u1".into(),
+            ..Span::default()
+        };
+
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_path))?);
+            let mut rcfg = ShardRaftConfig::new(
+                7,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_path.clone(),
+                Arc::clone(&db),
+            );
+            rcfg.preserve_downgrade = true;
+            let group = ShardRaftGroup::open(rcfg)?;
+
+            let entries = [
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: "CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)".into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[part1])
+                        .to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+                },
+                RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[part2])
+                        .to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+                },
+                RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: "CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT".into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+                },
+            ];
+            for entry in &entries {
+                assert!(group.apply_single_entry(entry, true)?.apply_error.is_none());
+                if entry.index == 1 || entry.index == 4 {
+                    db.wait_for_pending_rollup_backfills();
+                }
+            }
+            let rv = db.query("SELECT count, uniq_user_id FROM rollup('v')")?;
+            assert_eq!(rv.rows.len(), 1);
+            assert_eq!(rv.rows[0][0].as_i64(), Some(1));
+            assert_eq!(rv.rows[0][1].as_i64(), Some(0));
+            drop(group);
+            drop(db);
+        }
+
+        let reopened = TrajectDb::open(DbConfig::new(&db_path))?;
+        let rv = reopened.query("SELECT count, uniq_user_id FROM rollup('v')")?;
+        assert_eq!(rv.rows.len(), 1);
+        assert_eq!(rv.rows[0][0].as_i64(), Some(1));
+        assert_eq!(rv.rows[0][1].as_i64(), Some(0));
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// Replicated `SEARCH_TEXT` on offloaded chat messages matches field values only at
     /// `LEVEL_SEARCH_TEXT_VALUE_SCAN` (parity with direct SQL, never matching JSON key names
     /// like `role` or `content`), while level-1 entries preserve the earlier stored-JSON scan

@@ -206,3 +206,155 @@ fn object_store_primary_auto_flush_keeps_the_wal_after_a_failed_rollup_save() {
     assert_eq!(count, total, "replay must restore every span the auto-flush uploaded");
     assert!((sum - 2.0 * total as f64).abs() < 1e-6, "rollup sum {sum}");
 }
+
+fn query_single_count(db: &TrajectDb, view: &str) -> u64 {
+    let res = db.query_rollup_view(view, "", None, None).unwrap();
+    let count_col = res.columns.iter().position(|c| c == "count").unwrap();
+    res.rows.iter().filter_map(|r| r[count_col].as_u64()).sum()
+}
+
+#[test]
+fn rollup_cut_wal_tail_reopen_counts_new_spans_with_and_without_save_failure() {
+    for (cut_empty, fail_open_save) in [
+        (true, false),
+        (true, true),
+        (false, false),
+        (false, true),
+    ] {
+        let dir = Directory::new(&format!("cut_wal_{cut_empty}_{fail_open_save}"));
+        let timv = {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+            db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT")
+                .unwrap();
+            for i in 0..10u64 {
+                db.ingest_spans(vec![span(i)]).unwrap();
+            }
+            db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+                .unwrap();
+            assert_eq!(query_single_count(&db, "v"), 10);
+            db.rollup_snapshot_path()
+            // Drop without flush.
+        };
+
+        // Simulate power loss cutting the WAL tail.
+        let wal_dir = dir.0.join("wal");
+        let mut wal_files: Vec<PathBuf> = std::fs::read_dir(&wal_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "wal" || ext == "log"))
+            .collect();
+        wal_files.sort();
+        assert!(!wal_files.is_empty(), "expected WAL segment files in {wal_dir:?}");
+        for wf in &wal_files {
+            let len = std::fs::metadata(wf).unwrap().len();
+            let new_len = if cut_empty { 0 } else { len / 2 };
+            let f = std::fs::OpenOptions::new().write(true).open(wf).unwrap();
+            f.set_len(new_len).unwrap();
+        }
+
+        // Reopen (optionally failing the open-time rollup save), then ingest 5 new spans and crash.
+        {
+            if fail_open_save {
+                save_faults::set(&timv, false);
+            }
+            let reopened = TrajectDb::open(DbConfig::new(&dir.0));
+            if fail_open_save {
+                save_faults::clear(&timv);
+            }
+            let db = reopened.unwrap();
+            for i in 100..105u64 {
+                db.ingest_spans(vec![span(i)]).unwrap();
+            }
+            assert_eq!(
+                query_single_count(&db, "v"),
+                15,
+                "cut_empty={cut_empty} fail_open_save={fail_open_save}: before second crash"
+            );
+            // Drop without flush (crash).
+        }
+
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        assert_eq!(
+            query_single_count(&db, "v"),
+            15,
+            "cut_empty={cut_empty} fail_open_save={fail_open_save}: all 15 spans must be counted"
+        );
+        assert_eq!(
+            query_single_count(&db, "other"),
+            15,
+            "cut_empty={cut_empty} fail_open_save={fail_open_save}: other view must hold all 15"
+        );
+    }
+}
+
+#[test]
+fn rollup_shipped_wal_rows_and_own_span_survive_crash_all_counted() {
+    let leader_dir = Directory::new("shipped_leader");
+    let entries = {
+        let leader = TrajectDb::open(DbConfig::new(&leader_dir.0)).unwrap();
+        for i in 0..3u64 {
+            leader.ingest_spans(vec![span(i)]).unwrap();
+        }
+        leader.wal_entries_since(0, 100).unwrap()
+    };
+
+    let follower_dir = Directory::new("shipped_follower");
+    {
+        let follower = TrajectDb::open(DbConfig::new(&follower_dir.0)).unwrap();
+        follower
+            .query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT")
+            .unwrap();
+        follower.apply_replicated_wal_entries(entries).unwrap();
+        follower.ingest_spans(vec![span(10)]).unwrap();
+        follower
+            .query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+            .unwrap();
+        // Drop without flush (crash).
+    }
+
+    let follower = TrajectDb::open(DbConfig::new(&follower_dir.0)).unwrap();
+    assert_eq!(query_single_count(&follower, "v"), 4);
+    assert_eq!(query_single_count(&follower, "other"), 4);
+    assert_eq!(
+        follower.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(4)
+    );
+}
+
+#[test]
+fn rollup_failed_delete_mark_sync_then_create_view_replays_tombstone_on_restart() {
+    let dir = Directory::new("failed_tomb_sync");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let mut s1 = span(1);
+        s1.attributes.insert("_version".into(), JsonValue::Int(1));
+        db.ingest_spans_dedup(vec![s1]).unwrap();
+        // Flush `s1` to a segment so the tombstone ingest reaches the tombstone WAL append/sync
+        // directly (rather than failing inside a pre-tombstone memtable flush).
+        db.flush().unwrap();
+
+        let mut tomb = span(1);
+        tomb.attributes.insert("_version".into(), JsonValue::Int(2));
+        tomb.attributes
+            .insert("is_deleted".into(), JsonValue::Int(1));
+
+        db.inner.write().unwrap().wal.fail_next_sync_for_test();
+        let err = db
+            .ingest_spans_dedup(vec![tomb])
+            .expect_err("WAL sync failure must fail the tombstone ingest");
+        assert!(!err.to_string().is_empty());
+
+        db.query("CREATE ROLLUP VIEW w BUCKET 60s METRICS COUNT")
+            .unwrap();
+        assert_eq!(query_single_count(&db, "w"), 1);
+        // Drop without flush (restart).
+    }
+
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    assert_eq!(query_single_count(&db, "w"), 0);
+    assert_eq!(
+        db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0)
+    );
+}
