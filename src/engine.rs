@@ -22556,11 +22556,15 @@ impl TrajectDb {
         let legacy_branch_pinned_retention = crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
         );
+        let expiry_by_file = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_EXPIRY_BY_FILE,
+        );
         // Phase 0 (Audit #8b): Reclaim `.tdv` soft-deleted rows BEFORE Cold S3 offload or
         // `.ttape` archival so GDPR/TTL-deleted rows can NEVER resurrect in Cold/ArchiveTape!
         // Zero-live segments are dropped directly; partially-deleted Cold/Tape segments are
         // materialized into fresh live-only `.tseg` files (preserving tier metadata).
         let mut phase0_deferred_remotes = Vec::new();
+        let mut phase0_strict_cold_deletes: Vec<(String, Arc<dyn ObjectStore>)> = Vec::new();
         let phase0_res: Result<()> = (|| {
             let mut db = self
                 .inner
@@ -22592,21 +22596,54 @@ impl TrajectDb {
                 &mut phase0_deferred_remotes,
             )?;
             if !legacy_branch_pinned_retention {
-                let zero_live_cold: Vec<u64> = db
-                    .columnar
-                    .segments
-                    .iter()
-                    .filter(|s| {
-                        s.is_cold_remote()
-                            && s.live_row_count() == 0
-                            && !self.branches.is_segment_pinned(s.zonemap.segment_id)
-                    })
-                    .map(|s| s.zonemap.segment_id)
-                    .collect();
-                for sid in zero_live_cold {
-                    let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
-                    db.tier_manager.records.remove(&sid);
-                    reclaimed += 1;
+                if expiry_by_file {
+                    let zero_live_cold: Vec<(u64, PathBuf)> = db
+                        .columnar
+                        .segments
+                        .iter()
+                        .filter(|s| {
+                            s.is_cold_remote()
+                                && s.live_row_count() == 0
+                                && !self.branches.is_segment_pinned(s.zonemap.segment_id)
+                        })
+                        .map(|s| (s.zonemap.segment_id, s.path.clone()))
+                        .collect();
+                    for (sid, seg_path) in zero_live_cold {
+                        let (removed, remote_opt) = db
+                            .columnar
+                            .remove_segment_by_id_and_path_returning_remote(sid, &seg_path)?;
+                        if removed {
+                            if !db
+                                .columnar
+                                .segments
+                                .iter()
+                                .any(|s| s.zonemap.segment_id == sid)
+                            {
+                                db.tier_manager.records.remove(&sid);
+                            }
+                            if let Some(remote) = remote_opt {
+                                phase0_strict_cold_deletes.push(remote);
+                            }
+                            reclaimed += 1;
+                        }
+                    }
+                } else {
+                    let zero_live_cold: Vec<u64> = db
+                        .columnar
+                        .segments
+                        .iter()
+                        .filter(|s| {
+                            s.is_cold_remote()
+                                && s.live_row_count() == 0
+                                && !self.branches.is_segment_pinned(s.zonemap.segment_id)
+                        })
+                        .map(|s| s.zonemap.segment_id)
+                        .collect();
+                    for sid in zero_live_cold {
+                        let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
+                        db.tier_manager.records.remove(&sid);
+                        reclaimed += 1;
+                    }
                 }
             }
             if reclaimed > 0 {
@@ -22616,7 +22653,26 @@ impl TrajectDb {
             Ok(())
         })();
         delete_deferred_reclaimed_remotes(phase0_deferred_remotes);
+        let mut phase0_cold_delete_err: Option<DbError> = None;
+        for (rkey, store) in phase0_strict_cold_deletes {
+            if let Err(err) = store.delete(&rkey) {
+                if phase0_cold_delete_err.is_none() {
+                    phase0_cold_delete_err = Some(err);
+                } else {
+                    eprintln!(
+                        "[trajectdb] warning: failed to delete zero-live remote segment '{rkey}': {err}"
+                    );
+                }
+            } else {
+                let _ = store.delete(
+                    &crate::storage::fst_index::tidx_key_for_segment_key(&rkey),
+                );
+            }
+        }
         phase0_res?;
+        if let Some(err) = phase0_cold_delete_err {
+            return Err(err);
+        }
 
         // Phase 1: Snapshot candidate segments under brief READ lock (never hold write lock over network I/O!)
         let (policy, node_id, default_tape_dir, attached_cold, seg_meta) = {
@@ -22864,11 +22920,14 @@ impl TrajectDb {
                 .columnar
                 .segments
                 .iter()
-                .find(|s| s.zonemap.segment_id == sid && s.path == seg_path)
+                .find(|s| {
+                    s.zonemap.segment_id == sid && (!expiry_by_file || s.path == seg_path)
+                })
                 .cloned()
             else {
                 continue;
             };
+            let matched_path = seg.path.clone();
             let max_start_seg = seg.zonemap.max_start_ns;
             let min_lsn = seg.zonemap.min_lsn;
             let max_lsn = seg.zonemap.max_lsn;
@@ -22914,11 +22973,11 @@ impl TrajectDb {
                 if halt_on_rule_read {
                     return Err(map_replicated_retention_read_error(err));
                 }
-                expire_sids.push((sid, seg_path));
+                expire_sids.push((sid, matched_path));
                 continue;
             }
             if keep_spans.is_empty() {
-                expire_sids.push((sid, seg_path));
+                expire_sids.push((sid, matched_path));
             } else if drop_ids.is_empty() {
                 protected_spans_count += keep_spans.len();
                 rule_protected_sids.push((sid, warmest_keep));
@@ -22926,7 +22985,7 @@ impl TrajectDb {
                 protected_spans_count += keep_spans.len();
                 mixed_pinned_soft_deletes.push(MixedPinnedSoftDelete {
                     sid,
-                    path: seg_path,
+                    path: matched_path,
                     drop_rows: drop_row_indices,
                     drop_ids,
                 });
@@ -22934,7 +22993,7 @@ impl TrajectDb {
                 protected_spans_count += keep_spans.len();
                 mixed_rewrites.push(MixedRetentionRewrite {
                     old_sid: sid,
-                    old_path: seg_path,
+                    old_path: matched_path,
                     keep_spans,
                     kept_tier: warmest_keep,
                     drop_ids,
@@ -22946,12 +23005,11 @@ impl TrajectDb {
         let mut expire_unlink_sids: Vec<(u64, PathBuf)> = Vec::new();
         let mut expire_soft_sids: Vec<(u64, PathBuf)> = Vec::new();
         for (sid, seg_path) in expire_sids {
-            if !db
-                .columnar
-                .segments
-                .iter()
-                .any(|s| s.zonemap.segment_id == sid && s.path == seg_path && s.live_row_count() > 0)
-            {
+            if !db.columnar.segments.iter().any(|s| {
+                s.zonemap.segment_id == sid
+                    && (!expiry_by_file || s.path == seg_path)
+                    && s.live_row_count() > 0
+            }) {
                 continue;
             }
             if self.branches.is_segment_pinned(sid) {
@@ -22993,21 +23051,45 @@ impl TrajectDb {
         {
             let need_ivf_ids = db.config.data_dir.join("indexes").join("vectors.tivf").exists()
                 || ivf_exclusions_path(&db.config.data_dir).exists();
-            let expire_set: HashSet<(u64, PathBuf)> = all_expire_sids.iter().cloned().collect();
-            let mut mixed_drop_map: HashMap<(u64, PathBuf), HashSet<[u8; 24]>> = mixed_rewrites
-                .iter()
-                .map(|mr| {
-                    (
-                        (mr.old_sid, mr.old_path.clone()),
-                        mr.drop_ids.iter().copied().collect(),
-                    )
-                })
-                .collect();
-            for mp in &mixed_pinned_soft_deletes {
-                mixed_drop_map.insert(
-                    (mp.sid, mp.path.clone()),
-                    mp.drop_ids.iter().copied().collect(),
-                );
+            let expire_set_by_path: HashSet<(u64, PathBuf)> = if expiry_by_file {
+                all_expire_sids.iter().cloned().collect()
+            } else {
+                HashSet::new()
+            };
+            let expire_set_by_id: HashSet<u64> = if expiry_by_file {
+                HashSet::new()
+            } else {
+                all_expire_sids.iter().map(|(sid, _)| *sid).collect()
+            };
+            let mut mixed_drop_map_by_path: HashMap<(u64, PathBuf), HashSet<[u8; 24]>> =
+                HashMap::new();
+            let mut mixed_drop_map_by_id: HashMap<u64, HashSet<[u8; 24]>> = HashMap::new();
+            if expiry_by_file {
+                for mr in &mixed_rewrites {
+                    mixed_drop_map_by_path
+                        .entry((mr.old_sid, mr.old_path.clone()))
+                        .or_default()
+                        .extend(mr.drop_ids.iter().copied());
+                }
+                for mp in &mixed_pinned_soft_deletes {
+                    mixed_drop_map_by_path
+                        .entry((mp.sid, mp.path.clone()))
+                        .or_default()
+                        .extend(mp.drop_ids.iter().copied());
+                }
+            } else {
+                for mr in &mixed_rewrites {
+                    mixed_drop_map_by_id
+                        .entry(mr.old_sid)
+                        .or_default()
+                        .extend(mr.drop_ids.iter().copied());
+                }
+                for mp in &mixed_pinned_soft_deletes {
+                    mixed_drop_map_by_id
+                        .entry(mp.sid)
+                        .or_default()
+                        .extend(mp.drop_ids.iter().copied());
+                }
             }
             let mut expire_plan = SpanDeletePlan {
                 ids: &mut expired_ivf_ids,
@@ -23019,8 +23101,17 @@ impl TrajectDb {
             for seg in &db.columnar.segments {
                 let sid = seg.zonemap.segment_id;
                 let seg_key = (sid, seg.path.clone());
-                let is_full = expire_set.contains(&seg_key);
-                let mixed_set = mixed_drop_map.get(&seg_key);
+                let (is_full, mixed_set) = if expiry_by_file {
+                    (
+                        expire_set_by_path.contains(&seg_key),
+                        mixed_drop_map_by_path.get(&seg_key),
+                    )
+                } else {
+                    (
+                        expire_set_by_id.contains(&sid),
+                        mixed_drop_map_by_id.get(&sid),
+                    )
+                };
                 if !is_full && mixed_set.is_none() {
                     continue;
                 }
@@ -23200,17 +23291,30 @@ impl TrajectDb {
             }
             for mp in mixed_pinned_soft_deletes {
                 if !mp.drop_rows.is_empty() {
-                    db.columnar.soft_delete_rows_in_segment(mp.sid, &mp.drop_rows)?;
+                    if expiry_by_file {
+                        db.columnar.soft_delete_rows_in_segment_by_path(
+                            mp.sid,
+                            &mp.path,
+                            &mp.drop_rows,
+                        )?;
+                    } else {
+                        db.columnar.soft_delete_rows_in_segment(mp.sid, &mp.drop_rows)?;
+                    }
                     committed_expired_ivf_ids.extend(mp.drop_ids);
                     expired += 1;
                 }
             }
             for (sid, seg_path) in expire_unlink_sids {
-                let (removed, remote_opt) = db
-                    .columnar
-                    .remove_segment_by_id_and_path_returning_remote(sid, &seg_path)?;
-                if removed {
-                    if let Some(ids) = full_expire_drop_ids.remove(&(sid, seg_path)) {
+                let (removed_path, remote_opt) = if expiry_by_file {
+                    let (removed, remote_opt) = db
+                        .columnar
+                        .remove_segment_by_id_and_path_returning_remote(sid, &seg_path)?;
+                    (removed.then_some(seg_path), remote_opt)
+                } else {
+                    db.columnar.remove_segment_by_id_returning_remote(sid)?
+                };
+                if let Some(removed_path) = removed_path {
+                    if let Some(ids) = full_expire_drop_ids.remove(&(sid, removed_path)) {
                         committed_expired_ivf_ids.extend(ids);
                     }
                     expired += 1;
@@ -23222,22 +23326,34 @@ impl TrajectDb {
             for (sid, seg_path) in expire_soft_sids {
                 // Pinned segment: keep immutable `.tseg` file intact for CoW branches while hiding
                 // all expired rows on main via a durable `.tdv` deletion vector.
-                let live_rows: Vec<u32> = db
+                let matched = db
                     .columnar
                     .segments
                     .iter()
-                    .find(|s| s.zonemap.segment_id == sid && s.path == seg_path)
+                    .find(|s| {
+                        s.zonemap.segment_id == sid && (!expiry_by_file || s.path == seg_path)
+                    })
                     .map(|seg| {
                         let n = seg.zonemap.row_count as usize;
-                        (0..n)
+                        let live_rows: Vec<u32> = (0..n)
                             .filter(|&i| !seg.is_row_deleted(i))
                             .map(|i| i as u32)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !live_rows.is_empty() {
-                    db.columnar.soft_delete_rows_in_segment(sid, &live_rows)?;
-                    if let Some(ids) = full_expire_drop_ids.remove(&(sid, seg_path)) {
+                            .collect();
+                        (seg.path.clone(), live_rows)
+                    });
+                if let Some((matched_path, live_rows)) = matched
+                    && !live_rows.is_empty()
+                {
+                    if expiry_by_file {
+                        db.columnar.soft_delete_rows_in_segment_by_path(
+                            sid,
+                            &matched_path,
+                            &live_rows,
+                        )?;
+                    } else {
+                        db.columnar.soft_delete_rows_in_segment(sid, &live_rows)?;
+                    }
+                    if let Some(ids) = full_expire_drop_ids.remove(&(sid, matched_path)) {
                         committed_expired_ivf_ids.extend(ids);
                     }
                     expired += 1;

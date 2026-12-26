@@ -10717,6 +10717,24 @@ impl ColumnarStore {
         Arc::make_mut(&mut self.segments[pos]).mark_deleted_rows(rows)
     }
 
+    /// Find the exact mounted segment matching `(segment_id, path)` and apply the specified row
+    /// indices to its `.tdv` sidecar.
+    pub fn soft_delete_rows_in_segment_by_path(
+        &mut self,
+        segment_id: u64,
+        path: &Path,
+        rows: &[u32],
+    ) -> Result<u64> {
+        let Some(pos) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == segment_id && s.path == path)
+        else {
+            return Ok(0);
+        };
+        Arc::make_mut(&mut self.segments[pos]).mark_deleted_rows(rows)
+    }
+
     /// Apply LWW-superseded row masks to a local segment's `.tdv` sidecar without bumping
     /// its non-LWW delete revision, so concurrent off-lock compactions can carry forward
     /// those delta masks onto newly built output segments instead of aborting.
@@ -11479,6 +11497,24 @@ impl ColumnarStore {
         }
     }
 
+    /// Remove the first mounted segment matching `segment_id` from the active manifest and
+    /// schedule local unlink on drop, returning its path and any remote `(key, store)` handle so
+    /// callers can delete remote objects after releasing the DB write lock.
+    pub fn remove_segment_by_id_returning_remote(
+        &mut self,
+        segment_id: u64,
+    ) -> Result<(Option<PathBuf>, Option<RemoteSegmentHandle>)> {
+        let Some(idx) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == segment_id)
+        else {
+            return Ok((None, None));
+        };
+        let (removed_path, remote_del) = self.remove_segment_at_pos_returning_remote(idx)?;
+        Ok((Some(removed_path), remote_del))
+    }
+
     /// Remove the exact mounted segment matching `(segment_id, path)` from the active manifest and
     /// schedule local unlink on drop, returning any remote `(key, store)` handle so callers can
     /// delete remote objects after releasing the DB write lock.
@@ -11494,6 +11530,15 @@ impl ColumnarStore {
         else {
             return Ok((false, None));
         };
+        let (_, remote_del) = self.remove_segment_at_pos_returning_remote(idx)?;
+        Ok((true, remote_del))
+    }
+
+    fn remove_segment_at_pos_returning_remote(
+        &mut self,
+        idx: usize,
+    ) -> Result<(PathBuf, Option<RemoteSegmentHandle>)> {
+        let segment_id = self.segments[idx].zonemap.segment_id;
         let staged_refs: Vec<&ColumnarSegment> = self
             .segments
             .iter()
@@ -11503,6 +11548,7 @@ impl ColumnarStore {
             .collect();
         self.commit_manifest_refs(&staged_refs, self.next_segment_id)?;
         let seg = self.segments.remove(idx);
+        let removed_path = seg.path.clone();
         if !self
             .segments
             .iter()
@@ -11527,7 +11573,7 @@ impl ColumnarStore {
                 }
             }
         }
-        Ok((true, remote_del))
+        Ok((removed_path, remote_del))
     }
 
     /// Ensure future local segment flushes allocate IDs strictly greater than `sid`
