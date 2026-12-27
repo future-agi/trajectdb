@@ -1652,10 +1652,21 @@ fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
     )
     .unwrap();
 
+    // (erase sequence, vectors in the installed IVF index). An erasure raises the sequence under
+    // `inner.write()`, and the summary needs `inner.read()`. "Sequence raised, old vector count"
+    // is therefore visible only while the compaction runs after that lock was released.
+    // Read the sequence first: in the other order a compaction under the lock could look the same.
+    fn erase_state(db: &TrajectDb) -> (u64, u64) {
+        let seq = db.erase_seq().unwrap();
+        (seq, db.ivf_vector_summary().unwrap().unwrap().total_vectors)
+    }
+    // Start, end, and the state when it was the same before and after the ingest.
+    type Sample = (Duration, Duration, Option<(u64, u64)>);
+
     let t_base = Instant::now();
     let writer_ready = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
-    let samples: Arc<std::sync::Mutex<Vec<(Duration, Duration)>>> =
+    let samples: Arc<std::sync::Mutex<Vec<Sample>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let ready_w = writer_ready.clone();
@@ -1666,6 +1677,7 @@ fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
         let mut n = 0u64;
         while !stop_w.load(Ordering::Acquire) {
             let s_start = t_base.elapsed();
+            let before = erase_state(&db_w);
             db_w.ingest_spans(vec![mk_span(
                 TraceId::new_random(),
                 SpanId::new_random(),
@@ -1677,8 +1689,10 @@ fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
                 None,
             )])
             .unwrap();
+            let after = erase_state(&db_w);
             let s_end = t_base.elapsed();
-            samples_w.lock().unwrap().push((s_start, s_end));
+            let state = (before == after).then_some(before);
+            samples_w.lock().unwrap().push((s_start, s_end, state));
             if n == 0 {
                 ready_w.store(true, Ordering::Release);
             }
@@ -1691,14 +1705,17 @@ fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
         std::thread::sleep(Duration::from_millis(1));
     }
 
+    let op1_state = erase_state(&db);
     let op1_start = t_base.elapsed();
     db.purge_trace(&victim_trace).unwrap();
     let op1_end = t_base.elapsed();
 
+    let op2_state = erase_state(&db);
     let op2_start = t_base.elapsed();
     db.delete_user_data("victim_user").unwrap();
     let op2_end = t_base.elapsed();
 
+    let op3_state = erase_state(&db);
     let op3_start = t_base.elapsed();
     db.query("DELETE FROM spans WHERE user_id = 'sql_victim_user'")
         .unwrap();
@@ -1708,43 +1725,36 @@ fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
     writer.join().unwrap();
 
     let recorded = samples.lock().unwrap();
-    for (label, op_start, op_end) in [
-        ("PURGE TRACE", op1_start, op1_end),
-        ("DELETE USER", op2_start, op2_end),
-        ("SQL DELETE FROM spans", op3_start, op3_end),
+    for (label, op_start, op_end, (seq0, total0)) in [
+        ("PURGE TRACE", op1_start, op1_end, op1_state),
+        ("DELETE USER", op2_start, op2_end, op2_state),
+        ("SQL DELETE FROM spans", op3_start, op3_end, op3_state),
     ] {
         let op_dur = op_end.saturating_sub(op_start);
         let mut op_max_wait = Duration::ZERO;
-        let mut strictly_inside = 0usize;
-        for &(s_start, s_end) in recorded.iter() {
+        let mut while_compacting = 0usize;
+        for &(s_start, s_end, state) in recorded.iter() {
             if s_end > op_start && s_start < op_end {
-                let d = s_end.saturating_sub(s_start);
-                if d > op_max_wait {
-                    op_max_wait = d;
-                }
+                op_max_wait = op_max_wait.max(s_end.saturating_sub(s_start));
             }
-            if s_start >= op_start && s_end <= op_end {
-                strictly_inside += 1;
+            if state.is_some_and(|(seq, total)| seq > seq0 && total == total0) {
+                while_compacting += 1;
             }
         }
         assert!(
             op_dur >= Duration::from_millis(15),
             "{label}: expected measurable IVF compaction duration (>= 15ms), got {op_dur:?}"
         );
+        // Last limit only. The erasure itself rightly holds the lock for a while and writes to disk.
         assert!(
-            op_max_wait < Duration::from_secs(1),
+            op_max_wait < Duration::from_secs(10),
             "{label}: concurrent 1-span ingest waited {op_max_wait:?} during IVF erasure (op_dur={op_dur:?})"
         );
-        // Machine-speed-independent lock-freedom check: if IVF compaction ran under
-        // `inner.write()`, a concurrent writer would stall for ~100% of `op_dur` and complete
-        // zero ingests while the erasure was in flight.
+        // Ingests that ran completely after the erasure released `inner.write()` and before the
+        // compacted index was installed. With the compaction under that lock there are none.
         assert!(
-            op_max_wait.saturating_mul(3) < op_dur,
-            "{label}: concurrent ingest max wait {op_max_wait:?} must be < 1/3 of erasure duration {op_dur:?} (IVF compaction must run off inner.write())"
-        );
-        assert!(
-            strictly_inside >= 3,
-            "{label}: expected >= 3 concurrent 1-span ingests to complete strictly during IVF erasure ({op_dur:?}), got {strictly_inside}"
+            while_compacting >= 3,
+            "{label}: expected >= 3 ingests to complete while the IVF compaction runs, got {while_compacting} (max wait {op_max_wait:?}, erasure {op_dur:?}); IVF compaction must run off inner.write()"
         );
     }
     drop(recorded);
