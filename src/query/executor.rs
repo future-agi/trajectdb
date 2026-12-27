@@ -26986,6 +26986,56 @@ fn merge_builtin_describe_extensions(
     }
 }
 
+/// Reserved internal row keys storing only the span's own (non-`DEFAULT`) value for an added
+/// virtual attribute map column (`attrs_string`, `attrs_number`, `attrs_bool`) that declares a
+/// `DEFAULT`, so keyed reads (`attrs_string.<key>`, `s.attrs_string.<key>`) observe only stored
+/// span data while bare column reads (`attrs_string`) keep their `DEFAULT`.
+const SPAN_ROW_RAW_ATTRS_STRING: &str = "__tdb_\0raw_attr_map:attrs_string";
+const SPAN_ROW_RAW_ATTRS_NUMBER: &str = "__tdb_\0raw_attr_map:attrs_number";
+const SPAN_ROW_RAW_ATTRS_BOOL: &str = "__tdb_\0raw_attr_map:attrs_bool";
+
+#[inline]
+fn span_row_raw_attr_map_key(map_name: &str) -> Option<&'static str> {
+    if map_name.eq_ignore_ascii_case("attrs_string") {
+        Some(SPAN_ROW_RAW_ATTRS_STRING)
+    } else if map_name.eq_ignore_ascii_case("attrs_number") {
+        Some(SPAN_ROW_RAW_ATTRS_NUMBER)
+    } else if map_name.eq_ignore_ascii_case("attrs_bool") {
+        Some(SPAN_ROW_RAW_ATTRS_BOOL)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_span_row_raw_attr_map_key(key: &str) -> bool {
+    let bare = key.rsplit('.').next().unwrap_or(key);
+    bare == SPAN_ROW_RAW_ATTRS_STRING
+        || bare == SPAN_ROW_RAW_ATTRS_NUMBER
+        || bare == SPAN_ROW_RAW_ATTRS_BOOL
+}
+
+fn resolve_builtin_ext_stored_value(
+    ext: &BuiltinColumnExtension,
+    raw_attr: Option<&JsonValue>,
+    row_ts_ns: i64,
+    write_epoch: u64,
+) -> JsonValue {
+    let cleared = if ext.cleared_at_epoch > 0 {
+        write_epoch < ext.cleared_at_epoch
+    } else {
+        ext.cleared_before_ns
+            .is_some_and(|cutoff| row_ts_ns < cutoff)
+    };
+    let effective = if cleared { None } else { raw_attr };
+    if let Some(v) = effective
+        && !matches!(v, JsonValue::Null)
+    {
+        return ext.col_type.coerce_value(v);
+    }
+    JsonValue::Null
+}
+
 fn resolve_builtin_ext_value(
     ext: &BuiltinColumnExtension,
     raw_attr: Option<&JsonValue>,
@@ -27074,6 +27124,16 @@ fn apply_span_extensions_tracking(
         row.insert(ext.name.clone(), val);
         if let Some(keys) = applied_ext_keys.as_deref_mut() {
             keys.push(ext.name.clone());
+        }
+        if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+            && (ext.default_value.is_some() || ext.default_expr.is_some())
+            && let Some(raw_key) = span_row_raw_attr_map_key(&ext.name)
+        {
+            let stored = resolve_builtin_ext_stored_value(ext, raw, row_ts, write_epoch);
+            row.insert(raw_key.to_string(), stored);
+            if let Some(keys) = applied_ext_keys.as_deref_mut() {
+                keys.push(raw_key.to_string());
+            }
         }
     }
 }
@@ -34439,6 +34499,11 @@ fn lookup_added_attr_map_cell(cell: &JsonValue, key: &str) -> JsonValue {
 /// (matched case-insensitively without any table prefix) using scan semantics
 /// (`span_attr_value`). Returns `JsonValue::Null` for other map names or when absent.
 fn lookup_added_attr_map_value(row: &RowMap, map_name: &str, key: &str) -> JsonValue {
+    if let Some(raw_key) = span_row_raw_attr_map_key(map_name)
+        && let Some(raw_cell) = row.get(raw_key)
+    {
+        return lookup_added_attr_map_cell(raw_cell, key);
+    }
     if !is_virtual_attr_map_name(map_name) {
         return JsonValue::Null;
     }
@@ -59981,7 +60046,22 @@ fn resolve_dot_path_in_row(row: &RowMap, col: &str) -> Option<JsonValue> {
         if ch == '.' {
             let head = &col[..idx];
             let tail = &col[idx + 1..];
-            if let Some(base) = row.get(head)
+            let base_opt = {
+                let (pfx, bare) = match head.rsplit_once('.') {
+                    Some((p, b)) => (Some(p), b),
+                    None => (None, head),
+                };
+                if let Some(raw_key) = span_row_raw_attr_map_key(bare) {
+                    let raw_head = match pfx {
+                        Some(p) => std::borrow::Cow::Owned(format!("{p}.{raw_key}")),
+                        None => std::borrow::Cow::Borrowed(raw_key),
+                    };
+                    row.get(raw_head.as_ref()).or_else(|| row.get(head))
+                } else {
+                    row.get(head)
+                }
+            };
+            if let Some(base) = base_opt
                 && let Some(found) = resolve_json_nested_path(base, tail)
             {
                 return Some(found);
@@ -64869,6 +64949,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let hit = row.iter().any(|(k, v)| {
                     k != "events"
                         && !(stored_input && k == "input_text")
+                        && !is_span_row_raw_attr_map_key(k)
                         && !is_span_delete_search_skip_key(ctx, row, k)
                         && json_contains_substring_ci(v, &needle)
                 });
@@ -74356,6 +74437,7 @@ fn row_matches_phrase(row: &RowMap, phrase: &str, ctx: &EvalContext) -> bool {
     row.iter().any(|(k, v)| {
         k != "events"
             && k != SPAN_ROW_SEARCH_INPUT_TEXT
+            && !is_span_row_raw_attr_map_key(k)
             && !is_span_delete_search_skip_key(ctx, row, k)
             && json_matches_phrase(v, &p_toks)
     })
@@ -75275,7 +75357,10 @@ fn row_matches_fuzzy(
     }
     let mut doc_toks = Vec::with_capacity(64);
     for (k, v) in row {
-        if k != SPAN_ROW_SEARCH_INPUT_TEXT && !is_span_delete_search_skip_key(ctx, row, k) {
+        if k != SPAN_ROW_SEARCH_INPUT_TEXT
+            && !is_span_row_raw_attr_map_key(k)
+            && !is_span_delete_search_skip_key(ctx, row, k)
+        {
             collect_json_phrase_tokens(v, &mut doc_toks);
         }
     }
@@ -75576,6 +75661,7 @@ fn expand_wildcard_columns(
             for k in first.keys() {
                 if let Some(bare) = k.strip_prefix(&dot_pfx)
                     && !bare.contains('.')
+                    && !is_span_row_raw_attr_map_key(bare)
                     && !is_excluded(bare)
                 {
                     out.push((bare.to_string(), k.clone()));
@@ -108999,11 +109085,14 @@ pub(crate) fn prepare_span_delete<'a>(
         collect_col_refs_deep_expr(wc, &mut refs);
         for ext in &span_exts {
             if is_virtual_attr_map_name(&ext.name) {
-                let direct_ref = refs.iter().any(|r| r.eq_ignore_ascii_case(&ext.name));
-                let keyed_ref = refs.iter().any(|r| {
+                let is_keyed_ref = |r: &str| {
                     span_attr_map_key_parts(r, &span_exts)
                         .is_some_and(|(map_seg, _)| map_seg.eq_ignore_ascii_case(&ext.name))
-                });
+                };
+                let keyed_ref = refs.iter().any(|r| is_keyed_ref(r));
+                let direct_ref = refs
+                    .iter()
+                    .any(|r| !is_keyed_ref(r) && col_ref_matches_builtin_ext_name(r, &ext.name));
                 if direct_ref || keyed_ref {
                     let mut chosen = ext.clone();
                     if keyed_ref && !direct_ref {
@@ -109513,6 +109602,36 @@ pub(crate) fn eval_where_on_span_with_ctx_checked(
                 } else if !candidates.is_empty() {
                     skipped_search_keys.push(ext.name.clone());
                     branching.push((ext.name.as_str(), candidates));
+                }
+                if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+                    && (ext.default_value.is_some() || ext.default_expr.is_some())
+                    && let Some(raw_key) = span_row_raw_attr_map_key(&ext.name)
+                {
+                    let mut raw_candidates = Vec::new();
+                    if level1_cleared {
+                        push_unique_json_val(&mut raw_candidates, JsonValue::Null);
+                        if let Some(v) = raw
+                            && !matches!(v, JsonValue::Null)
+                        {
+                            push_unique_json_val(&mut raw_candidates, ext.col_type.coerce_value(v));
+                        }
+                    } else {
+                        let cleared =
+                            ext.cleared_at_epoch > 0 && write_epoch < ext.cleared_at_epoch;
+                        let effective = if cleared { None } else { raw };
+                        let stored = match effective {
+                            Some(v) if !matches!(v, JsonValue::Null) => ext.col_type.coerce_value(v),
+                            _ => JsonValue::Null,
+                        };
+                        raw_candidates.push(stored);
+                    }
+                    if raw_candidates.len() == 1 {
+                        row.insert(raw_key.to_string(), raw_candidates.pop().unwrap());
+                        skipped_search_keys.push(raw_key.to_string());
+                    } else if !raw_candidates.is_empty() {
+                        skipped_search_keys.push(raw_key.to_string());
+                        branching.push((raw_key, raw_candidates));
+                    }
                 }
             }
         }
@@ -129470,8 +129589,11 @@ fn eval_span_top_key_attr(
         let Some(col_name) = fallback_col else {
             return Ok(JsonValue::Null);
         };
+        let cell_opt = span_row_raw_attr_map_key(col_name)
+            .and_then(|rk| row.get(rk))
+            .or_else(|| row.get(col_name));
         if !span_hydrated
-            && let Some(base @ JsonValue::String(s)) = row.get(col_name)
+            && let Some(base @ JsonValue::String(s)) = cell_opt
             && (s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
                 || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX))
         {

@@ -3678,13 +3678,77 @@ fn attr_map_added_col_default_between_and_rollup_having() {
                 .unwrap();
                 let sp = make_attr_span("no_attrs", 1_790_000_000_000_000_000, vec![]);
                 ingest_mode(db, &[sp], 0, mode);
-                if matches!(mode, SpanStorageMode::Unflushed | SpanStorageMode::Flushed) {
-                    assert_eq!(
-                        rows(db, "SELECT count() FROM spans WHERE attrs_string.region = 'eu'"),
-                        vec![vec![Int(0)]],
-                        "count() with DEFAULT map('region','eu') on empty span (mode={mode:?})"
-                    );
-                }
+                // Keyed reads (`attrs_string.region`, `s.attrs_string.region`) see ONLY stored span
+                // values across all 4 storage modes (including whole-row aliased SELECT and Dup*),
+                // while bare `attrs_string` keeps its DEFAULT `{'region':'eu'}`.
+                assert_eq!(
+                    rows(db, "SELECT count() FROM spans WHERE attrs_string.region = 'eu'"),
+                    vec![vec![Int(0)]],
+                    "count() with DEFAULT map('region','eu') on empty span (mode={mode:?})"
+                );
+                assert_eq!(
+                    rows(db, "SELECT name FROM spans AS s WHERE s.attrs_string.region IS NULL"),
+                    vec![vec![JsonValue::String("no_attrs".into())]],
+                    "aliased whole-row SELECT s.attrs_string.region IS NULL must return the row (mode={mode:?})"
+                );
+                assert_eq!(
+                    rows(
+                        db,
+                        "SELECT name FROM spans AS s WHERE s.attrs_string.region IS NULL AND s.attrs_string IS NOT NULL",
+                    ),
+                    vec![vec![JsonValue::String("no_attrs".into())]],
+                    "bare s.attrs_string keeps DEFAULT while keyed s.attrs_string.region stays NULL (mode={mode:?})"
+                );
+                assert_eq!(
+                    rows(
+                        db,
+                        "SELECT count() FROM spans AS s WHERE s.attrs_string.region = 'eu' AND s.attrs_string IS NOT NULL",
+                    ),
+                    vec![vec![Int(0)]],
+                    "keyed = 'eu' with bare DEFAULT must match 0 rows (mode={mode:?})"
+                );
+                let del_bare_sql = if is_alter {
+                    "ALTER TABLE spans DELETE WHERE attrs_string.region = 'eu' AND attrs_string IS NOT NULL"
+                } else {
+                    "DELETE FROM spans WHERE attrs_string.region = 'eu' AND attrs_string IS NOT NULL"
+                };
+                let affected_bare = db.query(del_bare_sql).unwrap().rows[0][1].as_i64().unwrap();
+                assert_eq!(
+                    affected_bare, 0,
+                    "{del_bare_sql} must remove 0 spans (mode={mode:?})"
+                );
+                // Reserved internal row key must stay out of text search and `SELECT *`.
+                assert_eq!(
+                    rows(db, "SELECT count() FROM spans AS s WHERE SEARCH_TEXT('raw_attr_map')"),
+                    vec![vec![Int(0)]],
+                    "SEARCH_TEXT must skip reserved raw map key (mode={mode:?})"
+                );
+                assert_eq!(
+                    rows(db, "SELECT count() FROM spans AS s WHERE PHRASE_SEARCH('raw_attr_map')"),
+                    vec![vec![Int(0)]],
+                    "PHRASE_SEARCH must skip reserved raw map key (mode={mode:?})"
+                );
+                assert_eq!(
+                    rows(db, "SELECT count() FROM spans AS s WHERE FUZZY_SEARCH('raw_attr_map')"),
+                    vec![vec![Int(0)]],
+                    "FUZZY_SEARCH must skip reserved raw map key (mode={mode:?})"
+                );
+                let star = db.query("SELECT * FROM spans AS s").unwrap();
+                assert!(
+                    star.columns.iter().all(|c| !c.starts_with("__tdb_")),
+                    "SELECT * must never expose internal keys: {:?}",
+                    star.columns
+                );
+                let del_combo_sql = if is_alter {
+                    "ALTER TABLE spans DELETE WHERE attrs_string.region = 'eu' AND length(mapKeys(attrs_string)) > 0"
+                } else {
+                    "DELETE FROM spans WHERE attrs_string.region = 'eu' AND length(mapKeys(attrs_string)) > 0"
+                };
+                let affected_combo = db.query(del_combo_sql).unwrap().rows[0][1].as_i64().unwrap();
+                assert_eq!(
+                    affected_combo, 0,
+                    "{del_combo_sql} must remove 0 spans (mode={mode:?})"
+                );
                 let del_sql = if is_alter {
                     "ALTER TABLE spans DELETE WHERE attrs_string.region = 'eu'"
                 } else {
@@ -4261,4 +4325,174 @@ fn derived_dotted_and_lookup_matrix_flushed_and_unflushed() {
             assert_eq!(r_flushed, vec![vec![Null, Int(3)]], "case 107 expected NULL group with count 3");
         });
     });
+}
+
+
+#[test]
+fn attr_map_default_all_three_maps_stored_vs_missing_and_join() {
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+
+    // Cover all three virtual attribute map columns (`attrs_string`, `attrs_number`, `attrs_bool`)
+    // with DEFAULTs across all four storage modes:
+    // - Missing span: keyed lookups are NULL on whole-row SELECT, JOIN, GROUP BY, ORDER BY, and
+    //   DELETE (even when the same condition also reads the bare column with its DEFAULT).
+    // - Stored span: keyed lookups see the stored value, while bare column also sees it.
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            db.query_as_role_clickhouse_dialect(
+                "ALTER TABLE spans ADD COLUMN attrs_string Map(String, String) DEFAULT map('region', 'eu')",
+                None,
+            )
+            .unwrap();
+            db.query_as_role_clickhouse_dialect(
+                "ALTER TABLE spans ADD COLUMN attrs_number Map(String, Float64) DEFAULT map('score', 9.5)",
+                None,
+            )
+            .unwrap();
+            db.query_as_role_clickhouse_dialect(
+                "ALTER TABLE spans ADD COLUMN attrs_bool Map(String, Bool) DEFAULT map('ok', true)",
+                None,
+            )
+            .unwrap();
+
+            let sp_empty = make_attr_span(
+                "empty_span",
+                1_790_000_000_000_000_000,
+                vec![
+                    ("other_str", JsonValue::String("hello".into())),
+                    ("other_num", JsonValue::Float(1.0)),
+                    ("other_bool", JsonValue::Bool(true)),
+                ],
+            );
+            let stored_str = trajectdb::codec::json::parse(r#"{"region":"us"}"#).unwrap();
+            let stored_num = trajectdb::codec::json::parse(r#"{"score":4.25}"#).unwrap();
+            let stored_bool = trajectdb::codec::json::parse(r#"{"ok":false}"#).unwrap();
+            let sp_stored = make_attr_span(
+                "stored_span",
+                1_790_000_001_000_000_000,
+                vec![
+                    ("other_str", JsonValue::String("world".into())),
+                    ("attrs_string", stored_str),
+                    ("attrs_number", stored_num),
+                    ("attrs_bool", stored_bool),
+                ],
+            );
+            let empty_sid = sp_empty.span_id;
+            let empty_tid = sp_empty.trace_id;
+            ingest_mode(db, &[sp_empty, sp_stored], 0, mode);
+
+            // Bare column keeps its DEFAULT on `empty_span` while keyed lookup stays NULL.
+            let bare_default = rows(
+                db,
+                "SELECT s.attrs_string FROM spans AS s WHERE name = 'empty_span'",
+            );
+            assert_eq!(
+                bare_default,
+                vec![vec![
+                    trajectdb::codec::json::parse(r#"{"region":"eu"}"#).unwrap()
+                ]],
+                "bare s.attrs_string keeps DEFAULT map('region','eu') (mode={mode:?})"
+            );
+            // Whole-row aliased SELECT for all three maps: keyed lookup sees NULL on `empty_span`
+            // and stored value on `stored_span`, while bare column and mapKeys stay active.
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT name FROM spans AS s WHERE s.attrs_string.region IS NULL AND length(mapKeys(s.attrs_string)) > 0",
+                ),
+                vec![vec![JsonValue::String("empty_span".into())]],
+                "attrs_string keyed NULL + mapKeys > 0 (mode={mode:?})"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT name FROM spans AS s WHERE s.attrs_number.score IS NULL AND length(mapKeys(s.attrs_number)) > 0",
+                ),
+                vec![vec![JsonValue::String("empty_span".into())]],
+                "attrs_number keyed NULL + bare DEFAULT (mode={mode:?})"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT name FROM spans AS s WHERE s.attrs_bool.ok IS NULL AND length(mapKeys(s.attrs_bool)) > 0",
+                ),
+                vec![vec![JsonValue::String("empty_span".into())]],
+                "attrs_bool keyed NULL + bare DEFAULT (mode={mode:?})"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT name, s.attrs_string.region, s.attrs_number.score, s.attrs_bool.ok FROM spans AS s ORDER BY start_time ASC",
+                ),
+                vec![
+                    vec![
+                        JsonValue::String("empty_span".into()),
+                        JsonValue::Null,
+                        JsonValue::Null,
+                        JsonValue::Null,
+                    ],
+                    vec![
+                        JsonValue::String("stored_span".into()),
+                        JsonValue::String("us".into()),
+                        JsonValue::Float(4.25),
+                        JsonValue::Bool(false),
+                    ],
+                ],
+                "projection of keyed lookups on all three maps (mode={mode:?})"
+            );
+
+            // JOIN on `spans AS s` also reads only stored values for `s.attrs_string.region`.
+            db.put_score(EvalScore {
+                score_id: "sc-attr-map-1".into(),
+                trace_id: empty_tid,
+                span_id: Some(empty_sid),
+                name: "q".into(),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: 1_790_000_002_000_000_000,
+                version_ns: 1_790_000_002_000_000_000,
+            })
+            .unwrap();
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT s.name FROM spans AS s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.attrs_string.region IS NULL AND length(mapKeys(s.attrs_string)) > 0",
+                ),
+                vec![vec![JsonValue::String("empty_span".into())]],
+                "JOIN keyed NULL + bare DEFAULT (mode={mode:?})"
+            );
+
+            // DELETE matching DEFAULT values alongside bare column removes 0 across all 3 maps!
+            for del_sql in [
+                "DELETE FROM spans WHERE attrs_string.region = 'eu' AND length(mapKeys(attrs_string)) > 0",
+                "ALTER TABLE spans DELETE WHERE attrs_string.region = 'eu' AND length(mapKeys(attrs_string)) > 0",
+                "DELETE FROM spans WHERE attrs_string.region = 'eu' AND attrs_string IS NOT NULL",
+                "DELETE FROM spans WHERE attrs_number.score = 9.5 AND length(mapKeys(attrs_number)) > 0",
+                "DELETE FROM spans WHERE attrs_bool.ok = true AND length(mapKeys(attrs_bool)) > 0",
+                "DELETE FROM spans WHERE SEARCH_TEXT('eu') AND attrs_string.region IS NULL",
+            ] {
+                let affected = db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap();
+                assert_eq!(affected, 0, "{del_sql} must remove 0 (mode={mode:?})");
+            }
+            // DELETE matching the stored map value removes ONLY `stored_span`.
+            let del_stored = db
+                .query("DELETE FROM spans WHERE attrs_string.region = 'us' AND length(mapKeys(attrs_string)) > 0")
+                .unwrap()
+                .rows[0][1]
+                .as_i64()
+                .unwrap();
+            assert_eq!(del_stored, 1, "DELETE on stored attrs_string.region='us' removes 1 (mode={mode:?})");
+            assert_eq!(
+                rows(db, "SELECT name FROM spans AS s"),
+                vec![vec![JsonValue::String("empty_span".into())]],
+                "only empty_span remains (mode={mode:?})"
+            );
+        });
+    }
 }
