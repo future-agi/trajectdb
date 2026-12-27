@@ -1,7 +1,11 @@
 //! ClickHouse typed subscript defaults and the nullable span attributes exception.
 use std::collections::BTreeMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use trajectdb::codec::json::JsonValue::{self, Bool, Float, Int, Null};
-use trajectdb::{DbConfig, Span, SpanId, TraceId, TrajectDb};
+use trajectdb::{DbConfig, DbError, Span, SpanId, TraceId, TrajectDb};
 
 fn with_db(test: impl FnOnce(&TrajectDb)) {
     let dir = std::env::temp_dir().join(format!("subscripts-{}", SpanId::new_random().to_hex()));
@@ -1344,16 +1348,16 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
                 ],
                 "s.attrs_string['status'] alongside s.status simple SELECT (flushed={flush})"
             );
-            // Dotted `attrs_string.*` on whole span rows stays NULL until the row-path follow-up lands.
+            // Dotted `attrs_string.*` on whole span rows resolves via `span_attr_value`.
             assert_eq!(
                 rows(
                     db,
                     "SELECT s.attrs_string.status, s.status FROM (SELECT attrs_string, status, start_ns FROM spans) AS s ORDER BY s.start_ns",
                 ),
                 vec![
-                    vec![Null, string("OK")],
-                    vec![Null, string("ERROR")],
-                    vec![Null, string("OK")],
+                    vec![string("attr_a"), string("OK")],
+                    vec![string("attr_b"), string("ERROR")],
+                    vec![string("attr_c"), string("OK")],
                 ],
                 "s.attrs_string.status alongside s.status non-vectorized ORDER BY (flushed={flush})"
             );
@@ -1362,8 +1366,8 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
                     db,
                     "SELECT DISTINCT s.attrs_string.region FROM (SELECT attrs_string FROM spans) AS s ORDER BY s.attrs_string.region",
                 ),
-                vec![vec![Null]],
-                "SELECT DISTINCT s.attrs_string.region stays NULL until row-path follow-up (flushed={flush})"
+                vec![vec![string("eu")], vec![string("us")]],
+                "SELECT DISTINCT s.attrs_string.region returns attribute values (flushed={flush})"
             );
             let (_, st_gb_rows, st_gb_vec) = run_counted(
                 db,
@@ -2130,6 +2134,1680 @@ fn derived_exact_name_rewrite_matrix_flushed_and_unflushed() {
     });
 }
 
+fn make_attr_span(name: &str, start_ns: u64, attrs: Vec<(&str, JsonValue)>) -> Span {
+    let mut attributes = BTreeMap::new();
+    for (k, v) in attrs {
+        attributes.insert(k.to_string(), v);
+    }
+    Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: name.to_string(),
+        start_ns,
+        end_ns: start_ns + 1_000_000,
+        input_tokens: 100,
+        attributes,
+        ..Default::default()
+    }
+}
+
+fn dataset_t() -> Vec<Span> {
+    vec![
+        make_attr_span(
+            "s1",
+            1_790_000_000_000_000_000,
+            vec![
+                ("region", string("eu")),
+                ("ok", Bool(true)),
+                ("score", Int(1)),
+            ],
+        ),
+        make_attr_span(
+            "s2",
+            1_790_000_001_000_000_000,
+            vec![
+                ("region", string("eu")),
+                ("ok", string("true")),
+                ("score", Int(3)),
+            ],
+        ),
+        make_attr_span(
+            "s3",
+            1_790_000_002_000_000_000,
+            vec![("ok", Int(1)), ("score", Int(2))],
+        ),
+    ]
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SpanStorageMode {
+    Unflushed,
+    Flushed,
+    DupUnflushed,
+    DupFlushed,
+}
+
+const SPAN_STORAGE_MODES: [SpanStorageMode; 4] = [
+    SpanStorageMode::Unflushed,
+    SpanStorageMode::Flushed,
+    SpanStorageMode::DupUnflushed,
+    SpanStorageMode::DupFlushed,
+];
+
+fn ingest_mode(db: &TrajectDb, spans: &[Span], dup_idx: usize, mode: SpanStorageMode) {
+    db.ingest_spans(spans.to_vec()).unwrap();
+    match mode {
+        SpanStorageMode::Unflushed => {}
+        SpanStorageMode::Flushed => db.flush().unwrap(),
+        SpanStorageMode::DupUnflushed => {
+            db.ingest_spans(vec![spans[dup_idx].clone()]).unwrap();
+        }
+        SpanStorageMode::DupFlushed => {
+            db.flush().unwrap();
+            db.ingest_spans(vec![spans[dup_idx].clone()]).unwrap();
+            db.flush().unwrap();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SelectCountCheck {
+    /// Compare DELETE/ALTER against `SELECT count()` in all 4 storage modes.
+    AllModes,
+    /// Skip `SELECT count()` parity (DELETE-only control).
+    None,
+}
+
+impl SelectCountCheck {
+    fn applies(self, _mode: SpanStorageMode) -> bool {
+        matches!(self, Self::AllModes)
+    }
+}
+
+fn assert_delete_and_alter_checked(
+    label: &str,
+    build_spans: impl Fn() -> Vec<Span>,
+    setup: impl Fn(&TrajectDb),
+    where_sql: &str,
+    expected: i64,
+    dup_idx: usize,
+    select_check: SelectCountCheck,
+) {
+    for mode in SPAN_STORAGE_MODES {
+        for is_alter in [false, true] {
+            with_uncached_db(|db| {
+                setup(db);
+                let spans = build_spans();
+                ingest_mode(db, &spans, dup_idx, mode);
+                let select_count = if select_check.applies(mode) {
+                    let count_sql = format!("SELECT count() FROM spans WHERE {where_sql}");
+                    let c = rows(db, &count_sql)[0][0]
+                        .as_i64()
+                        .unwrap_or_else(|| panic!("{label} ({count_sql}): missing count"));
+                    assert_eq!(
+                        c, expected,
+                        "{label}: {count_sql} mode={mode:?} SELECT count() mismatch"
+                    );
+                    Some(c)
+                } else {
+                    None
+                };
+                let sql = if is_alter {
+                    format!("ALTER TABLE spans DELETE WHERE {where_sql}")
+                } else {
+                    format!("DELETE FROM spans WHERE {where_sql}")
+                };
+                let res = db.query(&sql).unwrap_or_else(|e| {
+                    panic!("{label} ({sql}, mode={mode:?}): unexpected error: {e}")
+                });
+                let affected = res.rows[0][1]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("{label} ({sql}): missing affected count"));
+                assert_eq!(
+                    affected, expected,
+                    "{label}: {sql} mode={mode:?} affected mismatch"
+                );
+                if let Some(c) = select_count {
+                    assert_eq!(
+                        affected, c,
+                        "{label}: {sql} mode={mode:?} DELETE/ALTER must equal SELECT count()"
+                    );
+                }
+                let remaining = rows(db, "SELECT count() FROM spans")[0][0].as_i64().unwrap();
+                assert_eq!(
+                    remaining,
+                    spans.len() as i64 - expected,
+                    "{label}: {sql} mode={mode:?} remaining count mismatch"
+                );
+            });
+        }
+    }
+}
+
+fn assert_delete_and_alter(
+    label: &str,
+    build_spans: impl Fn() -> Vec<Span>,
+    setup: impl Fn(&TrajectDb),
+    where_sql: &str,
+    expected: i64,
+    dup_idx: usize,
+) {
+    assert_delete_and_alter_checked(
+        label,
+        build_spans,
+        setup,
+        where_sql,
+        expected,
+        dup_idx,
+        SelectCountCheck::AllModes,
+    );
+}
+
+fn assert_delete_and_alter_only(
+    label: &str,
+    build_spans: impl Fn() -> Vec<Span>,
+    setup: impl Fn(&TrajectDb),
+    where_sql: &str,
+    expected: i64,
+    dup_idx: usize,
+) {
+    assert_delete_and_alter_checked(
+        label,
+        build_spans,
+        setup,
+        where_sql,
+        expected,
+        dup_idx,
+        SelectCountCheck::None,
+    );
+}
+
+fn setup_ch_fixture_spans_v2(db: &TrajectDb) {
+    let ddl = include_str!("fixtures/clickhouse_v2_schema_40/002_spans_v2.sql");
+    for stmt in trajectdb::storage::migrations::split_sql_statements(ddl) {
+        db.query_as_role_clickhouse_dialect(&stmt, None)
+            .unwrap_or_else(|e| panic!("002_spans_v2.sql failed: {e}\nSQL: {stmt}"));
+    }
+    let exts = db.builtin_table_extensions("spans");
+    for col in ["attrs_string", "attrs_number", "attrs_bool"] {
+        assert!(
+            exts.iter().any(|e| e.name.eq_ignore_ascii_case(col)),
+            "fixture schema should register `{col}` as an added spans column"
+        );
+    }
+}
+
+fn run_attr_map_test1_numbers(setup_base: fn(&TrajectDb), tag: &str) {
+    let noop = setup_base;
+
+    // 1. IS NULL and Bool-vs-number lines on dataset T.
+    for where_sql in [
+        "attrs_string.region IS NULL",
+        "spans.attributes.region IS NULL",
+        "default.spans.attrs_string.region IS NULL",
+        "attrs_bool.ok != 1",
+        "attrs_bool.ok != (SELECT 1)",
+        "attrs_bool.ok != CAST(1 AS UInt8)",
+        "attrs_bool.ok NOT IN (SELECT 1)",
+        "attrs_bool.ok NOT IN (0, 1)",
+    ] {
+        // Test with both a kept span (s1) and the deleted span (s3) duplicated.
+        assert_delete_and_alter("T=1 (dup s1)", dataset_t, noop, where_sql, 1, 0);
+        assert_delete_and_alter("T=1 (dup s3)", dataset_t, noop, where_sql, 1, 2);
+    }
+    for where_sql in [
+        "attrs_string.region = 'eu'",
+        "attrs_bool.ok = 1",
+        "attrs_bool.ok = CAST(1 AS UInt8)",
+        "attrs_bool.ok IN (0, 1)",
+    ] {
+        assert_delete_and_alter("T=2 (dup s1)", dataset_t, noop, where_sql, 2, 0);
+        assert_delete_and_alter("T=2 (dup s3)", dataset_t, noop, where_sql, 2, 2);
+    }
+
+    // 2. Lines of test 1 whose expected number is 0.
+    assert_delete_and_alter("T NOT ok", dataset_t, noop, "NOT attrs_bool.ok", 0, 0);
+
+    let ok_cap_true = || {
+        vec![make_attr_span(
+            "ok_cap_true",
+            1_790_000_010_000_000_000,
+            vec![("ok", string("True"))],
+        )]
+    };
+    for where_sql in [
+        "attrs_string.ok != 'True'",
+        "attrs_string.ok = 'true'",
+        "attrs_string.ok NOT LIKE 'True'",
+        "attrs_bool.ok NOT IN (true)",
+        "attrs_string.ok NOT IN ('True', 'False')",
+        "attrs_string.ok NOT IN (SELECT 'True')",
+    ] {
+        assert_delete_and_alter("ok='True'", ok_cap_true, noop, where_sql, 0, 0);
+    }
+
+    let ok_lower_true = || {
+        vec![make_attr_span(
+            "ok_lower_true",
+            1_790_000_020_000_000_000,
+            vec![("ok", string("true"))],
+        )]
+    };
+    for where_sql in [
+        "attrs_number.ok > 0",
+        "attrs_number.ok >= 1",
+        "attrs_number.ok < 2",
+        "attrs_number.ok = 1.0",
+        "attrs_number.ok BETWEEN 0 AND 1",
+    ] {
+        assert_delete_and_alter("ok='true'", ok_lower_true, noop, where_sql, 0, 0);
+    }
+
+    let ok_str_one = || {
+        vec![make_attr_span(
+            "ok_str_one",
+            1_790_000_030_000_000_000,
+            vec![("ok", string("1"))],
+        )]
+    };
+    for where_sql in ["attrs_bool.ok = 1", "attrs_bool.ok IN (0, 1)"] {
+        assert_delete_and_alter("ok='1'", ok_str_one, noop, where_sql, 0, 0);
+    }
+
+    let ok_bool_true = || {
+        vec![make_attr_span(
+            "ok_bool_true",
+            1_790_000_040_000_000_000,
+            vec![("ok", Bool(true))],
+        )]
+    };
+    assert_delete_and_alter(
+        "ok=true NOT IN (SELECT 'true')",
+        ok_bool_true,
+        noop,
+        "attrs_bool.ok NOT IN (SELECT 'true')",
+        0,
+        0,
+    );
+
+    let created_at_span = || {
+        vec![make_attr_span(
+            "created",
+            1_790_000_050_000_000_000,
+            vec![("created_at", string("2026-01-01T00:00:00Z"))],
+        )]
+    };
+    assert_delete_and_alter(
+        "created_at string format",
+        created_at_span,
+        noop,
+        "attrs_string.created_at = '2026-01-01 00:00:00'",
+        0,
+        0,
+    );
+
+    let timestamp_span = || {
+        vec![make_attr_span(
+            "ts",
+            1_790_000_060_000_000_000,
+            vec![("timestamp", string("1700000000000"))],
+        )]
+    };
+    assert_delete_and_alter(
+        "timestamp ms vs s",
+        timestamp_span,
+        noop,
+        "attrs_number.timestamp = 1700000000",
+        0,
+        0,
+    );
+
+    let trace_attr_span = || {
+        vec![make_attr_span(
+            "tid",
+            1_790_000_070_000_000_000,
+            vec![("trace_id", string("0123456789abcdef0123456789abcdef"))],
+        )]
+    };
+    assert_delete_and_alter(
+        "attr trace_id dashed vs hex",
+        trace_attr_span,
+        noop,
+        "attrs_string.trace_id = '01234567-89ab-cdef-0123-456789abcdef'",
+        0,
+        0,
+    );
+
+    let customer_text_span = || {
+        vec![make_attr_span(
+            "cust_str",
+            1_790_000_080_000_000_000,
+            vec![("customer", string(r#"{"tier":"gold"}"#))],
+        )]
+    };
+    assert_delete_and_alter(
+        "customer text not parsed",
+        customer_text_span,
+        noop,
+        "attrs_string.customer.tier = 'gold'",
+        0,
+        0,
+    );
+    assert_delete_and_alter(
+        "customer text IS NULL",
+        customer_text_span,
+        noop,
+        "attrs_string.customer.tier IS NULL",
+        1,
+        0,
+    );
+
+    let customer_obj_span = || {
+        let mut inner = BTreeMap::new();
+        inner.insert("tier".to_string(), string("gold"));
+        vec![make_attr_span(
+            "cust_obj",
+            1_790_000_085_000_000_000,
+            vec![("customer", JsonValue::Object(inner))],
+        )]
+    };
+    assert_delete_and_alter(
+        "customer object IS NULL",
+        customer_obj_span,
+        noop,
+        "attrs_string.customer.tier IS NULL",
+        0,
+        0,
+    );
+    assert_delete_and_alter(
+        "customer object eq gold",
+        customer_obj_span,
+        noop,
+        "attrs_string.customer.tier = 'gold'",
+        1,
+        0,
+    );
+
+    let size_obj_span = || {
+        let mut inner = BTreeMap::new();
+        inner.insert("w".to_string(), Int(1));
+        vec![make_attr_span(
+            "size_obj",
+            1_790_000_090_000_000_000,
+            vec![("size", JsonValue::Object(inner))],
+        )]
+    };
+    for where_sql in ["attrs_number.size != 5", "attrs_number.size NOT IN (5)"] {
+        assert_delete_and_alter("size object", size_obj_span, noop, where_sql, 0, 0);
+    }
+
+    let dollar_key_span = || {
+        vec![make_attr_span(
+            "dollar_key",
+            1_790_000_100_000_000_000,
+            vec![("$ai_model", string("gpt-4o"))],
+        )]
+    };
+    assert_delete_and_alter(
+        "$ai_model IS NULL",
+        dollar_key_span,
+        noop,
+        r#"attrs_string."$ai_model" IS NULL"#,
+        0,
+        0,
+    );
+
+    let region_eu_span = || {
+        vec![make_attr_span(
+            "region_eu",
+            1_790_000_110_000_000_000,
+            vec![("region", string("eu"))],
+        )]
+    };
+    assert_delete_and_alter(
+        "$region does not strip $",
+        region_eu_span,
+        noop,
+        r#"attrs_string."$region" = 'eu'"#,
+        0,
+        0,
+    );
+
+    let mixed_regions = || {
+        vec![
+            make_attr_span(
+                "r_str",
+                1_790_000_120_000_000_000,
+                vec![("region", string("eu"))],
+            ),
+            make_attr_span(
+                "r_num",
+                1_790_000_121_000_000_000,
+                vec![("region", Int(5))],
+            ),
+        ]
+    };
+    assert_delete_and_alter(
+        "region > 'm'",
+        mixed_regions,
+        noop,
+        "attrs_string.region > 'm'",
+        0,
+        0,
+    );
+
+    // Array path and dotted object key (including beside a 5,000-attribute span).
+    let array_items_span = || {
+        vec![make_attr_span(
+            "items",
+            1_790_000_125_000_000_000,
+            vec![("items", JsonValue::Array(vec![string("x")]))],
+        )]
+    };
+    assert_delete_and_alter(
+        "items.0 IS NULL",
+        array_items_span,
+        noop,
+        "attrs_string.items.0 IS NULL",
+        0,
+        0,
+    );
+    assert_delete_and_alter(
+        "items.0 = 'x'",
+        array_items_span,
+        noop,
+        "attrs_string.items.0 = 'x'",
+        1,
+        0,
+    );
+
+    let llm_usage_span = || {
+        let mut usage = BTreeMap::new();
+        usage.insert("total".to_string(), Int(5));
+        vec![make_attr_span(
+            "llm_usage",
+            1_790_000_130_000_000_000,
+            vec![("llm.usage", JsonValue::Object(usage))],
+        )]
+    };
+    assert_delete_and_alter(
+        "llm.usage.total IS NULL",
+        llm_usage_span,
+        noop,
+        "attrs_number.llm.usage.total IS NULL",
+        0,
+        0,
+    );
+    assert_delete_and_alter(
+        "llm.usage.total = 5",
+        llm_usage_span,
+        noop,
+        "attrs_number.llm.usage.total = 5",
+        1,
+        0,
+    );
+
+    let llm_usage_beside_wide = || {
+        let mut usage_a = BTreeMap::new();
+        usage_a.insert("total".to_string(), Int(5));
+        let mut usage_b = BTreeMap::new();
+        usage_b.insert("total".to_string(), Int(9));
+        let mut wide_attrs = BTreeMap::new();
+        for i in 0..5_000usize {
+            wide_attrs.insert(format!("k_{i:04}"), Int(i as i64));
+        }
+        wide_attrs.insert("llm.usage".to_string(), JsonValue::Object(usage_b));
+        let wide_span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "wide_5000".to_string(),
+            start_ns: 1_790_000_131_000_000_000,
+            end_ns: 1_790_000_131_001_000_000,
+            attributes: wide_attrs,
+            ..Default::default()
+        };
+        vec![
+            make_attr_span(
+                "llm_usage",
+                1_790_000_130_000_000_000,
+                vec![("llm.usage", JsonValue::Object(usage_a))],
+            ),
+            wide_span,
+        ]
+    };
+    assert_delete_and_alter(
+        "llm.usage.total IS NULL beside 5000-attr span",
+        llm_usage_beside_wide,
+        noop,
+        "attrs_number.llm.usage.total IS NULL",
+        0,
+        0,
+    );
+    assert_delete_and_alter(
+        "llm.usage.total = 5 beside 5000-attr span",
+        llm_usage_beside_wide,
+        noop,
+        "attrs_number.llm.usage.total = 5",
+        1,
+        0,
+    );
+
+    // 3. `name='old' OR ...` lines (expected 1; b deleted, a kept).
+    let ab_spans = || {
+        vec![
+            make_attr_span(
+                "new",
+                1_790_000_140_000_000_000,
+                vec![
+                    ("score", string("n/a")),
+                    ("version", Int(3)),
+                    ("max_score", Int(5)),
+                ],
+            ),
+            make_attr_span("old", 1_790_000_141_000_000_000, vec![]),
+        ]
+    };
+    for where_sql in [
+        "name = 'old' OR attrs_string.version < 'v2'",
+        "name = 'old' OR attrs_string.version < (SELECT 'v2')",
+        "name = 'old' OR attrs_number.score < -1",
+        "name = 'old' OR attrs_number.score < (SELECT 5)",
+        "name = 'old' OR attrs_number.score < now()",
+        "name = 'old' OR attrs_number.score > 2 + 3",
+        "name = 'old' OR attrs_number.score > attrs_number.max_score",
+        "name = 'old' OR coalesce(attrs_number.score, 0) > 5",
+    ] {
+        assert_delete_and_alter("name='old' OR ...", ab_spans, noop, where_sql, 1, 0);
+    }
+
+    // 4. DELETE-only lines.
+    // 4a. ALTER TABLE observations DELETE WHERE observations.attributes.region IS NULL -> 1.
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            noop(db);
+            let spans = dataset_t();
+            ingest_mode(db, &spans, 0, mode);
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT count() FROM observations WHERE observations.attributes.region IS NULL"
+                ),
+                vec![vec![Int(1)]],
+                "SELECT observations count mode={mode:?}"
+            );
+            let res = db
+                .query("ALTER TABLE observations DELETE WHERE observations.attributes.region IS NULL")
+                .unwrap();
+            assert_eq!(
+                res.rows[0][1].as_i64(),
+                Some(1),
+                "ALTER TABLE observations mode={mode:?}"
+            );
+            assert_eq!(
+                rows(db, "SELECT count() FROM spans"),
+                vec![vec![Int(2)]],
+                "ALTER TABLE observations remaining mode={mode:?}"
+            );
+        });
+    }
+
+    // 4b. Multi-action ALTER TABLE spans: fresh context per action -> 1 (s1 deleted).
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            noop(db);
+            let spans = dataset_t();
+            ingest_mode(db, &spans, 0, mode);
+            let res = db
+                .query(
+                    "ALTER TABLE spans DELETE WHERE attrs_string.region = 'us', DELETE WHERE name = 's1'",
+                )
+                .unwrap();
+            assert_eq!(
+                res.rows[0][1].as_i64(),
+                Some(1),
+                "multi-action ALTER mode={mode:?}"
+            );
+            assert_eq!(
+                rows(db, "SELECT name FROM spans ORDER BY name"),
+                vec![vec![string("s2")], vec![string("s3")]],
+                "multi-action ALTER remaining mode={mode:?}"
+            );
+        });
+    }
+
+    // Custom-table control: `ev (id Int64)` with `{"id":2,"attributes":{"region":"eu"}}`:
+    // `DELETE FROM ev WHERE attrs_string.region = 'eu'` must still remove nothing.
+    for flushed in [false, true] {
+        with_uncached_db(|db| {
+            db.query("CREATE TABLE ev (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            let row = BTreeMap::from([
+                ("id".to_string(), Int(2)),
+                (
+                    "attributes".to_string(),
+                    JsonValue::Object(BTreeMap::from([("region".to_string(), string("eu"))])),
+                ),
+            ]);
+            db.insert_custom_rows("ev", vec![row]).unwrap();
+            if flushed {
+                db.flush().unwrap();
+            }
+            let del = db
+                .query("DELETE FROM ev WHERE attrs_string.region = 'eu'")
+                .unwrap();
+            assert_eq!(
+                del.rows[0][1].as_i64(),
+                Some(0),
+                "custom table ev DELETE attrs_string.region='eu' must remove 0 (flushed={flushed})"
+            );
+            assert_eq!(
+                rows(db, "SELECT count() FROM ev"),
+                vec![vec![Int(1)]],
+                "custom table ev row must remain (flushed={flushed})"
+            );
+        });
+    }
+
+    // 4c. region IS NULL AND input_tokens IN (SELECT v FROM limits), v in ('100', 'n/a') -> 1.
+    // The second conjunct holds no attr-map name, so it stays unchanged (unlike OR below).
+    let setup_limits = |db: &TrajectDb| {
+        noop(db);
+        db.query("CREATE TABLE limits (v String) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        db.query("INSERT INTO limits VALUES ('100'), ('n/a')")
+            .unwrap();
+    };
+    assert_delete_and_alter_only(
+        "region IS NULL AND input_tokens IN (SELECT v FROM limits)",
+        dataset_t,
+        setup_limits,
+        "attrs_string.region IS NULL AND input_tokens IN (SELECT v FROM limits)",
+        1,
+        0,
+    );
+
+    // 4d. tool_args.attributes.city = 'Paris': JSON in one span, attribute in another -> 1.
+    let tool_args_spans = || {
+        let mut s_json = make_attr_span("json_span", 1_790_000_150_000_000_000, vec![]);
+        s_json.tool_args = r#"{"attributes":{"city":"Paris"}}"#.to_string();
+        let s_attr = make_attr_span(
+            "attr_span",
+            1_790_000_151_000_000_000,
+            vec![("city", string("Paris")), ("region", string("eu"))],
+        );
+        vec![s_json, s_attr]
+    };
+    assert_delete_and_alter_only(
+        "tool_args.attributes.city='Paris'",
+        tool_args_spans,
+        noop,
+        "tool_args.attributes.city = 'Paris'",
+        1,
+        0,
+    );
+    assert_delete_and_alter_only(
+        "region IS NULL AND tool_args.attributes.city='Paris'",
+        tool_args_spans,
+        noop,
+        "attrs_string.region IS NULL AND tool_args.attributes.city = 'Paris'",
+        1,
+        0,
+    );
+
+    // 4e. Direct Rust span with session_id='c1', empty conversation_id, region='eu':
+    // `conversation_id != 'c1' AND attrs_string.region = 'eu'` removes 0.
+    let conv_fallback_span = || {
+        let mut sp = make_attr_span(
+            "conv_fallback",
+            1_790_000_160_000_000_000,
+            vec![("region", string("eu"))],
+        );
+        sp.session_id = "c1".to_string();
+        sp.conversation_id.clear();
+        vec![sp]
+    };
+    assert_delete_and_alter_only(
+        "conversation_id != 'c1' AND attrs_string.region = 'eu'",
+        conv_fallback_span,
+        noop,
+        "conversation_id != 'c1' AND attrs_string.region = 'eu'",
+        0,
+        0,
+    );
+
+    let _ = tag;
+}
+
+#[test]
+fn attr_map_delete_equals_count_fixture_schema() {
+    run_attr_map_test1_numbers(setup_ch_fixture_spans_v2, "fixture");
+}
+
+#[test]
+fn attr_map_delete_equals_count() {
+    let noop = |_: &TrajectDb| {};
+    let setup_limits = |db: &TrajectDb| {
+        db.query("CREATE TABLE limits (v String) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        db.query("INSERT INTO limits VALUES ('100'), ('n/a')")
+            .unwrap();
+    };
+    run_attr_map_test1_numbers(noop, "default");
+
+    // 5. ClickHouse v2 fixture schema (`002_spans_v2.sql`) and `ALTER TABLE spans ADD COLUMN
+    // attrs_string/attrs_number/attrs_bool` register the three names as added columns; span DELETE
+    // must still keep spans rejected by the scan predicates and match `SELECT count()`.
+    let setup_ch_fixture = setup_ch_fixture_spans_v2;
+    let setup_alter_add_attr_maps = |db: &TrajectDb| {
+        db.query("ALTER TABLE spans ADD COLUMN attrs_string String")
+            .unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN attrs_number Float64")
+            .unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN attrs_bool UInt8")
+            .unwrap();
+    };
+    let dataset_missing_each_map = || {
+        vec![
+            make_attr_span(
+                "m1",
+                1_790_000_200_000_000_000,
+                vec![("region", string("eu")), ("score", Int(1)), ("ok", Bool(true))],
+            ),
+            make_attr_span(
+                "m2",
+                1_790_000_201_000_000_000,
+                vec![("region", string("us")), ("score", Int(2))],
+            ),
+            make_attr_span(
+                "m3",
+                1_790_000_202_000_000_000,
+                vec![("ok", Bool(false))],
+            ),
+        ]
+    };
+    for (schema_label, setup_fn) in [
+        ("ch_fixture_002_spans_v2", setup_ch_fixture as fn(&TrajectDb)),
+        ("alter_add_attr_maps", setup_alter_add_attr_maps as fn(&TrajectDb)),
+    ] {
+        for (where_sql, expected) in [
+            ("attrs_string.region IS NULL", 1),
+            ("spans.attributes.region IS NULL", 1),
+            ("attrs_number.score IS NULL", 1),
+            ("attrs_bool.ok IS NULL", 1),
+        ] {
+            assert_delete_and_alter(
+                &format!("{schema_label}: {where_sql}"),
+                dataset_missing_each_map,
+                setup_fn,
+                where_sql,
+                expected,
+                0,
+            );
+        }
+    }
+
+    // 6. Fold whole WHERE -> `factor_common_or_conjuncts` -> split before compiling conjuncts.
+    for where_sql in [
+        "(attrs_string.region IS NULL AND lower(name) = 's1') OR (attrs_string.region IS NULL AND lower(name) = 's3')",
+        "(attrs_string.region IS NULL AND 1 = 1 AND lower(name) = 's1') OR (attrs_string.region IS NULL AND lower(name) = 's3')",
+    ] {
+        assert_delete_and_alter(
+            "factor common OR lower(name) (dup s1)",
+            dataset_t,
+            noop,
+            where_sql,
+            1,
+            0,
+        );
+        assert_delete_and_alter(
+            "factor common OR lower(name) (dup s3)",
+            dataset_t,
+            noop,
+            where_sql,
+            1,
+            2,
+        );
+    }
+    assert_delete_and_alter(
+        "factor common OR name (dup s1)",
+        dataset_t,
+        noop,
+        "(attrs_string.region IS NULL AND name = 's1') OR (attrs_string.region IS NULL AND name = 's3')",
+        1,
+        0,
+    );
+
+    // 7. Subquery numeric-coercion error in a conjunct holding an attr-map name: must return the
+    // exact same error as `SELECT count()` before anything is deleted or logged.
+    let subq_err_where = "attrs_string.region IS NULL OR input_tokens IN (SELECT v FROM limits)";
+    for mode in SPAN_STORAGE_MODES {
+        for is_alter in [false, true] {
+            with_uncached_db(|db| {
+                setup_limits(db);
+                let spans = dataset_t();
+                ingest_mode(db, &spans, 0, mode);
+                let sel_err = db
+                    .query(&format!("SELECT count() FROM spans WHERE {subq_err_where}"))
+                    .expect_err("SELECT must refuse non-numeric subquery element 'n/a'");
+                let sql = if is_alter {
+                    format!("ALTER TABLE spans DELETE WHERE {subq_err_where}")
+                } else {
+                    format!("DELETE FROM spans WHERE {subq_err_where}")
+                };
+                let del_err = db
+                    .query(&sql)
+                    .expect_err("DELETE/ALTER must refuse non-numeric subquery element 'n/a'");
+                assert_eq!(
+                    del_err.to_string(),
+                    sel_err.to_string(),
+                    "mode={mode:?}, sql={sql}: error must match SELECT"
+                );
+                assert_eq!(
+                    rows(db, "SELECT count() FROM spans"),
+                    vec![vec![Int(3)]],
+                    "mode={mode:?}, sql={sql}: failed DELETE must remove 0 spans"
+                );
+            });
+        }
+    }
+
+    // 8. Regex predicate (`... IS NULL OR attrs_string.note !~ 'keep'`): normal execution equals
+    // `SELECT count()`, while a tripped time limit (`max_query_ms`) or cancellation (`KILL QUERY`)
+    // aborts before deciding/deleting spans.
+    let note_spans = || {
+        let keep_note = "please keep this";
+        vec![
+            make_attr_span(
+                "n1",
+                1_790_000_210_000_000_000,
+                vec![("region", string("eu")), ("note", string(keep_note))],
+            ),
+            make_attr_span(
+                "n2",
+                1_790_000_211_000_000_000,
+                vec![("region", string("eu")), ("note", string(keep_note))],
+            ),
+            make_attr_span(
+                "n3",
+                1_790_000_212_000_000_000,
+                vec![("note", string(keep_note))],
+            ),
+        ]
+    };
+    let regex_where = "attrs_string.region IS NULL OR attrs_string.note !~ 'keep'";
+    assert_delete_and_alter(
+        "regex untripped (dup n1)",
+        note_spans,
+        noop,
+        regex_where,
+        1,
+        0,
+    );
+    assert_delete_and_alter(
+        "regex untripped (dup n3)",
+        note_spans,
+        noop,
+        regex_where,
+        1,
+        2,
+    );
+
+    // Tripped time limit and cancel flag across DELETE and ALTER TABLE ... DELETE WHERE,
+    // flushed/unflushed and with a duplicated span.
+    let heavy_note_spans = || {
+        let keep_note = format!("{}keep", "a".repeat(200_000));
+        (0..24u64)
+            .map(|i| {
+                let mut attrs = vec![("note", string(&keep_note))];
+                if i < 23 {
+                    attrs.push(("region", string("eu")));
+                }
+                make_attr_span(&format!("h{i}"), 1_790_000_300_000_000_000 + i * 1_000_000, attrs)
+            })
+            .collect::<Vec<_>>()
+    };
+    for mode in SPAN_STORAGE_MODES {
+        for is_alter in [false, true] {
+            for is_cancel in [false, true] {
+                let dir = std::env::temp_dir().join(format!(
+                    "subscripts-regex-limit-{}",
+                    SpanId::new_random().to_hex()
+                ));
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                if !is_cancel {
+                    cfg.max_query_ms = Some(15);
+                }
+                let db = TrajectDb::open(cfg).unwrap();
+                let spans = heavy_note_spans();
+                ingest_mode(&db, &spans, 0, mode);
+                let sql = if is_alter {
+                    format!("ALTER TABLE spans DELETE WHERE {regex_where}")
+                } else {
+                    format!("DELETE FROM spans WHERE {regex_where}")
+                };
+                let err = if is_cancel {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let cancel_bg = Arc::clone(&cancel);
+                    let handle = std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        cancel_bg.store(true, Ordering::SeqCst);
+                    });
+                    let res = db.query_with_cancel(&sql, None, "default", Some(cancel));
+                    handle.join().unwrap();
+                    res.expect_err("cancelled DELETE/ALTER must abort")
+                } else {
+                    db.query(&sql)
+                        .expect_err("timed-out DELETE/ALTER must abort")
+                };
+                if is_cancel {
+                    assert!(
+                        matches!(err, DbError::QueryCancelled(_)),
+                        "mode={mode:?}, sql={sql}: expected QueryCancelled, got {err:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(err, DbError::Timeout(_)),
+                        "mode={mode:?}, sql={sql}: expected Timeout, got {err:?}"
+                    );
+                }
+                drop(db);
+
+                let mut cfg_check = DbConfig::new(&dir);
+                cfg_check.enable_query_cache = false;
+                let db_check = TrajectDb::open(cfg_check).unwrap();
+                assert_eq!(
+                    rows(&db_check, "SELECT count() FROM spans"),
+                    vec![vec![Int(spans.len() as i64)]],
+                    "mode={mode:?}, is_cancel={is_cancel}, sql={sql}: aborted DELETE must remove 0 spans"
+                );
+                drop(db_check);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+#[test]
+fn attr_map_output() {
+    // 1. ORDER BY score DESC LIMIT 1 -> s2; also with added column attrs_number,
+    //    nested key `llm.usage.total`, and leading-`$` key `"$score"`.
+    for mode in SPAN_STORAGE_MODES {
+        for with_added_col in [false, true] {
+            with_uncached_db(|db| {
+                if with_added_col {
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_number Map(String, Float64)")
+                        .unwrap();
+                }
+                let spans = dataset_t();
+                ingest_mode(db, &spans, 0, mode);
+                assert_eq!(
+                    rows(db, "SELECT name FROM spans ORDER BY attrs_number.score DESC LIMIT 1"),
+                    vec![vec![string("s2")]],
+                    "ORDER BY score DESC LIMIT 1 (mode={mode:?}, added_col={with_added_col})"
+                );
+            });
+        }
+
+        // Nested dotted key `llm.usage.total` and leading-`$` key `"$score"`.
+        with_uncached_db(|db| {
+            let mk = |name: &str, ts: u64, val: i64| {
+                let mut usage = BTreeMap::new();
+                usage.insert("total".to_string(), Int(val));
+                make_attr_span(
+                    name,
+                    ts,
+                    vec![
+                        ("llm.usage", JsonValue::Object(usage)),
+                        ("$score", Int(val)),
+                    ],
+                )
+            };
+            let spans = vec![
+                mk("s1", 1_790_000_000_000_000_000, 1),
+                mk("s2", 1_790_000_001_000_000_000, 3),
+                mk("s3", 1_790_000_002_000_000_000, 2),
+            ];
+            ingest_mode(db, &spans, 0, mode);
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT name FROM spans ORDER BY attrs_number.llm.usage.total DESC LIMIT 1"
+                ),
+                vec![vec![string("s2")]],
+                "ORDER BY llm.usage.total DESC LIMIT 1 (mode={mode:?})"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    r#"SELECT name FROM spans ORDER BY attrs_number."$score" DESC LIMIT 1"#
+                ),
+                vec![vec![string("s2")]],
+                "ORDER BY \"$score\" DESC LIMIT 1 (mode={mode:?})"
+            );
+        });
+    }
+
+    // 2. CASE WHEN ok = 1 grouped (s1 first AND s2 first; normal AND spill threshold 1):
+    //    good 2, bad 1.
+    for mode in SPAN_STORAGE_MODES {
+        for s2_first in [false, true] {
+            for spill_one in [false, true] {
+                let dir = std::env::temp_dir().join(format!(
+                    "subscripts-case-spill-{}",
+                    SpanId::new_random().to_hex()
+                ));
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                if spill_one {
+                    cfg.query_spill_threshold_bytes = Some(1);
+                }
+                let db = TrajectDb::open(cfg).unwrap();
+                let mut spans = dataset_t();
+                if s2_first {
+                    spans.swap(0, 1);
+                }
+                ingest_mode(&db, &spans, 0, mode);
+                let out = rows(
+                    &db,
+                    "SELECT CASE WHEN attrs_bool.ok = 1 THEN 'good' ELSE 'bad' END AS g, count() \
+                     FROM spans \
+                     GROUP BY CASE WHEN attrs_bool.ok = 1 THEN 'good' ELSE 'bad' END \
+                     ORDER BY g",
+                );
+                assert_eq!(
+                    out,
+                    vec![vec![string("bad"), Int(1)], vec![string("good"), Int(2)]],
+                    "CASE WHEN ok=1 grouped (mode={mode:?}, s2_first={s2_first}, spill={spill_one})"
+                );
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    // 3. Two spans `{"ok":1}`, GROUP BY ok HAVING ok=1: (1,2); !=1: none.
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            let spans = vec![
+                make_attr_span("a", 1_790_000_000_000_000_000, vec![("ok", Int(1))]),
+                make_attr_span("b", 1_790_000_001_000_000_000, vec![("ok", Int(1))]),
+            ];
+            ingest_mode(db, &spans, 0, mode);
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT attrs_bool.ok, count() FROM spans GROUP BY attrs_bool.ok HAVING attrs_bool.ok = 1"
+                ),
+                vec![vec![Int(1), Int(2)]],
+                "GROUP BY ok HAVING ok=1 (mode={mode:?})"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT attrs_bool.ok, count() FROM spans GROUP BY attrs_bool.ok HAVING attrs_bool.ok != 1"
+                ),
+                Vec::<Vec<JsonValue>>::new(),
+                "GROUP BY ok HAVING ok!=1 (mode={mode:?})"
+            );
+        });
+    }
+
+    // 4. row_number() OVER(PARTITION BY region ORDER BY score): 1, 2, 1.
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            let spans = dataset_t();
+            ingest_mode(db, &spans, 0, mode);
+            let out = rows(
+                db,
+                "SELECT name, row_number() OVER (PARTITION BY attrs_string.region ORDER BY attrs_number.score) \
+                 FROM spans ORDER BY name",
+            );
+            assert_eq!(
+                out,
+                vec![
+                    vec![string("s1"), Int(1)],
+                    vec![string("s2"), Int(2)],
+                    vec![string("s3"), Int(1)],
+                ],
+                "row_number() OVER(PARTITION BY region ORDER BY score) (mode={mode:?})"
+            );
+        });
+    }
+
+    // 5. WITH ROLLUP + HAVING over a non-column grouped expression: an OK span first must NOT
+    //    leak `status || 'x'` from the first span into the grand total row.
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            let mut s_ok = make_attr_span("ok_first", 1_790_000_000_000_000_000, vec![]);
+            s_ok.status = trajectdb::model::span::SpanStatus::Ok;
+            let mut s_err = make_attr_span("err_second", 1_790_000_001_000_000_000, vec![]);
+            s_err.status = trajectdb::model::span::SpanStatus::Error;
+            let spans = vec![s_ok, s_err];
+            ingest_mode(db, &spans, 0, mode);
+            let out = rows(
+                db,
+                "SELECT status, status || 'x', count() \
+                 FROM spans \
+                 GROUP BY status, status || 'x' WITH ROLLUP \
+                 HAVING status || 'x' = 'OKx'",
+            );
+            assert!(
+                !out.iter().any(|r| matches!(r[0], Null)),
+                "WITH ROLLUP HAVING status || 'x' = 'OKx' must not emit a grand total row (mode={mode:?}): {out:?}"
+            );
+            assert!(
+                out.contains(&vec![string("OK"), string("OKx"), Int(1)]),
+                "expected detail group ('OK', 'OKx', 1) (mode={mode:?}): {out:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn attr_map_fixture_schema_http_ingest() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use trajectdb::server::http::spawn_server;
+
+    fn http_post_spans(addr: &str, rows_json: &[String]) {
+        let body = format!("[{}]", rows_json.join(","));
+        let mut stream = TcpStream::connect(addr).expect("tcp connect");
+        let req = format!(
+            "POST /api/v1/spans HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).expect("http write");
+        stream.flush().expect("http flush");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("http read");
+        let text = String::from_utf8_lossy(&raw);
+        let status: u16 = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            status == 200 || status == 201,
+            "POST /api/v1/spans failed: status={status} resp={text}"
+        );
+    }
+
+    fn apply_fixture_schema(db: &TrajectDb) {
+        let ddl = include_str!("fixtures/clickhouse_v2_schema_40/002_spans_v2.sql");
+        for stmt in trajectdb::storage::migrations::split_sql_statements(ddl) {
+            db.query_as_role_clickhouse_dialect(&stmt, None)
+                .unwrap_or_else(|e| panic!("002_spans_v2.sql failed: {e}\nSQL: {stmt}"));
+        }
+    }
+
+    let trace = "4a5b6c7d8e9f40a1b2c3d4e5f6a7b8c9";
+    for flushed in [false, true] {
+        // 1. Spans sent with `attributes`: coalesce(attrs_string.region, '') = '' as DELETE,
+        //    ALTER DELETE, and SELECT gives 1 on T, also as `s.attrs_string.region` over `spans AS s`.
+        for is_alter in [false, true] {
+            for dedup in [false, true] {
+                with_uncached_db(|db| {
+                    apply_fixture_schema(db);
+                    let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+                    let t_rows = vec![
+                        format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60001","name":"s1","start_ns":1790000000000000000,"end_ns":1790000000001000000,"attributes":{{"region":"eu","ok":true,"score":1}}}}"#
+                        ),
+                        format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60002","name":"s2","start_ns":1790000001000000000,"end_ns":1790000001001000000,"attributes":{{"region":"eu","ok":"true","score":3}}}}"#
+                        ),
+                        format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60003","name":"s3","start_ns":1790000002000000000,"end_ns":1790000002001000000,"attributes":{{"ok":1,"score":2}}}}"#
+                        ),
+                    ];
+                    http_post_spans(&http.addr, &t_rows);
+                    if dedup {
+                        if flushed {
+                            db.flush().unwrap();
+                        }
+                        http_post_spans(&http.addr, &t_rows[..1]);
+                    }
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    assert_eq!(
+                        rows(
+                            db,
+                            "SELECT count() FROM spans WHERE coalesce(attrs_string.region, '') = ''"
+                        ),
+                        vec![vec![Int(1)]],
+                        "fixture coalesce SELECT (flushed={flushed}, dedup={dedup})"
+                    );
+                    assert_eq!(
+                        rows(
+                            db,
+                            "SELECT count() FROM spans AS s WHERE coalesce(s.attrs_string.region, '') = ''"
+                        ),
+                        vec![vec![Int(1)]],
+                        "fixture coalesce SELECT spans AS s (flushed={flushed}, dedup={dedup})"
+                    );
+                    let del_sql = if is_alter {
+                        "ALTER TABLE spans DELETE WHERE coalesce(attrs_string.region, '') = ''"
+                    } else {
+                        "DELETE FROM spans WHERE coalesce(attrs_string.region, '') = ''"
+                    };
+                    let affected = db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap();
+                    assert_eq!(
+                        affected, 1,
+                        "fixture coalesce {del_sql} (flushed={flushed}, dedup={dedup})"
+                    );
+                    assert_eq!(
+                        rows(db, "SELECT name FROM spans ORDER BY name"),
+                        vec![vec![string("s1")], vec![string("s2")]],
+                        "fixture coalesce remaining (flushed={flushed}, dedup={dedup})"
+                    );
+                    http.stop();
+                });
+            }
+        }
+
+        // 2. Spans sent with `attrs_bool`: `SELECT name ... WHERE attrs_bool.ok = 1` still finds them.
+        for dedup in [false, true] {
+            with_uncached_db(|db| {
+                apply_fixture_schema(db);
+                let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+                let bool_rows = vec![
+                    format!(
+                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60011","name":"b_true","start_ns":1790000010000000000,"end_ns":1790000010001000000,"attrs_bool":{{"ok":true}}}}"#
+                    ),
+                    format!(
+                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60012","name":"b_one","start_ns":1790000011000000000,"end_ns":1790000011001000000,"attrs_bool":{{"ok":1}}}}"#
+                    ),
+                    format!(
+                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60013","name":"b_false","start_ns":1790000012000000000,"end_ns":1790000012001000000,"attrs_bool":{{"ok":false}}}}"#
+                    ),
+                    format!(
+                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60014","name":"b_zero","start_ns":1790000013000000000,"end_ns":1790000013001000000,"attrs_bool":{{"ok":0}}}}"#
+                    ),
+                ];
+                http_post_spans(&http.addr, &bool_rows);
+                if dedup {
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    http_post_spans(&http.addr, &bool_rows[..1]);
+                }
+                if flushed {
+                    db.flush().unwrap();
+                }
+                assert_eq!(
+                    rows(db, "SELECT name FROM spans WHERE attrs_bool.ok = 1 ORDER BY name"),
+                    vec![vec![string("b_one")], vec![string("b_true")]],
+                    "fixture attrs_bool.ok = 1 (flushed={flushed}, dedup={dedup})"
+                );
+                http.stop();
+            });
+        }
+
+        fn apply_string_attrs_schema(db: &TrajectDb) {
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string String")
+                .unwrap();
+        }
+
+        // 3. Added `attrs_string` column over HTTP (both fixture Map schema and `attrs_string String`),
+        //    DELETE and ALTER, flushed and unflushed:
+        //    - `$`-prefixed key preservation (`$region`, `$ai_model`, 3,000-char `$ai_input`)
+        //    - 3,000-char `note` under qualified, mixed-case, and `observations` spellings
+        let long_note = "a".repeat(3_000);
+        let note_eq_where = format!("attrs_string.note = '{long_note}'");
+        type SchemaSetup = fn(&TrajectDb);
+        let schemas: &[(&str, SchemaSetup)] = &[
+            ("fixture_map", apply_fixture_schema),
+            ("alter_string", apply_string_attrs_schema),
+        ];
+        for &(schema_tag, apply_schema) in schemas {
+            let cases: &[(&str, &str, &str, i64, i64)] = &[
+                (
+                    r#""attrs_string":{"region":"eu"}"#,
+                    "spans",
+                    r#"attrs_string."$region" = 'eu'"#,
+                    0,
+                    1,
+                ),
+                (
+                    r#""attrs_string":{"ai_model":"x"}"#,
+                    "spans",
+                    r#"attrs_string."$ai_model" IS NULL"#,
+                    1,
+                    0,
+                ),
+            ];
+            let long_dollar_payload = format!(r#""attrs_string":{{"$ai_input":"{long_note}"}}"#);
+            let long_note_payload = format!(r#""attrs_string":{{"note":"{long_note}"}}"#);
+            let long_cases: Vec<(&str, &str, &str, i64, i64)> = vec![
+                (
+                    long_dollar_payload.as_str(),
+                    "spans",
+                    r#"attrs_string."$ai_input" IS NULL"#,
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    "coalesce(attrs_string.note, '') = ''",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    "attrs_string.note IS NULL",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    "attrs_string.note IS NULL AND lower(name) = 'long_note'",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    "spans.attrs_string.note IS NULL",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    "default.spans.attrs_string.note IS NULL",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    "Attrs_String.note IS NULL",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "observations",
+                    "observations.attrs_string.note IS NULL",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    note_eq_where.as_str(),
+                    1,
+                    0,
+                ),
+            ];
+            for &(payload_field, table_name, where_sql, expected_del, expected_rem) in
+                cases.iter().chain(long_cases.iter())
+            {
+                let alter_modes: &[bool] = if table_name == "observations" {
+                    &[true]
+                } else {
+                    &[false, true]
+                };
+                for &is_alter in alter_modes {
+                    with_uncached_db(|db| {
+                        apply_schema(db);
+                        let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+                        let note_rows = vec![format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60021","name":"long_note","start_ns":1790000020000000000,"end_ns":1790000020001000000,{payload_field}}}"#
+                        )];
+                        http_post_spans(&http.addr, &note_rows);
+                        if flushed {
+                            db.flush().unwrap();
+                        }
+                        let del_sql = if is_alter {
+                            format!("ALTER TABLE {table_name} DELETE WHERE {where_sql}")
+                        } else {
+                            format!("DELETE FROM {table_name} WHERE {where_sql}")
+                        };
+                        let affected = db.query(&del_sql).unwrap().rows[0][1].as_i64().unwrap();
+                        assert_eq!(
+                            affected, expected_del,
+                            "{schema_tag} {del_sql} affected (flushed={flushed})"
+                        );
+                        assert_eq!(
+                            rows(db, "SELECT count() FROM spans"),
+                            vec![vec![Int(expected_rem)]],
+                            "{schema_tag} {del_sql} remaining (flushed={flushed})"
+                        );
+                        http.stop();
+                    });
+                }
+            }
+        }
+
+        // 4. ORDER BY attrs_string.note and Attrs_String.note ASC/DESC LIMIT 1 and 2 over three
+        //    3,000-char notes ('a', 'b', 'c') and one short note, flushed and not, with and
+        //    without dedup (for both fixture Map schema and `attrs_string String`):
+        //    must match the same query without LIMIT.
+        for &(schema_tag, apply_schema) in schemas {
+            for dedup in [false, true] {
+                with_uncached_db(|db| {
+                    apply_schema(db);
+                    let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+                    let note_a = "a".repeat(3_000);
+                    let note_b = "b".repeat(3_000);
+                    let note_c = "c".repeat(3_000);
+                    let note_short = "bz";
+                    // Deliberately insert in unsorted order (nb, na, nc, ns) so first-span-read fails.
+                    let note_rows = vec![
+                        format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60031","name":"nb","start_ns":1790000030000000000,"end_ns":1790000030001000000,"attrs_string":{{"note":"{note_b}"}}}}"#
+                        ),
+                        format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60032","name":"na","start_ns":1790000031000000000,"end_ns":1790000031001000000,"attrs_string":{{"note":"{note_a}"}}}}"#
+                        ),
+                        format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60033","name":"nc","start_ns":1790000032000000000,"end_ns":1790000032001000000,"attrs_string":{{"note":"{note_c}"}}}}"#
+                        ),
+                        format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60034","name":"ns","start_ns":1790000033000000000,"end_ns":1790000033001000000,"attrs_string":{{"note":"{note_short}"}}}}"#
+                        ),
+                    ];
+                    http_post_spans(&http.addr, &note_rows);
+                    if dedup {
+                        if flushed {
+                            db.flush().unwrap();
+                        }
+                        http_post_spans(&http.addr, &note_rows[..1]);
+                    }
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    for col_expr in ["attrs_string.note", "Attrs_String.note"] {
+                        for (dir, expected_all) in [
+                            (
+                                "ASC",
+                                vec![
+                                    vec![string("na")],
+                                    vec![string("nb")],
+                                    vec![string("ns")],
+                                    vec![string("nc")],
+                                ],
+                            ),
+                            (
+                                "DESC",
+                                vec![
+                                    vec![string("nc")],
+                                    vec![string("ns")],
+                                    vec![string("nb")],
+                                    vec![string("na")],
+                                ],
+                            ),
+                        ] {
+                            let full_sql =
+                                format!("SELECT name FROM spans ORDER BY {col_expr} {dir}");
+                            let full = rows(db, &full_sql);
+                            assert_eq!(
+                                full, expected_all,
+                                "{schema_tag} full ORDER BY {col_expr} {dir} (flushed={flushed}, dedup={dedup})"
+                            );
+                            for lim in [1usize, 2usize] {
+                                let lim_sql = format!(
+                                    "SELECT name FROM spans ORDER BY {col_expr} {dir} LIMIT {lim}"
+                                );
+                                let limited = rows(db, &lim_sql);
+                                assert_eq!(
+                                    limited,
+                                    full[..lim].to_vec(),
+                                    "{schema_tag} ORDER BY {col_expr} {dir} LIMIT {lim} must match without LIMIT (flushed={flushed}, dedup={dedup})"
+                                );
+                            }
+                        }
+                    }
+                    http.stop();
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn attr_map_added_col_default_between_and_rollup_having() {
+    // 1. DEFAULT on an added virtual attribute map column does not synthesize attribute keys for
+    //    keyed span DELETE / ALTER DELETE predicates (matching `SELECT count()`).
+    for mode in SPAN_STORAGE_MODES {
+        for is_alter in [false, true] {
+            with_uncached_db(|db| {
+                db.query_as_role_clickhouse_dialect(
+                    "ALTER TABLE spans ADD COLUMN attrs_string Map(String, String) DEFAULT map('region', 'eu')",
+                    None,
+                )
+                .unwrap();
+                let sp = make_attr_span("no_attrs", 1_790_000_000_000_000_000, vec![]);
+                ingest_mode(db, &[sp], 0, mode);
+                if matches!(mode, SpanStorageMode::Unflushed | SpanStorageMode::Flushed) {
+                    assert_eq!(
+                        rows(db, "SELECT count() FROM spans WHERE attrs_string.region = 'eu'"),
+                        vec![vec![Int(0)]],
+                        "count() with DEFAULT map('region','eu') on empty span (mode={mode:?})"
+                    );
+                }
+                let del_sql = if is_alter {
+                    "ALTER TABLE spans DELETE WHERE attrs_string.region = 'eu'"
+                } else {
+                    "DELETE FROM spans WHERE attrs_string.region = 'eu'"
+                };
+                let affected = db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap();
+                assert_eq!(
+                    affected, 0,
+                    "{del_sql} with DEFAULT map('region','eu') must remove 0 spans (mode={mode:?})"
+                );
+                assert_eq!(
+                    rows(db, "SELECT count() FROM spans"),
+                    vec![vec![Int(1)]],
+                    "span without attributes must remain after {del_sql} (mode={mode:?})"
+                );
+            });
+        }
+    }
+
+    // 2. Added JSON column `payload` with `{"attributes":{"count":"n/a"}}`:
+    //    `payload.attributes.count BETWEEN input_tokens AND output_tokens` must report the same
+    //    invalid comparison error as `>=`, not silently suppress it.
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            db.query("ALTER TABLE spans ADD COLUMN payload JSON")
+                .unwrap();
+            let payload_val =
+                trajectdb::codec::json::parse(r#"{"attributes":{"count":"n/a"}}"#).unwrap();
+            let mut sp = make_attr_span(
+                "s_payload",
+                1_790_000_000_000_000_000,
+                vec![("payload", payload_val)],
+            );
+            sp.input_tokens = 10;
+            sp.output_tokens = 20;
+            ingest_mode(db, &[sp], 0, mode);
+            assert!(
+                db.query(
+                    "SELECT name FROM spans WHERE payload.attributes.count >= input_tokens"
+                )
+                .is_err(),
+                "payload.attributes.count >= input_tokens must report invalid comparison (mode={mode:?})"
+            );
+            assert!(
+                db.query(
+                    "SELECT name FROM spans WHERE payload.attributes.count BETWEEN input_tokens AND output_tokens"
+                )
+                .is_err(),
+                "payload.attributes.count BETWEEN input_tokens AND output_tokens must report invalid comparison (mode={mode:?})"
+            );
+        });
+    }
+
+    // 3. WITH ROLLUP + HAVING on an attribute map key (and with `attrs_string.region || 'x'` as
+    //    second key): first span 'eu', then 'eu' and 'us' must NOT emit the grand total row.
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            let spans = vec![
+                make_attr_span(
+                    "eu_1",
+                    1_790_000_000_000_000_000,
+                    vec![("region", string("eu"))],
+                ),
+                make_attr_span(
+                    "eu_2",
+                    1_790_000_001_000_000_000,
+                    vec![("region", string("eu"))],
+                ),
+                make_attr_span(
+                    "us_1",
+                    1_790_000_002_000_000_000,
+                    vec![("region", string("us"))],
+                ),
+            ];
+            ingest_mode(db, &spans, 0, mode);
+
+            let single = rows(
+                db,
+                "SELECT attrs_string.region, count()                  FROM spans                  GROUP BY attrs_string.region WITH ROLLUP                  HAVING attrs_string.region = 'eu'",
+            );
+            assert_eq!(
+                single,
+                vec![vec![string("eu"), Int(2)]],
+                "WITH ROLLUP HAVING attrs_string.region = 'eu' must exclude grand total (mode={mode:?})"
+            );
+
+            let with_expr_having_concat = rows(
+                db,
+                "SELECT attrs_string.region, attrs_string.region || 'x', count()                  FROM spans                  GROUP BY attrs_string.region, attrs_string.region || 'x' WITH ROLLUP                  HAVING attrs_string.region || 'x' = 'eux'",
+            );
+            assert!(
+                !with_expr_having_concat.iter().any(|r| matches!(r[0], Null)),
+                "WITH ROLLUP HAVING attrs_string.region || 'x' = 'eux' must exclude grand total (mode={mode:?}): {with_expr_having_concat:?}"
+            );
+            assert!(
+                with_expr_having_concat.contains(&vec![string("eu"), string("eux"), Int(2)]),
+                "expected detail row ('eu', 'eux', 2) (mode={mode:?}): {with_expr_having_concat:?}"
+            );
+
+            let with_expr_having_key = rows(
+                db,
+                "SELECT attrs_string.region, attrs_string.region || 'x', count()                  FROM spans                  GROUP BY attrs_string.region, attrs_string.region || 'x' WITH ROLLUP                  HAVING attrs_string.region = 'eu'",
+            );
+            assert!(
+                !with_expr_having_key.iter().any(|r| matches!(r[0], Null)),
+                "WITH ROLLUP HAVING attrs_string.region = 'eu' with second key must exclude grand total (mode={mode:?}): {with_expr_having_key:?}"
+            );
+            assert!(
+                with_expr_having_key.contains(&vec![string("eu"), string("eux"), Int(2)]),
+                "expected detail row ('eu', 'eux', 2) with HAVING region = 'eu' (mode={mode:?}): {with_expr_having_key:?}"
+            );
+        });
+    }
+}
+
 #[test]
 fn derived_exact_name_rewrite_memory_budget_2k_spans() {
     let dir = std::env::temp_dir().join(format!(
@@ -2591,4 +4269,203 @@ fn derived_dotted_and_lookup_matrix_flushed_and_unflushed() {
             assert_eq!(r_flushed, vec![vec![Null, Int(3)]], "case 107 expected NULL group with count 3");
         });
     });
+}
+
+#[test]
+fn test_delete_metadata_resource_attrs_attributes_extra_matrix() {
+    let make_json_span = |tid: TraceId, name: &str, start_ns: u64, extra: &str| -> Span {
+        let sid = SpanId::new_random();
+        let body = if extra.is_empty() {
+            format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"{name}","kind":"LLM","status":"OK","start_ns":{start_ns},"end_ns":{}}}"#,
+                tid.to_hex(),
+                sid.to_hex(),
+                start_ns + 1_000,
+            )
+        } else {
+            format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"{name}","kind":"LLM","status":"OK","start_ns":{start_ns},"end_ns":{},{extra}}}"#,
+                tid.to_hex(),
+                sid.to_hex(),
+                start_ns + 1_000,
+            )
+        };
+        Span::from_json(&trajectdb::codec::json::parse(&body).unwrap()).unwrap()
+    };
+
+    let make_three_for_map = |extra_on_first: &str, first_last: bool| -> Vec<Span> {
+        let tid = TraceId::new_random();
+        let s1 = make_json_span(tid, "s1", 1_791_000_001_000_000_000, extra_on_first);
+        let s2 = make_json_span(tid, "s2", 1_791_000_002_000_000_000, "");
+        let s3 = make_json_span(tid, "s3", 1_791_000_003_000_000_000, "");
+        if first_last {
+            vec![s2, s3, s1]
+        } else {
+            vec![s1, s2, s3]
+        }
+    };
+
+    let run_delete_case = |label: &str,
+                           setup: &dyn Fn(&TrajectDb),
+                           spans: Vec<Span>,
+                           where_sql: &str,
+                           flushed: bool,
+                           is_alter: bool,
+                           expected_removed: i64| {
+        with_uncached_db(|db| {
+            setup(db);
+            let total = spans.len() as i64;
+            db.ingest_spans(spans).unwrap();
+            if flushed {
+                db.flush().unwrap();
+            }
+            let sql = if is_alter {
+                format!("ALTER TABLE spans DELETE WHERE {where_sql}")
+            } else {
+                format!("DELETE FROM spans WHERE {where_sql}")
+            };
+            let res = db
+                .query(&sql)
+                .unwrap_or_else(|e| panic!("{label} (flushed={flushed}, sql={sql}): {e:?}"));
+            let deleted = res.rows[0][1].as_i64().unwrap();
+            assert_eq!(
+                deleted, expected_removed,
+                "{label} (flushed={flushed}, sql={sql}): deleted count mismatch"
+            );
+            assert_eq!(
+                rows(db, "SELECT count() FROM spans"),
+                vec![vec![Int(total - expected_removed)]],
+                "{label} (flushed={flushed}, sql={sql}): remaining count mismatch"
+            );
+        });
+    };
+
+    let noop = |_: &TrajectDb| {};
+
+    for flushed in [false, true] {
+        for is_alter in [false, true] {
+            // 1. metadata map: dotted, arrow, subscript, mapContains, uppercase, qualified,
+            //    plus JSONHas / JSONExtractString / mapKeys / mapValues.
+            let meta_extra = r#""metadata":{"environment":"prod","region":"eu"}"#;
+            for where_sql in [
+                "metadata.region IS NULL",
+                "metadata.environment IS NULL",
+                "metadata->'region' IS NULL",
+                "metadata['region'] IS NULL",
+                "NOT mapContains(metadata, 'region')",
+                "METADATA.region IS NULL",
+                "spans.metadata.region IS NULL",
+                "NOT JSONHas(metadata, 'region')",
+                "JSONExtractString(metadata, 'region') IS NULL",
+                "empty(mapKeys(metadata))",
+                "empty(mapValues(metadata))",
+            ] {
+                run_delete_case(
+                    "metadata_map",
+                    &noop,
+                    make_three_for_map(meta_extra, false),
+                    where_sql,
+                    flushed,
+                    is_alter,
+                    2,
+                );
+            }
+
+            // 2. resource_attrs map: region in all forms -> 2.
+            let res_extra = r#""resource_attrs":{"region":"eu"}"#;
+            for where_sql in [
+                "resource_attrs.region IS NULL",
+                "resource_attrs->'region' IS NULL",
+                "resource_attrs['region'] IS NULL",
+                "NOT mapContains(resource_attrs, 'region')",
+                "RESOURCE_ATTRS.region IS NULL",
+                "spans.resource_attrs.region IS NULL",
+            ] {
+                run_delete_case(
+                    "resource_attrs_map",
+                    &noop,
+                    make_three_for_map(res_extra, false),
+                    where_sql,
+                    flushed,
+                    is_alter,
+                    2,
+                );
+            }
+
+            // 3. attributes_extra map: region in all forms -> 2.
+            let ae_extra = r#""attributes_extra":{"region":"eu"}"#;
+            for where_sql in [
+                "attributes_extra.region IS NULL",
+                "attributes_extra->'region' IS NULL",
+                "attributes_extra['region'] IS NULL",
+                "NOT mapContains(attributes_extra, 'region')",
+                "ATTRIBUTES_EXTRA.region IS NULL",
+                "spans.attributes_extra.region IS NULL",
+            ] {
+                run_delete_case(
+                    "attributes_extra_map",
+                    &noop,
+                    make_three_for_map(ae_extra, false),
+                    where_sql,
+                    flushed,
+                    is_alter,
+                    2,
+                );
+            }
+
+            // 4. Scalar subquery with 2 rows in `t`: span with region sent first AND sent last -> 2.
+            let setup_two_row_t = |db: &TrajectDb| {
+                db.query("CREATE TABLE t (v String) ENGINE = MergeTree ORDER BY v")
+                    .unwrap();
+                db.query("INSERT INTO t (v) VALUES ('a'), ('b')").unwrap();
+            };
+            for region_last in [false, true] {
+                run_delete_case(
+                    if region_last {
+                        "scalar_subq_region_last"
+                    } else {
+                        "scalar_subq_region_first"
+                    },
+                    &setup_two_row_t,
+                    make_three_for_map(meta_extra, region_last),
+                    "metadata.region IS NULL OR name = (SELECT v FROM t)",
+                    flushed,
+                    is_alter,
+                    2,
+                );
+            }
+
+            // 5. `name = 's1' OR metadata.region = 'us'` -> 1; `metadata.region = 'eu'` -> 0.
+            run_delete_case(
+                "or_name_eq_s1",
+                &noop,
+                make_three_for_map(meta_extra, false),
+                "name = 's1' OR metadata.region = 'us'",
+                flushed,
+                is_alter,
+                1,
+            );
+            run_delete_case(
+                "metadata_eq_eu_keeps_all",
+                &noop,
+                make_three_for_map(meta_extra, false),
+                "metadata.region = 'eu'",
+                flushed,
+                is_alter,
+                0,
+            );
+
+            // 6. Nested path `tool_args.metadata.region = 'eu'` must NOT be rewritten -> 1.
+            let tool_args_extra = r#""tool_args":{"metadata":{"region":"eu"}}"#;
+            run_delete_case(
+                "tool_args_nested_metadata",
+                &noop,
+                make_three_for_map(tool_args_extra, false),
+                "tool_args.metadata.region = 'eu'",
+                flushed,
+                is_alter,
+                1,
+            );
+        }
+    }
 }

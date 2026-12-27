@@ -59653,6 +59653,256 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn level1_gate_accepts_long_attrs_string_retries_rest_and_jsoneachrow() -> Result<()> {
+        let dir = temp_dir("l1_long_attrs_string_retries");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mgr = MultiRaftManager::new(1, dir.join("raft"), "127.0.0.1:0");
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft").join("shard_0"),
+            Arc::clone(&db),
+        );
+        cfg.preserve_downgrade = true;
+        let group = mgr.open_and_add_shard(cfg)?;
+        let _ = group.trigger_election()?;
+        group.apply_committed()?;
+        assert_eq!(
+            group.apply_level(),
+            crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+        );
+
+        group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)".into(),
+                    None,
+                ),
+                None,
+            )?
+            .expect("ADD COLUMN attrs_string commits");
+        group.apply_committed()?;
+
+        let http_cmd = |path: &str, query: &str, body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            body_b64: crate::codec::base64::base64_encode(body),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+
+        let assert_refused = |err: DbError, label: &str| match err {
+            DbError::Unavailable {
+                reason,
+                ambiguous,
+                msg,
+                ..
+            } => {
+                assert_eq!(
+                    reason, "mixed_version_gate",
+                    "{label}: expected mixed_version_gate, got {reason:?}: {msg}"
+                );
+                assert!(
+                    !ambiguous,
+                    "{label}: pre-log refusal must set ambiguous=false: {msg}"
+                );
+            }
+            other => panic!("{label}: expected Unavailable(mixed_version_gate), got {other:?}"),
+        };
+
+        let tid = TraceId::new_random();
+        let long_a = "a".repeat(3000);
+        let long_a_changed = "z".repeat(3000);
+        let long_b = "b".repeat(3000);
+        let long_b_changed = "y".repeat(3000);
+
+        // 1. REST `/api/v1/spans?dedup_span_id=1` with `_version: 1` and long attrs_string text.
+        let rest_sid = SpanId::new_random();
+        let rest_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"rest_long","start_ns":1764000000000000000,"_version":1,"attrs_string":{{"note":"{long_a}","cfg":{{"a":1}}}}}}"#,
+            tid.to_hex(),
+            rest_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans", "dedup_span_id=1", rest_body.as_bytes()),
+                None,
+            )?
+            .expect("initial REST long attrs_string write commits");
+        group.apply_committed()?;
+
+        let rest_stored = db
+            .get_trace_spans(&tid)?
+            .into_iter()
+            .find(|s| s.span_id == rest_sid)
+            .expect("REST span must be stored after apply");
+        assert!(
+            !rest_stored.attributes.contains_key("note"),
+            "level-1 apply must keep pruning long attrs_string.note from attributes"
+        );
+        assert!(
+            !rest_stored.attributes.contains_key("cfg"),
+            "level-1 apply must keep pruning object attrs_string.cfg from attributes"
+        );
+
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans", "dedup_span_id=1", rest_body.as_bytes()),
+                None,
+            )?
+            .expect("identical REST retry at level 1 must be accepted");
+        group.apply_committed()?;
+
+        let rest_changed = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"rest_long","start_ns":1764000000000000000,"_version":1,"attrs_string":{{"note":"{long_a_changed}","cfg":{{"a":1}}}}}}"#,
+            tid.to_hex(),
+            rest_sid.to_hex(),
+        );
+        let rest_err = group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans", "dedup_span_id=1", rest_changed.as_bytes()),
+                None,
+            )
+            .expect_err("changed REST payload at _version 1 must still be refused");
+        assert_refused(rest_err, "REST changed attrs_string");
+
+        // 2. ClickHouse HTTP `JSONEachRow` with `_version: 1` and long attrs_string text.
+        let ch_sid = SpanId::new_random();
+        let ch_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"ch_long","start_ns":1764000001000000000,"_version":1,"is_deleted":0,"attrs_string":{{"note":"{long_b}","cfg":{{"a":1}}}}}}"#,
+            tid.to_hex(),
+            ch_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(
+                http_cmd(
+                    "/",
+                    "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                    ch_body.as_bytes(),
+                ),
+                None,
+            )?
+            .expect("initial JSONEachRow long attrs_string write commits");
+        group.apply_committed()?;
+
+        let ch_stored = db
+            .get_trace_spans(&tid)?
+            .into_iter()
+            .find(|s| s.span_id == ch_sid)
+            .expect("JSONEachRow span must be stored after apply");
+        assert!(
+            !ch_stored.attributes.contains_key("note"),
+            "level-1 JSONEachRow apply must keep pruning long attrs_string.note from attributes"
+        );
+        assert!(
+            !ch_stored.attributes.contains_key("cfg"),
+            "level-1 JSONEachRow apply must keep pruning object attrs_string.cfg from attributes"
+        );
+
+        group
+            .propose_cmd_local(
+                http_cmd(
+                    "/",
+                    "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                    ch_body.as_bytes(),
+                ),
+                None,
+            )?
+            .expect("identical JSONEachRow retry at level 1 must be accepted");
+        group.apply_committed()?;
+
+        let ch_changed = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"ch_long","start_ns":1764000001000000000,"_version":1,"is_deleted":0,"attrs_string":{{"note":"{long_b_changed}","cfg":{{"a":1}}}}}}"#,
+            tid.to_hex(),
+            ch_sid.to_hex(),
+        );
+        let ch_err = group
+            .propose_cmd_local(
+                http_cmd(
+                    "/",
+                    "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                    ch_changed.as_bytes(),
+                ),
+                None,
+            )
+            .expect_err("changed JSONEachRow payload at _version 1 must still be refused");
+        assert_refused(ch_err, "JSONEachRow changed attrs_string");
+
+        // 3. Level-1 retry with JSON-text `attrs_string`: both REST and JSONEachRow retries must
+        //    match the level-1 stored span (where JSON-text attr maps are not expanded).
+        let text_rest_sid = SpanId::new_random();
+        let text_rest_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"rest_text","start_ns":1764000002000000000,"_version":1,"attrs_string":"{{\"region\":\"eu\"}}"}}"#,
+            tid.to_hex(),
+            text_rest_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans", "dedup_span_id=1", text_rest_body.as_bytes()),
+                None,
+            )?
+            .expect("initial REST JSON-text attrs_string write commits");
+        group.apply_committed()?;
+        let text_rest_stored = db
+            .get_trace_spans(&tid)?
+            .into_iter()
+            .find(|s| s.span_id == text_rest_sid)
+            .expect("REST JSON-text span must be stored after apply");
+        assert!(
+            !text_rest_stored.attributes.contains_key("region"),
+            "level-1 apply must not expand JSON-text attrs_string"
+        );
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans", "dedup_span_id=1", text_rest_body.as_bytes()),
+                None,
+            )?
+            .expect("identical REST JSON-text retry at level 1 must be accepted");
+        group.apply_committed()?;
+
+        let text_ch_sid = SpanId::new_random();
+        let text_ch_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"ch_text","start_ns":1764000003000000000,"_version":1,"is_deleted":0,"attrs_string":"{{\"region\":\"eu\"}}"}}"#,
+            tid.to_hex(),
+            text_ch_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(
+                http_cmd(
+                    "/",
+                    "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                    text_ch_body.as_bytes(),
+                ),
+                None,
+            )?
+            .expect("initial JSONEachRow JSON-text attrs_string write commits");
+        group.apply_committed()?;
+        group
+            .propose_cmd_local(
+                http_cmd(
+                    "/",
+                    "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                    text_ch_body.as_bytes(),
+                ),
+                None,
+            )?
+            .expect("identical JSONEachRow JSON-text retry at level 1 must be accepted");
+        group.apply_committed()?;
+
+        drop(group);
+        drop(mgr);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     /// Level-1 open-time WAL memtable replay MUST match dev: when plain-append entries write two
     /// equal-key, equal-version live copies into the WAL on a level-1 replica, reopening without
     /// flushing MUST retain the later live copy in the memtable.

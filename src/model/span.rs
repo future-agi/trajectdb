@@ -3342,9 +3342,16 @@ impl Span {
                 .or_insert(JsonValue::String(inp_text));
         }
 
-        // Merge ClickHouse / FutureAGI `fi-collector` typed attribute maps cleanly into `s.attributes`:
-        if let Some(obj) = v.get("attrs_string").and_then(|x| x.as_object()) {
-            for (k, val) in obj {
+        // Merge ClickHouse / FutureAGI `fi-collector` typed attribute maps cleanly into `s.attributes`.
+        // At apply level 3 (and direct ingests), also open JSON-object text values sent in
+        // `attrs_string`, `attrs_number`, or `attrs_bool` and apply the same per-key rules.
+        #[cfg(feature = "full")]
+        let allow_attr_map_json_text =
+            !crate::cluster::apply_level::legacy_dotted_attr_row_path_active();
+        #[cfg(not(feature = "full"))]
+        let allow_attr_map_json_text = false;
+        if let Some(obj) = attr_map_json_object(v.get("attrs_string"), allow_attr_map_json_text) {
+            for (k, val) in obj.as_ref() {
                 if !matches!(val, JsonValue::Null) && !s.attributes.contains_key(k) {
                     let sv = match val {
                         JsonValue::String(st) => JsonValue::String(st.clone()),
@@ -3354,9 +3361,9 @@ impl Span {
                 }
             }
         }
-        if let Some(obj) = v.get("attrs_number").and_then(|x| x.as_object()) {
+        if let Some(obj) = attr_map_json_object(v.get("attrs_number"), allow_attr_map_json_text) {
             let allow_nf = crate::cluster::apply_level::non_finite_float_semantics_enabled();
-            for (k, val) in obj {
+            for (k, val) in obj.as_ref() {
                 if !matches!(val, JsonValue::Null) && !s.attributes.contains_key(k) {
                     let nv = match val {
                         JsonValue::Int(i) => JsonValue::Int(*i),
@@ -3378,8 +3385,8 @@ impl Span {
                 }
             }
         }
-        if let Some(obj) = v.get("attrs_bool").and_then(|x| x.as_object()) {
-            for (k, val) in obj {
+        if let Some(obj) = attr_map_json_object(v.get("attrs_bool"), allow_attr_map_json_text) {
+            for (k, val) in obj.as_ref() {
                 if !matches!(val, JsonValue::Null)
                     && !s.attributes.contains_key(k)
                     && let Some(b) = parse_flexible_bool(val)
@@ -4221,6 +4228,30 @@ fn merge_object_or_json_str_small_only(dst: &mut BTreeMap<String, JsonValue>, va
     }
 }
 
+pub(crate) fn attr_map_json_object<'a>(
+    src: Option<&'a JsonValue>,
+    allow_json_text: bool,
+) -> Option<Cow<'a, BTreeMap<String, JsonValue>>> {
+    match src? {
+        JsonValue::Object(obj) => Some(Cow::Borrowed(obj)),
+        JsonValue::String(s) if allow_json_text => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "{}" {
+                return None;
+            }
+            if trimmed.starts_with('{')
+                && trimmed.ends_with('}')
+                && let Ok(JsonValue::Object(obj)) = json::parse(trimmed)
+            {
+                Some(Cow::Owned(obj))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn merge_object_or_json_str(
     dst: &mut BTreeMap<String, JsonValue>,
     src: Option<&JsonValue>,
@@ -4715,5 +4746,146 @@ mod cost_auto_tests {
         assert_eq!(sp.tool_result_ref, Some(h));
         assert_eq!(sp.input_messages.len(), 1);
         assert_eq!(sp.tool_args, "{}");
+    }
+
+    #[test]
+    fn from_json_and_owned_fast_attr_map_json_text_levels() {
+        let long_note = "n".repeat(3000);
+        let attrs_str_text = format!(
+            r#"  {{"region":"eu","note":"{long_note}","cfg":{{"a":1}},"num_in_str":42,"null_k":null,"{ATTR_RLS_TENANT_SCOPE}":99,"keep":"from_str"}}  "#
+        );
+        let attrs_num_text =
+            r#"{"size":5,"ratio":2.5,"str_int":"17","str_float":"3.25","non_num":"abc","null_n":null,"region":999}"#;
+        let attrs_bool_text =
+            r#"{"ok":true,"off":0,"yes_str":"yes","bad_str":"maybe","null_b":null,"size":false}"#;
+
+        let build_payload = || {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "trace_id".into(),
+                JsonValue::String("00000000000000000000000000000001".into()),
+            );
+            m.insert("span_id".into(), JsonValue::String("0000000000000001".into()));
+            m.insert("name".into(), JsonValue::String("json_text_maps".into()));
+            m.insert("start_ns".into(), JsonValue::Int(1_764_000_000_000_000_000));
+            m.insert(
+                "attributes".into(),
+                JsonValue::Object(BTreeMap::from([(
+                    "keep".into(),
+                    JsonValue::String("from_attributes".into()),
+                )])),
+            );
+            m.insert("attrs_string".into(), JsonValue::String(attrs_str_text.clone()));
+            m.insert("attrs_number".into(), JsonValue::String(attrs_num_text.into()));
+            m.insert("attrs_bool".into(), JsonValue::String(attrs_bool_text.into()));
+            JsonValue::Object(m)
+        };
+
+        let check_case = |label: &str, level: Option<u32>, expect_expanded: bool| {
+            for mode in ["from_json", "owned_fast_false", "owned_fast_true"] {
+                let mut payload = build_payload();
+                let mut parse_span = || match mode {
+                    "from_json" => Span::from_json(&payload).unwrap(),
+                    "owned_fast_false" => Span::from_json_owned_fast(&mut payload, false).unwrap(),
+                    "owned_fast_true" => Span::from_json_owned_fast(&mut payload, true).unwrap(),
+                    _ => unreachable!(),
+                };
+                let sp = match level {
+                    Some(lvl) => {
+                        let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+                        parse_span()
+                    }
+                    None => parse_span(),
+                };
+                assert_eq!(
+                    sp.attributes.get("keep"),
+                    Some(&JsonValue::String("from_attributes".into())),
+                    "{label}/{mode}: explicit attributes key must keep precedence"
+                );
+                assert!(
+                    !sp.attributes.contains_key(ATTR_RLS_TENANT_SCOPE),
+                    "{label}/{mode}: reserved hidden keys must stay stripped"
+                );
+                assert!(!sp.attributes.contains_key("null_k"));
+                assert!(!sp.attributes.contains_key("null_n"));
+                assert!(!sp.attributes.contains_key("null_b"));
+                if expect_expanded {
+                    assert_eq!(
+                        sp.attributes.get("region"),
+                        Some(&JsonValue::String("eu".into())),
+                        "{label}/{mode}: attrs_string text must expand and beat attrs_number"
+                    );
+                    assert_eq!(
+                        sp.attributes.get("note"),
+                        Some(&JsonValue::String(long_note.clone())),
+                        "{label}/{mode}: long attrs_string text value must expand"
+                    );
+                    assert_eq!(
+                        sp.attributes.get("cfg"),
+                        Some(&JsonValue::String(r#"{"a":1}"#.into())),
+                        "{label}/{mode}: nested object in attrs_string text must stringify"
+                    );
+                    assert_eq!(
+                        sp.attributes.get("num_in_str"),
+                        Some(&JsonValue::String("42".into())),
+                        "{label}/{mode}: numeric entry in attrs_string text must stringify"
+                    );
+                    assert_eq!(sp.attributes.get("size"), Some(&JsonValue::Int(5)));
+                    assert_eq!(sp.attributes.get("ratio"), Some(&JsonValue::Float(2.5)));
+                    assert_eq!(sp.attributes.get("str_int"), Some(&JsonValue::Int(17)));
+                    assert_eq!(sp.attributes.get("str_float"), Some(&JsonValue::Float(3.25)));
+                    assert_eq!(
+                        sp.attributes.get("non_num"),
+                        Some(&JsonValue::String("abc".into()))
+                    );
+                    assert_eq!(sp.attributes.get("ok"), Some(&JsonValue::Bool(true)));
+                    assert_eq!(sp.attributes.get("off"), Some(&JsonValue::Bool(false)));
+                    assert_eq!(sp.attributes.get("yes_str"), Some(&JsonValue::Bool(true)));
+                    assert!(
+                        !sp.attributes.contains_key("bad_str"),
+                        "{label}/{mode}: unparseable bool string must be skipped"
+                    );
+                } else {
+                    for k in [
+                        "region", "note", "cfg", "num_in_str", "size", "ratio", "str_int",
+                        "str_float", "non_num", "ok", "off", "yes_str",
+                    ] {
+                        assert!(
+                            !sp.attributes.contains_key(k),
+                            "{label}/{mode}: legacy level must not expand JSON-text attr map key {k}"
+                        );
+                    }
+                }
+            }
+        };
+
+        check_case("direct", None, true);
+        check_case(
+            "level_3",
+            Some(crate::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH),
+            true,
+        );
+        check_case("level_2", Some(2), false);
+        check_case("level_1", Some(1), false);
+
+        // Non-object / invalid / empty JSON strings must be safely ignored without error.
+        for bad_text in ["", "   ", "{}", "[1,2]", "{not json", "plain"] {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "trace_id".into(),
+                JsonValue::String("00000000000000000000000000000002".into()),
+            );
+            m.insert("span_id".into(), JsonValue::String("0000000000000002".into()));
+            m.insert("name".into(), JsonValue::String("bad_text".into()));
+            m.insert("start_ns".into(), JsonValue::Int(1_764_000_000_000_000_000));
+            m.insert("attrs_string".into(), JsonValue::String(bad_text.into()));
+            m.insert("attrs_number".into(), JsonValue::String(bad_text.into()));
+            m.insert("attrs_bool".into(), JsonValue::String(bad_text.into()));
+            let mut v = JsonValue::Object(m);
+            let s1 = Span::from_json(&v).unwrap();
+            let s2 = Span::from_json_owned_fast(&mut v, false).unwrap();
+            assert!(s1.attributes.keys().all(|k| is_hidden_span_attr(k)), "bad_text={bad_text:?}");
+            assert!(s2.attributes.keys().all(|k| is_hidden_span_attr(k)), "bad_text={bad_text:?}");
+        }
     }
 }

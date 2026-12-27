@@ -3733,6 +3733,47 @@ struct BuiltinExtensionsState {
     /// earlier Raft entry after a later `CLEAR COLUMN` persisted `table_clear_epochs` stamps
     /// spans with the exact epoch active at that entry's log position.
     span_clear_raft_history: BTreeMap<u32, Vec<(u64, u32, u64, u64)>>,
+    /// Per-shard highest `(raft_index, step_ordinal)` persisted by built-in column mutations
+    /// (`ADD`, `DROP`, `MODIFY`, `RENAME`, `CLEAR`) at apply level 3+
+    /// (`LEVEL_SPAN_DELETE_ADDED_COLUMNS`), so replaying a multi-action `ALTER TABLE` entry skips
+    /// already-completed actions up to that step.
+    raft_steps: BTreeMap<u32, (u64, u32)>,
+}
+
+impl BuiltinExtensionsState {
+    fn record_raft_step(
+        &mut self,
+        raft_step: Option<(u32, u64, u32)>,
+    ) -> Option<(u32, Option<(u64, u32)>)> {
+        let (sid, ridx, step) = raft_step?;
+        let prev = self.raft_steps.get(&sid).copied();
+        if prev.is_none_or(|p| (ridx, step) > p) {
+            self.raft_steps.insert(sid, (ridx, step));
+        }
+        Some((sid, prev))
+    }
+
+    fn rollback_raft_step(&mut self, saved: Option<(u32, Option<(u64, u32)>)>) {
+        if let Some((sid, prev)) = saved {
+            match prev {
+                Some(v) => {
+                    self.raft_steps.insert(sid, v);
+                }
+                None => {
+                    self.raft_steps.remove(&sid);
+                }
+            }
+        }
+    }
+}
+
+fn active_level3_builtin_raft_step() -> Option<(u32, u64, u32)> {
+    if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_SPAN_DELETE_ADDED_COLUMNS,
+    ) {
+        return None;
+    }
+    crate::cluster::multi_raft::peek_raft_apply_step()
 }
 
 const BUILTIN_SCHEMA_EXTENSIONS_FILE: &str = "builtin_schema_extensions.json";
@@ -3902,6 +3943,16 @@ fn serialize_builtin_schema_extensions(state: &BuiltinExtensionsState) -> Vec<u8
             );
         }
     }
+    if !state.raft_steps.is_empty() {
+        let mut steps_obj = BTreeMap::new();
+        for (&sid, &(ridx, step)) in &state.raft_steps {
+            steps_obj.insert(
+                sid.to_string(),
+                JsonValue::Array(vec![JsonValue::Int(ridx as i64), JsonValue::Int(step as i64)]),
+            );
+        }
+        root.insert("raft_steps".into(), JsonValue::Object(steps_obj));
+    }
     JsonValue::Object(root)
         .to_canonical_string()
         .into_bytes()
@@ -3941,6 +3992,27 @@ fn parse_span_clear_raft_history(parsed: &JsonValue) -> BTreeMap<u32, Vec<(u64, 
         entries.sort_by_key(|&(ridx, step, _, _)| (ridx, step));
         if !entries.is_empty() {
             out.insert(sid, entries);
+        }
+    }
+    out
+}
+
+fn parse_builtin_raft_steps(parsed: &JsonValue) -> BTreeMap<u32, (u64, u32)> {
+    let mut out = BTreeMap::new();
+    let Some(steps_obj) = parsed.get("raft_steps").and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (sid_str, arr_val) in steps_obj {
+        let Ok(sid) = sid_str.parse::<u32>() else {
+            continue;
+        };
+        let Some(parts) = arr_val.as_array() else {
+            continue;
+        };
+        if parts.len() == 2
+            && let (Some(ridx), Some(step)) = (parts[0].as_u64(), parts[1].as_u64())
+        {
+            out.insert(sid, (ridx, step as u32));
         }
     }
     out
@@ -4011,6 +4083,7 @@ fn load_builtin_schema_extensions(storage_root: &Path) -> Result<BuiltinExtensio
         }
     }
     out.span_clear_raft_history = parse_span_clear_raft_history(&parsed);
+    out.raft_steps = parse_builtin_raft_steps(&parsed);
     Ok(out)
 }
 
@@ -4461,6 +4534,36 @@ struct SpanChunkHealthCache {
     data_generation: u64,
     pack_fp: Vec<(String, u64, u128)>,
     unhealthy_reason: Option<String>,
+}
+
+/// Local read-only / locked-keyring state probe used when classifying span `DELETE`
+/// metadata-map copy errors without re-acquiring the engine `RwLock`.
+#[derive(Clone)]
+pub(crate) struct SpanDeleteLocalBlockState {
+    read_only: bool,
+    forced_read_only: Arc<AtomicBool>,
+    tde_required: Arc<AtomicBool>,
+    resolved_key_ring: Option<KeyRing>,
+}
+
+impl SpanDeleteLocalBlockState {
+    pub(crate) fn is_blocked(&self) -> bool {
+        if self.read_only || self.forced_read_only.load(Ordering::Acquire) {
+            return true;
+        }
+        if self
+            .resolved_key_ring
+            .as_ref()
+            .is_some_and(KeyRing::is_master_locked)
+        {
+            return true;
+        }
+        let active = self
+            .resolved_key_ring
+            .as_ref()
+            .filter(|kr| kr.has_master_key());
+        self.tde_required.load(Ordering::Acquire) && active.is_none()
+    }
 }
 
 #[derive(Clone)]
@@ -12014,6 +12117,25 @@ impl TrajectDb {
         JsonValue::Object(root)
     }
 
+    /// Return `true` when the active Multi-Raft log entry's current step is already covered by a
+    /// persisted built-in column mutation at apply level 3+ (`LEVEL_SPAN_DELETE_ADDED_COLUMNS`),
+    /// so replaying a multi-action `ALTER TABLE` entry skips actions up to that saved step.
+    pub(crate) fn builtin_alter_raft_step_covered(&self) -> bool {
+        if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_SPAN_DELETE_ADDED_COLUMNS,
+        ) {
+            return false;
+        }
+        let Some((sid, ridx, step)) = crate::cluster::multi_raft::peek_raft_apply_step() else {
+            return false;
+        };
+        self.builtin_extensions
+            .read()
+            .ok()
+            .and_then(|g| g.raft_steps.get(&sid).copied())
+            .is_some_and(|(saved_idx, saved_step)| saved_idx == ridx && step <= saved_step)
+    }
+
     /// Return all registered typed extension columns for a built-in table
     /// (`"spans"`, `"scores"`, or `"annotations"`).
     pub fn builtin_table_extensions(&self, table: &str) -> Vec<BuiltinColumnExtension> {
@@ -12141,12 +12263,14 @@ impl TrajectDb {
                 }
             }
             cols.push(col);
+            let prev_raft_step = guard.record_raft_step(active_level3_builtin_raft_step());
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     if let Some(cols) = guard.tables.get_mut(canonical) {
                         cols.pop();
                     }
+                    guard.rollback_raft_step(prev_raft_step);
                     return Err(err);
                 }
             }
@@ -12195,12 +12319,14 @@ impl TrajectDb {
                 )));
             };
             let removed = cols.remove(pos);
+            let prev_raft_step = guard.record_raft_step(active_level3_builtin_raft_step());
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     if let Some(cols) = guard.tables.get_mut(canonical) {
                         cols.insert(pos, removed);
                     }
+                    guard.rollback_raft_step(prev_raft_step);
                     return Err(err);
                 }
             }
@@ -12259,6 +12385,7 @@ impl TrajectDb {
                 cols[pos].default_value = new_default;
                 cols[pos].default_expr = new_default_expr;
             }
+            let prev_raft_step = guard.record_raft_step(active_level3_builtin_raft_step());
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -12267,6 +12394,7 @@ impl TrajectDb {
                     {
                         *slot = prev;
                     }
+                    guard.rollback_raft_step(prev_raft_step);
                     return Err(err);
                 }
             }
@@ -12335,6 +12463,7 @@ impl TrajectDb {
                 )));
             }
             let prev_name = std::mem::replace(&mut cols[pos].name, new_trimmed.to_string());
+            let prev_raft_step = guard.record_raft_step(active_level3_builtin_raft_step());
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -12343,6 +12472,7 @@ impl TrajectDb {
                     {
                         slot.name = prev_name;
                     }
+                    guard.rollback_raft_step(prev_raft_step);
                     return Err(err);
                 }
             }
@@ -12448,6 +12578,13 @@ impl TrajectDb {
                     }
                 }
             }
+            let prev_raft_step = if crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                crate::cluster::apply_level::LEVEL_SPAN_DELETE_ADDED_COLUMNS,
+            ) {
+                guard.record_raft_step(raft_step)
+            } else {
+                None
+            };
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
                 Ok(bytes) => {
                     let advanced = if canonical == "spans"
@@ -12479,6 +12616,7 @@ impl TrajectDb {
                             }
                         }
                     }
+                    guard.rollback_raft_step(prev_raft_step);
                     if let Some(ext) = guard
                         .tables
                         .get_mut(canonical)
@@ -12575,6 +12713,7 @@ impl TrajectDb {
             }
         }
         next_state.span_clear_raft_history = parse_span_clear_raft_history(&parsed);
+        next_state.raft_steps = parse_builtin_raft_steps(&parsed);
         let next_span_epoch = next_state.clear_epochs.get("spans").copied().unwrap_or(0);
         let (persisted_bytes, prev_span_epoch) = {
             let mut guard = self
@@ -26897,6 +27036,8 @@ impl TrajectDb {
         {
             crate::query::executor::check_dml_where_search_predicate(wc)?;
         }
+        let eval_ctx = crate::query::executor::prepare_span_delete(self, where_clause, eval_ctx)?;
+        let eval_ctx = eval_ctx.as_ref();
         self.sync_secondary_indexes();
         let _s3_pub = self
             .s3_publish_lock
@@ -26904,6 +27045,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _mv_erasure = self.lock_mv_erasure_write()?;
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+        eval_ctx.refresh_span_delete_local_block_state(self.span_delete_local_block_state(&db));
         // re-check the read-only latch under the lock this delete writes through.
         self.ensure_writable()?;
         if let Some(qc) = qctx {
@@ -26911,6 +27053,7 @@ impl TrajectDb {
         }
         let is_replicated =
             in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let _suspend_regex_abort = is_replicated.then(crate::query::regex::suspend_abort);
         if db.columnar.has_pending_cold() {
             let msg = "cannot DELETE spans while cold segment(s) are detached; attach cold object store first".to_string();
             // Only an entry at the level that adopts the halt stops apply here; an earlier entry
@@ -26983,7 +27126,10 @@ impl TrajectDb {
         // any pre-existing `.tseg` files!
         let merkle_handle = db.merkle.read_handle();
         let need_hydrate_for_where = where_clause
-            .is_some_and(crate::query::executor::span_where_needs_payload_hydration);
+            .is_some_and(crate::query::executor::span_where_needs_payload_hydration)
+            || eval_ctx.has_span_delete_extensions()
+            || eval_ctx.has_span_delete_meta_maps()
+            || eval_ctx.has_span_delete_attrs_string_fallback();
         let map_del_hydration_err = |e: DbError| {
             if (is_replicated && !is_node_local_hydration_error(&e))
                 || crate::cluster::apply_level::replicated_node_local_halt_active()
@@ -59951,6 +60097,32 @@ impl TrajectDb {
             ));
         }
         Ok(active)
+    }
+
+    /// Snapshot local read-only / keyring block inputs from an already-held `&DbInner` lock so
+    /// span `DELETE` copy-error checks never re-acquire `self.inner`.
+    pub(crate) fn span_delete_local_block_state(&self, db: &DbInner) -> SpanDeleteLocalBlockState {
+        SpanDeleteLocalBlockState {
+            read_only: self.read_only,
+            forced_read_only: Arc::clone(&self.forced_read_only),
+            tde_required: Arc::clone(&self.tde_required),
+            resolved_key_ring: db.config.resolved_key_ring(),
+        }
+    }
+
+    /// Snapshot local read-only / keyring block inputs before acquiring the engine write lock.
+    pub(crate) fn span_delete_local_block_state_unlocked(&self) -> SpanDeleteLocalBlockState {
+        let resolved_key_ring = self
+            .inner
+            .read()
+            .ok()
+            .and_then(|db| db.config.resolved_key_ring());
+        SpanDeleteLocalBlockState {
+            read_only: self.read_only,
+            forced_read_only: Arc::clone(&self.forced_read_only),
+            tde_required: Arc::clone(&self.tde_required),
+            resolved_key_ring,
+        }
     }
 
     /// Return `true` when this database instance is blocked from persisting writes by its own
