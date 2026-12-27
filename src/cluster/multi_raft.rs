@@ -86,6 +86,13 @@ const STRICT_WRITE_VALUES_LOG_KEY: &str = "strict_write_values";
 /// Minimum gap between attempts a leader's peer worker makes to replace a stored snapshot whose
 /// format followers refuse. Each attempt exports the full shard state.
 const STALE_SNAPSHOT_REFRESH_RETRY: Duration = Duration::from_secs(10);
+/// How long a newly elected leader holds an unmarked (`spans_joined` unset) stored snapshot while
+/// it has neither committed nor applied any entry past `snapshot_index`. If quorum still depends
+/// on a peer that needs that snapshot after this window, the leader falls back to sending the
+/// stored snapshot as in earlier versions so the shard can commit its first entry and recover;
+/// once an entry past `snapshot_index` commits or applies, the hold and joined replacement stay in
+/// force. Applies only to the unjoined-spans hold, never to an old snapshot format.
+const UNJOINED_SNAPSHOT_QUORUM_FALLBACK_AFTER: Duration = Duration::from_secs(60);
 const SNAPSHOT_STREAM_MANIFEST_TAG: &str = "trajectdb_multi_raft_snap_stream_manifest_v2";
 const SNAPSHOT_STREAM_CHUNK_TAG: &str = "trajectdb_multi_raft_snap_stream_chunk_v2";
 /// Format tag of a stream chunk that carries one MV or dictionary state piece
@@ -4805,6 +4812,24 @@ fn stored_snapshot_hold_reason(
     None
 }
 
+/// Why a leader must hold back a stored stream snapshot whose chunks were not written by joined
+/// span export, or `None` when it can be sent. Manifests written by earlier builds lack the
+/// `spans_joined` mark and manifests saved after installing a received snapshot clear it; either
+/// is held and replaced before sending, once an entry past it has applied. Checked only when
+/// sending a snapshot (not on apply), so upgrading a cluster does not force every server to
+/// export every shard immediately. At the send gate, if a leader has neither committed nor applied
+/// an entry past `snapshot_index` for [`UNJOINED_SNAPSHOT_QUORUM_FALLBACK_AFTER`], the stored copy
+/// is sent as in earlier versions so a shard whose quorum depends on a lagging peer can recover.
+fn stored_snapshot_unjoined_reason(snapshot_index: u64, snapshot_data: &[u8]) -> Option<String> {
+    let manifest = SnapshotStreamManifest::try_from_bytes(snapshot_data)?;
+    if manifest.spans_joined {
+        return None;
+    }
+    Some(format!(
+        "stored snapshot at index {snapshot_index} was not written with joined spans (`spans_joined` unset); a new snapshot is taken after the next applied entry"
+    ))
+}
+
 fn parse_supported_ops_from_json(v: &JsonValue) -> Option<Vec<String>> {
     let arr = v.get("supported_ops")?.as_array()?;
     let ops: Vec<String> = arr
@@ -7310,6 +7335,11 @@ struct SnapshotStreamManifest {
     /// by a follower whose merge kept nothing differing from the copy). Earlier builds ignore
     /// this key and write manifests without it (`false`).
     geo_policies: bool,
+    /// Whether this snapshot's chunks were exported with repeated span rows joined once per span.
+    /// Manifests written by earlier builds omit this key (parsed as `false`), and manifests saved
+    /// after installing a received snapshot clear it so a replica writes its own joined copy
+    /// before serving one. Earlier builds ignore the key.
+    spans_joined: bool,
 }
 
 impl SnapshotStreamManifest {
@@ -7342,6 +7372,9 @@ impl SnapshotStreamManifest {
         m.insert("chunks_dir".into(), JsonValue::String(self.chunks_dir.clone()));
         if self.geo_policies {
             m.insert("geo_policies".into(), JsonValue::Bool(true));
+        }
+        if self.spans_joined {
+            m.insert("spans_joined".into(), JsonValue::Bool(true));
         }
         JsonValue::Object(m).to_canonical_string().into_bytes()
     }
@@ -7378,6 +7411,10 @@ impl SnapshotStreamManifest {
                 .to_string(),
             geo_policies: v
                 .get("geo_policies")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            spans_joined: v
+                .get("spans_joined")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false),
         })
@@ -15293,6 +15330,9 @@ impl ShardRaftGroup {
                     chunk_count: session.next_chunk_seq,
                     chunks_dir: final_dir.to_string_lossy().into_owned(),
                     geo_policies: !shared_store && !geo_kept_diff,
+                    // A replica that installed a snapshot writes its own joined copy before
+                    // serving one as leader.
+                    spans_joined: false,
                 };
                 let compact_req = InstallSnapshotReq {
                     term: req.term,
@@ -25033,13 +25073,30 @@ impl ShardRaftGroup {
                     };
                     let peer_hold = snapshot_send_hold_reason(peer_ops, peer_id);
                     // A stored snapshot in a format upgraded followers refuse is never streamed:
-                    // it would be refused at chunk 0 on every round. It is replaced instead,
-                    // once an entry past it has applied.
+                    // it would be refused at chunk 0 on every round. Likewise, a stored stream
+                    // snapshot without `spans_joined` (written before joined span export or saved
+                    // from a received snapshot) is held instead of streamed and replaced once an
+                    // entry past it has applied — unless the leader has neither committed nor
+                    // applied any entry past `snapshot_index` for at least
+                    // `UNJOINED_SNAPSHOT_QUORUM_FALLBACK_AFTER`, in which case quorum may depend
+                    // on a peer that needs the copy and the stored snapshot is sent as in earlier
+                    // versions so the shard can recover.
+                    let unjoined_quorum_fallback = rt.persisted_applied_index
+                        <= rt.node.snapshot_index
+                        && rt.node.commit_index <= rt.node.snapshot_index
+                        && rt.became_leader_at.elapsed() >= UNJOINED_SNAPSHOT_QUORUM_FALLBACK_AFTER;
                     let stored_hold = stored_snapshot_hold_reason(
                         snap.last_included_index,
                         &snap.data,
                         has_geo_state,
-                    );
+                    )
+                    .or_else(|| {
+                        if unjoined_quorum_fallback {
+                            None
+                        } else {
+                            stored_snapshot_unjoined_reason(snap.last_included_index, &snap.data)
+                        }
+                    });
                     let refresh_stored = pending_hold.is_none()
                         && stored_hold.is_some()
                         && rt.persisted_applied_index > rt.node.snapshot_index
@@ -39866,6 +39923,7 @@ fn compact_snapshot_io(
         chunk_count,
         chunks_dir: chunks_dir.to_string_lossy().into_owned(),
         geo_policies: geo_policies_in_snapshot && !keyed_scoped,
+        spans_joined: true,
     };
     let snap_bytes = manifest.to_bytes();
 
@@ -47209,6 +47267,977 @@ mod tests {
         Ok(())
     }
 
+    /// Unit checks for `SnapshotStreamManifest::spans_joined` serialization/parsing and
+    /// `stored_snapshot_unjoined_reason` hold + retry throttling behavior.
+    #[test]
+    fn copy_sends_unjoined_manifest_parsing_and_hold() -> Result<()> {
+        let joined_bytes = SnapshotStreamManifest {
+            snapshot_format_version: Some(SNAPSHOT_FORMAT_VERSION),
+            shard_id: 7,
+            applied_index: 5,
+            fencing_term: 1,
+            fencing_leader_id: 1,
+            chunk_count: 2,
+            chunks_dir: "/nonexistent/snapshot_stream_v2/snap".into(),
+            spans_joined: true,
+        }
+        .to_bytes();
+        let joined_json = String::from_utf8(joined_bytes.clone()).unwrap();
+        assert!(joined_json.contains(r#""spans_joined":true"#), "{joined_json}");
+        let parsed_joined = SnapshotStreamManifest::try_from_bytes(&joined_bytes).unwrap();
+        assert!(parsed_joined.spans_joined);
+        assert!(stored_snapshot_unjoined_reason(5, &joined_bytes).is_none());
+
+        let unjoined_bytes = SnapshotStreamManifest {
+            snapshot_format_version: Some(SNAPSHOT_FORMAT_VERSION),
+            shard_id: 7,
+            applied_index: 5,
+            fencing_term: 1,
+            fencing_leader_id: 1,
+            chunk_count: 2,
+            chunks_dir: "/nonexistent/snapshot_stream_v2/snap".into(),
+            spans_joined: false,
+        }
+        .to_bytes();
+        let unjoined_json = String::from_utf8(unjoined_bytes.clone()).unwrap();
+        assert!(
+            !unjoined_json.contains("spans_joined"),
+            "unjoined manifest must omit spans_joined key: {unjoined_json}"
+        );
+        let parsed_unjoined = SnapshotStreamManifest::try_from_bytes(&unjoined_bytes).unwrap();
+        assert!(!parsed_unjoined.spans_joined);
+        assert_eq!(parsed_unjoined.snapshot_format_version, Some(SNAPSHOT_FORMAT_VERSION));
+        assert!(stored_snapshot_hold_reason(5, &unjoined_bytes).is_none());
+        assert!(
+            stored_snapshot_unjoined_reason(5, &unjoined_bytes)
+                .is_some_and(|r| r.contains("stored snapshot at index 5") && r.contains("spans_joined"))
+        );
+
+        // Explicit `"spans_joined":false` and non-bool values also parse as `false`.
+        let explicit_false = format!(
+            r#"{{"format":"{SNAPSHOT_STREAM_MANIFEST_TAG}","snapshot_format_version":3,"shard_id":7,"applied_index":5,"fencing_term":1,"fencing_leader_id":1,"chunk_count":2,"chunks_dir":"/nonexistent","spans_joined":false}}"#
+        );
+        assert!(!SnapshotStreamManifest::try_from_bytes(explicit_false.as_bytes()).unwrap().spans_joined);
+        assert!(stored_snapshot_unjoined_reason(5, explicit_false.as_bytes()).is_some());
+        let non_bool = format!(
+            r#"{{"format":"{SNAPSHOT_STREAM_MANIFEST_TAG}","snapshot_format_version":3,"shard_id":7,"applied_index":5,"fencing_term":1,"fencing_leader_id":1,"chunk_count":2,"chunks_dir":"/nonexistent","spans_joined":"true"}}"#
+        );
+        assert!(!SnapshotStreamManifest::try_from_bytes(non_bool.as_bytes()).unwrap().spans_joined);
+        assert!(stored_snapshot_unjoined_reason(5, non_bool.as_bytes()).is_some());
+        assert!(
+            stored_snapshot_unjoined_reason(5, b"snapshot").is_none(),
+            "non-manifest payloads are checked by the follower"
+        );
+
+        // Hold + retry throttling matches `stored_snapshot_hold_reason`.
+        let dir = temp_dir("snapshot_send_unjoined_stored");
+        let group = leader_with_snapshot_for_peer_2(&dir, unjoined_bytes)?;
+        group.record_peer_ops(2, Some(all_ops()));
+        assert!(matches!(group.next_peer_rpc(2), Some(PeerGroupRpc::Probe(ref ae)) if ae.entries.is_empty()));
+        let reason = group.status()?.snapshot_send_blocked_reason.unwrap_or_default();
+        assert!(reason.contains("stored snapshot at index 5") && reason.contains("spans_joined"), "{reason}");
+        assert!(group.snapshot_held_peers().is_empty());
+        assert!(group.runtime.lock().unwrap().stale_snapshot_refresh_at.is_none());
+
+        // An entry past the snapshot has applied: refresh starts once per retry interval.
+        group.runtime.lock().unwrap().persisted_applied_index = 6;
+        assert!(matches!(group.next_peer_rpc(2), Some(PeerGroupRpc::Probe(_))));
+        let started = group.runtime.lock().unwrap().stale_snapshot_refresh_at;
+        assert!(started.is_some(), "replacement snapshot refresh must start");
+        assert!(matches!(group.next_peer_rpc(2), Some(PeerGroupRpc::Probe(_))));
+        assert_eq!(
+            group.runtime.lock().unwrap().stale_snapshot_refresh_at,
+            started,
+            "replacement refresh must not restart within the retry interval"
+        );
+
+        // Once replaced with a `spans_joined: true` manifest, the snapshot is sent and the block clears.
+        group.runtime.lock().unwrap().node.snapshot_data = joined_bytes;
+        assert!(matches!(group.next_peer_rpc(2), Some(PeerGroupRpc::Snapshot(_))));
+        assert!(group.status()?.snapshot_send_blocked_reason.is_none());
+        drop(group);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Test 7: A stored snapshot manifest without `spans_joined` (as written by earlier builds, or
+    /// saved by a replica after installing a snapshot) does not trigger eager compaction on reopen
+    /// or `apply_committed`, is held when a peer needs a snapshot, triggers background replacement
+    /// compaction writing a `spans_joined: true` manifest once an entry past it has applied, and
+    /// then installs cleanly onto an empty follower across levels 1, 2, and 3, live and reopened.
+    #[test]
+    fn copy_sends_unjoined_stored_snapshot_held_and_replaced() -> Result<()> {
+        let tid_main = "6bf92f3577b34da6a3ce929d0e0e4736";
+        let sid_main = "20f067aa0ba902b7";
+        let tid_after = "6bf92f3577b34da6a3ce929d0e0e4737";
+        let sid_after = "20f067aa0ba902b8";
+        let big_payload = "x".repeat(600_000);
+
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("copy_sends_unjoined_hold_l{apply_level}"));
+            let leader_dir = dir.join("leader");
+            let follower_dir = dir.join("follower");
+
+            // 1. Seed a leader with a two-part span separated by large filler spans and persist
+            //    an unmarked (v1.13.2-style, `spans_joined: false`) manifest on disk.
+            let unjoined_snap_idx = {
+                let (leader_db, leader, _term) =
+                    open_test_leader_at_level(&leader_dir, apply_level)?;
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{tid_main}","span_id":"{sid_main}","name":"chat","input":"2+2?","start_ns":1760000000000000000}}"#
+                    )),
+                )?;
+                leader_db.flush()?;
+                for i in 0..6usize {
+                    let ftid = TraceId::new_random().to_hex();
+                    let fsid = SpanId::new_random().to_hex();
+                    commit_cmd_at_level(
+                        &leader,
+                        apply_level,
+                        post_spans_http_cmd(&format!(
+                            r#"{{"trace_id":"{ftid}","span_id":"{fsid}","name":"filler_{i}","output":"{big_payload}","start_ns":{}}}"#,
+                            1_760_000_000_100_000_000u64 + (i as u64) * 1_000
+                        )),
+                    )?;
+                    if i % 3 == 2 {
+                        leader_db.flush()?;
+                    }
+                }
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{tid_main}","span_id":"{sid_main}","start_ns":1760000000000000000,"output":"4","status":"OK","end_ns":1760000001000000000}}"#
+                    )),
+                )?;
+                leader_db.flush()?;
+
+                let snap1_idx = leader.force_compact_snapshot()?;
+                assert!(snap1_idx > 0);
+                let manifest1 = {
+                    let rt = leader.runtime.lock().unwrap();
+                    SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                        .expect("compacted manifest")
+                };
+                assert!(
+                    manifest1.spans_joined,
+                    "l{apply_level}: compact_snapshot_io must mark spans_joined=true"
+                );
+
+                // Advance one applied entry and persist an unmarked v1.13.2-equivalent manifest
+                // (omitting `spans_joined` while keeping `snapshot_format_version`).
+                let idx_unjoined = commit_cmd_at_level(&leader, apply_level, MultiRaftCmd::Noop)?;
+                assert!(idx_unjoined > snap1_idx);
+                let unjoined_manifest = SnapshotStreamManifest {
+                    applied_index: idx_unjoined,
+                    spans_joined: false,
+                    ..manifest1
+                };
+                let unjoined_bytes = unjoined_manifest.to_bytes();
+                assert!(
+                    !String::from_utf8(unjoined_bytes.clone())
+                        .unwrap()
+                        .contains("spans_joined"),
+                    "l{apply_level}: unmarked manifest must omit spans_joined key"
+                );
+                {
+                    let mut rt = leader.runtime.lock().unwrap();
+                    rt.node.compact_log(idx_unjoined, unjoined_bytes)?;
+                }
+                idx_unjoined
+            };
+
+            // 2. Reopen the leader from disk: must load the unjoined snapshot WITHOUT eagerly
+            //    starting compaction on open or on `apply_committed` when no peer requests a copy.
+            let leader_db = Arc::new(TrajectDb::open(test_fast_db_cfg(&leader_dir.join("db")))?);
+            let leader_peers: HashMap<u64, String> =
+                [(2u64, "127.0.0.1:19991".to_string())].into();
+            let mut leader_cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                leader_peers,
+                leader_dir.join("raft"),
+                leader_db.clone(),
+            );
+            leader_cfg.snapshot_threshold = 0;
+            leader_cfg.apply_level_max_override = Some(apply_level);
+            let leader = ShardRaftGroup::open(leader_cfg)?;
+            leader.runtime.lock().unwrap().active_apply_level = apply_level;
+            leader_db.note_raft_apply_level(0, apply_level)?;
+
+            // Reopen leaves the unjoined manifest intact and does not start compaction.
+            thread::sleep(Duration::from_millis(120));
+            assert!(
+                !leader.bg_snapshot_running.load(Ordering::Acquire),
+                "l{apply_level}: reopen must not eagerly compact unjoined snapshot"
+            );
+            assert_eq!(leader.status()?.snapshot_index, unjoined_snap_idx);
+            {
+                let rt = leader.runtime.lock().unwrap();
+                let m = SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("reopened manifest");
+                assert!(!m.spans_joined, "l{apply_level}: reopened manifest must remain unjoined");
+            }
+
+            // Lead without any entry applied past the unjoined snapshot yet: peer 2 is held with
+            // a Probe, status reports why, `snapshot_held_peers` stays empty, and no refresh starts.
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.node.role = RaftRole::Leader;
+                rt.node.leader_id = Some(1);
+                rt.node.next_index.insert(2, 1);
+            }
+            leader.record_peer_ops(2, Some(all_ops()));
+            match leader.next_peer_rpc(2) {
+                Some(PeerGroupRpc::Probe(ae)) => {
+                    assert!(ae.entries.is_empty());
+                    assert_eq!(ae.prev_log_index, unjoined_snap_idx);
+                    assert_eq!(ae.leader_commit, 0);
+                }
+                _ => panic!(
+                    "l{apply_level}: unjoined snapshot must be held with Probe before replacement"
+                ),
+            }
+            let blocked = leader
+                .status()?
+                .snapshot_send_blocked_reason
+                .unwrap_or_default();
+            assert!(
+                blocked.contains(&format!("stored snapshot at index {unjoined_snap_idx}"))
+                    && blocked.contains("spans_joined"),
+                "l{apply_level}: unexpected blocked reason: {blocked}"
+            );
+            assert!(leader.snapshot_held_peers().is_empty());
+            assert!(leader.runtime.lock().unwrap().stale_snapshot_refresh_at.is_none());
+
+            // 3. Apply a new entry past `unjoined_snap_idx` without calling `next_peer_rpc`:
+            //    `apply_committed` must NOT eagerly compact an unjoined snapshot when nobody
+            //    is requesting a snapshot.
+            let after_idx = commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid_after}","span_id":"{sid_after}","name":"after_upgrade","output":"ok","status":"OK","start_ns":1760000002000000000}}"#
+                )),
+            )?;
+            assert!(after_idx > unjoined_snap_idx);
+            thread::sleep(Duration::from_millis(150));
+            assert!(
+                !leader.bg_snapshot_running.load(Ordering::Acquire),
+                "l{apply_level}: apply_committed must not eagerly compact unjoined snapshot"
+            );
+            assert_eq!(
+                leader.status()?.snapshot_index,
+                unjoined_snap_idx,
+                "l{apply_level}: snapshot_index must stay unchanged until a peer requests a snapshot"
+            );
+            assert!(
+                !SnapshotStreamManifest::try_from_bytes(
+                    &leader.runtime.lock().unwrap().node.snapshot_data
+                )
+                .unwrap()
+                .spans_joined
+            );
+
+            // 4. Now a lagging peer requests a snapshot: leader holds the unjoined copy (Probe)
+            //    and spawns background replacement compaction writing `spans_joined: true`.
+            match leader.next_peer_rpc(2) {
+                Some(PeerGroupRpc::Probe(ae)) => {
+                    assert!(ae.entries.is_empty());
+                    assert_eq!(ae.prev_log_index, unjoined_snap_idx);
+                }
+                _ => panic!(
+                    "l{apply_level}: must still hold unjoined snapshot while replacement starts"
+                ),
+            }
+            assert!(
+                leader
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .stale_snapshot_refresh_at
+                    .is_some(),
+                "l{apply_level}: replacement refresh must have started"
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let running = leader.bg_snapshot_running.load(Ordering::Acquire);
+                let cur_snap = leader.status()?.snapshot_index;
+                if !running && cur_snap >= after_idx {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "l{apply_level}: timed out waiting for replacement compaction (running={running}, snap_idx={cur_snap}, after_idx={after_idx})"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+
+            // 5. After replacement completes, `next_peer_rpc` emits `Snapshot` with
+            //    `spans_joined: true` and clears `snapshot_send_blocked_reason`.
+            let snap_req = match leader.next_peer_rpc(2) {
+                Some(PeerGroupRpc::Snapshot(req)) => req,
+                _ => panic!(
+                    "l{apply_level}: replaced joined snapshot must now be sent"
+                ),
+            };
+            assert!(
+                leader.status()?.snapshot_send_blocked_reason.is_none(),
+                "l{apply_level}: snapshot_send_blocked_reason must clear after sending replacement"
+            );
+            assert!(leader.snapshot_held_peers().is_empty());
+            assert_eq!(snap_req.last_included_index, after_idx);
+            let sent_manifest = SnapshotStreamManifest::try_from_bytes(&snap_req.data)
+                .expect("replacement manifest");
+            assert!(
+                sent_manifest.spans_joined,
+                "l{apply_level}: replacement manifest must mark spans_joined=true"
+            );
+
+            // 6. Install the real replacement chunks onto an empty follower and verify live +
+            //    reopened data AND that the follower stores `spans_joined: false` on install.
+            let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+            assert!(manifest.spans_joined);
+            let span_chunks = chunks.iter().filter(|(_, c, _)| !c.spans.is_empty()).count();
+            assert!(
+                span_chunks >= 2,
+                "l{apply_level}: expected >= 2 real span chunks, got {span_chunks}"
+            );
+            let main_occurrences: usize = chunks
+                .iter()
+                .flat_map(|(_, c, _)| c.spans.iter())
+                .filter(|s| s.trace_id.to_hex() == tid_main && s.span_id.to_hex() == sid_main)
+                .count();
+            assert_eq!(
+                main_occurrences, 1,
+                "l{apply_level}: joined replacement snapshot must emit multi-part span once"
+            );
+
+            let check_follower = |db: &TrajectDb, stage: &str| -> Result<()> {
+                let rows = db
+                    .query(&format!(
+                        "SELECT name, output_text, status, attributes->'input' FROM spans WHERE trace_id = '{tid_main}' AND span_id = '{sid_main}'"
+                    ))?
+                    .rows;
+                assert_eq!(rows.len(), 1, "l{apply_level} {stage}: expected 1 main row");
+                assert_eq!(rows[0][0].as_str(), Some("chat"), "l{apply_level} {stage}: name");
+                assert_eq!(rows[0][1].as_str(), Some("4"), "l{apply_level} {stage}: output");
+                assert_eq!(rows[0][2].as_str(), Some("OK"), "l{apply_level} {stage}: status");
+                assert_eq!(rows[0][3].as_str(), Some("2+2?"), "l{apply_level} {stage}: input");
+                assert_eq!(
+                    db.get_trace_spans_hydrated_by_str(tid_main)?.len(),
+                    1,
+                    "l{apply_level} {stage}: physical stored row count must be 1"
+                );
+                let after_rows = db
+                    .query(&format!(
+                        "SELECT name, output_text FROM spans WHERE trace_id = '{tid_after}' AND span_id = '{sid_after}'"
+                    ))?
+                    .rows;
+                assert_eq!(after_rows.len(), 1, "l{apply_level} {stage}: expected after_upgrade row");
+                assert_eq!(after_rows[0][0].as_str(), Some("after_upgrade"));
+                assert_eq!(after_rows[0][1].as_str(), Some("ok"));
+                Ok(())
+            };
+
+            {
+                let (follower_db, follower) =
+                    open_test_follower_at_level(&follower_dir, apply_level)?;
+                install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
+                assert_eq!(follower.status()?.snapshot_index, after_idx);
+                check_follower(&follower_db, "live")?;
+
+                // Installed manifest must clear `spans_joined` so this replica writes its own
+                // joined copy before serving a snapshot if it later leads.
+                let f_snap_data = follower.runtime.lock().unwrap().node.snapshot_data.clone();
+                let f_manifest = SnapshotStreamManifest::try_from_bytes(&f_snap_data)
+                    .expect("follower manifest");
+                assert!(
+                    !f_manifest.spans_joined,
+                    "l{apply_level}: installed snapshot manifest must set spans_joined=false"
+                );
+                assert!(
+                    !String::from_utf8(f_snap_data).unwrap().contains("spans_joined"),
+                    "l{apply_level}: installed snapshot manifest must omit spans_joined key"
+                );
+            }
+
+            {
+                let reopened_db =
+                    Arc::new(TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?);
+                check_follower(&reopened_db, "reopen")?;
+                let f_peers: HashMap<u64, String> =
+                    [(1u64, "127.0.0.1:19992".to_string())].into();
+                let mut f_cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    f_peers,
+                    follower_dir.join("raft"),
+                    reopened_db.clone(),
+                );
+                f_cfg.snapshot_threshold = 0;
+                f_cfg.apply_level_max_override = Some(apply_level);
+                let reopened_follower = ShardRaftGroup::open(f_cfg)?;
+                let f_manifest = SnapshotStreamManifest::try_from_bytes(
+                    &reopened_follower.runtime.lock().unwrap().node.snapshot_data,
+                )
+                .expect("reopened follower manifest");
+                assert!(
+                    !f_manifest.spans_joined,
+                    "l{apply_level}: reopened follower manifest must keep spans_joined=false"
+                );
+
+                // If the reopened follower leads and peer 1 needs a snapshot, it holds its
+                // received copy instead of sending it unjoined.
+                {
+                    let mut rt = reopened_follower.runtime.lock().unwrap();
+                    rt.node.role = RaftRole::Leader;
+                    rt.node.leader_id = Some(2);
+                    rt.node.next_index.insert(1, 1);
+                }
+                reopened_follower.record_peer_ops(1, Some(all_ops()));
+                assert!(
+                    matches!(reopened_follower.next_peer_rpc(1), Some(PeerGroupRpc::Probe(_))),
+                    "l{apply_level}: follower that installed a snapshot must hold it before sending"
+                );
+                let f_blocked = reopened_follower
+                    .status()?
+                    .snapshot_send_blocked_reason
+                    .unwrap_or_default();
+                assert!(
+                    f_blocked.contains("spans_joined"),
+                    "l{apply_level}: unexpected follower hold reason: {f_blocked}"
+                );
+            }
+
+            drop((leader, leader_db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    fn install_real_chunks_from_req(
+        follower: &ShardRaftGroup,
+        snap_req: &InstallSnapshotReq,
+        manifest: &SnapshotStreamManifest,
+        chunks: &[RealSnapshotChunk],
+    ) -> Result<()> {
+        for (seq, _, bytes) in chunks {
+            let req = InstallSnapshotReq {
+                term: snap_req.term,
+                leader_id: snap_req.leader_id,
+                last_included_index: snap_req.last_included_index,
+                last_included_term: snap_req.last_included_term,
+                data: bytes.clone(),
+            };
+            let resp = follower.handle_install_snapshot_chunk(
+                &req,
+                *seq,
+                manifest.chunk_count,
+                *seq + 1 == manifest.chunk_count,
+            )?;
+            assert!(resp.success, "chunk {seq} install must succeed");
+        }
+        Ok(())
+    }
+
+    struct ThreeServerUnjoinedFixture {
+        dir: PathBuf,
+        _leader_db: Arc<TrajectDb>,
+        leader: Arc<ShardRaftGroup>,
+        _follower2_db: Arc<TrajectDb>,
+        follower2: Arc<ShardRaftGroup>,
+        _follower3_db: Option<Arc<TrajectDb>>,
+        follower3: Option<Arc<ShardRaftGroup>>,
+        snap_n: u64,
+    }
+
+    /// Build a three-voter shard (nodes 1, 2, 3) where leader 1 holds a stored snapshot at index
+    /// `N` with `persisted_applied_index == N` and `commit_index == N`, has just won a new term
+    /// election (appending its current-term no-op at `N + 1`), server 2 is empty and needs a
+    /// snapshot, and server 3 is either down (`None`) or up with the log replicated through `N`.
+    fn open_three_server_unjoined_fixture(
+        tag: &str,
+        snapshot_format_version: Option<u32>,
+        spans_joined: bool,
+        server3_up_at_n: bool,
+    ) -> Result<ThreeServerUnjoinedFixture> {
+        let dir = temp_dir(tag);
+        let apply_level = crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED;
+
+        let open_node = |node_id: u64, peers: HashMap<u64, String>, subdir: &str| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let ndir = dir.join(subdir);
+            let db = Arc::new(TrajectDb::open(test_fast_db_cfg(&ndir.join("db")))?);
+            let mut cfg = ShardRaftConfig::new(0, node_id, "127.0.0.1:0", peers, ndir.join("raft"), db.clone());
+            cfg.snapshot_threshold = 0;
+            cfg.apply_level_max_override = Some(apply_level);
+            let group = ShardRaftGroup::open(cfg)?;
+            group.runtime.lock().unwrap().active_apply_level = apply_level;
+            db.note_raft_apply_level(0, apply_level)?;
+            Ok((db, group))
+        };
+
+        let peers1: HashMap<u64, String> = [
+            (2u64, "127.0.0.1:19991".to_string()),
+            (3u64, "127.0.0.1:19992".to_string()),
+        ]
+        .into();
+        let peers2: HashMap<u64, String> = [
+            (1u64, "127.0.0.1:19990".to_string()),
+            (3u64, "127.0.0.1:19992".to_string()),
+        ]
+        .into();
+        let peers3: HashMap<u64, String> = [
+            (1u64, "127.0.0.1:19990".to_string()),
+            (2u64, "127.0.0.1:19991".to_string()),
+        ]
+        .into();
+
+        let (leader_db, leader) = open_node(1, peers1, "node1")?;
+        let (follower2_db, follower2) = open_node(2, peers2, "node2")?;
+        let (follower3_db, follower3) = if server3_up_at_n {
+            let (db3, g3) = open_node(3, peers3, "node3")?;
+            (Some(db3), Some(g3))
+        } else {
+            (None, None)
+        };
+
+        // Term 1: elect node 1, write one span at index 2 (after term-1 noop at index 1), commit
+        // and apply through N = 2, replicate 1..=N to node 3 when up, and compact at N.
+        let term1 = {
+            let mut rt = leader.runtime.lock().unwrap();
+            let rv = rt.node.start_election()?;
+            assert!(rt.node.handle_vote_response(
+                3,
+                &RequestVoteResp {
+                    term: rv.term,
+                    vote_granted: true,
+                },
+            )?);
+            rt.on_became_leader()?;
+            rv.term
+        };
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let snap_n = {
+            let mut rt = leader.runtime.lock().unwrap();
+            let idx = rt.node.propose(
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"seed","output":"v1","status":"OK","start_ns":1760000000000000000}}"#
+                ))
+                .to_log_bytes(apply_level),
+            )?;
+            rt.node.commit_index = idx;
+            idx
+        };
+        leader.apply_committed()?;
+        leader_db.flush()?;
+
+        if let Some(ref f3) = follower3 {
+            let entries = leader.runtime.lock().unwrap().node.log.clone();
+            let ae = AppendEntriesReq {
+                term: term1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries,
+                leader_commit: snap_n,
+            };
+            let resp = f3.handle_append_entries(&ae)?;
+            assert!(resp.success && resp.match_index == snap_n);
+            f3.apply_committed()?;
+            assert_eq!(f3.status()?.commit_index, snap_n);
+            assert_eq!(f3.runtime.lock().unwrap().persisted_applied_index, snap_n);
+        }
+
+        assert_eq!(leader.force_compact_snapshot()?, snap_n);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let mut manifest = SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                .expect("compacted stream manifest");
+            manifest.snapshot_format_version = snapshot_format_version;
+            manifest.spans_joined = spans_joined;
+            rt.node.snapshot_data = manifest.to_bytes();
+        }
+
+        // Term 2: node 1 wins a new election (2 of 3), setting `became_leader_at = Instant::now()`
+        // and appending its current-term no-op at N + 1 while commit_index and
+        // persisted_applied_index remain at N.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let rv = rt.node.start_election()?;
+            let voter = if server3_up_at_n { 3 } else { 2 };
+            assert!(rt.node.handle_vote_response(
+                voter,
+                &RequestVoteResp {
+                    term: rv.term,
+                    vote_granted: true,
+                },
+            )?);
+            rt.on_became_leader()?;
+            assert_eq!(rt.node.snapshot_index, snap_n);
+            assert_eq!(rt.persisted_applied_index, snap_n);
+            assert_eq!(rt.node.commit_index, snap_n);
+            assert_eq!(rt.node.last_log_index(), snap_n + 1);
+        }
+
+        // Record v3 capabilities for live peers and let empty server 2 reject the initial
+        // AppendEntries so its `next_index` drops below `snap_n`.
+        leader.record_peer_ops(2, Some(all_ops()));
+        if server3_up_at_n {
+            leader.record_peer_ops(3, Some(all_ops()));
+        }
+        let init_ae = match leader.next_peer_rpc(2) {
+            Some(PeerGroupRpc::Append(ae)) => ae,
+            _ => panic!("expected initial AppendEntries to discover empty peer 2 needs snapshot"),
+        };
+        let init_resp = follower2.handle_append_entries(&init_ae)?;
+        assert!(!init_resp.success && init_resp.match_index == 0);
+        leader.on_append_response(2, init_ae.term, Instant::now(), &init_resp);
+        assert!(
+            leader.runtime.lock().unwrap().node.next_index.get(&2).copied().unwrap_or(0) <= snap_n,
+            "peer 2 must require snapshot after rejection"
+        );
+
+        Ok(ThreeServerUnjoinedFixture {
+            dir,
+            _leader_db: leader_db,
+            leader,
+            _follower2_db: follower2_db,
+            follower2,
+            _follower3_db: follower3_db,
+            follower3,
+            snap_n,
+        })
+    }
+
+    /// Three servers: leader holds an unmarked (`spans_joined: false`) format-3 snapshot at N with
+    /// `persisted_applied_index == N` and `commit_index == N`, one peer is empty, and the third
+    /// server is down. Before 60 s the leader sends only probes (no snapshot). After 60 s the
+    /// stored copy goes out so the shard can recover, `N + 1` commits, and once `> N` has applied
+    /// the next snapshot copy carries `spans_joined: true`.
+    #[test]
+    fn copy_sends_unjoined_snapshot_quorum_fallback_after_60s() -> Result<()> {
+        let fx = open_three_server_unjoined_fixture(
+            "copy_sends_unjoined_fallback_60s",
+            Some(SNAPSHOT_FORMAT_VERSION),
+            false,
+            false,
+        )?;
+        let n = fx.snap_n;
+
+        // Before 60 s: probe only, no snapshot sent, blocked reason reported, N + 1 uncommitted.
+        match fx.leader.next_peer_rpc(2) {
+            Some(PeerGroupRpc::Probe(ae)) => {
+                assert!(ae.entries.is_empty());
+                assert_eq!(ae.prev_log_index, n);
+                assert_eq!(ae.leader_commit, 0);
+            }
+            _ => panic!("before 60 s, unmarked snapshot must be held with a Probe"),
+        }
+        let blocked = fx
+            .leader
+            .status()?
+            .snapshot_send_blocked_reason
+            .unwrap_or_default();
+        assert!(
+            blocked.contains(&format!("stored snapshot at index {n}"))
+                && blocked.contains("spans_joined"),
+            "unexpected blocked reason before 60 s: {blocked}"
+        );
+        assert_eq!(fx.leader.status()?.commit_index, n);
+        assert_eq!(fx.leader.runtime.lock().unwrap().persisted_applied_index, n);
+        assert!(fx.leader.runtime.lock().unwrap().stale_snapshot_refresh_at.is_none());
+
+        // Move `became_leader_at` past the 60 s quorum fallback window.
+        {
+            let mut rt = fx.leader.runtime.lock().unwrap();
+            rt.became_leader_at = Instant::now()
+                .checked_sub(UNJOINED_SNAPSHOT_QUORUM_FALLBACK_AFTER + Duration::from_secs(1))
+                .expect("monotonic clock past fallback window");
+        }
+
+        // After 60 s: stored unmarked copy goes out and `snapshot_send_blocked_reason` clears.
+        let snap_req = match fx.leader.next_peer_rpc(2) {
+            Some(PeerGroupRpc::Snapshot(req)) => req,
+            _ => panic!("after 60 s with commit/applied <= N, stored copy must be sent"),
+        };
+        assert_eq!(snap_req.last_included_index, n);
+        let sent_manifest =
+            SnapshotStreamManifest::try_from_bytes(&snap_req.data).expect("sent manifest");
+        assert!(!sent_manifest.spans_joined, "fallback must send the stored unmarked copy");
+        assert!(
+            fx.leader.status()?.snapshot_send_blocked_reason.is_none(),
+            "snapshot_send_blocked_reason must clear once fallback sends the snapshot"
+        );
+
+        // Server 2 installs the stored copy and accepts N + 1; quorum commits and applies N + 1.
+        let (manifest, _snap_term, chunks) = read_real_snapshot_chunks(&fx.leader)?;
+        install_real_chunks_from_req(&fx.follower2, &snap_req, &manifest, &chunks)?;
+        assert_eq!(fx.follower2.status()?.snapshot_index, n);
+        fx.leader.on_install_snapshot_response(
+            2,
+            snap_req.term,
+            snap_req.last_included_index,
+            Instant::now(),
+            &InstallSnapshotResp {
+                term: snap_req.term,
+                success: true,
+            },
+            Some(snap_req.last_included_index),
+        );
+
+        let ae = match fx.leader.next_peer_rpc(2) {
+            Some(PeerGroupRpc::Append(ae)) => ae,
+            _ => panic!("after snapshot install, peer 2 must receive AppendEntries for N + 1"),
+        };
+        assert_eq!(ae.prev_log_index, n);
+        assert_eq!(ae.entries.len(), 1);
+        assert_eq!(ae.entries[0].index, n + 1);
+        let ae_resp = fx.follower2.handle_append_entries(&ae)?;
+        assert!(ae_resp.success && ae_resp.match_index == n + 1);
+        fx.leader
+            .on_append_response(2, ae.term, Instant::now(), &ae_resp);
+        fx.leader.apply_committed()?;
+        assert_eq!(fx.leader.status()?.commit_index, n + 1);
+        assert_eq!(fx.leader.runtime.lock().unwrap().persisted_applied_index, n + 1);
+
+        // Once N + 1 has committed and applied, the fallback no longer applies (even though
+        // `became_leader_at` is still > 60 s ago): when server 3 rejoins empty and needs a
+        // snapshot, the unmarked copy is held again, background compaction writes a fresh joined
+        // copy, and that next copy carries `spans_joined: true`.
+        {
+            let mut rt = fx.leader.runtime.lock().unwrap();
+            rt.node.next_index.insert(3, 1);
+        }
+        fx.leader.record_peer_ops(3, Some(all_ops()));
+        assert!(
+            matches!(fx.leader.next_peer_rpc(3), Some(PeerGroupRpc::Probe(_))),
+            "once N + 1 applied, unmarked copy must be held and replaced before sending"
+        );
+        assert!(fx.leader.runtime.lock().unwrap().stale_snapshot_refresh_at.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let running = fx.leader.bg_snapshot_running.load(Ordering::Acquire);
+            let cur_snap = fx.leader.status()?.snapshot_index;
+            if !running && cur_snap > n {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for replacement compaction (running={running}, snap={cur_snap})"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let next_snap = match fx.leader.next_peer_rpc(3) {
+            Some(PeerGroupRpc::Snapshot(req)) => req,
+            _ => panic!("replaced joined snapshot must now be sent to peer 3"),
+        };
+        assert!(next_snap.last_included_index > n);
+        let next_manifest =
+            SnapshotStreamManifest::try_from_bytes(&next_snap.data).expect("next manifest");
+        assert!(
+            next_manifest.spans_joined,
+            "next snapshot copy after N + 1 must carry spans_joined: true"
+        );
+        assert!(fx.leader.status()?.snapshot_send_blocked_reason.is_none());
+
+        let dir = fx.dir.clone();
+        drop(fx);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Same three-server setup, except server 3 is up and at N: the leader commits N + 1 with
+    /// server 3, replaces its unmarked snapshot with a joined copy, and the unmarked copy never
+    /// goes out to empty server 2.
+    #[test]
+    fn copy_sends_unjoined_snapshot_never_sent_when_third_server_at_n() -> Result<()> {
+        let fx = open_three_server_unjoined_fixture(
+            "copy_sends_unjoined_third_up",
+            Some(SNAPSHOT_FORMAT_VERSION),
+            false,
+            true,
+        )?;
+        let n = fx.snap_n;
+        let follower3 = fx.follower3.as_ref().expect("server 3 up");
+
+        // Before server 3 commits N + 1: server 2 gets only a probe.
+        assert!(matches!(fx.leader.next_peer_rpc(2), Some(PeerGroupRpc::Probe(_))));
+
+        // Replicate N + 1 to server 3 (at N): first RPC backtracks next_index[3] from N + 2 to
+        // N + 1, second delivers N + 1 and advances leader commit_index to N + 1.
+        for _ in 0..4 {
+            if fx.leader.status()?.commit_index > n {
+                break;
+            }
+            let ae = match fx.leader.next_peer_rpc(3) {
+                Some(PeerGroupRpc::Append(ae)) => ae,
+                _ => panic!("expected AppendEntries to server 3 at N"),
+            };
+            let resp = follower3.handle_append_entries(&ae)?;
+            fx.leader
+                .on_append_response(3, ae.term, Instant::now(), &resp);
+        }
+        assert_eq!(fx.leader.status()?.commit_index, n + 1);
+        assert_eq!(fx.leader.runtime.lock().unwrap().persisted_applied_index, n);
+
+        // Even while N + 1 is committed but not yet applied (and even if `became_leader_at` were
+        // past 60 s), `commit_index > snapshot_index` keeps the unmarked copy held.
+        {
+            let mut rt = fx.leader.runtime.lock().unwrap();
+            rt.became_leader_at = Instant::now()
+                .checked_sub(UNJOINED_SNAPSHOT_QUORUM_FALLBACK_AFTER + Duration::from_secs(1))
+                .expect("monotonic clock past fallback window");
+        }
+        assert!(
+            matches!(fx.leader.next_peer_rpc(2), Some(PeerGroupRpc::Probe(_))),
+            "once commit_index > N, unmarked copy must stay held even past 60 s"
+        );
+        fx.leader.runtime.lock().unwrap().became_leader_at = Instant::now();
+
+        // Apply N + 1, trigger replacement compaction on peer 2's request, and verify no
+        // unmarked snapshot is ever emitted to peer 2.
+        fx.leader.apply_committed()?;
+        assert_eq!(fx.leader.runtime.lock().unwrap().persisted_applied_index, n + 1);
+        assert!(matches!(fx.leader.next_peer_rpc(2), Some(PeerGroupRpc::Probe(_))));
+        assert!(fx.leader.runtime.lock().unwrap().stale_snapshot_refresh_at.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let sent_snap = loop {
+            match fx.leader.next_peer_rpc(2) {
+                Some(PeerGroupRpc::Probe(_)) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for joined replacement snapshot"
+                    );
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Some(PeerGroupRpc::Snapshot(req)) => break req,
+                _ => panic!("unexpected RPC for lagging peer 2 while waiting for replacement"),
+            }
+        };
+        assert!(sent_snap.last_included_index > n);
+        let sent_manifest =
+            SnapshotStreamManifest::try_from_bytes(&sent_snap.data).expect("sent manifest");
+        assert!(
+            sent_manifest.spans_joined,
+            "the unmarked copy must never go out; first snapshot sent must have spans_joined: true"
+        );
+        assert!(fx.leader.status()?.snapshot_send_blocked_reason.is_none());
+
+        let (manifest, _snap_term, chunks) = read_real_snapshot_chunks(&fx.leader)?;
+        assert!(manifest.spans_joined);
+        install_real_chunks_from_req(&fx.follower2, &sent_snap, &manifest, &chunks)?;
+        assert!(fx.follower2.status()?.snapshot_index > n);
+
+        let dir = fx.dir.clone();
+        drop(fx);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Same three-server setup with an old-format stored snapshot (`stored_snapshot_hold_reason`):
+    /// even after 60 s with `persisted_applied_index == N` and `commit_index == N`, the old-format
+    /// snapshot remains held and never falls back to sending.
+    #[test]
+    fn copy_sends_old_format_snapshot_still_held_after_60s() -> Result<()> {
+        let fx = open_three_server_unjoined_fixture(
+            "copy_sends_old_format_held_60s",
+            None,
+            false,
+            false,
+        )?;
+        let n = fx.snap_n;
+
+        // Before 60 s: held by `stored_snapshot_hold_reason`.
+        match fx.leader.next_peer_rpc(2) {
+            Some(PeerGroupRpc::Probe(ae)) => {
+                assert!(ae.entries.is_empty());
+                assert_eq!(ae.prev_log_index, n);
+                assert_eq!(ae.leader_commit, 0);
+            }
+            _ => panic!("old-format snapshot must be held before 60 s"),
+        }
+        let before = fx
+            .leader
+            .status()?
+            .snapshot_send_blocked_reason
+            .unwrap_or_default();
+        assert!(
+            before.contains(&format!("stored snapshot at index {n}"))
+                && before.contains("older than format"),
+            "unexpected old-format reason before 60 s: {before}"
+        );
+
+        // Move `became_leader_at` past 60 s: old format must STILL be held.
+        {
+            let mut rt = fx.leader.runtime.lock().unwrap();
+            rt.became_leader_at = Instant::now()
+                .checked_sub(UNJOINED_SNAPSHOT_QUORUM_FALLBACK_AFTER + Duration::from_secs(1))
+                .expect("monotonic clock past fallback window");
+        }
+        match fx.leader.next_peer_rpc(2) {
+            Some(PeerGroupRpc::Probe(ae)) => {
+                assert!(ae.entries.is_empty());
+                assert_eq!(ae.prev_log_index, n);
+                assert_eq!(ae.leader_commit, 0);
+            }
+            _ => panic!("old-format snapshot (None) must stay held even after 60 s"),
+        }
+        let after = fx
+            .leader
+            .status()?
+            .snapshot_send_blocked_reason
+            .unwrap_or_default();
+        assert!(
+            after.contains(&format!("stored snapshot at index {n}"))
+                && after.contains("older than format"),
+            "unexpected old-format reason after 60 s: {after}"
+        );
+        assert_eq!(fx.leader.status()?.commit_index, n);
+        assert!(fx.leader.runtime.lock().unwrap().stale_snapshot_refresh_at.is_none());
+
+        // Explicit format version 2 (whether `spans_joined` is false or true) also stays held
+        // after 60 s.
+        for spans_joined in [false, true] {
+            {
+                let mut rt = fx.leader.runtime.lock().unwrap();
+                let mut manifest = SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("stored manifest");
+                manifest.snapshot_format_version = Some(2);
+                manifest.spans_joined = spans_joined;
+                rt.node.snapshot_data = manifest.to_bytes();
+            }
+            assert!(
+                matches!(fx.leader.next_peer_rpc(2), Some(PeerGroupRpc::Probe(ref ae)) if ae.entries.is_empty()),
+                "format-2 snapshot (spans_joined={spans_joined}) must stay held after 60 s"
+            );
+            let reason = fx
+                .leader
+                .status()?
+                .snapshot_send_blocked_reason
+                .unwrap_or_default();
+            assert!(
+                reason.contains("format 2") && reason.contains("older than format"),
+                "unexpected format-2 hold reason (spans_joined={spans_joined}): {reason}"
+            );
+        }
+
+        let dir = fx.dir.clone();
+        drop(fx);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     /// MV and dictionary state travel as bounded parts to a follower that advertises
     /// `SNAPSHOT_STREAM_V3_CAPABILITY`, and as rebuilt single chunks to one that does not. Both
     /// followers end with the same catalog, and neither shows it before the last chunk.
@@ -50047,6 +51076,7 @@ mod tests {
             chunk_count: 2,
             chunks_dir: "/nonexistent/snapshot_stream_v2/snap".into(),
             geo_policies,
+            spans_joined: true,
         }
         .to_bytes()
     }
@@ -127895,6 +128925,7 @@ mod routed_replication_tests {
                 chunk_count: 1,
                 chunks_dir: dir.join("dummy_v3_chunks").to_string_lossy().into_owned(),
                 geo_policies: true,
+                spans_joined: true,
             }
             .to_bytes();
             let lagging_peer_id = (lagging_idx + 1) as u64;
