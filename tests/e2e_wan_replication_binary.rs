@@ -4418,3 +4418,144 @@ fn test_wan_erasure_lowercase_span_delete_does_not_match_mixed_case() {
         "alice's Global-SaaS row must stay in region B when global-saas bob is erased"
     );
 }
+
+#[test]
+fn test_wan_local_part_over_replicated_row_survives_older_peer_delete_and_update_after_restart() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::{
+        RegionId, WanAuthConfig, WanReplicationMesh, WanStreamConfig,
+    };
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_local_part_stamp_restart");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid_del = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let tid_upd = "4bf92f3577b34da6a3ce929d0e0e4737";
+    let sid = "00f067aa0ba902b7";
+
+    // 1. Region A ingests initial spans ("chat", "draft") and replicates them to Region B.
+    let draft_del = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_del}","span_id":"{sid}","name":"chat","output":"draft","attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    let draft_upd = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_upd}","span_id":"{sid}","name":"chat","output":"draft","attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    us_db.ingest_spans(vec![draft_del, draft_upd]).unwrap();
+    us_mesh.sync_peer(&eu).expect("sync initial rows A -> B");
+
+    for (label, tid) in [("delete-case", tid_del), ("update-case", tid_upd)] {
+        let rows = eu_db
+            .query(&format!(
+                "SELECT name, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1, "{label}: B must show initial row");
+        assert_eq!(rows[0][0].as_str(), Some("chat"), "{label}: initial name");
+        assert_eq!(rows[0][1].as_str(), Some("draft"), "{label}: initial output");
+    }
+
+    // 2. Before A syncs again, A queues an older delete (trace 1) and an older update "second" (trace 2).
+    let older_del = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_del}","span_id":"{sid}","attributes":{{"tenant_id":"global-saas"}},"_version":2,"is_deleted":true}}"#
+    ));
+    let older_upd = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_upd}","span_id":"{sid}","output":"second","attributes":{{"tenant_id":"global-saas"}},"_version":2}}"#
+    ));
+    us_db
+        .ingest_spans_dedup_as_role(vec![older_del, older_upd], None)
+        .unwrap();
+
+    // Ensure Region B's wall clock is strictly ahead of Region A's step-2 HLC stamps.
+    std::thread::sleep(Duration::from_millis(5));
+
+    // 3. Region B applies newer partial updates ("final") with a high version and replicates B -> A.
+    let newer_ver: i64 = 1_900_000_000_000_000_000;
+    let local_final_del = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_del}","span_id":"{sid}","output":"final","attributes":{{"tenant_id":"global-saas"}},"_version":{newer_ver}}}"#
+    ));
+    let local_final_upd = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_upd}","span_id":"{sid}","output":"final","attributes":{{"tenant_id":"global-saas"}},"_version":{newer_ver}}}"#
+    ));
+    eu_db
+        .ingest_spans_dedup_as_role(vec![local_final_del, local_final_upd], None)
+        .unwrap();
+    eu_mesh.sync_peer(&us).expect("sync newer local parts B -> A");
+
+    // 4. Restart Region B: replace its WAN mesh on the same database and point Region A at the new endpoint.
+    let eu_reg = Arc::clone(eu_mesh.stream().registry());
+    eu_db.detach_wan_mesh();
+    drop(eu_mesh);
+    let eu_mesh_restarted = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&eu_db),
+            eu_reg,
+            WanStreamConfig::new(eu.clone()),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    eu_db
+        .attach_wan_mesh(Arc::clone(&eu_mesh_restarted))
+        .unwrap();
+    us_mesh
+        .add_peer(
+            eu.clone(),
+            eu_mesh_restarted.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+
+    // Deliver Region A's queued older delete and older update to restarted Region B.
+    us_mesh
+        .sync_peer(&eu)
+        .expect("sync queued step-2 records A -> restarted B");
+
+    // 5. Both regions must converge identically to ("chat", "final") for both scenarios.
+    for (label, tid) in [("delete-case", tid_del), ("update-case", tid_upd)] {
+        for (region, db) in [("us-east-1", &us_db), ("eu-west-1", &eu_db)] {
+            let rows = db
+                .query(&format!(
+                    "SELECT name, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(
+                rows.len(),
+                1,
+                "{label} ({region}): expected 1 row, got {rows:?}"
+            );
+            assert_eq!(rows[0][0].as_str(), Some("chat"), "{label} ({region}): name");
+            assert_eq!(
+                rows[0][1].as_str(),
+                Some("final"),
+                "{label} ({region}): output_text"
+            );
+        }
+        assert_hydrated_spans_equal(
+            &us_db,
+            &eu_db,
+            &TraceId::parse_flexible(tid).unwrap(),
+            label,
+        );
+    }
+
+    us_db.detach_wan_mesh();
+    eu_db.detach_wan_mesh();
+    drop(eu_mesh_restarted);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
