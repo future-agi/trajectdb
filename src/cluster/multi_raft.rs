@@ -409,6 +409,11 @@ std::thread_local! {
     static CURRENT_RAFT_APPLY_MIGRATION_ALTER_CTX: std::cell::RefCell<
         Option<ActiveMigrationAlterCtx>,
     > = const { std::cell::RefCell::new(None) };
+    /// Active shard group's in-memory subquery cache handle for retrying replicated span `DELETE`
+    /// entries until `applied_index` advances. Reset and restored by [`ScopedRaftApplyEntry`].
+    static CURRENT_RAFT_APPLY_DELETE_SUBQUERY_CTX: std::cell::RefCell<
+        Option<RaftApplyDeleteSubqueryCtx>,
+    > = const { std::cell::RefCell::new(None) };
     static CURRENT_RAFT_APPLY_ICEBERG_TABLE_UUID: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
     static CURRENT_RAFT_APPLY_TOUCHED_KEYED: std::cell::RefCell<Option<Vec<(String, bool)>>> =
@@ -1606,6 +1611,105 @@ pub(crate) fn fire_migration_test_hook(point: MigrationTestHookPoint) -> Result<
     })
 }
 
+/// Key identifying one precomputed subquery answer kept in memory on a [`ShardRaftGroup`]
+/// across retries of the same replicated span `DELETE` entry until `applied_index` advances.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SpanDeleteSubqueryCacheKey {
+    pub index: u64,
+    pub term: u64,
+    pub step: u32,
+    pub call_within_step: u32,
+    pub subquery_order: u32,
+    pub sql_text_hash: [u8; 32],
+}
+
+/// Cached subquery rows and projected column count kept in memory while applying a replicated
+/// span `DELETE` entry.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedSpanDeleteSubquery {
+    pub columns_len: usize,
+    pub rows: Vec<Vec<JsonValue>>,
+}
+
+type SpanDeleteSubqueryCacheMap =
+    Arc<Mutex<HashMap<SpanDeleteSubqueryCacheKey, CachedSpanDeleteSubquery>>>;
+
+struct RaftApplyDeleteSubqueryCtx {
+    cache: SpanDeleteSubqueryCacheMap,
+    index: u64,
+    term: u64,
+    step_calls: HashMap<u32, u32>,
+}
+
+/// Per-call scope handed to DML subquery precomputation for a single replicated span `DELETE` or
+/// `ALTER TABLE <spans> DELETE WHERE` action.
+pub(crate) struct SpanDeleteSubqueryCall {
+    cache: SpanDeleteSubqueryCacheMap,
+    index: u64,
+    term: u64,
+    step: u32,
+    call_within_step: u32,
+    next_subquery_order: u32,
+}
+
+impl SpanDeleteSubqueryCall {
+    pub(crate) fn next_key(&mut self, sql_text_hash: [u8; 32]) -> SpanDeleteSubqueryCacheKey {
+        let subquery_order = self.next_subquery_order;
+        self.next_subquery_order = self.next_subquery_order.saturating_add(1);
+        SpanDeleteSubqueryCacheKey {
+            index: self.index,
+            term: self.term,
+            step: self.step,
+            call_within_step: self.call_within_step,
+            subquery_order,
+            sql_text_hash,
+        }
+    }
+
+    pub(crate) fn get(&self, key: &SpanDeleteSubqueryCacheKey) -> Option<CachedSpanDeleteSubquery> {
+        let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(key).cloned()
+    }
+
+    pub(crate) fn insert(
+        &self,
+        key: SpanDeleteSubqueryCacheKey,
+        value: CachedSpanDeleteSubquery,
+    ) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key, value);
+    }
+}
+
+/// Return `true` when this thread is currently applying a `ShardRaftGroup` log entry with an
+/// attached in-memory span-`DELETE` subquery retry cache.
+pub(crate) fn raft_apply_delete_subquery_cache_active() -> bool {
+    CURRENT_RAFT_APPLY_ENTRY.with(|c| c.get().is_some())
+        && CURRENT_RAFT_APPLY_DELETE_SUBQUERY_CTX.with(|c| c.borrow().is_some())
+}
+
+/// Begin one span-`DELETE` subquery precomputation call inside the active Multi-Raft apply entry.
+/// Captures the current [`peek_raft_apply_step`] ordinal and allocates the next deterministic
+/// `call_within_step` counter for that step.
+pub(crate) fn begin_span_delete_subquery_call() -> Option<SpanDeleteSubqueryCall> {
+    let (_, _, step) = peek_raft_apply_step()?;
+    CURRENT_RAFT_APPLY_DELETE_SUBQUERY_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let ctx = borrow.as_mut()?;
+        let counter = ctx.step_calls.entry(step).or_insert(0);
+        let call_within_step = *counter;
+        *counter = counter.saturating_add(1);
+        Some(SpanDeleteSubqueryCall {
+            cache: Arc::clone(&ctx.cache),
+            index: ctx.index,
+            term: ctx.term,
+            step,
+            call_within_step,
+            next_subquery_order: 0,
+        })
+    })
+}
+
 struct ScopedRaftApplyEntry {
     prev_entry: Option<(u32, u64)>,
     prev_step: u32,
@@ -1619,6 +1723,7 @@ struct ScopedRaftApplyEntry {
     prev_entry_progress: Option<(u32, HashSet<String>)>,
     prev_migration_handle: Option<MigrationApplyHandle>,
     prev_migration_alter_ctx: Option<ActiveMigrationAlterCtx>,
+    prev_delete_subquery_ctx: Option<RaftApplyDeleteSubqueryCtx>,
 }
 
 impl ScopedRaftApplyEntry {
@@ -1646,6 +1751,8 @@ impl ScopedRaftApplyEntry {
             CURRENT_RAFT_APPLY_MIGRATION_HANDLE.with(|c| c.replace(None));
         let prev_migration_alter_ctx =
             CURRENT_RAFT_APPLY_MIGRATION_ALTER_CTX.with(|c| c.replace(None));
+        let prev_delete_subquery_ctx =
+            CURRENT_RAFT_APPLY_DELETE_SUBQUERY_CTX.with(|c| c.replace(None));
         Self {
             prev_entry,
             prev_step,
@@ -1659,6 +1766,7 @@ impl ScopedRaftApplyEntry {
             prev_entry_progress,
             prev_migration_handle,
             prev_migration_alter_ctx,
+            prev_delete_subquery_ctx,
         }
     }
 
@@ -1676,6 +1784,24 @@ impl ScopedRaftApplyEntry {
     /// Attach the per-entry migration checkpoint handle for an unshared store. Restored on drop.
     fn set_migration_handle(&self, handle: Option<MigrationApplyHandle>) {
         CURRENT_RAFT_APPLY_MIGRATION_HANDLE.with(|c| c.replace(handle));
+    }
+
+    /// Attach the shard group's in-memory span-`DELETE` subquery retry cache for `(index, term)`.
+    /// Restored on drop.
+    fn set_delete_subquery_cache(
+        &self,
+        cache: SpanDeleteSubqueryCacheMap,
+        index: u64,
+        term: u64,
+    ) {
+        CURRENT_RAFT_APPLY_DELETE_SUBQUERY_CTX.with(|c| {
+            c.replace(Some(RaftApplyDeleteSubqueryCtx {
+                cache,
+                index,
+                term,
+                step_calls: HashMap::new(),
+            }))
+        });
     }
 
     fn take_touched_keyed(&self) -> (Vec<String>, Vec<String>) {
@@ -1712,6 +1838,8 @@ impl Drop for ScopedRaftApplyEntry {
         CURRENT_RAFT_APPLY_MIGRATION_HANDLE.with(|c| c.replace(self.prev_migration_handle.take()));
         CURRENT_RAFT_APPLY_MIGRATION_ALTER_CTX
             .with(|c| c.replace(self.prev_migration_alter_ctx.take()));
+        CURRENT_RAFT_APPLY_DELETE_SUBQUERY_CTX
+            .with(|c| c.replace(self.prev_delete_subquery_ctx.take()));
     }
 }
 
@@ -9209,6 +9337,9 @@ pub struct ShardRaftGroup {
     pending_stream_snapshot: Mutex<Option<PendingStreamInstall>>,
     /// Term-scoped proposer-side HTTP `Idempotency-Key` receipt cache (never touched by apply).
     proposer_http_idemp: Mutex<ProposerHttpIdempCache>,
+    /// In-memory cache of precomputed subquery answers for replicated span `DELETE` entries,
+    /// kept across retries of the same entry until `applied_index` advances or a snapshot installs.
+    delete_subquery_cache: SpanDeleteSubqueryCacheMap,
     commit_cv: Arc<Condvar>,
     shutdown: Arc<AtomicBool>,
     election_timeout_ms: u64,
@@ -9745,6 +9876,7 @@ impl ShardRaftGroup {
             pending_snapshot: Mutex::new(None),
             pending_stream_snapshot: Mutex::new(None),
             proposer_http_idemp: Mutex::new(ProposerHttpIdempCache::default()),
+            delete_subquery_cache: Arc::new(Mutex::new(HashMap::new())),
             commit_cv: Arc::new(Condvar::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             election_timeout_ms: cfg.election_timeout_ms,
@@ -9766,6 +9898,28 @@ impl ShardRaftGroup {
 
     pub fn key_ring(&self) -> Option<&KeyRing> {
         self.key_ring.as_ref()
+    }
+
+    fn clear_delete_subquery_cache(&self) {
+        self.delete_subquery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn prune_delete_subquery_cache_through(&self, applied_index: u64) {
+        self.delete_subquery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| k.index > applied_index);
+    }
+
+    #[cfg(test)]
+    fn delete_subquery_cache_len(&self) -> usize {
+        self.delete_subquery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn shard_id(&self) -> u32 {
@@ -11623,6 +11777,7 @@ impl ShardRaftGroup {
 
                 let apply_result = (|| -> Result<_> {
                     clear_migration_entry_state(&self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE))?;
+                    self.clear_delete_subquery_cache();
                     // Pre-persist incoming trace IDs from this snapshot BEFORE writing spans or
                     // scores so traces imported by an interrupted attempt are reconciled on the
                     // next snapshot without ever touching unowned local traces.
@@ -11714,6 +11869,7 @@ impl ShardRaftGroup {
                             &self.persist_dir.join("applied_index.state"),
                             req.last_included_index,
                         )?;
+                        self.clear_delete_subquery_cache();
                         clear_install_pending(&self.persist_dir.join(INSTALL_PENDING_STATE_FILE))?;
                         rt.active_apply_level = next_level;
                         self.db.custom_tables().set_shard_compact_v2_level1_blocked(
@@ -12116,6 +12272,7 @@ impl ShardRaftGroup {
 
             let replay_result = (|| -> Result<_> {
                 clear_migration_entry_state(&self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE))?;
+                self.clear_delete_subquery_cache();
                 // Every chunk is now staged and the term has been rechecked, so the payload is
                 // applied only from here on, from disk, one chunk at a time and in chunk order. A
                 // stream that stopped early or was restarted at chunk 0 left local reads untouched.
@@ -12603,6 +12760,7 @@ impl ShardRaftGroup {
                         &self.persist_dir.join("applied_index.state"),
                         req.last_included_index,
                     )?;
+                    self.clear_delete_subquery_cache();
                     clear_install_pending(&self.persist_dir.join(INSTALL_PENDING_STATE_FILE))?;
                     rt.active_apply_level = next_level;
                     self.db.custom_tables().set_shard_compact_v2_level1_blocked(
@@ -13654,6 +13812,7 @@ impl ShardRaftGroup {
             if last_applied_was_migration {
                 let _ = fs::remove_file(self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE));
             }
+            self.prune_delete_subquery_cache_through(last_idx);
             record_applied(last_idx);
             self.record_observed_term(max_effective_term, leader_id, last_idx);
             {
@@ -13990,6 +14149,11 @@ impl ShardRaftGroup {
         let shared_store = self.db.is_shared_raft_store()?;
         let _raft_apply_scope =
             ScopedRaftApplyEntry::enter_with_key_tracking(self.shard_id, entry.index, shared_store);
+        _raft_apply_scope.set_delete_subquery_cache(
+            Arc::clone(&self.delete_subquery_cache),
+            entry.index,
+            entry.term,
+        );
         if let Some(progress) = migration_entry_progress {
             _raft_apply_scope.set_entry_progress(Some(progress));
         }
@@ -69415,6 +69579,911 @@ mod tests {
             drop(db);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Replicated span DELETE with a scalar subquery keeps its precomputed subquery answer in
+    /// memory across retries when `applied_index.state` cannot be saved, across `ExecuteDdl`,
+    /// `/api/v1/query`, `/`, `ALTER TABLE observations DELETE WHERE`, and two `DELETE WHERE`
+    /// actions in one `ALTER TABLE`, for apply levels 1 to 3.
+    #[test]
+    fn span_delete_subquery_retry_caches_scalar_across_applied_index_failures_levels_1_to_3() {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let mut json_headers = BTreeMap::new();
+        json_headers.insert("content-type".to_string(), "application/json".to_string());
+
+        let make_span = |tokens: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("tok_{tokens}"),
+            input_tokens: tokens,
+            start_ns: base_ns + tokens,
+            end_ns: base_ns + tokens + 10,
+            ..Span::default()
+        };
+        let read_tokens = |db: &TrajectDb| -> Vec<i64> {
+            db.query("SELECT input_tokens FROM spans ORDER BY input_tokens")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+        let del_sql = "DELETE FROM spans WHERE input_tokens = (SELECT min(input_tokens) FROM spans)";
+        let alter_obs_sql =
+            "ALTER TABLE observations DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans)";
+        let double_alter_spans_sql = concat!(
+            "ALTER TABLE spans ",
+            "DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans), ",
+            "DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans)"
+        );
+        let double_alter_obs_sql = concat!(
+            "ALTER TABLE observations ",
+            "DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans), ",
+            "DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans)"
+        );
+
+        let variants: Vec<(&str, MultiRaftCmd)> = vec![
+            (
+                "execute_ddl_delete_spans",
+                MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None),
+            ),
+            (
+                "http_query_delete_spans",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(format!(r#"{{"query":"{del_sql}"}}"#).as_bytes()),
+                    headers: json_headers.clone(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                },
+            ),
+            (
+                "http_ch_delete_spans",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(del_sql.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                },
+            ),
+            (
+                "execute_ddl_alter_observations",
+                MultiRaftCmd::execute_ddl(1, alter_obs_sql.to_string(), None),
+            ),
+            (
+                "http_query_alter_observations",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(
+                        format!(r#"{{"query":"{alter_obs_sql}"}}"#).as_bytes(),
+                    ),
+                    headers: json_headers.clone(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                },
+            ),
+            (
+                "http_ch_alter_observations",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(alter_obs_sql.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                },
+            ),
+        ];
+
+        for level in [1u32, 2, 3] {
+            for (tag, cmd) in &variants {
+                let (dir, db, follower) =
+                    apply_level_test_follower(&format!("del_subq_t1_{tag}_l{level}"));
+                follower.runtime.lock().unwrap().active_apply_level = level;
+                for tokens in [1u64, 2, 3] {
+                    db.ingest_span(make_span(tokens)).unwrap();
+                }
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: cmd.to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply, "level={level} tag={tag}");
+
+                // Block `applied_index.state` publication for three apply retries.
+                let staging = follower.persist_dir.join("applied_index.tmp");
+                fs::create_dir(&staging).unwrap();
+                for attempt in 1..=3 {
+                    let err = follower
+                        .apply_committed()
+                        .expect_err("applied_index.tmp directory must block applied watermark save");
+                    assert!(
+                        matches!(err, DbError::Io(_)),
+                        "level={level} tag={tag} attempt={attempt}: {err:?}"
+                    );
+                    assert_eq!(follower.last_applied_index(), 0);
+                    assert_eq!(
+                        follower.delete_subquery_cache_len(),
+                        1,
+                        "level={level} tag={tag} attempt={attempt}: subquery result must stay cached"
+                    );
+                    assert_eq!(
+                        read_tokens(&db),
+                        vec![2, 3],
+                        "level={level} tag={tag} attempt={attempt}: spans 2 and 3 must stay"
+                    );
+                }
+
+                fs::remove_dir(&staging).unwrap();
+                follower.apply_committed().unwrap();
+                assert_eq!(follower.last_applied_index(), 1);
+                assert_eq!(
+                    follower.delete_subquery_cache_len(),
+                    0,
+                    "level={level} tag={tag}: cache must drop once applied_index advances"
+                );
+                assert_eq!(
+                    read_tokens(&db),
+                    vec![2, 3],
+                    "level={level} tag={tag}: spans 2 and 3 must stay after watermark saves"
+                );
+
+                drop(follower);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Two DELETE WHERE actions in one ALTER TABLE with values 1..=5: 3..=5 stay across retries.
+            for (tag, sql) in [
+                ("double_alter_spans", double_alter_spans_sql),
+                ("double_alter_observations", double_alter_obs_sql),
+            ] {
+                let (dir, db, follower) =
+                    apply_level_test_follower(&format!("del_subq_t1_{tag}_l{level}"));
+                follower.runtime.lock().unwrap().active_apply_level = level;
+                for tokens in 1u64..=5 {
+                    db.ingest_span(make_span(tokens)).unwrap();
+                }
+                let cmd = MultiRaftCmd::execute_ddl(1, sql.to_string(), None);
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: cmd.to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply, "level={level} tag={tag}");
+
+                let staging = follower.persist_dir.join("applied_index.tmp");
+                fs::create_dir(&staging).unwrap();
+                for attempt in 1..=3 {
+                    let err = follower
+                        .apply_committed()
+                        .expect_err("applied_index.tmp directory must block applied watermark save");
+                    assert!(
+                        matches!(err, DbError::Io(_)),
+                        "level={level} tag={tag} attempt={attempt}: {err:?}"
+                    );
+                    assert_eq!(follower.last_applied_index(), 0);
+                    assert_eq!(
+                        follower.delete_subquery_cache_len(),
+                        2,
+                        "level={level} tag={tag} attempt={attempt}: each action must cache its own step"
+                    );
+                    assert_eq!(
+                        read_tokens(&db),
+                        vec![3, 4, 5],
+                        "level={level} tag={tag} attempt={attempt}: spans 3..=5 must stay"
+                    );
+                }
+
+                fs::remove_dir(&staging).unwrap();
+                follower.apply_committed().unwrap();
+                assert_eq!(follower.last_applied_index(), 1);
+                assert_eq!(follower.delete_subquery_cache_len(), 0);
+                assert_eq!(
+                    read_tokens(&db),
+                    vec![3, 4, 5],
+                    "level={level} tag={tag}: spans 3..=5 must stay after watermark saves"
+                );
+
+                drop(follower);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Replicated span DELETE with an `IN (SELECT ...)` subquery keeps the trace IDs found on the
+    /// first try when segment 1 is removed and segment 2 fails on `.tdv` write, so the retry still
+    /// removes the remaining span of that trace and leaves only the other traces (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_retry_caches_in_subquery_across_segment_failure_levels_1_to_3() {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        for level in [1u32, 2, 3] {
+            let (dir, db, follower) =
+                apply_level_test_follower(&format!("del_subq_t2_seg_fail_l{level}"));
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            let err_trace = TraceId::new_random();
+            let other_a = TraceId::new_random();
+            let other_b = TraceId::new_random();
+
+            // Segment 1: error span of `err_trace`.
+            db.ingest_span(Span {
+                trace_id: err_trace,
+                span_id: SpanId::new_random(),
+                name: "err_span".into(),
+                status: crate::SpanStatus::Error,
+                start_ns: base_ns + 1,
+                end_ns: base_ns + 10,
+                ..Span::default()
+            })
+            .unwrap();
+            db.flush().unwrap();
+
+            // Segment 2: good span of `err_trace` beside spans of other traces.
+            for (tid, name, off) in [
+                (err_trace, "err_trace_good_span", 20u64),
+                (other_a, "other_a", 30u64),
+                (other_b, "other_b", 40u64),
+            ] {
+                db.ingest_span(Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: name.into(),
+                    status: crate::SpanStatus::Ok,
+                    start_ns: base_ns + off,
+                    end_ns: base_ns + off + 10,
+                    ..Span::default()
+                })
+                .unwrap();
+            }
+            db.flush().unwrap();
+
+            let segs_dir = dir.join("db").join("segments");
+            assert!(segs_dir.join("seg_00000001.tseg").exists());
+            assert!(segs_dir.join("seg_00000002.tseg").exists());
+            let tdv_blocker = segs_dir.join("seg_00000002.tseg.tdv");
+            fs::create_dir(&tdv_blocker).unwrap();
+
+            let cmd = MultiRaftCmd::execute_ddl(
+                1,
+                "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE status = 'ERROR')"
+                    .into(),
+                None,
+            );
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes(level),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply, "level={level}");
+
+            // First try removes segment 1's error span, then fails writing segment 2's `.tdv`.
+            let err = follower
+                .apply_committed()
+                .expect_err("seg_00000002.tseg.tdv directory must block second segment delete");
+            assert!(matches!(err, DbError::Io(_)), "level={level}: {err:?}");
+            assert_eq!(follower.last_applied_index(), 0);
+            assert_eq!(follower.delete_subquery_cache_len(), 1);
+            assert_eq!(
+                db.query("SELECT COUNT(*) FROM spans WHERE status = 'ERROR'")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64(),
+                Some(0),
+                "level={level}: segment 1 error span must already be removed before retry"
+            );
+
+            // Remove blocker and retry: cached IN subquery still matches `err_trace`'s good span.
+            fs::remove_dir(&tdv_blocker).unwrap();
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 1);
+            assert_eq!(follower.delete_subquery_cache_len(), 0);
+
+            let remaining: Vec<String> = db
+                .query("SELECT name FROM spans ORDER BY name")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                remaining,
+                vec!["other_a".to_string(), "other_b".to_string()],
+                "level={level}: only the other traces must remain"
+            );
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Replicated span DELETE with an `EXISTS (SELECT ...)` subquery keeps its first-try answer
+    /// across a mid-delete segment `.tdv` failure: with 1 in segment 1 and 2, 3 in segment 2,
+    /// `DELETE FROM spans WHERE input_tokens < 3 AND EXISTS (SELECT 1 FROM spans WHERE input_tokens = 1)`
+    /// leaves only 3 (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_retry_caches_exists_across_segment_failure_levels_1_to_3() {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        for level in [1u32, 2, 3] {
+            let (dir, db, follower) =
+                apply_level_test_follower(&format!("del_subq_t3_exists_l{level}"));
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            // Segment 1: input_tokens = 1.
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s1".into(),
+                input_tokens: 1,
+                start_ns: base_ns + 1,
+                end_ns: base_ns + 10,
+                ..Span::default()
+            })
+            .unwrap();
+            db.flush().unwrap();
+
+            // Segment 2: input_tokens = 2 and 3.
+            for tokens in [2u64, 3] {
+                db.ingest_span(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: format!("s{tokens}"),
+                    input_tokens: tokens,
+                    start_ns: base_ns + tokens * 10,
+                    end_ns: base_ns + tokens * 10 + 5,
+                    ..Span::default()
+                })
+                .unwrap();
+            }
+            db.flush().unwrap();
+
+            let segs_dir = dir.join("db").join("segments");
+            assert!(segs_dir.join("seg_00000001.tseg").exists());
+            assert!(segs_dir.join("seg_00000002.tseg").exists());
+            let tdv_blocker = segs_dir.join("seg_00000002.tseg.tdv");
+            fs::create_dir(&tdv_blocker).unwrap();
+
+            let cmd = MultiRaftCmd::execute_ddl(
+                1,
+                "DELETE FROM spans WHERE input_tokens < 3 AND EXISTS (SELECT 1 FROM spans WHERE input_tokens = 1)"
+                    .into(),
+                None,
+            );
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes(level),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply, "level={level}");
+
+            let err = follower
+                .apply_committed()
+                .expect_err("seg_00000002.tseg.tdv directory must block second segment delete");
+            assert!(matches!(err, DbError::Io(_)), "level={level}: {err:?}");
+            assert_eq!(follower.last_applied_index(), 0);
+            assert_eq!(follower.delete_subquery_cache_len(), 1);
+
+            let after_try1: Vec<i64> = db
+                .query("SELECT input_tokens FROM spans ORDER BY input_tokens")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(after_try1, vec![2, 3], "level={level}: span 1 already removed on try 1");
+
+            fs::remove_dir(&tdv_blocker).unwrap();
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 1);
+            assert_eq!(follower.delete_subquery_cache_len(), 0);
+
+            let remaining: Vec<i64> = db
+                .query("SELECT input_tokens FROM spans ORDER BY input_tokens")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(remaining, vec![3], "level={level}: only span 3 must remain");
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A later Raft entry with the exact same span-DELETE SQL evaluates its subquery fresh, other
+    /// tables (custom and relational) keep nothing in the cache, and both single-shot and streamed
+    /// snapshot installs drop all kept entries (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_cache_refreshes_on_later_entry_skips_other_tables_and_clears_on_snapshot_levels_1_to_3()
+    {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let del_sql = "DELETE FROM spans WHERE input_tokens = (SELECT min(input_tokens) FROM spans)";
+        for level in [1u32, 2, 3] {
+            let (dir, db, follower) =
+                apply_level_test_follower(&format!("del_subq_t4_scope_l{level}"));
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            for tokens in [1u64, 2, 3] {
+                db.ingest_span(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: format!("s{tokens}"),
+                    input_tokens: tokens,
+                    start_ns: base_ns + tokens,
+                    end_ns: base_ns + tokens + 10,
+                    ..Span::default()
+                })
+                .unwrap();
+            }
+            db.query("CREATE TABLE ct_del_subq (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO ct_del_subq VALUES (1), (2), (3)")
+                .unwrap();
+            db.query("CREATE TABLE rel_del_subq (id INT PRIMARY KEY)")
+                .unwrap();
+            db.query("INSERT INTO rel_del_subq VALUES (1), (2), (3)")
+                .unwrap();
+
+            // Two identical span-DELETE entries in sequence: entry 1 retries once, then both apply.
+            let entries = vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                        .to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                        .to_log_bytes(level),
+                },
+            ];
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries,
+                leader_commit: 2,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply, "level={level}");
+
+            let staging = follower.persist_dir.join("applied_index.tmp");
+            fs::create_dir(&staging).unwrap();
+            assert!(matches!(follower.apply_committed(), Err(DbError::Io(_))));
+            assert_eq!(follower.delete_subquery_cache_len(), 1);
+            fs::remove_dir(&staging).unwrap();
+
+            // Entry 1 finishes with its cached answer (removing 1), drops the cache, and entry 2
+            // re-evaluates fresh (removing 2), leaving only 3.
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 2);
+            assert_eq!(follower.delete_subquery_cache_len(), 0);
+            let remaining_spans: Vec<i64> = db
+                .query("SELECT input_tokens FROM spans ORDER BY input_tokens")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                remaining_spans,
+                vec![3],
+                "level={level}: later entry with identical SQL must evaluate fresh"
+            );
+
+            // Other tables (custom DELETE, custom ALTER DELETE WHERE, relational DELETE) and SELECT
+            // must keep nothing in the cache even when applied_index.tmp blocks save.
+            let other_entries = vec![
+                RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "DELETE FROM ct_del_subq WHERE id = (SELECT min(id) FROM ct_del_subq)"
+                            .into(),
+                        None,
+                    )
+                    .to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "ALTER TABLE ct_del_subq DELETE WHERE id = (SELECT min(id) FROM ct_del_subq)"
+                            .into(),
+                        None,
+                    )
+                    .to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 5,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "DELETE FROM rel_del_subq WHERE id = (SELECT min(id) FROM rel_del_subq)"
+                            .into(),
+                        None,
+                    )
+                    .to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 6,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "SELECT input_tokens FROM spans WHERE input_tokens = (SELECT min(input_tokens) FROM spans)"
+                            .into(),
+                        None,
+                    )
+                    .to_log_bytes(level),
+                },
+            ];
+            let ae2 = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 2,
+                prev_log_term: 1,
+                entries: other_entries,
+                leader_commit: 6,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae2).unwrap();
+            assert!(resp.success && should_apply, "level={level}");
+
+            fs::create_dir(&staging).unwrap();
+            assert!(matches!(follower.apply_committed(), Err(DbError::Io(_))));
+            assert_eq!(
+                follower.delete_subquery_cache_len(),
+                0,
+                "level={level}: custom/relational deletes and SELECT must keep nothing in cache"
+            );
+            fs::remove_dir(&staging).unwrap();
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 6);
+            assert_eq!(follower.delete_subquery_cache_len(), 0);
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+
+            // Both single-shot and streamed snapshot installs must drop all kept entries.
+            for streamed in [false, true] {
+                let (sdir, sdb, sgroup) = apply_level_test_follower(&format!(
+                    "del_subq_t4_snap_{streamed}_l{level}"
+                ));
+                sgroup.runtime.lock().unwrap().active_apply_level = level;
+                for tokens in [1u64, 2] {
+                    sdb.ingest_span(Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: format!("sn{tokens}"),
+                        input_tokens: tokens,
+                        start_ns: base_ns + tokens,
+                        end_ns: base_ns + tokens + 10,
+                        ..Span::default()
+                    })
+                    .unwrap();
+                }
+                let ae_del = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                            .to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) =
+                    sgroup.handle_append_entries_deferred(&ae_del).unwrap();
+                assert!(resp.success && should_apply);
+                let staging = sgroup.persist_dir.join("applied_index.tmp");
+                fs::create_dir(&staging).unwrap();
+                assert!(matches!(sgroup.apply_committed(), Err(DbError::Io(_))));
+                assert_eq!(sgroup.delete_subquery_cache_len(), 1);
+                fs::remove_dir(&staging).unwrap();
+
+                let snap_span = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: "from_snap".into(),
+                    input_tokens: 99,
+                    start_ns: base_ns + 99,
+                    end_ns: base_ns + 109,
+                    ..Span::default()
+                };
+                if streamed {
+                    let chunk = SnapshotStreamChunk {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 0,
+                        chunk_seq: 0,
+                        total_chunks: 1,
+                        applied_index: 5,
+                        fencing_term: 2,
+                        fencing_leader_id: 1,
+                        spans: vec![snap_span],
+                        scores: Vec::new(),
+                        custom_tables_chunk_json: None,
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        active_features: BTreeMap::new(),
+                        catalog_part: None,
+                        lww_tombstones: Vec::new(),
+                    };
+                    let req = InstallSnapshotReq {
+                        term: 2,
+                        leader_id: 1,
+                        last_included_index: 5,
+                        last_included_term: 2,
+                        data: chunk.to_bytes_at_level(Some(level)),
+                    };
+                    assert!(sgroup
+                        .handle_install_snapshot_chunk(&req, 0, 1, true)
+                        .unwrap()
+                        .success);
+                } else {
+                    let snap = ShardSnapshotPayload {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 0,
+                        applied_index: 5,
+                        fencing_term: 2,
+                        fencing_leader_id: 1,
+                        spans: vec![snap_span],
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        lww_tombstones: Vec::new(),
+                    };
+                    let req = InstallSnapshotReq {
+                        term: 2,
+                        leader_id: 1,
+                        last_included_index: 5,
+                        last_included_term: 2,
+                        data: snap.to_bytes_at_level(Some(level)),
+                    };
+                    assert!(sgroup.handle_install_snapshot(&req).unwrap().success);
+                }
+                assert_eq!(
+                    sgroup.delete_subquery_cache_len(),
+                    0,
+                    "level={level} streamed={streamed}: snapshot install must drop cached subqueries"
+                );
+
+                drop(sgroup);
+                drop(sdb);
+                let _ = fs::remove_dir_all(&sdir);
+            }
+        }
+    }
+
+    /// While cold segments are detached (`has_pending_cold_segments()`), a replicated span DELETE
+    /// with a subquery must cache nothing before halting on detached cold segments; once the cold
+    /// object store is attached, the retry evaluates fresh against the full span set so trace T
+    /// (whose error span lived in the detached cold file and whose good span lived locally) stays
+    /// whole under `NOT IN` (levels 2 and 3).
+    #[test]
+    fn span_delete_subquery_does_not_cache_while_cold_segments_detached_levels_2_and_3() -> Result<()>
+    {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        let old_ns = 1_700_000_000_000_000_000u64;
+        let sql_variants = [
+            (
+                "delete_from",
+                "DELETE FROM spans WHERE trace_id NOT IN (SELECT trace_id FROM spans WHERE status = 'ERROR')",
+            ),
+            (
+                "alter_delete_where",
+                "ALTER TABLE spans DELETE WHERE trace_id NOT IN (SELECT trace_id FROM spans WHERE status = 'ERROR')",
+            ),
+        ];
+
+        for level in [2u32, 3] {
+            for (tag, sql) in sql_variants {
+                let dir = temp_dir(&format!("del_subq_t5_cold_{tag}_l{level}"));
+                let cold: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+                let trace_t = TraceId::new_random();
+                let trace_other = TraceId::new_random();
+
+                // Seed trace T's error span and tier it to the cold object store.
+                {
+                    let mut cfg = DbConfig::new(dir.join("db"));
+                    cfg.cold_store = Some(cold.clone());
+                    let db = TrajectDb::open(cfg)?;
+                    db.ingest_span(Span {
+                        trace_id: trace_t,
+                        span_id: SpanId::new_random(),
+                        name: "t_error_cold".into(),
+                        status: crate::SpanStatus::Error,
+                        start_ns: old_ns,
+                        end_ns: old_ns + 1000,
+                        ..Span::default()
+                    })?;
+                    db.flush()?;
+                    db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                        policy_id: "del_subq_detached_cold".into(),
+                        warm_after_secs: Some(60),
+                        cold_after_secs: Some(3600),
+                        tape_after_secs: None,
+                        expire_after_secs: None,
+                        keep_eval_scores_forever: true,
+                        created_ns: old_ns,
+                        rules: Vec::new(),
+                    })?;
+                    let moved =
+                        db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
+                    assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+                }
+
+                // Reopen without cold_store so trace T's error span is in a detached cold file,
+                // then store trace T's good span and an unrelated trace locally.
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+                assert!(db.has_pending_cold_segments()?);
+                db.ingest_span(Span {
+                    trace_id: trace_t,
+                    span_id: SpanId::new_random(),
+                    name: "t_good_local".into(),
+                    status: crate::SpanStatus::Ok,
+                    start_ns: old_ns + 2000,
+                    end_ns: old_ns + 3000,
+                    ..Span::default()
+                })?;
+                db.ingest_span(Span {
+                    trace_id: trace_other,
+                    span_id: SpanId::new_random(),
+                    name: "other_local".into(),
+                    status: crate::SpanStatus::Ok,
+                    start_ns: old_ns + 4000,
+                    end_ns: old_ns + 5000,
+                    ..Span::default()
+                })?;
+                db.flush()?;
+                assert!(db.has_pending_cold_segments()?);
+
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("follower_raft"),
+                    db.clone(),
+                );
+                cfg.apply_level_max_override = Some(level);
+                let follower = ShardRaftGroup::open(cfg)?;
+                follower.runtime.lock().unwrap().active_apply_level = level;
+
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, sql.to_string(), None)
+                            .to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = follower.handle_append_entries_deferred(&ae)?;
+                assert!(resp.success && should_apply, "level={level} tag={tag}");
+
+                // First try halts on detached cold segments and must cache nothing.
+                let err = follower
+                    .apply_committed()
+                    .expect_err("detached cold segment must halt replicated span DELETE");
+                assert!(
+                    matches!(err, DbError::Storage(_)),
+                    "level={level} tag={tag}: {err:?}"
+                );
+                assert_eq!(follower.last_applied_index(), 0);
+                assert_eq!(
+                    follower.delete_subquery_cache_len(),
+                    0,
+                    "level={level} tag={tag}: must not cache subquery while cold segments are detached"
+                );
+                assert!(db.is_multi_raft_apply_halted());
+
+                // Attach cold store and retry: subquery re-evaluates against full spans, finding
+                // trace T's error span, so trace T stays whole and only `other_local` is deleted.
+                db.attach_cold_object_store(cold.clone())?;
+                assert!(!db.has_pending_cold_segments()?);
+                follower.apply_committed()?;
+                assert_eq!(follower.last_applied_index(), 1);
+                assert!(!db.is_multi_raft_apply_halted());
+                assert_eq!(follower.delete_subquery_cache_len(), 0);
+
+                let remaining: Vec<String> = db
+                    .query("SELECT name FROM spans ORDER BY name")?
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(
+                    remaining,
+                    vec!["t_error_cold".to_string(), "t_good_local".to_string()],
+                    "level={level} tag={tag}: trace T must stay whole after cold store attaches"
+                );
+
+                drop(follower);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
     }
 
     /// A real Multi-Raft follower applying committed level-3 entries carrying direct
