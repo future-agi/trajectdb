@@ -22460,7 +22460,7 @@ fn build_decorr_probe_qctx(qctx: &QueryExecutionContext) -> Option<(QueryExecuti
     }
     let mut probe = qctx.clone();
     probe.max_memory_bytes = cap;
-    probe.spill_memory_limit_bytes = probe.spill_memory_limit_bytes.map(|b| b.min(cap));
+    probe.spill_memory_limit_bytes = probe.spill_memory_limit_bytes.map(|b| if b == 0 { cap } else { b.min(cap) });
     probe.used_bytes = Arc::new(AtomicUsize::new(0));
     let soft_dl = Instant::now() + std::time::Duration::from_secs(MAX_CORR_DECORR_TIME_SECS);
     probe.deadline = Some(match qctx.deadline {
@@ -174084,6 +174084,35 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn build_decorr_probe_qctx_uses_probe_cap_when_spill_limit_is_zero() {
+        // Inside a level-3 log entry with max_query_memory_mb=0, spill_memory_limit_bytes is
+        // Some(0) (unlimited), while the decorrelation probe has its own 32 MiB cap and must
+        // keep spill-to-disk enabled at `cap` instead of clamping to 0.
+        let unlimited_entry = QueryExecutionContext::new(None, 0, None)
+            .with_spill_memory_limit_bytes(0);
+        let (probe_zero, cap_zero) =
+            build_decorr_probe_qctx(&unlimited_entry).expect("probe context");
+        assert_eq!(probe_zero.max_memory_bytes, cap_zero);
+        assert_eq!(probe_zero.spill_memory_limit_bytes, Some(cap_zero));
+
+        let large_spill = QueryExecutionContext::new(None, 0, None)
+            .with_spill_memory_limit_bytes(cap_zero.saturating_mul(4));
+        let (probe_large, cap_large) =
+            build_decorr_probe_qctx(&large_spill).expect("probe context");
+        assert_eq!(probe_large.spill_memory_limit_bytes, Some(cap_large));
+
+        let small_spill = QueryExecutionContext::new(None, 0, None)
+            .with_spill_memory_limit_bytes(64 * 1024);
+        let (probe_small, _) = build_decorr_probe_qctx(&small_spill).expect("probe context");
+        assert_eq!(probe_small.spill_memory_limit_bytes, Some(64 * 1024));
+
+        let no_spill_override = QueryExecutionContext::new(None, 0, None);
+        let (probe_none, _) =
+            build_decorr_probe_qctx(&no_spill_override).expect("probe context");
+        assert_eq!(probe_none.spill_memory_limit_bytes, None);
     }
 }
 #[cfg(test)]

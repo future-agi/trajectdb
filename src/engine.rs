@@ -39450,6 +39450,7 @@ impl TrajectDb {
             qctx.deadline = Some(dl);
         }
         qctx.shutdown = Some(self.shutdown_cancel_flag());
+        qctx.group_shutdown = active_trial.as_ref().and_then(|t| t.shutdown.clone());
         qctx
     }
 
