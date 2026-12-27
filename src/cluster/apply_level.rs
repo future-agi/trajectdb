@@ -953,13 +953,16 @@ pub const LEVEL_WIDE_INT_TOPK: u32 = 3;
 
 /// First level at which Multi-Raft apply uses the level-3 derived-subquery merge rules:
 /// A derived subquery is not merged when an outer clause has a JSON path or dotted reference that
-/// cannot be rewritten. Lookups and dotted names on a plain column of the derived subquery are
-/// rewritten to that column. When a merged derived column in `GROUP BY`, `HAVING`, `ORDER BY`, or
-/// `LIMIT BY` clashes with an outer `SELECT` alias, the merge rewrites shadowed projection aliases
-/// to internal output names and restores the visible column names afterwards (except for queries
-/// with window functions, `WITH ROLLUP`, wildcards, or a lookup on the shadowed alias). Qualified
-/// `LIMIT BY` columns that do not equal a select item check the full written name in the source
-/// row first.
+/// cannot be rewritten. Lookups on a plain column of the derived subquery are rewritten to that
+/// column, and dotted attribute names are rewritten only when the innermost `FROM` is `spans` with
+/// no `JOIN` at any level. When an unaliased dotted `attributes.<key>` select item shares its last
+/// word with another select item or a nested column read outside an aggregate in another select
+/// item, `HAVING`, or `ORDER BY` (without `WITH ROLLUP`, `LIMIT BY`, or an unexempt bare-word
+/// reference), or when a merged derived column in `GROUP BY`, `HAVING`, `ORDER BY`, or `LIMIT BY`
+/// clashes with an outer `SELECT` alias, the merge rewrites shadowed projection aliases to internal
+/// output names and restores the visible column names afterwards (except for queries with window
+/// functions, `WITH ROLLUP`, wildcards, or a lookup on the shadowed alias). Qualified `LIMIT BY`
+/// columns that do not equal a select item check the full written name in the source row first.
 /// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 merge planner behaviour.
 pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 

@@ -36930,9 +36930,23 @@ enum DerivedInnerKind {
     CustomTable,
 }
 
+fn derived_innermost_is_spans_no_join(mut cur: &SelectStmt) -> bool {
+    loop {
+        if !cur.joins.is_empty() {
+            return false;
+        }
+        match &cur.from {
+            TableRef::Spans => return true,
+            TableRef::Subquery(next) => cur = next,
+            _ => return false,
+        }
+    }
+}
+
 struct DerivedSubstMeta {
     active: bool,
     inner_kind: DerivedInnerKind,
+    innermost_spans_no_join: bool,
     outer_alias_low: Option<String>,
     outer_explicit_aliases: HashSet<String>,
     outer_conflict_names: HashSet<String>,
@@ -37115,17 +37129,12 @@ impl<'a> DerivedSubst<'a> {
     }
 
     fn exact_dotted_with_entry<'b>(&'b self, col: &str) -> Option<(&'b str, String)> {
-        if !self.meta.active || !self.dotted_enabled || self.in_limit_by || !col.contains('.') {
-            return None;
-        }
-        if !matches!(
-            self.meta.inner_kind,
-            DerivedInnerKind::NestedQuery
-                | DerivedInnerKind::Builtin {
-                    is_spans: true,
-                    has_join: false,
-                }
-        ) {
+        if !self.meta.active
+            || !self.dotted_enabled
+            || self.in_limit_by
+            || !self.meta.innermost_spans_no_join
+            || !col.contains('.')
+        {
             return None;
         }
         let low = col.to_ascii_lowercase();
@@ -37223,87 +37232,6 @@ fn is_derived_agg_func_name(name: &str) -> bool {
     is_known_agg_function(&up)
         || is_mv_state_function(&up)
         || is_internal_dremel_agg_function(&up)
-}
-
-fn col_has_exact_dotted_array_index(c: &str, subst: &DerivedSubst<'_>) -> bool {
-    subst.exact_dotted_with_entry(c).is_some_and(|(entry, rw)| {
-        rw.strip_prefix(entry)
-            .and_then(|s| s.strip_prefix('.'))
-            .is_some_and(crate::codec::json::path_may_index_array)
-    })
-}
-
-fn expr_has_exact_dotted_array_index(expr: &Expr, subst: &DerivedSubst<'_>) -> bool {
-    match expr {
-        Expr::Column(c) => col_has_exact_dotted_array_index(c, subst),
-        Expr::Binary { left, right, .. } => {
-            expr_has_exact_dotted_array_index(left, subst)
-                || expr_has_exact_dotted_array_index(right, subst)
-        }
-        Expr::Not(e)
-        | Expr::UnaryNeg(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull { expr: e, .. }
-        | Expr::CountDistinct(e)
-        | Expr::InList { expr: e, .. }
-        | Expr::NotInList { expr: e, .. }
-        | Expr::InSubquery { expr: e, .. }
-        | Expr::NotInSubquery { expr: e, .. } => expr_has_exact_dotted_array_index(e, subst),
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            expr_has_exact_dotted_array_index(e, subst)
-                || expr_has_exact_dotted_array_index(low, subst)
-                || expr_has_exact_dotted_array_index(high, subst)
-        }
-        Expr::Function { args, .. } => args
-            .iter()
-            .any(|a| expr_has_exact_dotted_array_index(a, subst)),
-        Expr::Lambda { params, body } => {
-            let lambda_subst = subst.for_lambda(params);
-            expr_has_exact_dotted_array_index(body, &lambda_subst)
-        }
-        Expr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            operand
-                .as_deref()
-                .is_some_and(|o| expr_has_exact_dotted_array_index(o, subst))
-                || branches.iter().any(|(c, v)| {
-                    expr_has_exact_dotted_array_index(c, subst)
-                        || expr_has_exact_dotted_array_index(v, subst)
-                })
-                || else_expr
-                    .as_deref()
-                    .is_some_and(|e| expr_has_exact_dotted_array_index(e, subst))
-        }
-        Expr::Window {
-            args,
-            partition_by,
-            partition_by_exprs,
-            order_by,
-            ..
-        } => {
-            args.iter()
-                .any(|a| expr_has_exact_dotted_array_index(a, subst))
-                || partition_by
-                    .iter()
-                    .any(|p| col_has_exact_dotted_array_index(p, subst))
-                || partition_by_exprs
-                    .iter()
-                    .any(|p| expr_has_exact_dotted_array_index(p, subst))
-                || order_by.iter().any(|ob| {
-                    ob.expr
-                        .as_ref()
-                        .is_some_and(|e| expr_has_exact_dotted_array_index(e, subst))
-                        || (!ob.column.is_empty()
-                            && col_has_exact_dotted_array_index(&ob.column, subst))
-                })
-        }
-        _ => false,
-    }
 }
 
 fn col_refs_typed_attr_map_output(
@@ -37863,21 +37791,341 @@ fn expr_has_plain_col_word_clash(
     }
 }
 
+fn expr_reads_nested_col_word_outside_agg(
+    expr: &Expr,
+    w: &str,
+    dsubst: &DerivedSubst<'_>,
+    pre_aliases: Option<&HashSet<String>>,
+) -> bool {
+    match expr {
+        Expr::Column(orig_c) => {
+            let orig_low = orig_c.to_ascii_lowercase();
+            if let Some(pa) = pre_aliases
+                && !orig_c.contains('.')
+                && pa.contains(&orig_low)
+            {
+                return false;
+            }
+            if dsubst.exact_dotted(orig_c).is_some() || extract_dotted_attr_col(orig_c).is_some() {
+                return false;
+            }
+            let Some(repl) = dsubst.get(&orig_low) else {
+                return false;
+            };
+            orig_c
+                .rsplit('.')
+                .next()
+                .unwrap_or(orig_c)
+                .eq_ignore_ascii_case(w)
+                || expr_has_rewritten_plain_col(repl, w, false)
+        }
+        Expr::Function { name, args } => {
+            if is_derived_agg_func_name(name) {
+                return false;
+            }
+            args.iter()
+                .any(|a| expr_reads_nested_col_word_outside_agg(a, w, dsubst, pre_aliases))
+        }
+        Expr::CountDistinct(_) | Expr::JsonExtract { .. } => false,
+        Expr::Binary { left, right, .. } => {
+            expr_reads_nested_col_word_outside_agg(left, w, dsubst, pre_aliases)
+                || expr_reads_nested_col_word_outside_agg(right, w, dsubst, pre_aliases)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. } => {
+            expr_reads_nested_col_word_outside_agg(e, w, dsubst, pre_aliases)
+        }
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            expr_reads_nested_col_word_outside_agg(e, w, dsubst, pre_aliases)
+                || expr_reads_nested_col_word_outside_agg(low, w, dsubst, pre_aliases)
+                || expr_reads_nested_col_word_outside_agg(high, w, dsubst, pre_aliases)
+        }
+        Expr::Lambda { params, body } => {
+            let lambda_subst = dsubst.for_lambda(params);
+            if params.is_empty() {
+                expr_reads_nested_col_word_outside_agg(body, w, &lambda_subst, pre_aliases)
+            } else if let Some(pa) = pre_aliases {
+                let plows: HashSet<String> =
+                    params.iter().map(|p| p.to_ascii_lowercase()).collect();
+                if plows.iter().any(|p| pa.contains(p)) {
+                    let filtered: HashSet<String> = pa
+                        .iter()
+                        .filter(|n| !plows.contains(n.as_str()))
+                        .cloned()
+                        .collect();
+                    expr_reads_nested_col_word_outside_agg(body, w, &lambda_subst, Some(&filtered))
+                } else {
+                    expr_reads_nested_col_word_outside_agg(body, w, &lambda_subst, Some(pa))
+                }
+            } else {
+                expr_reads_nested_col_word_outside_agg(body, w, &lambda_subst, None)
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|o| expr_reads_nested_col_word_outside_agg(o, w, dsubst, pre_aliases))
+                || branches.iter().any(|(c, v)| {
+                    expr_reads_nested_col_word_outside_agg(c, w, dsubst, pre_aliases)
+                        || expr_reads_nested_col_word_outside_agg(v, w, dsubst, pre_aliases)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_reads_nested_col_word_outside_agg(e, w, dsubst, pre_aliases))
+        }
+        _ => false,
+    }
+}
+
+fn expr_writes_bare_word_outside_agg(expr: &Expr, w: &str) -> bool {
+    match expr {
+        Expr::Column(c) => !c.contains('.') && c.eq_ignore_ascii_case(w),
+        Expr::JsonExtract {
+            column,
+            source_column,
+            ..
+        } => {
+            (!column.contains('.') && column.eq_ignore_ascii_case(w))
+                || source_column
+                    .written_column(column)
+                    .is_some_and(|wc| !wc.contains('.') && wc.eq_ignore_ascii_case(w))
+        }
+        Expr::Function { name, args } => {
+            if is_derived_agg_func_name(name) {
+                return false;
+            }
+            args.iter()
+                .any(|a| expr_writes_bare_word_outside_agg(a, w))
+        }
+        Expr::CountDistinct(_) => false,
+        Expr::Binary { left, right, .. } => {
+            expr_writes_bare_word_outside_agg(left, w)
+                || expr_writes_bare_word_outside_agg(right, w)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. } => expr_writes_bare_word_outside_agg(e, w),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            expr_writes_bare_word_outside_agg(e, w)
+                || expr_writes_bare_word_outside_agg(low, w)
+                || expr_writes_bare_word_outside_agg(high, w)
+        }
+        Expr::Lambda { params, body } => {
+            if params.iter().any(|p| p.eq_ignore_ascii_case(w)) {
+                false
+            } else {
+                expr_writes_bare_word_outside_agg(body, w)
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|o| expr_writes_bare_word_outside_agg(o, w))
+                || branches.iter().any(|(c, v)| {
+                    expr_writes_bare_word_outside_agg(c, w)
+                        || expr_writes_bare_word_outside_agg(v, w)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_writes_bare_word_outside_agg(e, w))
+        }
+        _ => false,
+    }
+}
+
+fn mark_dotted_attr_projs_for_internal_alias(
+    stmt: &SelectStmt,
+    dsubst: &DerivedSubst<'_>,
+) -> HashSet<usize> {
+    let mut marked: HashSet<usize> = HashSet::new();
+    if !dsubst.meta.active
+        || !dsubst.meta.innermost_spans_no_join
+        || stmt.with_rollup
+        || stmt.limit_by.is_some()
+        || stmt_has_window(stmt)
+    {
+        return marked;
+    }
+
+    let pre_aliases = &dsubst.meta.outer_explicit_aliases;
+    let proj_names: Vec<String> = stmt
+        .projections
+        .iter()
+        .map(|p| match p {
+            SelectItem::Expr { expr, alias } => alias
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| default_expr_name(expr).to_ascii_lowercase()),
+            SelectItem::Wildcard => "*".to_string(),
+        })
+        .collect();
+
+    let mut gb_plain_cols: HashSet<String> = HashSet::new();
+    let mut record_gb_col = |c: &str| {
+        let low = c.to_ascii_lowercase();
+        if dsubst.exact_dotted(c).is_some() || extract_dotted_attr_col(c).is_some() {
+            return;
+        }
+        if !c.contains('.') && pre_aliases.contains(&low) {
+            return;
+        }
+        if dsubst.contains_key(&low) {
+            let last = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
+            gb_plain_cols.insert(last);
+        }
+    };
+    if !stmt.group_by_exprs.is_empty() {
+        for ge in &stmt.group_by_exprs {
+            if let Some(ord_idx) = order_or_group_ordinal_index(ge) {
+                if let Some(SelectItem::Expr {
+                    expr: Expr::Column(pc),
+                    ..
+                }) = stmt.projections.get(ord_idx)
+                {
+                    record_gb_col(pc);
+                }
+            } else if let Expr::Column(c) = ge {
+                record_gb_col(c);
+            }
+        }
+    } else {
+        for g in &stmt.group_by {
+            if let Ok(pos) = g.trim().parse::<usize>()
+                && pos >= 1
+                && let Some(SelectItem::Expr {
+                    expr: Expr::Column(pc),
+                    ..
+                }) = stmt.projections.get(pos - 1)
+            {
+                record_gb_col(pc);
+            } else {
+                record_gb_col(g);
+            }
+        }
+    }
+
+    for (idx, p) in stmt.projections.iter().enumerate() {
+        let SelectItem::Expr {
+            expr: Expr::Column(c),
+            alias: None,
+        } = p
+        else {
+            continue;
+        };
+        let Some((entry, _)) = dsubst.exact_dotted_with_entry(c) else {
+            continue;
+        };
+        if !entry
+            .rsplit('.')
+            .next()
+            .unwrap_or(entry)
+            .eq_ignore_ascii_case("attributes")
+        {
+            continue;
+        }
+        let w = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
+
+        let clashes_other_item_name = proj_names
+            .iter()
+            .enumerate()
+            .any(|(j, name)| j != idx && name == &w);
+        let clashes_other_item_col = stmt.projections.iter().enumerate().any(|(j, other_p)| {
+            j != idx
+                && matches!(
+                    other_p,
+                    SelectItem::Expr { expr: other_expr, .. }
+                        if expr_reads_nested_col_word_outside_agg(other_expr, &w, dsubst, None)
+                )
+        });
+        let clashes_having = stmt.having.as_ref().is_some_and(|h| {
+            expr_reads_nested_col_word_outside_agg(h, &w, dsubst, Some(pre_aliases))
+        });
+        let clashes_order_by = stmt.order_by.iter().any(|ob| {
+            if let Some(ref oe) = ob.expr {
+                expr_reads_nested_col_word_outside_agg(oe, &w, dsubst, Some(pre_aliases))
+            } else if !ob.column.is_empty() && ob.column.trim().parse::<usize>().is_err() {
+                expr_reads_nested_col_word_outside_agg(
+                    &Expr::Column(ob.column.clone()),
+                    &w,
+                    dsubst,
+                    Some(pre_aliases),
+                )
+            } else {
+                false
+            }
+        });
+        if !(clashes_other_item_name || clashes_other_item_col || clashes_having || clashes_order_by)
+        {
+            continue;
+        }
+
+        let is_own_alias = pre_aliases.contains(&w);
+        let is_gb_col = gb_plain_cols.contains(&w);
+        let bare_in_other_item = !is_own_alias
+            && !is_gb_col
+            && stmt.projections.iter().enumerate().any(|(j, other_p)| {
+                j != idx
+                    && matches!(
+                        other_p,
+                        SelectItem::Expr { expr: other_expr, .. }
+                            if expr_writes_bare_word_outside_agg(other_expr, &w)
+                    )
+            });
+        let bare_in_having = !is_own_alias
+            && !is_gb_col
+            && stmt
+                .having
+                .as_ref()
+                .is_some_and(|h| expr_writes_bare_word_outside_agg(h, &w));
+        let bare_in_order_by = !is_own_alias
+            && stmt.order_by.iter().any(|ob| {
+                ob.expr
+                    .as_ref()
+                    .is_some_and(|oe| expr_writes_bare_word_outside_agg(oe, &w))
+                    || (ob.expr.is_none()
+                        && !ob.column.is_empty()
+                        && !ob.column.contains('.')
+                        && ob.column.eq_ignore_ascii_case(&w))
+            });
+        if bare_in_other_item || bare_in_having || bare_in_order_by {
+            continue;
+        }
+        marked.insert(idx);
+    }
+
+    marked
+}
+
 fn derived_dotted_same_last_word_refuses(
     stmt: &SelectStmt,
     seen_inner_names: &HashSet<String>,
     dsubst: &DerivedSubst<'_>,
+    marked_dotted_projs: &HashSet<usize>,
 ) -> bool {
-    if !dsubst.meta.active
-        || !matches!(
-            dsubst.meta.inner_kind,
-            DerivedInnerKind::NestedQuery
-                | DerivedInnerKind::Builtin {
-                    is_spans: true,
-                    has_join: false,
-                }
-        )
-    {
+    if !dsubst.meta.active || !dsubst.meta.innermost_spans_no_join {
         return false;
     }
     // Skip refusal for the whole statement when an outer reference targets an output ending in
@@ -37896,12 +38144,19 @@ fn derived_dotted_same_last_word_refuses(
     let proj_names: Vec<String> = stmt
         .projections
         .iter()
-        .map(|p| match p {
-            SelectItem::Expr { expr, alias } => alias
-                .as_deref()
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_else(|| default_expr_name(expr).to_ascii_lowercase()),
-            SelectItem::Wildcard => "*".to_string(),
+        .enumerate()
+        .map(|(pos, p)| {
+            if marked_dotted_projs.contains(&pos) {
+                format!("{DERIVED_OUT_INTERNAL_PREFIX}{pos}")
+            } else {
+                match p {
+                    SelectItem::Expr { expr, alias } => alias
+                        .as_deref()
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_else(|| default_expr_name(expr).to_ascii_lowercase()),
+                    SelectItem::Wildcard => "*".to_string(),
+                }
+            }
         })
         .collect();
     let dup_proj_names = {
@@ -37990,12 +38245,16 @@ fn derived_dotted_same_last_word_refuses(
         if dsubst.exact_dotted(c).is_none() {
             continue;
         }
-        let (w, aliased) = match alias {
-            None => (
-                c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase(),
-                false,
-            ),
-            Some(al) => (al.to_ascii_lowercase(), true),
+        let (w, aliased) = if marked_dotted_projs.contains(&idx) {
+            (format!("{DERIVED_OUT_INTERNAL_PREFIX}{idx}"), true)
+        } else {
+            match alias {
+                None => (
+                    c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase(),
+                    false,
+                ),
+                Some(al) => (al.to_ascii_lowercase(), true),
+            }
         };
 
         // Check whether another projection item has the same output name `w`.
@@ -39538,6 +39797,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt, used_exact_dotted: &mu
 
     let exact_active = !crate::cluster::apply_level::legacy_derived_json_no_merge_active();
     let inner_has_join = !inner.joins.is_empty();
+    let innermost_spans_no_join = derived_innermost_is_spans_no_join(inner);
     let inner_kind = if inner_has_join {
         DerivedInnerKind::Builtin { is_spans: false, has_join: true }
     } else if matches!(inner.from, TableRef::Subquery(_)) {
@@ -39739,6 +39999,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt, used_exact_dotted: &mu
     let dsubst_meta = DerivedSubstMeta {
         active: exact_active,
         inner_kind,
+        innermost_spans_no_join,
         outer_alias_low,
         outer_explicit_aliases: pre_outer_aliases,
         outer_conflict_names,
@@ -39759,13 +40020,9 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt, used_exact_dotted: &mu
     // Bail out when any outer clause contains a JSON path or dotted column reference rooted at a
     // derived-table projection that cannot be flattened soundly into the inner table.
     let mut round_uses_exact_dotted = false;
+    let mut marked_dotted_projs: HashSet<usize> = HashSet::new();
     if exact_active {
-        if stmt_has_unrewritable_derived_ref(stmt, &dsubst)
-            || stmt
-                .where_clause
-                .as_ref()
-                .is_some_and(|w| expr_has_exact_dotted_array_index(w, &dsubst))
-        {
+        if stmt_has_unrewritable_derived_ref(stmt, &dsubst) {
             return false;
         }
         let skip_dotted = !*used_exact_dotted
@@ -39774,7 +40031,13 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt, used_exact_dotted: &mu
             dsubst.dotted_enabled = false;
         } else {
             round_uses_exact_dotted = true;
-            if derived_dotted_same_last_word_refuses(stmt, &seen_names, &dsubst) {
+            marked_dotted_projs = mark_dotted_attr_projs_for_internal_alias(stmt, &dsubst);
+            if derived_dotted_same_last_word_refuses(
+                stmt,
+                &seen_names,
+                &dsubst,
+                &marked_dotted_projs,
+            ) {
                 return false;
             }
         }
@@ -40044,6 +40307,8 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt, used_exact_dotted: &mu
                 } else if rename_clash {
                     alias_to_expr.entry(al_low).or_insert(None);
                 }
+            } else if marked_dotted_projs.contains(&pos) {
+                *alias = Some(format!("{DERIVED_OUT_INTERNAL_PREFIX}{pos}"));
             }
         }
     }
@@ -162159,7 +162424,6 @@ mod tests {
         // - custom table `attrs_string`
         // - `spans JOIN ct` reading `ct.attributes` (JOIN entries only cover built-in sources)
         // - renamed `name AS attrs_string`
-        // - `attributes.status` clash with `ORDER BY s.status` / `ORDER BY s.st`
         for (label, sql) in [
             (
                 "custom table attrs_string",
@@ -162173,6 +162437,17 @@ mod tests {
                 "renamed name AS attrs_string",
                 "SELECT count() FROM (SELECT name AS attrs_string FROM spans) AS s WHERE s.attrs_string['region'] = 'eu'",
             ),
+        ] {
+            let mut sel = parse_select(sql);
+            assert!(
+                !try_merge_derived_from_subquery(&mut sel, &mut false),
+                "merge must stay refused for {label}: {sql}"
+            );
+        }
+
+        // 5b. Unaliased `s.attributes.status` clashing with `ORDER BY s.status` / `ORDER BY s.st`
+        // now merges at level 3 by giving projection 0 an internal output name (`\x1f__out_0`).
+        for (label, sql) in [
             (
                 "attributes.status clash with ORDER BY s.status",
                 "SELECT s.attributes.status, s.status FROM (SELECT attributes, status FROM spans) AS s ORDER BY s.status",
@@ -162184,9 +162459,24 @@ mod tests {
         ] {
             let mut sel = parse_select(sql);
             assert!(
-                !try_merge_derived_from_subquery(&mut sel, &mut false),
-                "merge must stay refused for {label}: {sql}"
+                try_merge_derived_from_subquery(&mut sel, &mut false),
+                "merge must succeed with internal output name for {label}: {sql}"
             );
+            assert!(matches!(sel.from, TableRef::Spans), "{label}: must reach spans");
+            match &sel.projections[0] {
+                SelectItem::Expr {
+                    expr: Expr::Column(c),
+                    alias: Some(al),
+                } => {
+                    assert_eq!(c, "attributes.status", "{label}: expr rewritten");
+                    assert_eq!(
+                        al,
+                        &format!("{DERIVED_OUT_INTERNAL_PREFIX}0"),
+                        "{label}: internal alias set"
+                    );
+                }
+                other => panic!("{label}: unexpected projection 0 {other:?}"),
+            }
         }
 
         // 6. Queries whose outer layer now merges cleanly (nested overrides/UNION ALL merge one
@@ -162714,10 +163004,10 @@ mod tests {
             (24, true, format!("SELECT s.name, s.attributes.status {I} ORDER BY s.start_ns LIMIT 10")),
             (25, true, format!("SELECT name, attributes.status {I} ORDER BY start_ns DESC LIMIT 50")),
             (26, true, format!("SELECT s.name, s.attributes.status {I} WHERE s.status = 'ERROR' ORDER BY s.start_ns LIMIT 10")),
-            (27, false, format!("SELECT s.name, s.attributes.status {I} ORDER BY s.status, s.start_ns")),
-            (28, false, "SELECT s.attributes.status, s.st FROM (SELECT attributes, status AS st FROM spans) AS s ORDER BY s.st".into()),
-            (29, false, format!("SELECT s.attributes.status, s.status, s.name {I} ORDER BY s.start_ns LIMIT 10")),
-            (30, false, format!("SELECT s.trace_id, s.attributes.status, s.status {I} ORDER BY s.start_ns DESC LIMIT 10")),
+            (27, true, format!("SELECT s.name, s.attributes.status {I} ORDER BY s.status, s.start_ns")),
+            (28, true, "SELECT s.attributes.status, s.st FROM (SELECT attributes, status AS st FROM spans) AS s ORDER BY s.st".into()),
+            (29, true, format!("SELECT s.attributes.status, s.status, s.name {I} ORDER BY s.start_ns LIMIT 10")),
+            (30, true, format!("SELECT s.trace_id, s.attributes.status, s.status {I} ORDER BY s.start_ns DESC LIMIT 10")),
             (31, true, format!("SELECT s.name, s.attributes.status {I} ORDER BY 2")),
             (32, true, format!("SELECT s.name, s.attributes.status {I} ORDER BY s.attributes.status")),
             // Case 33 has no GROUP BY and `status` is an inner output, so it copies and sorts by the output item.
@@ -162726,34 +163016,34 @@ mod tests {
             (35, false, format!("SELECT s.name {I} LIMIT 1 BY s.attributes.status")),
             (36, true, format!("SELECT concat(s.attributes.status, s.status), count() {I} GROUP BY s.attributes.status, s.status")),
             (37, true, format!("SELECT s.attributes.status AS x, s.status, count() {I} GROUP BY s.attributes.status, s.status")),
-            (38, false, format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY s.attributes.status, s.status")),
-            (39, false, format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 10")),
-            (40, false, format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY s.attributes.status, s.status ORDER BY count() DESC LIMIT 10")),
-            (41, false, format!("SELECT s.attributes.status, s.status, count() {IP} GROUP BY s.attributes.status, s.status")),
+            (38, true, format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY s.attributes.status, s.status")),
+            (39, true, format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 10")),
+            (40, true, format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY s.attributes.status, s.status ORDER BY count() DESC LIMIT 10")),
+            (41, true, format!("SELECT s.attributes.status, s.status, count() {IP} GROUP BY s.attributes.status, s.status")),
             (42, true, format!("SELECT s.attributes.status, count() {I} GROUP BY s.attributes.status, s.status")),
-            (43, false, format!("SELECT s.attributes.status, count() {I} GROUP BY s.attributes.status, s.status HAVING s.status = 'OK'")),
+            (43, true, format!("SELECT s.attributes.status, count() {I} GROUP BY s.attributes.status, s.status HAVING s.status = 'OK'")),
             (44, true, format!("SELECT s.attributes.status, countIf(s.status = 'ERROR') {I} GROUP BY s.attributes.status")),
             (45, true, format!("SELECT s.attributes.status, count() {I} WHERE s.status = 'OK' GROUP BY s.attributes.status")),
             (46, true, format!("SELECT s.attributes.status, sum(CASE WHEN s.status = 'ERROR' THEN 1 ELSE 0 END) {I} GROUP BY s.attributes.status")),
-            (47, false, format!("SELECT s.attributes.status, s.status, sum(CASE WHEN s.status = 'ERROR' THEN 1 ELSE 0 END) {I} GROUP BY s.attributes.status, s.status")),
+            (47, true, format!("SELECT s.attributes.status, s.status, sum(CASE WHEN s.status = 'ERROR' THEN 1 ELSE 0 END) {I} GROUP BY s.attributes.status, s.status")),
             (48, true, format!("SELECT s.attributes.status, status, count() {I} GROUP BY s.attributes.status, status")),
             (49, true, format!("SELECT s.attributes.status, count() AS n {I} GROUP BY s.attributes.status, status HAVING status = 'OK'")),
             (50, true, format!("SELECT s.attributes.status, any(s.status) {I} GROUP BY s.attributes.status")),
             (51, true, format!("SELECT s.attributes.status, uniq(s.status), max(s.duration_ms) {I} GROUP BY s.attributes.status")),
-            (52, false, format!("SELECT s.status, s.attributes.status, count() {I} GROUP BY s.status, s.attributes.status")),
+            (52, true, format!("SELECT s.status, s.attributes.status, count() {I} GROUP BY s.status, s.attributes.status")),
             (53, true, format!("SELECT attributes.status, status, count() {I} GROUP BY attributes.status, status")),
             (54, true, format!("SELECT attributes.status, status, count() {IP} GROUP BY attributes.status, status")),
             (55, false, format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY s.attributes.status, s.status LIMIT 1 BY s.status")),
             (56, true, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2")),
-            (57, false, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 10")),
-            (58, false, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2 ORDER BY 2")),
-            (59, false, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2 HAVING count() > 0")),
-            (60, false, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count(), round(avg(s.duration_ms), 1) {I} GROUP BY 1, 2")),
-            (61, false, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2 HAVING s.attributes.gen_ai.response.model = 'resp_a'")),
+            (57, true, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 10")),
+            (58, true, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2 ORDER BY 2")),
+            (59, true, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2 HAVING count() > 0")),
+            (60, true, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count(), round(avg(s.duration_ms), 1) {I} GROUP BY 1, 2")),
+            (61, true, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2 HAVING s.attributes.gen_ai.response.model = 'resp_a'")),
             (62, true, format!("SELECT s.attributes.gen_ai.request.model, count() {I} GROUP BY s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model HAVING s.attributes.gen_ai.response.model = 'resp_a'")),
-            (63, false, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model {I} ORDER BY s.start_ns LIMIT 10")),
-            (64, false, format!("SELECT s.attributes.gen_ai.request.model, s.model, count() {I} GROUP BY 1, 2")),
-            (65, false, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {IP} GROUP BY 1, 2 HAVING count() > 0")),
+            (63, true, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model {I} ORDER BY s.start_ns LIMIT 10")),
+            (64, true, format!("SELECT s.attributes.gen_ai.request.model, s.model, count() {I} GROUP BY 1, 2")),
+            (65, true, format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {IP} GROUP BY 1, 2 HAVING count() > 0")),
             (66, true, "SELECT s.attrs_string.status, s.status, count() FROM (SELECT attrs_string, status FROM spans) AS s GROUP BY s.attrs_string.status, s.status".into()),
             (67, true, "SELECT s.attrs_string.status, s.status, count() FROM (SELECT attrs_string, status FROM spans AS sp) AS s GROUP BY s.attrs_string.status, s.status".into()),
             (68, true, "SELECT s.name, s.attrs_string.status FROM (SELECT name, attrs_string, status FROM spans) AS s ORDER BY s.status".into()),
@@ -162764,28 +163054,28 @@ mod tests {
             (73, false, "SELECT count() FROM (SELECT attributes_extra FROM spans) AS s WHERE s.attributes_extra.project_id = 'p1'".into()),
             (74, false, format!("SELECT s.attributes.status AS status, s.name {I} ORDER BY s.status")),
             (75, false, format!("SELECT s.attributes.model AS model, count() {I} GROUP BY s.attributes.model, s.model")),
-            (76, false, "SELECT attributes.status, s.status, count() FROM (SELECT sp.attributes, status FROM spans AS sp) AS s GROUP BY attributes.status, s.status".into()),
-            (77, false, "SELECT attributes.status, name FROM (SELECT sp.attributes, name, status FROM spans AS sp) AS s ORDER BY s.status".into()),
+            (76, true, "SELECT attributes.status, s.status, count() FROM (SELECT sp.attributes, status FROM spans AS sp) AS s GROUP BY attributes.status, s.status".into()),
+            (77, true, "SELECT attributes.status, name FROM (SELECT sp.attributes, name, status FROM spans AS sp) AS s ORDER BY s.status".into()),
             (78, true, format!("SELECT s2.attributes.region, count() {L2A} GROUP BY 1")),
-            (79, false, format!("SELECT s2.name, s2.attributes.status {L2A} ORDER BY s2.status LIMIT 1")),
-            (80, false, format!("SELECT s.name, s.attributes.status {L2N} ORDER BY s.status LIMIT 1")),
-            (81, false, format!("SELECT s2.attributes.status, s2.status, count() {L2A} GROUP BY s2.attributes.status, s2.status")),
-            (82, false, format!("SELECT s2.attributes.status, count() {L2A} GROUP BY s2.attributes.status, s2.status HAVING s2.status = 'OK'")),
-            (83, false, format!("SELECT s.attributes.status, s.status, count() {L2N} GROUP BY s.attributes.status, s.status")),
+            (79, true, format!("SELECT s2.name, s2.attributes.status {L2A} ORDER BY s2.status LIMIT 1")),
+            (80, true, format!("SELECT s.name, s.attributes.status {L2N} ORDER BY s.status LIMIT 1")),
+            (81, true, format!("SELECT s2.attributes.status, s2.status, count() {L2A} GROUP BY s2.attributes.status, s2.status")),
+            (82, true, format!("SELECT s2.attributes.status, count() {L2A} GROUP BY s2.attributes.status, s2.status HAVING s2.status = 'OK'")),
+            (83, true, format!("SELECT s.attributes.status, s.status, count() {L2N} GROUP BY s.attributes.status, s.status")),
             (84, false, "SELECT s2.payload.status, s2.id FROM (SELECT id, status, payload FROM (SELECT id, status, payload FROM ct) AS s1) AS s2 ORDER BY s2.status LIMIT 1".into()),
             (85, false, "SELECT s.payload.status, s.id FROM (SELECT id, status, payload FROM (SELECT id, status, payload FROM ct)) AS s ORDER BY s.status LIMIT 1".into()),
             (86, false, "SELECT s.a.status, s.name FROM (SELECT a, name, status FROM (SELECT attributes AS a, name, status FROM spans) AS s1) AS s ORDER BY s.status".into()),
             (86, false, "SELECT s.a.status, s.name FROM (SELECT a, name, status FROM (SELECT attributes AS a, name, status FROM spans)) AS s ORDER BY s.status".into()),
-            (87, false, "SELECT s.attributes.status, s.name FROM (SELECT attributes, name, st FROM (SELECT attributes, name, status AS st FROM spans)) AS s ORDER BY s.st".into()),
-            (88, false, "SELECT s3.attributes.status, s3.status, count() FROM (SELECT name, status, attributes FROM (SELECT name, status, attributes FROM (SELECT name, status, attributes FROM spans) AS s1) AS s2) AS s3 GROUP BY s3.attributes.status, s3.status".into()),
-            (89, false, "SELECT s2.name, s2.attributes.status FROM (SELECT s1.name, s1.status, s1.attributes FROM (SELECT name, status, attributes FROM spans) AS s1) AS s2 ORDER BY s2.status LIMIT 1".into()),
+            (87, true, "SELECT s.attributes.status, s.name FROM (SELECT attributes, name, st FROM (SELECT attributes, name, status AS st FROM spans)) AS s ORDER BY s.st".into()),
+            (88, true, "SELECT s3.attributes.status, s3.status, count() FROM (SELECT name, status, attributes FROM (SELECT name, status, attributes FROM (SELECT name, status, attributes FROM spans) AS s1) AS s2) AS s3 GROUP BY s3.attributes.status, s3.status".into()),
+            (89, true, "SELECT s2.name, s2.attributes.status FROM (SELECT s1.name, s1.status, s1.attributes FROM (SELECT name, status, attributes FROM spans) AS s1) AS s2 ORDER BY s2.status LIMIT 1".into()),
             (90, false, "SELECT s2.attributes.status, s2.status, count() FROM (SELECT name, status, attributes FROM (SELECT name, status, attributes FROM spans LIMIT 1000) AS s1) AS s2 GROUP BY s2.attributes.status, s2.status".into()),
             (91, false, "SELECT s.attributes.region, count() FROM (SELECT sp.attributes FROM spans AS sp JOIN ct AS c ON sp.name = c.name) AS s GROUP BY s.attributes.region".into()),
             (92, false, "SELECT s.payload.status FROM (SELECT payload FROM ct) AS s".into()),
             (93, false, "SELECT count() FROM (SELECT attributes FROM traces) AS t WHERE t.attributes.region = 'eu'".into()),
             (94, false, "SELECT * FROM (SELECT s.attributes.status FROM (SELECT attributes FROM spans) AS s UNION ALL SELECT s.status FROM (SELECT status FROM spans) AS s) ORDER BY status".into()),
             (95, false, format!("SELECT s.attributes.status, row_number() OVER (PARTITION BY s.status ORDER BY s.start_ns) {I}")),
-            (96, false, format!("SELECT DISTINCT s.attributes.status, s.status {I}")),
+            (96, true, format!("SELECT DISTINCT s.attributes.status, s.status {I}")),
             (97, true, "SELECT s.name, s.attrs_string->'region' FROM (SELECT name, attrs_string FROM spans) AS s".into()),
             (97, true, "SELECT s.name, attrs_string.region.:String FROM (SELECT name, attrs_string FROM spans) AS s".into()),
             (97, true, "SELECT s.name, s.attributes.region.:String FROM (SELECT name, attrs_string FROM spans) AS s".into()),
@@ -162793,8 +163083,8 @@ mod tests {
             (97, true, "SELECT s.name, m.region.:String FROM (SELECT name, attrs_string AS m FROM spans) AS s".into()),
             (98, true, "SELECT s.attributes, s.attrs_string['region'] FROM (SELECT sp.attributes, attrs_string FROM spans AS sp) AS s WHERE s.attrs_string['region'] = 'eu'".into()),
             (99, true, "SELECT count() FROM (SELECT attrs_string FROM (SELECT attrs_string, name AS attributes FROM spans) AS s1) AS s2 WHERE s2.attrs_string->'region' = 'eu'".into()),
-            (100, false, "SELECT s.attributes.region FROM (SELECT attributes FROM spans) AS s WHERE s.attributes.messages.0.role = 'user'".into()),
-            (100, false, "SELECT s.attributes.region FROM (SELECT attributes FROM spans) AS s WHERE attributes.messages.0.role = 'user'".into()),
+            (100, true, "SELECT s.attributes.region FROM (SELECT attributes FROM spans) AS s WHERE s.attributes.messages.0.role = 'user'".into()),
+            (100, true, "SELECT s.attributes.region FROM (SELECT attributes FROM spans) AS s WHERE attributes.messages.0.role = 'user'".into()),
             (101, true, "SELECT s.attributes.status, s.status, count() FROM (SELECT attributes, attrs_string, status FROM spans) AS s WHERE s.attrs_string['region'] = 'eu' GROUP BY 1, 2".into()),
             (102, true, "SELECT s.attributes.model AS model, count() AS n FROM (SELECT attributes, model FROM spans) AS s GROUP BY model ORDER BY n DESC LIMIT 10".into()),
             (102, true, "SELECT s.name, uniq(s.attributes.session.id) AS sessions FROM (SELECT name, attributes FROM spans) AS s GROUP BY s.name ORDER BY sessions DESC LIMIT 10".into()),
@@ -162847,6 +163137,198 @@ mod tests {
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derived_dotted_next_to_column_internal_alias_and_apply_levels() {
+        fn parse_sel(sql: &str) -> SelectStmt {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected SELECT: {sql}");
+            };
+            sel
+        }
+        fn merge_all(sel: &mut SelectStmt) {
+            let mut used = false;
+            while try_merge_derived_from_subquery(sel, &mut used) {}
+        }
+
+        let cases: &[(&str, &str, &[usize])] = &[
+            (
+                "A basic",
+                "SELECT s.attributes.status, s.status, count() FROM (SELECT attributes, status FROM spans) AS s GROUP BY s.attributes.status, s.status",
+                &[0],
+            ),
+            (
+                "A swapped",
+                "SELECT s.status, s.attributes.status, count() FROM (SELECT attributes, status FROM spans) AS s GROUP BY s.status, s.attributes.status",
+                &[1],
+            ),
+            (
+                "A bare status",
+                "SELECT s.attributes.status, status, count() FROM (SELECT attributes, status FROM spans) AS s GROUP BY s.attributes.status, status",
+                &[0],
+            ),
+            (
+                "A ORDER BY 3",
+                "SELECT s.attributes.status, s.status, count() FROM (SELECT attributes, status FROM spans) AS s GROUP BY s.attributes.status, s.status ORDER BY 3",
+                &[0],
+            ),
+            (
+                "A two levels",
+                "SELECT s2.attributes.status, s2.status, count() FROM (SELECT attributes, status FROM (SELECT attributes, status FROM spans) AS s1) AS s2 GROUP BY s2.attributes.status, s2.status",
+                &[0],
+            ),
+            (
+                "A three levels",
+                "SELECT s3.attributes.status, s3.status, count() FROM (SELECT attributes, status FROM (SELECT attributes, status FROM (SELECT attributes, status FROM spans) AS s1) AS s2) AS s3 GROUP BY s3.attributes.status, s3.status",
+                &[0],
+            ),
+            (
+                "B query 2",
+                "SELECT s.attributes.status, count() FROM (SELECT attributes, status FROM spans) AS s GROUP BY s.attributes.status, s.status HAVING s.status = 'OK'",
+                &[0],
+            ),
+            (
+                "B bare status",
+                "SELECT s.attributes.status, count() FROM (SELECT attributes, status FROM spans) AS s GROUP BY s.attributes.status, status HAVING status = 'OK'",
+                &[0],
+            ),
+            (
+                "C basic",
+                "SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() FROM (SELECT attributes FROM spans) AS s GROUP BY 1, 2",
+                &[0, 1],
+            ),
+            (
+                "C ORDER BY 2",
+                "SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() FROM (SELECT attributes FROM spans) AS s GROUP BY 1, 2 ORDER BY 2",
+                &[0, 1],
+            ),
+            (
+                "C HAVING count() > 0",
+                "SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() FROM (SELECT attributes FROM spans) AS s GROUP BY 1, 2 HAVING count() > 0",
+                &[0, 1],
+            ),
+            (
+                "C round(avg(duration_ms), 1)",
+                "SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count(), round(avg(s.duration_ms), 1) FROM (SELECT attributes, duration_ms FROM spans) AS s GROUP BY 1, 2",
+                &[0, 1],
+            ),
+        ];
+
+        for &(label, sql, marked_positions) in cases {
+            // Direct and level-3 replicated apply both merge down to `spans` and set internal aliases.
+            for replicated_l3 in [false, true] {
+                let mut sel = parse_sel(sql);
+                if replicated_l3 {
+                    let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+                    let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(3);
+                    merge_all(&mut sel);
+                } else {
+                    merge_all(&mut sel);
+                }
+                assert!(
+                    matches!(sel.from, TableRef::Spans),
+                    "{label} (replicated_l3={replicated_l3}): must merge down to spans"
+                );
+                for (pos, p) in sel.projections.iter().enumerate() {
+                    let SelectItem::Expr { alias, .. } = p else {
+                        panic!("{label}: unexpected wildcard");
+                    };
+                    if marked_positions.contains(&pos) {
+                        assert_eq!(
+                            alias.as_deref(),
+                            Some(format!("{DERIVED_OUT_INTERNAL_PREFIX}{pos}").as_str()),
+                            "{label} (replicated_l3={replicated_l3}): proj {pos} must have internal alias"
+                        );
+                    } else {
+                        assert!(
+                            !alias
+                                .as_deref()
+                                .is_some_and(|a| a.starts_with(DERIVED_OUT_INTERNAL_PREFIX)),
+                            "{label} (replicated_l3={replicated_l3}): proj {pos} must not have internal alias, got {alias:?}"
+                        );
+                    }
+                }
+            }
+
+            // Levels 1 and 2 must NEVER set the internal alias.
+            for level in [1u32, 2u32] {
+                let mut sel = parse_sel(sql);
+                {
+                    let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+                    let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                    merge_all(&mut sel);
+                }
+                for (pos, p) in sel.projections.iter().enumerate() {
+                    if let SelectItem::Expr { alias: Some(al), .. } = p {
+                        assert!(
+                            !al.starts_with(DERIVED_OUT_INTERNAL_PREFIX),
+                            "{label}: level {level} must never set internal alias on proj {pos}, got {al:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Step 0: two levels over `traces` and nested `spans JOIN ct` refuse dotted rewriting.
+        for (label, sql) in [
+            (
+                "two levels over traces with alias",
+                "SELECT s.attributes.region, count() FROM (SELECT attributes FROM (SELECT attributes FROM traces) AS t1) AS s GROUP BY 1",
+            ),
+            (
+                "two levels over traces without inner alias",
+                "SELECT s.attributes.region, count() FROM (SELECT attributes FROM (SELECT attributes FROM traces)) AS s GROUP BY 1",
+            ),
+            (
+                "two levels over spans JOIN ct",
+                "SELECT s.attributes.region, count() FROM (SELECT attributes FROM (SELECT sp.attributes FROM spans AS sp JOIN ct AS c ON sp.name = c.name) AS j) AS s GROUP BY 1",
+            ),
+            (
+                "A with LIMIT 1 BY status",
+                "SELECT s.attributes.status, s.status, count() FROM (SELECT attributes, status FROM spans) AS s GROUP BY s.attributes.status, s.status LIMIT 1 BY status",
+            ),
+        ] {
+            let mut sel = parse_sel(sql);
+            merge_all(&mut sel);
+            assert!(
+                matches!(sel.from, TableRef::Subquery(_)),
+                "{label}: must remain unmerged"
+            );
+            for p in &sel.projections {
+                if let SelectItem::Expr { alias: Some(al), .. } = p {
+                    assert!(
+                        !al.starts_with(DERIVED_OUT_INTERNAL_PREFIX),
+                        "{label}: must not set internal alias"
+                    );
+                }
+            }
+        }
+
+        // Unexempt bare HAVING (`HAVING status = 'a'` with `GROUP BY 1`) and queries dev already
+        // merges (`attributes.status` without `s.`) must NOT set the internal alias.
+        for (label, sql) in [
+            (
+                "bare HAVING on implicit dotted output",
+                "SELECT s.attributes.status, count() FROM (SELECT attributes, status FROM spans) AS s GROUP BY 1 HAVING status = 'a'",
+            ),
+            (
+                "dev already merges bare attributes.status",
+                "SELECT attributes.status, status, count() FROM (SELECT attributes, status FROM spans) AS s GROUP BY attributes.status, status",
+            ),
+        ] {
+            let mut sel = parse_sel(sql);
+            merge_all(&mut sel);
+            assert!(matches!(sel.from, TableRef::Spans), "{label}: must merge");
+            for p in &sel.projections {
+                if let SelectItem::Expr { alias: Some(al), .. } = p {
+                    assert!(
+                        !al.starts_with(DERIVED_OUT_INTERNAL_PREFIX),
+                        "{label}: must not set internal alias"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
