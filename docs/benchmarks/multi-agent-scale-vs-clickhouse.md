@@ -290,3 +290,13 @@ Earlier revisions quoted DLPack feeder rates and ratios from runs in which the r
 ## Not supported {#not-supported}
 
 This report does not establish performance at a larger scale, on object storage, under concurrent load or for a different query mix.
+
+## Withdrawn legacy README charts
+
+Three older static images (`docs/assets/hero-banner.png`, `docs/assets/why-trajectdb-architecture.png`, and `docs/assets/benchmark-comparison.png`) were removed from `README.md` and its `i18n/` translations because they displayed superseded ClickHouse comparison figures that do not hold under current verification rules:
+
+- The storage-footprint ratio compared TrajectDB against ClickHouse whole-bucket prefix bytes (including uncollected pre-merge parts) rather than active part bytes.
+- The cold latency and QPS figures came from an earlier run with the query result cache enabled rather than uncached execution.
+- The cloud-cost savings ratio compared ClickHouse on hot SSD against TrajectDB on object storage using that whole-prefix cold size.
+
+Current benchmark tables link directly to committed JSON artifacts under `benchmarks/` with result-cache state and verification scope disclosed next to every figure.

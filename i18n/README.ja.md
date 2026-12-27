@@ -1,9 +1,5 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — ATQL（Agent Trajectory Query Language）搭載のシングルバイナリ Rust データベース" width="100%" />
-
-<br/>
-
 [English](../README.md) · [简体中文](./README.zh-CN.md) · **日本語** · [한국어](./README.ko.md) · [Español](./README.es.md) · [Français](./README.fr.md) · [Deutsch](./README.de.md) · [Português](./README.pt-BR.md) · [हिन्दी](./README.hi.md)
 
 <br/>
@@ -110,10 +106,6 @@ AI アプリケーションやエージェント基盤では、通常 6 つの�
 
 TrajectDB は、これらすべてのワークロードを ATQL の下に統合し、S3、GCS、または MinIO 上で動作する 1 つの Rust バイナリとして提供します。同時に、ネイティブの `pg-mirror` ロジカルレプリケーションによって PostgreSQL を OLTP の信頼できる情報源（Source of Truth）としてそのまま維持できます。
 
-<div align="center">
-<img src="../docs/assets/why-trajectdb-architecture.png" alt="6 つの独立システム vs 単一の TrajectDB バイナリ" width="100%" />
-</div>
-
 | 機能領域 | 1 つのバイナリに標準搭載 |
 | :--- | :--- |
 | **ATQL & AI トラジェクトリ** | ネイティブ `TRAJECTORY` パターンマッチング、`SHOW TREE`/`SHOW TIMELINE`/`REPLAY`、Merkle-DAG プレフィックス重複排除（`ANALYZE CACHE`）、CoW ブランチ、動画・音声・LiDAR のマルチモーダル対応、および `DLPack` / `TDBDL1` RLVR フィーダー。 |
@@ -181,10 +173,6 @@ trajectdb verify-backup --backup "$work/backup"
 
 <a id="benchmarks"></a>
 ## ベンチマーク
-
-<div align="center">
-<img src="../docs/assets/benchmark-comparison.png" alt="ストレージ容量、レイテンシ、クラウドコストにおける TrajectDB のベンチマーク比較" width="100%" />
-</div>
 
 ### シングルノード ARM64 スイート概要（`c4a-standard-16`、`query_cache = OFF`）
 

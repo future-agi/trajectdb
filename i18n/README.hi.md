@@ -1,9 +1,5 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — ATQL (Agent Trajectory Query Language) द्वारा संचालित सिंगल-बाइनरी Rust डेटाबेस" width="100%" />
-
-<br/>
-
 [English](../README.md) · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md) · [한국어](./README.ko.md) · [Español](./README.es.md) · [Français](./README.fr.md) · [Deutsch](./README.de.md) · [Português](./README.pt-BR.md) · **हिन्दी**
 
 <br/>
@@ -110,10 +106,6 @@ AI एप्लिकेशन और एजेंट प्लेटफ़ॉ�
 
 TrajectDB इन सभी वर्कलोड को S3, GCS या MinIO के ऊपर एक ही Rust बाइनरी में ATQL के तहत एकीकृत करता है — और नेटिव `pg-mirror` लॉजिकल रेप्लिकेशन के ज़रिए PostgreSQL को आपका OLTP सोर्स ऑफ़ ट्रुथ बनाए रखता है।
 
-<div align="center">
-<img src="../docs/assets/why-trajectdb-architecture.png" alt="छह अलग सिस्टम बनाम एक TrajectDB बाइनरी" width="100%" />
-</div>
-
 | क्षमता | एक ही बाइनरी में क्या मिलता है |
 | :--- | :--- |
 | **ATQL और AI ट्रेजेक्टरीज़** | नेटिव `TRAJECTORY` पैटर्न मैचिंग, `SHOW TREE`/`SHOW TIMELINE`/`REPLAY`, Merkle-DAG प्रीफ़िक्स डीडुप्लीकेशन (`ANALYZE CACHE`), CoW ब्रांचेज़, मल्टीमोडल वीडियो/ऑडियो/LiDAR, और `DLPack` / `TDBDL1` RLVR फ़ीडर्स। |
@@ -181,10 +173,6 @@ trajectdb verify-backup --backup "$work/backup"
 
 <a id="benchmarks"></a>
 ## बेंचमार्क
-
-<div align="center">
-<img src="../docs/assets/benchmark-comparison.png" alt="स्टोरेज फ़ुटप्रिंट, लेटेंसी और क्लाउड लागत के आधार पर TrajectDB बेंचमार्क तुलना" width="100%" />
-</div>
 
 ### सिंगल-नोड ARM64 सूट सारांश (`c4a-standard-16`, `query_cache = OFF`)
 

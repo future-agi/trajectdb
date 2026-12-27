@@ -44,8 +44,11 @@ for arg in "$@"; do
 done
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-  rm -rf "$SHARE_DIR" "$BIN_PATH"
-  echo "Removed TrajectDB Studio ($BIN_PATH and $SHARE_DIR)."
+  rm -f "$BIN_PATH" "$SHARE_DIR/server.py" "$SHARE_DIR/index.html"
+  if [[ -d "$SHARE_DIR" ]]; then
+    rmdir "$SHARE_DIR" 2>/dev/null || true
+  fi
+  echo "Removed TrajectDB Studio ($BIN_PATH, $SHARE_DIR/server.py, $SHARE_DIR/index.html)."
   exit 0
 fi
 

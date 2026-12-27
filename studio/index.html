@@ -667,6 +667,10 @@
   const state = {
     profiles: [],
     profilesLoaded: false,
+    profilesRevision: null,
+    querySeq: 0,
+    catalogSeq: 0,
+    connectSeq: 0,
     activeId: localStorage.getItem('tdb_studio_active_srv') || '',
     editingSrvId: null,
     editingOrigUrl: '',
@@ -1116,7 +1120,11 @@
         r = await fetch('/studio-api/profiles', { headers: studioHeaders() });
       }
       if (!r.ok) {
-        toast('Studio authentication required to load saved connections (HTTP ' + r.status + ')', 'err');
+        const errData = await r.json().catch(() => null);
+        const msg = (errData && errData.error)
+          ? errData.error
+          : ('Studio authentication required to load saved connections (HTTP ' + r.status + ')');
+        toast(msg, 'err');
         return false;
       }
       const d = await r.json();
@@ -1125,6 +1133,7 @@
         return false;
       }
       state.profiles = d.profiles;
+      state.profilesRevision = typeof d.revision === 'string' ? d.revision : null;
       state.profilesLoaded = true;
     } catch {
       toast('Unable to load saved connections from Studio server', 'err');
@@ -1143,10 +1152,14 @@
       toast('Cannot save profiles before authenticating and loading existing profiles', 'err');
       return false;
     }
+    const reqPayload = { profiles: state.profiles };
+    if (state.profilesRevision !== null) {
+      reqPayload.expectedRevision = state.profilesRevision;
+    }
     const r = await fetch('/studio-api/profiles', {
       method: 'POST',
       headers: studioHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ profiles: state.profiles }),
+      body: JSON.stringify(reqPayload),
     });
     if (!r.ok) {
       if (r.status === 401) {
@@ -1155,11 +1168,21 @@
         state.profilesLoaded = false;
       }
       const errData = await r.json().catch(() => null);
+      if (r.status === 409 && errData && Array.isArray(errData.profiles)) {
+        state.profiles = errData.profiles;
+        if (typeof errData.revision === 'string') state.profilesRevision = errData.revision;
+        if (!state.profiles.some((p) => p.id === state.activeId)) {
+          state.activeId = state.profiles[0]?.id || '';
+        }
+        renderServerSelect();
+        renderSrvList();
+      }
       toast('Failed to save profiles: ' + ((errData && errData.error) || ('HTTP ' + r.status)), 'err');
       return false;
     }
     const d = await r.json().catch(() => null);
     if (d && Array.isArray(d.profiles)) state.profiles = d.profiles;
+    if (d && typeof d.revision === 'string') state.profilesRevision = d.revision;
     return true;
   }
 
@@ -1171,7 +1194,10 @@
   }
 
   async function connectActiveServer() {
-    const prof = activeProfile();
+    const prof = Object.assign({}, activeProfile());
+    const connectSeq = ++state.connectSeq;
+    // Invalidate any in-flight catalog loads from the previous server so a late reply cannot reset activeDb.
+    state.catalogSeq++;
     state.activeDb = prof.database || 'default';
     $('conn-dot').className = 'status-dot';
     $('conn-latency').textContent = 'connecting…';
@@ -1182,6 +1208,7 @@
         body: JSON.stringify({ url: prof.url, profileId: prof.id, authType: prof.authType }),
       });
       const ping = await r.json();
+      if (connectSeq !== state.connectSeq || activeProfile().id !== prof.id) return;
       if (ping.ok) {
         $('conn-dot').className = 'status-dot ok';
         $('conn-latency').textContent = ping.latency_ms.toFixed(1) + ' ms';
@@ -1194,6 +1221,7 @@
         $('tree-body').innerHTML = `<div class="err-banner">Cannot reach ${esc(prof.url)}\n${esc(ping.error || 'HTTP ' + ping.status)}\n\nStart TrajectDB or click "Servers" to configure another endpoint.</div>`;
       }
     } catch (e) {
+      if (connectSeq !== state.connectSeq || activeProfile().id !== prof.id) return;
       $('conn-dot').className = 'status-dot err';
       $('conn-latency').textContent = 'error';
       $('conn-latency').className = 'pill err';
@@ -1202,15 +1230,22 @@
 
   // ── Catalog / Object Explorer ──────────────────────────────────────────────────────────────
   async function refreshCatalog() {
+    const catalogSeq = ++state.catalogSeq;
+    const targetProf = Object.assign({}, activeProfile());
+    const isStaleCatalog = () => catalogSeq !== state.catalogSeq || activeProfile().id !== targetProf.id;
     try {
       // 1. Databases
+      let nextDatabases = ['default'];
       try {
-        const dbs = await runQueryRaw('SELECT name FROM system.databases ORDER BY name', 'default');
+        const dbs = await runQueryRaw('SELECT name FROM system.databases ORDER BY name', 'default', targetProf);
+        if (isStaleCatalog()) return;
         const list = (dbs.rows || []).map((r) => String(r[0])).filter(Boolean);
-        state.databases = list.length ? list : ['default'];
+        nextDatabases = list.length ? list : ['default'];
       } catch {
-        state.databases = ['default'];
+        if (isStaleCatalog()) return;
+        nextDatabases = ['default'];
       }
+      state.databases = nextDatabases;
       if (!state.databases.includes(state.activeDb)) state.activeDb = state.databases[0] || 'default';
       $('db-select').innerHTML = state.databases.map((d) =>
         `<option value="${esc(d)}" ${d === state.activeDb ? 'selected' : ''}>${esc(d)}</option>`
@@ -1219,10 +1254,12 @@
       // 2. Tables
       let tblRes = null;
       try {
-        tblRes = await runQueryRaw('SELECT * FROM system.tables ORDER BY name', 'default');
+        tblRes = await runQueryRaw('SELECT * FROM system.tables ORDER BY name', 'default', targetProf);
       } catch {
-        tblRes = await runQueryRaw('SHOW TABLES', state.activeDb);
+        if (isStaleCatalog()) return;
+        tblRes = await runQueryRaw('SHOW TABLES', state.activeDb, targetProf);
       }
+      if (isStaleCatalog()) return;
       const cols = (tblRes.columns || []).map((c) => String(c).toLowerCase());
       const iName = Math.max(0, cols.findIndex((c) => c === 'name' || c === 'table_name' || c === 'table'));
       const iDb = cols.indexOf('database');
@@ -1450,14 +1487,24 @@
   $('sql-editor').addEventListener('scroll', () => { $('sql-gutter').scrollTop = $('sql-editor').scrollTop; });
   $('sql-editor').addEventListener('keydown', (ev) => {
     const popup = $('ac-popup');
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+      ev.preventDefault();
+      popup.style.display = 'none';
+      executeCurrentSql();
+      return;
+    }
+    if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === 'e') {
+      ev.preventDefault();
+      popup.style.display = 'none';
+      executeCurrentSql(true);
+      return;
+    }
     if (popup.style.display === 'block') {
       if (ev.key === 'ArrowDown') { ev.preventDefault(); state.acIdx = (state.acIdx + 1) % state.acMatches.length; renderAcPopup(); return; }
       if (ev.key === 'ArrowUp') { ev.preventDefault(); state.acIdx = (state.acIdx - 1 + state.acMatches.length) % state.acMatches.length; renderAcPopup(); return; }
       if (ev.key === 'Enter' || ev.key === 'Tab') { ev.preventDefault(); applyAutocomplete(state.acMatches[state.acIdx]); return; }
       if (ev.key === 'Escape') { popup.style.display = 'none'; return; }
     }
-    if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') { ev.preventDefault(); executeCurrentSql(); return; }
-    if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === 'e') { ev.preventDefault(); executeCurrentSql(true); return; }
     if (ev.ctrlKey && ev.code === 'Space') { ev.preventDefault(); maybeShowAutocomplete(true); return; }
     if (ev.key === 'Tab') { ev.preventDefault(); insertAtCursor('  '); }
   });
@@ -1478,13 +1525,25 @@
     }
     for (const kw of SQL_KEYWORDS) candidates.push({ label: kw, kind: 'keyword' });
     const seen = new Set();
-    state.acMatches = candidates.filter((c) => {
+    const ranked = [];
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const c = candidates[idx];
       const k = c.label.toLowerCase();
-      if (seen.has(k)) return false;
-      if (low && !k.startsWith(low) && !k.includes(low)) return false;
-      seen.add(k); return true;
-    }).slice(0, 14);
-    if (!state.acMatches.length) { $('ac-popup').style.display = 'none'; return; }
+      if (seen.has(k)) continue;
+      if (low && !k.includes(low)) continue;
+      seen.add(k);
+      const rank = !low ? 1 : (k === low ? 0 : (k.startsWith(low) ? 1 : 2));
+      ranked.push({ item: c, rank, idx });
+    }
+    ranked.sort((a, b) => (a.rank - b.rank) || (a.idx - b.idx));
+    state.acMatches = ranked.slice(0, 14).map((r) => r.item);
+    if (
+      !state.acMatches.length ||
+      (!force && low && state.acMatches.length === 1 && state.acMatches[0].label.toLowerCase() === low)
+    ) {
+      $('ac-popup').style.display = 'none';
+      return;
+    }
     state.acIdx = 0;
     const popup = $('ac-popup');
     popup.style.left = '56px';
@@ -1526,12 +1585,22 @@
     let sql = getSelectedOrFullSql();
     if (!sql) { toast('Enter a SQL query first', 'warn'); return; }
     if (explain && !sql.toUpperCase().startsWith('EXPLAIN')) sql = 'EXPLAIN ' + sql;
-    $('res-stats').innerHTML = `<span class="pill accent">Running…</span>`;
-    $('res-main').innerHTML = `<div class="empty-state">Executing query on <b>${esc(activeProfile().name)}</b>…</div>`;
+    const querySeq = ++state.querySeq;
+    const targetProf = Object.assign({}, activeProfile());
+    const targetDb = state.activeDb || 'default';
+    const targetTabId = state.activeTabId;
+    const isStaleQuery = () =>
+      querySeq !== state.querySeq ||
+      activeProfile().id !== targetProf.id ||
+      (state.activeDb || 'default') !== targetDb ||
+      state.activeTabId !== targetTabId;
+    $('res-stats').innerHTML = `<span class="pill accent">Running…</span><span class="pill">${esc(targetProf.name)} · ${esc(targetDb)}</span>`;
+    $('res-main').innerHTML = `<div class="empty-state">Executing query on <b>${esc(targetProf.name)}</b> (${esc(targetDb)})…</div>`;
     state.sortCol = -1;
     try {
-      const data = await runQueryRaw(sql);
-      state.lastResult = Object.assign({ sql }, data);
+      const data = await runQueryRaw(sql, targetDb, targetProf);
+      if (isStaleQuery()) return;
+      state.lastResult = Object.assign({ sql, serverName: targetProf.name, serverId: targetProf.id, database: targetDb }, data);
       pushHistoryEntry({ sql, ms: Number(data.elapsed_ms ?? data.rtt_ms ?? 0), ts: Date.now() });
       renderResult();
       // Auto-refresh catalog after DDL/DML
@@ -1541,8 +1610,9 @@
         renderTree();
       }
     } catch (e) {
+      if (isStaleQuery()) return;
       state.lastResult = null;
-      $('res-stats').innerHTML = `<span class="pill err">Error</span>`;
+      $('res-stats').innerHTML = `<span class="pill err">Error</span><span class="pill">${esc(targetProf.name)} · ${esc(targetDb)}</span>`;
       $('res-main').innerHTML = `<div class="err-banner">${esc(e.message)}</div>`;
     }
   }
@@ -1556,12 +1626,14 @@
     const scanned = Number(r.segments_scanned ?? 0);
     const pruned = Number(r.segments_pruned ?? 0);
     const prunePct = (scanned + pruned) > 0 ? Math.round((pruned / (scanned + pruned)) * 100) : 0;
+    const resServer = r.serverName || activeProfile().name;
+    const resDb = r.database || state.activeDb;
 
     $('res-stats').innerHTML = `
       <span class="pill ok">${fmtNum(rows.length)} rows</span>
       <span class="pill accent">${elapsed.toFixed(2)} ms</span>
       ${(scanned || pruned) ? `<span class="pill">segs: ${scanned} scanned / ${pruned} pruned (${prunePct}%)</span>` : ''}
-      <span class="pill">${esc(state.activeDb)}</span>
+      <span class="pill">${esc(resServer)} · ${esc(resDb)}</span>
     `;
 
     if (r.text_output && !rows.length) {
@@ -1959,10 +2031,21 @@
     const records = parseCsvRecords(raw);
     if (records.length < 2) return [];
     const hdr = records[0].map((c) => c.val.trim());
+    const badRows = [];
+    records.slice(1).forEach((cells, idx) => {
+      if (cells.length !== hdr.length) {
+        badRows.push(`row ${idx + 2} (expected ${hdr.length} columns, got ${cells.length})`);
+      }
+    });
+    if (badRows.length) {
+      const preview = badRows.slice(0, 5).join('; ');
+      const extra = badRows.length > 5 ? ` (+${badRows.length - 5} more)` : '';
+      throw new Error(`CSV column count mismatch: ${preview}${extra}`);
+    }
     return records.slice(1).map((cells) => {
       const obj = {};
       hdr.forEach((h, i) => {
-        const cell = cells[i] || { val: '', quoted: false };
+        const cell = cells[i];
         const v = cell.quoted ? cell.val : cell.val.trim();
         if (!cell.quoted && (v === '' || v.toUpperCase() === 'NULL')) obj[h] = null;
         else obj[h] = v;
@@ -2044,7 +2127,20 @@
       if (!rows.length) return toast('No rows found to import', 'warn');
       const tableCols = await ensureColumns(tbl);
       const typeByCol = new Map((tableCols || []).map((c) => [c.name, c.type]));
-      const cols = Object.keys(rows[0]);
+      const cols = [];
+      const seenCols = new Set();
+      for (const r of rows) {
+        if (!r || typeof r !== 'object' || Array.isArray(r)) {
+          throw new Error('Each imported row must be a JSON object');
+        }
+        for (const k of Object.keys(r)) {
+          if (!seenCols.has(k)) {
+            seenCols.add(k);
+            cols.push(k);
+          }
+        }
+      }
+      if (!cols.length) throw new Error('Imported rows contain no columns');
       const sqlLit = (v, colName) => sqlLitForType(v, typeByCol.get(colName) || '');
       const chunkSz = 250;
       for (let i = 0; i < rows.length; i += chunkSz) {
@@ -2224,10 +2320,13 @@
       const prevActive = state.activeId;
       state.profiles = state.profiles.filter((x) => x.id !== delId);
       if (state.activeId === delId) state.activeId = state.profiles[0]?.id || '';
+      const prevRev = state.profilesRevision;
       const ok = await saveProfilesToServer();
       if (!ok) {
-        state.profiles = prevProfiles;
-        state.activeId = prevActive;
+        if (state.profilesRevision === prevRev) {
+          state.profiles = prevProfiles;
+          state.activeId = prevActive;
+        }
         return;
       }
       persistLocal(); renderServerSelect(); renderSrvList();
@@ -2267,10 +2366,13 @@
     const idx = state.profiles.findIndex((x) => x.id === obj.id);
     if (idx >= 0) state.profiles[idx] = obj; else state.profiles.push(obj);
     state.activeId = obj.id;
+    const prevRev = state.profilesRevision;
     const ok = await saveProfilesToServer();
     if (!ok) {
-      state.profiles = prevProfiles;
-      state.activeId = prevActive;
+      if (state.profilesRevision === prevRev) {
+        state.profiles = prevProfiles;
+        state.activeId = prevActive;
+      }
       return;
     }
     state.editingSrvId = null;

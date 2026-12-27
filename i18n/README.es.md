@@ -1,9 +1,5 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — Base de datos Rust en un solo binario impulsada por ATQL (Agent Trajectory Query Language)" width="100%" />
-
-<br/>
-
 [English](../README.md) · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md) · [한국어](./README.ko.md) · **Español** · [Français](./README.fr.md) · [Deutsch](./README.de.md) · [Português](./README.pt-BR.md) · [हिन्दी](./README.hi.md)
 
 <br/>
@@ -110,10 +106,6 @@ Las aplicaciones de IA y plataformas de agentes suelen ensamblar seis sistemas i
 
 TrajectDB unifica todas esas cargas bajo ATQL en un único binario Rust sobre S3, GCS o MinIO — manteniendo a PostgreSQL como tu fuente de verdad OLTP mediante replicación lógica nativa con `pg-mirror`.
 
-<div align="center">
-<img src="../docs/assets/why-trajectdb-architecture.png" alt="Seis sistemas independientes frente a un único binario de TrajectDB" width="100%" />
-</div>
-
 | Capacidad | Qué incluye un solo binario |
 | :--- | :--- |
 | **ATQL y trayectorias de IA** | Coincidencia nativa de patrones `TRAJECTORY`, `SHOW TREE`/`SHOW TIMELINE`/`REPLAY`, deduplicación de prefijos Merkle-DAG (`ANALYZE CACHE`), ramas CoW, multimodalidad vídeo/audio/LiDAR y alimentadores RLVR `DLPack` / `TDBDL1`. |
@@ -181,10 +173,6 @@ trajectdb verify-backup --backup "$work/backup"
 
 <a id="benchmarks"></a>
 ## Benchmarks
-
-<div align="center">
-<img src="../docs/assets/benchmark-comparison.png" alt="Comparativa de benchmarks de TrajectDB en almacenamiento, latencia y coste en la nube" width="100%" />
-</div>
 
 ### Resumen de la suite ARM64 en un solo nodo (`c4a-standard-16`, `query_cache = OFF`)
 

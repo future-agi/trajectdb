@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Universal TrajectDB Installer (Linux amd64/arm64, macOS arm64)
 # Verifies SHA-256 checksums on release downloads, builds locally if requested, and optionally
-# installs the standalone pgAdmin-style TrajectDB Studio (`--with-studio`). Outside a checkout,
-# the binary archive and both Studio files are verified before either is installed; from a
-# checkout, Studio is copied from ./studio.
+# installs the standalone pgAdmin-style TrajectDB Studio (`--with-studio`). Outside a direct
+# invocation from a TrajectDB checkout, the binary archive and both Studio files are verified
+# before either is installed; piped runs never execute local files from the working directory.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.13.2/scripts/install.sh | bash
@@ -13,80 +13,127 @@ set -eu
 
 VERSION="${TRAJECTDB_VERSION:-v1.13.2}"
 REPO="${TRAJECTDB_REPO:-future-agi/trajectdb}"
-INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 WITH_STUDIO=0
+
+usage() {
+  _default_dir="${INSTALL_DIR:-${HOME:-~}/.local/bin}"
+  echo "TrajectDB Universal Installer"
+  echo "  ./install.sh                  Install trajectdb binary to ${_default_dir}"
+  echo "  ./install.sh --with-studio    Also install standalone TrajectDB Studio browser IDE"
+}
 
 for arg in "$@"; do
   case "$arg" in
     --with-studio) WITH_STUDIO=1 ;;
     -h|--help)
-      echo "TrajectDB Universal Installer"
-      echo "  ./install.sh                  Install trajectdb binary to $INSTALL_DIR"
-      echo "  ./install.sh --with-studio    Also install standalone TrajectDB Studio browser IDE"
+      usage
       exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown option: ${arg}" >&2
+      usage >&2
+      exit 1
       ;;
   esac
 done
 
-if [ "$VERSION" = "latest" ]; then
-  LATEST_ENDPOINT="https://github.com/${REPO}/releases/latest"
-  LATEST_PREFIX="https://github.com/${REPO}/releases/tag/"
-  if ! LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$LATEST_ENDPOINT")"; then
-    echo "ERROR: Failed to resolve latest release tag from ${LATEST_ENDPOINT}. Set TRAJECTDB_VERSION=vX.Y.Z explicitly." >&2
+if [ -n "${INSTALL_DIR:-}" ]; then
+  INSTALL_DIR="$INSTALL_DIR"
+elif [ -n "${HOME:-}" ]; then
+  INSTALL_DIR="$HOME/.local/bin"
+else
+  echo "ERROR: HOME is not set; set INSTALL_DIR explicitly." >&2
+  exit 1
+fi
+
+if [ "$WITH_STUDIO" -eq 1 ] && ! command -v python3 >/dev/null 2>&1; then
+  echo "ERROR: python3 (>= 3.9) is required to run TrajectDB Studio (--with-studio); nothing was installed." >&2
+  exit 1
+fi
+
+# Resolve the checkout root only from this script's own path when invoked as a file under
+# <checkout>/scripts/install.sh (never when piped over stdin).
+SCRIPT_CHECKOUT_ROOT=""
+if [ -n "${0:-}" ] && [ -f "$0" ]; then
+  _script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+  _script_name="$(basename -- "$0")"
+  if [ "$_script_name" = "install.sh" ] && [ "$(basename -- "$_script_dir")" = "scripts" ]; then
+    _cand_root="$(dirname -- "$_script_dir")"
+    if [ -f "${_cand_root}/Cargo.toml" ] && grep -q 'name = "trajectdb"' "${_cand_root}/Cargo.toml"; then
+      SCRIPT_CHECKOUT_ROOT="$_cand_root"
+    fi
+  fi
+fi
+
+# Copy Studio from the checkout only when this script itself resides in that TrajectDB checkout
+# and is invoked from that checkout root (or with TRAJECTDB_BUILD_LOCAL=1). Piped runs and
+# arbitrary working directories always download and checksum-verify Studio from the release tag.
+STUDIO_FROM_CHECKOUT=0
+if [ "$WITH_STUDIO" -eq 1 ] && [ -n "$SCRIPT_CHECKOUT_ROOT" ] && [ -f "${SCRIPT_CHECKOUT_ROOT}/studio/install.sh" ]; then
+  _cwd_phys="$(pwd -P)"
+  if [ "$_cwd_phys" = "$SCRIPT_CHECKOUT_ROOT" ] || [ "${TRAJECTDB_BUILD_LOCAL:-0}" = "1" ]; then
+    STUDIO_FROM_CHECKOUT=1
+  fi
+fi
+
+STUDIO_SHARE_DIR=""
+if [ "$WITH_STUDIO" -eq 1 ] && [ "$STUDIO_FROM_CHECKOUT" -ne 1 ]; then
+  if [ -n "${TRAJECTDB_STUDIO_SHARE_DIR:-}" ]; then
+    STUDIO_SHARE_DIR="$TRAJECTDB_STUDIO_SHARE_DIR"
+  elif [ -n "${HOME:-}" ]; then
+    STUDIO_SHARE_DIR="$HOME/.local/share/trajectdb-studio"
+  else
+    echo "ERROR: HOME is not set; set TRAJECTDB_STUDIO_SHARE_DIR explicitly when using --with-studio." >&2
     exit 1
   fi
-  case "$LATEST_URL" in
-    "${LATEST_PREFIX}"*)
-      VERSION="${LATEST_URL#"$LATEST_PREFIX"}"
-      ;;
-    *)
-      echo "ERROR: Unexpected redirect URL '${LATEST_URL}' while resolving latest release tag (expected prefix '${LATEST_PREFIX}'). Set TRAJECTDB_VERSION=vX.Y.Z explicitly." >&2
+fi
+
+BUILD_LOCAL=0
+if [ "${TRAJECTDB_BUILD_LOCAL:-0}" = "1" ]; then
+  BUILD_LOCAL=1
+fi
+
+NEED_RELEASE_ASSETS=1
+if [ "$BUILD_LOCAL" -eq 1 ] && { [ "$WITH_STUDIO" -ne 1 ] || [ "$STUDIO_FROM_CHECKOUT" -eq 1 ]; }; then
+  NEED_RELEASE_ASSETS=0
+fi
+
+if [ "$NEED_RELEASE_ASSETS" -eq 1 ]; then
+  if [ "$VERSION" = "latest" ]; then
+    LATEST_ENDPOINT="https://github.com/${REPO}/releases/latest"
+    LATEST_PREFIX="https://github.com/${REPO}/releases/tag/"
+    if ! LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$LATEST_ENDPOINT")"; then
+      echo "ERROR: Failed to resolve latest release tag from ${LATEST_ENDPOINT}. Set TRAJECTDB_VERSION=vX.Y.Z explicitly." >&2
+      exit 1
+    fi
+    case "$LATEST_URL" in
+      "${LATEST_PREFIX}"*)
+        VERSION="${LATEST_URL#"$LATEST_PREFIX"}"
+        ;;
+      *)
+        echo "ERROR: Unexpected redirect URL '${LATEST_URL}' while resolving latest release tag (expected prefix '${LATEST_PREFIX}'). Set TRAJECTDB_VERSION=vX.Y.Z explicitly." >&2
+        exit 1
+        ;;
+    esac
+    if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ] || [ "$VERSION" = "releases" ]; then
+      echo "ERROR: Could not resolve latest release tag for ${REPO} (got '${VERSION}'). Set TRAJECTDB_VERSION=vX.Y.Z explicitly." >&2
+      exit 1
+    fi
+  fi
+
+  case "$VERSION" in
+    ""|*[!A-Za-z0-9._+-]*)
+      echo "ERROR: Invalid TRAJECTDB_VERSION tag: '${VERSION}'" >&2
       exit 1
       ;;
   esac
-  if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ] || [ "$VERSION" = "releases" ]; then
-    echo "ERROR: Could not resolve latest release tag for ${REPO} (got '${VERSION}'). Set TRAJECTDB_VERSION=vX.Y.Z explicitly." >&2
-    exit 1
-  fi
 fi
-
-case "$VERSION" in
-  ""|*[!A-Za-z0-9._+-]*)
-    echo "ERROR: Invalid TRAJECTDB_VERSION tag: '${VERSION}'" >&2
-    exit 1
-    ;;
-esac
-
-OS="$(uname -s)"
-ARCH="$(uname -m)"
-
-case "${OS}-${ARCH}" in
-  Linux-x86_64)                PLATFORM="linux-amd64" ;;
-  Linux-aarch64|Linux-arm64)   PLATFORM="linux-arm64" ;;
-  Darwin-arm64)                PLATFORM="darwin-arm64" ;;
-  *)
-    echo "Prebuilt binaries support linux-amd64, linux-arm64, and darwin-arm64 (got ${OS}-${ARCH})." >&2
-    echo "Build locally with: cargo build --locked --release" >&2
-    exit 1
-    ;;
-esac
-
-mkdir -p "$INSTALL_DIR"
 
 BASE_URL="${TRAJECTDB_DOWNLOAD_BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
 STUDIO_RAW_BASE="${TRAJECTDB_STUDIO_RAW_URL:-https://raw.githubusercontent.com/${REPO}/${VERSION}/studio}"
-STUDIO_SHARE_DIR="${TRAJECTDB_STUDIO_SHARE_DIR:-$HOME/.local/share/trajectdb-studio}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
-
-# From a checkout (./studio/install.sh present), --with-studio copies Studio from that checkout.
-# Otherwise Studio is downloaded from the release tag and checked against SHA256SUMS.txt
-# before anything is installed.
-STUDIO_FROM_CHECKOUT=0
-if [ "$WITH_STUDIO" -eq 1 ] && [ -f "./studio/install.sh" ]; then
-  STUDIO_FROM_CHECKOUT=1
-fi
 STUDIO_STAGE_DIR="${TMP_DIR}/studio-stage"
 
 verify_sha256_entry() {
@@ -133,7 +180,7 @@ install_studio_if_requested() {
   fi
   echo "==> Installing standalone TrajectDB Studio (${VERSION})..."
   if [ "$STUDIO_FROM_CHECKOUT" -eq 1 ]; then
-    TRAJECTDB_STUDIO_BIN_DIR="$INSTALL_DIR" TRAJECTDB_VERSION="$VERSION" bash ./studio/install.sh
+    TRAJECTDB_STUDIO_BIN_DIR="$INSTALL_DIR" TRAJECTDB_VERSION="$VERSION" bash "${SCRIPT_CHECKOUT_ROOT}/studio/install.sh"
   else
     mkdir -p "$STUDIO_SHARE_DIR" "$INSTALL_DIR"
     install -m 0755 "${STUDIO_STAGE_DIR}/server.py" "${STUDIO_SHARE_DIR}/server.py"
@@ -146,16 +193,49 @@ EOF
   fi
 }
 
-# Local source build when requested
-if [ -f "./Cargo.toml" ] && grep -q 'name = "trajectdb"' ./Cargo.toml && [ "${TRAJECTDB_BUILD_LOCAL:-0}" = "1" ]; then
+# Local source build when requested (handled before the prebuilt platform check so Intel macOS
+# and other non-prebuilt hosts can build from source).
+if [ "$BUILD_LOCAL" -eq 1 ]; then
+  LOCAL_CHECKOUT_ROOT=""
+  if [ -f "./Cargo.toml" ] && grep -q 'name = "trajectdb"' ./Cargo.toml; then
+    LOCAL_CHECKOUT_ROOT="$(pwd -P)"
+  elif [ -n "$SCRIPT_CHECKOUT_ROOT" ]; then
+    LOCAL_CHECKOUT_ROOT="$SCRIPT_CHECKOUT_ROOT"
+  fi
+  if [ -z "$LOCAL_CHECKOUT_ROOT" ]; then
+    echo "ERROR: TRAJECTDB_BUILD_LOCAL=1 requires a TrajectDB source checkout (Cargo.toml with name = \"trajectdb\" not found)." >&2
+    exit 1
+  fi
+  mkdir -p "$INSTALL_DIR"
   stage_studio_if_requested
   echo "==> Building TrajectDB from local source (--locked --release)..."
-  cargo build --locked --release --bin trajectdb
-  install -m 0755 ./target/release/trajectdb "$INSTALL_DIR/trajectdb"
-  echo "==> Installed $INSTALL_DIR/trajectdb ($("$INSTALL_DIR/trajectdb" --version))"
+  (cd "$LOCAL_CHECKOUT_ROOT" && cargo build --locked --release --bin trajectdb)
+  _built_bin="${CARGO_TARGET_DIR:-${LOCAL_CHECKOUT_ROOT}/target}/release/trajectdb"
+  if ! _built_ver="$("$_built_bin" --version 2>&1)"; then
+    echo "ERROR: Built binary ${_built_bin} failed --version check: ${_built_ver}" >&2
+    exit 1
+  fi
+  install -m 0755 "$_built_bin" "$INSTALL_DIR/trajectdb"
+  echo "==> Installed $INSTALL_DIR/trajectdb (${_built_ver})"
   install_studio_if_requested
   exit 0
 fi
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+
+case "${OS}-${ARCH}" in
+  Linux-x86_64)                PLATFORM="linux-amd64" ;;
+  Linux-aarch64|Linux-arm64)   PLATFORM="linux-arm64" ;;
+  Darwin-arm64)                PLATFORM="darwin-arm64" ;;
+  *)
+    echo "Prebuilt binaries support linux-amd64, linux-arm64, and darwin-arm64 (got ${OS}-${ARCH})." >&2
+    echo "Build locally with: cargo build --locked --release" >&2
+    exit 1
+    ;;
+esac
+
+mkdir -p "$INSTALL_DIR"
 
 ARCHIVE="trajectdb-${VERSION}-${PLATFORM}.tar.gz"
 
@@ -181,6 +261,16 @@ fi
 stage_studio_if_requested
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
+if [ ! -f "${TMP_DIR}/trajectdb" ]; then
+  echo "ERROR: Archive ${ARCHIVE} did not contain trajectdb; nothing was installed." >&2
+  exit 1
+fi
+chmod 0755 "${TMP_DIR}/trajectdb"
+if ! _extracted_ver="$("${TMP_DIR}/trajectdb" --version 2>&1)"; then
+  echo "ERROR: Downloaded trajectdb binary failed to execute (--version): ${_extracted_ver}" >&2
+  echo "Linux prebuilt binaries link glibc dynamically (no musl build; older glibc versions may fail to load). Build from source instead: cargo build --locked --release --bin trajectdb" >&2
+  exit 1
+fi
 install -m 0755 "${TMP_DIR}/trajectdb" "${INSTALL_DIR}/trajectdb"
 install_studio_if_requested
 

@@ -1,9 +1,5 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — ATQL(Agent Trajectory Query Language) 기반 단일 바이너리 Rust 데이터베이스" width="100%" />
-
-<br/>
-
 [English](../README.md) · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md) · **한국어** · [Español](./README.es.md) · [Français](./README.fr.md) · [Deutsch](./README.de.md) · [Português](./README.pt-BR.md) · [हिन्दी](./README.hi.md)
 
 <br/>
@@ -110,10 +106,6 @@ AI 애플리케이션과 에이전트 플랫폼은 보통 여섯 개의 개별 �
 
 TrajectDB는 이러한 워크로드를 S3, GCS 또는 MinIO 위에서 동작하는 단 하나의 Rust 바이너리와 ATQL 뒤로 통합합니다 — 동시에 네이티브 `pg-mirror` 논리적 복제(logical replication)를 통해 PostgreSQL을 OLTP 단일 진실 공급원(source of truth)으로 그대로 유지합니다.
 
-<div align="center">
-<img src="../docs/assets/why-trajectdb-architecture.png" alt="여섯 개의 개별 시스템과 단일 TrajectDB 바이너리 비교" width="100%" />
-</div>
-
 | 기능 영역 | 단일 바이너리에 포함된 구성 |
 | :--- | :--- |
 | **ATQL 및 AI 트래젝토리** | 네이티브 `TRAJECTORY` 패턴 매칭, `SHOW TREE`/`SHOW TIMELINE`/`REPLAY`, Merkle-DAG 접두사 중복 제거(`ANALYZE CACHE`), CoW 브랜치, 멀티모달 비디오/오디오/LiDAR, `DLPack` / `TDBDL1` RLVR 피더. |
@@ -181,10 +173,6 @@ trajectdb verify-backup --backup "$work/backup"
 
 <a id="benchmarks"></a>
 ## 벤치마크
-
-<div align="center">
-<img src="../docs/assets/benchmark-comparison.png" alt="스토리지 사용량, 지연 시간, 클라우드 비용 전반의 TrajectDB 벤치마크 비교" width="100%" />
-</div>
 
 ### 단일 노드 ARM64 스위트 요약 (`c4a-standard-16`, `query_cache = OFF`)
 

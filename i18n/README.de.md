@@ -1,9 +1,5 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — Single-Binary-Datenbank in Rust, angetrieben von ATQL (Agent Trajectory Query Language)" width="100%" />
-
-<br/>
-
 [English](../README.md) · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md) · [한국어](./README.ko.md) · [Español](./README.es.md) · [Français](./README.fr.md) · **Deutsch** · [Português](./README.pt-BR.md) · [हिन्दी](./README.hi.md)
 
 <br/>
@@ -110,10 +106,6 @@ KI-Anwendungen und Agenten-Plattformen verbinden typischerweise sechs separate S
 
 TrajectDB vereint diese Workloads hinter ATQL in einer einzigen Rust-Binärdatei auf S3, GCS oder MinIO — während PostgreSQL über native logische Replikation (`pg-mirror`) Ihre OLTP-Single-Source-of-Truth bleibt.
 
-<div align="center">
-<img src="../docs/assets/why-trajectdb-architecture.png" alt="Sechs separate Systeme vs. eine einzige TrajectDB-Binärdatei" width="100%" />
-</div>
-
 | Funktion | In einer einzigen Binärdatei enthalten |
 | :--- | :--- |
 | **ATQL & KI-Trajektorien** | Natives `TRAJECTORY`-Pattern-Matching, `SHOW TREE`/`SHOW TIMELINE`/`REPLAY`, Merkle-DAG-Präfix-Deduplizierung (`ANALYZE CACHE`), CoW-Branches, multimodale Daten (Video/Audio/LiDAR) und `DLPack`- / `TDBDL1`-RLVR-Feeder. |
@@ -181,10 +173,6 @@ trajectdb verify-backup --backup "$work/backup"
 
 <a id="benchmarks"></a>
 ## Benchmarks
-
-<div align="center">
-<img src="../docs/assets/benchmark-comparison.png" alt="TrajectDB-Benchmark-Vergleich über Speicherbedarf, Latenz und Cloud-Kosten" width="100%" />
-</div>
 
 ### Single-Node-ARM64-Suite im Überblick (`c4a-standard-16`, `query_cache = OFF`)
 

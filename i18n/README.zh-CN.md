@@ -1,9 +1,5 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — 由 ATQL（Agent 轨迹查询语言）驱动的单二进制 Rust 数据库" width="100%" />
-
-<br/>
-
 [English](../README.md) · **简体中文** · [日本語](./README.ja.md) · [한국어](./README.ko.md) · [Español](./README.es.md) · [Français](./README.fr.md) · [Deutsch](./README.de.md) · [Português](./README.pt-BR.md) · [हिन्दी](./README.hi.md)
 
 <br/>
@@ -110,10 +106,6 @@ TRAJECTDB_URL=http://127.0.0.1:4318 ./studio/install.sh --launch
 
 TrajectDB 通过 ATQL 将上述负载统一收敛进单个 Rust 二进制中，直接运行在 S3、GCS 或 MinIO 之上；同时借助原生 `pg-mirror` 逻辑复制继续以 PostgreSQL 作为您的 OLTP 单一事实来源。
 
-<div align="center">
-<img src="../docs/assets/why-trajectdb-architecture.png" alt="六套独立系统对比单个 TrajectDB 二进制" width="100%" />
-</div>
-
 | 能力模块 | 单二进制开箱即得 |
 | :--- | :--- |
 | **ATQL 与 AI 轨迹** | 原生 `TRAJECTORY` 模式匹配、`SHOW TREE`/`SHOW TIMELINE`/`REPLAY`、Merkle-DAG 前缀去重（`ANALYZE CACHE`）、写时复制（CoW）分支、视频/音频/LiDAR 多模态数据，以及 `DLPack` / `TDBDL1` RLVR 训练数据加载器。 |
@@ -181,10 +173,6 @@ trajectdb verify-backup --backup "$work/backup"
 
 <a id="benchmarks"></a>
 ## 性能基准
-
-<div align="center">
-<img src="../docs/assets/benchmark-comparison.png" alt="TrajectDB 在存储占用、查询延迟与云成本维度的基准测试对比" width="100%" />
-</div>
 
 ### 单节点 ARM64 基准套件汇总（`c4a-standard-16`，`query_cache = OFF`）
 
