@@ -1979,9 +1979,14 @@ struct ViewMutableState {
     refuse_lost_fill_rows: bool,
     /// Highest bucket start (`bucket_start_ns`) of a lost fill row that passed `WHERE` and gave a
     /// non-retractable metric a value (and, while `fill_misses_spans` is set, of a live retraction
-    /// of a non-retractable metric). Never persisted; evaluated against `retained_from_bucket_ns`
-    /// and cleared in `finish_backfill`, and retained across `finish_backfill_needing_rebuild`.
+    /// of a non-retractable metric). Never persisted; evaluated against the final retained buckets
+    /// and cleared in `finish_backfill`, and retained across `finish_backfill_needing_rebuild` and
+    /// `fail_rebuild`.
     max_lost_fill_bucket_ns: Option<u64>,
+    /// Set when a new `(time_bucket, group_key)` older than all currently kept buckets is dropped
+    /// without calling oldest-bucket eviction. Never persisted; evaluated with
+    /// `retained_from_bucket_ns` and cleared in `finish_backfill`.
+    dropped_old_bucket: bool,
 }
 
 impl ViewMutableState {
@@ -2333,7 +2338,7 @@ impl CompiledRollupView {
     /// If a stored live fill row loses to the view's record, passes `WHERE`, and gives a
     /// non-retractable metric a value (or depended on a missing attribute blob without another
     /// `WHERE` filter rejecting the row), raise `max_lost_fill_bucket_ns` to its bucket start so
-    /// `finish_backfill` can decide against the final `retained_from_bucket_ns`.
+    /// `finish_backfill` can decide against the final retained buckets.
     fn note_lost_fill_row_locked(
         &self,
         st: &mut ViewMutableState,
@@ -2762,6 +2767,7 @@ impl CompiledRollupView {
                     st.clear_evicted_seen_payloads(rf);
                 }
                 // Late key older than all retained buckets -> drop without overflow drop.
+                st.dropped_old_bucket = true;
                 keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
                 return;
             }
@@ -3951,13 +3957,17 @@ impl IncrementalRollupEngine {
                 .state
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let trimmed = st.dropped_old_bucket || st.retained_from_bucket_ns.is_some();
             if let Some(max_bucket_ns) = st.max_lost_fill_bucket_ns.take()
-                && st
-                    .retained_from_bucket_ns
-                    .is_none_or(|rf| max_bucket_ns >= rf)
+                && (!trimmed
+                    || st
+                        .buckets
+                        .first_key_value()
+                        .is_none_or(|(&oldest_bucket_ns, _)| max_bucket_ns >= oldest_bucket_ns))
             {
                 st.stale_non_retractable = true;
             }
+            st.dropped_old_bucket = false;
             st.backfilling = false;
             st.needs_rebuild = false;
             st.fill_durable = false;
@@ -4091,9 +4101,6 @@ impl IncrementalRollupEngine {
             st.needs_rebuild = true;
             st.fill_durable = false;
             st.refuse_lost_fill_rows = false;
-            if !st.fill_misses_spans {
-                st.max_lost_fill_bucket_ns = None;
-            }
         }
         if let Ok(mut marks) = self.rebuild_marks.lock() {
             marks.insert(key);
@@ -7700,6 +7707,210 @@ mod record_store_tests {
                 .query_rollup("v_hidden_prefetch", "", None, &[])
                 .expect_err("second hidden lost row in retained bucket 4 must refuse");
             assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        }
+
+        // Case 6: after evicting bucket 1 while holding buckets 4 and 5, retained_from_bucket_ns
+        // is bucket 2 while the oldest kept bucket is bucket 4. A lost fill row in bucket 3
+        // (strictly between retained_from_bucket_ns and the oldest kept bucket) must NOT mark
+        // stale_non_retractable.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_between_rf_and_oldest"))
+                .unwrap();
+            feed(&eng, &[span(S, 3, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(S, 3, "m1", 20.0, 1, false),
+                    span(1, 1, "m1", 4.0, 1, false),
+                    span(4, 4, "m1", 6.0, 1, false),
+                    span(5, 5, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(BASE_NS + 2 * SEC));
+                assert_eq!(
+                    st.buckets.first_key_value().map(|(&b, _)| b),
+                    Some(BASE_NS + 4 * SEC)
+                );
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 3 * SEC));
+            }
+            eng.finish_backfill(&fill).unwrap();
+            assert!(!fill.view.state.read().unwrap().stale_non_retractable);
+            assert!(
+                eng.query_rollup("v_between_rf_and_oldest", "", None, &[])
+                    .is_ok(),
+                "lost fill row strictly between retained_from_bucket_ns and oldest kept bucket must answer"
+            );
+        }
+
+        // Case 7: with the same evicted window (retained_from_bucket_ns = 2, oldest kept = 4), a
+        // lost fill row in bucket 4 (equal to the oldest kept bucket) MUST mark
+        // stale_non_retractable.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_at_oldest_kept"))
+                .unwrap();
+            feed(&eng, &[span(S, 4, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(S, 4, "m1", 20.0, 1, false),
+                    span(1, 1, "m1", 4.0, 1, false),
+                    span(4, 4, "m1", 6.0, 1, false),
+                    span(5, 5, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(BASE_NS + 2 * SEC));
+                assert_eq!(
+                    st.buckets.first_key_value().map(|(&b, _)| b),
+                    Some(BASE_NS + 4 * SEC)
+                );
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 4 * SEC));
+            }
+            eng.finish_backfill(&fill).unwrap();
+            assert!(fill.view.state.read().unwrap().stale_non_retractable);
+            let err = eng
+                .query_rollup("v_at_oldest_kept", "", None, &[])
+                .expect_err("lost fill row equal to oldest kept bucket must refuse");
+            assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        }
+
+        // Case 8: buckets 3 and 4 fill the view first, then older bucket 2 is dropped without
+        // calling eviction (sets dropped_old_bucket while retained_from_bucket_ns remains None),
+        // and S in bucket 1 loses -> finish_backfill does not mark and clears dropped_old_bucket.
+        // Without any dropped older bucket or eviction (only buckets 3 and 4 kept), trimmed is
+        // false and finish_backfill marks stale_non_retractable.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_dropped_old_bucket"))
+                .unwrap();
+            feed(&eng, &[span(S, 1, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(S, 1, "m1", 20.0, 1, false),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.dropped_old_bucket);
+                assert!(st.retained_from_bucket_ns.is_none());
+                assert_eq!(
+                    st.buckets.first_key_value().map(|(&b, _)| b),
+                    Some(BASE_NS + 3 * SEC)
+                );
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+            }
+            eng.finish_backfill(&fill).unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(!st.stale_non_retractable);
+                assert!(!st.dropped_old_bucket);
+                assert!(st.max_lost_fill_bucket_ns.is_none());
+            }
+            assert!(
+                eng.query_rollup("v_dropped_old_bucket", "", None, &[])
+                    .is_ok(),
+                "lost fill row below oldest kept bucket after dropped_old_bucket must answer"
+            );
+
+            // Companion untrimmed check: S was the only older span, so neither dropped_old_bucket
+            // nor retained_from_bucket_ns was set -> finish_backfill marks stale.
+            let fill_untrimmed = eng
+                .begin_backfill(max_evict_def("v_untrimmed_one_over"))
+                .unwrap();
+            feed(&eng, &[span(S, 1, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill_untrimmed,
+                &[
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                    span(S, 1, "m1", 20.0, 1, false),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill_untrimmed.view.state.read().unwrap();
+                assert!(!st.dropped_old_bucket);
+                assert!(st.retained_from_bucket_ns.is_none());
+            }
+            eng.finish_backfill(&fill_untrimmed).unwrap();
+            assert!(fill_untrimmed.view.state.read().unwrap().stale_non_retractable);
+            let err = eng
+                .query_rollup("v_untrimmed_one_over", "", None, &[])
+                .expect_err("untrimmed view with lost fill row must refuse");
+            assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        }
+
+        // Case 9: fail_rebuild after a normal fill failure (fill_misses_spans == false) preserves
+        // max_lost_fill_bucket_ns and dropped_old_bucket, and finish_backfill_needing_rebuild also
+        // preserves dropped_old_bucket.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_fail_normal_keep"))
+                .unwrap();
+            feed(&eng, &[span(S, 1, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(S, 1, "m1", 20.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.fail_rebuild(&fill);
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(!st.fill_misses_spans);
+                assert!(!st.backfilling);
+                assert!(st.needs_rebuild);
+                assert!(!st.refuse_lost_fill_rows);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+                assert!(st.dropped_old_bucket);
+            }
+
+            let fill_cold = eng
+                .begin_backfill(max_evict_def("v_need_reb_keep_dropped"))
+                .unwrap();
+            eng.mark_fill_needing_rebuild(&fill_cold).unwrap();
+            feed(&eng, &[span(S, 1, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill_cold,
+                &[
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(S, 1, "m1", 20.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill_needing_rebuild(&fill_cold).unwrap();
+            {
+                let st = fill_cold.view.state.read().unwrap();
+                assert!(!st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+                assert!(st.dropped_old_bucket);
+            }
         }
     }
 

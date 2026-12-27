@@ -37510,8 +37510,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn replicated_rollup_max_groups_evicted_lost_fill_row_matches_across_replicas() -> Result<()> {
+    fn run_replicated_rollup_max_groups_lost_fill_row_test(
+        reverse_file_order: bool,
+    ) -> Result<()> {
         const MINUTE_NS: u64 = 60 * 1_000_000_000;
         let span_in_minute = |idx: u64, minute: u64, ver: i64, cost: f64, deleted: bool| -> Span {
             let mut sp = make_rollup_fill_test_span(idx, ver, cost, deleted);
@@ -37520,6 +37521,7 @@ mod tests {
             sp
         };
 
+        let order_label = if reverse_file_order { "rev" } else { "fwd" };
         for (level, live_update) in [
             (crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL, false),
             (crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL, true),
@@ -37527,34 +37529,50 @@ mod tests {
             (2u32, true),
         ] {
             let dir = temp_dir(&format!(
-                "rollup_max_groups_evict_l{level}_live_{live_update}"
+                "rollup_max_groups_{order_label}_l{level}_live_{live_update}"
             ));
             let (db_a, group_a) = open_rollup_fill_replica(&dir.join("a"), level)?;
             let (db_b, group_b) = open_rollup_fill_replica(&dir.join("b"), level)?;
 
-            // Span S in minute 1 (flushed first so fill scans it before later buckets evict it).
-            let s_v1 = span_in_minute(99, 0, 1, 20.0, false);
+            // Forward order: file 1 holds S (minute 1), file 2 holds minutes 2, 3, and 4 so
+            // MAX_GROUPS 2 evicts minutes 1 and 2 during the fill.
+            // Reverse order: file 1 holds minutes 3 and 4, file 2 holds minute 2 and S (minute 1)
+            // so MAX_GROUPS 2 drops older buckets without evicting when filling after a delete.
+            let (file1, file2): (Vec<Span>, Vec<Span>) = if reverse_file_order {
+                (
+                    vec![
+                        span_in_minute(3, 2, 1, 6.0, false),
+                        span_in_minute(4, 3, 1, 7.0, false),
+                    ],
+                    vec![
+                        span_in_minute(2, 1, 1, 5.0, false),
+                        span_in_minute(99, 0, 1, 20.0, false),
+                    ],
+                )
+            } else {
+                (
+                    vec![span_in_minute(99, 0, 1, 20.0, false)],
+                    vec![
+                        span_in_minute(2, 1, 1, 5.0, false),
+                        span_in_minute(3, 2, 1, 6.0, false),
+                        span_in_minute(4, 3, 1, 7.0, false),
+                    ],
+                )
+            };
             let e1 = RaftLogEntry {
                 index: 11,
                 term: 1,
-                command: MultiRaftCmd::from_spans(1, &[s_v1]).to_log_bytes(level),
+                command: MultiRaftCmd::from_spans(1, &file1).to_log_bytes(level),
             };
             assert!(group_a.apply_single_entry(&e1, true)?.apply_error.is_none());
             assert!(group_b.apply_single_entry(&e1, false)?.apply_error.is_none());
             db_a.flush()?;
             db_b.flush()?;
 
-            // Other spans in minutes 2, 3, and 4 so MAX_GROUPS 2 evicts minutes 1 and 2 on both
-            // replicas regardless of whether S is skipped during the fill.
-            let others = [
-                span_in_minute(2, 1, 1, 5.0, false),
-                span_in_minute(3, 2, 1, 6.0, false),
-                span_in_minute(4, 3, 1, 7.0, false),
-            ];
             let e2 = RaftLogEntry {
                 index: 12,
                 term: 1,
-                command: MultiRaftCmd::from_spans(1, &others).to_log_bytes(level),
+                command: MultiRaftCmd::from_spans(1, &file2).to_log_bytes(level),
             };
             assert!(group_a.apply_single_entry(&e2, true)?.apply_error.is_none());
             assert!(group_b.apply_single_entry(&e2, false)?.apply_error.is_none());
@@ -37597,20 +37615,28 @@ mod tests {
             resume.send(()).unwrap();
             db_b.wait_for_pending_rollup_backfills();
 
+            if reverse_file_order && !live_update {
+                assert_eq!(
+                    db_b.rollup_engine().retained_from_bucket_ns("r_max", "")?,
+                    None,
+                    "order={order_label} level={level}: reverse-order fill drops older buckets without calling eviction"
+                );
+            }
+
             let qa = db_a.query("SELECT * FROM rollup('r_max')")?;
             let qb = db_b.query("SELECT * FROM rollup('r_max')")?;
             assert_eq!(
                 qa.columns, qb.columns,
-                "level={level} live_update={live_update}: columns must match"
+                "order={order_label} level={level} live_update={live_update}: columns must match"
             );
             assert_eq!(
                 qa.rows, qb.rows,
-                "level={level} live_update={live_update}: both replicas must answer identically"
+                "order={order_label} level={level} live_update={live_update}: both replicas must answer identically"
             );
             assert_eq!(
                 qa.rows.len(),
                 2,
-                "level={level} live_update={live_update}: expected 2 retained buckets"
+                "order={order_label} level={level} live_update={live_update}: expected 2 retained buckets"
             );
             let max_col = qa
                 .columns
@@ -37621,7 +37647,7 @@ mod tests {
             assert_eq!(
                 vals,
                 vec![Some(6.0), Some(7.0)],
-                "level={level} live_update={live_update}: retained buckets must be minutes 3 and 4"
+                "order={order_label} level={level} live_update={live_update}: retained buckets must be minutes 3 and 4"
             );
 
             drop(group_a);
@@ -37631,6 +37657,18 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
         }
         Ok(())
+    }
+
+    #[test]
+    fn replicated_rollup_max_groups_evicted_lost_fill_row_matches_across_replicas() -> Result<()> {
+        run_replicated_rollup_max_groups_lost_fill_row_test(false)
+    }
+
+    #[test]
+    fn replicated_rollup_max_groups_reverse_order_lost_fill_row_matches_across_replicas()
+        -> Result<()>
+    {
+        run_replicated_rollup_max_groups_lost_fill_row_test(true)
     }
 
     #[test]
