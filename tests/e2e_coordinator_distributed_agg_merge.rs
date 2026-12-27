@@ -2953,6 +2953,7 @@ fn spawn_describe_status_proxy(
                         200 => "OK",
                         400 => "Bad Request",
                         403 => "Forbidden",
+                        404 => "Not Found",
                         503 => "Service Unavailable",
                         _ => "Error",
                     };
@@ -3101,6 +3102,38 @@ fn coordinator_datetime_and_date_having_and_computed_columns_match_single_node()
         (
             "having_coalesce_max_ts_gt_t",
             format!("SELECT k FROM ev GROUP BY k HAVING coalesce(max(ts), min(ts)) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "having_coalesce_max_ts_zero_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING coalesce(max(ts), 0) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "having_coalesce_max_ts_neg_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING coalesce(max(ts), -1) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "having_ifnull_max_ts_zero_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING ifNull(max(ts), 0) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "having_case_else_zero_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING CASE WHEN count(*) > 0 THEN max(ts) ELSE 0 END > {t} ORDER BY k"),
             vec![
                 vec![JsonValue::String("a".into())],
                 vec![JsonValue::String("c".into())],
@@ -3267,11 +3300,25 @@ fn coordinator_datetime_and_date_having_and_computed_columns_match_single_node()
         "max(ts) > T must rise by exactly one more scatter query than count(*) > 1 (delta_time={delta_time}, delta_count={delta_count})"
     );
 
-    // 7. DESCRIBE error handling: 400 / 403 / empty fall back to baseline comparison; 503 propagates.
+    // 7. DESCRIBE error handling: 400 / 403 / 404 / empty fall back to baseline comparison;
+    //    503 propagates for temporal comparisons while non-temporal sumIf continues with HTTP 200.
+    let sum_ddl = "CREATE TABLE ev_sum (k String, n Int64) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, sum_ddl);
+    run_sql_ok(&single, sum_ddl);
+    for (shard_addr, ins) in [
+        (&a0, "INSERT INTO ev_sum VALUES ('x', 10)"),
+        (&a1, "INSERT INTO ev_sum VALUES ('x', 20)"),
+        (&a2, "INSERT INTO ev_sum VALUES ('y', 5)"),
+    ] {
+        run_sql_ok(shard_addr, ins);
+        run_sql_ok(&single, ins);
+    }
+
     let q_gt_t = format!("SELECT k FROM ev GROUP BY k HAVING max(ts) > {t} ORDER BY k");
     for (status, body, expect_status) in [
         (400u16, r#"{"error":"describe bad request"}"#, 200u16),
         (403u16, r#"{"error":"describe forbidden"}"#, 200u16),
+        (404u16, r#"{"error":"describe not found"}"#, 200u16),
         (200u16, r#"{"columns":["name","type"],"rows":[]}"#, 200u16),
         (503u16, r#"{"error":"describe unavailable"}"#, 503u16),
     ] {
@@ -3289,9 +3336,93 @@ fn coordinator_datetime_and_date_having_and_computed_columns_match_single_node()
             st, expect_status,
             "DESCRIBE status {status} should yield HTTP {expect_status}, got {st}: {resp}"
         );
+        if status == 503 {
+            let sum_if_sql = "SELECT sumIf(n, k = 'x') AS total FROM ev_sum";
+            let (st_sum, resp_sum) = run_sql_status(&pcoord, sum_if_sql);
+            assert_eq!(
+                st_sum, 200,
+                "sumIf without temporal comparison must return 200 on 503 DESCRIBE, got {st_sum}: {resp_sum}"
+            );
+            assert_eq!(
+                extract_rows(&trajectdb::codec::json::parse(&resp_sum).unwrap(), sum_if_sql),
+                vec![vec![JsonValue::Int(30)]],
+                "sumIf under 503 DESCRIBE must return merged sum"
+            );
+            let sum_if_grp_sql = "SELECT k, sumIf(n, k = 'x') AS total FROM ev_sum GROUP BY k ORDER BY k";
+            let (st_grp, resp_grp) = run_sql_status(&pcoord, sum_if_grp_sql);
+            assert_eq!(
+                st_grp, 200,
+                "grouped sumIf without temporal comparison must return 200 on 503 DESCRIBE, got {st_grp}: {resp_grp}"
+            );
+        }
         for s in stops {
             s.store(true, Ordering::Relaxed);
         }
+    }
+
+    // 8. Rollup views are not custom tables: HAVING on time_bucket_ns and filtered SUM over
+    //    `rollup('v')` return HTTP 200 and match single-server rows across multiple shards.
+    let create_rollup_body =
+        r#"{"name":"v","bucket_secs":60,"group_by":["model"],"metrics":["COUNT"]}"#;
+    for target in [&coord, &single] {
+        let (st_cr, body_cr) =
+            http_request(target, "POST", "/api/v1/streaming/rollups", create_rollup_body);
+        assert!(
+            st_cr == 200 || st_cr == 201,
+            "create streaming rollup 'v' on {target} failed ({st_cr}): {body_cr}"
+        );
+    }
+    let new_ts_ns: u64 = 1_798_156_800_000_000_000 + 1_000_000_000; // 2026-12-25 00:00:01Z
+    let old_ts_ns: u64 = 1_798_156_740_000_000_000 + 1_000_000_000; // 2026-12-24 23:59:01Z
+    let mut rollup_spans = Vec::new();
+    for i in 1..=24u64 {
+        let (model, ts_ns) = if i <= 12 { ("x", new_ts_ns) } else { ("y", old_ts_ns) };
+        rollup_spans.push(format!(
+            r#"{{"trace_id":"{:032x}","span_id":"{:016x}","name":"rv_{i}","model":"{model}","start_ns":{ts_ns},"end_ns":{}}}"#,
+            u128::from(i) * 0x9e37_79b9_7f4a_7c15_u128,
+            i,
+            ts_ns + 1_000
+        ));
+    }
+    let rollup_batch = format!("[{}]", rollup_spans.join(","));
+    for target in [&coord, &single] {
+        let (st_ing, body_ing) =
+            http_request(target, "POST", "/api/v1/spans/batch", &rollup_batch);
+        assert!(
+            (200..=299).contains(&st_ing),
+            "ingest rollup spans on {target} failed ({st_ing}): {body_ing}"
+        );
+    }
+    let populated_shards = [&a0, &a1, &a2]
+        .iter()
+        .filter(|sa| !extract_rows(&run_sql_ok(sa, "SELECT * FROM rollup('v')"), "rollup shard").is_empty())
+        .count();
+    assert!(
+        populated_shards >= 2,
+        "expected at least 2 shards with partial rollup('v') rows, got {populated_shards}"
+    );
+    for (label, sql, expected) in [
+        (
+            "rollup_having_time_bucket_ns",
+            "SELECT model, SUM(count) AS total FROM rollup('v') GROUP BY model HAVING max(time_bucket_ns) >= 1798156800000000000 ORDER BY model",
+            vec![vec![JsonValue::String("x".into()), JsonValue::Int(12)]],
+        ),
+        (
+            "rollup_sum_filter_grouped",
+            "SELECT model, SUM(count) FILTER (WHERE model = 'x') AS x_cnt FROM rollup('v') GROUP BY model ORDER BY model",
+            vec![
+                vec![JsonValue::String("x".into()), JsonValue::Int(12)],
+                vec![JsonValue::String("y".into()), JsonValue::Float(0.0)],
+            ],
+        ),
+        (
+            "rollup_sum_filter_total",
+            "SELECT SUM(count) FILTER (WHERE model = 'x') AS x_cnt FROM rollup('v')",
+            vec![vec![JsonValue::Int(12)]],
+        ),
+    ] {
+        let rows = assert_rows_parity(&coord, &single, sql, 1e-9, label);
+        assert_eq!(rows, expected, "unexpected rows for {label}: `{sql}`");
     }
 
     let _ = std::fs::remove_dir_all(&dir);
