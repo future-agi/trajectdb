@@ -1755,7 +1755,8 @@ fn e2e_apply_level_3_sum_avg_stored_bool_custom_tables() {
         wait_all_applied(&nodes, idx, Duration::from_secs(10));
 
         // Phase 1 (before flush of t/j/m-batch2):
-        //   v1.13.2 stores: t -> (NULL, NULL), j -> (2, NULL), m FINAL -> (2, NULL).
+        //   At level 1, v1.13.2 stores: t -> (NULL, NULL), j -> (2, NULL), m FINAL -> (2, NULL)
+        //   (at level 2, j and m FINAL store avg = 2/3).
         let idx = commit_sql(
             &nodes,
             "UPDATE ct_bool_out SET \
@@ -1767,7 +1768,8 @@ fn e2e_apply_level_3_sum_avg_stored_bool_custom_tables() {
         wait_all_applied(&nodes, idx, Duration::from_secs(10));
 
         // Phase 2 (after flush of t/j/m-batch2; `m` has 2 unmerged segments so `need_lww = true`):
-        //   v1.13.2 stores: t -> (NULL, NULL), j -> (NULL, NULL), m FINAL -> (2, NULL).
+        //   At level 1, v1.13.2 stores: t -> (NULL, NULL), j -> (NULL, NULL), m FINAL -> (2, NULL)
+        //   (at level 2, m FINAL stores avg = 2/3).
         for db in dbs.iter().flatten() {
             db.custom_tables()
                 .flush_all()
