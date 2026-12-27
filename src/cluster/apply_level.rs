@@ -717,11 +717,13 @@ pub const LEVEL_BOOL_IDENTITY_LITERAL_FOLD: u32 = 3;
 pub const LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG: u32 = 3;
 
 /// First level at which `SUM`, `SUMIF`, `AVG`, `AVGIF`, `AVG_DISTINCT`, and `AVG_DISTINCT_IF`
-/// over stored `Bool` values in `spans` count `true` as `1.0` and `false` as `0.0` across
-/// vectorized span scans, coordinator derived-table aggregates, and legacy fallback branches
-/// (matching whole-row evaluation). Below it (levels 1 and 2, including on scoped worker pool
-/// threads), Multi-Raft apply preserves the `v1.13.2` behaviour that skips stored booleans on
-/// those paths. Direct statements and standalone single-server migrations always use level 3.
+/// over stored `Bool` values count `true` as `1` (`1.0`) and `false` as `0` (`0.0`) across
+/// `spans` (vectorized scans, coordinator derived-table aggregates, and legacy fallback branches)
+/// and custom tables (columnar scans, unflushed memtable folds, promoted `JSON` sub-columns, and
+/// `FINAL` queries), matching whole-row evaluation. Below it (levels 1 and 2, including on scoped
+/// worker pool threads), Multi-Raft apply preserves the `v1.13.2` behaviour that skips stored
+/// booleans on those paths. Direct statements and standalone single-server migrations always use
+/// level 3.
 pub const LEVEL_SUM_AVG_STORED_BOOL: u32 = 3;
 
 /// First level at which Multi-Raft apply treats non-zero `UInt64` and wide-integer values as
@@ -2365,10 +2367,10 @@ pub fn apply_semantics_at_least_forwarded(level: u32) -> bool {
 }
 
 /// Returns `true` when `SUM`, `SUMIF`, `AVG`, `AVGIF`, `AVG_DISTINCT`, and `AVG_DISTINCT_IF` over
-/// stored `Bool` values count `true` as `1.0` and `false` as `0.0`: outside a Multi-Raft apply
-/// entry (including direct queries and
-/// standalone single-server migrations) and inside Multi-Raft entries at or above
-/// [`LEVEL_SUM_AVG_STORED_BOOL`], including on scoped worker pool threads.
+/// stored `Bool` values (in `spans`, custom tables, promoted `JSON` sub-columns, and `FINAL`
+/// queries) count `true` as `1` (`1.0`) and `false` as `0` (`0.0`): outside a Multi-Raft apply
+/// entry (including direct queries and standalone single-server migrations) and inside Multi-Raft
+/// entries at or above [`LEVEL_SUM_AVG_STORED_BOOL`], including on scoped worker pool threads.
 ///
 /// Read once on the calling thread and pass the resulting `bool` into inner loops and worker tasks.
 #[inline]
