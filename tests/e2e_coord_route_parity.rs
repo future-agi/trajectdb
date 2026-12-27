@@ -5616,11 +5616,7 @@ fn coordinator_startup_warns_on_scoped_api_keys() {
                     };
                     let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
                     let req = format!(
-                        "GET /ping HTTP/1.1
-Host: {addr}
-Connection: close
-
-"
+                        "GET /ping HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
                     );
                     if s.write_all(req.as_bytes()).is_err() {
                         return false;

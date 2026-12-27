@@ -332,7 +332,7 @@ pub fn coordinator_api_key_scope_warnings(policies: &[CoordinatorApiKeyPolicy]) 
     if !limited_roles.is_empty() {
         let roles = limited_roles.into_iter().collect::<Vec<_>>().join(", ");
         warnings.push(format!(
-            "Coordinator API key tenant scopes configured for role(s): {roles}.              Coordinator tenant scopes apply only to keyed span, OTLP, score, and annotation writes              (and explicit branch tenant fields on span/OTLP ingest); they are not enforced on SQL reads,              /api/v1/branches/* requests, /api/v1/edge/sync, forwarded SQL inserts, UPDATE, or DELETE.              Only row-level security policies on the shards isolate tenants: configure plain role:key entries              on every shard under the same role name (one role per tenant) and add a CREATE POLICY for each              table the role may read (or REVOKE access to unneeded tables).              A shard started without API keys treats every caller as an administrator."
+            "Coordinator API key tenant scopes configured for role(s): {roles}. Coordinator tenant scopes apply only to keyed span, OTLP, score, and annotation writes (and explicit branch tenant fields on span/OTLP ingest); they are not enforced on SQL reads, /api/v1/branches/* requests, /api/v1/edge/sync, forwarded SQL inserts, UPDATE, or DELETE. Only row-level security policies on the shards isolate tenants: configure plain role:key entries on every shard under the same role name (one role per tenant) and add a CREATE POLICY for each table the role may read (or REVOKE access to unneeded tables). A shard started without API keys treats every caller as an administrator."
         ));
     }
     if !limited_admin_roles.is_empty() {
@@ -341,7 +341,7 @@ pub fn coordinator_api_key_scope_warnings(policies: &[CoordinatorApiKeyPolicy]) 
             .collect::<Vec<_>>()
             .join(", ");
         warnings.push(format!(
-            "Coordinator API key tenant scopes configured for admin role(s): {roles}.              Tenant scopes have no effect on admin keys."
+            "Coordinator API key tenant scopes configured for admin role(s): {roles}. Tenant scopes have no effect on admin keys."
         ));
     }
     warnings
