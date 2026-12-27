@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import math
 import mmap
 import os
@@ -38,6 +39,8 @@ import urllib.parse
 import urllib.request
 import weakref
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+
+logger = logging.getLogger("trajectdb_dlpack")
 
 __all__ = [
     "DLPACK_MAJOR_VERSION",
@@ -2275,52 +2278,38 @@ def _index_tdbdl1_frames(data: Union[bytes, bytearray, memoryview]) -> List[Tupl
         mv.release()
 
 
-def _index_tdbdl1_file(path: str) -> List[Tuple[int, int]]:
-    """Scan a `TDBDL1` file by seeking over frame headers without loading payload bytes."""
+def _index_tdbdl1_file_obj(f: Any) -> List[Tuple[int, int]]:
+    """Scan an open `TDBDL1` file by seeking over frame headers without loading payload bytes."""
     offsets: List[Tuple[int, int]] = []
-    with open(path, "rb") as f:
-        f.seek(0, os.SEEK_END)
-        total = f.tell()
-        off = 0
-        while off < total:
-            if total - off < TDBDL1_HEADER_SIZE:
-                raise ValueError(f"truncated TDBDL1 header at offset {off}")
-            f.seek(off)
-            hdr = f.read(TDBDL1_HEADER_SIZE)
-            if len(hdr) < TDBDL1_HEADER_SIZE:
-                raise ValueError(f"truncated TDBDL1 header at offset {off}")
-            magic, _f, _e, _r, _w, _nt, _bs, payload_bytes, _crc, _cl, _r0, _r1 = (
-                _TDBDL1_HEADER_STRUCT.unpack_from(hdr, 0)
-            )
-            if magic != TDBDL1_MAGIC:
-                raise ValueError(f"corrupt TDBDL1 magic at offset {off}: {magic!r}")
-            if payload_bytes > MAX_TENSOR_BYTES:
-                raise ValueError(f"TDBDL1 payload_bytes {payload_bytes} exceeds 4 GiB cap")
-            frame_len = TDBDL1_HEADER_SIZE + int(payload_bytes)
-            if off + frame_len > total:
-                raise ValueError(f"truncated TDBDL1 frame at offset {off}")
-            offsets.append((off, frame_len))
-            off += frame_len
+    f.seek(0, os.SEEK_END)
+    total = f.tell()
+    off = 0
+    while off < total:
+        if total - off < TDBDL1_HEADER_SIZE:
+            raise ValueError(f"truncated TDBDL1 header at offset {off}")
+        f.seek(off)
+        hdr = f.read(TDBDL1_HEADER_SIZE)
+        if len(hdr) < TDBDL1_HEADER_SIZE:
+            raise ValueError(f"truncated TDBDL1 header at offset {off}")
+        magic, _f, _e, _r, _w, _nt, _bs, payload_bytes, _crc, _cl, _r0, _r1 = (
+            _TDBDL1_HEADER_STRUCT.unpack_from(hdr, 0)
+        )
+        if magic != TDBDL1_MAGIC:
+            raise ValueError(f"corrupt TDBDL1 magic at offset {off}: {magic!r}")
+        if payload_bytes > MAX_TENSOR_BYTES:
+            raise ValueError(f"TDBDL1 payload_bytes {payload_bytes} exceeds 4 GiB cap")
+        frame_len = TDBDL1_HEADER_SIZE + int(payload_bytes)
+        if off + frame_len > total:
+            raise ValueError(f"truncated TDBDL1 frame at offset {off}")
+        offsets.append((off, frame_len))
+        off += frame_len
     return offsets
 
 
-def _make_tdbdl_file_slice_reader(
-    path: str,
-    spans: List[Tuple[int, int]],
-    verify_crc: bool,
-    framework: Optional[str],
-) -> Callable[[], Iterator[Any]]:
-    def _read() -> Iterator[Any]:
-        with open(path, "rb") as f:
-            for off, flen in spans:
-                f.seek(off)
-                raw = f.read(flen)
-                if len(raw) != flen:
-                    raise ValueError(f"truncated TDBDL1 frame at offset {off} in {path}")
-                batch, _ = decode_dlpack_stream_frame(raw, verify_crc=verify_crc)
-                yield _convert_batch_framework(batch, framework)
-
-    return _read
+def _index_tdbdl1_file(path: str) -> List[Tuple[int, int]]:
+    """Scan a `TDBDL1` file by seeking over frame headers without loading payload bytes."""
+    with open(path, "rb") as f:
+        return _index_tdbdl1_file_obj(f)
 
 
 def _make_tdbdl_bytes_slice_reader(
@@ -2404,6 +2393,10 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
 
     Supports fault-tolerant `state_dict()` / `load_state_dict()` resumable checkpointing (with
     `TDBCUR01` cursor tokens) and live PER priority updates via `update_priorities(ids, priorities)`.
+
+    With ``ring_scope="global"`` or ``shard_by_rank=True``, ranks can end after different numbers
+    of batches when the ring or frame count is not divisible by ``world_size``; wrap training in
+    PyTorch DDP's ``join()`` context manager when ranks may finish unevenly.
     """
 
     def __init__(
@@ -2598,7 +2591,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         self,
         sample_ids: Sequence[int],
         priorities: Sequence[float],
-    ) -> Dict[str, Any]:
+    ) -> Any:
         """Push live updated TD-errors / priorities back to TrajectDB's PER SumTree."""
         ids_list = list(sample_ids)
         prios_list = list(priorities)
@@ -2650,20 +2643,16 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                     )
                 raw = resp.read()
                 if not raw:
-                    raise ValueError(
-                        f"priority endpoint returned empty HTTP {status} response instead of JSON"
-                    )
+                    return {"status": status, "updated": len(validated_ids)}
                 try:
-                    parsed = json.loads(raw.decode("utf-8"))
+                    return json.loads(raw.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise ValueError(
-                        f"priority endpoint returned non-JSON HTTP {status} response"
-                    ) from exc
-                if not isinstance(parsed, dict):
-                    raise ValueError(
-                        f"priority endpoint returned non-object JSON HTTP {status} response"
+                    logger.warning(
+                        "TrajectDB priority endpoint returned non-JSON HTTP %s response: %s",
+                        status,
+                        exc,
                     )
-                return parsed
+                    return {"status": status, "updated": None}
 
         with self._state_lock:
             self._pending_priority_updates.extend(zip(validated_ids, validated_prios))
@@ -2763,7 +2752,9 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         for batch in iter_dlpack_stream_frames(stream_obj, verify_crc=self.verify_crc):
             hdr_rank = int(batch.rank)
             hdr_world = int(batch.world_size)
-            if hdr_world == 1 and hdr_rank == 0:
+            if self.world_size == 1:
+                keep = (nworkers <= 1) or ((idx % nworkers) == wid)
+            elif hdr_world == 1 and hdr_rank == 0:
                 if self.shard_by_rank:
                     keep = (eff_world <= 1) or ((idx % eff_world) == eff_rank)
                 else:
@@ -3192,39 +3183,52 @@ class TrajectDbRayDatasource:
 
         if self.stream_path is not None:
             abs_path = os.path.abspath(self.stream_path)
-            st = os.stat(abs_path)
-            if not stat.S_ISREG(st.st_mode):
-                with open(abs_path, "rb") as f:
+            with open(abs_path, "rb") as f:
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode):
                     buf = f.read()
-                return self._build_bytes_read_tasks(buf, parallelism)
-            index = _index_tdbdl1_file(abs_path)
-            n = len(index)
-            base = n // parallelism
-            rem = n % parallelism
-            tasks: List[RayReadTask] = []
-            for r in range(parallelism):
-                start = r * base + min(r, rem)
-                length = base + (1 if r < rem else 0)
-                slice_spans = index[start : start + length]
-                size_bytes = sum(flen for (_, flen) in slice_spans)
-                tasks.append(
-                    RayReadTask(
-                        read_fn=_make_tdbdl_file_slice_reader(
-                            abs_path,
-                            list(slice_spans),
-                            self.verify_crc,
-                            self.framework,
-                        ),
-                        metadata={
-                            "rank": r,
-                            "world_size": parallelism,
-                            "epoch": self.epoch,
-                            "num_blocks": len(slice_spans),
-                            "size_bytes": size_bytes,
-                        },
+                    return self._build_bytes_read_tasks(buf, parallelism)
+                index = _index_tdbdl1_file_obj(f)
+                n = len(index)
+                base = n // parallelism
+                rem = n % parallelism
+                tasks: List[RayReadTask] = []
+                for r in range(parallelism):
+                    start = r * base + min(r, rem)
+                    length = base + (1 if r < rem else 0)
+                    slice_spans = index[start : start + length]
+                    if slice_spans:
+                        base_off = slice_spans[0][0]
+                        size_bytes = sum(flen for (_, flen) in slice_spans)
+                        f.seek(base_off)
+                        chunk_bytes = f.read(size_bytes)
+                        if len(chunk_bytes) != size_bytes:
+                            raise ValueError(
+                                f"truncated TDBDL1 slice at offset {base_off} in {abs_path}"
+                            )
+                        rel_spans = [(off - base_off, flen) for (off, flen) in slice_spans]
+                    else:
+                        chunk_bytes = b""
+                        size_bytes = 0
+                        rel_spans = []
+                    tasks.append(
+                        RayReadTask(
+                            read_fn=_make_tdbdl_bytes_slice_reader(
+                                chunk_bytes,
+                                rel_spans,
+                                self.verify_crc,
+                                self.framework,
+                            ),
+                            metadata={
+                                "rank": r,
+                                "world_size": parallelism,
+                                "epoch": self.epoch,
+                                "num_blocks": len(slice_spans),
+                                "size_bytes": size_bytes,
+                            },
+                        )
                     )
-                )
-            return tasks
+                return tasks
 
         if self.stream_bytes is not None:
             return self._build_bytes_read_tasks(self.stream_bytes, parallelism)
@@ -3306,9 +3310,15 @@ class TrajectDbRayDatasource:
                     length = base + (1 if r < rem else 0)
                     assigned_paths = seq[start : start + length]
 
-                assigned_paths = [os.path.abspath(p) for p in assigned_paths]
+                cwd = os.getcwd()
+                assigned_paths = [os.path.join(cwd, p) if p else p for p in assigned_paths]
                 size_bytes = sum(
-                    os.path.getsize(p) for p in assigned_paths if os.path.exists(p)
+                    os.path.getsize(p)
+                    for p in assigned_paths
+                    if p
+                    and "\x00" not in p
+                    and ".." not in p.replace("\\", "/").split("/")
+                    and os.path.exists(p)
                 )
 
                 def _make_ring_reader(

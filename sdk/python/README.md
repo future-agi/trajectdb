@@ -33,7 +33,9 @@ with TrajectClient(os.environ["TRAJECTDB_URL"], api_key=os.environ["TRAJECTDB_AP
 `with` block starts (in both sync and batch modes), so messages appended to the
 caller's list inside or after the block are not recorded on that span. Store the
 model answer in `sp["output_text"]`, and assign `sp["input_messages"] = ...`
-inside the block to replace the prompt.
+inside the block to replace the prompt. A generator decorated with `trace_agent`
+or `trace_tool` sends its span when it ends or is closed; one that never starts
+sends none.
 
 **Training datasets.** The package also installs the
 [`trajectdb_dlpack`](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb_dlpack.py)
@@ -42,7 +44,9 @@ module. It provides `TrajectDbRlvrIterableDataset` for PyTorch,
 Importing it needs no third-party package. Without PyTorch,
 `TrajectDbRlvrIterableDataset` uses a plain Python base class. Install the
 `torch` extra (`python3 -m pip install './sdk/python[torch]'`) to pass it to a
-PyTorch `DataLoader`.
+PyTorch `DataLoader`. With `ring_scope="global"` or `shard_by_rank=True`, ranks
+can end after different numbers of batches; use PyTorch DDP's `join()` context
+manager.
 
 <!-- illustrative -->
 ```python

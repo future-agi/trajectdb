@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import gc
 import http.server
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import ssl
 import struct
@@ -603,17 +605,47 @@ else:
             seen.extend(seqs)
         self.assertEqual(sorted(seen), list(range(12)))
 
-        # A stream stamped for another rank raises ValueError naming the arguments to pass.
+        # When caller passes world_size > 1, a stream stamped for another rank raises ValueError.
         rank2_stream = _make_tdbdl1_stream(4, rank=2, world_size=4)
-        for ds_wrong in (
-            dlp.TrajectDbRlvrIterableDataset(stream_bytes=rank2_stream, rank=0, world_size=4),
-            dlp.TrajectDbRlvrIterableDataset(stream_bytes=rank2_stream),
-        ):
-            with self.assertRaises(ValueError) as ctx:
-                for b in ds_wrong:
-                    b.release()
-            self.assertIn("rank=2", str(ctx.exception))
-            self.assertIn("world_size=4", str(ctx.exception))
+        ds_wrong = dlp.TrajectDbRlvrIterableDataset(stream_bytes=rank2_stream, rank=0, world_size=4)
+        with self.assertRaises(ValueError) as ctx:
+            for b in ds_wrong:
+                b.release()
+        self.assertIn("rank=2", str(ctx.exception))
+        self.assertIn("world_size=4", str(ctx.exception))
+
+        # With default world_size=1, streams stamped with another rank or mixed ranks are read
+        # completely and divided by DataLoader worker only.
+        ds_other_default = dlp.TrajectDbRlvrIterableDataset(stream_bytes=rank2_stream)
+        other_seqs = []
+        for b in ds_other_default:
+            other_seqs.append(b.batch_seq)
+            b.release()
+        self.assertEqual(other_seqs, [0, 1, 2, 3])
+
+        mixed_ranks_stream = b"".join(
+            dlp.encode_dlpack_stream_frame(
+                [("tokens", dlp.DLDataType(dlp.KDL_INT, 64, 1), (4,), struct.pack("<4q", i, i + 1, i + 2, i + 3))],
+                epoch=0,
+                rank=i % 4,
+                world_size=4,
+                batch_seq=i,
+                flags=dlp.TDBDL1_FLAG_CRC32C,
+            )
+            for i in range(8)
+        )
+        mixed_seen = []
+        for wid in range(2):
+            ds_mixed = dlp.TrajectDbRlvrIterableDataset(
+                stream_bytes=mixed_ranks_stream, _worker_info_override=(wid, 2)
+            )
+            worker_seqs = []
+            for b in ds_mixed:
+                worker_seqs.append(b.batch_seq)
+                b.release()
+            self.assertEqual(len(worker_seqs), 4)
+            mixed_seen.extend(worker_seqs)
+        self.assertEqual(sorted(mixed_seen), list(range(8)))
 
         # No cursor token saved in state_dict when header rank/world differs from dataset's,
         # so the checkpoint can be loaded back and resumed cleanly.
@@ -667,7 +699,7 @@ else:
             b.release()
         self.assertEqual(first_two + rest, [0, 1, 2, 3])
 
-    def test_ray_datasource_tasks_only_capture_own_slice_or_file_path(self):
+    def test_ray_datasource_tasks_only_capture_own_slice_and_survive_file_delete(self):
         stream = _make_tdbdl1_stream(16, payload_ints=2048)
         with tempfile.NamedTemporaryFile(suffix=".tdbdl1", delete=False) as tf:
             tf.write(stream)
@@ -676,15 +708,41 @@ else:
             ds_file = dlp.TrajectDbRayDatasource(stream_path=path)
             tasks = ds_file.get_read_tasks(4)
             self.assertEqual(len(tasks), 4)
+            # Delete the file before running tasks to verify each task carries its own bytes.
+            os.unlink(path)
             total_frames = 0
+            seen_seqs = []
             for t in tasks:
                 freevars = dict(zip(t.read_fn.__code__.co_freevars, [c.cell_contents for c in (t.read_fn.__closure__ or ())]))
                 self.assertNotIn("self", freevars)
                 self.assertNotIn("raw", freevars)
+                chunk = freevars.get("chunk_bytes", b"")
+                self.assertEqual(len(chunk), t.metadata["size_bytes"])
+                self.assertLess(len(chunk), len(stream) // 2)
                 for b in t():
                     total_frames += 1
+                    seen_seqs.append(b.batch_seq)
                     b.release()
             self.assertEqual(total_frames, 16)
+            self.assertEqual(sorted(seen_seqs), list(range(16)))
+
+            # parallelism > num_frames with empty tasks after file removal.
+            small_stream = _make_tdbdl1_stream(2, payload_ints=16)
+            with tempfile.NamedTemporaryFile(suffix=".tdbdl1", delete=False) as tf2:
+                tf2.write(small_stream)
+                path2 = tf2.name
+            try:
+                small_tasks = dlp.TrajectDbRayDatasource(stream_path=path2).get_read_tasks(4)
+                os.unlink(path2)
+                small_seqs = []
+                for t in small_tasks:
+                    for b in t():
+                        small_seqs.append(b.batch_seq)
+                        b.release()
+                self.assertEqual(sorted(small_seqs), [0, 1])
+            finally:
+                if os.path.exists(path2):
+                    os.unlink(path2)
 
             ds_bytes = dlp.TrajectDbRayDatasource(stream_bytes=stream)
             btasks = ds_bytes.get_read_tasks(4)
@@ -695,7 +753,8 @@ else:
                 self.assertEqual(len(chunk), t.metadata["size_bytes"])
                 self.assertLess(len(chunk), len(stream) // 2)
         finally:
-            os.unlink(path)
+            if os.path.exists(path):
+                os.unlink(path)
 
     def test_torch_trajectory_dataset_shards_by_worker_info_direct_wrapper_and_subclass(self):
         rows = [[i, f"s{i}", "t1"] for i in range(10)]
@@ -767,6 +826,45 @@ else:
                 sub_seen.extend(r["span_id"] for r in sub_ds)
             self.assertEqual(len(sub_seen), 10)
             self.assertEqual(sorted(sub_seen), expected)
+
+            # 4. Subclass that divides SQL in worker_init_fn WITHOUT overriding __iter__ receives all rows of its SQL.
+            class SqlSplittingSubclass(trajectdb.TorchTrajectoryDataset):
+                pass
+
+            class SplitSqlClient:
+                def query(self, sql):
+                    if "worker=0" in sql:
+                        return {"columns": ["start_ns", "span_id", "trace_id"], "rows": rows[:5]}
+                    if "worker=1" in sql:
+                        return {"columns": ["start_ns", "span_id", "trace_id"], "rows": rows[5:]}
+                    return {"columns": ["start_ns", "span_id", "trace_id"], "rows": rows}
+
+            sql_sub_seen = []
+            for wid in range(2):
+                w_ds = SqlSplittingSubclass(
+                    SplitSqlClient(),
+                    f"SELECT start_ns, span_id, trace_id FROM spans WHERE worker={wid}",
+                )
+                current_info[0] = types.SimpleNamespace(id=wid, num_workers=2, dataset=w_ds)
+                w_rows = [r["span_id"] for r in w_ds]
+                self.assertEqual(len(w_rows), 5)
+                sql_sub_seen.extend(w_rows)
+            self.assertEqual(len(sql_sub_seen), 10)
+            self.assertEqual(sorted(sql_sub_seen), expected)
+
+            # 5. Direct TorchTrajectoryDataset with deterministic keyset query divides rows across workers.
+            keyset_ds = trajectdb.TorchTrajectoryDataset(
+                FakeClient(), "SELECT start_ns, span_id, trace_id FROM spans"
+            )
+            keyset_counts = []
+            keyset_seen = []
+            for wid in range(2):
+                current_info[0] = types.SimpleNamespace(id=wid, num_workers=2, dataset=keyset_ds)
+                got = [r["span_id"] for r in keyset_ds]
+                keyset_counts.append(len(got))
+                keyset_seen.extend(got)
+            self.assertEqual(keyset_counts, [5, 5])
+            self.assertEqual(sorted(keyset_seen), expected)
 
     def test_setup_repo_root_cargo_target_dir_and_invalid_lib_path(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2361,7 +2459,7 @@ else:
                         b.release()
                 self.assertEqual(sorted(fifo_seqs), list(range(6)))
 
-    def test_update_priorities_refuses_redirects_and_non_json_responses(self):
+    def test_update_priorities_handles_2xx_and_raises_on_redirects_or_errors(self):
         redirect_target_hit = [False]
         mode = ["redirect"]
 
@@ -2389,18 +2487,52 @@ else:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                if mode[0] == "html":
-                    body = b"<html>login required</html>"
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html")
+                if mode[0] == "400":
+                    body = b'{"error":"bad request"}'
+                    self.send_response(400)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                if mode[0] == "empty":
+                if mode[0] == "503":
+                    body = b'{"error":"unavailable"}'
+                    self.send_response(503)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if mode[0] == "204":
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if mode[0] == "empty200":
                     self.send_response(200)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
+                    return
+                if mode[0] == "text200":
+                    body = b"accepted"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if mode[0] == "json_list":
+                    body = b"[1, 2]"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if mode[0] == "json_bool":
+                    body = b"true"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
                     return
                 body = b'{"ok":true,"updated":2}'
                 self.send_response(200)
@@ -2421,18 +2553,414 @@ else:
             self.assertEqual(ctx.exception.code, 307)
             self.assertFalse(redirect_target_hit[0])
 
-            mode[0] = "html"
-            with self.assertRaises(ValueError):
-                ds.update_priorities([1, 2], [0.5, 1.5])
+            for err_code in ("400", "503"):
+                mode[0] = err_code
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    ds.update_priorities([1, 2], [0.5, 1.5])
+                self.assertEqual(ctx.exception.code, int(err_code))
 
-            mode[0] = "empty"
-            with self.assertRaises(ValueError):
-                ds.update_priorities([1, 2], [0.5, 1.5])
+            mode[0] = "204"
+            self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), {"status": 204, "updated": 2})
+
+            mode[0] = "empty200"
+            self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), {"status": 200, "updated": 2})
+
+            mode[0] = "text200"
+            with self.assertLogs("trajectdb_dlpack", level="WARNING") as cm:
+                res = ds.update_priorities([1, 2], [0.5, 1.5])
+            self.assertEqual(res, {"status": 200, "updated": None})
+            self.assertTrue(any("non-JSON" in line for line in cm.output))
+
+            mode[0] = "json_list"
+            self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), [1, 2])
+
+            mode[0] = "json_bool"
+            self.assertIs(ds.update_priorities([1, 2], [0.5, 1.5]), True)
 
             mode[0] = "json"
             self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), {"ok": True, "updated": 2})
         finally:
             _stop_server(srv, thr)
+
+    def test_checkout_copy_finds_native_lib_with_and_without_relative_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sdk_copy_dir = root / "sdk" / "python"
+            other_cwd = root / "other_cwd"
+            rel_dir = root / "target" / "release"
+            custom_dir = root / "custom_out"
+            sdk_copy_dir.mkdir(parents=True)
+            other_cwd.mkdir()
+            rel_dir.mkdir(parents=True)
+            custom_dir.mkdir(parents=True)
+
+            shutil.copyfile(SDK_DIR / "trajectdb.py", sdk_copy_dir / "trajectdb.py")
+            (root / "Cargo.toml").write_text('[package]\nname = "trajectdb"\n', encoding="utf-8")
+            lib_name = trajectdb._native_library_names()[0]
+            release_lib = rel_dir / lib_name
+            release_lib.write_bytes(b"fake_release_lib")
+            custom_lib = custom_dir / lib_name
+            custom_lib.write_bytes(b"fake_custom_lib")
+
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(sdk_copy_dir)
+            for k in (
+                "TRAJECTDB_LIB_PATH",
+                "CARGO_TARGET_DIR",
+                "LD_LIBRARY_PATH",
+                "DYLD_LIBRARY_PATH",
+                "DYLD_FALLBACK_LIBRARY_PATH",
+            ):
+                env.pop(k, None)
+
+            # 1. Without TRAJECTDB_LIB_PATH: discovers <tmp>/target/release/<lib_name> via checkout Cargo.toml.
+            proc_auto = subprocess.run(
+                [sys.executable, "-c", "import trajectdb; print(trajectdb._find_native_library())"],
+                cwd=other_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_auto.returncode, 0, proc_auto.stdout + proc_auto.stderr)
+            self.assertEqual(Path(proc_auto.stdout.strip()).resolve(), release_lib.resolve())
+
+            # 2. With relative TRAJECTDB_LIB_PATH: resolves against checkout root from another CWD.
+            env_rel = env.copy()
+            env_rel["TRAJECTDB_LIB_PATH"] = f"custom_out/{lib_name}"
+            proc_rel = subprocess.run(
+                [sys.executable, "-c", "import trajectdb; print(trajectdb._find_native_library())"],
+                cwd=other_cwd,
+                env=env_rel,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_rel.returncode, 0, proc_rel.stdout + proc_rel.stderr)
+            self.assertEqual(Path(proc_rel.stdout.strip()).resolve(), custom_lib.resolve())
+
+    def test_atexit_outage_503_counts_failed_spans_and_notifies_callback_once(self):
+        attempts = [0]
+        lock = threading.Lock()
+
+        class Always503Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                with lock:
+                    attempts[0] += 1
+                body = b'{"error":"service unavailable"}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(Always503Handler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_file = Path(tmp) / "atexit_report.json"
+                code = (
+                    f"import json, sys; sys.path.insert(0, {str(SDK_DIR)!r}); import trajectdb\n"
+                    f"out_path = {str(out_file)!r}\n"
+                    "calls = []\n"
+                    "def on_err(batch, exc):\n"
+                    "    calls.append({'names': [s['name'] for s in batch], 'exc': type(exc).__name__})\n"
+                    "    with open(out_path, 'w', encoding='utf-8') as f:\n"
+                    "        json.dump({\n"
+                    "            'call_count': len(calls),\n"
+                    "            'calls': calls,\n"
+                    "            'failed_spans': c.batch_processor.failed_spans,\n"
+                    "            'open': not c.batch_processor._stop.is_set(),\n"
+                    "        }, f)\n"
+                    f"c = trajectdb.TrajectClient({url!r}, batch_export=True, batch_flush_secs=60.0, "
+                    "max_retries=1, backoff_base_secs=0.05, on_export_error=on_err)\n"
+                    "c.batch_processor.enqueue({'trace_id': 'a'*32, 'span_id': '1'*16, 'name': 'exit_503_a'})\n"
+                    "c.batch_processor.enqueue({'trace_id': 'a'*32, 'span_id': '2'*16, 'name': 'exit_503_b'})\n"
+                )
+                t0 = time.monotonic()
+                proc = subprocess.run(
+                    [sys.executable, "-c", code], capture_output=True, text=True, timeout=20
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertGreaterEqual(elapsed, 4.5)
+                self.assertTrue(out_file.is_file(), "on_export_error callback did not write output file")
+                report = json.loads(out_file.read_text(encoding="utf-8"))
+                self.assertEqual(report["call_count"], 1)
+                self.assertEqual(report["calls"][0]["names"], ["exit_503_a", "exit_503_b"])
+                self.assertEqual(report["failed_spans"], 2)
+                self.assertTrue(report["open"])
+                with lock:
+                    self.assertGreaterEqual(attempts[0], 2)
+        finally:
+            _stop_server(srv, thr)
+
+        # Direct in-process check: inflight + pending + overflow + queue are all collected once
+        # outside the lock, processor stays open, and late completion of the inflight request
+        # does not double-count or invoke on_export_error a second time.
+        in_post = threading.Event()
+        release_post = threading.Event()
+
+        class Blocking503Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                in_post.set()
+                release_post.wait(timeout=5.0)
+                body = b'{"error":"down"}'
+                self.send_response(503)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv2, thr2, url2 = _start_server(Blocking503Handler)
+        cb_calls = []
+        client2 = trajectdb.TrajectClient(
+            url2,
+            batch_export=True,
+            batch_size=1,
+            batch_flush_secs=60.0,
+            max_retries=1,
+            backoff_base_secs=0.05,
+            on_export_error=lambda b, e: cb_calls.append(([s["name"] for s in b], e)),
+        )
+        try:
+            bp = client2.batch_processor
+            assert bp is not None
+            bp.enqueue({"trace_id": "b" * 32, "span_id": "1" * 16, "name": "inflight_s"})
+            self.assertTrue(in_post.wait(timeout=3.0))
+            with bp._state_lock:
+                bp._pending_batches.append(
+                    ([{"trace_id": "b" * 32, "span_id": "2" * 16, "name": "pending_s"}], "k", None, 0, False)
+                )
+                bp._overflow_span = (
+                    {"trace_id": "b" * 32, "span_id": "3" * 16, "name": "overflow_s"},
+                    64,
+                )
+                bp._enqueued_seq += 2
+            bp.enqueue({"trace_id": "b" * 32, "span_id": "4" * 16, "name": "queued_s"})
+
+            bp._flush_on_exit(timeout=0.15)
+            self.assertEqual(len(cb_calls), 1)
+            self.assertEqual(cb_calls[0][0], ["inflight_s", "pending_s", "overflow_s", "queued_s"])
+            self.assertEqual(bp.failed_spans, 4)
+            self.assertFalse(bp._stop.is_set())
+
+            release_post.set()
+            time.sleep(0.2)
+            self.assertEqual(len(cb_calls), 1)
+            self.assertEqual(bp.failed_spans, 4)
+        finally:
+            release_post.set()
+            client2.close(timeout=2.0)
+            _stop_server(srv2, thr2)
+
+    def test_torch_trajectory_dataset_limit_group_by_and_arrow_single_worker_unstable_order(self):
+        base_rows = [[i, f"s{i}", "t1"] for i in range(6)]
+        expected = sorted(f"s{i}" for i in range(6))
+
+        class _FakeArrowCol:
+            def __init__(self, vals):
+                self._vals = vals
+
+            def to_pylist(self):
+                return list(self._vals)
+
+        class _FakeArrowBatch:
+            def __init__(self, cols, rows):
+                self.schema = types.SimpleNamespace(names=cols)
+                self.num_rows = len(rows)
+                self._cols = [_FakeArrowCol([r[c] for r in rows]) for c in range(len(cols))]
+
+            def column(self, idx):
+                return self._cols[idx]
+
+        class _FakeArrowReader:
+            def __init__(self, batches):
+                self._batches = batches
+
+            def read_next_batch(self):
+                raise StopIteration
+
+            def __iter__(self):
+                return iter(self._batches)
+
+        class ShufflingClient:
+            def __init__(self, *, return_arrow_reader=True):
+                self.query_calls = 0
+                self.arrow_calls = 0
+                self._return_arrow_reader = return_arrow_reader
+
+            def _permuted(self, step):
+                # Rotate/reverse on each call so per-worker slicing would duplicate or drop rows.
+                n = len(base_rows)
+                shift = step % n
+                rotated = base_rows[shift:] + base_rows[:shift]
+                return list(reversed(rotated)) if step % 2 else rotated
+
+            def query(self, sql):
+                self.query_calls += 1
+                return {
+                    "columns": ["start_ns", "span_id", "trace_id"],
+                    "rows": self._permuted(self.query_calls),
+                }
+
+            def query_arrow(self, sql, *, as_pyarrow=True):
+                self.arrow_calls += 1
+                if not self._return_arrow_reader:
+                    return b"raw-ipc-bytes"
+                rows = self._permuted(self.arrow_calls)
+                return _FakeArrowReader([_FakeArrowBatch(["start_ns", "span_id", "trace_id"], rows)])
+
+        current_info = [None]
+        fake_torch = types.ModuleType("torch")
+        fake_utils = types.ModuleType("torch.utils")
+        fake_data = types.ModuleType("torch.utils.data")
+        fake_data.get_worker_info = lambda: current_info[0]
+        fake_torch.utils = fake_utils
+        fake_utils.data = fake_data
+
+        with patch.dict(
+            sys.modules,
+            {"torch": fake_torch, "torch.utils": fake_utils, "torch.utils.data": fake_data},
+        ):
+            for label, sql, use_arrow, arrow_reader in (
+                ("LIMIT", "SELECT start_ns, span_id, trace_id FROM spans LIMIT 6", False, True),
+                ("GROUP BY", "SELECT start_ns, span_id, trace_id FROM spans GROUP BY span_id", False, True),
+                ("Arrow", "SELECT start_ns, span_id, trace_id FROM spans", True, True),
+                ("Arrow fallback", "SELECT start_ns, span_id, trace_id FROM spans", True, False),
+            ):
+                with self.subTest(case=label):
+                    cli = ShufflingClient(return_arrow_reader=arrow_reader)
+                    ds = trajectdb.TorchTrajectoryDataset(cli, sql, use_arrow=use_arrow)
+                    seen = []
+                    per_worker_counts = []
+                    for wid in range(3):
+                        current_info[0] = types.SimpleNamespace(id=wid, num_workers=3, dataset=ds)
+                        got = [r["span_id"] for r in ds]
+                        per_worker_counts.append(len(got))
+                        seen.extend(got)
+                    self.assertEqual(per_worker_counts, [6, 0, 0])
+                    self.assertEqual(sorted(seen), expected)
+                    if use_arrow:
+                        self.assertEqual(cli.arrow_calls, 1)
+                        self.assertEqual(cli.query_calls, 0 if arrow_reader else 1)
+                    else:
+                        self.assertEqual(cli.query_calls, 1)
+                        self.assertEqual(cli.arrow_calls, 0)
+
+    def test_traced_generator_contextmanager_does_not_swallow_generator_exit(self):
+        recorded = []
+        client = trajectdb.TrajectClient("http://127.0.0.1:9", batch_export=False)
+        client.ingest_span = lambda rec: recorded.append(dict(rec))
+
+        @contextlib.contextmanager
+        @client.trace_agent("cm_gen")
+        def traced_cm():
+            yield "resource"
+
+        after_with = [False]
+
+        def outer():
+            with traced_cm() as res:
+                yield res
+            after_with[0] = True
+
+        og = outer()
+        self.assertEqual(next(og), "resource")
+        og.close()
+        self.assertFalse(after_with[0])
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0]["status"], "OK")
+
+        # Direct throw(GeneratorExit) re-raises GeneratorExit when inner.close() returns None.
+        @client.trace_agent("plain_gen")
+        def plain_gen():
+            yield "x"
+
+        pg = plain_gen()
+        self.assertEqual(next(pg), "x")
+        with self.assertRaises(GeneratorExit):
+            pg.throw(GeneratorExit)
+
+    def test_batch_processor_flush_none_waits_without_timeout(self):
+        class SlowOkHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                time.sleep(0.2)
+                body = b'{"ingested":1}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(SlowOkHandler)
+        client = trajectdb.TrajectClient(
+            url, max_retries=0, batch_export=True, batch_flush_secs=60.0
+        )
+        try:
+            bp = client.batch_processor
+            assert bp is not None
+            bp.enqueue({"trace_id": "c" * 32, "span_id": "1" * 16, "name": "flush_none_span"})
+            self.assertTrue(bp.flush(None))
+            self.assertEqual(bp.exported_spans, 1)
+        finally:
+            client.close(timeout=2.0)
+            _stop_server(srv, thr)
+
+    def test_ray_datasource_ring_paths_preserves_parent_traversal_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dir_a = root / "dir_a"
+            dir_b = root / "dir_b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(dir_a)
+                for bad_path in ("../escape.ring", f"{dir_a}/../escape.ring"):
+                    tasks = dlp.TrajectDbRayDatasource(ring_paths=[bad_path]).get_read_tasks(1)
+                    self.assertEqual(len(tasks), 1)
+                    with self.assertRaises(PermissionError):
+                        list(tasks[0]())
+
+                # Relative ring path without '..' is anchored to CWD at get_read_tasks() time.
+                tasks_rel = dlp.TrajectDbRayDatasource(ring_paths=["local.ring"]).get_read_tasks(1)
+                os.chdir(dir_b)
+                seen_paths = []
+
+                class _FakeLoader:
+                    def __init__(self, p, **kw):
+                        seen_paths.append(p)
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *a):
+                        return False
+
+                    def __iter__(self):
+                        return iter(())
+
+                with patch.object(dlp, "TrajectDataLoader", _FakeLoader):
+                    list(tasks_rel[0]())
+                self.assertEqual(seen_paths, [os.path.join(str(dir_a), "local.ring")])
+            finally:
+                os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

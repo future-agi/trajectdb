@@ -529,7 +529,7 @@ def _make_atexit_flusher(proc_ref: "weakref.ref[BatchSpanProcessor]") -> Callabl
         if proc is None:
             return
         try:
-            proc.flush(timeout=5.0)
+            proc._flush_on_exit(timeout=5.0)
         except Exception:
             pass
 
@@ -590,9 +590,10 @@ class BatchSpanProcessor:
     serialized byte size below the server's 96 MiB HTTP body cap, splits
     oversized batches that fail while the server responds, preserves failed
     batches across transient outages while keeping a stable `Idempotency-Key`,
-    reinitializes cleanly after `os.fork()`, and registers a bounded `atexit`
-    flush for normal interpreter exit (note that `os._exit` and `SIGKILL`
-    skip `atexit`).
+    reinitializes cleanly after `os.fork()`, and registers a bounded 5-second
+    `atexit` flush for normal interpreter exit that counts any still-unsent
+    spans in `failed_spans`, calls `on_export_error` once, and leaves the
+    processor open (note that `os._exit` and `SIGKILL` skip `atexit`).
     """
 
     def __init__(
@@ -646,6 +647,7 @@ class BatchSpanProcessor:
             collections.deque()
         )
         self._overflow_span: Optional[Tuple[Dict[str, Any], Optional[int]]] = None
+        self._inflight_batch: Optional[List[Dict[str, Any]]] = None
         self._outage_paused = False
         self._outage_attempt = 0
         self._thread = threading.Thread(
@@ -716,6 +718,7 @@ class BatchSpanProcessor:
             self._drained_seq < self._enqueued_seq
             or bool(self._pending_batches)
             or self._overflow_span is not None
+            or self._inflight_batch is not None
             or bool(self._queue)
         )
 
@@ -746,9 +749,9 @@ class BatchSpanProcessor:
             return False
         return True
 
-    def flush(self, timeout: float = 10.0) -> bool:
+    def flush(self, timeout: Optional[float] = 10.0) -> bool:
         self._ensure_pid_current()
-        deadline = time.monotonic() + max(0.0, float(timeout))
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
         with self._state_lock:
             if self._stop.is_set():
                 return not self._has_pending_locked()
@@ -765,11 +768,58 @@ class BatchSpanProcessor:
                     return True
                 if self._completed_flush_epoch >= my_epoch and self._outage_paused:
                     return False
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    break
-                self._wake_cond.wait(timeout=remaining)
+                if deadline is None:
+                    self._wake_cond.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    self._wake_cond.wait(timeout=remaining)
             return self._drained_seq >= target_seq and not self._has_pending_locked()
+
+    def _flush_on_exit(self, timeout: float = 5.0) -> None:
+        self._ensure_pid_current()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while not self._stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            if self.flush(timeout=remaining):
+                with self._state_lock:
+                    if not self._has_pending_locked():
+                        return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            time.sleep(min(remaining, 0.05))
+        leftover: List[Dict[str, Any]] = []
+        with self._state_lock:
+            if self._stop.is_set():
+                return
+            if self._inflight_batch is not None:
+                leftover.extend(self._inflight_batch)
+                self._inflight_batch = None
+            while self._pending_batches:
+                leftover.extend(self._pending_batches.popleft()[0])
+            if self._overflow_span is not None:
+                leftover.append(self._overflow_span[0])
+                self._overflow_span = None
+            while self._queue:
+                item = self._queue.popleft()
+                if item is not None:
+                    leftover.append(item)
+            if leftover:
+                self.failed_spans += len(leftover)
+                self._drained_seq += len(leftover)
+                self._outage_paused = False
+                self._wake_cond.notify_all()
+        if leftover:
+            exc = TimeoutError("TrajectDB BatchSpanProcessor exit flush timed out with unsent spans")
+            logger.warning(
+                "TrajectDB BatchSpanProcessor dropped %d unsent spans on process exit",
+                len(leftover),
+            )
+            self._notify_export_error(leftover, exc)
 
     def close(self, timeout: float = 10.0) -> None:
         """Stop the background exporter, flush within `timeout`, and guarantee thread exit."""
@@ -814,6 +864,7 @@ class BatchSpanProcessor:
                 first, first_size = self._overflow_span
                 self._overflow_span = None
                 batch.append(first)
+                self._inflight_batch = batch
                 if first_size is None:
                     return batch
                 batch_bytes = _BATCH_ENVELOPE_OVERHEAD + first_size
@@ -821,32 +872,48 @@ class BatchSpanProcessor:
                     return batch
         while len(batch) < self._max_batch:
             with self._state_lock:
+                if batch and self._inflight_batch is not batch:
+                    return []
                 if not self._queue:
                     break
-                item = self._queue.popleft()
-            if item is None:
-                continue
+                item = self._queue[0]
+                if item is None:
+                    self._queue.popleft()
+                    continue
             item_size = _span_json_byte_len(item)
-            if item_size is None:
-                if batch:
-                    with self._state_lock:
-                        self._overflow_span = (item, None)
+            with self._state_lock:
+                if batch and self._inflight_batch is not batch:
+                    return []
+                if not self._queue or self._queue[0] is not item:
                     break
-                batch.append(item)
-                break
-            projected = (
-                _BATCH_ENVELOPE_OVERHEAD + item_size
-                if not batch
-                else batch_bytes + _BATCH_ITEM_SEP_BYTES + item_size
-            )
-            if batch and projected > self._max_batch_bytes:
-                with self._state_lock:
+                if item_size is None:
+                    self._queue.popleft()
+                    if batch:
+                        self._overflow_span = (item, None)
+                        break
+                    batch.append(item)
+                    self._inflight_batch = batch
+                    break
+                projected = (
+                    _BATCH_ENVELOPE_OVERHEAD + item_size
+                    if not batch
+                    else batch_bytes + _BATCH_ITEM_SEP_BYTES + item_size
+                )
+                if batch and projected > self._max_batch_bytes:
+                    self._queue.popleft()
                     self._overflow_span = (item, item_size)
-                break
-            batch.append(item)
-            batch_bytes = projected
-            if batch_bytes >= self._max_batch_bytes:
-                break
+                    break
+                self._queue.popleft()
+                batch.append(item)
+                if self._inflight_batch is None:
+                    self._inflight_batch = batch
+                batch_bytes = projected
+                if batch_bytes >= self._max_batch_bytes:
+                    break
+        if batch:
+            with self._state_lock:
+                if self._inflight_batch is not batch:
+                    return []
         return batch
 
     def _drain_all_remaining(self) -> List[Dict[str, Any]]:
@@ -922,7 +989,7 @@ class BatchSpanProcessor:
         except Exception:
             return False
 
-    def _push_split_batches(
+    def _push_split_batches_locked(
         self,
         batch: List[Dict[str, Any]],
         *,
@@ -931,9 +998,54 @@ class BatchSpanProcessor:
         mid = len(batch) // 2
         left = batch[:mid]
         right = batch[mid:]
+        self._pending_batches.appendleft((right, uuid.uuid4().hex, first_failure_ts, 0, False))
+        self._pending_batches.appendleft((left, uuid.uuid4().hex, first_failure_ts, 0, False))
+
+    def _push_split_batches(
+        self,
+        batch: List[Dict[str, Any]],
+        *,
+        first_failure_ts: Optional[float] = None,
+    ) -> None:
         with self._state_lock:
-            self._pending_batches.appendleft((right, uuid.uuid4().hex, first_failure_ts, 0, False))
-            self._pending_batches.appendleft((left, uuid.uuid4().hex, first_failure_ts, 0, False))
+            self._push_split_batches_locked(batch, first_failure_ts=first_failure_ts)
+
+    def _finish_inflight_locked(
+        self,
+        batch: List[Dict[str, Any]],
+        *,
+        track_inflight: bool,
+        drained: bool,
+    ) -> bool:
+        if track_inflight:
+            if self._inflight_batch is not batch:
+                return False
+            self._inflight_batch = None
+            if drained:
+                self._drained_seq += len(batch)
+        return True
+
+    def _complete_failed_batch(
+        self,
+        batch: List[Dict[str, Any]],
+        exc: Exception,
+        *,
+        track_inflight: bool,
+        log_msg: str,
+    ) -> str:
+        with self._state_lock:
+            if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
+                return "claimed"
+            self.failed_spans += len(batch)
+        try:
+            logger.warning(log_msg, len(batch), exc)
+            self._notify_export_error(batch, exc)
+        finally:
+            if track_inflight:
+                with self._state_lock:
+                    self._drained_seq += len(batch)
+                    self._wake_cond.notify_all()
+        return "failed"
 
     def _export(
         self,
@@ -944,6 +1056,7 @@ class BatchSpanProcessor:
         timeout_count: int = 0,
         last_was_409: bool = False,
         allow_requeue: bool = True,
+        track_inflight: bool = False,
     ) -> str:
         if not batch:
             return "ok"
@@ -953,11 +1066,12 @@ class BatchSpanProcessor:
             remaining = self._shutdown_deadline - time.monotonic()
             if remaining <= 0.0 or self._abort_now.is_set():
                 exc = TimeoutError("TrajectDB BatchSpanProcessor shutdown timeout exceeded")
-                with self._state_lock:
-                    self.failed_spans += len(batch)
-                logger.warning("TrajectDB BatchSpanProcessor export aborted (%d spans): %s", len(batch), exc)
-                self._notify_export_error(batch, exc)
-                return "failed"
+                return self._complete_failed_batch(
+                    batch,
+                    exc,
+                    track_inflight=track_inflight,
+                    log_msg="TrajectDB BatchSpanProcessor export aborted (%d spans): %s",
+                )
             timeout_override = min(self._client.timeout, max(0.05, remaining))
         try:
             self._client._request_raw(
@@ -971,7 +1085,11 @@ class BatchSpanProcessor:
                 active_conn_cb=self._set_active_conn,
             )
             with self._state_lock:
+                if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=True):
+                    return "claimed"
+                self._outage_paused = False
                 self.exported_spans += len(batch)
+                self._wake_cond.notify_all()
             self._outage_attempt = 0
             return "ok"
         except Exception as exc:
@@ -981,17 +1099,21 @@ class BatchSpanProcessor:
 
             if isinstance(exc, TrajectHttpError) and exc.status == 413:
                 if can_split:
+                    with self._state_lock:
+                        if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
+                            return "claimed"
+                        self._push_split_batches_locked(batch, first_failure_ts=first_failure_ts)
                     logger.warning(
                         "TrajectDB BatchSpanProcessor splitting %d-span batch after HTTP 413",
                         len(batch),
                     )
-                    self._push_split_batches(batch, first_failure_ts=first_failure_ts)
                     return "split"
-                with self._state_lock:
-                    self.failed_spans += len(batch)
-                logger.warning("TrajectDB BatchSpanProcessor payload too large (%d spans): %s", len(batch), exc)
-                self._notify_export_error(batch, exc)
-                return "failed"
+                return self._complete_failed_batch(
+                    batch,
+                    exc,
+                    track_inflight=track_inflight,
+                    log_msg="TrajectDB BatchSpanProcessor payload too large (%d spans): %s",
+                )
 
             exc_last_409 = isinstance(exc, AmbiguousWriteError) and (
                 exc.status == 409 or getattr(exc, "_last_was_inflight_409", False)
@@ -1036,22 +1158,22 @@ class BatchSpanProcessor:
                 )
                 if server_alive:
                     if can_split:
+                        with self._state_lock:
+                            if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
+                                return "claimed"
+                            self._push_split_batches_locked(batch, first_failure_ts=first_failure_ts)
                         logger.warning(
                             "TrajectDB BatchSpanProcessor splitting %d-span batch after failure while server responded: %s",
                             len(batch),
                             exc,
                         )
-                        self._push_split_batches(batch, first_failure_ts=first_failure_ts)
                         return "split"
-                    with self._state_lock:
-                        self.failed_spans += len(batch)
-                    logger.warning(
-                        "TrajectDB BatchSpanProcessor export error (%d spans) while server responded: %s",
-                        len(batch),
+                    return self._complete_failed_batch(
+                        batch,
                         exc,
+                        track_inflight=track_inflight,
+                        log_msg="TrajectDB BatchSpanProcessor export error (%d spans) while server responded: %s",
                     )
-                    self._notify_export_error(batch, exc)
-                    return "failed"
 
             if (
                 allow_requeue
@@ -1064,6 +1186,8 @@ class BatchSpanProcessor:
                 fail_ts = now if first_failure_ts is None else first_failure_ts
                 if (now - fail_ts) < self._max_retry_age_secs:
                     with self._state_lock:
+                        if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
+                            return "claimed"
                         self._pending_batches.appendleft(
                             (batch, idem_key, fail_ts, next_timeout_count, effective_last_409)
                         )
@@ -1081,11 +1205,12 @@ class BatchSpanProcessor:
                     now - fail_ts,
                     exc,
                 )
-            with self._state_lock:
-                self.failed_spans += len(batch)
-            logger.warning("TrajectDB BatchSpanProcessor export error (%d spans): %s", len(batch), exc)
-            self._notify_export_error(batch, exc)
-            return "failed"
+            return self._complete_failed_batch(
+                batch,
+                exc,
+                track_inflight=track_inflight,
+                log_msg="TrajectDB BatchSpanProcessor export error (%d spans): %s",
+            )
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -1120,25 +1245,26 @@ class BatchSpanProcessor:
                 with self._state_lock:
                     if self._pending_batches:
                         pending = self._pending_batches.popleft()
+                        self._inflight_batch = pending[0]
                 if pending is not None:
                     p_batch, p_key, p_fail_ts, p_timeouts, p_last_409 = pending
-                    status = self._export(
-                        p_batch,
-                        idempotency_key=p_key,
-                        first_failure_ts=p_fail_ts,
-                        timeout_count=p_timeouts,
-                        last_was_409=p_last_409,
-                        allow_requeue=True,
-                    )
+                    try:
+                        status = self._export(
+                            p_batch,
+                            idempotency_key=p_key,
+                            first_failure_ts=p_fail_ts,
+                            timeout_count=p_timeouts,
+                            last_was_409=p_last_409,
+                            allow_requeue=True,
+                            track_inflight=True,
+                        )
+                    finally:
+                        with self._state_lock:
+                            if self._inflight_batch is p_batch:
+                                self._inflight_batch = None
                     if status == "retry_later":
                         outage_paused = True
                         break
-                    if status != "split":
-                        with self._state_lock:
-                            if status == "ok":
-                                self._outage_paused = False
-                            self._drained_seq += len(p_batch)
-                            self._wake_cond.notify_all()
                     if self._stop.is_set():
                         break
                     continue
@@ -1146,16 +1272,15 @@ class BatchSpanProcessor:
                 batch = self._drain_batch()
                 if not batch:
                     break
-                status = self._export(batch, allow_requeue=True)
+                try:
+                    status = self._export(batch, allow_requeue=True, track_inflight=True)
+                finally:
+                    with self._state_lock:
+                        if self._inflight_batch is batch:
+                            self._inflight_batch = None
                 if status == "retry_later":
                     outage_paused = True
                     break
-                if status != "split":
-                    with self._state_lock:
-                        if status == "ok":
-                            self._outage_paused = False
-                        self._drained_seq += len(batch)
-                        self._wake_cond.notify_all()
                 if self._stop.is_set():
                     break
 
@@ -1166,6 +1291,7 @@ class BatchSpanProcessor:
                     or (
                         not self._queue
                         and self._overflow_span is None
+                        and self._inflight_batch is None
                         and not self._pending_batches
                     )
                     or self._drained_seq >= self._flush_target_seq
@@ -1184,31 +1310,40 @@ class BatchSpanProcessor:
             with self._state_lock:
                 if self._pending_batches:
                     pending = self._pending_batches.popleft()
+                    self._inflight_batch = pending[0]
             if pending is not None:
                 p_batch, p_key, p_fail_ts, p_timeouts, p_last_409 = pending
-                status = self._export(
-                    p_batch,
-                    idempotency_key=p_key,
-                    first_failure_ts=p_fail_ts,
-                    timeout_count=p_timeouts,
-                    last_was_409=p_last_409,
-                    allow_requeue=False,
-                )
-                if status != "split":
+                try:
+                    self._export(
+                        p_batch,
+                        idempotency_key=p_key,
+                        first_failure_ts=p_fail_ts,
+                        timeout_count=p_timeouts,
+                        last_was_409=p_last_409,
+                        allow_requeue=False,
+                        track_inflight=True,
+                    )
+                finally:
                     with self._state_lock:
-                        self._drained_seq += len(p_batch)
+                        if self._inflight_batch is p_batch:
+                            self._inflight_batch = None
                 continue
             batch = self._drain_batch()
             if not batch:
                 break
-            status = self._export(batch, allow_requeue=False)
-            if status != "split":
+            try:
+                self._export(batch, allow_requeue=False, track_inflight=True)
+            finally:
                 with self._state_lock:
-                    self._drained_seq += len(batch)
+                    if self._inflight_batch is batch:
+                        self._inflight_batch = None
 
-        # Account for any unsent spans left in pending batches, overflow, or queue after abort/deadline
+        # Account for any unsent spans left in inflight, pending batches, overflow, or queue after abort/deadline
         leftover: List[Dict[str, Any]] = []
         with self._state_lock:
+            if self._inflight_batch is not None:
+                leftover.extend(self._inflight_batch)
+                self._inflight_batch = None
             while self._pending_batches:
                 leftover.extend(self._pending_batches.popleft()[0])
         leftover.extend(self._drain_all_remaining())
@@ -3541,6 +3676,8 @@ class TrajectClient:
                                 rec[result_field] = _safe_str(close_val)
                             elif has_last_item and last_item is not None:
                                 rec[result_field] = _safe_str(last_item)
+                            if close_val is None:
+                                raise
                             return close_val
                         except BaseException as thrown:
                             t_tok, s_tok, step_tok = self._enter_span_step(
@@ -3745,6 +3882,11 @@ class TrajectClient:
                 self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, next_step)
 
     def trace_agent(self, agent_name: str, experiment_id: str = ""):
+        """Trace a sync function, coroutine, sync generator, or async generator as an AGENT span.
+
+        A decorated generator sends its span when it ends or is closed; one that never
+        starts sends none.
+        """
         def decorator(fn: Callable):
             span_name = f"invoke_agent {agent_name}"
             if inspect.iscoroutinefunction(fn):
@@ -3797,6 +3939,11 @@ class TrajectClient:
         return decorator
 
     def trace_tool(self, tool_name: str):
+        """Trace a sync function, coroutine, sync generator, or async generator as a TOOL span.
+
+        A decorated generator sends its span when it ends or is closed; one that never
+        starts sends none.
+        """
         def decorator(fn: Callable):
             span_name = f"execute_tool {tool_name}"
             if inspect.iscoroutinefunction(fn):
@@ -4026,7 +4173,7 @@ def _find_top_level_clause(sql: str, clause: str) -> Optional[int]:
 
 
 def _torch_worker_shard(dataset: Any = None) -> Tuple[int, int]:
-    if dataset is not None and type(dataset).__iter__ is not _TorchTrajectoryDatasetBase.__iter__:
+    if dataset is not None and type(dataset) is not _TORCH_TRAJECTORY_DATASET_CLS:
         return 0, 1
     if "torch" not in sys.modules:
         return 0, 1
@@ -4054,6 +4201,13 @@ class _TorchTrajectoryDatasetBase:
 
     Queries with an explicit LIMIT or GROUP BY run once. With use_arrow=True and
     pyarrow installed the iterator consumes Arrow batches without adding a cursor.
+
+    Worker sharding across PyTorch DataLoader workers applies only when ``type(self)``
+    is ``TorchTrajectoryDataset`` itself (and ``get_worker_info().dataset is self``);
+    every subclass and wrapper receives all rows so custom ``worker_init_fn`` or
+    ``__iter__`` sharding is not divided twice. For ``GROUP BY``, ``LIMIT``, and
+    ``use_arrow=True`` queries with ``num_workers > 1``, worker 0 yields all rows and
+    other workers return before sending any query.
     """
 
     def __init__(
@@ -4135,6 +4289,12 @@ class _TorchTrajectoryDatasetBase:
 
     def __iter__(self):
         worker_id, num_workers = _torch_worker_shard(self)
+        has_limit = _find_top_level_clause(self.sql, "LIMIT") is not None
+        has_group = _find_top_level_clause(self.sql, "GROUP BY") is not None
+        if num_workers > 1 and (self.use_arrow or has_limit or has_group):
+            if worker_id != 0:
+                return
+            num_workers = 1
         emitted_idx = 0
         if self.use_arrow:
             reader = self.client.query_arrow(self.sql, as_pyarrow=True)
@@ -4143,21 +4303,15 @@ class _TorchTrajectoryDatasetBase:
                     cols = batch.schema.names
                     py_cols = [batch.column(i).to_pylist() for i in range(len(cols))]
                     for row_idx in range(batch.num_rows):
-                        if num_workers <= 1 or (emitted_idx % num_workers) == worker_id:
-                            item = {cols[c]: py_cols[c][row_idx] for c in range(len(cols))}
-                            yield self.transform(item) if self.transform else item
-                        emitted_idx += 1
+                        item = {cols[c]: py_cols[c][row_idx] for c in range(len(cols))}
+                        yield self.transform(item) if self.transform else item
                 return
 
-        has_limit = _find_top_level_clause(self.sql, "LIMIT") is not None
-        has_group = _find_top_level_clause(self.sql, "GROUP BY") is not None
         if has_limit or has_group:
             res = self.client.query(self.sql)
             cols = res.get("columns", [])
             for r in res.get("rows", []):
-                if num_workers <= 1 or (emitted_idx % num_workers) == worker_id:
-                    yield self._yield_row(cols, r)
-                emitted_idx += 1
+                yield self._yield_row(cols, r)
             return
 
         cursor = expected_next = None
@@ -4467,7 +4621,7 @@ def _is_trajectdb_cargo_toml(path: str) -> bool:
     if not os.path.isfile(path):
         return False
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with io.open(path, "r", encoding="utf-8", errors="replace") as f:
             text = f.read(65536)
     except OSError:
         return False
