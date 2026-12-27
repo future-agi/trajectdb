@@ -3803,6 +3803,265 @@ fn coordinator_simple_merge_alias_of_total_matches_single_node() {
         }
     }
 
+    // 10. Built-in `traces` row-builder columns (`total_tokens`) and undeclared custom-table keys
+    //     (`tok`) are recognized as stored names so rule b does not shadow them.
+    for (sdb, tok) in [(&s0_db, 15u64), (&s1_db, 25u64)] {
+        let sp = trajectdb::Span {
+            trace_id: trajectdb::TraceId::new_random(),
+            span_id: trajectdb::SpanId::new_random(),
+            user_id: "u_tok".into(),
+            name: "trace_tok_check".into(),
+            model: "trace_tok_m".into(),
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000_000_000,
+            input_tokens: tok,
+            output_tokens: 0,
+            cost_usd: 0.25,
+            ..trajectdb::Span::default()
+        };
+        ingest_both(sdb, sp);
+    }
+    let traces_tok_where_sql =
+        "SELECT user_id, sum(total_tokens) AS total_tokens, if(total_tokens > 30, 'big', 'small') AS s FROM traces WHERE user_id = 'u_tok' GROUP BY user_id";
+    let rows_traces_tok_where = assert_rows_parity(
+        &coord,
+        &single,
+        traces_tok_where_sql,
+        1e-9,
+        "alias_total_traces_total_tokens_where",
+    );
+    let expected_u_tok = vec![
+        JsonValue::String("u_tok".into()),
+        JsonValue::Int(40),
+        JsonValue::String("small".into()),
+    ];
+    assert_eq!(
+        rows_traces_tok_where,
+        vec![expected_u_tok.clone()],
+        "traces sum(total_tokens) AS total_tokens must stay 'small' matching single server"
+    );
+    // Also verify the fixed `traces` row-builder column list blocks rule b even when
+    // `total_tokens` does not appear inside any aggregate, WHERE, or GROUP BY clause:
+    // merged count(*) = 2 <= 5, while each trace's stored total_tokens (15 and 25) is > 5 -> `'big'`.
+    let traces_fixed_list_sql =
+        "SELECT user_id, count(*) AS total_tokens, if(total_tokens > 5, 'big', 'small') AS s FROM traces WHERE user_id = 'u_tok' GROUP BY user_id";
+    let rows_traces_fixed = assert_rows_parity(
+        &coord,
+        &single,
+        traces_fixed_list_sql,
+        1e-9,
+        "alias_total_traces_fixed_builder_list",
+    );
+    assert_eq!(
+        rows_traces_fixed,
+        vec![vec![
+            JsonValue::String("u_tok".into()),
+            JsonValue::Int(2),
+            JsonValue::String("big".into()),
+        ]],
+        "traces fixed row-builder list must keep 'big' matching single server"
+    );
+
+    let flex_ddl =
+        "CREATE TABLE flex_tok (k String) ENGINE = MergeTree ORDER BY k SETTINGS allow_extra_columns = 1";
+    run_sql_ok(&coord, flex_ddl);
+    run_sql_ok(&single, flex_ddl);
+    for (addr, ins) in [
+        (&a0, "INSERT INTO flex_tok (k, tok) VALUES ('g', 15)"),
+        (&a1, "INSERT INTO flex_tok (k, tok) VALUES ('g', 25)"),
+    ] {
+        run_sql_ok(addr, ins);
+        run_sql_ok(&single, ins);
+    }
+    let desc_flex = extract_rows(&run_sql_ok(&a0, "DESCRIBE TABLE flex_tok"), "describe flex_tok");
+    assert!(
+        !desc_flex
+            .iter()
+            .any(|r| r.first().and_then(|v| v.as_str()) == Some("tok")),
+        "tok must be an undeclared key omitted by DESCRIBE TABLE flex_tok: {desc_flex:?}"
+    );
+    let rows_flex_tok = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT k, sum(tok) AS tok, if(tok > 30, 'big', 'small') AS s FROM flex_tok GROUP BY k",
+        1e-9,
+        "alias_total_custom_undeclared_tok",
+    );
+    assert_eq!(
+        rows_flex_tok,
+        vec![vec![
+            JsonValue::String("g".into()),
+            JsonValue::Int(40),
+            JsonValue::String("small".into()),
+        ]],
+        "undeclared custom-table key `tok` must stay 'small' matching single server"
+    );
+
+    // 11. When DISTINCT, ORDER BY, and LIMIT BY read no marked item, sort and cut merged groups
+    //     first so a group behind LIMIT that would return 400 does not fail the query.
+    //     `'a_lim'` lives only on shard 0 (rule a succeeds); `'z_lim'` spans shards 0 and 1 with
+    //     differing `cost_usd` (rule d returns 400).
+    for (sdb, model, cost) in [
+        (&s0_db, "a_lim", 1.25f64),
+        (&s0_db, "a_lim", 1.25f64),
+        (&s0_db, "z_lim", 1.11f64),
+        (&s1_db, "z_lim", 2.22f64),
+    ] {
+        let sp = trajectdb::Span {
+            trace_id: trajectdb::TraceId::new_random(),
+            span_id: trajectdb::SpanId::new_random(),
+            name: format!("lim_{model}"),
+            model: model.into(),
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000_000_000,
+            cost_usd: cost,
+            ..trajectdb::Span::default()
+        };
+        ingest_both(sdb, sp);
+    }
+    let lim1_sql =
+        "SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model IN ('a_lim', 'z_lim') GROUP BY model ORDER BY model LIMIT 1";
+    let rows_lim1 = assert_rows_parity(
+        &coord,
+        &single,
+        lim1_sql,
+        1e-9,
+        "alias_total_limit_cuts_off_400_group",
+    );
+    assert_eq!(rows_lim1.len(), 1);
+    assert_eq!(rows_lim1[0][0], JsonValue::String("a_lim".into()));
+    assert!((rows_lim1[0][1].as_f64().unwrap() - 2.50).abs() < 1e-9);
+    assert!((rows_lim1[0][2].as_f64().unwrap() - 1.25).abs() < 1e-9);
+
+    let nolim_sql =
+        "SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model IN ('a_lim', 'z_lim') GROUP BY model ORDER BY model";
+    let (st_nolim, body_nolim) = run_sql_status(&coord, nolim_sql);
+    assert_eq!(
+        st_nolim, 400,
+        "without LIMIT, the z_lim group must return 400, got {st_nolim}: {body_nolim}"
+    );
+    assert!(body_nolim.contains("'r'"), "400 must name `r`: {body_nolim}");
+
+    for lim0_sql in [
+        "SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model IN ('a_lim', 'z_lim') GROUP BY model ORDER BY model LIMIT 0",
+        "SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model IN ('a_lim', 'z_lim') GROUP BY model LIMIT 0",
+    ] {
+        let (st_l0, body_l0) = run_sql_status(&coord, lim0_sql);
+        assert_eq!(
+            st_l0, 200,
+            "LIMIT 0 must return 200 empty without failing on cut-off groups, got {st_l0}: {body_l0}"
+        );
+        let rows_l0 = extract_rows(&trajectdb::codec::json::parse(&body_l0).unwrap(), lim0_sql);
+        assert!(rows_l0.is_empty(), "LIMIT 0 must return 0 rows: {rows_l0:?}");
+    }
+
+    // When ORDER BY reads the marked item (`r`), all groups must be resolved first -> 400.
+    let ord_marked_sql =
+        "SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model IN ('a_lim', 'z_lim') GROUP BY model ORDER BY r LIMIT 1";
+    let (st_om, body_om) = run_sql_status(&coord, ord_marked_sql);
+    assert_eq!(
+        st_om, 400,
+        "ORDER BY marked item must resolve all groups first and return 400, got {st_om}: {body_om}"
+    );
+    assert!(body_om.contains("'r'"), "400 must name `r`: {body_om}");
+
+    // 12. Dictionary functions (`dictGet`, `dictHas`) are excluded from rule b so rules c and d
+    //     decide rather than evaluating NULL / 0 on a coordinator without dictionaries.
+    let create_dict_sql =
+        "CREATE DICTIONARY alias_dict (key String, label String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())";
+    let dict_rows_body =
+        r#"{"rows":[{"key":"m1","label":"lbl_m1"},{"key":"m_dict_diff","label":"lbl_diff"}]}"#;
+    for addr in [&a0, &a1, &a2, &single] {
+        run_sql_ok(addr, create_dict_sql);
+        let (st_dr, body_dr) =
+            http_request(addr, "POST", "/api/v1/dictionaries/alias_dict/rows", dict_rows_body);
+        assert!(
+            (200..300).contains(&st_dr),
+            "load alias_dict rows on {addr} failed ({st_dr}): {body_dr}"
+        );
+    }
+    let dict_get_c_sql =
+        "SELECT model, count(*) AS n, if(n > 5, dictGet('alias_dict', 'label', model), 'few') AS s FROM spans WHERE model = 'm1' GROUP BY model";
+    let rows_dict_get_c = extract_rows(&run_sql_ok(&coord, dict_get_c_sql), "dict_get_rule_c");
+    assert_eq!(
+        rows_dict_get_c,
+        vec![vec![
+            JsonValue::String("m1".into()),
+            JsonValue::Int(9),
+            JsonValue::String("few".into()),
+        ]],
+        "dictGet must skip rule b and keep rule c `'few'`, never NULL"
+    );
+
+    let dict_has_c_sql =
+        "SELECT model, count(*) AS n, if(n > 5, dictHas('alias_dict', model), -1) AS h FROM spans WHERE model = 'm1' GROUP BY model";
+    let rows_dict_has_c = extract_rows(&run_sql_ok(&coord, dict_has_c_sql), "dict_has_rule_c");
+    assert_eq!(
+        rows_dict_has_c,
+        vec![vec![
+            JsonValue::String("m1".into()),
+            JsonValue::Int(9),
+            JsonValue::Int(-1),
+        ]],
+        "dictHas must skip rule b and keep rule c -1, never 0"
+    );
+
+    for (sdb, cnt) in [(&s0_db, 6u64), (&s1_db, 2u64)] {
+        for i in 0..cnt {
+            let sp = trajectdb::Span {
+                trace_id: trajectdb::TraceId::new_random(),
+                span_id: trajectdb::SpanId::new_random(),
+                name: format!("dict_diff_{i}"),
+                model: "m_dict_diff".into(),
+                start_ns: base_ns,
+                end_ns: base_ns + 1_000_000_000,
+                ..trajectdb::Span::default()
+            };
+            ingest_both(sdb, sp);
+        }
+    }
+    let (st_dg_d, body_dg_d) = run_sql_status(
+        &coord,
+        "SELECT model, count(*) AS n, if(n > 5, dictGet('alias_dict', 'label', model), 'few') AS s FROM spans WHERE model = 'm_dict_diff' GROUP BY model",
+    );
+    assert_eq!(
+        st_dg_d, 400,
+        "dictGet with differing shard values must return 400, got {st_dg_d}: {body_dg_d}"
+    );
+    assert!(body_dg_d.contains("'s'"), "400 must name `s`: {body_dg_d}");
+
+    let (st_dh_d, body_dh_d) = run_sql_status(
+        &coord,
+        "SELECT model, count(*) AS n, if(n > 5, dictHas('alias_dict', model), -1) AS h FROM spans WHERE model = 'm_dict_diff' GROUP BY model",
+    );
+    assert_eq!(
+        st_dh_d, 400,
+        "dictHas with differing shard values must return 400, got {st_dh_d}: {body_dh_d}"
+    );
+    assert!(body_dh_d.contains("'h'"), "400 must name `h`: {body_dh_d}");
+
+    // 13. `sumIf(CAST(x AS UInt64), ...)` without a match on `spans` resolves to integer `0`
+    //     (not `0.0`) matching single server without sending DESCRIBE TABLE.
+    let m_before_sumif = read_coordinator_scatter_queries_total(&coord);
+    let rows_sumif_cast = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model, sumIf(CAST(input_tokens AS UInt64), model = 'no_match') AS z FROM spans WHERE model = 'm1' GROUP BY model",
+        1e-9,
+        "spans_sumif_cast_uint64_empty_zero",
+    );
+    let m_after_sumif = read_coordinator_scatter_queries_total(&coord);
+    assert_eq!(
+        rows_sumif_cast,
+        vec![vec![JsonValue::String("m1".into()), JsonValue::Int(0)]],
+        "sumIf(CAST(... AS UInt64), ...) without match on spans must return Int(0), not Float(0.0)"
+    );
+    assert_eq!(
+        m_after_sumif - m_before_sumif,
+        1,
+        "sumIf on built-in spans must not send an extra DESCRIBE scatter query"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

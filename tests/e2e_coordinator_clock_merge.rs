@@ -1123,11 +1123,6 @@ fn coordinator_aggregate_alias_queries_preserve_baseline_behavior() {
             vec!["model", "e", "t"],
             3usize,
         ),
-        (
-            "SELECT model, sum(prompt_tokens) AS prompt_tokens, round(prompt_tokens / 1000, 1) AS k FROM spans GROUP BY model ORDER BY model",
-            vec!["model", "prompt_tokens", "k"],
-            3usize,
-        ),
     ];
     for (sql, expected_cols, expected_rows) in merged_alias_queries {
         let (c_cols, c_rows) = query_ok(fx.coord_addr(), sql);
@@ -1146,6 +1141,16 @@ fn coordinator_aggregate_alias_queries_preserve_baseline_behavior() {
             }
         }
     }
+
+    // Function reading an aggregate alias whose name is read as a column inside an aggregate
+    // skips rule b and returns HTTP 400 naming the column when shards disagree.
+    let shadowed_prompt_sql = "SELECT model, sum(prompt_tokens) AS prompt_tokens, round(prompt_tokens / 1000, 1) AS k FROM spans GROUP BY model ORDER BY model";
+    let (st, _, _, raw) = query_http(fx.coord_addr(), shadowed_prompt_sql);
+    assert_eq!(
+        st, 400,
+        "expected HTTP 400 for `{shadowed_prompt_sql}`, got {st}: {raw}"
+    );
+    assert!(raw.contains("'k'"), "400 must name `k`: {raw}");
 }
 
 /// Compare 3-shard coordinator vs 1-server reference where `clock_col` holds a per-row
