@@ -7626,6 +7626,9 @@ fn pre_check_branch_spans_ingest(
         Err(e) => return map_precheck_db_err(e, true),
     };
     if !spans.is_empty() {
+        if let Err(e) = db.enforce_geo_residency_for_spans(&spans) {
+            return map_precheck_db_err(e, true);
+        }
         let t = db.resolve_existing_branch_tenant(&br, &scope);
         if let Err(e) = db.branches.check_branch_exists(&br, &t) {
             return map_precheck_db_err(e, true);
@@ -7702,6 +7705,9 @@ fn pre_check_otlp_branch_ingest(
         Err(e) => return map_precheck_db_err(e, true),
     };
     if !spans.is_empty() {
+        if let Err(e) = db.enforce_geo_residency_for_spans(&spans) {
+            return map_precheck_db_err(e, true);
+        }
         let eff_tenant = db.resolve_existing_branch_tenant(&br, &scope);
         if let Err(e) = db.branches.check_branch_exists(&br, &eff_tenant) {
             return map_precheck_db_err(e, true);
