@@ -11790,6 +11790,8 @@ impl ColumnarStore {
             prepare,
             before_commit,
             remote_committed,
+            None,
+            None,
             false,
         )? {
             RetentionPurgeOutcome::Committed(outcome) => {
@@ -11803,30 +11805,39 @@ impl ColumnarStore {
 
     /// Retention variant of [`Self::purge_mounted_segments_with_progress`]: also processes
     /// manifest-backed segments that have a local copy on disk or zero live rows, unconditionally
-    /// schedules local unlink on drop for retired segments, and returns replaced/removed file pairs
-    /// plus retired remote object handles for deferred deletion outside the DB write lock.
+    /// schedules local unlink on drop for retired segments, returns replaced/removed file pairs
+    /// plus retired remote object handles for deferred deletion outside the DB write lock, sets
+    /// `remote_attempted` before calling the shared-manifest CAS commit, and appends any orphan
+    /// uploaded remote keys to `orphan_uploaded` for deletion after the caller drops its locks.
     pub(crate) fn purge_mounted_segments_for_retention<S>(
         &mut self,
         state: &mut S,
         prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
         before_commit: impl FnOnce(&mut S) -> Result<()>,
         remote_committed: &mut bool,
+        remote_attempted: &mut bool,
+        orphan_uploaded: &mut Vec<RemoteSegmentHandle>,
     ) -> Result<RetentionPurgeOutcome> {
         self.purge_mounted_segments_inner(
             state,
             prepare,
             before_commit,
             remote_committed,
+            Some(remote_attempted),
+            Some(orphan_uploaded),
             true,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn purge_mounted_segments_inner<S>(
         &mut self,
         state: &mut S,
         mut prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
         before_commit: impl FnOnce(&mut S) -> Result<()>,
         remote_committed: &mut bool,
+        mut remote_attempted: Option<&mut bool>,
+        mut deferred_orphan_uploads: Option<&mut Vec<RemoteSegmentHandle>>,
         for_retention: bool,
     ) -> Result<RetentionPurgeOutcome> {
         let mut replacements: HashMap<usize, Option<Arc<ColumnarSegment>>> = HashMap::new();
@@ -12026,7 +12037,11 @@ impl ColumnarStore {
                         })();
                         if let Err(e) = upload_res {
                             for k in uploaded_keys_for_cleanup {
-                                let _ = store.delete(&k);
+                                if let Some(ref mut out) = deferred_orphan_uploads {
+                                    out.push((k, store.clone()));
+                                } else {
+                                    let _ = store.delete(&k);
+                                }
                             }
                             return Err(e);
                         }
@@ -12036,6 +12051,9 @@ impl ColumnarStore {
                         crate::fault_hooks::crash_point(
                             "purge_mounted_before_remote_manifest_commit",
                         );
+                        if let Some(ref mut attempted) = remote_attempted {
+                            **attempted = true;
+                        }
                         let cas_outcome = catalog.replace_segments_cas_with_catalog_v3(
                             self.remote_manifest_writer_id.as_deref(),
                             &remove_keys,
@@ -12045,12 +12063,23 @@ impl ColumnarStore {
                             16,
                             require_listed,
                         )?;
-                        if matches!(
-                            cas_outcome,
-                            crate::storage::compactor::ReplaceSegmentsCasOutcome::ListChanged
-                        ) {
+                        if let crate::storage::compactor::ReplaceSegmentsCasOutcome::ListChanged {
+                            listed_add_keys,
+                        } = cas_outcome
+                        {
+                            let keep_tidx: HashSet<String> = listed_add_keys
+                                .iter()
+                                .map(|k| tidx_key_for_segment_key(k))
+                                .collect();
                             for k in uploaded_keys_for_cleanup {
-                                let _ = store.delete(&k);
+                                if listed_add_keys.contains(&k) || keep_tidx.contains(&k) {
+                                    continue;
+                                }
+                                if let Some(ref mut out) = deferred_orphan_uploads {
+                                    out.push((k, store.clone()));
+                                } else {
+                                    let _ = store.delete(&k);
+                                }
                             }
                             return Ok(RemoteSyncOutcome::ListChanged);
                         }

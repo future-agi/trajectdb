@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2736,13 +2736,19 @@ fn apply_retention_manifest_refresh_preserves_in_flight_custom_table_row() {
         .expect("create compactor"),
     );
     let comp_key_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cas_calls = Arc::new(AtomicUsize::new(0));
     let compacted_once = Arc::new(AtomicBool::new(false));
     {
         let comp = Arc::clone(&compactor);
         let key_slot = Arc::clone(&comp_key_slot);
+        let calls = Arc::clone(&cas_calls);
         let flag = Arc::clone(&compacted_once);
         *hook_store.on_before_manifest_cas.lock().unwrap() = Some(Arc::new(move |_| {
-            if !flag.swap(true, Ordering::AcqRel) {
+            // Call 1 is the initial `self.flush()` at the start of `apply_retention_once`
+            // (flushing `ret_notes`); skip it and compact on call 2 (retention's own manifest CAS)
+            // so the retention attempt hits `ListChanged`, refreshes, and retries on a second attempt.
+            let n = calls.fetch_add(1, Ordering::AcqRel) + 1;
+            if n == 2 && !flag.swap(true, Ordering::AcqRel) {
                 let comp_rep = comp.compact_once(2, 100_000).expect("hook compact A + B");
                 assert!(comp_rep.committed);
                 *key_slot.lock().unwrap() = comp_rep.output_key;
@@ -2776,6 +2782,15 @@ fn apply_retention_manifest_refresh_preserves_in_flight_custom_table_row() {
         .apply_retention(None, None, Some(now))
         .expect("apply_retention with in-flight custom table insert");
 
+    assert!(
+        compacted_once.load(Ordering::Acquire),
+        "store hook must have compacted A + B during retention's manifest CAS"
+    );
+    assert!(
+        cas_calls.load(Ordering::Acquire) >= 3,
+        "retention must perform a second attempt after ListChanged (saw {} manifest CAS calls)",
+        cas_calls.load(Ordering::Acquire)
+    );
     assert!(
         inserted_during_run.load(Ordering::Acquire),
         "store hook must have inserted the custom-table row during refresh"
@@ -4306,4 +4321,233 @@ fn optimize_preserves_duplicate_id_bucket_segment_during_concurrent_lww_update()
 
     let reopened = open_writer();
     assert_expected_state(&reopened, "after-reopen", &expected);
+}
+
+#[test]
+fn apply_retention_list_changed_preserves_listed_replacement_and_tidx() {
+    use trajectdb::storage::compactor::{ManifestCatalog, ReplaceSegmentsCasOutcome};
+
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let store: Arc<dyn ObjectStore> = Arc::clone(&mem) as Arc<dyn ObjectStore>;
+    let prefix = "ret-list-changed-keep-listed";
+    let dir = TempDir::new("ret-lc-keep");
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    let writer = open_primary_writer(dir.path(), &store, prefix, true);
+    let mut seg_a = make_user_spans(1, 2, old_ns, "keep");
+    seg_a.extend(make_user_spans(2, 2, old_ns + 1_000, "old"));
+    writer.ingest_spans(seg_a).expect("ingest A");
+    writer.flush().expect("flush A");
+    let mut seg_b = make_user_spans(3, 2, old_ns + 2_000, "keep");
+    seg_b.extend(make_user_spans(4, 2, old_ns + 3_000, "old"));
+    writer.ingest_spans(seg_b).expect("ingest B");
+    writer.flush().expect("flush B");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let base = catalog.load_latest().unwrap().unwrap();
+    let base_segs = base.all_segments(store.as_ref()).unwrap();
+    assert_eq!(base_segs.len(), 2);
+
+    // Simulate two replacements (add_1 and add_2) where an earlier ambiguous write landed both
+    // and a compactor then replaced add_2 while add_1 stayed listed.
+    let add_1_key = catalog.segment_key(101);
+    let add_2_key = catalog.segment_key(102);
+    store.put(&add_1_key, b"seg-101-bytes").unwrap();
+    store
+        .put(&format!("{}.tidx", add_1_key.trim_end_matches(".tseg")), b"tidx-101")
+        .unwrap();
+    store.put(&add_2_key, b"seg-102-bytes").unwrap();
+    let mut entry_1 = base_segs[0].clone();
+    entry_1.segment_id = 101;
+    entry_1.object_key = add_1_key.clone();
+    let mut entry_2 = base_segs[1].clone();
+    entry_2.segment_id = 102;
+    entry_2.object_key = add_2_key.clone();
+
+    let remove_keys: Vec<String> = base_segs.iter().map(|s| s.object_key.clone()).collect();
+    let _ = catalog
+        .replace_segments_cas(None, &remove_keys, std::slice::from_ref(&entry_1), base.flushed_lsn, 8)
+        .unwrap();
+
+    let outcome = catalog
+        .replace_segments_cas_with_catalog_v3(
+            None,
+            &remove_keys,
+            &[entry_1, entry_2],
+            &[],
+            base.flushed_lsn,
+            4,
+            true,
+        )
+        .unwrap();
+    match outcome {
+        ReplaceSegmentsCasOutcome::ListChanged { listed_add_keys } => {
+            assert!(
+                listed_add_keys.contains(&add_1_key),
+                "ListChanged must report already-listed replacement key {add_1_key}: {listed_add_keys:?}"
+            );
+            assert!(
+                !listed_add_keys.contains(&add_2_key),
+                "unlisted replacement key {add_2_key} must not be reported as listed"
+            );
+        }
+        other => panic!("expected ListChanged, got {other:?}"),
+    }
+    assert!(store.exists(&add_1_key).unwrap());
+    assert!(
+        store
+            .exists(&format!("{}.tidx", add_1_key.trim_end_matches(".tseg")))
+            .unwrap()
+    );
+    drop(writer);
+}
+
+#[test]
+fn apply_retention_ambiguous_manifest_ivf_excludes_expired_spans_after_retry_and_reopen() {
+    use trajectdb::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let dim = 8usize;
+    let unit_vec = |idx: usize| -> Vec<f32> {
+        let mut v = vec![0.0f32; dim];
+        v[idx % dim] = 1.0;
+        v
+    };
+
+    for (label, cas_mode) in [("lost_answer_err", 1u64), ("not_written_false", 2u64)] {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = format!("ret-ambig-ivf/{label}");
+        let writer_dir = TempDir::new(&format!("ret-ambig-ivf-{label}"));
+
+        let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        let mut expired_spans = make_user_spans(10, 5, old_ns, "old");
+        let mut ivf_items = Vec::new();
+        let mut expired_ids = Vec::new();
+        for (i, sp) in expired_spans.iter_mut().enumerate() {
+            let v = unit_vec(i);
+            sp.input_messages = vec![trajectdb::model::span::ChatMessage {
+                role: "user".into(),
+                content: format!("expired_ivf_tok_{i}"),
+                parts: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            }];
+            sp.output_text = format!("expired_ivf_out_{i}");
+            sp.embedding = Some(v.clone());
+            expired_ids.push(sp.span_id);
+            ivf_items.push(IvfVectorItem {
+                trace_id: sp.trace_id,
+                span_id: sp.span_id,
+                tenant_id: String::new(),
+                vector: v,
+            });
+        }
+        let mut kept_spans = make_user_spans(20, 2, old_ns + 10_000, "keep");
+        for (i, sp) in kept_spans.iter_mut().enumerate() {
+            let v = unit_vec(5 + i);
+            sp.input_messages = vec![trajectdb::model::span::ChatMessage {
+                role: "user".into(),
+                content: format!("kept_ivf_tok_{i}"),
+                parts: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            }];
+            sp.output_text = format!("kept_ivf_out_{i}");
+            sp.embedding = Some(v.clone());
+            ivf_items.push(IvfVectorItem {
+                trace_id: sp.trace_id,
+                span_id: sp.span_id,
+                tenant_id: String::new(),
+                vector: v,
+            });
+        }
+        writer.ingest_spans(expired_spans).expect("ingest expired");
+        writer.flush().expect("flush expired");
+        writer.ingest_spans(kept_spans).expect("ingest kept");
+        writer.flush().expect("flush kept");
+
+        let ivf_cfg = IvfBuildConfig {
+            dim,
+            nlist: 2,
+            ..IvfBuildConfig::default()
+        };
+        writer
+            .build_ivf_vector_index(&ivf_items, &ivf_cfg)
+            .expect("build .tivf");
+        assert!(
+            writer
+                .search_vector_ivf(&unit_vec(0), 10, 0, None)
+                .unwrap()
+                .0
+                .iter()
+                .any(|h| h.span_id == expired_ids[0]),
+            "{label}: expired span 0 must be indexed in .tivf before retention"
+        );
+
+        writer
+            .set_retention_policy(retention_keep_policy_1d(now))
+            .expect("set policy");
+        hook_store
+            .ambiguous_manifest_cas_mode
+            .store(cas_mode, Ordering::Release);
+
+        if cas_mode == 1 {
+            let err = writer
+                .apply_retention(None, None, Some(now))
+                .expect_err("lost answer must return error on first run");
+            assert!(matches!(err, DbError::Storage(_)), "{label}: got {err:?}");
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("second run must succeed");
+        } else {
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("single run with Ok(false) must succeed");
+        }
+
+        let assert_no_expired_hits = |db: &TrajectDb, phase: &str| {
+            for (i, &sid) in expired_ids.iter().enumerate() {
+                let (ivf_hits, _) = db.search_vector_ivf(&unit_vec(i), 10, 0, None).unwrap();
+                assert!(
+                    !ivf_hits.iter().any(|h| h.span_id == sid),
+                    "{label}/{phase}: IVF search must not return expired span {i}"
+                );
+                let raw_hits = db.search_vector_raw(&unit_vec(i), 10).unwrap();
+                assert!(
+                    !raw_hits.iter().any(|h| h.span_id == sid),
+                    "{label}/{phase}: vector search must not return expired span {i}"
+                );
+                let ft_hits = db
+                    .search_fulltext(&format!("expired_ivf_tok_{i}"), 10)
+                    .unwrap();
+                assert!(
+                    !ft_hits.iter().any(|h| h.doc_ref.span_id == sid),
+                    "{label}/{phase}: fulltext search must not return expired span {i}"
+                );
+            }
+            assert_eq!(
+                count_rows(db, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+                2,
+                "{label}/{phase}: kept spans must survive"
+            );
+            assert_eq!(
+                count_rows(db, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+                0,
+                "{label}/{phase}: expired spans must be gone"
+            );
+        };
+
+        assert_no_expired_hits(&writer, "before_reopen");
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_no_expired_hits(&reopened, "after_reopen");
+        drop(reopened);
+    }
 }

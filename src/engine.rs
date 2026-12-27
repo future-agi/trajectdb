@@ -23302,10 +23302,12 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let now = now_ns.unwrap_or_else(now_unix_nanos);
 
+        let mut abandoned_ivf_ids: HashSet<[u8; 24]> = HashSet::new();
         for attempt in 0..MAX_RETENTION_MANIFEST_ATTEMPTS {
-            match self.apply_retention_once(cold_store, tape_dir, now)? {
+            match self.apply_retention_once(cold_store, tape_dir, now, &abandoned_ivf_ids)? {
                 RetentionAttemptOutcome::Done(report) => return Ok(report),
-                RetentionAttemptOutcome::ListChanged => {
+                RetentionAttemptOutcome::ListChanged(attempt_ids) => {
+                    abandoned_ivf_ids.extend(attempt_ids);
                     if attempt + 1 >= MAX_RETENTION_MANIFEST_ATTEMPTS {
                         return Err(DbError::Storage(format!(
                             "apply_retention exceeded {MAX_RETENTION_MANIFEST_ATTEMPTS} attempts due to concurrent object-store manifest updates"
@@ -23335,6 +23337,7 @@ impl TrajectDb {
         cold_store: Option<&dyn ObjectStore>,
         tape_dir: Option<&Path>,
         now: u64,
+        prior_abandoned_ivf_ids: &HashSet<[u8; 24]>,
     ) -> Result<RetentionAttemptOutcome> {
         self.flush()?;
 
@@ -23353,6 +23356,7 @@ impl TrajectDb {
         // live-only `.tseg` files (preserving tier metadata), while partially deleted
         // shared-manifest segments are left alone in Phase 0.
         let mut phase0_deferred_remotes = Vec::new();
+        let mut phase0_orphan_uploads = Vec::new();
         let phase0_res: Result<bool> = (|| {
             let _publish_guard = self
                 .s3_publish_lock
@@ -23406,6 +23410,7 @@ impl TrajectDb {
                 .collect();
             if !phase0_manifest_zero_live.is_empty() {
                 let mut phase0_remote_committed = false;
+                let mut phase0_remote_attempted = false;
                 let purge_res = db
                     .columnar
                     .purge_mounted_segments_for_retention(
@@ -23420,6 +23425,8 @@ impl TrajectDb {
                         },
                         |_| Ok(()),
                         &mut phase0_remote_committed,
+                        &mut phase0_remote_attempted,
+                        &mut phase0_orphan_uploads,
                     )
                     .map_err(map_retention_remote_purge_error);
                 match purge_res {
@@ -23526,8 +23533,9 @@ impl TrajectDb {
             Ok(false)
         })();
         delete_deferred_reclaimed_remotes(phase0_deferred_remotes);
+        delete_orphan_uploaded_keys(phase0_orphan_uploads);
         if phase0_res? {
-            return Ok(RetentionAttemptOutcome::ListChanged);
+            return Ok(RetentionAttemptOutcome::ListChanged(HashSet::new()));
         }
 
         // Phase 1: Snapshot candidate segments under brief READ lock (plain cold uploads and tape
@@ -23750,6 +23758,66 @@ impl TrajectDb {
             && crate::cluster::apply_level::replicated_node_local_halt_active();
         let halt_on_rule_read =
             halt_on_read || (!in_replicated && !legacy_branch_pinned_retention);
+        // Cheap pre-scan manifest check: load the shared manifest once right after locking and
+        // before the potentially expensive rule scan so a stale segment list triggers a retry
+        // before scanning every segment.
+        let pre_scan_manifest_seg_prefix =
+            manifest_segments_prefix_for(&db.config.object_store_prefix);
+        if db.config.object_store_primary
+            && let Some(ref pre_store) = db.cold_store
+            && (!rule_eval_expire_sids.is_empty() || !expire_sids.is_empty())
+        {
+            let target_manifest_keys: Vec<String> = rule_eval_expire_sids
+                .iter()
+                .chain(expire_sids.iter())
+                .filter_map(|(sid, seg_path)| {
+                    db.columnar
+                        .segments
+                        .iter()
+                        .find(|s| {
+                            s.zonemap.segment_id == *sid
+                                && (!expiry_by_file || s.path == *seg_path)
+                        })
+                        .filter(|s| is_manifest_backed_segment(s, &pre_scan_manifest_seg_prefix))
+                        .and_then(|s| s.remote_key.clone())
+                })
+                .collect();
+            if !target_manifest_keys.is_empty() {
+                let pre_cat = crate::storage::compactor::ManifestCatalog::new(
+                    Arc::clone(pre_store),
+                    &db.config.object_store_prefix,
+                )
+                .with_key_ring(db.config.resolved_key_ring());
+                if let Some(latest_manifest) =
+                    pre_cat.load_latest().map_err(map_retention_remote_purge_error)?
+                {
+                    let listed_keys: HashSet<String> = latest_manifest
+                        .all_segments(pre_store.as_ref())
+                        .map_err(map_retention_remote_purge_error)?
+                        .into_iter()
+                        .map(|e| e.object_key)
+                        .collect();
+                    if !target_manifest_keys.iter().all(|k| listed_keys.contains(k)) {
+                        drop(db);
+                        drop(_publish_guard);
+                        let mut all_attempt_cold_keys = stale_cold_keys;
+                        all_attempt_cold_keys.extend(
+                            live_cold_uploaded
+                                .into_iter()
+                                .map(|(_, key, use_attached)| (key, use_attached)),
+                        );
+                        cleanup_stale_retention_artifacts(
+                            tape_path_written,
+                            all_attempt_cold_keys,
+                            attached_cold.as_ref(),
+                            cold_store,
+                        );
+                        return Ok(RetentionAttemptOutcome::ListChanged(HashSet::new()));
+                    }
+                }
+            }
+        }
+
         let mut trace_matched_rules: HashMap<TraceId, Vec<bool>> = HashMap::new();
         let mut trace_max_start: HashMap<TraceId, u64> = HashMap::new();
         if !rule_eval_expire_sids.is_empty() && !policy.rules.is_empty() {
@@ -24099,6 +24167,8 @@ impl TrajectDb {
         }
 
         let mut remote_manifest_committed = false;
+        let mut remote_manifest_attempted = false;
+        let mut orphan_uploaded_keys: Vec<(String, Arc<dyn ObjectStore>)> = Vec::new();
         let mut committed_expired_ivf_ids: HashSet<[u8; 24]> = HashSet::new();
         let mut pending_manifest_deletes: Vec<(String, Arc<dyn ObjectStore>)> = Vec::new();
         let mut pending_cold_deletes: Vec<(String, Arc<dyn ObjectStore>)> = Vec::new();
@@ -24126,6 +24196,8 @@ impl TrajectDb {
                     },
                     |_| Ok(()),
                     &mut remote_manifest_committed,
+                    &mut remote_manifest_attempted,
+                    &mut orphan_uploaded_keys,
                 )
                 .map_err(map_retention_remote_purge_error);
 
@@ -24135,7 +24207,13 @@ impl TrajectDb {
                     manifest_purge_pairs = outcome.pairs;
                 }
                 Ok(crate::storage::columnar_seg::RetentionPurgeOutcome::ListChanged) => {
-                    if let Some(snap) = prev_ivf_journal_snap {
+                    // Only roll back IVF exclusions when the manifest CAS was never attempted;
+                    // once a CAS attempt was sent its write may already have taken the segment
+                    // off the shared manifest (for example, an ambiguous "not written" reply).
+                    if !remote_manifest_committed
+                        && !remote_manifest_attempted
+                        && let Some(snap) = prev_ivf_journal_snap
+                    {
                         let _ = restore_ivf_exclusions_snapshot(
                             &db.config.data_dir,
                             snap,
@@ -24156,10 +24234,15 @@ impl TrajectDb {
                         attached_cold.as_ref(),
                         cold_store,
                     );
-                    return Ok(RetentionAttemptOutcome::ListChanged);
+                    delete_orphan_uploaded_keys(orphan_uploaded_keys);
+                    return Ok(RetentionAttemptOutcome::ListChanged(expired_ivf_ids));
                 }
                 Err(storage_err) => {
+                    // Do not restore IVF exclusions when the bucket outcome is unknown
+                    // (`remote_manifest_attempted`), so expired spans stay excluded across
+                    // retries and restarts even if the bucket wrote the list and lost the reply.
                     if !remote_manifest_committed
+                        && !remote_manifest_attempted
                         && let Some(snap) = prev_ivf_journal_snap
                     {
                         let _ = restore_ivf_exclusions_snapshot(
@@ -24186,6 +24269,7 @@ impl TrajectDb {
                         attached_cold.as_ref(),
                         cold_store,
                     );
+                    delete_orphan_uploaded_keys(orphan_uploaded_keys);
                     return Err(storage_err);
                 }
             }
@@ -24590,10 +24674,33 @@ impl TrajectDb {
             }
         }
 
-        let retention_rebuild_res = if expired > 0 && !expired_ivf_ids.is_empty() {
+        let mut rebuild_ivf_ids: HashSet<[u8; 24]> = if expired > 0 {
+            expired_ivf_ids
+        } else {
+            HashSet::new()
+        };
+        let mut candidate_dead_ids: HashSet<[u8; 24]> = prior_abandoned_ivf_ids.clone();
+        if let Ok(journal) = load_ivf_exclusions(&db.config.data_dir, ret_kr.as_ref())
+            && !journal.excluded_ids.is_empty()
+        {
+            let tivf_path = db.config.data_dir.join("indexes").join("vectors.tivf");
+            let cur_fp = tivf_path
+                .exists()
+                .then(|| IvfVectorIndex::file_fingerprint(&tivf_path).ok())
+                .flatten();
+            if journal.applied_fp != cur_fp {
+                candidate_dead_ids.extend(journal.excluded_ids);
+            }
+        }
+        candidate_dead_ids.retain(|id| !rebuild_ivf_ids.contains(id));
+        let dead_abandoned_ids = filter_non_living_span_ids(&db, candidate_dead_ids);
+        let has_dead_abandoned_ivf = !dead_abandoned_ids.is_empty();
+        rebuild_ivf_ids.extend(dead_abandoned_ids);
+
+        let retention_rebuild_res = if !rebuild_ivf_ids.is_empty() {
             rebuild_secondary_indexes_inner_with_ivf_exclusions(
                 &mut db,
-                &expired_ivf_ids,
+                &rebuild_ivf_ids,
                 &HashSet::new(),
             )
         } else {
@@ -24605,6 +24712,7 @@ impl TrajectDb {
             || moved_tape > 0
             || expired > 0
             || manifest_purge_committed
+            || has_dead_abandoned_ivf
         {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
@@ -63651,7 +63759,83 @@ fn is_manifest_backed_segment(
 
 enum RetentionAttemptOutcome {
     Done(JsonValue),
-    ListChanged,
+    ListChanged(HashSet<[u8; 24]>),
+}
+
+/// Delete unlisted remote objects (already enumerating both `.tseg` and `.tidx` keys) outside
+/// database and publish locks; best-effort because manifest GC reclaims any refused deletes.
+fn delete_orphan_uploaded_keys(orphans: Vec<(String, Arc<dyn ObjectStore>)>) {
+    for (rkey, store) in orphans {
+        if let Err(err) = store.delete(&rkey) {
+            eprintln!(
+                "[trajectdb] warning: failed to delete orphan retention object '{rkey}': {err}"
+            );
+        }
+    }
+}
+
+/// Return the subset of packed `(trace_id, span_id)` IDs in `candidates` that have no living span
+/// row anywhere in `db` (memtable or mounted columnar segments).
+fn filter_non_living_span_ids(
+    db: &DbInner,
+    mut candidates: HashSet<[u8; 24]>,
+) -> HashSet<[u8; 24]> {
+    if candidates.is_empty() {
+        return candidates;
+    }
+    for sp in db.snapshot_all_memtable() {
+        if !sp.is_lww_deleted() {
+            candidates.remove(&pack_ivf_id(sp.trace_id, sp.span_id));
+            if candidates.is_empty() {
+                return candidates;
+            }
+        }
+    }
+    let mut id_mask = crate::storage::columnar_seg::ColMask::default();
+    id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+    id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+    for seg in &db.columnar.segments {
+        if candidates.is_empty() {
+            break;
+        }
+        let n = seg.zonemap.row_count as usize;
+        if n == 0 || seg.live_row_count() == 0 {
+            continue;
+        }
+        let may_hit = candidates.iter().any(|id| {
+            let mut tid = [0u8; 16];
+            let mut sid = [0u8; 8];
+            tid.copy_from_slice(&id[..16]);
+            sid.copy_from_slice(&id[16..24]);
+            seg.zonemap.may_match_trace(&TraceId(tid))
+                && seg.zonemap.may_match_span(&SpanId(sid))
+        });
+        if !may_hit {
+            continue;
+        }
+        let Ok(proj) = seg.read_projected_columns(id_mask) else {
+            // Fail safe: if a segment cannot be read, treat its potential hits as possibly alive
+            // rather than excluding a living span.
+            candidates.retain(|id| {
+                let mut tid = [0u8; 16];
+                let mut sid = [0u8; 8];
+                tid.copy_from_slice(&id[..16]);
+                sid.copy_from_slice(&id[16..24]);
+                !(seg.zonemap.may_match_trace(&TraceId(tid))
+                    && seg.zonemap.may_match_span(&SpanId(sid)))
+            });
+            continue;
+        };
+        if let (Some(tids), Some(sids)) = (proj.trace_ids.as_ref(), proj.span_ids.as_ref()) {
+            let limit = n.min(tids.len()).min(sids.len());
+            for i in 0..limit {
+                if !seg.is_row_deleted(i) {
+                    candidates.remove(&pack_ivf_id(tids[i], sids[i]));
+                }
+            }
+        }
+    }
+    candidates
 }
 
 fn map_retention_remote_purge_error(err: DbError) -> DbError {

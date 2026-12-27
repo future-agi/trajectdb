@@ -578,19 +578,24 @@ impl ObjectStoreManifest {
     }
 }
 
-/// Manages versioned manifests under `{prefix}/manifests/v{epoch:016}.json` using S3 conditional CAS
-/// plus an O(1) `{prefix}/manifests/_latest` hint pointer with forward `HEAD` probing!
 /// Result of [`ManifestCatalog::replace_segments_cas_with_catalog_v3`].
 #[derive(Debug, Clone)]
 pub enum ReplaceSegmentsCasOutcome {
     /// The manifest update committed (or was already committed by an earlier ambiguous attempt).
     Committed(Box<ObjectStoreManifest>),
     /// With `require_listed = true`, at least one key in `remove_keys` was no longer present on
-    /// the freshly loaded manifest and not all `add_segments` were already present on it; nothing
-    /// was written.
-    ListChanged,
+    /// the freshly loaded manifest and the prior write had not landed completely (either at least
+    /// one removed key is still listed, `add_segments` is empty, or not all `add_segments` are
+    /// present); nothing was written. `listed_add_keys` carries any keys from `add_segments`
+    /// already present on that manifest so callers keep those live objects and their `.tidx`
+    /// sidecars during orphan cleanup.
+    ListChanged {
+        listed_add_keys: HashSet<String>,
+    },
 }
 
+/// Manages versioned manifests under `{prefix}/manifests/v{epoch:016}.json` using S3 conditional CAS
+/// plus an O(1) `{prefix}/manifests/_latest` hint pointer with forward `HEAD` probing!
 pub struct ManifestCatalog {
     /// Pending writer checkpoint and whether custom tables still need to be published.
     pub(crate) raft_publish: Option<(RaftCheckpoint, bool)>,
@@ -1373,7 +1378,7 @@ impl ManifestCatalog {
             false,
         )? {
             ReplaceSegmentsCasOutcome::Committed(manifest) => Ok(*manifest),
-            ReplaceSegmentsCasOutcome::ListChanged => Err(DbError::Storage(
+            ReplaceSegmentsCasOutcome::ListChanged { .. } => Err(DbError::Storage(
                 "manifest changed unexpectedly during replace_segments_cas".into(),
             )),
         }
@@ -1385,10 +1390,12 @@ impl ManifestCatalog {
     ///
     /// When `require_listed` is `true`, each CAS round verifies that every key in `remove_keys` is
     /// still listed on the freshly loaded manifest. If any key is absent:
-    /// - when `add_segments` is non-empty and every key of `add_segments` is already present on
-    ///   that manifest, the prior attempt's write already landed and this returns
-    ///   [`ReplaceSegmentsCasOutcome::Committed`] with that manifest;
-    /// - otherwise nothing is written and this returns [`ReplaceSegmentsCasOutcome::ListChanged`].
+    /// - when no key in `remove_keys` is still listed, `add_segments` is non-empty, and every key
+    ///   of `add_segments` is already present on that manifest, the prior attempt's write already
+    ///   landed and this returns [`ReplaceSegmentsCasOutcome::Committed`] with that manifest;
+    /// - otherwise nothing is written and this returns
+    ///   [`ReplaceSegmentsCasOutcome::ListChanged`] carrying any keys from `add_segments` already
+    ///   present on that manifest so the caller preserves them and their `.tidx` sidecars.
     #[allow(clippy::too_many_arguments)]
     pub fn replace_segments_cas_with_catalog_v3(
         &self,
@@ -1470,7 +1477,9 @@ impl ManifestCatalog {
                         }
                         return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(base)));
                     }
-                    return Ok(ReplaceSegmentsCasOutcome::ListChanged);
+                    return Ok(ReplaceSegmentsCasOutcome::ListChanged {
+                        listed_add_keys: found_add_keys,
+                    });
                 }
             }
             for s in base.segments {
