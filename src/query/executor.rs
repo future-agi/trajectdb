@@ -31517,14 +31517,14 @@ fn rewrite_single_added_default_part(
     if probe_ctx.has_prefilter_probe_error() {
         return replace_added_defaults_value(part, ctx, defaults, &[]);
     }
-    if expr_val_truthy(&part_attr, &def_res, &probe_ctx) {
+    if expr_val_truthy(&part_attr, &def_res, &default_row, &probe_ctx) {
         return Expr::Binary {
             left: Box::new(attr_is_null_expr(col_low, false)),
             op: BinOp::Or,
             right: Box::new(part_attr),
         };
     }
-    let def_false = expr_val_non_null_falsy(&part_attr, &def_res, &probe_ctx);
+    let def_false = expr_val_non_null_falsy(&part_attr, &def_res, &default_row, &probe_ctx);
     if under_not && def_false {
         return Expr::Binary {
             left: Box::new(attr_is_null_expr(col_low, true)),
@@ -31538,7 +31538,7 @@ fn rewrite_single_added_default_part(
     if probe_ctx2.has_prefilter_probe_error() {
         return replace_added_defaults_value(part, ctx, defaults, &[]);
     }
-    if expr_val_truthy(&part_attr, &null_res, &probe_ctx2) {
+    if expr_val_truthy(&part_attr, &null_res, &null_row, &probe_ctx2) {
         if under_not {
             return replace_added_defaults_value(part, ctx, defaults, &[]);
         }
@@ -31548,7 +31548,7 @@ fn rewrite_single_added_default_part(
             right: Box::new(part_attr),
         };
     }
-    if under_not && expr_val_non_null_falsy(&part_attr, &null_res, &probe_ctx2) {
+    if under_not && expr_val_non_null_falsy(&part_attr, &null_res, &null_row, &probe_ctx2) {
         return replace_added_defaults_value(part, ctx, defaults, &[]);
     }
     if col_low == "is_deleted" {
@@ -81795,7 +81795,7 @@ fn execute_aggregation(
                 if gi < active_k {
                     sort_env
                         .entry(g.clone())
-                        .or_insert_with(|| eval_expr(ge, first, eval_ctx));
+                        .or_insert_with(|| eval_expr(ge, first, sort_eval_ctx));
                 } else {
                     sort_env.entry(g.clone()).or_insert(JsonValue::Null);
                 }
@@ -81837,7 +81837,7 @@ fn execute_aggregation(
                         if gi < active_k {
                             group_rows
                                 .first()
-                                .map(|first| eval_expr(&resolved_gb[gi], first, eval_ctx))
+                                .map(|first| eval_expr(&resolved_gb[gi], first, sort_eval_ctx))
                                 .unwrap_or(JsonValue::Null)
                         } else {
                             JsonValue::Null
@@ -81870,7 +81870,7 @@ fn execute_aggregation(
                         if gi < active_k {
                             group_rows
                                 .first()
-                                .map(|first| eval_expr(&resolved_gb[gi], first, eval_ctx))
+                                .map(|first| eval_expr(&resolved_gb[gi], first, sort_eval_ctx))
                                 .unwrap_or(JsonValue::Null)
                         } else {
                             JsonValue::Null
@@ -81993,11 +81993,11 @@ fn execute_aggregation(
             let rollup_lookup = make_group_key_lookup(k);
             let mut rollup_agg_ctx = with_agg_group_key_lookup(ctx, rollup_lookup.clone());
             if let Some(ref am) = rollup_attr_maps {
-                rollup_agg_ctx.attr_maps = Some(Arc::clone(am));
+                rollup_agg_ctx.to_mut().attr_maps = Some(Arc::clone(am));
             }
             let mut rollup_having_ctx = with_agg_group_key_lookup(having_ctx, rollup_lookup);
             if let Some(ref am) = rollup_attr_maps {
-                rollup_having_ctx.attr_maps = Some(Arc::clone(am));
+                rollup_having_ctx.to_mut().attr_maps = Some(Arc::clone(am));
             }
             let mut prefix_groups: HashMap<Vec<TypedGroupKey>, Vec<&RowMap>> = HashMap::new();
             let mut prefix_order: Vec<Vec<TypedGroupKey>> = Vec::new();
@@ -82007,12 +82007,12 @@ fn execute_aggregation(
                 prefix_groups.insert(Vec::new(), all_refs);
             } else {
                 for (ri, r) in rows.iter().enumerate() {
-                    agg_row_check(ri, rollup_ctx, qctx)?;
+                    agg_row_check(ri, &rollup_agg_ctx, qctx)?;
                     let pkey: Vec<TypedGroupKey> = resolved_gb[..k]
                         .iter()
-                        .map(|ge| to_group_key(&eval_expr_temp(ge, r, rollup_ctx)))
+                        .map(|ge| to_group_key(&eval_expr_temp(ge, r, &rollup_agg_ctx)))
                         .collect();
-                    agg_finish_eval_error(rollup_ctx)?;
+                    agg_finish_eval_error(&rollup_agg_ctx)?;
                     if !prefix_groups.contains_key(&pkey) {
                         prefix_order.push(pkey.clone());
                     }
@@ -82020,7 +82020,7 @@ fn execute_aggregation(
                 }
             }
             for (pi, pkey) in prefix_order.into_iter().enumerate() {
-                agg_row_check(pi, rollup_ctx, qctx)?;
+                agg_row_check(pi, &rollup_agg_ctx, qctx)?;
                 let Some(sub_rows) = prefix_groups.remove(&pkey) else {
                     continue;
                 };
@@ -82034,7 +82034,7 @@ fn execute_aggregation(
                                 let v = if gi < k
                                     && let Some(f) = first
                                 {
-                                    eval_expr(ge, f, rollup_ctx)
+                                    eval_expr(ge, f, &rollup_agg_ctx)
                                 } else {
                                     JsonValue::Null
                                 };
@@ -137209,7 +137209,7 @@ fn try_scan_spans_left_for_join(
                                     .iter()
                                     .find(|e| e.name.eq_ignore_ascii_case(other))
                             {
-                                resolve_builtin_ext_value(ext, raw.as_ref(), 0, 0)
+                                resolve_builtin_ext_value(ext, raw.as_ref(), 0, 0, &[])
                             } else {
                                 raw.unwrap_or(JsonValue::Null)
                             }
@@ -148767,7 +148767,7 @@ fn try_execute_cbo_hybrid_search(
     // evaluating any WHERE/correlated-subquery predicates so inner queries cannot
     // re-enter `db.inner.read()` while a writer is queued on `std::sync::RwLock`.
     let rls_active = !caller_is_admin || !rls_policies.is_empty();
-    let span_exts = db.builtin_table_extensions("spans");
+    let span_exts = load_query_builtin_extensions(db, "spans", qctx);
     let (
         segments_snap,
         mem_snap_all,
@@ -148913,7 +148913,6 @@ fn try_execute_cbo_hybrid_search(
     let limit = stmt.limit.unwrap_or(100);
     let offset = stmt.offset;
     let needed_k = offset.saturating_add(limit).max(1);
-    let span_exts = load_query_builtin_extensions(db, "spans", qctx);
 
     // Inline tenant pushdown for `TIV2` RaBitQ++ (prefer caller RLS tenant scope; never override RLS!).
     let inline_tenant: Option<String> = if !caller_is_admin {

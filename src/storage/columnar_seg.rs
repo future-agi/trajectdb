@@ -10184,8 +10184,18 @@ impl ColumnarStore {
                                     true,
                                 ) {
                                     Ok(ReplaceSegmentsCasOutcome::Committed(_)) => {}
-                                    Ok(ReplaceSegmentsCasOutcome::ListChanged) => {
+                                    Ok(ReplaceSegmentsCasOutcome::ListChanged {
+                                        listed_add_keys,
+                                        write_sent: _,
+                                    }) => {
+                                        let keep_tidx: HashSet<String> = listed_add_keys
+                                            .iter()
+                                            .map(|k| tidx_key_for_segment_key(k))
+                                            .collect();
                                         for k in &uploaded_keys {
+                                            if listed_add_keys.contains(k) || keep_tidx.contains(k) {
+                                                continue;
+                                            }
                                             let _ = store.delete(k);
                                         }
                                         if let Some(ref p) = created_local {
@@ -12982,7 +12992,9 @@ impl ColumnarStore {
                 newly_clean: Vec::new(),
             };
             let mut remote_committed = false;
-            let outcome = self.purge_mounted_segments_for_retention(
+            let mut remote_attempted = false;
+            let mut orphan_uploaded: Vec<RemoteSegmentHandle> = Vec::new();
+            let outcome_res = self.purge_mounted_segments_for_retention(
                 &mut batch_state,
                 |st, seg| {
                     let Some(rk) = seg.remote_key.as_deref() else {
@@ -13021,7 +13033,14 @@ impl ColumnarStore {
                     Ok(())
                 },
                 &mut remote_committed,
-            )?;
+                &mut remote_attempted,
+                &mut orphan_uploaded,
+            );
+            for (rkey, s) in orphan_uploaded {
+                let _ = s.delete(&rkey);
+            }
+            let _ = remote_attempted;
+            let outcome = outcome_res?;
 
             for rk in batch_state.newly_clean {
                 clean_keys.insert(rk);

@@ -10106,6 +10106,7 @@ fn try_route_sql_insert(
         req,
         sql_text,
         fwd_hdrs,
+        branch_target,
         DICT_EVAL_LEADER_TIMEOUT,
     )
 }
@@ -10115,6 +10116,7 @@ fn try_route_sql_insert_with_dict_leader_timeout(
     req: &HttpRequest,
     sql_text: &str,
     fwd_hdrs: &[(String, String)],
+    branch_target: Option<&str>,
     dict_leader_timeout: Duration,
 ) -> Option<HttpResponse> {
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
@@ -65911,6 +65913,7 @@ mod tests {
             &req,
             &sql,
             &[],
+None,
             Duration::from_secs(1),
         )
         .expect("dict insert must be handled");
@@ -66126,6 +66129,7 @@ mod tests {
             &req,
             &sql,
             &[],
+None,
             Duration::from_secs(5),
         )
         .expect("dict insert must be handled");
@@ -66237,6 +66241,7 @@ mod tests {
                 &req,
                 &sql,
                 &[],
+None,
                 Duration::from_millis(250),
             )
             .expect("dict insert must be handled");
@@ -66413,6 +66418,7 @@ mod tests {
             &req,
             &sql,
             &[],
+None,
             Duration::from_millis(300),
         )
         .expect("dict insert must be handled");

@@ -22914,7 +22914,7 @@ impl ShardRaftGroup {
                                     < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
                                 let legacy_tz = effective_level
                                     < crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG;
-                                let legacy_dotted = mat_level
+                                let legacy_dotted = effective_level
                                     < crate::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH;
                                 if let Some(mat) =
                                     crate::cluster::apply_level::with_worker_legacy_strict_temporal_timezone_arg(
@@ -39634,6 +39634,7 @@ fn compact_snapshot_io(
             Vec::new(),
             None,
             None,
+            None,
             seq,
         )
     };
@@ -39972,6 +39973,7 @@ fn compact_snapshot_io(
                     batch,
                     None,
                     None,
+                    None,
                     chunk_count,
                 )?;
                 chunk_count += 1;
@@ -40020,6 +40022,7 @@ fn compact_snapshot_io(
                 Vec::new(),
                 Some(batch),
                 None,
+                None,
                 chunk_count,
             )?;
             chunk_count += 1;
@@ -40042,6 +40045,7 @@ fn compact_snapshot_io(
             None,
             Some(part),
             Vec::new(),
+            None,
             None,
             None,
             chunk_count,

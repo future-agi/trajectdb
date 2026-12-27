@@ -25376,7 +25376,7 @@ impl TrajectDb {
                 }
                 StorageTier::ArchiveTape => {
                     if has_live && !is_pinned && del_cnt == 0 && mounted_once && path.exists() {
-                        tape_sources.push((format!("segments/{fname}"), path));
+                        tape_sources.push((format!("segments/{fname}"), path.clone()));
                         tape_held_segs.push(seg);
                         tape_sids.push(sid);
                     }
@@ -25529,8 +25529,6 @@ impl TrajectDb {
             keep_spans: Vec<Span>,
             kept_tier: StorageTier,
             drop_ids: Vec<[u8; 24]>,
-            min_lsn: u64,
-            max_lsn: u64,
         }
         let mut mixed_rewrites: Vec<MixedRetentionRewrite> = Vec::new();
         struct MixedPinnedSoftDelete {
@@ -25816,8 +25814,6 @@ impl TrajectDb {
             let needs_manifest_test = manifest_retention_v3 && is_manifest && (is_pinned || has_marks);
             let matched_path = seg.path.clone();
             let max_start_seg = seg.zonemap.max_start_ns;
-            let min_lsn = seg.zonemap.min_lsn;
-            let max_lsn = seg.zonemap.max_lsn;
             let mut keep_spans = Vec::new();
             let mut drop_ids = Vec::new();
             let mut drop_row_indices: Vec<u32> = Vec::new();
@@ -25996,7 +25992,7 @@ impl TrajectDb {
                     if halt_on_rule_read {
                         return Err(map_replicated_retention_read_error(err));
                     }
-                    log_manifest_not_due(&seg);
+                    log_manifest_not_due(&seg, "skipping");
                     continue;
                 }
             };
@@ -26005,7 +26001,7 @@ impl TrajectDb {
                 !seg.is_row_deleted(i) || erased_hidden.binary_search(&(i as u32)).is_ok()
             });
             if !all_hidden_erased {
-                log_manifest_not_due(&seg);
+                log_manifest_not_due(&seg, "skipping");
                 continue;
             }
             if seg.live_row_count() == 0 {
@@ -48467,7 +48463,6 @@ impl TrajectDb {
         options: LwwIngestOptions<'_>,
         split_hydrated: bool,
     ) -> Result<LwwIngestPartResult> {
-        use crate::storage::columnar_seg::ColMask;
         let wan_proven_winners = options.wan_proven_winners;
         let if_erase_seq = options.if_erase_seq;
 
@@ -49313,10 +49308,11 @@ impl TrajectDb {
                         })
                     }
                 };
+                let seg_path = segments_snap[seg_pos].path.clone();
                 if is_cold {
-                    entry.cold_segs.insert((seg_id, seg.path.clone()));
+                    entry.cold_segs.insert((seg_id, seg_path));
                 } else {
-                    entry.local_seg_rows.push((seg_id, seg.path.clone(), row_idx));
+                    entry.local_seg_rows.push((seg_id, seg_path, row_idx));
                 }
                 Ok(())
             },
