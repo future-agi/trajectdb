@@ -34,7 +34,7 @@ pub(super) struct SpanDeletePlan<'a> {
     pub(super) ids: &'a mut HashSet<[u8; 24]>,
     pub(super) frames: Vec<Vec<u8>>,
     pub(super) current: Vec<u8>,
-    pub(super) local_actions: Vec<(u64, Vec<u32>, bool)>,
+    pub(super) local_actions: Vec<(u64, PathBuf, Vec<u32>, bool)>,
     pub(super) prev_journal_snap: Option<IvfExclusionSnapshot>,
 }
 
