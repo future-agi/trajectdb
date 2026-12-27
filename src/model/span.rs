@@ -648,9 +648,16 @@ impl SpanLwwMerger {
 
     /// Finalize into `(winning_version, winning_deleted, winning_rank, merged_span)` with
     /// strictly version-DESC partial-field resolution independent of input scan order.
-    pub fn finalize(mut self) -> (u64, bool, u128, Span) {
+    pub fn finalize(self) -> (u64, bool, u128, Span) {
+        let (ver, del, rank, sp, _) = self.finalize_with_barrier_delete();
+        (ver, del, rank, sp)
+    }
+
+    /// Like [`Self::finalize`], also returning the highest in-batch delete tombstone that acted as
+    /// a barrier below an open partial winner (if any).
+    pub fn finalize_with_barrier_delete(mut self) -> (u64, bool, u128, Span, Option<Span>) {
         if self.best.1 || self.older.is_empty() || !self.best.4.has_incomplete_partial_mask() {
-            return (self.best.0, self.best.1, self.best.2, self.best.4);
+            return (self.best.0, self.best.1, self.best.2, self.best.4, None);
         }
         self.older.sort_by(|a, b| {
             b.0.cmp(&a.0)
@@ -658,17 +665,25 @@ impl SpanLwwMerger {
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| b.3.cmp(&a.3))
         });
-        for (_, del, _, _, older_sp) in &self.older {
-            if *del {
+        let mut barrier_delete = None;
+        for (_, del, _, _, older_sp) in self.older {
+            if del {
                 // Tombstone barrier: never resurrect fields from versions at or before a delete.
+                barrier_delete = Some(older_sp);
                 break;
             }
-            self.best.4.merge_partial_from(older_sp);
+            self.best.4.merge_partial_from(&older_sp);
             if !self.best.4.has_incomplete_partial_mask() {
                 break;
             }
         }
-        (self.best.0, self.best.1, self.best.2, self.best.4)
+        (
+            self.best.0,
+            self.best.1,
+            self.best.2,
+            self.best.4,
+            barrier_delete,
+        )
     }
 
     /// Like [`Self::finalize`], also returning all Merkle-DAG hashes referenced by any input row
@@ -2695,6 +2710,61 @@ impl Span {
         }
     }
 
+    /// Clear local storage pointers for any text field whose inline text is loaded.
+    ///
+    /// A caller that reads a hydrated [`Span`] (with both inline text and storage pointers set),
+    /// edits a text field or assigns a new `span_id`, and writes it back still carries the old
+    /// pointer until local storage recomputes it. Calling this on caller-supplied spans before
+    /// merging or staging outbound WAN records ensures [`Self::unmark_unloaded_texts`] never strips
+    /// caller-supplied text. Never call this on a span merged with a stored row, where a loaded
+    /// text plus pointer came from merge hydration rather than caller input.
+    pub(crate) fn clear_loaded_text_pointers(&mut self) {
+        if !self.input_messages.is_empty() && self.context_dag_head.is_some() {
+            self.context_dag_head = None;
+        }
+        if !self.output_text.is_empty() && self.output_blob_ref.is_some() {
+            self.output_blob_ref = None;
+        }
+        if !self.tool_args.is_empty() && self.tool_args_ref.is_some() {
+            self.tool_args_ref = None;
+        }
+        if !self.tool_result.is_empty() && self.tool_result_ref.is_some() {
+            self.tool_result_ref = None;
+        }
+    }
+
+    /// Clear in-memory text payloads and their [`PartialSpanMask`] bits for any text field backed
+    /// by a local storage pointer (`context_dag_head`, `output_blob_ref`, `tool_args_ref`, or
+    /// `tool_result_ref`) whose mask bit is set. Used before queueing outbound WAN replication
+    /// records so a merged span neither re-sends already-replicated texts nor marks unloaded texts
+    /// as present empty values. Leaves the span untouched when none of the four pointers change a
+    /// mask bit.
+    pub(crate) fn unmark_unloaded_texts(&mut self) {
+        let mut mask = self.partial_mask().unwrap_or_else(PartialSpanMask::full);
+        let orig_present = mask.present;
+        if self.context_dag_head.is_some() && (mask.present & PartialSpanMask::BIT_INPUT) != 0 {
+            self.input_messages.clear();
+            mask.present &= !PartialSpanMask::BIT_INPUT;
+        }
+        if self.output_blob_ref.is_some() && (mask.present & PartialSpanMask::BIT_OUTPUT_TEXT) != 0
+        {
+            self.output_text.clear();
+            mask.present &= !PartialSpanMask::BIT_OUTPUT_TEXT;
+        }
+        if self.tool_args_ref.is_some() && (mask.present & PartialSpanMask::BIT_TOOL_ARGS) != 0 {
+            self.tool_args.clear();
+            mask.present &= !PartialSpanMask::BIT_TOOL_ARGS;
+        }
+        if self.tool_result_ref.is_some() && (mask.present & PartialSpanMask::BIT_TOOL_RESULT) != 0
+        {
+            self.tool_result.clear();
+            mask.present &= !PartialSpanMask::BIT_TOOL_RESULT;
+        }
+        if mask.present != orig_present {
+            self.set_partial_mask(Some(&mask));
+        }
+    }
+
     #[inline]
     fn is_partial_attr_control_key(k: &str) -> bool {
         is_internal_raw_id_attr(k)
@@ -4276,5 +4346,128 @@ mod cost_auto_tests {
             assert_eq!(Span::from_internal_json(&int_json)?.cost_provenance, prov);
         }
         Ok(())
+    }
+
+    #[test]
+    fn unmark_unloaded_texts_handles_pointers_maskless_and_explicit_empties() {
+        let h = Hash256([0x11; 32]);
+
+        // 1. No pointers set: leaves a maskless span and explicit empty fields untouched.
+        let mut no_ptrs = Span {
+            output_text: String::new(),
+            tool_args: String::new(),
+            input_messages: vec![ChatMessage::new("user", "hi")],
+            ..Span::default()
+        };
+        no_ptrs.unmark_unloaded_texts();
+        assert!(no_ptrs.partial_mask().is_none());
+        assert_eq!(no_ptrs.input_messages.len(), 1);
+
+        // 2. Maskless span with pointers and hydrated texts: clears texts and stamps mask from full.
+        let mut maskless = Span {
+            context_dag_head: Some(h),
+            output_blob_ref: Some(h),
+            tool_args_ref: Some(h),
+            tool_result_ref: Some(h),
+            input_messages: vec![ChatMessage::new("user", "hi")],
+            output_text: "4".into(),
+            tool_args: "{}".into(),
+            tool_result: "ok".into(),
+            ..Span::default()
+        };
+        maskless.unmark_unloaded_texts();
+        assert!(maskless.input_messages.is_empty());
+        assert!(maskless.output_text.is_empty());
+        assert!(maskless.tool_args.is_empty());
+        assert!(maskless.tool_result.is_empty());
+        let mask = maskless
+            .partial_mask()
+            .expect("maskless span with pointers must receive a partial mask");
+        assert!(mask.clear_all_attrs);
+        assert!(!mask.has(PartialSpanMask::BIT_INPUT));
+        assert!(!mask.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+        assert!(!mask.has(PartialSpanMask::BIT_TOOL_ARGS));
+        assert!(!mask.has(PartialSpanMask::BIT_TOOL_RESULT));
+        assert!(mask.has(PartialSpanMask::BIT_COST_USD));
+
+        // 3. Partial span with explicit empty output/tool_args (no pointer) and pointer-backed input/tool_result:
+        //    clears only the pointer-backed bits and preserves explicit empty deletions.
+        let mut partial = Span {
+            context_dag_head: Some(h),
+            tool_result_ref: Some(h),
+            input_messages: vec![ChatMessage::new("user", "hi")],
+            output_text: String::new(),
+            tool_args: String::new(),
+            tool_result: "ok".into(),
+            ..Span::default()
+        };
+        let mut init_mask = PartialSpanMask {
+            present: PartialSpanMask::BIT_INPUT
+                | PartialSpanMask::BIT_OUTPUT_TEXT
+                | PartialSpanMask::BIT_TOOL_ARGS
+                | PartialSpanMask::BIT_TOOL_RESULT
+                | PartialSpanMask::BIT_COST_USD,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::from(["old_attr".to_string()]),
+        };
+        partial.set_partial_mask(Some(&init_mask));
+        partial.unmark_unloaded_texts();
+        assert!(partial.input_messages.is_empty());
+        assert!(partial.tool_result.is_empty());
+        let updated = partial.partial_mask().unwrap();
+        init_mask.present &= !(PartialSpanMask::BIT_INPUT | PartialSpanMask::BIT_TOOL_RESULT);
+        assert_eq!(updated, init_mask);
+        assert!(updated.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+        assert!(updated.has(PartialSpanMask::BIT_TOOL_ARGS));
+
+        // 4. Partial span whose text bits are NOT set (e.g. an edge span with pointers set and
+        //    text bits unset): leaves all four texts and the mask completely untouched.
+        let mut edge_unset = Span {
+            context_dag_head: Some(h),
+            output_blob_ref: Some(h),
+            tool_args_ref: Some(h),
+            tool_result_ref: Some(h),
+            input_messages: vec![ChatMessage::new("user", "hi")],
+            output_text: "4".into(),
+            tool_args: "{}".into(),
+            tool_result: "ok".into(),
+            ..Span::default()
+        };
+        let edge_mask = PartialSpanMask {
+            present: PartialSpanMask::BIT_COST_USD,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::new(),
+        };
+        edge_unset.set_partial_mask(Some(&edge_mask));
+        edge_unset.unmark_unloaded_texts();
+        assert_eq!(edge_unset.input_messages.len(), 1);
+        assert_eq!(edge_unset.input_messages[0].content, "hi");
+        assert_eq!(edge_unset.output_text, "4");
+        assert_eq!(edge_unset.tool_args, "{}");
+        assert_eq!(edge_unset.tool_result, "ok");
+        assert_eq!(edge_unset.partial_mask().unwrap(), edge_mask);
+    }
+
+    #[test]
+    fn clear_loaded_text_pointers_clears_only_loaded_fields() {
+        let h = Hash256([0x22; 32]);
+        let mut sp = Span {
+            context_dag_head: Some(h),
+            output_blob_ref: Some(h),
+            tool_args_ref: Some(h),
+            tool_result_ref: Some(h),
+            input_messages: vec![ChatMessage::new("user", "hi")],
+            output_text: String::new(),
+            tool_args: "{}".into(),
+            tool_result: String::new(),
+            ..Span::default()
+        };
+        sp.clear_loaded_text_pointers();
+        assert!(sp.context_dag_head.is_none());
+        assert_eq!(sp.output_blob_ref, Some(h));
+        assert!(sp.tool_args_ref.is_none());
+        assert_eq!(sp.tool_result_ref, Some(h));
+        assert_eq!(sp.input_messages.len(), 1);
+        assert_eq!(sp.tool_args, "{}");
     }
 }

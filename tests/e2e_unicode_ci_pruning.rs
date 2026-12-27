@@ -332,6 +332,7 @@ fn zonemap_with_trigram_blooms(bloom: &BloomFilter, unicode_folded_blooms: bool)
         unicode_folded_blooms,
         payload_bloom_effective_text: true,
         may_have_duplicate_span_ids: false,
+        replaces_segment_id: None,
     }
 }
 

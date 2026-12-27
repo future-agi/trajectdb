@@ -913,6 +913,27 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// 2), replicated apply keeps the v1.13.2 predicate pushdown behaviour.
 pub const LEVEL_SELECT_ALIAS_PRED_PUSHDOWN: u32 = 3;
 
+/// First level at which Multi-Raft apply commits an in-batch span delete before applying a later
+/// partial span for the same key in the same LWW batch so previously stored fields are not merged
+/// back across the delete, unless a newer version of the span is stored already, then the delete
+/// is stale (snapshot installs also apply the delete first). Such a batch triggers a memtable
+/// flush when the deleted span is still in the memtable. Below this level (levels 1 and 2),
+/// replicated apply keeps the v1.13.2 single-pass batch fold.
+pub const LEVEL_SPAN_DELETE_BEFORE_PART: u32 = 3;
+
+/// First level at which Multi-Raft apply keeps an active durable LWW delete mark intact when a
+/// higher-version partial span (`has_incomplete_partial_mask()`) arrives across plain writes,
+/// merged LWW writes, WAL log followers, and open-time WAL replay: only a complete higher-version
+/// row clears the delete mark. Single servers, direct writes, and standalone migrations apply this
+/// unconditionally; below level 3 (levels 1 and 2), replicated apply keeps the v1.13.2 behaviour.
+pub const LEVEL_PARTIAL_KEEP_DELETE_MARK: u32 = 3;
+
+/// First level at which Multi-Raft apply hydrates stored internal CDC blob pointers copied from
+/// earlier span parts during a partial span merge before re-ingesting the merged row. Below this
+/// level (levels 1 and 2), replicated apply preserves the v1.13.2 behaviour so rolling upgrades
+/// apply identically across replicas.
+pub const LEVEL_SPAN_MERGE_LONG_VALUES: u32 = 3;
+
 /// First level at which Multi-Raft apply preserves `LIKE`, `ILIKE`, `NOT LIKE`, `NOT ILIKE`,
 /// `~`, `~*`, `!~`, and `!~*` operators in `expr_to_sql` (used for stored view and column default
 /// definitions). Below this level (levels 1 and 2), replicated apply renders those operators as
@@ -4131,6 +4152,20 @@ mod tests {
             });
         }
         assert!(helper_checked_standalone_mig.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn partial_keep_delete_mark_gate_uses_level_3() {
+        assert_eq!(LEVEL_PARTIAL_KEEP_DELETE_MARK, 3);
+        assert!(apply_semantics_at_least(LEVEL_PARTIAL_KEEP_DELETE_MARK));
+        for legacy_lvl in [1u32, LEVEL_PARTIAL_KEEP_DELETE_MARK - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(LEVEL_PARTIAL_KEEP_DELETE_MARK));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_PARTIAL_KEEP_DELETE_MARK);
+            assert!(apply_semantics_at_least(LEVEL_PARTIAL_KEEP_DELETE_MARK));
+        }
     }
 
     #[test]
