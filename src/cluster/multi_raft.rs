@@ -36799,6 +36799,690 @@ mod tests {
         Ok(())
     }
 
+    fn make_rollup_fill_test_span(idx: u64, ver: i64, cost: f64, deleted: bool) -> Span {
+        let base_ns = 1_760_000_040_000_001_000u64;
+        let mut tb = [0u8; 16];
+        tb[..8].copy_from_slice(&(idx + 1).to_be_bytes());
+        let mut attrs = BTreeMap::new();
+        attrs.insert("_version".into(), JsonValue::Int(ver));
+        if deleted {
+            attrs.insert("is_deleted".into(), JsonValue::Bool(true));
+        }
+        Span {
+            trace_id: TraceId(tb),
+            span_id: SpanId((idx + 1).to_be_bytes()),
+            name: "llm".into(),
+            model: "m1".into(),
+            start_ns: base_ns,
+            end_ns: base_ns + 50_000_000,
+            cost_usd: cost,
+            attributes: attrs,
+            ..Span::default()
+        }
+    }
+
+    fn make_plain_span_http_entry(index: u64, sp: &Span, level: u32) -> RaftLogEntry {
+        let body = format!("[{}]", sp.to_json().to_canonical_string());
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "api_key".into(),
+        };
+        RaftLogEntry {
+            index,
+            term: 1,
+            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: None,
+                principal: Some(admin_rp),
+            }
+            .to_log_bytes(level),
+        }
+    }
+
+    fn open_rollup_fill_replica(
+        root: &std::path::Path,
+        level: u32,
+    ) -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+        let db = Arc::new(TrajectDb::open(DbConfig::new(root.join("db")))?);
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            7,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            root.join("raft"),
+            Arc::clone(&db),
+        ))?;
+        if level > 1 {
+            let adopt = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::AdoptApplyLevel { level }.to_log_bytes(level),
+            };
+            assert!(group.apply_single_entry(&adopt, true)?.apply_error.is_none());
+        }
+        Ok((db, group))
+    }
+
+    #[test]
+    fn replicated_rollup_delete_during_fill_matches_at_level_3_and_keeps_level_2_behavior()
+        -> Result<()>
+    {
+        for (level, via_plain_http) in [(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL, false), (crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL, true), (2u32, false), (2u32, true)] {
+            let dir = temp_dir(&format!("rollup_del_fill_l{level}_http_{via_plain_http}"));
+            let (db_a, group_a) = open_rollup_fill_replica(&dir.join("a"), level)?;
+            let (db_b, group_b) = open_rollup_fill_replica(&dir.join("b"), level)?;
+
+            let setup = [
+                RaftLogEntry {
+                    index: 11,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: "CREATE TABLE t (n Float64) ENGINE = MergeTree ORDER BY n".into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 12,
+                    term: 1,
+                    command: MultiRaftCmd::insert_custom_rows(
+                        1,
+                        "t".into(),
+                        r#"[{"n":1000000.0}]"#.into(),
+                        None,
+                    )
+                    .to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 13,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(
+                        1,
+                        &[
+                            make_rollup_fill_test_span(1, 1, 5.0, false),
+                            make_rollup_fill_test_span(2, 1, 10.0, false),
+                        ],
+                    )
+                    .to_log_bytes(level),
+                },
+            ];
+            for e in &setup {
+                assert!(group_a.apply_single_entry(e, true)?.apply_error.is_none());
+                assert!(group_b.apply_single_entry(e, false)?.apply_error.is_none());
+            }
+            db_a.flush()?;
+            db_b.flush()?;
+            let s_v1 = make_rollup_fill_test_span(99, 1, 20.0, false);
+            let s_entry = RaftLogEntry {
+                index: 14,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[s_v1]).to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&s_entry, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&s_entry, false)?.apply_error.is_none());
+
+            let (cut_released, resume) = db_b.pause_next_rollup_create();
+            let create_entry = RaftLogEntry {
+                index: 15,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "CREATE ROLLUP VIEW r_max BUCKET 60s METRICS MAX(cost_usd)".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&create_entry, true)?.apply_error.is_none());
+            db_a.wait_for_pending_rollup_backfills();
+            assert!(group_b.apply_single_entry(&create_entry, false)?.apply_error.is_none());
+            cut_released
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("replica b background fill paused");
+
+            let s_del = make_rollup_fill_test_span(99, 2, 0.0, true);
+            let del_span_entry = if via_plain_http {
+                make_plain_span_http_entry(16, &s_del, level)
+            } else {
+                RaftLogEntry {
+                    index: 16,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[s_del]).to_log_bytes(level),
+                }
+            };
+            let out_del_a = group_a.apply_single_entry(&del_span_entry, true)?;
+            let out_del_b = group_b.apply_single_entry(&del_span_entry, false)?;
+            assert!(out_del_a.apply_error.is_none());
+            assert!(out_del_b.apply_error.is_none());
+            if via_plain_http {
+                assert_eq!(out_del_a.http_response.as_ref().map(|(s, _)| *s), Some(201));
+                assert_eq!(out_del_b.http_response.as_ref().map(|(s, _)| *s), Some(201));
+            }
+
+            resume.send(()).unwrap();
+            db_b.wait_for_pending_rollup_backfills();
+
+            let err_a = db_a
+                .query("SELECT * FROM rollup('r_max')")
+                .expect_err("replica a must refuse non-retractable view");
+            assert!(err_a.to_string().contains("non-retractable"), "got: {err_a}");
+
+            let del_t = RaftLogEntry {
+                index: 17,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "DELETE FROM t WHERE n > (SELECT max_cost_usd FROM rollup('r_max'))".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(level),
+            };
+            let d_a = group_a.apply_single_entry(&del_t, true)?;
+            let d_b = group_b.apply_single_entry(&del_t, false)?;
+            assert!(d_a.apply_error.is_some(), "replica a DELETE must refuse");
+            assert_eq!(db_a.query("SELECT n FROM t")?.rows.len(), 1);
+
+            if level >= 3 {
+                let err_b = db_b
+                    .query("SELECT * FROM rollup('r_max')")
+                    .expect_err("level 3: paused replica b must also refuse");
+                assert!(err_b.to_string().contains("non-retractable"), "got: {err_b}");
+                assert!(d_b.apply_error.is_some(), "level 3: replica b DELETE must refuse");
+                assert_eq!(
+                    db_b.query("SELECT n FROM t")?.rows.len(),
+                    1,
+                    "level 3: replica b must keep row of t"
+                );
+            } else {
+                assert!(
+                    db_b.query("SELECT * FROM rollup('r_max')").is_ok(),
+                    "level 2: paused replica b must still answer"
+                );
+                assert!(d_b.apply_error.is_none(), "level 2: paused replica b DELETE answers");
+                assert_eq!(db_b.query("SELECT n FROM t")?.rows.len(), 0);
+            }
+
+            drop(group_a);
+            drop(group_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_rollup_pre_create_plain_delete_then_newer_delete_during_fill_answers()
+        -> Result<()>
+    {
+        let level = crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL;
+        let dir = temp_dir("rollup_pre_create_plain_del_v3");
+        let (db_a, group_a) = open_rollup_fill_replica(&dir.join("a"), level)?;
+        let (db_b, group_b) = open_rollup_fill_replica(&dir.join("b"), level)?;
+
+        let s_v1 = make_rollup_fill_test_span(99, 1, 20.0, false);
+        let other = make_rollup_fill_test_span(1, 1, 5.0, false);
+        let e1 = RaftLogEntry {
+            index: 11,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[other, s_v1]).to_log_bytes(level),
+        };
+        assert!(group_a.apply_single_entry(&e1, true)?.apply_error.is_none());
+        assert!(group_b.apply_single_entry(&e1, false)?.apply_error.is_none());
+        db_a.flush()?;
+        db_b.flush()?;
+
+        // Delete S by plain write before CREATE.
+        let s_del_v2 = make_rollup_fill_test_span(99, 2, 0.0, true);
+        let e2 = make_plain_span_http_entry(12, &s_del_v2, level);
+        let r_a = group_a.apply_single_entry(&e2, true)?;
+        let r_b = group_b.apply_single_entry(&e2, false)?;
+        assert_eq!(r_a.http_response.as_ref().map(|(s, _)| *s), Some(201));
+        assert_eq!(r_b.http_response.as_ref().map(|(s, _)| *s), Some(201));
+
+        let (cut_released, resume) = db_b.pause_next_rollup_create();
+        let e3 = RaftLogEntry {
+            index: 13,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: "CREATE ROLLUP VIEW r_max BUCKET 60s METRICS MAX(cost_usd)".into(),
+                caller_role: None,
+            }
+            .to_log_bytes(level),
+        };
+        assert!(group_a.apply_single_entry(&e3, true)?.apply_error.is_none());
+        db_a.wait_for_pending_rollup_backfills();
+        assert!(group_b.apply_single_entry(&e3, false)?.apply_error.is_none());
+        cut_released
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("replica b background fill paused");
+
+        // Newer delete _version 3 during fill.
+        let s_del_v3 = make_rollup_fill_test_span(99, 3, 0.0, true);
+        let e4 = RaftLogEntry {
+            index: 14,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[s_del_v3]).to_log_bytes(level),
+        };
+        assert!(group_a.apply_single_entry(&e4, true)?.apply_error.is_none());
+        assert!(group_b.apply_single_entry(&e4, false)?.apply_error.is_none());
+
+        resume.send(()).unwrap();
+        db_b.wait_for_pending_rollup_backfills();
+
+        let qa = db_a.query("SELECT max_cost_usd FROM rollup('r_max')")?;
+        let qb = db_b.query("SELECT max_cost_usd FROM rollup('r_max')")?;
+        assert_eq!(qa.rows.len(), 1);
+        assert_eq!(qb.rows.len(), 1);
+        assert_eq!(qa.rows[0][0].as_f64(), Some(5.0));
+        assert_eq!(qb.rows[0][0].as_f64(), Some(5.0));
+
+        drop(group_a);
+        drop(group_b);
+        drop(db_a);
+        drop(db_b);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_rollup_pre_create_lww_delete_and_plain_v1_resend_behavior() -> Result<()> {
+        let level = crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL;
+        for repeat_delete_during_fill in [false, true] {
+            let dir = temp_dir(&format!(
+                "rollup_pre_lww_del_plain_v1_repeat_{repeat_delete_during_fill}"
+            ));
+            let (db_a, group_a) = open_rollup_fill_replica(&dir.join("a"), level)?;
+            let (db_b, group_b) = open_rollup_fill_replica(&dir.join("b"), level)?;
+
+            let s_v1 = make_rollup_fill_test_span(99, 1, 20.0, false);
+            let other = make_rollup_fill_test_span(1, 1, 5.0, false);
+            let e1 = RaftLogEntry {
+                index: 11,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[other, s_v1.clone()]).to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e1, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&e1, false)?.apply_error.is_none());
+
+            // Delete S via IngestSpanBatch.
+            let s_del_v2 = make_rollup_fill_test_span(99, 2, 0.0, true);
+            let e2 = RaftLogEntry {
+                index: 12,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, std::slice::from_ref(&s_del_v2)).to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e2, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&e2, false)?.apply_error.is_none());
+
+            // Resend _version 1 via plain write.
+            let e3 = make_plain_span_http_entry(13, &s_v1, level);
+            assert_eq!(
+                group_a
+                    .apply_single_entry(&e3, true)?
+                    .http_response
+                    .as_ref()
+                    .map(|(s, _)| *s),
+                Some(201)
+            );
+            assert_eq!(
+                group_b
+                    .apply_single_entry(&e3, false)?
+                    .http_response
+                    .as_ref()
+                    .map(|(s, _)| *s),
+                Some(201)
+            );
+
+            let (cut_released, resume) = db_b.pause_next_rollup_create();
+            let e4 = RaftLogEntry {
+                index: 14,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "CREATE ROLLUP VIEW r_max BUCKET 60s METRICS MAX(cost_usd)".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e4, true)?.apply_error.is_none());
+            db_a.wait_for_pending_rollup_backfills();
+            assert!(group_b.apply_single_entry(&e4, false)?.apply_error.is_none());
+            cut_released
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("replica b background fill paused");
+
+            if repeat_delete_during_fill {
+                let e5 = make_plain_span_http_entry(15, &s_del_v2, level);
+                assert_eq!(
+                    group_a
+                        .apply_single_entry(&e5, true)?
+                        .http_response
+                        .as_ref()
+                        .map(|(s, _)| *s),
+                    Some(201)
+                );
+                assert_eq!(
+                    group_b
+                        .apply_single_entry(&e5, false)?
+                        .http_response
+                        .as_ref()
+                        .map(|(s, _)| *s),
+                    Some(201)
+                );
+            }
+
+            resume.send(()).unwrap();
+            db_b.wait_for_pending_rollup_backfills();
+
+            let qa = db_a.query("SELECT max_cost_usd FROM rollup('r_max')")?;
+            assert_eq!(qa.rows.len(), 1);
+            assert_eq!(qa.rows[0][0].as_f64(), Some(5.0));
+
+            if repeat_delete_during_fill {
+                let err_b = db_b
+                    .query("SELECT * FROM rollup('r_max')")
+                    .expect_err("paused replica b must refuse when delete repeats during fill");
+                assert!(err_b.to_string().contains("non-retractable"), "got: {err_b}");
+            } else {
+                let qb = db_b.query("SELECT max_cost_usd FROM rollup('r_max')")?;
+                assert_eq!(qb.rows.len(), 1);
+                assert_eq!(qb.rows[0][0].as_f64(), Some(5.0));
+            }
+
+            drop(group_a);
+            drop(group_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_rollup_fill_waits_for_in_flight_delete_writer_before_reading_records()
+        -> Result<()>
+    {
+        let level = crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL;
+        for via_plain_http in [false, true] {
+            let dir = temp_dir(&format!("rollup_fill_waits_writer_http_{via_plain_http}"));
+            let (db, group) = open_rollup_fill_replica(&dir.join("r"), level)?;
+
+            let s_v1 = make_rollup_fill_test_span(99, 1, 20.0, false);
+            let e1 = RaftLogEntry {
+                index: 11,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[s_v1]).to_log_bytes(level),
+            };
+            assert!(group.apply_single_entry(&e1, true)?.apply_error.is_none());
+            db.flush()?;
+
+            let (fill_paused, fill_resume) = db.pause_next_rollup_create();
+            let e2 = RaftLogEntry {
+                index: 12,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "CREATE ROLLUP VIEW r_max BUCKET 60s METRICS MAX(cost_usd)".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(level),
+            };
+            assert!(group.apply_single_entry(&e2, true)?.apply_error.is_none());
+            fill_paused
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("background fill paused");
+
+            let (writer_paused, writer_resume) = if via_plain_http {
+                db.pause_next_plain_write_before_rollup_feed()
+            } else {
+                db.pause_next_lww_delete_before_rollup_feed()
+            };
+
+            let s_del = make_rollup_fill_test_span(99, 2, 0.0, true);
+            let del_entry = if via_plain_http {
+                make_plain_span_http_entry(13, &s_del, level)
+            } else {
+                RaftLogEntry {
+                    index: 13,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[s_del]).to_log_bytes(level),
+                }
+            };
+            let group_w = Arc::clone(&group);
+            let writer_thread = std::thread::spawn(move || {
+                group_w.apply_single_entry(&del_entry, true)
+            });
+
+            writer_paused
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("writer paused after mark and before rollup feed");
+
+            // Resume fill while writer holds memtable_flush_gate before feeding the view.
+            fill_resume.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let still_filling = db
+                .query("SELECT * FROM rollup('r_max')")
+                .expect_err("fill must still be waiting for the writer");
+            assert!(
+                still_filling.to_string().contains("being filled"),
+                "expected fill to wait on writer gate (via_plain_http={via_plain_http}), got: {still_filling}"
+            );
+
+            // Release the writer: it feeds the delete and releases the gate, then the fill completes and refuses.
+            writer_resume.send(()).unwrap();
+            let writer_out = writer_thread.join().expect("writer panicked")?;
+            assert!(writer_out.apply_error.is_none());
+            db.wait_for_pending_rollup_backfills();
+
+            let err = db
+                .query("SELECT * FROM rollup('r_max')")
+                .expect_err("view must refuse after waiting for writer");
+            assert!(
+                err.to_string().contains("non-retractable"),
+                "via_plain_http={via_plain_http}: unexpected error: {err}"
+            );
+
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_rollup_missing_attr_blob_during_fill_refuses_unless_other_where_rejects()
+        -> Result<()>
+    {
+        let level = crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL;
+        let long_val = "x".repeat(3000);
+        let expected_hash = {
+            let mut h = crate::crypto::blake3::Blake3Hasher::new();
+            h.update(&[0x02]);
+            h.update(long_val.as_bytes());
+            crate::model::ids::Hash256(h.finalize())
+        };
+
+        enum Case {
+            MissingBlobRefuses,
+            MissingBlobOtherWhereRejects,
+            MissingBlobPreCreateDeleteSkipsLoad,
+            PresentBlobWhereMismatchAnswers,
+            PresentBlobWhereMatchRefuses,
+        }
+
+        for (label, case) in [
+            ("missing_refuses", Case::MissingBlobRefuses),
+            ("missing_other_where", Case::MissingBlobOtherWhereRejects),
+            ("missing_no_record", Case::MissingBlobPreCreateDeleteSkipsLoad),
+            ("present_mismatch", Case::PresentBlobWhereMismatchAnswers),
+            ("present_match", Case::PresentBlobWhereMatchRefuses),
+        ] {
+            let dir = temp_dir(&format!("rollup_fill_attr_{label}"));
+            let (db, group) = open_rollup_fill_replica(&dir.join("r"), level)?;
+
+            let mut s_v1 = make_rollup_fill_test_span(99, 1, 20.0, false);
+            s_v1.attributes
+                .insert("long_note".into(), JsonValue::String(long_val.clone()));
+            let e1 = RaftLogEntry {
+                index: 11,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[s_v1]).to_log_bytes(level),
+            };
+            assert!(group.apply_single_entry(&e1, true)?.apply_error.is_none());
+            db.flush()?;
+
+            let mh = db.inner.read().unwrap().merkle.read_handle();
+            assert_eq!(
+                mh.get_blob_fastcdc(&expected_hash, 1024 * 1024)?.as_deref(),
+                Some(long_val.as_bytes()),
+                "{label}: long_note must be interned as a FastCDC blob"
+            );
+
+            if matches!(case, Case::MissingBlobPreCreateDeleteSkipsLoad) {
+                // Pre-CREATE plain-write delete records an LWW tombstone mark while leaving the
+                // flushed segment row intact and giving the new view no record for S.
+                let s_pre_del = make_rollup_fill_test_span(99, 2, 0.0, true);
+                let e_pre = make_plain_span_http_entry(12, &s_pre_del, level);
+                let out_pre = group.apply_single_entry(&e_pre, true)?;
+                assert!(out_pre.apply_error.is_none());
+                assert_eq!(out_pre.http_response.as_ref().map(|(s, _)| *s), Some(201));
+            }
+
+            let (fill_paused, fill_resume) = db.pause_next_rollup_create();
+            let sql = match case {
+                Case::MissingBlobRefuses
+                | Case::MissingBlobPreCreateDeleteSkipsLoad
+                | Case::PresentBlobWhereMismatchAnswers => {
+                    "CREATE ROLLUP VIEW r_max BUCKET 60s WHERE attributes.long_note = 'no_match' METRICS MAX(cost_usd)".to_string()
+                }
+                Case::MissingBlobOtherWhereRejects => {
+                    "CREATE ROLLUP VIEW r_max BUCKET 60s WHERE model = 'other_model' AND attributes.long_note = 'no_match' METRICS MAX(cost_usd)".to_string()
+                }
+                Case::PresentBlobWhereMatchRefuses => {
+                    format!(
+                        "CREATE ROLLUP VIEW r_max BUCKET 60s WHERE attributes.long_note = '{long_val}' METRICS MAX(cost_usd)"
+                    )
+                }
+            };
+            let create_idx = if matches!(case, Case::MissingBlobPreCreateDeleteSkipsLoad) {
+                13
+            } else {
+                12
+            };
+            let e_create = RaftLogEntry {
+                index: create_idx,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql,
+                    caller_role: None,
+                }
+                .to_log_bytes(level),
+            };
+            assert!(group.apply_single_entry(&e_create, true)?.apply_error.is_none());
+            fill_paused
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("background fill paused");
+
+            if !matches!(case, Case::MissingBlobPreCreateDeleteSkipsLoad) {
+                let s_del = make_rollup_fill_test_span(99, 2, 0.0, true);
+                let e_del = RaftLogEntry {
+                    index: create_idx + 1,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[s_del]).to_log_bytes(level),
+                };
+                assert!(group.apply_single_entry(&e_del, true)?.apply_error.is_none());
+            }
+
+            if matches!(
+                case,
+                Case::MissingBlobRefuses
+                    | Case::MissingBlobOtherWhereRejects
+                    | Case::MissingBlobPreCreateDeleteSkipsLoad
+            ) {
+                // Remove local chunk packfile and clear caches so hydrating `long_note` finds
+                // the attribute blob missing.
+                let chunks_dir = dir.join("r").join("db").join("chunks");
+                let mut removed = 0usize;
+                for entry in fs::read_dir(&chunks_dir)? {
+                    let path = entry?.path();
+                    if path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("pack_") && n.ends_with(".pak"))
+                    {
+                        fs::remove_file(&path)?;
+                        removed += 1;
+                    }
+                }
+                assert!(removed >= 1, "{label}: expected at least one packfile in {chunks_dir:?}");
+                mh.clear_solid_caches();
+                assert!(
+                    mh.get_blob_fastcdc(&expected_hash, 1024 * 1024).is_err(),
+                    "{label}: expected missing FastCDC blob after packfile removal"
+                );
+            }
+
+            mh.clear_solid_caches();
+            let reads_before = mh.chunk_reads();
+
+            fill_resume.send(()).unwrap();
+            db.wait_for_pending_rollup_backfills();
+
+            match case {
+                Case::MissingBlobRefuses | Case::PresentBlobWhereMatchRefuses => {
+                    assert!(
+                        mh.chunk_reads() > reads_before,
+                        "{label}: expected losing hidden row to attempt attribute hydration"
+                    );
+                    let err = db
+                        .query("SELECT * FROM rollup('r_max')")
+                        .expect_err(&format!("{label}: view must refuse with non-retractable"));
+                    assert!(
+                        err.to_string().contains("non-retractable"),
+                        "{label}: unexpected error: {err}"
+                    );
+                }
+                Case::MissingBlobPreCreateDeleteSkipsLoad => {
+                    assert_eq!(
+                        mh.chunk_reads(),
+                        reads_before,
+                        "{label}: hidden row without a view record must not load attributes"
+                    );
+                    let qr = db.query("SELECT * FROM rollup('r_max')")?;
+                    assert!(qr.rows.is_empty(), "{label}: expected empty rollup rows");
+                }
+                Case::MissingBlobOtherWhereRejects | Case::PresentBlobWhereMismatchAnswers => {
+                    assert!(
+                        mh.chunk_reads() > reads_before,
+                        "{label}: expected losing hidden row to attempt attribute hydration"
+                    );
+                    let qr = db.query("SELECT * FROM rollup('r_max')")?;
+                    assert!(qr.rows.is_empty(), "{label}: expected empty rollup rows");
+                }
+            }
+
+            drop(mh);
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
     #[test]
     fn replicated_delete_reading_hll_rollup_matches_after_follower_reopen_without_flush()
         -> Result<()>
