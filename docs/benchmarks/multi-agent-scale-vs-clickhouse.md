@@ -290,3 +290,11 @@ Earlier revisions quoted DLPack feeder rates and ratios from runs in which the r
 ## Not supported {#not-supported}
 
 This report does not establish performance at a larger scale, on object storage, under concurrent load or for a different query mix.
+
+## Earlier static comparison charts
+
+The earlier static ClickHouse comparison charts (`docs/assets/hero-banner.png`, `docs/assets/why-trajectdb-architecture.png`, and `docs/assets/benchmark-comparison.png`) displayed figures from earlier runs recorded under [`benchmarks/raw/agy/README.md`](https://github.com/future-agi/trajectdb/blob/main/benchmarks/raw/agy/README.md) that do not satisfy current verification rules:
+
+- The `4.18x` cold object-storage footprint ratio (`27.31 GB` vs `114.06 GB`) compared TrajectDB against ClickHouse whole-bucket prefix bytes (including uncollected pre-merge parts) rather than active part bytes.
+- The cold latencies (`22.5 ms` hot SSD, `173.6 ms` cold GCS, `20.1 ms` NVMe cache ring) are single first runs after a restart; the warm latencies (`0.24–0.25 ms` warm P50, `0.30–0.32 ms` warm P95) and 32-worker concurrent stress QPS (`3,031–3,066 QPS`) came from runs with the query result cache enabled and likely reflect result-cache hits rather than uncached execution.
+- The `14.3x` monthly cloud-storage savings ratio divided ClickHouse on hot SSD (`$226` at 10 TB) by TrajectDB on object storage (`$16` at 10 TB) rather than comparing like for like; the like-for-like object-storage comparison in that chart showed `$66` (ClickHouse on GCS) against `$16` (TrajectDB on GCS), and that `$66` figure was computed from ClickHouse's whole-prefix size.
