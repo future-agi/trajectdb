@@ -785,6 +785,13 @@ pub const LEVEL_STRICT_ENUM_VALUES: u32 = 3;
 /// `v1.13.2` columnar block views.
 pub const LEVEL_DECIMAL_STRING_ROW_FALLBACK: u32 = 3;
 
+/// First level at which general `DELETE FROM spans` and `ALTER TABLE spans DELETE WHERE`
+/// predicates and policy-scoped deletes evaluate each span's visible merged row inside replicated
+/// Multi-Raft entries (without reading each replica's local `lww_read_dedup_needed` flag, and
+/// treating client evaluation errors on rows shadowed by an active delete mark as non-matches).
+/// Below this level (levels 1 and 2), replicated apply keeps the pre-change per-row delete loop.
+pub const LEVEL_DELETE_BY_VISIBLE_SPAN: u32 = 3;
+
 /// First level at which Multi-Raft apply treats only written SQL ordinals (`Expr::Ordinal`) as
 /// 1-based projection positions in `ORDER BY`/`GROUP BY` and clears derived-table `ORDER BY`
 /// column names when substituted with expressions (matching direct queries and standalone

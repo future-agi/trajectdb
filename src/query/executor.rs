@@ -24045,6 +24045,25 @@ impl EvalContext {
         }
     }
 
+    /// Clone this context with fresh error slots (`eval_error`, `eval_failed`, `permission_error`,
+    /// `scalar_subquery_error`) while preserving precomputed subqueries, dictionaries, and search
+    /// hit maps so evaluating a shadowed row under a delete mark cannot poison later rows.
+    pub(crate) fn with_fresh_error_slots(&self) -> Self {
+        let mut copy = self.clone();
+        copy.permission_error = Arc::new(std::sync::OnceLock::new());
+        copy.eval_error = Arc::new(std::sync::Mutex::new(None));
+        copy.eval_failed = Arc::new(AtomicBool::new(false));
+        if let Some(ref mut extras) = copy.extras {
+            extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
+        }
+        copy
+    }
+
+    /// Clear isolated error slots after evaluating a shadowed row under a delete mark.
+    pub(crate) fn clear_fresh_error_slots(&mut self) {
+        self.clear_prefilter_probe_errors();
+    }
+
     #[inline]
     fn exec_ctx(&self) -> Option<&QueryExecutionContext> {
         self.extras.as_deref().and_then(|e| e.qctx.as_ref())

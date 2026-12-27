@@ -530,16 +530,19 @@ fn delete_same_ids_two_tenants_and_rls_inherited_user() {
     assert_eq!(count_spans(&reopened, Some(&format!("span_id = '{user_sid}'"))), 0);
 }
 
-/// Test 6: Inside any scoped Multi-Raft apply level (1, 2, or 3), DELETE keeps pre-change
-/// per-row behavior so rolling upgrades never diverge, while standalone calls outside
-/// `ApplyLevelScope` evaluate predicates on the merged visible span.
+/// Test 6: Inside scoped Multi-Raft apply levels 1 and 2, DELETE keeps pre-change per-row
+/// behavior so rolling upgrades never diverge; at apply level 3 (`LEVEL_DELETE_BY_VISIBLE_SPAN`)
+/// and for standalone calls outside `ApplyLevelScope`, DELETE evaluates predicates on the merged
+/// visible span.
 #[test]
 fn replicated_apply_levels_unchanged_while_standalone_merges() {
     let tid = "ffffffffffffffffffffffffffffffff";
     let sid = "fffffffffffffff1";
 
     for level in [1u32, 2u32, 3u32] {
-        // Case A inside ApplyLevelScope(level): only the ERROR copy is deleted, OK remains.
+        // Case A inside ApplyLevelScope(level):
+        // - Levels 1 & 2: only the ERROR copy is deleted, OK remains.
+        // - Level 3: merged visible span has status=ERROR, so both copies are deleted (0 rows left).
         let dir_a = TempDirGuard::new(&format!("scope_a_l{level}"));
         let db_a = TrajectDb::open(test_cfg(dir_a.path())).unwrap();
         ingest_two_parts(
@@ -557,13 +560,23 @@ fn replicated_apply_levels_unchanged_while_standalone_merges() {
             exec_delete(&db_a, "DELETE FROM spans WHERE status = 'ERROR'", None)
         };
         assert_eq!(deleted, 1, "level={level}");
-        assert_eq!(
-            count_spans(&db_a, Some("status = 'OK'")),
-            1,
-            "ApplyLevelScope({level}) must preserve pre-change per-row behavior"
-        );
+        if level < 3 {
+            assert_eq!(
+                count_spans(&db_a, Some("status = 'OK'")),
+                1,
+                "ApplyLevelScope({level}) must preserve pre-change per-row behavior"
+            );
+        } else {
+            assert_eq!(
+                count_spans(&db_a, None),
+                0,
+                "ApplyLevelScope(3) must delete both parts of matching visible span"
+            );
+        }
 
-        // Case B inside ApplyLevelScope(level): older OK copy is removed per pre-change behavior.
+        // Case B inside ApplyLevelScope(level):
+        // - Levels 1 & 2: older OK copy is removed per pre-change behavior (answers 1).
+        // - Level 3: merged visible span has status=ERROR, so status='OK' answers 0.
         let dir_b = TempDirGuard::new(&format!("scope_b_l{level}"));
         let db_b = TrajectDb::open(test_cfg(dir_b.path())).unwrap();
         ingest_two_parts(
@@ -580,10 +593,22 @@ fn replicated_apply_levels_unchanged_while_standalone_merges() {
             let _scope = ApplyLevelScope::enter(level);
             exec_delete(&db_b, "DELETE FROM spans WHERE status = 'OK'", None)
         };
-        assert_eq!(
-            deleted_b, 1,
-            "ApplyLevelScope({level}) must preserve pre-change per-row Case B behavior"
-        );
+        if level < 3 {
+            assert_eq!(
+                deleted_b, 1,
+                "ApplyLevelScope({level}) must preserve pre-change per-row Case B behavior"
+            );
+        } else {
+            assert_eq!(
+                deleted_b, 0,
+                "ApplyLevelScope(3) must answer 0 when visible span status is ERROR"
+            );
+            assert_eq!(
+                count_spans(&db_b, Some("status = 'ERROR'")),
+                1,
+                "ApplyLevelScope(3) must preserve the span when visible status is ERROR"
+            );
+        }
     }
 
     // Outside ApplyLevelScope (single-server default): visible-span semantics apply.

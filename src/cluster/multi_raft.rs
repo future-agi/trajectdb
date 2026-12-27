@@ -9777,6 +9777,7 @@ fn statement_keeps_catalog(stmt: &crate::query::ast::Statement) -> bool {
 fn statement_deletes_spans(stmt: &crate::query::ast::Statement) -> bool {
     use crate::query::ast::{AlterTableAction, Statement};
     match stmt {
+        Statement::ExplainAnalyze(inner) => statement_deletes_spans(inner),
         Statement::DeleteFrom { table, .. } => table.eq_ignore_ascii_case("spans"),
         Statement::AlterTable { table, actions, .. } => {
             crate::query::executor::normalize_builtin_extensible_table(table) == Some("spans")
@@ -14348,6 +14349,7 @@ impl ShardRaftGroup {
                 rt.snapshot_install_pending_target = Some(next_target);
                 set_db_shard_apply_halted(&self.db, self.shard_id, true);
                 set_db_shard_halt_reason(&self.db, self.shard_id, Some("snapshot_install_pending"));
+                self.db.clear_unfinished_span_deletes_for_shard(self.shard_id);
 
                 let apply_result = (|| -> Result<_> {
                     clear_migration_entry_state(&self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE))?;
@@ -14861,6 +14863,7 @@ impl ShardRaftGroup {
             rt.snapshot_install_pending_target = Some(next_target);
             set_db_shard_apply_halted(&self.db, self.shard_id, true);
             set_db_shard_halt_reason(&self.db, self.shard_id, Some("snapshot_install_pending"));
+            self.db.clear_unfinished_span_deletes_for_shard(self.shard_id);
 
             let replay_result = (|| -> Result<_> {
                 clear_migration_entry_state(&self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE))?;
@@ -16456,6 +16459,7 @@ impl ShardRaftGroup {
                 may_have_run_before,
             ) {
                 Ok((outcome, is_level3_step2)) => {
+                    self.db.clear_unfinished_span_deletes_for_shard(self.shard_id);
                     done += 1;
                     if is_level3_step2 {
                         max_step2_level3_idx = max_step2_level3_idx.max(entry.index);
@@ -16819,6 +16823,7 @@ impl ShardRaftGroup {
         if cleared_halt {
             set_db_shard_apply_halted(&self.db, self.shard_id, false);
         }
+        self.db.clear_unfinished_span_deletes_for_shard(self.shard_id);
         Ok((total_spans_applied, done, level_raised))
     }
 
@@ -25597,6 +25602,7 @@ impl MultiRaftManager {
             .and_then(|mut g| g.remove(&shard_id));
         if let Some(ref group) = removed {
             let _ = group.db.unregister_raft_shard(shard_id);
+            group.db.clear_unfinished_span_deletes_for_shard(shard_id);
         }
         removed
     }
@@ -91422,6 +91428,73 @@ mod tests {
             );
         }
 
+        // Verify DeleteByFilter isolation: user_id isolates the pass while catalog_effect stays None;
+        // trace_id-only stays unisolated.
+        let dbf_user_only = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: None,
+            user_id: Some("u-erased".into()),
+        };
+        let dbf_user_and_trace = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
+            user_id: Some("u-erased".into()),
+        };
+        let dbf_trace_only = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
+            user_id: None,
+        };
+        for (label, cmd) in [
+            ("delete_by_filter user_id only", &dbf_user_only),
+            ("delete_by_filter user_id + trace_id", &dbf_user_and_trace),
+        ] {
+            assert_eq!(
+                catalog_effect(cmd),
+                CatalogEffect::None,
+                "{label}: catalog_effect must remain None"
+            );
+            for level in [1u32, 2, 3] {
+                let raw = cmd.to_log_bytes(level);
+                assert!(
+                    group.entry_may_change_catalog(&raw),
+                    "{label} (level {level}): entry_may_change_catalog must return true"
+                );
+            }
+        }
+        assert_eq!(
+            catalog_effect(&dbf_trace_only),
+            CatalogEffect::None,
+            "delete_by_filter trace_id only: catalog_effect must remain None"
+        );
+        for level in [1u32, 2, 3] {
+            let raw = dbf_trace_only.to_log_bytes(level);
+            assert!(
+                !group.entry_may_change_catalog(&raw),
+                "delete_by_filter trace_id only (level {level}): entry_may_change_catalog must return false"
+            );
+        }
+
+        // Defense-in-depth: EXPLAIN ANALYZE wrapping spans DELETE / ALTER TABLE DELETE WHERE.
+        for (label, sql) in [
+            ("explain analyze delete spans", "EXPLAIN ANALYZE DELETE FROM spans WHERE status = 'OK'"),
+            ("explain analyze alter observations delete", "EXPLAIN ANALYZE ALTER TABLE observations DELETE WHERE status = 'OK'"),
+        ] {
+            let parsed = crate::query::parser::parse_query(sql).unwrap();
+            assert!(
+                statement_deletes_spans(&parsed),
+                "{label}: statement_deletes_spans must return true"
+            );
+            let cmd = ddl(sql);
+            for level in [1u32, 2, 3] {
+                let raw = cmd.to_log_bytes(level);
+                assert!(
+                    group.entry_may_change_catalog(&raw),
+                    "{label} (level {level}): entry_may_change_catalog must return true"
+                );
+            }
+        }
+
         // Verify pass slicing isolates spans DELETE before and after, while non-spans DELETE stays batched.
         let part1 = RaftLogEntry {
             index: 1,
@@ -91449,7 +91522,7 @@ mod tests {
         assert_eq!(group.next_apply_pass_slice(&spans_batch[1..]), (1, false));
         assert_eq!(group.next_apply_pass_slice(&spans_batch[2..]), (1, false));
 
-        let custom_batch = vec![part1, del_custom, part2];
+        let custom_batch = vec![part1.clone(), del_custom, part2.clone()];
         assert_eq!(group.next_apply_pass_slice(&custom_batch), (3, false));
 
 
@@ -137159,24 +137232,23 @@ mod routed_replication_tests {
                     &part2_cmd,
                     &del_cmd,
                 );
-                if dedup {
+                if dedup || apply_level >= crate::cluster::apply_level::LEVEL_DELETE_BY_VISIBLE_SPAN {
                     assert!(
                         rows.is_empty(),
                         "{mode_tag} ({variant}): deleted span must not reappear, got {rows:?}"
                     );
                 } else {
-                    // Plain `/api/v1/spans` (without `?dedup_span_id=1`) leaves part two present
-                    // at every level until step 2 (`LEVEL_DELETE_BY_VISIBLE_SPAN`) changes level 3.
+                    // Below apply level 3, plain `/api/v1/spans` tests each stored part alone,
+                    // so part two (no `name`, `output = '4'`) survives `DELETE WHERE name = 'chat'`;
+                    // apply level 3 (visible-span delete) removes both parts above.
                     assert_eq!(
                         rows.len(),
                         1,
-                        "{mode_tag} ({variant}): plain mode expects one row with output '4', got {rows:?}"
+                        "{mode_tag} ({variant}): expected 1 surviving part below level 3, got {rows:?}"
                     );
-                    assert_eq!(
-                        rows[0][1],
-                        JsonValue::String("4".into()),
-                        "{mode_tag} ({variant}): plain mode expects output '4', got {rows:?}"
-                    );
+                    assert_eq!(rows[0][0].as_str(), Some(""), "{mode_tag} ({variant}): name");
+                    assert_eq!(rows[0][1].as_str(), Some("4"), "{mode_tag} ({variant}): output");
+                    assert_eq!(rows[0][2].as_str(), Some("OK"), "{mode_tag} ({variant}): status");
                 }
                 assert!(
                     String::from_utf8_lossy(&before_delete).contains("applied_index=2"),
@@ -137431,6 +137503,1987 @@ mod routed_replication_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn replicated_delete_two_part_span_matches_across_compacted_and_uncompacted_replicas() {
+        let root = std::env::temp_dir().join(format!(
+            "trajectdb_replicated_delete_2part_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let q = format!(
+            "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+
+        let make_span_cmd = |body: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_rp.clone()),
+        };
+
+        let setup_pair = |tag: &str, apply_level: u32, part1_body: &str, part2_body: &str| {
+            let mut pair = Vec::with_capacity(2);
+            for (replica, do_vacuum) in [("a", false), ("b", true)] {
+                let db_dir = root.join(format!("{tag}_{replica}_db"));
+                let raft_dir = root.join(format!("{tag}_{replica}_raft"));
+                fs::create_dir_all(&db_dir).unwrap();
+                fs::create_dir_all(&raft_dir).unwrap();
+                fs::write(
+                    raft_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                    crate::cluster::apply_level::encode_apply_level_state(apply_level),
+                )
+                .unwrap();
+                let mut cfg = DbConfig::new(&db_dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg.enable_query_cache = false;
+                cfg.span_memtable_flush_rows = 10_000_000;
+                cfg.span_memtable_flush_bytes = usize::MAX;
+                let db = Arc::new(TrajectDb::open(cfg).unwrap());
+                let mut rcfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                    &raft_dir,
+                    db.clone(),
+                );
+                rcfg.apply_level_max_override = Some(apply_level);
+                let group = ShardRaftGroup::open(rcfg).unwrap();
+
+                for (idx, body) in [(1u64, part1_body), (2u64, part2_body)] {
+                    let ae = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: idx - 1,
+                        prev_log_term: if idx == 1 { 0 } else { 1 },
+                        entries: vec![RaftLogEntry {
+                            index: idx,
+                            term: 1,
+                            command: make_span_cmd(body).to_log_bytes(apply_level),
+                        }],
+                        leader_commit: idx,
+                    };
+                    let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+                    assert!(resp.success && should_apply);
+                    group.apply_committed().unwrap();
+                    db.flush().unwrap();
+                }
+                if do_vacuum {
+                    db.query("VACUUM").unwrap();
+                }
+                pair.push((db, group));
+            }
+            let mut it = pair.into_iter();
+            let a = it.next().unwrap();
+            let b = it.next().unwrap();
+            (a, b)
+        };
+
+        let apply_idx = |group: &ShardRaftGroup, idx: u64, apply_level: u32, cmd: &MultiRaftCmd| {
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: idx - 1,
+                prev_log_term: 1,
+                entries: vec![RaftLogEntry {
+                    index: idx,
+                    term: 1,
+                    command: cmd.to_log_bytes(apply_level),
+                }],
+                leader_commit: idx,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            group.apply_committed().unwrap();
+            assert_eq!(group.last_applied_index(), idx);
+        };
+
+        let part1_unset = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","status":"UNSET","start_ns":1760000000000000000}}"#
+        );
+        let part2_ok = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,"output":"4","status":"OK"}}"#
+        );
+
+        // 1. Level 3: status = 'OK', name = 'chat', both with AND, also through ALTER TABLE -> no row on A and B.
+        let delete_cases: Vec<(&str, MultiRaftCmd)> = vec![
+            ("del_status", MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE status = 'OK'".into(), None)),
+            ("del_name", MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE name = 'chat'".into(), None)),
+            (
+                "del_and",
+                MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE status = 'OK' AND name = 'chat'".into(), None),
+            ),
+            (
+                "alter_status",
+                MultiRaftCmd::execute_ddl(1, "ALTER TABLE spans DELETE WHERE status = 'OK'".into(), None),
+            ),
+            (
+                "alter_name",
+                MultiRaftCmd::execute_ddl(1, "ALTER TABLE spans DELETE WHERE name = 'chat'".into(), None),
+            ),
+            (
+                "alter_obs_and",
+                MultiRaftCmd::execute_ddl(
+                    1,
+                    "ALTER TABLE observations DELETE WHERE status = 'OK' AND name = 'chat'".into(),
+                    None,
+                ),
+            ),
+            (
+                "http_query_status",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(br#"{"query":"DELETE FROM spans WHERE status = 'OK'"}"#),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                },
+            ),
+        ];
+
+        for (tag, del_cmd) in &delete_cases {
+            let ((db_a, grp_a), (db_b, grp_b)) = setup_pair(tag, 3, &part1_unset, &part2_ok);
+            apply_idx(&grp_a, 3, 3, del_cmd);
+            apply_idx(&grp_b, 3, 3, del_cmd);
+            assert!(
+                db_a.query(&q).unwrap().rows.is_empty(),
+                "{tag}: replica A must have 0 rows at level 3"
+            );
+            assert!(
+                db_b.query(&q).unwrap().rows.is_empty(),
+                "{tag}: replica B must have 0 rows at level 3"
+            );
+        }
+
+        // 2. Level 3: Part one with status=ERROR, part two with output='4', status=OK;
+        //    DELETE WHERE status = 'ERROR' (and ALTER TABLE) leaves ("chat", "4", "OK") on both A and B.
+        let part1_err = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","status":"ERROR","start_ns":1760000000000000000}}"#
+        );
+        for (tag, sql) in [
+            ("keep_err_del", "DELETE FROM spans WHERE status = 'ERROR'"),
+            ("keep_err_alter", "ALTER TABLE spans DELETE WHERE status = 'ERROR'"),
+        ] {
+            let ((db_a, grp_a), (db_b, grp_b)) = setup_pair(tag, 3, &part1_err, &part2_ok);
+            let cmd = MultiRaftCmd::execute_ddl(1, sql.into(), None);
+            apply_idx(&grp_a, 3, 3, &cmd);
+            apply_idx(&grp_b, 3, 3, &cmd);
+            for (label, db) in [("A", &db_a), ("B", &db_b)] {
+                let rows = db.query(&q).unwrap().rows;
+                assert_eq!(rows.len(), 1, "{tag} replica {label}: expected 1 surviving span, got {rows:?}");
+                assert_eq!(rows[0][0].as_str(), Some("chat"), "{tag} replica {label}: name");
+                assert_eq!(rows[0][1].as_str(), Some("4"), "{tag} replica {label}: output");
+                assert_eq!(rows[0][2].as_str(), Some("OK"), "{tag} replica {label}: status");
+            }
+        }
+
+        // 4. Level 3: predicate fails with a client error ONLY on a row under a delete mark -> no error on A or B.
+        {
+            let bad_v1 = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"bad_hidden","output":"not_a_number","status":"UNSET","start_ns":1760000000000000000,"_version":1}}"#
+            );
+            let del_v2 = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,"_version":2,"is_deleted":true}}"#
+            );
+            let tid2 = "5bf92f3577b34da6a3ce929d0e0e4736";
+            let sid2 = "10f067aa0ba902b7";
+            let good_visible = format!(
+                r#"{{"trace_id":"{tid2}","span_id":"{sid2}","name":"good_vis","output":"42","status":"OK","start_ns":1760000000000000001}}"#
+            );
+            let ((db_a, grp_a), (db_b, grp_b)) = setup_pair("hidden_err", 3, &bad_v1, &del_v2);
+            // Append the good visible span at index 3, flush, vacuum B again.
+            let good_cmd = make_span_cmd(&good_visible);
+            apply_idx(&grp_a, 3, 3, &good_cmd);
+            db_a.flush().unwrap();
+            apply_idx(&grp_b, 3, 3, &good_cmd);
+            db_b.flush().unwrap();
+            db_b.query("VACUUM").unwrap();
+
+            // `output_text = 42` raises InvalidArgument on "not_a_number" (under delete mark on A)
+            // and matches "42" (visible on both A and B). Must record NO apply error on either replica.
+            let del_cmd = MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE output_text = 42".into(), None);
+            apply_idx(&grp_a, 4, 3, &del_cmd);
+            apply_idx(&grp_b, 4, 3, &del_cmd);
+            let a_err = grp_a.runtime.lock().unwrap().applied_errors.get(&4).cloned();
+            let b_err = grp_b.runtime.lock().unwrap().applied_errors.get(&4).cloned();
+            assert!(
+                a_err.is_none(),
+                "replica A must not error when condition fails only under a delete mark: {a_err:?}"
+            );
+            assert!(
+                b_err.is_none(),
+                "replica B must not error: {b_err:?}"
+            );
+            assert!(
+                db_a.query("SELECT span_id FROM spans").unwrap().rows.is_empty(),
+                "replica A must delete visible matching span after ignoring hidden client error"
+            );
+            assert!(
+                db_b.query("SELECT span_id FROM spans").unwrap().rows.is_empty(),
+                "replica B must delete visible matching span"
+            );
+
+            // Contrast guard: a client error on a visible row still records InvalidArgument on both A and B.
+            let vis_bad = r#"{"trace_id":"6bf92f3577b34da6a3ce929d0e0e4736","span_id":"20f067aa0ba902b7","name":"vis_bad","output":"not_a_number","status":"OK","start_ns":1760000000000000002}"#;
+            let vis_bad_cmd = make_span_cmd(vis_bad);
+            apply_idx(&grp_a, 5, 3, &vis_bad_cmd);
+            db_a.flush().unwrap();
+            apply_idx(&grp_b, 5, 3, &vis_bad_cmd);
+            db_b.flush().unwrap();
+            apply_idx(&grp_a, 6, 3, &del_cmd);
+            apply_idx(&grp_b, 6, 3, &del_cmd);
+            assert!(
+                matches!(
+                    grp_a.runtime.lock().unwrap().applied_errors.get(&6),
+                    Some(AppliedEntryError::InvalidArgument(_))
+                ),
+                "replica A must still record InvalidArgument when visible row fails predicate"
+            );
+            assert!(
+                matches!(
+                    grp_b.runtime.lock().unwrap().applied_errors.get(&6),
+                    Some(AppliedEntryError::InvalidArgument(_))
+                ),
+                "replica B must still record InvalidArgument when visible row fails predicate"
+            );
+
+            // Hidden-row client error tolerance (bounded with timeout): hidden output `"mount is read-only"`, then
+            // `"read-only replica"`, visible `"2025-01-01 00:00:00"`,
+            // `CAST(output_text AS TIMESTAMP) < '2026-01-01'` must not fail or deadlock on A,
+            // and must delete the visible row on both A and B.
+            // Also oversized FastCDC payload (`FM01` claiming 65 MiB): hidden -> no error,
+            // visible -> `AppliedEntryError::PayloadTooLarge`.
+            let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
+            let root_t5 = root.clone();
+            let admin_rp_t5 = admin_rp.clone();
+            let handle = std::thread::spawn(move || {
+                let res = (|| -> std::result::Result<(), String> {
+                    let make_span_t5 = |body: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 1,
+                        method: "POST".into(),
+                        path: "/api/v1/spans".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(body.as_bytes()),
+                        headers: BTreeMap::new(),
+                        auth_token: None,
+                        principal: Some(admin_rp_t5.clone()),
+                    };
+                    let apply_t5 = |grp: &Arc<ShardRaftGroup>, idx: u64, cmd: &MultiRaftCmd| {
+                        let ae = AppendEntriesReq {
+                            term: 1,
+                            leader_id: 1,
+                            prev_log_index: idx - 1,
+                            prev_log_term: if idx == 1 { 0 } else { 1 },
+                            entries: vec![RaftLogEntry {
+                                index: idx,
+                                term: 1,
+                                command: cmd.to_log_bytes(3),
+                            }],
+                            leader_commit: idx,
+                        };
+                        let (resp, should_apply) =
+                            grp.handle_append_entries_deferred(&ae).map_err(|e| e.to_string())?;
+                        if !resp.success || !should_apply {
+                            return Err(format!("append failed at idx={idx}"));
+                        }
+                        grp.apply_committed().map_err(|e| e.to_string())?;
+                        Ok(())
+                    };
+
+                    for (tag, hidden_text) in [
+                        ("hidden_mount_ro", "mount is read-only"),
+                        ("hidden_ro_replica", "read-only replica"),
+                    ] {
+                        let mut pair = Vec::with_capacity(2);
+                        for (replica, do_vacuum) in [("a", false), ("b", true)] {
+                            let db_dir = root_t5.join(format!("{tag}_{replica}_db"));
+                            let raft_dir = root_t5.join(format!("{tag}_{replica}_raft"));
+                            fs::create_dir_all(&db_dir).map_err(|e| e.to_string())?;
+                            fs::create_dir_all(&raft_dir).map_err(|e| e.to_string())?;
+                            fs::write(
+                                raft_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                                crate::cluster::apply_level::encode_apply_level_state(3),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let mut cfg = DbConfig::new(&db_dir);
+                            cfg.auto_sketch_embeddings = false;
+                            cfg.auto_cost_estimation = false;
+                            cfg.async_secondary_indexing = false;
+                            cfg.enable_query_cache = false;
+                            cfg.span_memtable_flush_rows = 10_000_000;
+                            cfg.span_memtable_flush_bytes = usize::MAX;
+                            let db = Arc::new(TrajectDb::open(cfg).map_err(|e| e.to_string())?);
+                            let mut rcfg = ShardRaftConfig::new(
+                                0,
+                                2,
+                                "127.0.0.1:0",
+                                HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                                &raft_dir,
+                                db.clone(),
+                            );
+                            rcfg.apply_level_max_override = Some(3);
+                            let grp = ShardRaftGroup::open(rcfg).map_err(|e| e.to_string())?;
+
+                            let h_tid = "71f92f3577b34da6a3ce929d0e0e4736";
+                            let h_sid = "71f067aa0ba902b7";
+                            let v_tid = "72f92f3577b34da6a3ce929d0e0e4736";
+                            let v_sid = "72f067aa0ba902b7";
+                            let b1 = format!(
+                                r#"{{"trace_id":"{h_tid}","span_id":"{h_sid}","name":"hid","output":"{hidden_text}","status":"UNSET","start_ns":1760000000000000000,"_version":1}}"#
+                            );
+                            let b2 = format!(
+                                r#"{{"trace_id":"{h_tid}","span_id":"{h_sid}","start_ns":1760000000000000000,"_version":2,"is_deleted":true}}"#
+                            );
+                            let b3 = format!(
+                                r#"{{"trace_id":"{v_tid}","span_id":"{v_sid}","name":"vis","output":"2025-01-01 00:00:00","status":"OK","start_ns":1760000000000000001}}"#
+                            );
+                            for (idx, body) in [(1u64, b1), (2u64, b2), (3u64, b3)] {
+                                apply_t5(&grp, idx, &make_span_t5(&body))?;
+                                db.flush().map_err(|e| e.to_string())?;
+                            }
+                            if do_vacuum {
+                                db.query("VACUUM").map_err(|e| e.to_string())?;
+                            }
+                            pair.push((db, grp));
+                        }
+                        let mut it = pair.into_iter();
+                        let (db_a, grp_a) = it.next().unwrap();
+                        let (db_b, grp_b) = it.next().unwrap();
+
+                        let del_ts = MultiRaftCmd::execute_ddl(
+                            1,
+                            "DELETE FROM spans WHERE CAST(output_text AS TIMESTAMP) < '2026-01-01'".into(),
+                            None,
+                        );
+                        apply_t5(&grp_a, 4, &del_ts)?;
+                        apply_t5(&grp_b, 4, &del_ts)?;
+                        for (label, db, grp) in [("A", &db_a, &grp_a), ("B", &db_b, &grp_b)] {
+                            let err = grp.runtime.lock().unwrap().applied_errors.get(&4).cloned();
+                            if err.is_some() {
+                                return Err(format!("{tag} replica {label}: unexpected error {err:?}"));
+                            }
+                            let rows = db.query("SELECT span_id FROM spans").map_err(|e| e.to_string())?.rows;
+                            if !rows.is_empty() {
+                                return Err(format!("{tag} replica {label}: expected 0 rows, got {rows:?}"));
+                            }
+                        }
+                    }
+
+                    // Oversized payload (`FM01` manifest claiming 65 MiB): hidden -> no error,
+                    // visible -> `PayloadTooLarge`.
+                    let mut oversized_manifest = Vec::with_capacity(16);
+                    oversized_manifest.extend_from_slice(b"FM01");
+                    oversized_manifest.extend_from_slice(&(65u64 * 1024 * 1024).to_le_bytes());
+                    oversized_manifest.extend_from_slice(&0u32.to_le_bytes());
+
+                    let mut pair = Vec::with_capacity(2);
+                    let mut oversized_hex = String::new();
+                    for (replica, do_vacuum) in [("a", false), ("b", true)] {
+                        let db_dir = root_t5.join(format!("oversized_{replica}_db"));
+                        let raft_dir = root_t5.join(format!("oversized_{replica}_raft"));
+                        fs::create_dir_all(&db_dir).map_err(|e| e.to_string())?;
+                        fs::create_dir_all(&raft_dir).map_err(|e| e.to_string())?;
+                        fs::write(
+                            raft_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                            crate::cluster::apply_level::encode_apply_level_state(3),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let mut cfg = DbConfig::new(&db_dir);
+                        cfg.auto_sketch_embeddings = false;
+                        cfg.auto_cost_estimation = false;
+                        cfg.async_secondary_indexing = false;
+                        cfg.enable_query_cache = false;
+                        cfg.span_memtable_flush_rows = 10_000_000;
+                        cfg.span_memtable_flush_bytes = usize::MAX;
+                        let db = Arc::new(TrajectDb::open(cfg).map_err(|e| e.to_string())?);
+                        {
+                            let mut guard = db.inner.write().unwrap();
+                            let h = guard
+                                .merkle
+                                .intern_blob(&oversized_manifest)
+                                .map_err(|e| e.to_string())?;
+                            guard.merkle.sync_local_only().map_err(|e| e.to_string())?;
+                            oversized_hex = h.to_hex();
+                        }
+                        let mut rcfg = ShardRaftConfig::new(
+                            0,
+                            2,
+                            "127.0.0.1:0",
+                            HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                            &raft_dir,
+                            db.clone(),
+                        );
+                        rcfg.apply_level_max_override = Some(3);
+                        let grp = ShardRaftGroup::open(rcfg).map_err(|e| e.to_string())?;
+
+                        let h_tid = "81f92f3577b34da6a3ce929d0e0e4736";
+                        let h_sid = "81f067aa0ba902b7";
+                        let v_tid = "82f92f3577b34da6a3ce929d0e0e4736";
+                        let v_sid = "82f067aa0ba902b7";
+                        let mut sp_hid = Span {
+                            trace_id: TraceId::parse_flexible(h_tid).unwrap(),
+                            span_id: SpanId::parse_flexible(h_sid).unwrap(),
+                            name: "hid_big".into(),
+                            start_ns: 1_760_000_000_000_000_000,
+                            ..Span::default()
+                        };
+                        sp_hid.attributes.insert("_version".into(), JsonValue::Int(1));
+                        sp_hid.attributes.insert(
+                            "big_attr".into(),
+                            JsonValue::String(format!(
+                                "{}{}",
+                                crate::engine::ATTR_CDC_JSON_PREFIX,
+                                oversized_hex
+                            )),
+                        );
+                        {
+                            let guard = db.inner.read().unwrap();
+                            guard.span_memtable.insert_one(sp_hid, 1, 256);
+                        }
+                        db.flush().map_err(|e| e.to_string())?;
+                        let cmd2 = make_span_t5(&format!(
+                            r#"{{"trace_id":"{h_tid}","span_id":"{h_sid}","start_ns":1760000000000000000,"_version":2,"is_deleted":true}}"#
+                        ));
+                        let cmd3 = make_span_t5(&format!(
+                            r#"{{"trace_id":"{v_tid}","span_id":"{v_sid}","name":"good_vis","status":"OK","start_ns":1760000000000000001}}"#
+                        ));
+                        for (idx, cmd) in [(1u64, cmd2), (2u64, cmd3)] {
+                            apply_t5(&grp, idx, &cmd)?;
+                            db.flush().map_err(|e| e.to_string())?;
+                        }
+                        if do_vacuum {
+                            db.query("VACUUM").map_err(|e| e.to_string())?;
+                        }
+                        pair.push((db, grp));
+                    }
+                    let mut it = pair.into_iter();
+                    let (db_a, grp_a) = it.next().unwrap();
+                    let (db_b, grp_b) = it.next().unwrap();
+
+                    // Hidden oversized row must NOT error and visible `good_vis` must be deleted.
+                    let del_big = MultiRaftCmd::execute_ddl(
+                        1,
+                        "DELETE FROM spans WHERE attributes.big_attr = 'ok' OR name = 'good_vis'".into(),
+                        None,
+                    );
+                    apply_t5(&grp_a, 3, &del_big)?;
+                    apply_t5(&grp_b, 3, &del_big)?;
+                    for (label, db, grp) in [("A", &db_a, &grp_a), ("B", &db_b, &grp_b)] {
+                        let err = grp.runtime.lock().unwrap().applied_errors.get(&3).cloned();
+                        if err.is_some() {
+                            return Err(format!("hidden oversized replica {label}: unexpected error {err:?}"));
+                        }
+                        let rows = db.query("SELECT span_id FROM spans").map_err(|e| e.to_string())?.rows;
+                        if !rows.is_empty() {
+                            return Err(format!("hidden oversized replica {label}: expected 0 rows, got {rows:?}"));
+                        }
+                    }
+
+                    // Visible oversized row MUST record `PayloadTooLarge` on both A and B.
+                    // Re-intern the oversized manifest first because VACUUM on B may have reclaimed
+                    // the blob that belonged only to the deleted hidden row.
+                    for db in [&db_a, &db_b] {
+                        {
+                            let mut guard = db.inner.write().unwrap();
+                            let h = guard
+                                .merkle
+                                .intern_blob(&oversized_manifest)
+                                .map_err(|e| e.to_string())?;
+                            guard.merkle.sync_local_only().map_err(|e| e.to_string())?;
+                            assert_eq!(h.to_hex(), oversized_hex);
+                        }
+                        let mut sp_vis = Span {
+                            trace_id: TraceId::parse_flexible("83f92f3577b34da6a3ce929d0e0e4736").unwrap(),
+                            span_id: SpanId::parse_flexible("83f067aa0ba902b7").unwrap(),
+                            name: "vis_big".into(),
+                            start_ns: 1_760_000_000_000_000_002,
+                            ..Span::default()
+                        };
+                        sp_vis.attributes.insert(
+                            "big_attr".into(),
+                            JsonValue::String(format!(
+                                "{}{}",
+                                crate::engine::ATTR_CDC_JSON_PREFIX,
+                                oversized_hex
+                            )),
+                        );
+                        {
+                            let guard = db.inner.read().unwrap();
+                            guard.span_memtable.insert_one(sp_vis, 10, 256);
+                        }
+                        db.flush().map_err(|e| e.to_string())?;
+                    }
+                    apply_t5(&grp_a, 4, &del_big)?;
+                    apply_t5(&grp_b, 4, &del_big)?;
+                    for (label, grp) in [("A", &grp_a), ("B", &grp_b)] {
+                        let err = grp.runtime.lock().unwrap().applied_errors.get(&4).cloned();
+                        if !matches!(err, Some(AppliedEntryError::PayloadTooLarge(_))) {
+                            return Err(format!(
+                                "visible oversized replica {label}: expected PayloadTooLarge, got {err:?}"
+                            ));
+                        }
+                    }
+                    Ok(())
+                })();
+                let _ = tx.send(res);
+            });
+            match rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(Ok(())) => {
+                    handle.join().unwrap();
+                }
+                Ok(Err(msg)) => {
+                    let _ = handle.join();
+                    panic!("hidden read-only/oversized check failed: {msg}");
+                }
+                Err(_) => {
+                    panic!("hidden read-only/oversized check timed out");
+                }
+            }
+        }
+
+        // Guard: a store without repeated IDs (or LWW state) stops after Pass 1 and uses the old loop at level 3.
+        {
+            let db_dir = root.join("guard_unique_old_loop_db");
+            let raft_dir = root.join("guard_unique_old_loop_raft");
+            fs::create_dir_all(&db_dir).unwrap();
+            fs::create_dir_all(&raft_dir).unwrap();
+            fs::write(
+                raft_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                crate::cluster::apply_level::encode_apply_level_state(3),
+            )
+            .unwrap();
+            let mut cfg = DbConfig::new(&db_dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg.async_secondary_indexing = false;
+            cfg.enable_query_cache = false;
+            cfg.span_memtable_flush_rows = 10_000_000;
+            cfg.span_memtable_flush_bytes = usize::MAX;
+            let db = Arc::new(TrajectDb::open(cfg).unwrap());
+            let mut rcfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                &raft_dir,
+                db.clone(),
+            );
+            rcfg.apply_level_max_override = Some(3);
+            let grp = ShardRaftGroup::open(rcfg).unwrap();
+
+            let s1 = make_span_cmd(
+                r#"{"trace_id":"7bf92f3577b34da6a3ce929d0e0e4736","span_id":"30f067aa0ba902b7","name":"u1","status":"OK","start_ns":1760000000000000000}"#,
+            );
+            let s2 = make_span_cmd(
+                r#"{"trace_id":"8bf92f3577b34da6a3ce929d0e0e4736","span_id":"40f067aa0ba902b7","name":"u2","status":"UNSET","start_ns":1760000000000000001}"#,
+            );
+            let ae1 = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry { index: 1, term: 1, command: s1.to_log_bytes(3) },
+                    RaftLogEntry { index: 2, term: 1, command: s2.to_log_bytes(3) },
+                ],
+                leader_commit: 2,
+            };
+            let (resp, should_apply) = grp.handle_append_entries_deferred(&ae1).unwrap();
+            assert!(resp.success && should_apply);
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+
+            let del_cmd = MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE status = 'OK'".into(), None);
+            apply_idx(&grp, 3, 3, &del_cmd);
+            assert_eq!(
+                db.visible_delete_old_loop_fallbacks(),
+                1,
+                "store without repeated IDs must stop after Pass 1 and use the old single-pass loop"
+            );
+            assert_eq!(
+                db.visible_delete_pass2_runs(),
+                0,
+                "store without repeated IDs must not run Pass 2"
+            );
+            let remaining = db.query("SELECT name FROM spans").unwrap().rows;
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0][0].as_str(), Some("u2"));
+        }
+
+        // Guard: Levels 1 and 2 keep `chat` on A when `DELETE FROM spans WHERE status = 'OK'` runs.
+        for level in [1u32, 2u32] {
+            let ((db_a, grp_a), (db_b, grp_b)) =
+                setup_pair(&format!("guard_l{level}"), level, &part1_unset, &part2_ok);
+            let cmd = MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE status = 'OK'".into(), None);
+            apply_idx(&grp_a, 3, level, &cmd);
+            apply_idx(&grp_b, 3, level, &cmd);
+            let rows_a = db_a.query(&q).unwrap().rows;
+            assert_eq!(
+                rows_a.len(),
+                1,
+                "level {level}: replica A must keep part 1 ('chat') below level 3, got {rows_a:?}"
+            );
+            assert_eq!(rows_a[0][0].as_str(), Some("chat"));
+            assert_eq!(rows_a[0][1].as_str(), Some(""));
+            assert_eq!(rows_a[0][2].as_str(), Some("UNSET"));
+            assert!(
+                db_b.query(&q).unwrap().rows.is_empty(),
+                "level {level}: compacted replica B removes its single merged row"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+
+    /// Helper for replicated visible-span DELETE tests: open a single follower (or single-node leader) shard at
+    /// `apply_level` with explicit `DbConfig` customization.
+    fn open_replicated_span_del_shard(
+        db_dir: &Path,
+        raft_dir: &Path,
+        apply_level: u32,
+        is_single_node_leader: bool,
+        cfg_fn: impl FnOnce(&mut DbConfig),
+    ) -> (Arc<TrajectDb>, Arc<ShardRaftGroup>) {
+        fs::create_dir_all(db_dir).unwrap();
+        fs::create_dir_all(raft_dir).unwrap();
+        let shard_persist_dir = raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&shard_persist_dir).unwrap();
+        for dir_p in [raft_dir, shard_persist_dir.as_path()] {
+            let level_path = dir_p.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+            if !level_path.exists() {
+                fs::write(
+                    &level_path,
+                    crate::cluster::apply_level::encode_apply_level_state(apply_level),
+                )
+                .unwrap();
+            }
+        }
+        let mut cfg = DbConfig::new(db_dir);
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+        cfg.async_secondary_indexing = false;
+        cfg.enable_query_cache = false;
+        cfg.span_memtable_flush_rows = 10_000_000;
+        cfg.span_memtable_flush_bytes = usize::MAX;
+        cfg_fn(&mut cfg);
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        let peers = if is_single_node_leader {
+            HashMap::new()
+        } else {
+            HashMap::from([(1u64, "127.0.0.1:19996".to_string())])
+        };
+        let node_id = if is_single_node_leader { 1 } else { 2 };
+        let mut rcfg = ShardRaftConfig::new(0, node_id, "127.0.0.1:0", peers, raft_dir, db.clone());
+        rcfg.apply_level_max_override = Some(apply_level);
+        let grp = ShardRaftGroup::open(rcfg).unwrap();
+        (db, grp)
+    }
+
+    fn replicated_span_del_admin_rp() -> ReplicatedPrincipal {
+        ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        }
+    }
+
+    fn replicated_span_del_cmd(body: &str) -> MultiRaftCmd {
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(replicated_span_del_admin_rp()),
+        }
+    }
+
+    fn replicated_span_del_append(
+        grp: &Arc<ShardRaftGroup>,
+        idx: u64,
+        level: u32,
+        cmd: &MultiRaftCmd,
+    ) {
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: idx - 1,
+            prev_log_term: if idx == 1 { 0 } else { 1 },
+            entries: vec![RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: cmd.to_log_bytes(level),
+            }],
+            leader_commit: idx,
+        };
+        let (resp, should_apply) = grp.handle_append_entries_deferred(&ae).unwrap();
+        assert!(resp.success && should_apply, "append failed at idx={idx}");
+    }
+
+    /// Replicated level-3 visible-span DELETE persists its decision across retries and flushes:
+    /// - `DELETE ... name='chat'`, 2nd MANIFEST write fails once, apply again -> 0 rows;
+    ///   snapshot build refused and span merges do nothing while record exists.
+    /// - Same with `db.flush()`, `VACUUM` (and tenant compaction / auto-compactor check), reopen,
+    ///   then retry -> 0 rows.
+    /// - Error, drop shard group (without forgetting record!), `db.flush()`, reopen, apply -> 0 rows.
+    /// - Bucket answers `NotFound` behind the log write on the leader -> entry is recorded, no
+    ///   record left, flush / merge / snapshot build all work.
+    /// - Levels 1 & 2 with `start_ns > 0` -> 0 rows before and after, no saved record.
+    #[test]
+    fn replicated_delete_two_part_span_decides_once_across_retry_flush_vacuum_drop_and_bucket_not_found() {
+        use crate::storage::columnar_seg::ScopedFailManifestWriteOnce;
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+        let root = temp_dir("replicated_del_decide_once");
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let part1 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","status":"UNSET","start_ns":1760000000000000000}}"#
+        );
+        let part2 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","start_ns":1760000000000000000}}"#
+        );
+        let del_name_chat =
+            MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE name = 'chat'".into(), None);
+
+        // 1a. Error on 2nd MANIFEST write, verify snapshot refused & all merge paths leave two
+        //     mixed-tenant files untouched while a record exists, then retry -> part two deleted.
+        {
+            let db_dir = root.join("t1a_db");
+            let raft_dir = root.join("t1a_raft");
+            let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, false, |cfg| {
+                cfg.auto_tenant_compaction.enabled = true;
+                cfg.auto_tenant_compaction.check_interval = Duration::from_secs(60);
+                cfg.auto_tenant_compaction.min_mixed_segments = 2;
+                cfg.auto_tenant_compaction.tenant_split_threshold_rows = 1;
+            });
+            let mix1_a = r#"{"trace_id":"1af92f3577b34da6a3ce929d0e0e4736","span_id":"10f067aa0ba902b7","project_id":"tenant_a","name":"keep_a1","status":"OK","start_ns":1760000000000000001}"#;
+            let mix1_b = r#"{"trace_id":"1bf92f3577b34da6a3ce929d0e0e4736","span_id":"11f067aa0ba902b7","project_id":"tenant_b","name":"keep_b1","status":"OK","start_ns":1760000000000000002}"#;
+            let mix2_a = r#"{"trace_id":"2af92f3577b34da6a3ce929d0e0e4736","span_id":"20f067aa0ba902b7","project_id":"tenant_a","name":"keep_a2","status":"OK","start_ns":1760000000000000003}"#;
+            let mix2_b = r#"{"trace_id":"2bf92f3577b34da6a3ce929d0e0e4736","span_id":"21f067aa0ba902b7","project_id":"tenant_b","name":"keep_b2","status":"OK","start_ns":1760000000000000004}"#;
+
+            // Seg 1: part 1 (dropped on 1st MANIFEST write).
+            replicated_span_del_append(&grp, 1, 3, &replicated_span_del_cmd(&part1));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+            // Seg 2: mixed-tenant file #1 (tenant_a + tenant_b).
+            replicated_span_del_append(&grp, 2, 3, &replicated_span_del_cmd(mix1_a));
+            replicated_span_del_append(&grp, 3, 3, &replicated_span_del_cmd(mix1_b));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+            // Seg 3: mixed-tenant file #2 (tenant_a + tenant_b).
+            replicated_span_del_append(&grp, 4, 3, &replicated_span_del_cmd(mix2_a));
+            replicated_span_del_append(&grp, 5, 3, &replicated_span_del_cmd(mix2_b));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+            // Seg 4: part 2 (2nd MANIFEST write fails once).
+            replicated_span_del_append(&grp, 6, 3, &replicated_span_del_cmd(&part2));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+
+            replicated_span_del_append(&grp, 7, 3, &del_name_chat);
+            {
+                let fail = ScopedFailManifestWriteOnce::arm(2);
+                let err = grp.apply_committed();
+                assert!(err.is_err(), "expected injected 2nd MANIFEST write error: {err:?}");
+                assert!(fail.fired(), "2nd MANIFEST write fail switch must have fired");
+            }
+            assert_eq!(db.unfinished_span_delete_count(), 1);
+            // Snapshot build must be refused (`DbError::Storage`) while a record exists.
+            assert!(
+                matches!(db.pin_export_snapshot("t1a_snap"), Err(DbError::Storage(_))),
+                "pin_export_snapshot must return DbError::Storage while record exists"
+            );
+            // Call `compact_snapshot_io` directly (unlike `force_compact_snapshot`, it does not
+            // drain `apply_committed()` first) and verify snapshot build fails with `Storage`.
+            let snap_res = compact_snapshot_io(
+                grp.shard_id,
+                grp.node_id,
+                &grp.persist_dir,
+                &grp.db,
+                &grp.apply_lock,
+                &grp.runtime,
+                &grp.snapshot_io_lock,
+                &grp.last_migration_index,
+                &grp.dropped_migration_snapshots,
+                &grp.dropped_shredded_keys_snapshot_prev,
+                &grp.shutdown,
+                grp.election_timeout_ms,
+                grp.key_ring.as_ref(),
+                &grp.test_after_span_export_page_hook,
+                &grp.test_span_export_stop_hook,
+                &grp.test_max_joined_span_bytes,
+                &grp.test_inject_row_count_mismatch,
+            );
+            assert!(
+                matches!(snap_res, Err(DbError::Storage(_))),
+                "Raft snapshot build must fail with Storage while unfinished span delete record exists, got {snap_res:?}"
+            );
+            // Verify the two mixed-tenant files are genuinely multi-tenant candidates and that
+            // VACUUM, compact_tenant_partitioned, reconcile_lww_full, and one pass of the
+            // background auto-tenant compactor leave both files untouched while a record exists.
+            let (segs_before, mixed_before): (Vec<u64>, Vec<u64>) = {
+                let guard = db.inner.read().unwrap();
+                let all = guard
+                    .columnar
+                    .segments
+                    .iter()
+                    .map(|s| s.zonemap.segment_id)
+                    .collect();
+                let mixed = guard
+                    .columnar
+                    .segments
+                    .iter()
+                    .filter(|s| crate::storage::compactor::is_mixed_tenant_segment(s))
+                    .map(|s| s.zonemap.segment_id)
+                    .collect();
+                (all, mixed)
+            };
+            assert_eq!(
+                mixed_before.len(),
+                2,
+                "expected two mixed-tenant files before merge checks, got {mixed_before:?}"
+            );
+            let seg_ids_now = || -> Vec<u64> {
+                db.inner
+                    .read()
+                    .unwrap()
+                    .columnar
+                    .segments
+                    .iter()
+                    .map(|s| s.zonemap.segment_id)
+                    .collect()
+            };
+            db.query("VACUUM").unwrap();
+            assert_eq!(
+                seg_ids_now(),
+                segs_before,
+                "VACUUM must leave both mixed-tenant files untouched while unfinished span delete exists"
+            );
+            assert_eq!(db.compact_tenant_partitioned(10_000).unwrap(), (0, 0));
+            assert_eq!(
+                seg_ids_now(),
+                segs_before,
+                "compact_tenant_partitioned must leave both mixed-tenant files untouched while unfinished span delete exists"
+            );
+            assert!(db.reconcile_lww_full().unwrap().is_none());
+            assert_eq!(
+                seg_ids_now(),
+                segs_before,
+                "reconcile_lww_full must leave both mixed-tenant files untouched while unfinished span delete exists"
+            );
+            assert!(
+                db.trigger_auto_tenant_compaction_and_wait(Duration::from_secs(5)),
+                "background auto-tenant compactor pass must complete"
+            );
+            assert_eq!(
+                seg_ids_now(),
+                segs_before,
+                "auto-tenant-compactor must leave both mixed-tenant files untouched while unfinished span delete exists"
+            );
+
+            // Retry applies the same entry using the saved decision -> part two is deleted while
+            // the four surviving rows in the two mixed-tenant files remain intact.
+            grp.apply_committed().unwrap();
+            assert_eq!(db.unfinished_span_delete_count(), 0);
+            assert!(
+                db.query(&format!(
+                    "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))
+                .unwrap()
+                .rows
+                .is_empty(),
+                "retry must delete surviving part two"
+            );
+            assert_eq!(
+                db.query("SELECT span_id FROM spans").unwrap().rows.len(),
+                4,
+                "surviving rows in the two mixed-tenant files must remain intact"
+            );
+            // Once the unfinished-delete record is cleared, one pass of the background compactor
+            // repacks the two mixed-tenant files (proving the guard above actually held it back).
+            assert!(
+                db.trigger_auto_tenant_compaction_and_wait(Duration::from_secs(5)),
+                "background auto-tenant compactor pass after clear must complete"
+            );
+            let mixed_after_clear: usize = db
+                .inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .filter(|s| crate::storage::compactor::is_mixed_tenant_segment(s))
+                .count();
+            assert_eq!(
+                mixed_after_clear, 0,
+                "after unfinished delete clears, background compactor must repack the two mixed-tenant files"
+            );
+            drop(grp);
+            drop(db);
+        }
+
+        // 1b. Same with flush, VACUUM, and reopen before retry -> 0 rows remain.
+        {
+            let db_dir = root.join("t1b_db");
+            let raft_dir = root.join("t1b_raft");
+            let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, false, |_| {});
+            replicated_span_del_append(&grp, 1, 3, &replicated_span_del_cmd(&part1));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+            replicated_span_del_append(&grp, 2, 3, &replicated_span_del_cmd(&part2));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+
+            replicated_span_del_append(&grp, 3, 3, &del_name_chat);
+            {
+                let fail = ScopedFailManifestWriteOnce::arm(2);
+                assert!(grp.apply_committed().is_err());
+                assert!(fail.fired());
+            }
+            assert_eq!(db.unfinished_span_delete_count(), 1);
+            assert!(matches!(
+                db.pin_export_snapshot("t1b_snap"),
+                Err(DbError::Storage(_))
+            ));
+            // Flush re-logs saved frames behind target_lsn; VACUUM does not merge span files.
+            db.flush().unwrap();
+            db.query("VACUUM").unwrap();
+            drop(grp);
+            drop(db);
+
+            // Reopen and retry: open replays the re-logged frames and retry finishes cleanly.
+            let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, false, |_| {});
+            grp.apply_committed().unwrap();
+            assert!(
+                db.query("SELECT span_id FROM spans").unwrap().rows.is_empty(),
+                "flush + VACUUM + reopen + retry must leave 0 rows"
+            );
+            drop(grp);
+            drop(db);
+        }
+
+        // 1c. Error, drop the shard group FIRST (simulating graceful shutdown order), then
+        //     `db.flush()`, reopen, apply -> 0 rows remain!
+        {
+            let db_dir = root.join("t1c_db");
+            let raft_dir = root.join("t1c_raft");
+            let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, false, |_| {});
+            replicated_span_del_append(&grp, 1, 3, &replicated_span_del_cmd(&part1));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+            replicated_span_del_append(&grp, 2, 3, &replicated_span_del_cmd(&part2));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+
+            replicated_span_del_append(&grp, 3, 3, &del_name_chat);
+            {
+                let fail = ScopedFailManifestWriteOnce::arm(2);
+                assert!(grp.apply_committed().is_err());
+                assert!(fail.fired());
+            }
+            assert_eq!(db.unfinished_span_delete_count(), 1);
+            // Drop shard group BEFORE final flush: Drop calls `set_db_shard_apply_halted(..., false)`
+            // which MUST NOT forget the unfinished span delete record!
+            drop(grp);
+            assert_eq!(
+                db.unfinished_span_delete_count(),
+                1,
+                "dropping ShardRaftGroup must keep unfinished span delete record for final flush"
+            );
+            db.flush().unwrap();
+            drop(db);
+
+            let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, false, |_| {});
+            grp.apply_committed().unwrap();
+            assert!(
+                db.query("SELECT span_id FROM spans").unwrap().rows.is_empty(),
+                "drop shard group + db.flush() + reopen + apply must leave 0 rows"
+            );
+            drop(grp);
+            drop(db);
+        }
+
+        // 1d. Bucket answers `NotFound` behind the log write on the leader -> leader records
+        //     NotFound as the entry outcome (no halt), pass ends cleanly, NO record is left,
+        //     and flush, merge, and snapshot build all work afterward.
+        {
+            struct NotFoundOnManifestGetStore {
+                inner: InMemoryObjectStore,
+                armed: Arc<AtomicBool>,
+                fired: Arc<AtomicBool>,
+            }
+            impl ObjectStore for NotFoundOnManifestGetStore {
+                fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                    self.inner.put(key, data)
+                }
+                fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                    self.inner.put_if_none_match(key, data)
+                }
+                fn get(&self, key: &str) -> Result<Vec<u8>> {
+                    if self.armed.load(Ordering::Acquire)
+                        && (key.contains("/catalog_v3/root_")
+                            || (key.contains("/manifests/v") && key.ends_with(".json")))
+                    {
+                        self.fired.store(true, Ordering::Release);
+                        return Err(DbError::NotFound(format!(
+                            "simulated bucket NotFound for {key}"
+                        )));
+                    }
+                    self.inner.get(key)
+                }
+                fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                    self.inner.get_range(key, start, end_inclusive)
+                }
+                fn exists(&self, key: &str) -> Result<bool> {
+                    self.inner.exists(key)
+                }
+                fn delete(&self, key: &str) -> Result<()> {
+                    self.inner.delete(key)
+                }
+                fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                    self.inner.list(prefix)
+                }
+            }
+
+            let armed = Arc::new(AtomicBool::new(false));
+            let fired = Arc::new(AtomicBool::new(false));
+            let store: Arc<dyn ObjectStore> = Arc::new(NotFoundOnManifestGetStore {
+                inner: InMemoryObjectStore::new(),
+                armed: armed.clone(),
+                fired: fired.clone(),
+            });
+            let db_dir = root.join("t1d_db");
+            let raft_dir = root.join("t1d_raft");
+            let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, true, |cfg| {
+                cfg.object_store_primary = true;
+                cfg.object_store_prefix = "t1d_notfound".into();
+                cfg.cold_store = Some(store.clone());
+            });
+            grp.trigger_election().unwrap();
+            let _ = grp.apply_committed().unwrap();
+
+            let (r1_idx, _, _) = grp
+                .propose_cmd_local(replicated_span_del_cmd(&part1), None)
+                .unwrap()
+                .unwrap();
+            assert!(r1_idx > 0);
+            let _ = grp.apply_committed().unwrap();
+            db.flush().unwrap(); // publishes part 1 as cold remote segment
+            let (r2_idx, _, _) = grp
+                .propose_cmd_local(replicated_span_del_cmd(&part2), None)
+                .unwrap()
+                .unwrap();
+            assert!(r2_idx > r1_idx);
+            let _ = grp.apply_committed().unwrap();
+            db.flush().unwrap(); // publishes part 2 as cold remote segment
+
+            // Attach a `vectors.tivf` indexing the two-part `chat` span so we can verify a
+            // recorded `NotFound` rolls back `ivf_exclusions.bin` and never strips the living
+            // span from IVF search after a later flush, another DELETE, VACUUM, or reopen.
+            use crate::storage::ivf_vector::{IvfBuildConfig, IvfQuantBits, IvfVectorItem};
+            let chat_tid = TraceId::parse_flexible(tid).unwrap();
+            let chat_sid = SpanId::parse_flexible(sid).unwrap();
+            let ivf_dim = 16usize;
+            let mut chat_vec = vec![0.0f32; ivf_dim];
+            chat_vec[0] = 1.0;
+            let mut ivf_items = Vec::with_capacity(8);
+            ivf_items.push(IvfVectorItem {
+                trace_id: chat_tid,
+                span_id: chat_sid,
+                tenant_id: String::new(),
+                vector: chat_vec.clone(),
+            });
+            for i in 1..8usize {
+                let mut v = vec![0.0f32; ivf_dim];
+                v[i % ivf_dim] = 1.0;
+                ivf_items.push(IvfVectorItem {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    tenant_id: String::new(),
+                    vector: v,
+                });
+            }
+            let ivf_cfg = IvfBuildConfig {
+                dim: ivf_dim,
+                nlist: 2,
+                kmeans_iters: 4,
+                store_exact_f32: true,
+                rabitq_bits: IvfQuantBits::Bits1,
+                ..IvfBuildConfig::default()
+            };
+            db.build_ivf_vector_index(&ivf_items, &ivf_cfg).unwrap();
+            assert!(db.ivf_vector_summary().unwrap().is_some());
+            let (pre_hits, _, pre_idx) = db
+                .search_vector_ivf_reporting_index(&chat_vec, 10, 0, None)
+                .unwrap();
+            assert_eq!(pre_idx, "ivf");
+            assert!(
+                pre_hits.iter().any(|h| h.span_id == chat_sid),
+                "chat span must be searchable in vectors.tivf before failed DELETE"
+            );
+
+            armed.store(true, Ordering::Release);
+            let (del_idx, _, _) = grp
+                .propose_cmd_local(del_name_chat.clone(), None)
+                .unwrap()
+                .unwrap();
+            let _ = grp.apply_committed().unwrap();
+            armed.store(false, Ordering::Release);
+            assert!(
+                fired.load(Ordering::Acquire),
+                "bucket NotFound behind WAL write must have fired; del_idx={} err={:?}",
+                del_idx,
+                grp.runtime.lock().unwrap().applied_errors.get(&del_idx)
+            );
+            assert!(
+                matches!(
+                    grp.runtime.lock().unwrap().applied_errors.get(&del_idx),
+                    Some(AppliedEntryError::NotFound(_))
+                ),
+                "leader must record NotFound as entry outcome, got {:?}",
+                grp.runtime.lock().unwrap().applied_errors.get(&del_idx)
+            );
+            assert_eq!(
+                db.unfinished_span_delete_count(),
+                0,
+                "no unfinished span delete record may remain after leader records NotFound"
+            );
+
+            // Flush newer spans, delete another span (triggering `.tivf` exclusion compaction),
+            // run VACUUM, compact, snapshot, and reopen: `search_vector_ivf` must keep finding
+            // the living span of the failed DELETE at every step.
+            let extra1 = r#"{"trace_id":"9bf92f3577b34da6a3ce929d0e0e4736","span_id":"90f067aa0ba902b7","name":"ok1","status":"OK","start_ns":1760000000000000010}"#;
+            let extra2 = r#"{"trace_id":"abf92f3577b34da6a3ce929d0e0e4736","span_id":"a0f067aa0ba902b7","name":"ok2","status":"OK","start_ns":1760000000000000011}"#;
+            grp.propose_cmd_local(replicated_span_del_cmd(extra1), None)
+                .unwrap()
+                .unwrap();
+            let _ = grp.apply_committed().unwrap();
+            db.flush().unwrap();
+            grp.propose_cmd_local(replicated_span_del_cmd(extra2), None)
+                .unwrap()
+                .unwrap();
+            let _ = grp.apply_committed().unwrap();
+            db.flush().unwrap();
+
+            let del_ok2 =
+                MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE name = 'ok2'".into(), None);
+            let (del_ok2_idx, _, _) = grp.propose_cmd_local(del_ok2, None).unwrap().unwrap();
+            let _ = grp.apply_committed().unwrap();
+            assert!(
+                !grp.runtime
+                    .lock()
+                    .unwrap()
+                    .applied_errors
+                    .contains_key(&del_ok2_idx),
+                "deleting ok2 must succeed"
+            );
+            let (after_del_hits, _, after_del_idx) = db
+                .search_vector_ivf_reporting_index(&chat_vec, 10, 0, None)
+                .unwrap();
+            assert_eq!(after_del_idx, "ivf");
+            assert!(
+                after_del_hits.iter().any(|h| h.span_id == chat_sid),
+                "search_vector_ivf must still find the living span after another span is deleted"
+            );
+
+            db.query("VACUUM").unwrap();
+            let (after_vac_hits, _, after_vac_idx) = db
+                .search_vector_ivf_reporting_index(&chat_vec, 10, 0, None)
+                .unwrap();
+            assert_eq!(after_vac_idx, "ivf");
+            assert!(
+                after_vac_hits.iter().any(|h| h.span_id == chat_sid),
+                "search_vector_ivf must still find the living span after VACUUM"
+            );
+
+            let _ = db.compact().unwrap();
+            let pinned = db.pin_export_snapshot("t1d_ok").unwrap();
+            assert!(pinned > 0);
+            let snap_idx = grp.force_compact_snapshot().unwrap();
+            assert!(snap_idx > 0);
+            drop(grp);
+            drop(db);
+
+            // Reopen and verify `search_vector_ivf` still finds the living span of the failed DELETE.
+            let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, true, |cfg| {
+                cfg.object_store_primary = true;
+                cfg.object_store_prefix = "t1d_notfound".into();
+                cfg.cold_store = Some(store.clone());
+            });
+            let (reopen_hits, _, reopen_idx) = db
+                .search_vector_ivf_reporting_index(&chat_vec, 10, 0, None)
+                .unwrap();
+            assert_eq!(reopen_idx, "ivf");
+            assert!(
+                reopen_hits.iter().any(|h| h.span_id == chat_sid),
+                "search_vector_ivf must still find the living span after reopen"
+            );
+            assert_eq!(
+                db.query("SELECT span_id FROM spans WHERE name = 'chat'")
+                    .unwrap()
+                    .rows
+                    .len(),
+                1,
+                "living span of the failed DELETE must remain queryable after reopen"
+            );
+            drop(grp);
+            drop(db);
+        }
+
+        // 1e. Levels 1 and 2 with `start_ns > 0`: 0 rows before and after, no saved record.
+        let del_start_ns =
+            MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE start_ns > 0".into(), None);
+        for level in [1u32, 2u32] {
+            let db_dir = root.join(format!("t1e_l{level}_db"));
+            let raft_dir = root.join(format!("t1e_l{level}_raft"));
+            let (db, grp) =
+                open_replicated_span_del_shard(&db_dir, &raft_dir, level, false, |_| {});
+            replicated_span_del_append(&grp, 1, level, &replicated_span_del_cmd(&part1));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+            replicated_span_del_append(&grp, 2, level, &replicated_span_del_cmd(&part2));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+
+            replicated_span_del_append(&grp, 3, level, &del_start_ns);
+            {
+                let fail = ScopedFailManifestWriteOnce::arm(2);
+                assert!(grp.apply_committed().is_err(), "level {level}");
+                assert!(fail.fired(), "level {level}");
+            }
+            assert_eq!(
+                db.unfinished_span_delete_count(),
+                0,
+                "level {level}: levels 1-2 do not save UnfinishedSpanDelete"
+            );
+            grp.apply_committed().unwrap();
+            assert!(
+                db.query("SELECT span_id FROM spans").unwrap().rows.is_empty(),
+                "level {level}: start_ns > 0 retry leaves 0 rows"
+            );
+            drop(grp);
+            drop(db);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// When a replicated level-3 visible-span DELETE records `NotFound` as its entry outcome and a
+    /// subsequent entry in the same apply pass halts apply, the unfinished-delete record is cleared
+    /// immediately on the recorded outcome so a following flush and reopen keep the rows of the
+    /// failed DELETE intact and leave no unfinished-delete record behind.
+    #[test]
+    fn replicated_delete_recorded_not_found_cleared_before_later_halt_in_same_pass() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+        struct NotFoundOnManifestGetStore {
+            inner: InMemoryObjectStore,
+            armed: Arc<AtomicBool>,
+            fired: Arc<AtomicBool>,
+        }
+        impl ObjectStore for NotFoundOnManifestGetStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                if self.armed.load(Ordering::Acquire)
+                    && (key.contains("/catalog_v3/root_")
+                        || (key.contains("/manifests/v") && key.ends_with(".json")))
+                {
+                    self.fired.store(true, Ordering::Release);
+                    return Err(DbError::NotFound(format!(
+                        "simulated bucket NotFound for {key}"
+                    )));
+                }
+                self.inner.get(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let root = temp_dir("replicated_del_notfound_then_halt");
+        let tid = "4ef92f3577b34da6a3ce929d0e0e4736";
+        let sid = "0ef067aa0ba902b7";
+        let part1 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","status":"UNSET","start_ns":1760000000000000000}}"#
+        );
+        let part2 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","start_ns":1760000000000000000}}"#
+        );
+        let del_name_chat =
+            MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE name = 'chat'".into(), None);
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let fired = Arc::new(AtomicBool::new(false));
+        let store: Arc<dyn ObjectStore> = Arc::new(NotFoundOnManifestGetStore {
+            inner: InMemoryObjectStore::new(),
+            armed: armed.clone(),
+            fired: fired.clone(),
+        });
+        let db_dir = root.join("db");
+        let raft_dir = root.join("raft");
+        let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, true, |cfg| {
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = "t_nf_halt".into();
+            cfg.cold_store = Some(store.clone());
+        });
+        grp.trigger_election().unwrap();
+        let _ = grp.apply_committed().unwrap();
+
+        let (r1_idx, _, _) = grp
+            .propose_cmd_local(replicated_span_del_cmd(&part1), None)
+            .unwrap()
+            .unwrap();
+        assert!(r1_idx > 0);
+        let _ = grp.apply_committed().unwrap();
+        db.flush().unwrap();
+        let (r2_idx, _, _) = grp
+            .propose_cmd_local(replicated_span_del_cmd(&part2), None)
+            .unwrap()
+            .unwrap();
+        assert!(r2_idx > r1_idx);
+        let _ = grp.apply_committed().unwrap();
+        db.flush().unwrap();
+
+        // Append both the locally proposed DELETE and a subsequent undecodable entry before
+        // calling `apply_committed()` so both execute in the exact same apply pass: the DELETE
+        // records `NotFound` and the following entry halts that same pass.
+        let (del_idx, halt_idx) = {
+            let mut rt = grp.runtime.lock().unwrap();
+            let cur_term = rt.node.current_term;
+            let del_idx = rt.node.propose(del_name_chat.to_log_bytes(3)).unwrap();
+            rt.locally_proposed_entries.insert(del_idx, cur_term);
+            let halt_idx = rt
+                .node
+                .propose(br#"{"op":"unknown_future_op_halt"}"#.to_vec())
+                .unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(halt_idx);
+            (del_idx, halt_idx)
+        };
+        assert_eq!(halt_idx, del_idx + 1);
+
+        armed.store(true, Ordering::Release);
+        let pass_res = grp.apply_committed();
+        armed.store(false, Ordering::Release);
+        assert!(
+            pass_res.is_err(),
+            "subsequent entry in the same pass must halt apply, got {pass_res:?}"
+        );
+        assert!(fired.load(Ordering::Acquire), "bucket NotFound must have fired");
+        assert!(
+            matches!(
+                grp.runtime.lock().unwrap().applied_errors.get(&del_idx),
+                Some(AppliedEntryError::NotFound(_))
+            ),
+            "DELETE entry must have recorded NotFound outcome, got {:?}",
+            grp.runtime.lock().unwrap().applied_errors.get(&del_idx)
+        );
+        assert_eq!(
+            grp.apply_halted_index(),
+            Some(halt_idx),
+            "apply must have halted on the subsequent entry in the same pass"
+        );
+        assert_eq!(
+            db.unfinished_span_delete_count(),
+            0,
+            "unfinished span delete record must be cleared on recorded NotFound before later halt"
+        );
+
+        // Flush must not re-log the failed DELETE's WAL frames; reopen must keep the rows intact
+        // and leave no unfinished-delete record.
+        db.flush().unwrap();
+        drop(grp);
+        drop(db);
+
+        let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, true, |cfg| {
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = "t_nf_halt".into();
+            cfg.cold_store = Some(store.clone());
+        });
+        assert_eq!(
+            db.unfinished_span_delete_count(),
+            0,
+            "no unfinished span delete record may remain after reopen"
+        );
+        let rows = db
+            .query(&format!(
+                "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows.len(),
+            1,
+            "rows of the failed DELETE must remain present after flush and reopen, got {rows:?}"
+        );
+        assert_eq!(rows[0][0].as_str(), Some("chat"));
+        assert_eq!(rows[0][1].as_str(), Some("4"));
+        assert_eq!(rows[0][2].as_str(), Some("OK"));
+        let live_rows: u64 = db
+            .inner
+            .read()
+            .unwrap()
+            .columnar
+            .segments
+            .iter()
+            .map(|s| s.live_row_count())
+            .sum();
+        assert_eq!(
+            live_rows, 2,
+            "both stored parts of the failed DELETE must remain live after flush and reopen"
+        );
+        drop(grp);
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Object-store primary replicated level-3 visible-span DELETE:, part one published, part two in
+    /// memory, error on 2nd MANIFEST write after remote manifest CAS, `refresh_object_store_manifest()`,
+    /// apply again -> 0 rows remain.
+    #[test]
+    fn replicated_delete_two_part_span_object_store_primary_refresh_then_retry() {
+        use crate::storage::columnar_seg::ScopedFailManifestWriteOnce;
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+        let root = temp_dir("replicated_del_osp_refresh");
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let db_dir = root.join("db");
+        let raft_dir = root.join("raft");
+        let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, false, |cfg| {
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = "t2_osp".into();
+            cfg.cold_store = Some(store.clone());
+        });
+
+        let tid = "5bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "10f067aa0ba902b7";
+        let part1 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","status":"UNSET","start_ns":1760000000000000000}}"#
+        );
+        let part2 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","start_ns":1760000000000000000}}"#
+        );
+
+        // Part one published to object store; part two stays in memory.
+        replicated_span_del_append(&grp, 1, 3, &replicated_span_del_cmd(&part1));
+        grp.apply_committed().unwrap();
+        db.flush().unwrap();
+        replicated_span_del_append(&grp, 2, 3, &replicated_span_del_cmd(&part2));
+        grp.apply_committed().unwrap();
+
+        let del_cmd =
+            MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE name = 'chat'".into(), None);
+        replicated_span_del_append(&grp, 3, 3, &del_cmd);
+        {
+            // 1st MANIFEST write: flush part two from memory to local segment.
+            // Remote CAS retires part one in object store.
+            // 2nd MANIFEST write: commit local MANIFEST -> fails once!
+            let fail = ScopedFailManifestWriteOnce::arm(2);
+            let err = grp.apply_committed();
+            assert!(err.is_err(), "expected 2nd MANIFEST write error: {err:?}");
+            assert!(fail.fired(), "2nd MANIFEST write fail switch must have fired");
+        }
+        assert_eq!(db.unfinished_span_delete_count(), 1);
+
+        // Refresh object store manifest: remote part one is now gone from mounted segments;
+        // only local part two remains.
+        let _ = db.refresh_object_store_manifest().unwrap();
+
+        // Retry applies with the saved decision -> deletes part two -> 0 rows remain.
+        grp.apply_committed().unwrap();
+        assert_eq!(db.unfinished_span_delete_count(), 0);
+        assert!(
+            db.query("SELECT span_id FROM spans").unwrap().rows.is_empty(),
+            "object-store primary refresh + retry must leave 0 rows"
+        );
+        drop(grp);
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Multi-frame replicated visible-span DELETE over 9,000 two-part spans; an untouched copy gets only the
+    /// first WAL `SpanDelete` frame, reopens, and applies the delete entry -> 0 rows remain.
+    /// Level 2 leaves all 9,000 part-two rows.
+    #[test]
+    fn replicated_delete_9000_two_part_spans_partial_first_frame_replay_l3_vs_l2() {
+        use crate::storage::wal::{SyncMode, WalRecordType, WriteAheadLog};
+
+        const NUM_SPANS: usize = 9_000;
+        let root = temp_dir("replicated_del_9k_first_frame");
+        let orig_db_dir = root.join("orig_db");
+        let orig_raft_dir = root.join("orig_raft");
+
+        let mut p1_json = String::with_capacity(NUM_SPANS * 140);
+        let mut p2_json = String::with_capacity(NUM_SPANS * 120);
+        p1_json.push('[');
+        p2_json.push('[');
+        for i in 1..=(NUM_SPANS as u64) {
+            if i > 1 {
+                p1_json.push(',');
+                p2_json.push(',');
+            }
+            let tid_hex = format!("{i:016x}3980000000000003");
+            let sid_hex = format!("{i:016x}");
+            p1_json.push_str(&format!(
+                r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"chat","start_ns":{}}}"#,
+                1_760_000_000_000_000_000u64 + i
+            ));
+            p2_json.push_str(&format!(
+                r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","output":"4","status":"OK"}}"#
+            ));
+        }
+        p1_json.push(']');
+        p2_json.push(']');
+        let make_batch_cmd = |body: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/spans/batch".into(),
+            query: String::new(),
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(replicated_span_del_admin_rp()),
+        };
+
+        // Populate level-3 store with flushed part 1 (seg 1) and flushed part 2 (seg 2).
+        let before_delete_lsn;
+        {
+            let (db, grp) =
+                open_replicated_span_del_shard(&orig_db_dir, &orig_raft_dir, 3, false, |_| {});
+            replicated_span_del_append(&grp, 1, 3, &make_batch_cmd(&p1_json));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+            replicated_span_del_append(&grp, 2, 3, &make_batch_cmd(&p2_json));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+            before_delete_lsn = db.inner.read().unwrap().wal.last_lsn();
+            drop(grp);
+            drop(db);
+        }
+
+        fn copy_dir_recursive(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for ent in fs::read_dir(src).unwrap() {
+                let ent = ent.unwrap();
+                let sp = ent.path();
+                let dp = dst.join(ent.file_name());
+                if ent.file_type().unwrap().is_dir() {
+                    copy_dir_recursive(&sp, &dp);
+                } else {
+                    fs::copy(&sp, &dp).unwrap();
+                }
+            }
+        }
+
+        let copy_db_dir = root.join("copy_db");
+        let copy_raft_dir = root.join("copy_raft");
+        copy_dir_recursive(&orig_db_dir, &copy_db_dir);
+        copy_dir_recursive(&orig_raft_dir, &copy_raft_dir);
+
+        let l2_db_dir = root.join("l2_db");
+        let l2_raft_dir = root.join("l2_raft");
+        copy_dir_recursive(&orig_db_dir, &l2_db_dir);
+        copy_dir_recursive(&orig_raft_dir, &l2_raft_dir);
+        let _ = fs::remove_file(l2_db_dir.join("raft_apply_level.state"));
+        for dir_p in [
+            l2_raft_dir.as_path(),
+            l2_raft_dir.join("multi_raft").join("shard_0").as_path(),
+        ] {
+            fs::write(
+                dir_p.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                crate::cluster::apply_level::encode_apply_level_state(2),
+            )
+            .unwrap();
+        }
+
+        let del_cmd =
+            MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE name = 'chat'".into(), None);
+
+        // Run full DELETE on orig to capture the 3 WAL SpanDelete frames.
+        let first_frame = {
+            let (db, grp) =
+                open_replicated_span_del_shard(&orig_db_dir, &orig_raft_dir, 3, false, |_| {});
+            replicated_span_del_append(&grp, 3, 3, &del_cmd);
+            grp.apply_committed().unwrap();
+            assert!(db.query("SELECT span_id FROM spans").unwrap().rows.is_empty());
+            drop(grp);
+            drop(db);
+
+            let (wal, _, _) =
+                WriteAheadLog::open(orig_db_dir.join("wal"), 64 * 1024 * 1024, SyncMode::Always)
+                    .unwrap();
+            let frames: Vec<_> = wal
+                .read_entries_since(before_delete_lsn, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.record_type == WalRecordType::SpanDelete)
+                .collect();
+            assert_eq!(frames.len(), 3, "9,000 two-part spans -> 3 WAL frames");
+            frames[0].clone()
+        };
+
+        // Deliver ONLY the first WAL frame to the untouched copy, reopen, and apply the delete entry.
+        {
+            let (mut wal, _, _) =
+                WriteAheadLog::open(copy_db_dir.join("wal"), 64 * 1024 * 1024, SyncMode::Always)
+                    .unwrap();
+            wal.fast_forward_lsn(before_delete_lsn);
+            let lsn = wal
+                .append(WalRecordType::SpanDelete, &first_frame.payload)
+                .unwrap();
+            assert_eq!(lsn, first_frame.lsn);
+        }
+        {
+            let (db, grp) =
+                open_replicated_span_del_shard(&copy_db_dir, &copy_raft_dir, 3, false, |_| {});
+            // Startup replay removed 4,096 complete two-part spans (0 orphaned part-twos).
+            let orphans = db
+                .query("SELECT span_id FROM spans WHERE name != 'chat'")
+                .unwrap()
+                .rows
+                .len();
+            assert_eq!(orphans, 0, "first frame replay must not orphan part-two rows");
+            replicated_span_del_append(&grp, 3, 3, &del_cmd);
+            grp.apply_committed().unwrap();
+            let left = db.query("SELECT count(*) FROM spans").unwrap().rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(left, 0, "level 3 replay + apply must leave 0 rows");
+            drop(grp);
+            drop(db);
+        }
+
+        // Level 2 keeps per-row behavior: all 9,000 part-two rows stay.
+        {
+            let (db, grp) =
+                open_replicated_span_del_shard(&l2_db_dir, &l2_raft_dir, 2, false, |_| {});
+            replicated_span_del_append(&grp, 3, 2, &del_cmd);
+            grp.apply_committed().unwrap();
+            let left = db
+                .query("SELECT count(*) FROM spans WHERE output_text = '4' AND status = 'OK'")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(left, NUM_SPANS as i64, "level 2 must keep 9,000 part-two rows");
+            drop(grp);
+            drop(db);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Row-level security policy `user_id = 'u1'`, only part one carries
+    /// `user_id = 'u1'`; filtered and bare `DELETE` at level 3 remove the whole span (0 rows for
+    /// `u1`), while levels 1 and 2 keep v1.13.2 per-row semantics.
+    #[test]
+    fn replicated_delete_two_part_span_rls_policy_on_part1_only_across_levels() {
+        let root = temp_dir("replicated_del_rls_part1");
+        let tid = "6bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "20f067aa0ba902b7";
+        let tid_u2 = "6cf92f3577b34da6a3ce929d0e0e4736";
+        let sid_u2 = "21f067aa0ba902b7";
+
+        let part1 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"u1","name":"chat","status":"UNSET","start_ns":1760000000000000000}}"#
+        );
+        let part2 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","start_ns":1760000000000000000}}"#
+        );
+        let other_u2 = format!(
+            r#"{{"trace_id":"{tid_u2}","span_id":"{sid_u2}","user_id":"u2","name":"keep","status":"OK","start_ns":1760000000000000001}}"#
+        );
+
+        let rls_rp = ReplicatedPrincipal {
+            actor: "role:rls_u1".into(),
+            resolved_role: Some("rls_u1".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let make_rls_query_cmd = |sql: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(format!(r#"{{"sql":"{sql}"}}"#).as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(rls_rp.clone()),
+        };
+
+        let setup_ddls = [
+            "CREATE ROLE rls_u1 API_KEY 'k_rls_u1'",
+            "GRANT READ ON spans TO rls_u1",
+            "GRANT WRITE ON spans TO rls_u1",
+            "CREATE POLICY pol_u1 ON spans FOR rls_u1 USING (user_id = 'u1')",
+        ];
+
+        for level in [3u32, 2u32, 1u32] {
+            for (tag, del_sql) in [
+                ("filtered_ok", "DELETE FROM spans WHERE status = 'OK'"),
+                ("bare", "DELETE FROM spans"),
+            ] {
+                let mut pair = Vec::with_capacity(2);
+                for (replica, do_vacuum) in [("a", false), ("b", true)] {
+                    let db_dir = root.join(format!("l{level}_{tag}_{replica}_db"));
+                    let raft_dir = root.join(format!("l{level}_{tag}_{replica}_raft"));
+                    let (db, grp) =
+                        open_replicated_span_del_shard(&db_dir, &raft_dir, level, false, |_| {});
+                    let mut idx = 0u64;
+                    for ddl in setup_ddls {
+                        idx += 1;
+                        replicated_span_del_append(
+                            &grp,
+                            idx,
+                            level,
+                            &MultiRaftCmd::execute_ddl(1, ddl.into(), None),
+                        );
+                        grp.apply_committed().unwrap();
+                    }
+                    for body in [&part1, &part2, &other_u2] {
+                        idx += 1;
+                        replicated_span_del_append(
+                            &grp,
+                            idx,
+                            level,
+                            &replicated_span_del_cmd(body),
+                        );
+                        grp.apply_committed().unwrap();
+                        db.flush().unwrap();
+                    }
+                    if do_vacuum {
+                        db.query("VACUUM").unwrap();
+                    }
+                    idx += 1;
+                    replicated_span_del_append(&grp, idx, level, &make_rls_query_cmd(del_sql));
+                    grp.apply_committed().unwrap();
+                    assert!(
+                        !grp.runtime.lock().unwrap().applied_errors.contains_key(&idx),
+                        "level={level} {tag} {replica}: unexpected apply error {:?}",
+                        grp.runtime.lock().unwrap().applied_errors.get(&idx)
+                    );
+                    pair.push((db, grp));
+                }
+                let mut it = pair.into_iter();
+                let (db_a, _grp_a) = it.next().unwrap();
+                let (db_b, _grp_b) = it.next().unwrap();
+
+                let q_u1 = format!(
+                    "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                );
+                let q_u2 = format!(
+                    "SELECT name FROM spans WHERE trace_id = '{tid_u2}' AND span_id = '{sid_u2}'"
+                );
+                // Unrelated u2 span must always survive on both A and B.
+                assert_eq!(db_a.query(&q_u2).unwrap().rows.len(), 1, "level={level} {tag} A u2");
+                assert_eq!(db_b.query(&q_u2).unwrap().rows.len(), 1, "level={level} {tag} B u2");
+
+                let rows_a = db_a.query(&q_u1).unwrap().rows;
+                let rows_b = db_b.query(&q_u1).unwrap().rows;
+                assert!(
+                    rows_b.is_empty(),
+                    "level={level} {tag}: compacted B must remove merged u1 span, got {rows_b:?}"
+                );
+                if level >= 3 {
+                    assert!(
+                        rows_a.is_empty(),
+                        "level=3 {tag}: uncompacted A must remove whole two-part u1 span, got {rows_a:?}"
+                    );
+                } else {
+                    // Levels 1 & 2 keep v1.13.2 per-row behavior on uncompacted A:
+                    // part 2 lacks user_id='u1' so at least part 2 survives on A.
+                    assert_eq!(
+                        rows_a.len(),
+                        1,
+                        "level={level} {tag}: uncompacted A keeps per-row v1.13.2 survivor"
+                    );
+                    assert_eq!(rows_a[0][1].as_str(), Some("4"));
+                    assert_eq!(rows_a[0][2].as_str(), Some("OK"));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// After an unfinished span delete error, installing either a
+    /// single-payload snapshot or a streamed snapshot forgets the saved record; flushing and
+    /// reopening keeps ONLY the snapshot's spans.
+    #[test]
+    fn replicated_delete_unfinished_cleared_by_single_and_streamed_snapshot_install() {
+        use crate::storage::columnar_seg::ScopedFailManifestWriteOnce;
+
+        let root = temp_dir("replicated_del_snap_clear");
+        let tid = "7bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "30f067aa0ba902b7";
+        let part1 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","status":"UNSET","start_ns":1760000000000000000}}"#
+        );
+        let part2 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","start_ns":1760000000000000000}}"#
+        );
+        let del_cmd =
+            MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE name = 'chat'".into(), None);
+
+        for streamed in [false, true] {
+            let label = if streamed { "streamed" } else { "single" };
+            let db_dir = root.join(format!("{label}_db"));
+            let raft_dir = root.join(format!("{label}_raft"));
+            let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, false, |_| {});
+
+            replicated_span_del_append(&grp, 1, 3, &replicated_span_del_cmd(&part1));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+            replicated_span_del_append(&grp, 2, 3, &replicated_span_del_cmd(&part2));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+
+            replicated_span_del_append(&grp, 3, 3, &del_cmd);
+            {
+                let fail = ScopedFailManifestWriteOnce::arm(2);
+                assert!(grp.apply_committed().is_err(), "{label}");
+                assert!(fail.fired(), "{label}");
+            }
+            assert_eq!(db.unfinished_span_delete_count(), 1, "{label}");
+
+            let snap_span = Span {
+                trace_id: TraceId::parse_flexible("8bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
+                span_id: SpanId::parse_flexible("40f067aa0ba902b7").unwrap(),
+                name: "snap_only".into(),
+                start_ns: 1_760_000_000_000_000_500,
+                ..Span::default()
+            };
+            if streamed {
+                let chunk = SnapshotStreamChunk {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 0,
+                    chunk_seq: 0,
+                    total_chunks: 1,
+                    applied_index: 5,
+                    fencing_term: 1,
+                    fencing_leader_id: 1,
+                    spans: vec![snap_span.clone()],
+                    scores: Vec::new(),
+                    custom_tables_chunk_json: None,
+                    custom_tables_json: None,
+                    keyed_tables_json: None,
+                    builtin_schema_extensions_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    active_features: BTreeMap::new(),
+                    catalog_part: None,
+                    lww_tombstones: Vec::new(),
+                    shredded_keys: None,
+                };
+                let req = InstallSnapshotReq {
+                    term: 1,
+                    leader_id: 1,
+                    last_included_index: 5,
+                    last_included_term: 1,
+                    data: chunk.to_bytes_at_level(Some(3)),
+                };
+                assert!(
+                    grp.handle_install_snapshot_chunk(&req, 0, 1, true)
+                        .unwrap()
+                        .success,
+                    "{label}"
+                );
+            } else {
+                let snap = ShardSnapshotPayload {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 0,
+                    applied_index: 5,
+                    fencing_term: 1,
+                    fencing_leader_id: 1,
+                    spans: vec![snap_span.clone()],
+                    scores: Vec::new(),
+                    custom_tables_json: None,
+                    keyed_tables_json: None,
+                    builtin_schema_extensions_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    lww_tombstones: Vec::new(),
+                };
+                let req = InstallSnapshotReq {
+                    term: 1,
+                    leader_id: 1,
+                    last_included_index: 5,
+                    last_included_term: 1,
+                    data: snap.to_bytes_at_level(Some(3)),
+                };
+                assert!(grp.handle_install_snapshot(&req).unwrap().success, "{label}");
+            }
+
+            assert_eq!(
+                db.unfinished_span_delete_count(),
+                0,
+                "{label}: snapshot install must forget unfinished span delete record"
+            );
+            db.flush().unwrap();
+            drop(grp);
+            drop(db);
+
+            // Reopen and verify ONLY the snapshot's span exists.
+            let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, false, |_| {});
+            let rows = db.query("SELECT name FROM spans").unwrap().rows;
+            assert_eq!(rows.len(), 1, "{label}: expected only snapshot span, got {rows:?}");
+            assert_eq!(rows[0][0].as_str(), Some("snap_only"), "{label}");
+            drop(grp);
+            drop(db);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn follower_apply_allows_large_migration_savepoints_and_staged_bytes_at_levels_1_and_2() {
@@ -144590,10 +146643,10 @@ mod routed_replication_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Guard test: write-order ranking stays disabled on Raft cluster replicas across apply levels
-    /// 1, 2, and 3 (both live and after restart), so `VACUUM`, `ALTER TABLE ... UPDATE`, and
-    /// `CREATE MATERIALIZED VIEW` reproduce exact legacy segment-ID order deterministically across
-    /// all replicas.
+    /// Guard test: write-order ranking stays disabled on Raft cluster replicas at apply levels
+    /// 1 and 2 and switches to write order at apply level 3 (both live and after restart), so
+    /// `VACUUM`, `ALTER TABLE ... UPDATE`, and `CREATE MATERIALIZED VIEW` reproduce exact
+    /// per-level copy order deterministically across all replicas.
     #[test]
     fn cluster_write_order_switches_at_apply_level_3() -> Result<()> {
         use crate::storage::fst_index::{
@@ -144809,9 +146862,10 @@ mod routed_replication_tests {
                 );
             }
 
-            // Restart replica_b to verify `raft_apply_level.state` keeps write_order() disabled
-            // AND restores `rollup_shard_apply_level()` immediately upon reopen before the Raft
-            // group even opens.
+            // Restart replica_b to verify `raft_apply_level.state` restores the expected
+            // write_order() mode (disabled at levels 1 and 2, enabled at level 3) AND restores
+            // `rollup_shard_apply_level()` immediately upon reopen before the Raft group even
+            // opens.
             drop(group_b);
             drop(db_b);
             let db_b = Arc::new(TrajectDb::open(DbConfig::new(&db_dir_b))?);
