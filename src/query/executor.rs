@@ -31061,40 +31061,110 @@ fn rewrite_fast_expr_with_defaults(
     }
 }
 
+fn hiding_output_aliases(stmt: &SelectStmt) -> HashSet<String> {
+    let mut shadowed_aliases: HashSet<String> = HashSet::new();
+    for p in &stmt.projections {
+        if let SelectItem::Expr {
+            expr,
+            alias: Some(al),
+        } = p
+        {
+            let same_col = matches!(
+                expr,
+                Expr::Column(c)
+                    if extract_dotted_attr_col(c).is_none()
+                        && !c.ends_with(".*")
+                        && c.rsplit('.').next().unwrap_or(c).eq_ignore_ascii_case(al)
+            );
+            if !same_col {
+                shadowed_aliases.insert(al.to_ascii_lowercase());
+            }
+        }
+    }
+    shadowed_aliases
+}
+
+fn stmt_aggregates(stmt: &SelectStmt) -> bool {
+    !stmt.group_by.is_empty()
+        || !stmt.group_by_exprs.is_empty()
+        || stmt.having.is_some()
+        || stmt.projections.iter().any(|p| match p {
+            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
+            _ => false,
+        })
+}
+
+/// `true` when an output alias hides an added column with a `DEFAULT` and that name stands inside
+/// a larger expression in `HAVING`, `ORDER BY` or `LIMIT BY` of a statement with aggregates. There
+/// the name can mean the alias or the column, so the statement is answered from whole rows.
+fn hidden_default_after_aggregation(stmt: &SelectStmt, ctx: &EvalContext) -> bool {
+    if !ctx.has_any_added_defaults() || !stmt_aggregates(stmt) {
+        return false;
+    }
+    let aliases = hiding_output_aliases(stmt);
+    if aliases.is_empty() {
+        return false;
+    }
+    let none = HashSet::new();
+    let hidden = |e: &Expr| {
+        !matches!(e, Expr::Column(_))
+            && rewrite_fast_expr_with_defaults(e, ctx, &aliases)
+                != rewrite_fast_expr_with_defaults(e, ctx, &none)
+    };
+    fn conditions<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match e {
+            Expr::Binary {
+                left,
+                op:
+                    BinOp::And
+                    | BinOp::Or
+                    | BinOp::Eq
+                    | BinOp::Neq
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge,
+                right,
+            } => {
+                conditions(left, out);
+                conditions(right, out);
+            }
+            Expr::Not(inner) => conditions(inner, out),
+            _ => out.push(e),
+        }
+    }
+    let mut having = Vec::new();
+    if let Some(h) = &stmt.having {
+        conditions(h, &mut having);
+    }
+    having.into_iter().any(&hidden)
+        || stmt
+            .order_by
+            .iter()
+            .filter_map(|o| o.expr.as_ref())
+            .any(&hidden)
+        || stmt
+            .limit_by
+            .as_ref()
+            .is_some_and(|(_, by)| by.iter().any(hidden))
+}
+
 fn rewrite_fast_stmt_with_defaults(stmt: &SelectStmt, ctx: &EvalContext) -> Option<SelectStmt> {
     let defaults = ctx.added_defaults.as_deref()?;
     if defaults.is_empty() {
         return None;
     }
 
-    let mut shadowed_aliases: HashSet<String> = HashSet::new();
+    let shadowed_aliases = hiding_output_aliases(stmt);
     let mut projected_names: HashSet<String> = HashSet::new();
     for p in &stmt.projections {
         if let SelectItem::Expr { expr, alias } = p {
             let out_name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
             projected_names.insert(out_name.to_ascii_lowercase());
-            if let Some(al) = alias {
-                let same_col = matches!(
-                    expr,
-                    Expr::Column(c)
-                        if extract_dotted_attr_col(c).is_none()
-                            && !c.ends_with(".*")
-                            && c.rsplit('.').next().unwrap_or(c).eq_ignore_ascii_case(al)
-                );
-                if !same_col {
-                    shadowed_aliases.insert(al.to_ascii_lowercase());
-                }
-            }
         }
     }
 
-    let has_agg = !stmt.group_by.is_empty()
-        || !stmt.group_by_exprs.is_empty()
-        || stmt.having.is_some()
-        || stmt.projections.iter().any(|p| match p {
-            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
-            _ => false,
-        });
+    let has_agg = stmt_aggregates(stmt);
 
     let mut fast = stmt.clone();
     let mut changed = false;
@@ -49546,6 +49616,7 @@ fn execute_select_leaf_inner(
             &span_extensions,
             ctx.span_alter_step_covered,
         )
+        && !hidden_default_after_aggregation(&stmt, &ctx)
         && stmt.from_alias.is_none()
         && stmt.joins.is_empty()
         && stmt.array_joins.is_empty()
@@ -153573,6 +153644,310 @@ mod tests {
             assert_eq!(results[0], expected, "plain store (flush={flush})");
             assert_eq!(results[1], expected, "_version store (flush={flush})");
             assert_eq!(stored_counts, vec![1, 1], "stored counts (flush={flush})");
+        }
+    }
+
+    #[test]
+    fn added_column_hidden_default_after_aggregation_guard_and_fast_path_preservation() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_SELECT_ADDED_COLUMNS};
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::Span;
+        use crate::query::parser::parse_query;
+        use std::collections::BTreeMap;
+
+        let dir = test_temp_dir("hidden_def_after_agg_guard");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+            .unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'a'")
+            .unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN prompt_version Float64 DEFAULT 10")
+            .unwrap();
+        let exts = db.builtin_table_extensions("spans");
+        let ctx = EvalContext {
+            added_defaults: AddedDefaults::build(&db, &exts, &[]),
+            ..Default::default()
+        };
+        assert!(ctx.has_any_added_defaults());
+
+        let parse_select = |sql: &str| match parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            _ => panic!("expected SELECT"),
+        };
+
+        // Cases that MUST fall back to whole rows (return true).
+        for sql in [
+            "SELECT upper(project_id) AS project_id, count() FROM spans GROUP BY upper(project_id) HAVING upper(project_id) = 'P1'",
+            "SELECT upper(project_id) AS project_id, count() FROM spans GROUP BY 1 HAVING upper(project_id) = 'P1'",
+            "SELECT model, max(environment) AS environment FROM spans GROUP BY model LIMIT 1 BY lower(environment)",
+            "SELECT upper(project_id) AS project_id, count() FROM spans GROUP BY upper(project_id) LIMIT 1 BY lower(project_id)",
+            "SELECT model, max(environment) AS environment FROM spans GROUP BY model ORDER BY lower(environment)",
+        ] {
+            assert!(
+                hidden_default_after_aggregation(&parse_select(sql), &ctx),
+                "expected whole-row fallback for: {sql}"
+            );
+        }
+
+        // Fast-path preservation cases (MUST return false).
+        for sql in [
+            "SELECT model, max(cost) AS cost FROM spans GROUP BY model HAVING cost > 5",
+            "SELECT model, max(cost) AS cost FROM spans GROUP BY model HAVING max(cost) > 5",
+            "SELECT model, max(cost) AS cost FROM spans GROUP BY model ORDER BY cost",
+            "SELECT model, max(prompt_version) AS prompt_version FROM spans GROUP BY model HAVING prompt_version > 5",
+            "SELECT model, max(prompt_version) AS prompt_version FROM spans GROUP BY model HAVING max(prompt_version) > 5",
+            "SELECT model, max(prompt_version) AS prompt_version FROM spans GROUP BY model ORDER BY prompt_version",
+            "SELECT model, max(environment) AS environment FROM spans GROUP BY model LIMIT 1 BY environment",
+            "SELECT upper(project_id) AS project_id FROM spans ORDER BY lower(project_id) LIMIT 1 BY lower(project_id)",
+        ] {
+            assert!(
+                !hidden_default_after_aggregation(&parse_select(sql), &ctx),
+                "expected fast path preserved for: {sql}"
+            );
+        }
+
+        // Levels 1 and 2 and covered ALTER step produce empty added_defaults -> guard returns false.
+        let stmt_having = parse_select(
+            "SELECT upper(project_id) AS project_id, count() FROM spans GROUP BY upper(project_id) HAVING upper(project_id) = 'P1'",
+        );
+        for lvl in [1u32, 2u32] {
+            let empty_defs = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 940, || {
+                let _lvl = ApplyLevelScope::enter(lvl);
+                AddedDefaults::build(&db, &exts, &[])
+            });
+            let legacy_ctx = EvalContext {
+                added_defaults: empty_defs,
+                ..Default::default()
+            };
+            assert!(
+                !hidden_default_after_aggregation(&stmt_having, &legacy_ctx),
+                "level {lvl} must leave guard inactive"
+            );
+        }
+        let empty_ctx = EvalContext::default();
+        assert!(!hidden_default_after_aggregation(&stmt_having, &empty_ctx));
+
+        // Verify fast-path preserved queries also produce exact results before and after FLUSH.
+        let mut a_m2 = BTreeMap::new();
+        a_m2.insert("environment".into(), JsonValue::String("staging".into()));
+        a_m2.insert("prompt_version".into(), JsonValue::Float(2.0));
+        db.ingest_spans(vec![
+            Span {
+                trace_id: TraceId([0x94; 16]),
+                span_id: SpanId(1u64.to_be_bytes()),
+                name: "s_m1".into(),
+                model: "m1".into(),
+                cost_usd: 12.0,
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_001_000_000_000,
+                ..Default::default()
+            },
+            Span {
+                trace_id: TraceId([0x94; 16]),
+                span_id: SpanId(2u64.to_be_bytes()),
+                name: "s_m2".into(),
+                model: "m2".into(),
+                cost_usd: 2.0,
+                start_ns: 1_700_000_002_000_000_000,
+                end_ns: 1_700_000_003_000_000_000,
+                attributes: a_m2,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+
+        for flush in [false, true] {
+            if flush {
+                db.flush().unwrap();
+            }
+            let r_having_ttft = db
+                .query("SELECT model, max(prompt_version) AS prompt_version FROM spans GROUP BY model HAVING prompt_version > 5")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                r_having_ttft,
+                vec![vec![JsonValue::String("m1".into()), JsonValue::Float(10.0)]],
+                "HAVING prompt_version > 5 (flush={flush})"
+            );
+            let r_having_max_ttft = db
+                .query("SELECT model, max(prompt_version) AS prompt_version FROM spans GROUP BY model HAVING max(prompt_version) > 5")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                r_having_max_ttft,
+                vec![vec![JsonValue::String("m1".into()), JsonValue::Float(10.0)]],
+                "HAVING max(prompt_version) > 5 (flush={flush})"
+            );
+            let r_order_ttft = db
+                .query("SELECT model, max(prompt_version) AS prompt_version FROM spans GROUP BY model ORDER BY prompt_version")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                r_order_ttft,
+                vec![
+                    vec![JsonValue::String("m2".into()), JsonValue::Float(2.0)],
+                    vec![JsonValue::String("m1".into()), JsonValue::Float(10.0)],
+                ],
+                "ORDER BY prompt_version (flush={flush})"
+            );
+            let mut r_limit_by_env = db
+                .query("SELECT model, max(environment) AS environment FROM spans GROUP BY model LIMIT 1 BY environment")
+                .unwrap()
+                .rows;
+            r_limit_by_env.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+            assert_eq!(
+                r_limit_by_env,
+                vec![
+                    vec![JsonValue::String("m1".into()), JsonValue::String("a".into())],
+                    vec![
+                        JsonValue::String("m2".into()),
+                        JsonValue::String("staging".into())
+                    ],
+                ],
+                "LIMIT 1 BY environment (flush={flush})"
+            );
+            // Also verify level 3 entry preserves fast-path queries identically.
+            let r_l3_having_max_cost = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                941 + u64::from(flush),
+                || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    db.query(
+                        "SELECT model, max(cost) AS cost FROM spans GROUP BY model HAVING max(cost) > 5",
+                    )
+                    .unwrap()
+                    .rows
+                },
+            );
+            assert_eq!(
+                r_l3_having_max_cost,
+                vec![vec![JsonValue::String("m1".into()), JsonValue::Float(12.0)]],
+                "level 3 HAVING max(cost) > 5 (flush={flush})"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn added_column_hidden_default_after_aggregation_level3_parity_with_version_span() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_SELECT_ADDED_COLUMNS};
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::Span;
+        use std::collections::BTreeMap;
+
+        for flush in [false, true] {
+            let mut results_expr = Vec::new();
+            let mut results_ord = Vec::new();
+            let mut stored_rows = Vec::new();
+            for with_version in [false, true] {
+                let dir = test_temp_dir("l3_hidden_def_after_agg");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                cfg.async_secondary_indexing = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 950, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    db.query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+                        .unwrap();
+                });
+                db.query(
+                    "CREATE TABLE out_proj (id Int64, proj String, cnt Int64) ENGINE = MergeTree ORDER BY id",
+                )
+                .unwrap();
+                db.query("INSERT INTO out_proj VALUES (1, '', -1), (2, '', -1)")
+                    .unwrap();
+
+                // First span stored WITHOUT project_id; second span stored WITH 'p1'.
+                let mut a_missing = BTreeMap::new();
+                if with_version {
+                    a_missing.insert("_version".into(), JsonValue::Int(1));
+                }
+                let mut a_p1 = BTreeMap::new();
+                a_p1.insert("project_id".into(), JsonValue::String("p1".into()));
+                db.ingest_spans(vec![
+                    Span {
+                        trace_id: TraceId([0x95; 16]),
+                        span_id: SpanId(1u64.to_be_bytes()),
+                        name: "s_missing".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_000_000_000_000,
+                        end_ns: 1_700_000_001_000_000_000,
+                        attributes: a_missing,
+                        ..Default::default()
+                    },
+                    Span {
+                        trace_id: TraceId([0x95; 16]),
+                        span_id: SpanId(2u64.to_be_bytes()),
+                        name: "s_p1".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_002_000_000_000,
+                        end_ns: 1_700_000_003_000_000_000,
+                        attributes: a_p1,
+                        ..Default::default()
+                    },
+                ])
+                .unwrap();
+                if flush {
+                    db.flush().unwrap();
+                }
+
+                let (r_expr, r_ord) =
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 951, || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                        db.query(
+                            "UPDATE out_proj SET proj = coalesce((SELECT project_id FROM (SELECT upper(project_id) AS project_id, count() AS c FROM spans GROUP BY upper(project_id) HAVING upper(project_id) = 'P1')), 'NONE'), cnt = coalesce((SELECT c FROM (SELECT upper(project_id) AS project_id, count() AS c FROM spans GROUP BY upper(project_id) HAVING upper(project_id) = 'P1')), 0) WHERE id = 1",
+                        )
+                        .unwrap();
+                        db.query(
+                            "UPDATE out_proj SET proj = coalesce((SELECT project_id FROM (SELECT upper(project_id) AS project_id, count() AS c FROM spans GROUP BY 1 HAVING upper(project_id) = 'P1')), 'NONE'), cnt = coalesce((SELECT c FROM (SELECT upper(project_id) AS project_id, count() AS c FROM spans GROUP BY 1 HAVING upper(project_id) = 'P1')), 0) WHERE id = 2",
+                        )
+                        .unwrap();
+                        let q_expr = db
+                            .query("SELECT upper(project_id) AS project_id, count() FROM spans GROUP BY upper(project_id) HAVING upper(project_id) = 'P1'")
+                            .unwrap()
+                            .rows;
+                        let q_ord = db
+                            .query("SELECT upper(project_id) AS project_id, count() FROM spans GROUP BY 1 HAVING upper(project_id) = 'P1'")
+                            .unwrap()
+                            .rows;
+                        (q_expr, q_ord)
+                    });
+                let stored = db
+                    .query("SELECT id, proj, cnt FROM out_proj ORDER BY id")
+                    .unwrap()
+                    .rows;
+                results_expr.push(r_expr);
+                results_ord.push(r_ord);
+                stored_rows.push(stored);
+
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            let expected_query = vec![vec![JsonValue::String("P1".into()), JsonValue::Int(2)]];
+            let expected_stored = vec![
+                vec![
+                    JsonValue::Int(1),
+                    JsonValue::String("P1".into()),
+                    JsonValue::Int(2),
+                ],
+                vec![
+                    JsonValue::Int(2),
+                    JsonValue::String("P1".into()),
+                    JsonValue::Int(2),
+                ],
+            ];
+            assert_eq!(results_expr[0], expected_query, "plain expr (flush={flush})");
+            assert_eq!(results_expr[1], expected_query, "_version expr (flush={flush})");
+            assert_eq!(results_ord[0], expected_query, "plain GROUP BY 1 (flush={flush})");
+            assert_eq!(results_ord[1], expected_query, "_version GROUP BY 1 (flush={flush})");
+            assert_eq!(stored_rows[0], expected_stored, "plain stored (flush={flush})");
+            assert_eq!(stored_rows[1], expected_stored, "_version stored (flush={flush})");
         }
     }
 

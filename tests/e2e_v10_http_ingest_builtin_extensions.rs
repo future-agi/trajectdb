@@ -4245,6 +4245,196 @@ fn test_select_added_column_default_alias_shadowing_having_group_order() {
 }
 
 #[test]
+fn test_select_added_column_default_hidden_alias_after_aggregation() {
+    use std::collections::BTreeMap;
+    use trajectdb::{Span, SpanId, TraceId};
+
+    for flush in [false, true] {
+        let tag = if flush { "flushed" } else { "unflushed" };
+
+        // 1. project_id String DEFAULT 'p1', first span stored without project_id, second with 'p1'.
+        //    GROUP BY upper(project_id) and GROUP BY 1 with HAVING upper(project_id) = 'P1' -> (P1, 2).
+        {
+            let tdb = open_no_cache_db("hidden_alias_having_upper_proj", |cfg| {
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+            });
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+                .unwrap();
+            let mut a_p1 = BTreeMap::new();
+            a_p1.insert("project_id".into(), JsonValue::String("p1".into()));
+            tdb.db
+                .ingest_spans(vec![
+                    Span {
+                        trace_id: TraceId([0xA6; 16]),
+                        span_id: SpanId(1u64.to_be_bytes()),
+                        name: "s_missing".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_000_000_000_000,
+                        end_ns: 1_700_000_001_000_000_000,
+                        ..Default::default()
+                    },
+                    Span {
+                        trace_id: TraceId([0xA6; 16]),
+                        span_id: SpanId(2u64.to_be_bytes()),
+                        name: "s_p1".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_002_000_000_000,
+                        end_ns: 1_700_000_003_000_000_000,
+                        attributes: a_p1,
+                        ..Default::default()
+                    },
+                ])
+                .unwrap();
+            if flush {
+                tdb.db.flush().unwrap();
+            }
+            let expected = vec![vec![JsonValue::String("P1".into()), JsonValue::Int(2)]];
+            assert_eq!(
+                tdb.db
+                    .query("SELECT upper(project_id) AS project_id, count() FROM spans GROUP BY upper(project_id) HAVING upper(project_id) = 'P1'")
+                    .unwrap()
+                    .rows,
+                expected,
+                "{tag}: GROUP BY upper(project_id) HAVING upper(project_id) = 'P1'"
+            );
+            assert_eq!(
+                tdb.db
+                    .query("SELECT upper(project_id) AS project_id, count() FROM spans GROUP BY 1 HAVING upper(project_id) = 'P1'")
+                    .unwrap()
+                    .rows,
+                expected,
+                "{tag}: GROUP BY 1 HAVING upper(project_id) = 'P1'"
+            );
+        }
+
+        // 2. environment String DEFAULT 'a', m1 without environment, m2 with 'staging'.
+        //    LIMIT 1 BY lower(environment) -> (m1, a) and (m2, staging).
+        {
+            let tdb = open_no_cache_db("hidden_alias_limit_by_lower_env", |cfg| {
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+            });
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'a'")
+                .unwrap();
+            let mut a_staging = BTreeMap::new();
+            a_staging.insert("environment".into(), JsonValue::String("staging".into()));
+            tdb.db
+                .ingest_spans(vec![
+                    Span {
+                        trace_id: TraceId([0xA7; 16]),
+                        span_id: SpanId(1u64.to_be_bytes()),
+                        name: "s_m1".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_000_000_000_000,
+                        end_ns: 1_700_000_001_000_000_000,
+                        ..Default::default()
+                    },
+                    Span {
+                        trace_id: TraceId([0xA7; 16]),
+                        span_id: SpanId(2u64.to_be_bytes()),
+                        name: "s_m2".into(),
+                        model: "m2".into(),
+                        start_ns: 1_700_000_002_000_000_000,
+                        end_ns: 1_700_000_003_000_000_000,
+                        attributes: a_staging,
+                        ..Default::default()
+                    },
+                ])
+                .unwrap();
+            if flush {
+                tdb.db.flush().unwrap();
+            }
+            let mut rows = tdb
+                .db
+                .query("SELECT model, max(environment) AS environment FROM spans GROUP BY model LIMIT 1 BY lower(environment)")
+                .unwrap()
+                .rows;
+            rows.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+            assert_eq!(
+                rows,
+                vec![
+                    vec![JsonValue::String("m1".into()), JsonValue::String("a".into())],
+                    vec![
+                        JsonValue::String("m2".into()),
+                        JsonValue::String("staging".into())
+                    ],
+                ],
+                "{tag}: LIMIT 1 BY lower(environment)"
+            );
+        }
+
+        // 3. project_id String DEFAULT 'p1' with p1 (missing -> default 'p1', and explicit 'p1') and p2.
+        //    GROUP BY upper(project_id) LIMIT 1 BY lower(project_id) -> two rows.
+        {
+            let tdb = open_no_cache_db("hidden_alias_limit_by_lower_proj", |cfg| {
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+            });
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+                .unwrap();
+            let mut a_p1 = BTreeMap::new();
+            a_p1.insert("project_id".into(), JsonValue::String("p1".into()));
+            let mut a_p2 = BTreeMap::new();
+            a_p2.insert("project_id".into(), JsonValue::String("p2".into()));
+            tdb.db
+                .ingest_spans(vec![
+                    Span {
+                        trace_id: TraceId([0xA8; 16]),
+                        span_id: SpanId(1u64.to_be_bytes()),
+                        name: "s_missing".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_000_000_000_000,
+                        end_ns: 1_700_000_001_000_000_000,
+                        ..Default::default()
+                    },
+                    Span {
+                        trace_id: TraceId([0xA8; 16]),
+                        span_id: SpanId(2u64.to_be_bytes()),
+                        name: "s_p1".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_002_000_000_000,
+                        end_ns: 1_700_000_003_000_000_000,
+                        attributes: a_p1,
+                        ..Default::default()
+                    },
+                    Span {
+                        trace_id: TraceId([0xA8; 16]),
+                        span_id: SpanId(3u64.to_be_bytes()),
+                        name: "s_p2".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_004_000_000_000,
+                        end_ns: 1_700_000_005_000_000_000,
+                        attributes: a_p2,
+                        ..Default::default()
+                    },
+                ])
+                .unwrap();
+            if flush {
+                tdb.db.flush().unwrap();
+            }
+            let mut rows = tdb
+                .db
+                .query("SELECT upper(project_id) AS project_id, count() FROM spans GROUP BY upper(project_id) LIMIT 1 BY lower(project_id)")
+                .unwrap()
+                .rows;
+            rows.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+            assert_eq!(
+                rows,
+                vec![
+                    vec![JsonValue::String("P1".into()), JsonValue::Int(2)],
+                    vec![JsonValue::String("P2".into()), JsonValue::Int(1)],
+                ],
+                "{tag}: GROUP BY upper(project_id) LIMIT 1 BY lower(project_id) with p1 and p2"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_select_added_column_default_scan_branch2_large_segment_small_limit() {
     use std::collections::BTreeMap;
     use trajectdb::{Span, SpanId, TraceId};
