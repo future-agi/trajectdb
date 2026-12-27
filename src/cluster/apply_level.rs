@@ -317,9 +317,14 @@ pub const LEVEL_NESTED_MIGRATION_COMMENTS: u32 = 2;
 
 /// First level at which Multi-Raft apply soft-deletes expired spans on `main` via `.tdv` deletion
 /// vectors (and durable `SpanDelete` WAL records) inside branch-pinned segments and reclaims
-/// unpinned zero-live cold-remote segments during `APPLY RETENTION`, as single-node retention runs
-/// do. Below it, replicated `APPLY RETENTION` keeps the earlier behaviour of skipping branch-pinned
-/// expired segments so mixed-version replicas converge on identical retention outcomes.
+/// unpinned zero-live cold-remote segments during `APPLY RETENTION`. At apply level 3 and on
+/// direct single-node retention runs ([`LEVEL_EXPIRY_BY_FILE`]), Phase 3 replaces or retires a
+/// branch-pinned or `.tdv`-marked shared-manifest segment through the shared object-store manifest
+/// only when every due living row and every locally hidden row is also due with hidden rows
+/// included (otherwise pinned files keep local `.tdv` marks while the bucket object stays, and
+/// single-server migrations do not expire rows of pinned files as in `v1.13.2`). Below level 2,
+/// replicated `APPLY RETENTION` keeps the earlier behaviour of skipping branch-pinned expired
+/// segments so mixed-version replicas converge on identical retention outcomes.
 pub const LEVEL_BRANCH_PINNED_RETENTION_EXPIRY: u32 = 2;
 
 /// First level at which Multi-Raft apply erases trace-linked Eval LSM namespaces
@@ -937,24 +942,34 @@ pub const LEVEL_WIDE_INT_TOPK: u32 = 3;
 pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 
 /// First level at which `APPLY RETENTION` chooses, logs, and removes or soft-deletes expired span
-/// segments by exact file path rather than numeric `segment_id`, updates a `segment_id` tier
-/// record to `Expired` only when every mounted file with that number is empty, expiring, or
-/// rewritten as mixed in the run, and logs Phase 0 zero-live cold remote delete errors without
-/// aborting the run. Below this level (levels 1 and 2), replicated apply keeps the `v1.13.2`
-/// numeric `segment_id` expiry selection, row logging, removal, tier-record, and Phase 0 error
-/// rules. Seven operations stay active at **every** apply level without a level gate and therefore
-/// differ from `v1.13.2` when two mounted files share a numeric `segment_id` (rows are selected by
-/// content at every level and segment numbers differ per server anyway): (1) atomic exchange of a
-/// mixed segment by exact file path (`replace_segment_by_path`), (2) replay of a logged
-/// `SpanDelete` by exact file path (`SpanDelete::replay_segments`), (3) duplicate-ID protection
-/// for cold tier, retention tape, and `ARCHIVE TO TAPE ... OFFLOAD` transitions, (4) local
-/// hot-segment compaction in `OPTIMIZE TABLE spans` and `VACUUM` (`HotMergeOutput::prepare_commit`
-/// and `HotMergeOutput::commit`), (5) segments listed on a shared object-store manifest (matched
-/// by path at every apply level for mixed files and for unpinned empty files retired in Phase 0,
-/// with refused deletes of their retired bucket objects only logged; for a file whose rows all
-/// expire, levels 1 and 2 take the first mounted file with that number, listed or not, as in
-/// `v1.13.2`), (6) `DELETE FROM spans`, `DELETE USER`, `PURGE TRACE`, and post-shard-move
-/// cleanup, and (7) last-write-wins supersession when writing newer versions of a span.
+/// segments by exact file path rather than numeric `segment_id`, replaces or retires
+/// branch-pinned and `.tdv`-marked shared-manifest segments in Phase 3 through the shared
+/// object-store manifest only when every due living row and every locally hidden row is also due
+/// with hidden rows included (including `.tdv`-marked shared-manifest files with no due living row
+/// and pinned zero-live shared-manifest files past expiry, without emitting a WAL delete record or
+/// incrementing expiry counts; when the check fails, pinned files keep local `.tdv` marks while
+/// the bucket object stays, unpinned files keep the apply-level-3 shared-manifest rules, and a
+/// warning naming the file and hidden row count is logged), updates a `segment_id` tier record to
+/// `Expired` only when every mounted file with that number is empty, expiring, or rewritten as
+/// mixed in the run, and logs Phase 0 zero-live cold remote delete errors without aborting the
+/// run. Phase 0 retires only unpinned zero-live shared-manifest segments. Single-server migrations
+/// do not expire rows of pinned files (as in `v1.13.2`). Below this level (levels 1 and 2),
+/// replicated apply keeps the `v1.13.2` numeric `segment_id` expiry selection, row logging,
+/// removal, branch-pin local `.tdv`, Phase 0 shared-manifest filtering, tier-record, and Phase 0
+/// error rules. Seven operations stay active at **every** apply level without a level gate and
+/// therefore differ from `v1.13.2` when two mounted files share a numeric `segment_id` (rows are
+/// selected by content at every level and segment numbers differ per server anyway): (1) atomic
+/// exchange of a mixed segment by exact file path (`replace_segment_by_path`), (2) replay of a
+/// logged `SpanDelete` by exact file path (`SpanDelete::replay_segments`), (3) duplicate-ID
+/// protection for cold tier, retention tape, and `ARCHIVE TO TAPE ... OFFLOAD` transitions,
+/// (4) local hot-segment compaction in `OPTIMIZE TABLE spans` and `VACUUM`
+/// (`HotMergeOutput::prepare_commit` and `HotMergeOutput::commit`), (5) segments listed on a
+/// shared object-store manifest (matched by path at every apply level for mixed files and for
+/// unpinned empty files retired in Phase 0, with refused deletes of their retired bucket objects
+/// only logged; for a file whose rows all expire, levels 1 and 2 take the first mounted file with
+/// that number, listed or not, as in `v1.13.2`), (6) `DELETE FROM spans`, `DELETE USER`,
+/// `PURGE TRACE`, and post-shard-move cleanup, and (7) last-write-wins supersession when writing
+/// newer versions of a span.
 pub const LEVEL_EXPIRY_BY_FILE: u32 = 3;
 
 /// First level at which Multi-Raft apply blocks custom-table extra-column predicate pushdown when

@@ -23499,8 +23499,12 @@ impl TrajectDb {
     /// `cold/{node_id}/segments/{fname}` keys, and keeping attached cold segments transparently queryable.
     /// For segments listed on a shared `ObjectStoreManifest`, replacement uploads and the manifest CAS
     /// commit run under both `s3_publish_lock` and the engine write lock, so reads and writes wait
-    /// until that commit finishes; Phase 0 retires unpinned empty shared-manifest segments through
-    /// the shared manifest and leaves partially deleted shared-manifest segments alone.
+    /// until that commit finishes. Outside replicated apply and at apply level 3+ (not in a
+    /// single-server migration, which does not expire rows of pinned files as in v1.13.2), Phase 3
+    /// replaces or retires branch-pinned and `.tdv`-marked shared-manifest segments through the
+    /// shared manifest only when every due living row and every locally hidden row is also due with
+    /// hidden rows included; otherwise pinned files keep local `.tdv` marks while the bucket object
+    /// stays, and unpinned files follow the apply-level-3 shared-manifest rules.
     pub fn apply_retention(
         &self,
         cold_store: Option<&dyn ObjectStore>,
@@ -23576,14 +23580,14 @@ impl TrajectDb {
         let expiry_by_file = crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_EXPIRY_BY_FILE,
         );
+        let manifest_retention_v3 = expiry_by_file && !legacy_branch_pinned_retention;
         // Phase 0 (Audit #8b): Reclaim `.tdv` soft-deleted rows BEFORE Cold S3 offload or
         // `.ttape` archival so GDPR/TTL-deleted rows can NEVER resurrect in Cold/ArchiveTape!
-        // Zero-live local and plain-cold segments are dropped directly; unpinned zero-live
-        // shared-manifest segments are retired through the shared manifest under both
-        // `s3_publish_lock` and the engine write lock (so reads and writes wait during that
-        // commit). Partially deleted local Cold/Tape segments are materialized into fresh
-        // live-only `.tseg` files (preserving tier metadata), while partially deleted
-        // shared-manifest segments are left alone in Phase 0.
+        // Zero-live local and plain-cold segments are dropped directly. Unpinned zero-live
+        // shared-manifest segments (with a local copy at level 1) are retired through the shared
+        // manifest under both `s3_publish_lock` and the engine write lock, while partially deleted
+        // or pinned shared-manifest segments are left for Phase 3's due-row check. Partially
+        // deleted local Cold/Tape segments are materialized into fresh live-only `.tseg` files.
         let mut phase0_deferred_remotes = Vec::new();
         let mut phase0_orphan_uploads = Vec::new();
         let phase0_res: Result<bool> = (|| {
@@ -23771,6 +23775,16 @@ impl TrajectDb {
         // writes run outside the write lock in Phase 2; shared-manifest replacement uploads and
         // manifest commits run under `s3_publish_lock` + engine write lock in Phase 0/Phase 3,
         // so reads and writes wait during those commits).
+        struct RetentionSegCandidate {
+            sid: u64,
+            path: PathBuf,
+            fname: String,
+            max_start: u64,
+            is_cold_remote: bool,
+            del_cnt: u64,
+            mounted_once: bool,
+            has_live: bool,
+        }
         let (policy, node_id, default_tape_dir, attached_cold, seg_meta) = {
             let db = self
                 .inner
@@ -23782,11 +23796,18 @@ impl TrajectDb {
                 let count = phase1_sid_counts.entry(s.zonemap.segment_id).or_insert(0);
                 *count = count.saturating_add(1);
             }
-            let meta: Vec<(u64, PathBuf, String, u64, bool, u64, bool)> = db
+            let phase1_manifest_seg_prefix =
+                manifest_segments_prefix_for(&db.config.object_store_prefix);
+            let meta: Vec<RetentionSegCandidate> = db
                 .columnar
                 .segments
                 .iter()
-                .filter(|s| s.live_row_count() > 0)
+                .filter(|s| {
+                    s.live_row_count() > 0
+                        || (manifest_retention_v3
+                            && is_manifest_backed_segment(s, &phase1_manifest_seg_prefix)
+                            && self.branches.is_segment_pinned(s.zonemap.segment_id))
+                })
                 .map(|s| {
                     let fname = s
                         .path
@@ -23795,15 +23816,16 @@ impl TrajectDb {
                         .unwrap_or("seg.tseg")
                         .to_string();
                     let sid = s.zonemap.segment_id;
-                    (
+                    RetentionSegCandidate {
                         sid,
-                        s.path.clone(),
+                        path: s.path.clone(),
                         fname,
-                        s.zonemap.max_start_ns,
-                        s.is_cold_remote(),
-                        s.deleted_row_count(),
-                        phase1_sid_counts.get(&sid) == Some(&1),
-                    )
+                        max_start: s.zonemap.max_start_ns,
+                        is_cold_remote: s.is_cold_remote(),
+                        del_cnt: s.deleted_row_count(),
+                        mounted_once: phase1_sid_counts.get(&sid) == Some(&1),
+                        has_live: s.live_row_count() > 0,
+                    }
                 })
                 .collect();
             (
@@ -23825,20 +23847,30 @@ impl TrajectDb {
         let mut expire_sids: Vec<(u64, PathBuf)> = Vec::new();
         let mut rule_eval_expire_sids: Vec<(u64, PathBuf)> = Vec::new();
 
-        for (sid, path, fname, max_start, is_cold_remote, del_cnt, mounted_once) in seg_meta {
+        for RetentionSegCandidate {
+            sid,
+            path,
+            fname,
+            max_start,
+            is_cold_remote,
+            del_cnt,
+            mounted_once,
+            has_live,
+        } in seg_meta
+        {
             let age_secs = now.saturating_sub(max_start) / 1_000_000_000;
             let target_tier = policy.evaluate_tier(age_secs);
             let is_pinned = self.branches.is_segment_pinned(sid);
             match target_tier {
                 StorageTier::Hot => {}
                 StorageTier::Warm => {
-                    if !is_cold_remote {
+                    if has_live && !is_cold_remote {
                         warm_sids.push(sid);
                     }
                 }
                 StorageTier::Cold => {
-                    if is_cold_remote || del_cnt > 0 || !mounted_once {
-                        continue; // already offloaded, needs `.tdv` reclamation first, or shares a numeric segment_id
+                    if !has_live || is_cold_remote || del_cnt > 0 || !mounted_once {
+                        continue; // zero-live, already offloaded, needs `.tdv` reclamation first, or shares a numeric segment_id
                     }
                     let cold_key = format!("cold/{node_id}/segments/{fname}");
                     if let Some(store) = cold_store {
@@ -23867,7 +23899,7 @@ impl TrajectDb {
                     }
                 }
                 StorageTier::ArchiveTape => {
-                    if !is_pinned && del_cnt == 0 && mounted_once && path.exists() {
+                    if has_live && !is_pinned && del_cnt == 0 && mounted_once && path.exists() {
                         tape_entries.push((format!("segments/{fname}"), fs::read(&path)?));
                         tape_sids.push(sid);
                     }
@@ -24105,19 +24137,31 @@ impl TrajectDb {
             }
         }
 
+        let manifest_seg_prefix = manifest_segments_prefix_for(&db.config.object_store_prefix);
         let mut trace_matched_rules: HashMap<TraceId, Vec<bool>> = HashMap::new();
         let mut trace_max_start: HashMap<TraceId, u64> = HashMap::new();
+        let has_marked_manifest_seg = manifest_retention_v3
+            && db.columnar.segments.iter().any(|seg| {
+                is_manifest_backed_segment(seg, &manifest_seg_prefix) && seg.deleted_row_count() > 0
+            });
+        let mut trace_matched_rules_all: Option<HashMap<TraceId, Vec<bool>>> =
+            has_marked_manifest_seg.then(HashMap::new);
+        let mut trace_max_start_all: Option<HashMap<TraceId, u64>> =
+            has_marked_manifest_seg.then(HashMap::new);
         if !rule_eval_expire_sids.is_empty() && !policy.rules.is_empty() {
-            let mut observe_trace_span = |sp: &Span, fallback_ts: u64| {
+            let observe_into = |rules_map: &mut HashMap<TraceId, Vec<bool>>,
+                                max_start_map: &mut HashMap<TraceId, u64>,
+                                sp: &Span,
+                                fallback_ts: u64| {
                 if sp.is_lww_deleted() {
                     return;
                 }
                 let ts = if sp.start_ns > 0 { sp.start_ns } else { fallback_ts };
-                trace_max_start
+                max_start_map
                     .entry(sp.trace_id)
                     .and_modify(|prev| *prev = (*prev).max(ts))
                     .or_insert(ts);
-                let flags = trace_matched_rules
+                let flags = rules_map
                     .entry(sp.trace_id)
                     .or_insert_with(|| vec![false; policy.rules.len()]);
                 for (idx, rule) in policy.rules.iter().enumerate() {
@@ -24127,26 +24171,117 @@ impl TrajectDb {
                 }
             };
             for seg in &db.columnar.segments {
-                if seg.live_row_count() == 0 {
-                    continue;
+                let seg_max_ts = seg.zonemap.max_start_ns;
+                if seg.live_row_count() > 0 {
+                    match seg.read_all_spans() {
+                        Ok(seg_spans) => {
+                            for sp in &seg_spans {
+                                observe_into(
+                                    &mut trace_matched_rules,
+                                    &mut trace_max_start,
+                                    sp,
+                                    seg_max_ts,
+                                );
+                                if let (Some(r_all), Some(m_all)) = (
+                                    trace_matched_rules_all.as_mut(),
+                                    trace_max_start_all.as_mut(),
+                                ) {
+                                    observe_into(r_all, m_all, sp, seg_max_ts);
+                                }
+                            }
+                        }
+                        Err(err) if halt_on_rule_read => {
+                            return Err(map_replicated_retention_read_error(err));
+                        }
+                        Err(_) => {}
+                    }
                 }
-                match seg.read_all_spans() {
-                    Ok(seg_spans) => {
-                        let seg_max_ts = seg.zonemap.max_start_ns;
-                        for sp in &seg_spans {
-                            observe_trace_span(sp, seg_max_ts);
+                if has_marked_manifest_seg
+                    && is_manifest_backed_segment(seg, &manifest_seg_prefix)
+                    && seg.deleted_row_count() > 0
+                {
+                    let n = seg.zonemap.row_count as usize;
+                    let hidden_rows: Vec<usize> =
+                        (0..n).filter(|&i| seg.is_row_deleted(i)).collect();
+                    if !hidden_rows.is_empty() {
+                        let res = seg.visit_live_span_rows(&hidden_rows, |_, sp| {
+                            if let (Some(r_all), Some(m_all)) = (
+                                trace_matched_rules_all.as_mut(),
+                                trace_max_start_all.as_mut(),
+                            ) {
+                                observe_into(r_all, m_all, &sp, seg_max_ts);
+                            }
+                        });
+                        if let Err(err) = res
+                            && halt_on_rule_read
+                        {
+                            return Err(map_replicated_retention_read_error(err));
                         }
                     }
-                    Err(err) if halt_on_rule_read => {
-                        return Err(map_replicated_retention_read_error(err));
-                    }
-                    Err(_) => {}
                 }
             }
             for sp in db.snapshot_all_memtable() {
-                observe_trace_span(&sp, now);
+                observe_into(&mut trace_matched_rules, &mut trace_max_start, &sp, now);
+                if let (Some(r_all), Some(m_all)) = (
+                    trace_matched_rules_all.as_mut(),
+                    trace_max_start_all.as_mut(),
+                ) {
+                    observe_into(r_all, m_all, &sp, now);
+                }
             }
         }
+        let (second_matched_rules, second_max_start) = match (
+            trace_matched_rules_all.as_ref(),
+            trace_max_start_all.as_ref(),
+        ) {
+            (Some(r), Some(m)) => (r, m),
+            _ => (&trace_matched_rules, &trace_max_start),
+        };
+        let eval_span_tier = |sp: &Span,
+                              max_start_seg: u64,
+                              rules_map: &HashMap<TraceId, Vec<bool>>,
+                              max_start_map: &HashMap<TraceId, u64>|
+         -> StorageTier {
+            let matched_rules: Vec<&crate::storage::tiering::RetentionRule> = rules_map
+                .get(&sp.trace_id)
+                .map(|flags| {
+                    policy
+                        .rules
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, r)| flags.get(idx).copied().unwrap_or(false).then_some(r))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ref_ts = max_start_map
+                .get(&sp.trace_id)
+                .copied()
+                .filter(|&t| t > 0)
+                .unwrap_or(if sp.start_ns > 0 { sp.start_ns } else { max_start_seg });
+            let tr_age = now.saturating_sub(ref_ts) / 1_000_000_000;
+            policy.evaluate_tier_for_matched_rules(&matched_rules, tr_age)
+        };
+        let log_manifest_not_due = |seg: &crate::storage::columnar_seg::ColumnarSegment| {
+            let hidden_count = seg.deleted_row_count();
+            let file_label = seg
+                .remote_key
+                .as_deref()
+                .map(str::to_string)
+                .unwrap_or_else(|| seg.path.display().to_string());
+            eprintln!(
+                "[trajectdb] warning: retention skipping shared-manifest segment '{file_label}' ({hidden_count} hidden rows): hidden on this server only, not due"
+            );
+        };
+
+        struct SilentManifestMixedCleanup {
+            old_sid: u64,
+            old_path: PathBuf,
+            keep_spans: Vec<Span>,
+            kept_tier: StorageTier,
+        }
+        let mut silent_manifest_mixed: Vec<SilentManifestMixedCleanup> = Vec::new();
+        let mut silent_manifest_removes: Vec<(u64, PathBuf)> = Vec::new();
+        let mut rule_eval_manifest_test_ok: HashMap<(u64, PathBuf), bool> = HashMap::new();
 
         for (sid, seg_path) in rule_eval_expire_sids {
             let is_pinned = self.branches.is_segment_pinned(sid);
@@ -24164,33 +24299,33 @@ impl TrajectDb {
             else {
                 continue;
             };
+            let is_manifest = is_manifest_backed_segment(&seg, &manifest_seg_prefix);
+            let has_marks = seg.deleted_row_count() > 0;
+            let needs_manifest_test = manifest_retention_v3 && is_manifest && (is_pinned || has_marks);
             let matched_path = seg.path.clone();
             let max_start_seg = seg.zonemap.max_start_ns;
             let mut keep_spans = Vec::new();
             let mut drop_ids = Vec::new();
             let mut drop_row_indices: Vec<u32> = Vec::new();
             let mut warmest_keep = StorageTier::ArchiveTape;
+            let mut living_due_all_due_by_second = true;
             let eval_res = seg.visit_live_span_bytes(|row_idx, raw_row| {
                 let sp = Span::decode_bin(raw_row)?;
-                let matched_rules: Vec<&crate::storage::tiering::RetentionRule> = trace_matched_rules
-                    .get(&sp.trace_id)
-                    .map(|flags| {
-                        policy
-                            .rules
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, r)| flags.get(idx).copied().unwrap_or(false).then_some(r))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let ref_ts = trace_max_start
-                    .get(&sp.trace_id)
-                    .copied()
-                    .filter(|&t| t > 0)
-                    .unwrap_or(if sp.start_ns > 0 { sp.start_ns } else { max_start_seg });
-                let tr_age = now.saturating_sub(ref_ts) / 1_000_000_000;
-                let tr_tier = policy.evaluate_tier_for_matched_rules(&matched_rules, tr_age);
+                let tr_tier =
+                    eval_span_tier(&sp, max_start_seg, &trace_matched_rules, &trace_max_start);
                 if tr_tier == StorageTier::Expired {
+                    if needs_manifest_test
+                        && has_marked_manifest_seg
+                        && living_due_all_due_by_second
+                        && eval_span_tier(
+                            &sp,
+                            max_start_seg,
+                            second_matched_rules,
+                            second_max_start,
+                        ) != StorageTier::Expired
+                    {
+                        living_due_all_due_by_second = false;
+                    }
                     let mut rid = [0u8; 24];
                     rid[..16].copy_from_slice(&sp.trace_id.0);
                     rid[16..24].copy_from_slice(&sp.span_id.0);
@@ -24211,12 +24346,69 @@ impl TrajectDb {
                 expire_sids.push((sid, matched_path));
                 continue;
             }
+            let check_manifest_test = needs_manifest_test
+                && (!drop_ids.is_empty() || has_marks || seg.live_row_count() == 0);
+            let manifest_test_ok = if check_manifest_test {
+                let mut all_due = living_due_all_due_by_second;
+                if all_due && has_marks {
+                    let n = seg.zonemap.row_count as usize;
+                    let hidden_rows: Vec<usize> =
+                        (0..n).filter(|&i| seg.is_row_deleted(i)).collect();
+                    if !hidden_rows.is_empty() {
+                        let hidden_res = seg.visit_live_span_rows(&hidden_rows, |_, sp| {
+                            if all_due
+                                && eval_span_tier(
+                                    &sp,
+                                    max_start_seg,
+                                    second_matched_rules,
+                                    second_max_start,
+                                ) != StorageTier::Expired
+                            {
+                                all_due = false;
+                            }
+                        });
+                        if let Err(err) = hidden_res {
+                            if halt_on_rule_read {
+                                return Err(map_replicated_retention_read_error(err));
+                            }
+                            all_due = false;
+                        }
+                    }
+                }
+                if !all_due {
+                    log_manifest_not_due(&seg);
+                }
+                all_due
+            } else {
+                false
+            };
+            let pin_applies =
+                is_pinned && !(manifest_retention_v3 && is_manifest && manifest_test_ok);
             if keep_spans.is_empty() {
-                expire_sids.push((sid, matched_path));
+                if manifest_retention_v3 && seg.live_row_count() == 0 {
+                    if is_manifest && is_pinned && manifest_test_ok {
+                        silent_manifest_removes.push((sid, matched_path));
+                    }
+                } else {
+                    if check_manifest_test {
+                        rule_eval_manifest_test_ok
+                            .insert((sid, matched_path.clone()), manifest_test_ok);
+                    }
+                    expire_sids.push((sid, matched_path));
+                }
             } else if drop_ids.is_empty() {
                 protected_spans_count += keep_spans.len();
-                rule_protected_sids.push((sid, warmest_keep));
-            } else if is_pinned {
+                if manifest_retention_v3 && is_manifest && has_marks && manifest_test_ok {
+                    silent_manifest_mixed.push(SilentManifestMixedCleanup {
+                        old_sid: sid,
+                        old_path: matched_path,
+                        keep_spans,
+                        kept_tier: warmest_keep,
+                    });
+                } else {
+                    rule_protected_sids.push((sid, warmest_keep));
+                }
+            } else if pin_applies {
                 protected_spans_count += keep_spans.len();
                 mixed_pinned_soft_deletes.push(MixedPinnedSoftDelete {
                     sid,
@@ -24238,16 +24430,39 @@ impl TrajectDb {
         let mut expire_unlink_sids: Vec<(u64, PathBuf)> = Vec::new();
         let mut expire_soft_sids: Vec<(u64, PathBuf)> = Vec::new();
         for (sid, seg_path) in expire_sids {
-            if !db.columnar.segments.iter().any(|s| {
+            let Some(seg) = db.columnar.segments.iter().find(|s| {
                 s.zonemap.segment_id == sid
                     && (!expiry_by_file || s.path == seg_path)
-                    && s.live_row_count() > 0
-            }) {
+                    && (s.live_row_count() > 0
+                        || (manifest_retention_v3
+                            && is_manifest_backed_segment(s, &manifest_seg_prefix)
+                            && self.branches.is_segment_pinned(sid)))
+            }) else {
+                continue;
+            };
+            let is_manifest = is_manifest_backed_segment(seg, &manifest_seg_prefix);
+            let is_pinned = self.branches.is_segment_pinned(sid);
+            if seg.live_row_count() == 0 {
+                if manifest_retention_v3 && is_manifest && is_pinned && policy.rules.is_empty() {
+                    silent_manifest_removes.push((sid, seg.path.clone()));
+                }
                 continue;
             }
-            if self.branches.is_segment_pinned(sid) {
+            if is_pinned {
                 if !legacy_branch_pinned_retention {
-                    expire_soft_sids.push((sid, seg_path));
+                    let test_ok = if policy.rules.is_empty() {
+                        true
+                    } else {
+                        rule_eval_manifest_test_ok
+                            .get(&(sid, seg.path.clone()))
+                            .copied()
+                            .unwrap_or(false)
+                    };
+                    if manifest_retention_v3 && is_manifest && test_ok {
+                        expire_unlink_sids.push((sid, seg_path));
+                    } else {
+                        expire_soft_sids.push((sid, seg_path));
+                    }
                 }
             } else {
                 expire_unlink_sids.push((sid, seg_path));
@@ -24390,11 +24605,11 @@ impl TrajectDb {
         // call strictly AFTER the WAL redo record and BEFORE updating tier records.
         // Segments outside `{ManifestCatalog::prefix()}/segments/` keep the local/plain-cold path
         // below without issuing any manifest bucket reads.
-        let manifest_seg_prefix = manifest_segments_prefix_for(&db.config.object_store_prefix);
         let mut claimed_indices: HashSet<usize> = HashSet::new();
         struct ManifestMixedMeta {
             kept_tier: StorageTier,
             drop_ids: Vec<[u8; 24]>,
+            count_expired: bool,
         }
         let mut manifest_mixed: HashMap<(u64, PathBuf), Vec<Span>> = HashMap::new();
         let mut manifest_mixed_meta: HashMap<(u64, PathBuf), ManifestMixedMeta> = HashMap::new();
@@ -24414,6 +24629,7 @@ impl TrajectDb {
                         ManifestMixedMeta {
                             kept_tier: mr.kept_tier,
                             drop_ids: mr.drop_ids,
+                            count_expired: true,
                         },
                     );
                 }
@@ -24424,8 +24640,32 @@ impl TrajectDb {
             }
             local_mixed_rewrites.push(mr);
         }
+        for sm in silent_manifest_mixed {
+            let target_idx = db.columnar.segments.iter().enumerate().find_map(|(i, s)| {
+                (!claimed_indices.contains(&i)
+                    && s.zonemap.segment_id == sm.old_sid
+                    && s.path == sm.old_path)
+                    .then_some(i)
+            });
+            if let Some(idx) = target_idx
+                && is_manifest_backed_segment(&db.columnar.segments[idx], &manifest_seg_prefix)
+                && claimed_indices.insert(idx)
+            {
+                let key = (sm.old_sid, sm.old_path);
+                manifest_mixed.insert(key.clone(), sm.keep_spans);
+                manifest_mixed_meta.insert(
+                    key,
+                    ManifestMixedMeta {
+                        kept_tier: sm.kept_tier,
+                        drop_ids: Vec::new(),
+                        count_expired: false,
+                    },
+                );
+            }
+        }
 
         let mut manifest_full_expire: HashSet<(u64, PathBuf)> = HashSet::new();
+        let mut manifest_silent_full_removes: HashSet<(u64, PathBuf)> = HashSet::new();
         let mut local_expire_unlink_sids: Vec<(u64, PathBuf)> = Vec::new();
         for (sid, seg_path) in expire_unlink_sids {
             let target_idx = if expiry_by_file {
@@ -24450,6 +24690,22 @@ impl TrajectDb {
                 }
             } else {
                 local_expire_unlink_sids.push((sid, seg_path));
+            }
+        }
+        for (sid, seg_path) in silent_manifest_removes {
+            let target_idx = db.columnar.segments.iter().enumerate().find_map(|(i, s)| {
+                (!claimed_indices.contains(&i)
+                    && s.zonemap.segment_id == sid
+                    && s.path == seg_path)
+                    .then_some(i)
+            });
+            if let Some(idx) = target_idx
+                && is_manifest_backed_segment(&db.columnar.segments[idx], &manifest_seg_prefix)
+                && claimed_indices.insert(idx)
+            {
+                let actual_path = db.columnar.segments[idx].path.clone();
+                manifest_full_expire.insert((sid, actual_path.clone()));
+                manifest_silent_full_removes.insert((sid, actual_path));
             }
         }
 
@@ -24657,17 +24913,26 @@ impl TrajectDb {
                     new_seg.file_size_bytes,
                     new_seg.zonemap.row_count,
                 );
-                if let Some(ManifestMixedMeta { kept_tier, drop_ids }) = manifest_mixed_meta.remove(&key) {
+                let count_expired = if let Some(ManifestMixedMeta {
+                    kept_tier,
+                    drop_ids,
+                    count_expired,
+                }) = manifest_mixed_meta.remove(&key)
+                {
                     if let Some(rec) = db.tier_manager.records.get_mut(&new_sid) {
                         rec.tier = kept_tier;
                         rec.cold_key = new_seg.remote_key.clone();
                         rec.updated_ns = now;
                     }
                     committed_expired_ivf_ids.extend(drop_ids);
-                } else if let Some(rec) = db.tier_manager.records.get_mut(&new_sid) {
-                    rec.cold_key = new_seg.remote_key.clone();
-                    rec.updated_ns = now;
-                }
+                    count_expired
+                } else {
+                    if let Some(rec) = db.tier_manager.records.get_mut(&new_sid) {
+                        rec.cold_key = new_seg.remote_key.clone();
+                        rec.updated_ns = now;
+                    }
+                    true
+                };
                 if !db
                     .columnar
                     .segments
@@ -24681,7 +24946,19 @@ impl TrajectDb {
                     &[pair.old_segment_id],
                     &[new_sid],
                 );
-                expired += 1;
+                if count_expired {
+                    expired += 1;
+                }
+            } else if manifest_silent_full_removes.contains(&key) {
+                if !db
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.zonemap.segment_id == pair.old_segment_id)
+                {
+                    db.tier_manager.records.remove(&pair.old_segment_id);
+                }
+                propagate_ivf_coverage_across_compaction(&db, &[pair.old_segment_id], &[]);
             } else {
                 if let Some(ids) = full_expire_drop_ids.remove(&key) {
                     committed_expired_ivf_ids.extend(ids);
