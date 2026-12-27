@@ -3681,7 +3681,9 @@ fn sql_insert_dict_get_plain_custom_policy_obs_role_and_key_project_scope() {
 
     for ddl in [
         "GRANT SELECT, INSERT ON spans TO team_writer",
+        "GRANT SELECT, INSERT ON scores TO team_writer",
         "CREATE POLICY p_team ON spans FOR team_writer USING (team = 'eng')",
+        "CREATE POLICY p_team_scores ON scores FOR team_writer USING (tenant_id = 'eng')",
         "REVOKE ALL ON * FROM obs_only",
         "GRANT SELECT ON labels TO obs_only",
         "GRANT INSERT ON tracer_observation_span TO obs_only",
@@ -3752,6 +3754,165 @@ fn sql_insert_dict_get_plain_custom_policy_obs_role_and_key_project_scope() {
     assert_eq!(st, 200);
     assert_eq!(query_rows(&qb1), vec![vec!["good".to_string()]]);
 
+    // Two score rows for one owner shard, annotator_id only in the first,
+    // policy refuses the second -> single statement -> 403 and NOTHING stored on shard 1.
+    let t_sc_atomic = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7a50_0000_0000_0000u128 + i))
+        .find(|tid| {
+            ring_a
+                .route(&trajectdb::cluster::sharding::canonical_shard_key(tid))
+                .map(|sg| sg.shard_id)
+                == Some(1)
+        })
+        .expect("find shard 1 trace for atomic mixed annotator_id score test");
+    // Seed a visible span on shard 1 for `team_writer` so row 1 genuinely passes score RLS
+    // and only row 2 violates `p_team_scores`.
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, team, tenant_id) VALUES ('{t_sc_atomic}', '0000000000000640', 'seed', 'eng', 'eng')"
+        ),
+        &team_a,
+    );
+    assert_eq!(st, 200, "seed visible span for score RLS test: {b}");
+    for second_ann in ["NULL", "''"] {
+        let (st, b) = sql_hdrs(
+            &coord_a,
+            &format!(
+                "INSERT INTO scores (trace_id, name, value, comment, annotator_id, tenant_id) \
+                 VALUES ('{t_sc_atomic}', 'q_one', 0.9, dictGet('labels', 'value', 'a'), 'ann_1', 'eng'), \
+                        ('{t_sc_atomic}', 'q_two', 0.8, dictGet('labels', 'value', 'a'), {second_ann}, 'ops')"
+            ),
+            &team_a,
+        );
+        assert_eq!(
+            st, 403,
+            "mixed annotator_id score batch with refused 2nd row ({second_ann}) must return 403: {b}"
+        );
+        let (st, qb1) = sql_hdrs(
+            &aa1,
+            &format!("SELECT count() FROM scores WHERE trace_id = '{t_sc_atomic}'"),
+            &admin_a,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(
+            query_rows(&qb1),
+            vec![vec!["0".to_string()]],
+            "nothing must be stored when mixed annotator_id score batch is refused ({second_ann}): {qb1}"
+        );
+    }
+    // Verify the fixed ID from EvalScore::from_json is preserved when a mixed annotator_id batch succeeds:
+    // inserting row 1 again with annotator_id='ann_1' replaces row 1 (total remains 2, not 3).
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment, annotator_id, tenant_id) \
+             VALUES ('{t_sc_atomic}', 'q_fixed', 0.9, dictGet('labels', 'value', 'a'), 'ann_1', 'eng'), \
+                    ('{t_sc_atomic}', 'q_rand', 0.8, dictGet('labels', 'value', 'a'), NULL, 'eng')"
+        ),
+        &team_a,
+    );
+    assert_eq!(st, 200, "allowed mixed annotator_id score batch must succeed: {b}");
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment, annotator_id, tenant_id) \
+             VALUES ('{t_sc_atomic}', 'q_fixed', 0.95, dictGet('labels', 'value', 'a'), 'ann_1', 'eng')"
+        ),
+        &team_a,
+    );
+    assert_eq!(st, 200, "repeat fixed annotator_id score must succeed: {b}");
+    let (st, qb1) = sql_hdrs(
+        &aa1,
+        &format!("SELECT count() FROM scores WHERE trace_id = '{t_sc_atomic}'"),
+        &admin_a,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        query_rows(&qb1),
+        vec![vec!["2".to_string()]],
+        "fixed annotator_id row must retain its deterministic EvalScore::from_json score_id: {qb1}"
+    );
+
+    // Two span rows for one owner shard with a shorter second row, policy refuses
+    // the second -> 403, partial_commit: true, and shard 1 named in committed_shards.
+    let t_sp_partial = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7a60_0000_0000_0000u128 + i))
+        .find(|tid| {
+            ring_a
+                .route(&trajectdb::cluster::sharding::canonical_shard_key(tid))
+                .map(|sg| sg.shard_id)
+                == Some(1)
+        })
+        .expect("find shard 1 trace for partial-commit shorter span row test");
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, team, model) \
+             VALUES ('{t_sp_partial}', '0000000000000651', dictGet('labels', 'value', 'a'), 'eng', 'gpt-4o'), \
+                    ('{t_sp_partial}', '0000000000000652', dictGet('labels', 'value', 'a'), 'ops')"
+        ),
+        &team_a,
+    );
+    assert_eq!(
+        st, 403,
+        "shorter second span row refused by policy must return 403: {b}"
+    );
+    let err_v = json::parse(&b).expect("partial commit error response must be JSON");
+    assert_eq!(
+        err_v.get("partial_commit").and_then(|v| v.as_bool()),
+        Some(true),
+        "partial_commit must be true when first statement on shard 1 already committed: {b}"
+    );
+    let committed: Vec<i64> = err_v
+        .get("committed_shards")
+        .and_then(|v| v.as_array())
+        .expect("committed_shards array")
+        .iter()
+        .filter_map(|v| v.as_i64())
+        .collect();
+    assert!(
+        committed.contains(&1),
+        "shard 1 must be named in committed_shards: {b}"
+    );
+
+    // Same-ID ordering across two different column shapes:
+    // Row 0 (4 cols, s0), Row 1 (3 cols, s1 -> 'first'), Row 2 (4 cols, s1 -> 'good', model='m2').
+    // Row 2 must stay after Row 1 so s1 ends up with name='good' and model='m2'.
+    let t_order = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7a70_0000_0000_0000u128 + i))
+        .find(|tid| {
+            ring_a
+                .route(&trajectdb::cluster::sharding::canonical_shard_key(tid))
+                .map(|sg| sg.shard_id)
+                == Some(1)
+        })
+        .expect("find shard 1 trace for same-ID ordering test");
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, model) \
+             VALUES ('{t_order}', '0000000000000660', 'other', 'm0'), \
+                    ('{t_order}', '0000000000000661', 'first'), \
+                    ('{t_order}', '0000000000000661', dictGet('labels', 'value', 'a'), 'm2')"
+        ),
+        &admin_a,
+    );
+    assert_eq!(st, 200, "same-ID cross-group ordering insert must succeed: {b}");
+    let (st, qb1) = sql_hdrs(
+        &aa1,
+        &format!(
+            "SELECT name, model FROM spans WHERE trace_id = '{t_order}' AND span_id = '0000000000000661'"
+        ),
+        &admin_a,
+    );
+    assert_eq!(st, 200, "read ordered span on shard 1: {qb1}");
+    assert_eq!(
+        query_rows(&qb1),
+        vec![vec!["good".to_string(), "m2".to_string()]],
+        "later write for same span_id across column groups must win: {qb1}"
+    );
+
     drop(ca);
     drop(sa1);
     drop(sa0);
@@ -3819,7 +3980,39 @@ fn sql_insert_dict_get_plain_custom_policy_obs_role_and_key_project_scope() {
     );
     assert_eq!(st, 200, "key K score dictGet insert: {b}");
 
-    // Cross-tenant P2 must be rejected with 403.
+    // Empty or NULL project_id inside user's `attributes` map must NOT lose the key's P1,
+    // and must preserve all other keys in the map.
+    let (st, b) = sql_hdrs(
+        &coord_b,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, attributes) \
+             VALUES ('{t_p1}', '0000000000000711', dictGet('labels', 'value', 'a'), map('project_id', NULL, 'keep', 'from_null'))"
+        ),
+        &tenant_k,
+    );
+    assert_eq!(st, 200, "map('project_id', NULL) span dictGet insert: {b}");
+
+    let (st, b) = sql_hdrs(
+        &coord_b,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, attributes) \
+             VALUES ('{t_p1}', '0000000000000712', dictGet('labels', 'value', 'a'), map('project_id', '', 'keep', 'from_empty'))"
+        ),
+        &tenant_k,
+    );
+    assert_eq!(st, 200, "map('project_id', '') span dictGet insert: {b}");
+
+    let (st, b) = sql_hdrs(
+        &coord_b,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, attributes) \
+             VALUES ('{t_p1}', '0000000000000713', dictGet('labels', 'value', 'a'), map('keep', 'no_proj'))"
+        ),
+        &tenant_k,
+    );
+    assert_eq!(st, 200, "map without project_id span dictGet insert: {b}");
+
+    // Cross-tenant P2 (both top-level and inside attributes) must be rejected with 403.
     let (st, b) = sql_hdrs(
         &coord_b,
         &format!(
@@ -3828,6 +4021,14 @@ fn sql_insert_dict_get_plain_custom_policy_obs_role_and_key_project_scope() {
         &tenant_k,
     );
     assert_eq!(st, 403, "cross-tenant P2 span must be refused 403: {b}");
+    let (st, b) = sql_hdrs(
+        &coord_b,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, attributes) VALUES ('{t_p1}', '0000000000000703', dictGet('labels', 'value', 'a'), map('project_id', 'P2'))"
+        ),
+        &tenant_k,
+    );
+    assert_eq!(st, 403, "cross-tenant P2 in attributes must be refused 403: {b}");
 
     // Verify directly on shard 1 (shards have no keys) that BOTH span and score are stored as P1.
     let (st, qb0) = sql_hdrs(
@@ -3839,14 +4040,21 @@ fn sql_insert_dict_get_plain_custom_policy_obs_role_and_key_project_scope() {
     assert_eq!(query_rows(&qb0), vec![vec!["0".to_string()]]);
     let (st, qb1) = sql_hdrs(
         &ab1,
-        &format!("SELECT name, project_id FROM spans WHERE trace_id = '{t_p1}'"),
+        &format!(
+            "SELECT span_id, name, project_id, attributes['keep'] FROM spans WHERE trace_id = '{t_p1}' ORDER BY span_id"
+        ),
         &[],
     );
-    assert_eq!(st, 200, "read P1 span on shard 1: {qb1}");
+    assert_eq!(st, 200, "read P1 spans on shard 1: {qb1}");
     assert_eq!(
         query_rows(&qb1),
-        vec![vec!["good".to_string(), "P1".to_string()]],
-        "span must be stored with project_id=P1 on owner shard 1: {qb1}"
+        vec![
+            vec!["0000000000000701".to_string(), "good".to_string(), "P1".to_string(), "null".to_string()],
+            vec!["0000000000000711".to_string(), "good".to_string(), "P1".to_string(), "from_null".to_string()],
+            vec!["0000000000000712".to_string(), "good".to_string(), "P1".to_string(), "from_empty".to_string()],
+            vec!["0000000000000713".to_string(), "good".to_string(), "P1".to_string(), "no_proj".to_string()],
+        ],
+        "all spans (including map('project_id', NULL) and map('project_id', '')) must be stored with project_id=P1 on owner shard 1: {qb1}"
     );
 
     let (st, sq0) = sql_hdrs(

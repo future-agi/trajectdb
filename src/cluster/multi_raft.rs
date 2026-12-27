@@ -20903,9 +20903,35 @@ impl MultiRaftTransport {
         shard_id: u32,
         timeout: Duration,
     ) -> Result<ShardGroupStatus> {
+        self.send_status_inner(raft_addr, shard_id, timeout, None)
+    }
+
+    pub(crate) fn send_status_with_deadline(
+        &self,
+        raft_addr: &str,
+        shard_id: u32,
+        timeout: Duration,
+        overall_deadline: Instant,
+    ) -> Result<ShardGroupStatus> {
+        self.send_status_inner(raft_addr, shard_id, timeout, Some(overall_deadline))
+    }
+
+    fn send_status_inner(
+        &self,
+        raft_addr: &str,
+        shard_id: u32,
+        timeout: Duration,
+        overall_deadline: Option<Instant>,
+    ) -> Result<ShardGroupStatus> {
         let path = format!("/raft/group/{shard_id}/status");
-        let (status, resp_bytes) =
-            self.send_http_request(raft_addr, "GET", &path, &[], timeout)?;
+        let (status, resp_bytes) = self.send_http_request_inner(
+            raft_addr,
+            "GET",
+            &path,
+            &[],
+            timeout,
+            overall_deadline,
+        )?;
         if status != 200 {
             return Err(DbError::Http(format!(
                 "status to {raft_addr}{path} returned HTTP {status}"
@@ -20972,6 +20998,15 @@ impl MultiRaftTransport {
     }
 
     fn dial(&self, raft_addr: &str, io_timeout: Duration) -> Result<(MaybeTlsStream, String)> {
+        self.dial_with_deadline(raft_addr, io_timeout, None)
+    }
+
+    fn dial_with_deadline(
+        &self,
+        raft_addr: &str,
+        io_timeout: Duration,
+        overall_deadline: Option<Instant>,
+    ) -> Result<(MaybeTlsStream, String)> {
         let host_port = strip_addr_scheme(raft_addr);
         let addrs: Vec<SocketAddr> = host_port
             .to_socket_addrs()
@@ -20986,12 +21021,21 @@ impl MultiRaftTransport {
         }
         let mut tcp_opt = None;
         let mut last_err = None;
-        let connect_timeout = if io_timeout.is_zero() {
-            self.connect_timeout
-        } else {
-            self.connect_timeout.min(io_timeout)
-        };
         for sa in addrs {
+            let connect_timeout = match overall_deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        last_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "raft connect timed out",
+                        ));
+                        break;
+                    }
+                    self.connect_timeout.min(rem)
+                }
+                None => self.connect_timeout,
+            };
             match TcpStream::connect_timeout(&sa, connect_timeout) {
                 Ok(s) => {
                     tcp_opt = Some(s);
@@ -21005,9 +21049,22 @@ impl MultiRaftTransport {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "raft connect timed out")
             }))
         })?;
+        let eff_io_timeout = match overall_deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(DbError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "raft RPC timed out",
+                    )));
+                }
+                io_timeout.min(rem)
+            }
+            None => io_timeout,
+        };
         let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(io_timeout));
-        let _ = tcp.set_write_timeout(Some(io_timeout));
+        let _ = tcp.set_read_timeout(Some(eff_io_timeout));
+        let _ = tcp.set_write_timeout(Some(eff_io_timeout));
         let stream = if let Some(ref cfg) = self.tls_client {
             let peer_host = host_port
                 .rsplit_once(':')
@@ -21018,8 +21075,11 @@ impl MultiRaftTransport {
             } else {
                 peer_host
             };
-            let tls_budget = raft_tls_handshake_budget(io_timeout, self.connect_timeout);
-            let deadline = Instant::now() + tls_budget;
+            let tls_budget = raft_tls_handshake_budget(eff_io_timeout, self.connect_timeout);
+            let mut deadline = Instant::now() + tls_budget;
+            if let Some(dl) = overall_deadline {
+                deadline = deadline.min(dl);
+            }
             cfg.connect_with_deadline(sni, tcp, deadline)?
         } else {
             MaybeTlsStream::Plain(tcp)
@@ -21054,20 +21114,32 @@ impl MultiRaftTransport {
         body: &[u8],
         io_timeout: Duration,
     ) -> Result<(u16, Vec<u8>)> {
+        self.send_http_request_inner(raft_addr, method, path, body, io_timeout, None)
+    }
+
+    fn send_http_request_inner(
+        &self,
+        raft_addr: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        io_timeout: Duration,
+        overall_deadline: Option<Instant>,
+    ) -> Result<(u16, Vec<u8>)> {
         let allow_keep_alive = !path.ends_with("/propose");
-        let overall_deadline = Instant::now() + io_timeout;
         for attempt in 0..2 {
-            let attempt_timeout = if attempt == 0 {
-                io_timeout
-            } else {
-                let rem = overall_deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err(DbError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "raft RPC timed out",
-                    )));
+            let attempt_timeout = match overall_deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(DbError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "raft RPC timed out",
+                        )));
+                    }
+                    io_timeout.min(rem)
                 }
-                rem
+                None => io_timeout,
             };
             let (from_pool, mut stream, host_port) = if attempt == 0
                 && allow_keep_alive
@@ -21077,7 +21149,7 @@ impl MultiRaftTransport {
                 let _ = s.set_write_timeout(Some(attempt_timeout));
                 (true, s, hp)
             } else {
-                let (s, hp) = self.dial(raft_addr, attempt_timeout)?;
+                let (s, hp) = self.dial_with_deadline(raft_addr, attempt_timeout, overall_deadline)?;
                 (false, s, hp)
             };
 
@@ -21113,7 +21185,10 @@ impl MultiRaftTransport {
                 return Err(DbError::Io(e));
             }
 
-            let deadline = overall_deadline;
+            let deadline = match overall_deadline {
+                Some(dl) => dl.min(Instant::now() + attempt_timeout),
+                None => Instant::now() + io_timeout,
+            };
             let mut reader = BufReader::new(stream);
             let status_line = match read_bounded_line(&mut reader, 4096, deadline) {
                 Ok(line) if !line.is_empty() => line,
@@ -24300,10 +24375,13 @@ impl ShardLeaderRouter {
                 break;
             }
             let timeout = remaining.min(self.transport.rpc_timeout());
-            match self
-                .transport
-                .send_status_with_timeout(&ep.raft_addr, shard_id, timeout)
-            {
+            let probe_deadline = deadline.min(Instant::now() + timeout);
+            match self.transport.send_status_with_deadline(
+                &ep.raft_addr,
+                shard_id,
+                timeout,
+                probe_deadline,
+            ) {
                 Ok(st) => {
                     self.tracker.record_success(&ep.raft_addr);
                     self.tracker.update_replica_supported_ops(
@@ -24356,8 +24434,9 @@ impl ShardLeaderRouter {
         timeout: Duration,
     ) -> Result<ShardGroupStatus> {
         let eff = timeout.min(self.transport.rpc_timeout());
+        let deadline = Instant::now() + eff;
         self.transport
-            .send_status_with_timeout(raft_addr, shard_id, eff)
+            .send_status_with_deadline(raft_addr, shard_id, eff, deadline)
     }
 
     /// Route a batch of `Span`s to `shard_id`'s Raft leader, automatically following `NotLeader`
@@ -101287,5 +101366,103 @@ mod routed_replication_tests {
         drop(leader_db);
         drop(follower_db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_rpc_without_overall_deadline_retries_hanging_pooled_conn_while_status_deadline_bounds_wait() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_srv = Arc::clone(&conn_count);
+        thread::spawn(move || {
+            let ok_body =
+                r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":3,"last_applied":5}"#;
+            let ok_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{ok_body}",
+                ok_body.len()
+            );
+            for stream in listener.incoming().flatten() {
+                let idx = conn_count_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = ok_resp.clone();
+                thread::spawn(move || {
+                    let mut s = stream;
+                    let mut buf = [0u8; 4096];
+                    if idx == 0 {
+                        // First request on pooled connection succeeds; second request on the
+                        // same kept connection hangs longer than rpc_timeout.
+                        if s.read(&mut buf).unwrap_or(0) > 0 {
+                            let _ = s.write_all(resp.as_bytes());
+                            let _ = s.flush();
+                        }
+                        if s.read(&mut buf).unwrap_or(0) > 0 {
+                            thread::sleep(Duration::from_secs(2));
+                        }
+                    } else if s.read(&mut buf).unwrap_or(0) > 0 {
+                        // Fresh retry connection answers immediately.
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.flush();
+                    }
+                });
+            }
+        });
+
+        let mut transport = MultiRaftTransport::new(None, "localhost");
+        transport.rpc_timeout = Duration::from_millis(120);
+        transport.connect_timeout = Duration::from_millis(500);
+
+        // Prime keep-alive pool with connection 0.
+        let st1 = transport.send_status(&addr, 0).expect("first status must succeed");
+        assert_eq!(st1.current_term, 3);
+        assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+        // Normal send_status (overall_deadline = None) times out on hung pooled connection 0,
+        // then retries on fresh connection 1 and succeeds.
+        let st2 = transport
+            .send_status(&addr, 0)
+            .expect("normal peer RPC must retry hung pooled connection and succeed");
+        assert_eq!(st2.current_term, 3);
+        assert!(
+            conn_count.load(Ordering::SeqCst) >= 2,
+            "must have dialed a fresh second connection after pooled timeout"
+        );
+
+        // Meanwhile, shard_status_with_timeout and discover_leader_with_deadline bound total
+        // elapsed time when a server accepts and never responds.
+        let hang_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hang_addr = hang_listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in hang_listener.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(
+                1,
+                0,
+                format!("http://{hang_addr}"),
+                hang_addr.clone(),
+            )],
+        );
+        let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+        let t0 = Instant::now();
+        let err = router.shard_status_with_timeout(0, &hang_addr, Duration::from_millis(120));
+        assert!(err.is_err(), "hanging replica must time out");
+        assert!(
+            t0.elapsed() < Duration::from_millis(600),
+            "shard_status_with_timeout must bound total wait, elapsed={:?}",
+            t0.elapsed()
+        );
+        let t1 = Instant::now();
+        let discovered =
+            router.discover_leader_with_deadline(0, Instant::now() + Duration::from_millis(120));
+        assert!(discovered.is_none(), "hanging replica must not yield leader");
+        assert!(
+            t1.elapsed() < Duration::from_millis(600),
+            "discover_leader_with_deadline must bound total wait, elapsed={:?}",
+            t1.elapsed()
+        );
     }
 }

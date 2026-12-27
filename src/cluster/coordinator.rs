@@ -7049,7 +7049,19 @@ struct DictBuiltinInsertRequest<'a> {
 /// Forward SQL `INSERT INTO <table as written> (<columns>) VALUES (...)` statements directly to
 /// each owning shard's `/api/v1/query` endpoint instead of converting rows into REST batch JSON.
 type SqlInsertRowCells = Vec<(String, String)>;
-type SqlInsertShardBatches = BTreeMap<u32, (Vec<String>, Vec<SqlInsertRowCells>)>;
+
+#[derive(Clone)]
+struct SqlInsertRowWithId {
+    row_id: String,
+    cells: SqlInsertRowCells,
+}
+
+type SqlInsertShardBatches = BTreeMap<u32, (Vec<String>, Vec<SqlInsertRowWithId>)>;
+
+struct BuiltSqlInsertStmt {
+    sql: String,
+    col_suffix: String,
+}
 
 struct SqlInsertShardForward {
     table_as_written: String,
@@ -7274,58 +7286,113 @@ fn row_has_non_empty_str(v: &JsonValue, keys: &[&str]) -> bool {
     })
 }
 
+fn sql_insert_cols_hash_suffix(cols: &[String], col_list_occurrence: usize) -> String {
+    let mut buf = Vec::new();
+    for col in cols {
+        buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
+        buf.extend_from_slice(col.as_bytes());
+    }
+    let h = blake3::hash(&buf);
+    let hex = crate::codec::base64::hex_encode(&h[..8]);
+    if col_list_occurrence == 0 {
+        format!("c{hex}")
+    } else {
+        format!("c{hex}:o{col_list_occurrence}")
+    }
+}
+
 fn build_sql_insert_statements(
     table_as_written: &str,
-    rows: &[Vec<(String, String)>],
-) -> Vec<String> {
+    rows: &[SqlInsertRowWithId],
+) -> Vec<BuiltSqlInsertStmt> {
     let table_sql = format_sql_column_ref(table_as_written);
-    let mut stmts = Vec::new();
-    let mut i = 0usize;
-    while i < rows.len() {
-        let cols: Vec<&str> = rows[i].iter().map(|(c, _)| c.as_str()).collect();
-        let mut j = i + 1;
-        while j < rows.len()
-            && rows[j].len() == cols.len()
-            && rows[j]
-                .iter()
-                .zip(cols.iter())
-                .all(|((c, _), expected)| c == expected)
-        {
-            j += 1;
+    struct Group<'a> {
+        cols: Vec<String>,
+        col_occurrence: usize,
+        rows: Vec<&'a SqlInsertRowCells>,
+    }
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    let mut last_group_for_cols: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut col_occurrences: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut last_group_for_id: HashMap<&str, usize> = HashMap::new();
+
+    for row in rows {
+        let cols: Vec<String> = row.cells.iter().map(|(c, _)| c.clone()).collect();
+        let min_group = if row.row_id.is_empty() {
+            0
+        } else {
+            last_group_for_id
+                .get(row.row_id.as_str())
+                .copied()
+                .unwrap_or(0)
+        };
+        let target_idx = match last_group_for_cols.get(&cols).copied() {
+            Some(idx) if idx >= min_group => {
+                groups[idx].rows.push(&row.cells);
+                idx
+            }
+            _ => {
+                let occ = {
+                    let count = col_occurrences.entry(cols.clone()).or_insert(0);
+                    let cur = *count;
+                    *count += 1;
+                    cur
+                };
+                let idx = groups.len();
+                last_group_for_cols.insert(cols.clone(), idx);
+                groups.push(Group {
+                    cols,
+                    col_occurrence: occ,
+                    rows: vec![&row.cells],
+                });
+                idx
+            }
+        };
+        if !row.row_id.is_empty() {
+            last_group_for_id.insert(row.row_id.as_str(), target_idx);
         }
-        let col_list = cols
-            .iter()
-            .map(|c| format_sql_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut tuples = Vec::with_capacity(j - i);
-        for row in &rows[i..j] {
-            let vals = row
+    }
+
+    groups
+        .into_iter()
+        .map(|g| {
+            let col_suffix = sql_insert_cols_hash_suffix(&g.cols, g.col_occurrence);
+            let col_list = g
+                .cols
                 .iter()
-                .map(|(_, v)| {
-                    if v.contains("--") {
-                        format!("{v}\n")
-                    } else {
-                        v.clone()
-                    }
-                })
+                .map(|c| format_sql_ident(c))
                 .collect::<Vec<_>>()
                 .join(", ");
-            tuples.push(format!("({vals})"));
-        }
-        stmts.push(format!(
-            "INSERT INTO {table_sql} ({col_list}) VALUES {}",
-            tuples.join(", ")
-        ));
-        i = j;
-    }
-    stmts
+            let mut tuples = Vec::with_capacity(g.rows.len());
+            for row in g.rows {
+                let vals = row
+                    .iter()
+                    .map(|(_, v)| {
+                        if v.contains("--") {
+                            format!("{v}\n")
+                        } else {
+                            v.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tuples.push(format!("({vals})"));
+            }
+            BuiltSqlInsertStmt {
+                sql: format!(
+                    "INSERT INTO {table_sql} ({col_list}) VALUES {}",
+                    tuples.join(", ")
+                ),
+                col_suffix,
+            }
+        })
+        .collect()
 }
 
 fn derive_sql_query_shard_headers(
     fwd_hdrs: &[(String, String)],
     shard_id: u32,
-    part_idx: usize,
+    col_suffix: &str,
 ) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(fwd_hdrs.len() + 1);
     for (k, v) in fwd_hdrs {
@@ -7333,17 +7400,13 @@ fn derive_sql_query_shard_headers(
             continue;
         }
         if k.eq_ignore_ascii_case("idempotency-key") {
-            let candidate = if part_idx == 0 {
-                format!("{v}:shard-{shard_id}")
-            } else {
-                format!("{v}:shard-{shard_id}:p{part_idx}")
-            };
+            let candidate = format!("{v}:shard-{shard_id}:{col_suffix}");
             let bounded = if candidate.len() <= 256 {
                 candidate
             } else {
                 let h = blake3::hash(candidate.as_bytes());
                 format!(
-                    "h:{}:s{shard_id}p{part_idx}",
+                    "h:{}:s{shard_id}:{col_suffix}",
                     crate::codec::base64::hex_encode(&h)
                 )
             };
@@ -7363,24 +7426,27 @@ fn send_sql_insert_batches_to_shards(
     fwd_hdrs: &[(String, String)],
     count: usize,
 ) -> HttpResponse {
-    let jobs: Vec<(u32, Vec<String>, Vec<String>)> = by_shard
+    let jobs: Vec<(u32, Vec<String>, Vec<BuiltSqlInsertStmt>)> = by_shard
         .into_iter()
         .map(|(sid, (eps, rows))| {
             let stmts = build_sql_insert_statements(table_as_written, &rows);
             (sid, eps, stmts)
         })
         .collect();
-    let outcomes: Vec<ShardHttpOutcome> = thread::scope(|scope| {
+    type SqlShardOutcome = (u32, bool, Result<(u16, Vec<u8>)>);
+    let outcomes: Vec<SqlShardOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = jobs
             .into_iter()
             .map(|(sid, eps, stmts)| {
                 scope.spawn(move || {
                     let mut last_ok: (u16, Vec<u8>) = (200, Vec::new());
-                    for (part_idx, stmt_sql) in stmts.into_iter().enumerate() {
+                    let mut any_committed = false;
+                    for stmt in stmts {
                         let mut q_obj = BTreeMap::new();
-                        q_obj.insert("query".into(), JsonValue::String(stmt_sql));
+                        q_obj.insert("query".into(), JsonValue::String(stmt.sql));
                         let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
-                        let sh_hdrs = derive_sql_query_shard_headers(fwd_hdrs, sid, part_idx);
+                        let sh_hdrs =
+                            derive_sql_query_shard_headers(fwd_hdrs, sid, &stmt.col_suffix);
                         match send_shard_write(
                             state,
                             sid,
@@ -7391,13 +7457,14 @@ fn send_sql_insert_batches_to_shards(
                             &sh_hdrs,
                         ) {
                             Ok((200..=299, body)) => {
+                                any_committed = true;
                                 last_ok = (200, body);
                             }
-                            Ok((code, body)) => return (sid, Ok((code, body))),
-                            Err(e) => return (sid, Err(e)),
+                            Ok((code, body)) => return (sid, any_committed, Ok((code, body))),
+                            Err(e) => return (sid, any_committed, Err(e)),
                         }
                     }
-                    (sid, Ok(last_ok))
+                    (sid, any_committed, Ok(last_ok))
                 })
             })
             .collect();
@@ -7407,6 +7474,7 @@ fn send_sql_insert_batches_to_shards(
                 h.join().unwrap_or_else(|_| {
                     (
                         0,
+                        false,
                         Err(DbError::Http(
                             "SQL insert shard worker panicked".into(),
                         )),
@@ -7420,12 +7488,15 @@ fn send_sql_insert_batches_to_shards(
     let mut failed_shards = Vec::new();
     let mut first_err_code = 502u16;
     let mut hints = ShardRetryHints::default();
-    for (sid, res) in outcomes {
+    for (sid, any_committed, res) in outcomes {
         match res {
             Ok((200..=299, _)) => {
                 committed_shards.push(sid);
             }
             Ok((code, body)) => {
+                if any_committed {
+                    committed_shards.push(sid);
+                }
                 if failed_shards.is_empty() {
                     first_err_code = code;
                 }
@@ -7436,6 +7507,9 @@ fn send_sql_insert_batches_to_shards(
                 ));
             }
             Err(e) => {
+                if any_committed {
+                    committed_shards.push(sid);
+                }
                 hints.observe_error(&e);
                 failed_shards.push((sid, e.to_string()));
             }
@@ -23871,6 +23945,67 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                         ),
                     );
                 }
+                if !policy_stamped_cols[row_idx].is_empty() {
+                    if let Some(JsonValue::Object(raw_attrs)) = rows_json[row_idx].get("attributes")
+                    {
+                        let mut updated_attrs: Option<BTreeMap<String, JsonValue>> = None;
+                        for (col, val) in &policy_stamped_cols[row_idx] {
+                            if col == "user_id" || col == "session_id" {
+                                continue;
+                            }
+                            if raw_attrs.contains_key(col.as_str()) {
+                                let map = updated_attrs.get_or_insert_with(|| raw_attrs.clone());
+                                map.insert(col.clone(), JsonValue::String(val.clone()));
+                            }
+                        }
+                        if let Some(map) = updated_attrs {
+                            let Some(attrs_lit) = dict_json_val_to_sql_literal(
+                                &JsonValue::Object(map),
+                                sql_fwd.sql_dialect,
+                            ) else {
+                                return HttpResponse::bytes(
+                                    502,
+                                    "text/plain; charset=utf-8",
+                                    b"Code: 62. DB::Exception: unsupported attributes value for SQL literal\n"
+                                        .to_vec(),
+                                );
+                            };
+                            set_or_append_sql_col(&mut row_cells, "attributes", attrs_lit);
+                        }
+                    }
+                    if let Some(JsonValue::Object(raw_attrs_str)) =
+                        rows_json[row_idx].get("attrs_string")
+                    {
+                        let mut updated_attrs_str: Option<BTreeMap<String, JsonValue>> = None;
+                        for (col, val) in &policy_stamped_cols[row_idx] {
+                            if col == "user_id" || col == "session_id" {
+                                continue;
+                            }
+                            if raw_attrs_str
+                                .get(col.as_str())
+                                .is_some_and(|v| !matches!(v, JsonValue::Null))
+                            {
+                                let map =
+                                    updated_attrs_str.get_or_insert_with(|| raw_attrs_str.clone());
+                                map.insert(col.clone(), JsonValue::String(val.clone()));
+                            }
+                        }
+                        if let Some(map) = updated_attrs_str {
+                            let Some(attrs_lit) = dict_json_val_to_sql_literal(
+                                &JsonValue::Object(map),
+                                sql_fwd.sql_dialect,
+                            ) else {
+                                return HttpResponse::bytes(
+                                    502,
+                                    "text/plain; charset=utf-8",
+                                    b"Code: 62. DB::Exception: unsupported attrs_string value for SQL literal\n"
+                                        .to_vec(),
+                                );
+                            };
+                            set_or_append_sql_col(&mut row_cells, "attrs_string", attrs_lit);
+                        }
+                    }
+                }
                 for (col, val) in &policy_stamped_cols[row_idx] {
                     set_or_append_sql_col(
                         &mut row_cells,
@@ -23881,18 +24016,22 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                 if goes_to_two_shards && omitted.is_some() {
                     set_or_append_sql_col(&mut row_cells, "start_ns", sp.start_ns.to_string());
                 }
+                let row_with_id = SqlInsertRowWithId {
+                    row_id: format!("{}:{}", sp.trace_id.to_hex(), sp.span_id.to_hex()),
+                    cells: row_cells,
+                };
                 if let Some((new_sid, new_eps)) = dual_dest {
                     by_shard_sql
                         .entry(new_sid)
                         .or_insert_with(|| (new_eps.clone(), Vec::new()))
                         .1
-                        .push(row_cells.clone());
+                        .push(row_with_id.clone());
                 }
                 by_shard_sql
                     .entry(primary_sg.shard_id)
                     .or_insert_with(|| (primary_sg.endpoints.clone(), Vec::new()))
                     .1
-                    .push(row_cells);
+                    .push(row_with_id);
             }
             return send_sql_insert_batches_to_shards(
                 state,
@@ -24149,6 +24288,9 @@ fn route_clickhouse_jsoneachrow_insert_inner(
         };
     let req_idem_key = extract_idempotency_key_header(req, fwd_hdrs);
     if let Some(sql_fwd) = sql_insert {
+        let any_needs_score_id = rows_json
+            .iter()
+            .any(|v| !crate::model::eval::score_json_has_fixed_id(v));
         let mut by_shard_sql: SqlInsertShardBatches =
             BTreeMap::new();
         for (row_idx, v) in rows_json.iter().enumerate() {
@@ -24215,13 +24357,17 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                     }
                 }
             }
-            if !has_fixed_id {
+            if any_needs_score_id {
                 set_or_append_sql_col(
                     &mut row_cells,
                     "score_id",
                     sql_quote_string_literal_for_dialect(&sc.score_id, sql_fwd.sql_dialect),
                 );
             }
+            let row_with_id = SqlInsertRowWithId {
+                row_id: sc.score_id.clone(),
+                cells: row_cells,
+            };
             if let Some((new_sid, ref new_eps, ref t_ring)) = dual_write_target
                 && t_ring.route(&key).map(|s| s.shard_id) == Some(new_sid)
                 && primary_sg.shard_id != new_sid
@@ -24230,13 +24376,13 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                     .entry(new_sid)
                     .or_insert_with(|| (new_eps.clone(), Vec::new()))
                     .1
-                    .push(row_cells.clone());
+                    .push(row_with_id.clone());
             }
             by_shard_sql
                 .entry(primary_sg.shard_id)
                 .or_insert_with(|| (primary_sg.endpoints.clone(), Vec::new()))
                 .1
-                .push(row_cells);
+                .push(row_with_id);
         }
         return send_sql_insert_batches_to_shards(
             state,
@@ -58729,6 +58875,281 @@ mod tests {
         assert!(
             !s1_reqs.iter().any(|r| !r.starts_with("GET /readyz ")),
             "shard 1 must receive no writes after statement timeout: {s1_reqs:?}"
+        );
+    }
+
+    #[test]
+    fn build_sql_insert_statements_groups_1000_alternating_rows_into_two_statements() {
+        let mut rows = Vec::with_capacity(1000);
+        for i in 0..1000usize {
+            let mut cells = vec![
+                ("trace_id".to_string(), "'00000000000000000000000000000001'".to_string()),
+                ("span_id".to_string(), format!("'{i:016x}'")),
+                ("name".to_string(), format!("'n_{i}'")),
+            ];
+            if i % 2 == 0 {
+                cells.push(("model".to_string(), "'gpt-4o'".to_string()));
+            }
+            rows.push(SqlInsertRowWithId {
+                row_id: format!("00000000000000000000000000000001:{i:016x}"),
+                cells,
+            });
+        }
+        let stmts = build_sql_insert_statements("spans", &rows);
+        assert_eq!(
+            stmts.len(),
+            2,
+            "1000 alternating rows must collapse into 2 statements, got {}",
+            stmts.len()
+        );
+        assert!(stmts[0].sql.starts_with("INSERT INTO spans (trace_id, span_id, name, model) VALUES "));
+        assert!(stmts[1].sql.starts_with("INSERT INTO spans (trace_id, span_id, name) VALUES "));
+        assert_eq!(stmts[0].sql.matches("'gpt-4o'").count(), 500);
+        assert_eq!(stmts[1].sql.matches("'n_").count(), 500);
+        assert_ne!(stmts[0].col_suffix, stmts[1].col_suffix);
+
+        // Reversing which column shape appears first swaps statement order but keeps the
+        // exact same column-list hash suffixes.
+        let mut swapped = rows[1..].to_vec();
+        swapped.push(rows[0].clone());
+        let swapped_stmts = build_sql_insert_statements("spans", &swapped);
+        assert_eq!(swapped_stmts.len(), 2);
+        assert_eq!(swapped_stmts[0].col_suffix, stmts[1].col_suffix);
+        assert_eq!(swapped_stmts[1].col_suffix, stmts[0].col_suffix);
+    }
+
+    #[test]
+    fn build_sql_insert_statements_preserves_order_when_same_id_crosses_groups() {
+        let shape_a = |sid: &str, name: &str| SqlInsertRowWithId {
+            row_id: format!("t1:{sid}"),
+            cells: vec![
+                ("trace_id".to_string(), "'t1'".to_string()),
+                ("span_id".to_string(), format!("'{sid}'")),
+                ("name".to_string(), format!("'{name}'")),
+                ("model".to_string(), "'m1'".to_string()),
+            ],
+        };
+        let shape_b = |sid: &str, name: &str| SqlInsertRowWithId {
+            row_id: format!("t1:{sid}"),
+            cells: vec![
+                ("trace_id".to_string(), "'t1'".to_string()),
+                ("span_id".to_string(), format!("'{sid}'")),
+                ("name".to_string(), format!("'{name}'")),
+            ],
+        };
+        // Row 0: A(s0), Row 1: B(s1, v1), Row 2: A(s1, v2), Row 3: B(s1, v3).
+        // s1 appears in B -> A -> B, so s1's v2 MUST stay after v1, and v3 MUST stay after v2.
+        let rows = vec![
+            shape_a("s0", "v0"),
+            shape_b("s1", "v1"),
+            shape_a("s1", "v2"),
+            shape_b("s1", "v3"),
+        ];
+        let stmts = build_sql_insert_statements("spans", &rows);
+        assert_eq!(stmts.len(), 4);
+        assert!(stmts[0].sql.contains("'v0'"));
+        assert!(stmts[1].sql.contains("'v1'"));
+        assert!(stmts[2].sql.contains("'v2'"));
+        assert!(stmts[3].sql.contains("'v3'"));
+        // Duplicate column-list groups must receive distinct suffixes so Idempotency-Key
+        // headers for the second group never collide with the first group's receipt.
+        assert_ne!(stmts[0].col_suffix, stmts[2].col_suffix);
+        assert_ne!(stmts[1].col_suffix, stmts[3].col_suffix);
+
+        let hdrs = vec![("Idempotency-Key".to_string(), "req-same-id".to_string())];
+        let keys: Vec<String> = stmts
+            .iter()
+            .map(|s| {
+                derive_sql_query_shard_headers(&hdrs, 1, &s.col_suffix)
+                    .into_iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        let unique: std::collections::HashSet<&String> = keys.iter().collect();
+        assert_eq!(unique.len(), 4, "all 4 statements must have distinct Idempotency-Keys: {keys:?}");
+
+        // Long Idempotency-Key stays bounded <= 256 bytes and preserves distinct column suffixes.
+        let long_hdrs = vec![("Idempotency-Key".to_string(), "k".repeat(300))];
+        let k0 = derive_sql_query_shard_headers(&long_hdrs, 1, &stmts[0].col_suffix)
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+            .unwrap()
+            .1;
+        let k1 = derive_sql_query_shard_headers(&long_hdrs, 1, &stmts[1].col_suffix)
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+            .unwrap()
+            .1;
+        assert!(k0.len() <= 256 && k1.len() <= 256);
+        assert_ne!(k0, k1);
+    }
+
+    #[test]
+    fn dict_insert_1000_alternating_rows_sends_two_statements_with_col_hash_idempotency() {
+        let s0_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s0_addr = s0_listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            for stream in s0_listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 65536];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first_line = head.lines().next().unwrap_or("");
+                let resp_body = if first_line.starts_with("POST /api/v1/query ") {
+                    let mut cols = Vec::with_capacity(DICT_EVAL_BATCH_SIZE + 1);
+                    let mut row = BTreeMap::new();
+                    for i in 0..DICT_EVAL_BATCH_SIZE {
+                        let k = format!("v{i}");
+                        cols.push(JsonValue::String(k.clone()));
+                        row.insert(k, JsonValue::String("good".into()));
+                    }
+                    cols.push(JsonValue::String("t".into()));
+                    row.insert("t".into(), JsonValue::Int(1));
+                    let mut out = BTreeMap::new();
+                    out.insert("columns".into(), JsonValue::Array(cols));
+                    out.insert("row_count".into(), JsonValue::Int(1));
+                    out.insert("rows".into(), JsonValue::Array(vec![JsonValue::Object(row)]));
+                    JsonValue::Object(out).to_canonical_string()
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let s1_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s1_addr = s1_listener.local_addr().unwrap().to_string();
+        let s1_writes = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let s1_writes_t = s1_writes.clone();
+        thread::spawn(move || {
+            for stream in s1_listener.incoming().flatten() {
+                let mut s = stream;
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end
+                        && raw.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let hend = header_end.unwrap_or(raw.len());
+                let hdr_str = String::from_utf8_lossy(&raw[..hend]);
+                let first_line = hdr_str.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /api/v1/query ") {
+                    let idem = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("idempotency-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let body = String::from_utf8_lossy(&raw[hend..]).to_string();
+                    s1_writes_t.lock().unwrap().push((idem, body));
+                }
+                let resp_body = r#"{"columns":["status","affected_rows"],"row_count":1,"rows":[{"status":"INSERT","affected_rows":500}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let t_s1 = (1u128..5000)
+            .map(|i| format!("{:032x}", 0x7900_0000_0000_0000u128 + i))
+            .find(|tid| {
+                ring.route(&canonical_shard_key(tid)).map(|sg| sg.shard_id) == Some(1)
+            })
+            .expect("find shard 1 trace");
+
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        let tuples: Vec<String> = (0..1000usize)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!("('{t_s1}', '{i:016x}', dictGet('labels', 'value', 'a'), 'gpt-4o')")
+                } else {
+                    format!("('{t_s1}', '{i:016x}', dictGet('labels', 'value', 'a'))")
+                }
+            })
+            .collect();
+        let sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name, model) VALUES {}",
+            tuples.join(", ")
+        );
+        let req = credentialed_write("/api/v1/query", b"");
+        let fwd_hdrs = vec![("Idempotency-Key".to_string(), "k-alt-1000".to_string())];
+        let resp = try_route_sql_insert(coord.state(), &req, &sql, &fwd_hdrs)
+            .expect("dict insert must be handled");
+        assert_eq!(
+            resp.status,
+            200,
+            "1000 alternating rows must succeed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+
+        let writes = s1_writes.lock().unwrap().clone();
+        assert_eq!(
+            writes.len(),
+            2,
+            "1000 alternating rows must send exactly 2 SQL statements to shard 1, got {}",
+            writes.len()
+        );
+        assert_ne!(
+            writes[0].0, writes[1].0,
+            "distinct column lists must produce distinct Idempotency-Keys"
+        );
+        assert!(
+            writes[0].0.starts_with("k-alt-1000:shard-1:c")
+                && writes[1].0.starts_with("k-alt-1000:shard-1:c"),
+            "Idempotency-Keys must carry column-list hash suffixes: {:?}",
+            writes.iter().map(|(k, _)| k).collect::<Vec<_>>()
+        );
+
+        // Sending only the shorter column shape produces the exact same Idempotency-Key as
+        // the second statement above (derived from column list, not statement position).
+        let short_sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name, model) VALUES ('{t_s1}', '0000000000009999', dictGet('labels', 'value', 'a'))"
+        );
+        let resp2 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs)
+            .expect("short dict insert must be handled");
+        assert_eq!(resp2.status, 200);
+        let writes_after = s1_writes.lock().unwrap().clone();
+        assert_eq!(writes_after.len(), 3);
+        assert_eq!(
+            writes_after[2].0, writes_after[1].0,
+            "same column list at position 0 must produce the same Idempotency-Key as at position 1"
         );
     }
 
