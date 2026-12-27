@@ -23723,6 +23723,11 @@ pub(crate) struct EvalContext {
     /// `attr_key` during span `DELETE` at apply level 3+ (`LEVEL_DOTTED_ATTR_ROW_PATH`). `None`
     /// by default.
     span_delete_attrs_string_fallback: Option<Arc<SpanDeleteAttrsStringFallback>>,
+    /// At apply level 3+ (`LEVEL_DOTTED_ATTR_ROW_PATH`), allow span `DELETE` whole-row lookups
+    /// of `attributes.<key>` (with or without `spans.` qualifier) to fall back to
+    /// `span_attr_value(&sp.attributes, key)` when `resolve_dot_path_in_row` finds nothing
+    /// (for dotted attribute keys holding nested objects such as `{"llm.usage":{"total":5}}`).
+    span_delete_dotted_attrs_fallback: bool,
     /// Eligible `spans` added-column `DEFAULT` values used for `SELECT` filter rewrites
     /// at apply level 3+ (`LEVEL_SPAN_SELECT_ADDED_COLUMNS`).
     added_defaults: Option<Arc<AddedDefaults>>,
@@ -23763,6 +23768,7 @@ impl Default for EvalContext {
             span_delete_extensions: None,
             span_delete_meta_maps: None,
             span_delete_attrs_string_fallback: None,
+            span_delete_dotted_attrs_fallback: false,
             added_defaults: None,
             span_alter_step_covered: false,
         }
@@ -24025,6 +24031,7 @@ impl EvalContext {
             span_delete_extensions: self.span_delete_extensions.clone(),
             span_delete_meta_maps: None,
             span_delete_attrs_string_fallback: None,
+            span_delete_dotted_attrs_fallback: false,
             added_defaults: self.added_defaults.clone(),
             span_alter_step_covered: self.span_alter_step_covered,
         };
@@ -41255,6 +41262,96 @@ fn is_spans_attributes_col(col: &str) -> bool {
     col.rsplit_once('.').is_some_and(|(prefix, last)| {
         last.eq_ignore_ascii_case("attributes") && is_spans_table_qualifier_prefix(prefix)
     })
+}
+
+fn extract_span_attributes_dotted_key(col: &str) -> Option<&str> {
+    let (first, rest) = col.split_once('.')?;
+    if first.eq_ignore_ascii_case("attributes") {
+        return (!rest.is_empty() && rest != "*").then_some(rest);
+    }
+    if is_spans_table_alias(first) {
+        let (second, rest2) = rest.split_once('.')?;
+        if second.eq_ignore_ascii_case("attributes") {
+            return (!rest2.is_empty() && rest2 != "*").then_some(rest2);
+        }
+        return None;
+    }
+    if !first.is_empty() && !spans_known_columns_from_row().contains(&first.to_ascii_lowercase()) {
+        let (second, rest2) = rest.split_once('.')?;
+        if is_spans_table_alias(second) {
+            let (third, rest3) = rest2.split_once('.')?;
+            if third.eq_ignore_ascii_case("attributes") {
+                return (!rest3.is_empty() && rest3 != "*").then_some(rest3);
+            }
+        }
+    }
+    None
+}
+
+fn expr_names_array_indexed_attr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+        Expr::Column(c) => extract_span_attributes_dotted_key(c)
+            .is_some_and(crate::codec::json::path_may_index_array),
+        Expr::JsonExtract { column, path, .. } => {
+            is_spans_attributes_col(column) && crate::codec::json::path_may_index_array(path)
+        }
+        Expr::Function { args, .. } => args.iter().any(expr_names_array_indexed_attr),
+        Expr::Lambda { body, .. }
+        | Expr::CountDistinct(body)
+        | Expr::Unary { expr: body, .. }
+        | Expr::IsNull { expr: body, .. }
+        | Expr::Cast { expr: body, .. } => expr_names_array_indexed_attr(body),
+        Expr::Aggregate { arg, .. } => arg.as_deref().is_some_and(expr_names_array_indexed_attr),
+        Expr::Binary { left, right, .. } => {
+            expr_names_array_indexed_attr(left) || expr_names_array_indexed_attr(right)
+        }
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            expr_names_array_indexed_attr(e)
+                || expr_names_array_indexed_attr(low)
+                || expr_names_array_indexed_attr(high)
+        }
+        Expr::InList { expr: e, list, .. } => {
+            expr_names_array_indexed_attr(e) || list.iter().any(expr_names_array_indexed_attr)
+        }
+        Expr::InSubquery { expr: e, .. } | Expr::NotInSubquery { expr: e, .. } => {
+            expr_names_array_indexed_attr(e)
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_result,
+        } => {
+            operand.as_deref().is_some_and(expr_names_array_indexed_attr)
+                || when_clauses
+                    .iter()
+                    .any(|(w, t)| expr_names_array_indexed_attr(w) || expr_names_array_indexed_attr(t))
+                || else_result
+                    .as_deref()
+                    .is_some_and(expr_names_array_indexed_attr)
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_names_array_indexed_attr)
+                || partition_by_exprs.iter().any(expr_names_array_indexed_attr)
+                || order_by
+                    .iter()
+                    .any(|ob| ob.expr.as_ref().is_some_and(expr_names_array_indexed_attr))
+        }
+    }
 }
 
 #[inline]
@@ -66140,6 +66237,13 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
             if let Some(v) = resolve_dot_path_in_row(row, c) {
                 return v;
+            }
+            if ctx.span_delete_dotted_attrs_fallback
+                && let Some(akey) = extract_span_attributes_dotted_key(c)
+                && let Some(JsonValue::Object(attrs)) = row.get("attributes")
+                && let Some(v) = span_attr_value(attrs, akey)
+            {
+                return clone_row_value_checked(v, ctx);
             }
             if let Some((_, v)) = row.iter().find(|(k, _)| k.eq_ignore_ascii_case(c)) {
                 return clone_row_value_checked(v, ctx);
@@ -92545,6 +92649,7 @@ fn try_custom_table_bm25_topk(
         span_delete_extensions: ctx.span_delete_extensions.clone(),
         span_delete_meta_maps: ctx.span_delete_meta_maps.clone(),
         span_delete_attrs_string_fallback: ctx.span_delete_attrs_string_fallback.clone(),
+        span_delete_dotted_attrs_fallback: ctx.span_delete_dotted_attrs_fallback,
         added_defaults: ctx.added_defaults.clone(),
         span_alter_step_covered: ctx.span_alter_step_covered,
     };
@@ -113175,12 +113280,14 @@ pub(crate) fn prepare_span_delete<'a>(
             || ctx.attr_maps.is_some()
             || ctx.span_delete_meta_maps.is_some()
             || ctx.span_delete_attrs_string_fallback.is_some()
+            || ctx.span_delete_dotted_attrs_fallback
         {
             let mut cleared = ctx.clone();
             cleared.span_delete_extensions = None;
             cleared.attr_maps = None;
             cleared.span_delete_meta_maps = None;
             cleared.span_delete_attrs_string_fallback = None;
+            cleared.span_delete_dotted_attrs_fallback = false;
             return Ok(std::borrow::Cow::Owned(cleared));
         }
         return Ok(std::borrow::Cow::Borrowed(ctx));
@@ -113277,7 +113384,8 @@ pub(crate) fn prepare_span_delete<'a>(
             } else if !conjunct_uses_added_attr_map
                 && !conjunct_reads_prefilter_unsafe_ext(&folded, &unsafe_cols)
                 && (conjunct_has_attr_map
-                    || !conjunct_names_defaulted_builtin_ext(&folded, &span_exts))
+                    || (!conjunct_names_defaulted_builtin_ext(&folded, &span_exts)
+                        && !expr_names_array_indexed_attr(&folded)))
                 && !expr_any_col(
                     &folded,
                     &mut |c| {
@@ -113463,6 +113571,17 @@ pub(crate) fn prepare_span_delete<'a>(
     {
         let p = prepared.get_or_insert_with(|| ctx.clone());
         p.span_delete_attrs_string_fallback = None;
+    }
+
+    let want_dotted_attr_fallback = !crate::cluster::apply_level::legacy_dotted_attr_row_path_active();
+    let cur_dotted_attr_fallback = prepared
+        .as_ref()
+        .map_or(ctx.span_delete_dotted_attrs_fallback, |p| {
+            p.span_delete_dotted_attrs_fallback
+        });
+    if cur_dotted_attr_fallback != want_dotted_attr_fallback {
+        let p = prepared.get_or_insert_with(|| ctx.clone());
+        p.span_delete_dotted_attrs_fallback = want_dotted_attr_fallback;
     }
 
     Ok(match prepared {
@@ -158151,6 +158270,17 @@ mod tests {
                 ),
                 1
             );
+            // Qualified `spans.attrs_string['note'] IS NULL` (#476 with #419) must also keep s1.
+            assert_eq!(
+                run_del(&db, false, "spans.attrs_string['note'] IS NULL"),
+                0,
+                "qualified spans.attrs_string['note'] IS NULL must keep s1"
+            );
+            assert_eq!(
+                run_del(&db, true, "spans.attrs_string['note'] IS NULL"),
+                0,
+                "qualified ALTER spans.attrs_string['note'] IS NULL must keep s1"
+            );
             let rem: Vec<String> = db
                 .query("SELECT name FROM spans")
                 .unwrap()
@@ -181801,6 +181931,146 @@ mod tests {
             build_decorr_probe_qctx(&no_spill_override).expect("probe context");
         assert_eq!(probe_none.spill_memory_limit_bytes, None);
     }
+    #[test]
+    fn span_delete_array_conjunct_dotted_object_and_or_meta_matrix() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        let run_del = |db: &TrajectDb, is_alter: bool, pred: &str| -> i64 {
+            let sql = if is_alter {
+                format!("ALTER TABLE spans DELETE WHERE {pred}")
+            } else {
+                format!("DELETE FROM spans WHERE {pred}")
+            };
+            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+        };
+
+        // 1. Conjunct without attrs_* naming an array-indexed attribute path (`path_may_index_array`)
+        //    beside an `attrs_string.*` conjunct: row evaluates the array path and removes the span.
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                let dir = test_temp_dir("del_array_conjunct");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                let mut sp = Span::default();
+                sp.trace_id = TraceId::new_random();
+                sp.span_id = SpanId::new_random();
+                sp.name = "s_arr".into();
+                sp.start_ns = 1_700_000_001_000_000_000;
+                sp.end_ns = 1_700_000_002_000_000_000;
+                sp.attributes.insert(
+                    "messages".into(),
+                    crate::codec::json::parse(r#"[{"tool":{"name":"search"}}]"#).unwrap(),
+                );
+                db.ingest_span(sp).unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+                let removed = run_del(
+                    &db,
+                    is_alter,
+                    "attrs_string.region IS NULL AND attributes.messages.0.tool.name = 'search'",
+                );
+                assert_eq!(
+                    removed, 1,
+                    "flushed={flushed}, alter={is_alter}: array conjunct with attrs_string must delete matching span"
+                );
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        // 2. Dotted attribute key holding a nested object (`{"llm.usage":{"total":5}}`):
+        //    at level 3, `attributes.llm.usage.total IS NULL` and `spans.attributes.llm.usage.total IS NULL`
+        //    remove 0 spans for both DELETE and ALTER TABLE ... DELETE WHERE.
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                for pred in [
+                    "attributes.llm.usage.total IS NULL",
+                    "spans.attributes.llm.usage.total IS NULL",
+                ] {
+                    let dir = test_temp_dir("del_dotted_obj_l3");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    let mut sp = Span::default();
+                    sp.trace_id = TraceId::new_random();
+                    sp.span_id = SpanId::new_random();
+                    sp.name = "s_llm_usage".into();
+                    sp.start_ns = 1_700_000_001_000_000_000;
+                    sp.end_ns = 1_700_000_002_000_000_000;
+                    let mut inner = BTreeMap::new();
+                    inner.insert("total".into(), JsonValue::Int(5));
+                    sp.attributes
+                        .insert("llm.usage".into(), JsonValue::Object(inner));
+                    db.ingest_span(sp).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let removed = {
+                        let _lvl = ApplyLevelScope::enter(3);
+                        run_del(&db, is_alter, pred)
+                    };
+                    assert_eq!(
+                        removed, 0,
+                        "flushed={flushed}, alter={is_alter}, pred={pred}: dotted key holding object must not be treated as NULL at level 3"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        // 3. Matrix case for #476: `attrs_string.region IS NULL OR metadata.tier IS NULL`
+        //    with spans {region, tier} and {} removes 1.
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                let dir = test_temp_dir("del_attrs_or_meta");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                let mut s1 = Span::default();
+                s1.trace_id = TraceId::new_random();
+                s1.span_id = SpanId::new_random();
+                s1.name = "has_both".into();
+                s1.start_ns = 1_700_000_001_000_000_000;
+                s1.end_ns = 1_700_000_002_000_000_000;
+                s1.attributes
+                    .insert("region".into(), JsonValue::String("eu".into()));
+                s1.attributes
+                    .insert("tier".into(), JsonValue::String("gold".into()));
+                let mut s2 = Span::default();
+                s2.trace_id = TraceId::new_random();
+                s2.span_id = SpanId::new_random();
+                s2.name = "empty".into();
+                s2.start_ns = 1_700_000_003_000_000_000;
+                s2.end_ns = 1_700_000_004_000_000_000;
+                db.ingest_spans(vec![s1, s2]).unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+                let removed = run_del(
+                    &db,
+                    is_alter,
+                    "attrs_string.region IS NULL OR metadata.tier IS NULL",
+                );
+                assert_eq!(
+                    removed, 1,
+                    "flushed={flushed}, alter={is_alter}: OR matrix must remove only empty span"
+                );
+                let rem: Vec<String> = db
+                    .query("SELECT name FROM spans")
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(rem, vec!["has_both"]);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
 }
 #[cfg(test)]
 mod policy_comparisons;
