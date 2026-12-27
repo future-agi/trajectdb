@@ -1122,7 +1122,13 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 /// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`) during span
 /// `DELETE` and `ALTER TABLE ... DELETE WHERE` (only spans refused by the scan predicate are kept,
 /// so `DELETE ... WHERE attrs_string.region = 'eu'` still removes nothing until whole-row
-/// evaluation is added). Below this level (levels 1 and 2, plus unstamped Multi-Raft entries),
+/// evaluation is added), and also evaluates rewritten `WHERE` copies for `metadata`,
+/// `resource_attrs`, and `attributes_extra` (dotted, arrow, subscript, `mapContains`/`mapKeys`/
+/// `mapValues`, `JSONHas`, and `JSONExtract*` forms, targeting a stored added column of the same
+/// name when present on the span and `attributes` otherwise) during span `DELETE` and
+/// `ALTER TABLE ... DELETE WHERE` so missing-key predicates keep spans that hold the value
+/// (`metadata.region = 'eu'` still removes nothing; `attributes.region` works). Below this level
+/// (levels 1 and 2, plus unstamped Multi-Raft entries),
 /// replicated apply keeps the v1.13.2 planner hint, materialized view rewrite, prefix-priority
 /// dotted attribute extraction, and row-only span `DELETE` behaviour so entries committed under
 /// earlier builds produce identical results across mixed-version replicas. Standalone single-node

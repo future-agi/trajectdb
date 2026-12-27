@@ -250,6 +250,36 @@ fn span_named_map_subscripts_stay_span_lookups_for_builtin_sources() {
         Expr::JsonExtract { source_column, .. } => assert_eq!(source_column.0, None),
         other => panic!("expected a span attribute lookup, got {other:?}"),
     }
+    // `attributes_extra->'k'` records its written name as `SubscriptForm::Arrow` for span
+    // DELETE rewrites only: `written_column` stays `None` and custom-table binding ignores it.
+    let mut ae_arrow = parsed("SELECT b.ATTRIBUTES_EXTRA->'note' FROM t AS b");
+    match &ae_arrow {
+        Expr::JsonExtract {
+            column,
+            path,
+            source_column,
+        } => {
+            assert_eq!(column, "b.attributes");
+            assert_eq!(path, "note");
+            assert_eq!(source_column.0.as_deref(), Some("ATTRIBUTES_EXTRA"));
+            assert_eq!(source_column.1, SubscriptForm::Arrow);
+            assert_eq!(source_column.written_column(column), None);
+        }
+        other => panic!("expected a span attribute lookup, got {other:?}"),
+    }
+    assert!(!expr_has_written_map_subscript(&ae_arrow));
+    let mut custom_ae: HashMap<String, CustomColType> = HashMap::new();
+    custom_ae.insert(
+        "attributes_extra".into(),
+        CustomColType::Map(Box::new(CustomColType::String), Box::new(CustomColType::String)),
+    );
+    let custom_ae_sources: [MapSubscriptSource; 1] = [(vec!["b".into()], Some(custom_ae))];
+    assert!(!bind_map_subscripts_in_expr(&mut ae_arrow, &custom_ae_sources));
+    assert_eq!(
+        parsed("SELECT attributes_extra->'note' FROM spans"),
+        parsed("SELECT attributes->'note' FROM spans")
+    );
+
     // The written name is a hint only: both spellings remain the same expression.
     assert_eq!(
         parsed("SELECT attrs_string['k'] FROM spans"),

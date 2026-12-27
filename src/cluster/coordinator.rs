@@ -32864,7 +32864,8 @@ fn canonical_expr_key(e: &crate::query::ast::Expr) -> Option<String> {
                 .unwrap_or_else(|| column.clone());
             // The `mapContains` form keys apart from the subscript `IS NOT NULL` it is read as.
             let form = match source_column.1 {
-                crate::query::ast::SubscriptForm::Subscript => "",
+                crate::query::ast::SubscriptForm::Subscript
+                | crate::query::ast::SubscriptForm::Arrow => "",
                 crate::query::ast::SubscriptForm::MapContains => "mapcontains:",
             };
             Some(format!(
@@ -54864,6 +54865,8 @@ mod tests {
             ),
             ("SELECT attributes['k'] FROM t", "attributes['k']", Some("attributes")),
             ("SELECT attributes->'k' FROM t", "attributes->'k'", None),
+            ("SELECT attributes_extra->'k' FROM t", "attributes->'k'", None),
+            ("SELECT b.attributes_extra->'k' FROM t AS b", "b.attributes->'k'", None),
         ] {
             let out = format_expr_sql(&first_expr(sql)).expect("the subscript renders");
             assert_eq!(out, rendered, "{sql}");
@@ -54874,6 +54877,11 @@ mod tests {
             };
             assert_eq!(source_column.0.as_deref(), written, "{sql}");
         }
+        assert_eq!(
+            canonical_expr_key(&first_expr("SELECT attributes_extra->'k' FROM t")),
+            canonical_expr_key(&first_expr("SELECT attributes->'k' FROM t")),
+            "arrow form keeps the same canonical key as attributes->'k'"
+        );
         assert_ne!(
             canonical_expr_key(&first_expr("SELECT attrs_string['k'] FROM t")),
             canonical_expr_key(&first_expr("SELECT attributes['k'] FROM t")),

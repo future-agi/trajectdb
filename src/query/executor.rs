@@ -22854,6 +22854,45 @@ struct AttrMapEvalState {
     delete_preds: Vec<VecPred>,
 }
 
+struct SpanDeleteMetaProbeState {
+    probe_ctx: EvalContext,
+    local_block_state: crate::engine::SpanDeleteLocalBlockState,
+}
+
+struct SpanDeleteMetaMaps {
+    /// Added `spans` columns matching referenced metadata maps (at most 3).
+    /// Bit `i` of the copy index is 1 when the span has a stored attribute value for
+    /// `dynamic_exts[i]` (before DEFAULT and CLEAR COLUMN), targeting `dynamic_exts[i].name`;
+    /// bit `i` is 0 otherwise, targeting `"attributes"`.
+    dynamic_exts: Vec<BuiltinColumnExtension>,
+    /// Pre-built rewritten `WHERE` copies indexed by `0..(1 << dynamic_exts.len())` (1..=8).
+    copies: Vec<Expr>,
+    /// Dedicated probe context keeping prepared subqueries with fresh error slots, alongside
+    /// the local read-only/keyring block state refreshed from the write lock already held.
+    probe_state: std::sync::Mutex<SpanDeleteMetaProbeState>,
+}
+
+impl SpanDeleteMetaMaps {
+    #[inline]
+    fn copy_for_span(&self, sp: &Span) -> &Expr {
+        let mut mask = 0usize;
+        for (bit, ext) in self.dynamic_exts.iter().enumerate() {
+            if span_has_stored_ext_value(sp, ext) {
+                mask |= 1 << bit;
+            }
+        }
+        &self.copies[mask]
+    }
+}
+
+#[inline]
+fn span_has_stored_ext_value(sp: &Span, ext: &BuiltinColumnExtension) -> bool {
+    sp.attributes
+        .get(&ext.attr_key)
+        .or_else(|| sp.attributes.get(&ext.name))
+        .is_some_and(|v| !matches!(v, JsonValue::Null))
+}
+
 #[derive(Clone)]
 pub(crate) struct EvalContext {
     fulltext_hits: Arc<HashMap<String, HashSet<(TraceId, SpanId)>>>,
@@ -22891,6 +22930,10 @@ pub(crate) struct EvalContext {
     /// Selected `spans` built-in extension columns applied during span `DELETE` evaluation
     /// at apply level 3+ (`LEVEL_SPAN_DELETE_ADDED_COLUMNS`). Empty by default.
     span_delete_extensions: Option<Arc<[BuiltinColumnExtension]>>,
+    /// Pre-built rewritten `WHERE` copies and isolated probe context for `metadata`,
+    /// `resource_attrs`, and `attributes_extra` during span `DELETE` at apply level 3+
+    /// (`LEVEL_DOTTED_ATTR_ROW_PATH`). `None` by default.
+    span_delete_meta_maps: Option<Arc<SpanDeleteMetaMaps>>,
 }
 
 impl Default for EvalContext {
@@ -22922,6 +22965,7 @@ impl Default for EvalContext {
             join_exact_int_agg_legacy: None,
             attr_maps: None,
             span_delete_extensions: None,
+            span_delete_meta_maps: None,
         }
     }
 }
@@ -23077,6 +23121,38 @@ impl EvalContext {
             .is_some_and(|exts| !exts.is_empty())
     }
 
+    #[inline]
+    pub(crate) fn has_span_delete_meta_maps(&self) -> bool {
+        self.span_delete_meta_maps.is_some()
+    }
+
+    pub(crate) fn refresh_span_delete_local_block_state(
+        &self,
+        state: crate::engine::SpanDeleteLocalBlockState,
+    ) {
+        if let Some(meta) = self.span_delete_meta_maps.as_deref()
+            && let Ok(mut guard) = meta.probe_state.lock()
+        {
+            guard.local_block_state = state;
+        }
+    }
+
+    /// Build an isolated probe context for span `DELETE` metadata-map copies: keeps prepared
+    /// subqueries and `span_delete_extensions` while allocating fresh error slots so per-span
+    /// copy errors never leak to subsequent spans.
+    fn for_span_delete_meta_probe(&self) -> Self {
+        let mut probe = self.clone();
+        probe.permission_error = Arc::new(std::sync::OnceLock::new());
+        probe.eval_error = Arc::new(std::sync::Mutex::new(None));
+        probe.eval_failed = Arc::new(AtomicBool::new(false));
+        if let Some(ref mut extras) = probe.extras {
+            extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
+        }
+        probe.attr_maps = None;
+        probe.span_delete_meta_maps = None;
+        probe
+    }
+
     /// Build a lightweight isolated probe context for span pre-filtering with fresh error slots,
     /// empty subquery maps, and O(1) shared search-hit maps so `MATCHES`, `SIMILAR TO`, and
     /// `TRAJECTORY` conjuncts keep exact match visibility while probe errors stay isolated.
@@ -23108,6 +23184,7 @@ impl EvalContext {
             join_exact_int_agg_legacy: self.join_exact_int_agg_legacy,
             attr_maps: self.attr_maps.clone(),
             span_delete_extensions: self.span_delete_extensions.clone(),
+            span_delete_meta_maps: None,
         };
         if let Some(ref mut extras) = probe.extras {
             extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
@@ -28637,7 +28714,7 @@ fn expr_contains_json_extract(expr: &Expr) -> bool {
 
 /// Returns `true` when `Expr::JsonExtract` is a single-level bracket subscript (`col['key']`)
 /// that `split_mv_bracket_subscript` and `eval_mv_expr_outcome_depth` compute accurately per row.
-/// Rejects arrow JSON paths (`source_column.0.is_none()`), `mapContains(...)`, non-ASCII
+/// Rejects arrow JSON paths (`source_column.0.is_none()` or `SubscriptForm::Arrow`), `mapContains(...)`, non-ASCII
 /// identifiers, and keys containing single quotes that cannot round-trip cleanly through
 /// `expr_to_sql`.
 fn mv_json_extract_supported(
@@ -31031,7 +31108,9 @@ fn custom_map_subscript_binding_skipped() -> bool {
 /// on a column named like a span attribute map ([`span_map_function_column`]).
 fn expr_has_written_map_subscript(expr: &Expr) -> bool {
     match expr {
-        Expr::JsonExtract { source_column, .. } => source_column.0.is_some(),
+        Expr::JsonExtract { source_column, .. } => {
+            source_column.0.is_some() && source_column.1 != SubscriptForm::Arrow
+        }
         Expr::Function { name, args } if span_map_function_column(name, args).is_some() => true,
         Expr::Function { args, .. } => args.iter().any(expr_has_written_map_subscript),
         Expr::Window {
@@ -31226,10 +31305,11 @@ fn bind_map_subscripts_in_expr(expr: &mut Expr, sources: &[MapSubscriptSource]) 
         return true;
     }
     let replacement = match &*expr {
-        // An unbound `mapContains` keeps its span lookup: as a subscript it would read the
-        // value type's default for a missing key, and `IS NOT NULL` would always be true.
+        // An unbound `mapContains` or arrow lookup keeps its existing lookup: as a subscript
+        // `mapContains` would read the value type's default for a missing key (making `IS NOT NULL`
+        // always true), and `->` must never bind as a Map subscript.
         Expr::JsonExtract { source_column, .. }
-            if source_column.1 == SubscriptForm::MapContains =>
+            if source_column.1 != SubscriptForm::Subscript =>
         {
             return false;
         }
@@ -37814,6 +37894,322 @@ fn substitute_expr_columns(
             subquery: subquery.clone(),
         },
         other => other.clone(),
+    }
+}
+
+const SPAN_META_MAP_NAMES: [&str; 3] = ["metadata", "resource_attrs", "attributes_extra"];
+
+#[inline]
+fn span_meta_map_index(name: &str) -> Option<usize> {
+    if name.eq_ignore_ascii_case("metadata") {
+        Some(0)
+    } else if name.eq_ignore_ascii_case("resource_attrs") {
+        Some(1)
+    } else if name.eq_ignore_ascii_case("attributes_extra") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_spans_table_qualifier_prefix(prefix: &str) -> bool {
+    if is_spans_table_alias(prefix) {
+        return true;
+    }
+    if let Some((db, tbl)) = prefix.split_once('.') {
+        !db.is_empty()
+            && !tbl.contains('.')
+            && !spans_known_columns_from_row().contains(&db.to_ascii_lowercase())
+            && is_spans_table_alias(tbl)
+    } else {
+        false
+    }
+}
+
+fn match_span_meta_map_col(col: &str) -> Option<usize> {
+    if let Some(idx) = span_meta_map_index(col) {
+        return Some(idx);
+    }
+    let (prefix, last) = col.rsplit_once('.')?;
+    if is_spans_table_qualifier_prefix(prefix) {
+        span_meta_map_index(last)
+    } else {
+        None
+    }
+}
+
+fn match_span_meta_map_dotted(col: &str) -> Option<(usize, &str)> {
+    let (first, rest) = col.split_once('.')?;
+    if let Some(idx) = span_meta_map_index(first) {
+        return (!rest.is_empty() && rest != "*").then_some((idx, rest));
+    }
+    if is_spans_table_alias(first) {
+        let (second, rest2) = rest.split_once('.')?;
+        if let Some(idx) = span_meta_map_index(second) {
+            return (!rest2.is_empty() && rest2 != "*").then_some((idx, rest2));
+        }
+        return None;
+    }
+    if !first.is_empty() && !spans_known_columns_from_row().contains(&first.to_ascii_lowercase()) {
+        let (second, rest2) = rest.split_once('.')?;
+        if is_spans_table_alias(second) {
+            let (third, rest3) = rest2.split_once('.')?;
+            if let Some(idx) = span_meta_map_index(third) {
+                return (!rest3.is_empty() && rest3 != "*").then_some((idx, rest3));
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_spans_attributes_col(col: &str) -> bool {
+    if col.eq_ignore_ascii_case("attributes") {
+        return true;
+    }
+    col.rsplit_once('.').is_some_and(|(prefix, last)| {
+        last.eq_ignore_ascii_case("attributes") && is_spans_table_qualifier_prefix(prefix)
+    })
+}
+
+#[inline]
+fn is_span_meta_map_first_arg_fn(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "MAPCONTAINS" | "MAPKEYS" | "MAPVALUES" | "JSONHAS"
+    ) || up.starts_with("JSONEXTRACT")
+}
+
+/// Copy `expr` replacing references to `metadata`, `resource_attrs`, and `attributes_extra`
+/// (in any letter case, alone or behind a `spans` table qualifier) with the per-map target in
+/// `targets`, recording which maps were matched in `seen`.
+///
+/// - `<map>.<key>` -> `<target>.<key>`
+/// - `<map>->'<key>'` and `<map>['<key>']` -> `<target>->'<key>'`
+/// - First argument of `mapContains`, `mapKeys`, `mapValues`, `JSONHas`, and `JSONExtract*` ->
+///   `<target>`
+///
+/// Keys stay as written, nested paths (e.g. `tool_args.metadata.region`) stay untouched, and
+/// subqueries remain unchanged.
+fn rewrite_span_meta_maps_in_expr(
+    expr: &Expr,
+    targets: &[&str; 3],
+    seen: &mut [bool; 3],
+) -> Expr {
+    rewrite_span_meta_maps_inner(expr, targets, [false; 3], seen)
+}
+
+fn rewrite_span_meta_maps_inner(
+    expr: &Expr,
+    targets: &[&str; 3],
+    shadowed: [bool; 3],
+    seen: &mut [bool; 3],
+) -> Expr {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => expr.clone(),
+        Expr::Column(c) => {
+            if let Some((idx, key)) = match_span_meta_map_dotted(c)
+                && !shadowed[idx]
+            {
+                seen[idx] = true;
+                return Expr::Column(format!("{}.{key}", targets[idx]));
+            }
+            expr.clone()
+        }
+        Expr::JsonExtract {
+            column,
+            path,
+            source_column,
+        } => {
+            if let Some(idx) = match_span_meta_map_col(column)
+                && !shadowed[idx]
+            {
+                seen[idx] = true;
+                return Expr::JsonExtract {
+                    column: targets[idx].to_string(),
+                    path: path.clone(),
+                    source_column: crate::query::ast::SubscriptSource::default(),
+                };
+            }
+            if let Some(written) = source_column.0.as_deref()
+                && let Some(idx) = span_meta_map_index(written)
+                && !shadowed[idx]
+                && is_spans_attributes_col(column)
+            {
+                seen[idx] = true;
+                return Expr::JsonExtract {
+                    column: targets[idx].to_string(),
+                    path: path.clone(),
+                    source_column: crate::query::ast::SubscriptSource::default(),
+                };
+            }
+            expr.clone()
+        }
+        Expr::Function { name, args } => {
+            if name.eq_ignore_ascii_case("ARRAYELEMENT")
+                && args.len() == 2
+                && let (Expr::Column(col), Expr::Literal(Literal::Str(key))) =
+                    (&args[0], &args[1])
+                && let Some(idx) = match_span_meta_map_col(col)
+                && !shadowed[idx]
+            {
+                seen[idx] = true;
+                return Expr::JsonExtract {
+                    column: targets[idx].to_string(),
+                    path: key.clone(),
+                    source_column: crate::query::ast::SubscriptSource::default(),
+                };
+            }
+            let mut new_args = Vec::with_capacity(args.len());
+            for (i, a) in args.iter().enumerate() {
+                if i == 0
+                    && is_span_meta_map_first_arg_fn(name)
+                    && let Expr::Column(col) = a
+                    && let Some(idx) = match_span_meta_map_col(col)
+                    && !shadowed[idx]
+                {
+                    seen[idx] = true;
+                    new_args.push(Expr::Column(targets[idx].to_string()));
+                } else {
+                    new_args.push(rewrite_span_meta_maps_inner(a, targets, shadowed, seen));
+                }
+            }
+            Expr::Function {
+                name: name.clone(),
+                args: new_args,
+            }
+        }
+        Expr::Lambda { params, body } => {
+            let mut next_shadowed = shadowed;
+            for p in params {
+                if let Some(idx) = span_meta_map_index(p) {
+                    next_shadowed[idx] = true;
+                }
+            }
+            Expr::Lambda {
+                params: params.clone(),
+                body: Box::new(rewrite_span_meta_maps_inner(
+                    body,
+                    targets,
+                    next_shadowed,
+                    seen,
+                )),
+            }
+        }
+        Expr::CountDistinct(e) => Expr::CountDistinct(Box::new(rewrite_span_meta_maps_inner(
+            e, targets, shadowed, seen,
+        ))),
+        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(rewrite_span_meta_maps_inner(
+            e, targets, shadowed, seen,
+        ))),
+        Expr::Cast {
+            expr: e,
+            target_type,
+        } => Expr::Cast {
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            target_type: target_type.clone(),
+        },
+        Expr::Window {
+            func,
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            frame,
+        } => Expr::Window {
+            func: func.clone(),
+            args: args
+                .iter()
+                .map(|a| rewrite_span_meta_maps_inner(a, targets, shadowed, seen))
+                .collect(),
+            partition_by: partition_by.clone(),
+            partition_by_exprs: partition_by_exprs
+                .iter()
+                .map(|p| rewrite_span_meta_maps_inner(p, targets, shadowed, seen))
+                .collect(),
+            order_by: order_by
+                .iter()
+                .map(|ob| OrderByItem {
+                    column: ob.column.clone(),
+                    desc: ob.desc,
+                    expr: ob
+                        .expr
+                        .as_ref()
+                        .map(|e| rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+                    nulls_first: ob.nulls_first,
+                })
+                .collect(),
+            frame: frame.clone(),
+        },
+        Expr::InSubquery { expr: e, subquery } => Expr::InSubquery {
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            subquery: subquery.clone(),
+        },
+        Expr::NotInSubquery { expr: e, subquery } => Expr::NotInSubquery {
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            subquery: subquery.clone(),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(rewrite_span_meta_maps_inner(left, targets, shadowed, seen)),
+            op: *op,
+            right: Box::new(rewrite_span_meta_maps_inner(right, targets, shadowed, seen)),
+        },
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            low: Box::new(rewrite_span_meta_maps_inner(low, targets, shadowed, seen)),
+            high: Box::new(rewrite_span_meta_maps_inner(high, targets, shadowed, seen)),
+            negated: *negated,
+        },
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => Expr::Case {
+            operand: operand
+                .as_deref()
+                .map(|o| Box::new(rewrite_span_meta_maps_inner(o, targets, shadowed, seen))),
+            branches: branches
+                .iter()
+                .map(|(c, v)| {
+                    (
+                        rewrite_span_meta_maps_inner(c, targets, shadowed, seen),
+                        rewrite_span_meta_maps_inner(v, targets, shadowed, seen),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_deref()
+                .map(|e| Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen))),
+        },
+        Expr::Not(e) => Expr::Not(Box::new(rewrite_span_meta_maps_inner(
+            e, targets, shadowed, seen,
+        ))),
+        Expr::InList { expr: e, list } => Expr::InList {
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            list: list.clone(),
+        },
+        Expr::NotInList { expr: e, list } => Expr::NotInList {
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            list: list.clone(),
+        },
+        Expr::IsNull { expr: e, negated } => Expr::IsNull {
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            negated: *negated,
+        },
     }
 }
 
@@ -87562,6 +87958,7 @@ fn try_custom_table_bm25_topk(
         join_exact_int_agg_legacy: ctx.join_exact_int_agg_legacy,
         attr_maps: ctx.attr_maps.clone(),
         span_delete_extensions: ctx.span_delete_extensions.clone(),
+        span_delete_meta_maps: ctx.span_delete_meta_maps.clone(),
     };
 
     let default_cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
@@ -107895,7 +108292,8 @@ fn conjunct_names_defaulted_builtin_ext(expr: &Expr, exts: &[BuiltinColumnExtens
 /// Operates on at most one copy of `ctx` across three ordered parts:
 /// 1. Added `spans` columns (`LEVEL_SPAN_DELETE_ADDED_COLUMNS`).
 /// 2. Dotted attribute map scan predicates (`LEVEL_DOTTED_ATTR_ROW_PATH`).
-/// 3. Reserved for metadata/resource attribute name copies.
+/// 3. Rewritten `WHERE` copies for `metadata`, `resource_attrs`, and `attributes_extra`
+///    (`LEVEL_DOTTED_ATTR_ROW_PATH`).
 pub(crate) fn prepare_span_delete<'a>(
     db: &TrajectDb,
     where_clause: Option<&Expr>,
@@ -107903,10 +108301,14 @@ pub(crate) fn prepare_span_delete<'a>(
 ) -> Result<std::borrow::Cow<'a, EvalContext>> {
     let mut prepared: Option<EvalContext> = None;
     let Some(wc) = where_clause else {
-        if ctx.span_delete_extensions.is_some() || ctx.attr_maps.is_some() {
+        if ctx.span_delete_extensions.is_some()
+            || ctx.attr_maps.is_some()
+            || ctx.span_delete_meta_maps.is_some()
+        {
             let mut cleared = ctx.clone();
             cleared.span_delete_extensions = None;
             cleared.attr_maps = None;
+            cleared.span_delete_meta_maps = None;
             return Ok(std::borrow::Cow::Owned(cleared));
         }
         return Ok(std::borrow::Cow::Borrowed(ctx));
@@ -108017,7 +108419,98 @@ pub(crate) fn prepare_span_delete<'a>(
         p.attr_maps = None;
     }
 
-    // Part 3: reserved for metadata/resource attribute name copies.
+    // Part 3: `metadata` / `resource_attrs` / `attributes_extra` rewritten `WHERE` copies
+    // (`LEVEL_DOTTED_ATTR_ROW_PATH`). Runs independently of Part 2 so queries without any
+    // `attrs_*` attribute-map name still build their copies.
+    let mut built_meta_maps = false;
+    if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
+        let mut seen = [false; 3];
+        let all_attrs_copy = rewrite_span_meta_maps_in_expr(
+            wc,
+            &["attributes", "attributes", "attributes"],
+            &mut seen,
+        );
+        if seen.iter().any(|&b| b) {
+            let mut dynamic_entries: Vec<(usize, BuiltinColumnExtension)> = Vec::new();
+            for (map_idx, &is_seen) in seen.iter().enumerate() {
+                if is_seen
+                    && let Some(ext) = span_exts
+                        .iter()
+                        .find(|e| e.name.eq_ignore_ascii_case(SPAN_META_MAP_NAMES[map_idx]))
+                {
+                    dynamic_entries.push((map_idx, ext.clone()));
+                }
+            }
+            let p = prepared.get_or_insert_with(|| ctx.clone());
+            // Ensure any added column matching a referenced metadata map is materialized on the
+            // row (even when written behind a table qualifier such as `spans.metadata.note` or
+            // normalized subscript `attributes_extra['note']` that Part 1's bare check skips).
+            if !dynamic_entries.is_empty()
+                && crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                    crate::cluster::apply_level::LEVEL_SPAN_DELETE_ADDED_COLUMNS,
+                )
+            {
+                let mut merged_exts: Vec<BuiltinColumnExtension> = p
+                    .span_delete_extensions
+                    .as_deref()
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default();
+                let mut added_any = false;
+                for (_, ext) in &dynamic_entries {
+                    if !merged_exts
+                        .iter()
+                        .any(|e| e.name.eq_ignore_ascii_case(&ext.name))
+                    {
+                        merged_exts.push(ext.clone());
+                        added_any = true;
+                    }
+                }
+                if added_any {
+                    p.span_delete_extensions = Some(Arc::from(merged_exts.into_boxed_slice()));
+                }
+            }
+            let combo_count = 1usize << dynamic_entries.len();
+            let mut copies = Vec::with_capacity(combo_count);
+            copies.push(all_attrs_copy);
+            for mask in 1..combo_count {
+                let mut targets = ["attributes"; 3];
+                for (bit, (map_idx, ext)) in dynamic_entries.iter().enumerate() {
+                    if (mask & (1 << bit)) != 0 {
+                        targets[*map_idx] = ext.name.as_str();
+                    }
+                }
+                let mut unused_seen = [false; 3];
+                copies.push(rewrite_span_meta_maps_in_expr(
+                    wc,
+                    &targets,
+                    &mut unused_seen,
+                ));
+            }
+            let dynamic_exts: Vec<BuiltinColumnExtension> =
+                dynamic_entries.into_iter().map(|(_, ext)| ext).collect();
+            let probe_ctx = p.for_span_delete_meta_probe();
+            let local_block_state = db.span_delete_local_block_state_unlocked();
+            p.span_delete_meta_maps = Some(Arc::new(SpanDeleteMetaMaps {
+                dynamic_exts,
+                copies,
+                probe_state: std::sync::Mutex::new(SpanDeleteMetaProbeState {
+                    probe_ctx,
+                    local_block_state,
+                }),
+            }));
+            built_meta_maps = true;
+        }
+    }
+    if !built_meta_maps
+        && prepared
+            .as_ref()
+            .map_or(ctx.span_delete_meta_maps.is_some(), |p| {
+                p.span_delete_meta_maps.is_some()
+            })
+    {
+        let p = prepared.get_or_insert_with(|| ctx.clone());
+        p.span_delete_meta_maps = None;
+    }
 
     Ok(match prepared {
         Some(p) => std::borrow::Cow::Owned(p),
@@ -108069,22 +108562,90 @@ fn push_log_entry_ext_candidates(
     push_unique_json_val(out, JsonValue::Null);
 }
 
+/// Return `true` when an error raised while evaluating a rewritten metadata-map `WHERE` copy
+/// keeps the span instead of failing the `DELETE`.
+///
+/// Only `InvalidArgument`, `QueryParse`, `QueryExec`, `Json`, `Codec`, and `PayloadTooLarge` can
+/// keep the span; every other error is returned. An error carrying a blocked-node phrase is
+/// returned only when this server itself is blocked (`read_only`, `forced_read_only`, or locked
+/// keyring), never from span text alone.
+fn is_meta_copy_keep_span_error(
+    err: &DbError,
+    is_server_blocked: impl FnOnce() -> bool,
+) -> bool {
+    let keep_kind = matches!(
+        err,
+        DbError::InvalidArgument(_)
+            | DbError::QueryParse(_)
+            | DbError::QueryExec(_)
+            | DbError::Json(_)
+            | DbError::Codec(_)
+            | DbError::PayloadTooLarge(_)
+    );
+    if !keep_kind {
+        return false;
+    }
+    let low = err.to_string().to_ascii_lowercase();
+    let has_blocked_phrase = low.contains("keyring is locked")
+        || low.contains("key ring is locked")
+        || low.contains("read-only replica");
+    !(has_blocked_phrase && is_server_blocked())
+}
+
+fn eval_span_where_and_meta_copy_on_row(
+    expr: &Expr,
+    meta_copy: Option<(&Expr, &SpanDeleteMetaMaps)>,
+    row: &RowMap,
+    ctx: &EvalContext,
+) -> Result<bool> {
+    let hit = eval_bool(expr, row, ctx);
+    if let Some(err) = ctx.take_eval_error() {
+        return Err(err);
+    }
+    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+        return Err(regex_abort_error_from_ctx(ctx));
+    }
+    if !hit {
+        return Ok(false);
+    }
+    let Some((copy_expr, meta)) = meta_copy else {
+        return Ok(true);
+    };
+    let mut state = meta
+        .probe_state
+        .lock()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let copy_hit = eval_bool(copy_expr, row, &state.probe_ctx);
+    let copy_err = state.probe_ctx.take_eval_error();
+    state.probe_ctx.clear_prefilter_probe_errors();
+    if let Some(err) = copy_err {
+        let keep = is_meta_copy_keep_span_error(&err, || state.local_block_state.is_blocked());
+        drop(state);
+        if keep {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    drop(state);
+    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+        return Err(regex_abort_error_from_ctx(ctx));
+    }
+    Ok(copy_hit)
+}
+
 fn eval_where_all_ext_combinations(
     expr: &Expr,
+    meta_copy: Option<(&Expr, &SpanDeleteMetaMaps)>,
     row: &mut RowMap,
     ctx: &EvalContext,
     branching: &[(&str, Vec<JsonValue>)],
 ) -> Result<bool> {
     let Some(((col_name, candidates), rest)) = branching.split_first() else {
-        let hit = eval_bool(expr, row, ctx);
-        if let Some(err) = ctx.take_eval_error() {
-            return Err(err);
-        }
-        return Ok(hit);
+        return eval_span_where_and_meta_copy_on_row(expr, meta_copy, row, ctx);
     };
     for candidate in candidates {
         row.insert((*col_name).to_string(), candidate.clone());
-        if !eval_where_all_ext_combinations(expr, row, ctx, rest)? {
+        if !eval_where_all_ext_combinations(expr, meta_copy, row, ctx, rest)? {
             return Ok(false);
         }
     }
@@ -108153,6 +108714,10 @@ pub(crate) fn eval_where_on_span_with_ctx_checked(
             }
         }
     }
+    let meta_copy = ctx
+        .span_delete_meta_maps
+        .as_deref()
+        .map(|meta| (meta.copy_for_span(sp), meta));
     let mut row = span_to_row(sp);
     let mut skipped_search_keys: Vec<String> = Vec::new();
     let mut branching: Vec<(&str, Vec<JsonValue>)> = Vec::new();
@@ -108212,13 +108777,9 @@ pub(crate) fn eval_where_on_span_with_ctx_checked(
     let _skip_guard = (!skipped_search_keys.is_empty())
         .then(|| SpanDeleteSearchSkipGuard::enter(&row, skipped_search_keys));
     if !branching.is_empty() {
-        return eval_where_all_ext_combinations(expr, &mut row, ctx, &branching);
+        return eval_where_all_ext_combinations(expr, meta_copy, &mut row, ctx, &branching);
     }
-    let hit = eval_bool(expr, &row, ctx);
-    if let Some(err) = ctx.take_eval_error() {
-        return Err(err);
-    }
-    Ok(hit)
+    eval_span_where_and_meta_copy_on_row(expr, meta_copy, &row, ctx)
 }
 
 pub(crate) fn eval_where_on_span_with_dialect_checked(
@@ -149431,6 +149992,516 @@ mod tests {
                     },
                 );
             }
+        }
+    }
+
+
+    #[test]
+    fn metadata_name_null_delete_follows_apply_level_migration_and_level1_clear() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let make_three_meta_spans = |extra_team_on_s1: Option<&str>| {
+            let tid = TraceId::new_random();
+            let s1_json = if let Some(team) = extra_team_on_s1 {
+                format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"s1","kind":"LLM","status":"OK","start_ns":1700000001000000000,"end_ns":1700000001000001000,"metadata":{{"region":"eu"}},"attributes":{{"team":"{team}"}}}}"#,
+                    tid.to_hex(),
+                    SpanId::new_random().to_hex(),
+                )
+            } else {
+                format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"s1","kind":"LLM","status":"OK","start_ns":1700000001000000000,"end_ns":1700000001000001000,"metadata":{{"region":"eu"}}}}"#,
+                    tid.to_hex(),
+                    SpanId::new_random().to_hex(),
+                )
+            };
+            let s1 = Span::from_json(&crate::codec::json::parse(&s1_json).unwrap()).unwrap();
+            let s2 = make_test_span(
+                tid,
+                SpanId::new_random(),
+                "s2",
+                SpanKind::Llm,
+                1_700_000_002_000_000_000,
+                1_700_000_002_000_001_000,
+            );
+            let s3 = make_test_span(
+                tid,
+                SpanId::new_random(),
+                "s3",
+                SpanKind::Llm,
+                1_700_000_003_000_000_000,
+                1_700_000_003_000_001_000,
+            );
+            vec![s1, s2, s3]
+        };
+
+        // Part A: `metadata.region IS NULL` as a Raft log entry -> 2 at level 3, 3 at levels 1 & 2
+        // (and unstamped); 2 in a standalone migration.
+        for flushed in [false, true] {
+            for sql in [
+                "DELETE FROM spans WHERE metadata.region IS NULL",
+                "ALTER TABLE spans DELETE WHERE metadata.region IS NULL",
+            ] {
+                type ExecCase = (&'static str, i64, fn(&TrajectDb, &str) -> i64);
+                let cases: [ExecCase; 5] = [
+                    (
+                        "level_3",
+                        2,
+                        |db, q| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 960, || {
+                                let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                                db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                            })
+                        },
+                    ),
+                    (
+                        "level_1",
+                        3,
+                        |db, q| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 961, || {
+                                let _lvl = ApplyLevelScope::enter(1);
+                                db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                            })
+                        },
+                    ),
+                    (
+                        "level_2",
+                        3,
+                        |db, q| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 962, || {
+                                let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                                db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                            })
+                        },
+                    ),
+                    (
+                        "unstamped_raft",
+                        3,
+                        |db, q| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 963, || {
+                                db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                            })
+                        },
+                    ),
+                    (
+                        "standalone_migration",
+                        2,
+                        |db, q| {
+                            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                            db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                        },
+                    ),
+                ];
+                for (label, expected, exec) in cases {
+                    let dir = test_temp_dir("meta_del_lvl");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.ingest_spans(make_three_meta_spans(None)).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let deleted = exec(&db, sql);
+                    assert_eq!(
+                        deleted, expected,
+                        "{label} (flushed={flushed}, sql={sql}): deleted count mismatch"
+                    );
+                    let remaining = db
+                        .query("SELECT count() FROM spans")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    assert_eq!(
+                        remaining,
+                        3 - expected,
+                        "{label} (flushed={flushed}, sql={sql}): remaining count mismatch"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        // Part B: Level-3 log entry after `CLEAR COLUMN team` at level 1:
+        // `metadata.region IS NULL OR team IS NULL` MUST keep a span that has both values,
+        // including when its timestamp (`1_700_000_001_000_000_000`) is before the clear.
+        for flushed in [false, true] {
+            for sql in [
+                "DELETE FROM spans WHERE metadata.region IS NULL OR team IS NULL",
+                "ALTER TABLE spans DELETE WHERE metadata.region IS NULL OR team IS NULL",
+            ] {
+                let dir = test_temp_dir("meta_del_l1_clear");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                db.query("ALTER TABLE spans ADD COLUMN team String")
+                    .unwrap();
+                db.ingest_spans(make_three_meta_spans(Some("x"))).unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 964, || {
+                    let _lvl = ApplyLevelScope::enter(1);
+                    db.query("ALTER TABLE spans CLEAR COLUMN team").unwrap();
+                });
+                let modes = db.spans_clear_modes().unwrap();
+                assert_eq!(
+                    modes.get("team"),
+                    Some(&crate::engine::SpansClearMode::Level1Timestamp),
+                    "expected level-1 timestamp clear mode"
+                );
+                let deleted =
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 965, || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                        db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                    });
+                assert_eq!(
+                    deleted, 2,
+                    "l3_after_l1_clear (flushed={flushed}, sql={sql}): span with both values must be kept"
+                );
+                let remaining: Vec<String> = db
+                    .query("SELECT name FROM spans")
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(
+                    remaining,
+                    vec!["s1"],
+                    "l3_after_l1_clear (flushed={flushed}, sql={sql}): s1 must survive"
+                );
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        // Part C: `attributes_extra->'note' IS NULL` with added column
+        // `attributes_extra String DEFAULT '{}'` and a 3,000-letter note (stored only in the
+        // added column) removes 2 at level 3 and keeps v1.13.2 behaviour (removes 3) at level 2.
+        let long_note = "n".repeat(3000);
+        for flushed in [false, true] {
+            for (note_label, note_val) in [("long_3000", long_note.as_str()), ("short", "hi")] {
+                for sql in [
+                    "DELETE FROM spans WHERE attributes_extra->'note' IS NULL",
+                    "ALTER TABLE spans DELETE WHERE attributes_extra->'note' IS NULL",
+                ] {
+                    for (level_label, lvl, expected) in [
+                        ("level_3", LEVEL_DOTTED_ATTR_ROW_PATH, 2i64),
+                        ("level_2", LEVEL_DOTTED_ATTR_ROW_PATH - 1, 3i64),
+                    ] {
+                        let dir = test_temp_dir("meta_del_ae_arrow_l3");
+                        let mut cfg = DbConfig::new(&dir);
+                        cfg.enable_query_cache = false;
+                        let db = TrajectDb::open(cfg).unwrap();
+                        db.query(
+                            "ALTER TABLE spans ADD COLUMN attributes_extra String DEFAULT '{}'",
+                        )
+                        .unwrap();
+                        let tid = TraceId::new_random();
+                        let mut s1 = make_test_span(
+                            tid,
+                            SpanId::new_random(),
+                            "s1",
+                            SpanKind::Llm,
+                            1_700_000_001_000_000_000,
+                            1_700_000_001_000_001_000,
+                        );
+                        s1.attributes.insert(
+                            "attributes_extra".into(),
+                            JsonValue::String(format!(r#"{{"note":"{note_val}"}}"#)),
+                        );
+                        let s2 = make_test_span(
+                            tid,
+                            SpanId::new_random(),
+                            "s2",
+                            SpanKind::Llm,
+                            1_700_000_002_000_000_000,
+                            1_700_000_002_000_001_000,
+                        );
+                        let s3 = make_test_span(
+                            tid,
+                            SpanId::new_random(),
+                            "s3",
+                            SpanKind::Llm,
+                            1_700_000_003_000_000_000,
+                            1_700_000_003_000_001_000,
+                        );
+                        db.ingest_spans(vec![s1, s2, s3]).unwrap();
+                        if flushed {
+                            db.flush().unwrap();
+                        }
+                        let deleted = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                            0,
+                            966,
+                            || {
+                                let _lvl = ApplyLevelScope::enter(lvl);
+                                db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                            },
+                        );
+                        assert_eq!(
+                            deleted, expected,
+                            "ae_arrow {note_label} {level_label} (flushed={flushed}, sql={sql}): deleted mismatch"
+                        );
+                        let remaining = db
+                            .query("SELECT count() FROM spans")
+                            .unwrap()
+                            .rows[0][0]
+                            .as_i64()
+                            .unwrap();
+                        assert_eq!(
+                            remaining,
+                            3 - expected,
+                            "ae_arrow {note_label} {level_label} (flushed={flushed}, sql={sql}): remaining mismatch"
+                        );
+                        drop(db);
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                }
+            }
+        }
+
+        // Part D: Combined #436 + #448 at level 3: `metadata.region IS NULL AND NOT SEARCH_TEXT('keep')`
+        // with added `input_text String` and `metadata String DEFAULT '{"note":"keep"}'`.
+        // The row-scoped text-search skip list must remain active during the rewritten metadata-map
+        // WHERE copy (skipping metadata's DEFAULT 'keep' so s3 is deleted) while keeping s2's
+        // built-in `input_messages` searchable and s1's `metadata.region` intact.
+        for flushed in [false, true] {
+            for sql in [
+                "DELETE FROM spans WHERE metadata.region IS NULL AND NOT SEARCH_TEXT('keep')",
+                "ALTER TABLE spans DELETE WHERE metadata.region IS NULL AND NOT SEARCH_TEXT('keep')",
+            ] {
+                let dir = test_temp_dir("meta_del_skip_guard_l3");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                db.query("ALTER TABLE spans ADD COLUMN input_text String")
+                    .unwrap();
+                db.query(
+                    r#"ALTER TABLE spans ADD COLUMN metadata String DEFAULT '{"note":"keep"}'"#,
+                )
+                .unwrap();
+                let tid = TraceId::new_random();
+                let s1_json = format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"has_region","kind":"LLM","status":"OK","start_ns":1700000001000000000,"end_ns":1700000001000001000,"metadata":{{"region":"eu"}}}}"#,
+                    tid.to_hex(),
+                    SpanId::new_random().to_hex(),
+                );
+                let s1 = Span::from_json(&crate::codec::json::parse(&s1_json).unwrap()).unwrap();
+                let mut s2 = make_test_span(
+                    tid,
+                    SpanId::new_random(),
+                    "keep_builtin_input",
+                    SpanKind::Llm,
+                    1_700_000_002_000_000_000,
+                    1_700_000_002_000_001_000,
+                );
+                s2.input_messages = vec![crate::model::span::ChatMessage::new(
+                    "user",
+                    "please keep",
+                )];
+                let s3 = make_test_span(
+                    tid,
+                    SpanId::new_random(),
+                    "drop_default_meta",
+                    SpanKind::Llm,
+                    1_700_000_003_000_000_000,
+                    1_700_000_003_000_001_000,
+                );
+                db.ingest_spans(vec![s1, s2, s3]).unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+                let deleted = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    967,
+                    || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                        db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                    },
+                );
+                assert_eq!(
+                    deleted, 1,
+                    "combined_skip_guard_l3 (flushed={flushed}, sql={sql}): deleted mismatch"
+                );
+                let remaining: Vec<String> = db
+                    .query("SELECT name FROM spans ORDER BY start_ns")
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(
+                    remaining,
+                    vec!["has_region", "keep_builtin_input"],
+                    "combined_skip_guard_l3 (flushed={flushed}, sql={sql}): wrong survivors"
+                );
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_name_null_delete_copy_error_and_rewrite_rules() {
+        // 1. Allowed client-error kinds keep the span unless this server itself is blocked AND
+        //    the message names a blocked-node phrase; non-allowed error kinds always return Err.
+        for err in [
+            DbError::InvalidArgument("bad input".into()),
+            DbError::QueryParse("parse".into()),
+            DbError::QueryExec("exec".into()),
+            DbError::Json("json".into()),
+            DbError::Codec("codec".into()),
+            DbError::PayloadTooLarge("too large".into()),
+        ] {
+            assert!(is_meta_copy_keep_span_error(&err, || false));
+            assert!(is_meta_copy_keep_span_error(&err, || true));
+        }
+        for err in [
+            DbError::PermissionDenied("denied".into()),
+            DbError::Storage("io fail".into()),
+            DbError::Timeout("timed out".into()),
+            DbError::QueryCancelled("cancelled".into()),
+            DbError::ResourceExhausted("oom".into()),
+            DbError::NotFound("missing".into()),
+        ] {
+            assert!(!is_meta_copy_keep_span_error(&err, || false));
+            assert!(!is_meta_copy_keep_span_error(&err, || true));
+        }
+        for phrase in [
+            "span value mentions read-only replica",
+            "span text says keyring is locked",
+            "span text says key ring is locked",
+        ] {
+            let err = DbError::InvalidArgument(phrase.into());
+            assert!(
+                is_meta_copy_keep_span_error(&err, || false),
+                "writable unlocked server must keep span on phrase {phrase:?}"
+            );
+            assert!(
+                !is_meta_copy_keep_span_error(&err, || true),
+                "blocked server must return error on phrase {phrase:?}"
+            );
+        }
+
+        // 2. Local block-state check tracks locked KMS KeyRing without re-acquiring db.inner.
+        let dir = test_temp_dir("meta_del_block_probe");
+        let master_key = crate::crypto::aead::derive_key_from_secret("meta-del-tde");
+        let kr = crate::KeyRing::new(1, master_key);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.key_ring = Some(kr.clone());
+        let db = TrajectDb::open(cfg).unwrap();
+        let state = db.span_delete_local_block_state_unlocked();
+        assert!(!state.is_blocked());
+        kr.lock_and_zeroize().unwrap();
+        assert!(state.is_blocked());
+        kr.restore_master_key(1, master_key).unwrap();
+        assert!(!state.is_blocked());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. Rewrite helper leaves nested paths (`tool_args.metadata.region`), lambda-shadowed
+        //    params, and subqueries untouched while rewriting dotted/arrow/subscript/function forms.
+        let parse_where = |where_sql: &str| -> Expr {
+            let stmt = crate::query::parser::parse_query(&format!(
+                "DELETE FROM spans WHERE {where_sql}"
+            ))
+            .unwrap();
+            match stmt {
+                Statement::DeleteFrom {
+                    where_clause: Some(e),
+                    ..
+                } => e,
+                other => panic!("unexpected stmt: {other:?}"),
+            }
+        };
+        let mut seen = [false; 3];
+        let untouched = parse_where("tool_args.metadata.region = 'eu'");
+        let rw_untouched =
+            rewrite_span_meta_maps_in_expr(&untouched, &["attributes"; 3], &mut seen);
+        assert_eq!(seen, [false, false, false]);
+        assert_eq!(rw_untouched, untouched);
+
+        let mut seen2 = [false; 3];
+        let lambda_shadow = parse_where("arrayExists(metadata -> metadata.region = 'eu', tags)");
+        let rw_lambda =
+            rewrite_span_meta_maps_in_expr(&lambda_shadow, &["attributes"; 3], &mut seen2);
+        assert_eq!(seen2, [false, false, false]);
+        assert_eq!(rw_lambda, lambda_shadow);
+
+        let mut seen3 = [false; 3];
+        let with_subq = parse_where("metadata.region IS NULL OR name IN (SELECT metadata.k FROM t)");
+        let rw_subq = rewrite_span_meta_maps_in_expr(&with_subq, &["attributes"; 3], &mut seen3);
+        assert_eq!(seen3, [true, false, false]);
+        match (&with_subq, &rw_subq) {
+            (
+                Expr::Binary {
+                    right: orig_right, ..
+                },
+                Expr::Binary {
+                    left: new_left,
+                    right: new_right,
+                    ..
+                },
+            ) => {
+                assert_eq!(
+                    **new_left,
+                    Expr::IsNull {
+                        expr: Box::new(Expr::Column("attributes.region".into())),
+                        negated: false,
+                    }
+                );
+                assert_eq!(new_right, orig_right, "subquery must remain unchanged");
+            }
+            other => panic!("unexpected rewrite: {other:?}"),
+        }
+
+        // 4. `attributes_extra->'<key>'` in any letter case and behind `spans.` rewrites via
+        //    `SubscriptForm::Arrow`, while nested paths and lambda-shadowed params stay untouched.
+        for where_sql in [
+            "attributes_extra->'note' IS NULL",
+            "ATTRIBUTES_EXTRA->'note' IS NULL",
+            "spans.attributes_extra->'note' IS NULL",
+            "default.spans.Attributes_Extra->'note' IS NULL",
+        ] {
+            let mut seen_ae = [false; 3];
+            let expr = parse_where(where_sql);
+            let rw = rewrite_span_meta_maps_in_expr(
+                &expr,
+                &["attributes", "attributes", "attributes_extra"],
+                &mut seen_ae,
+            );
+            assert_eq!(seen_ae, [false, false, true], "where_sql={where_sql}");
+            match rw {
+                Expr::IsNull { expr: inner, negated: false } => match *inner {
+                    Expr::JsonExtract {
+                        column,
+                        path,
+                        source_column,
+                    } => {
+                        assert_eq!(column, "attributes_extra", "where_sql={where_sql}");
+                        assert_eq!(path, "note", "where_sql={where_sql}");
+                        assert_eq!(source_column.0, None, "where_sql={where_sql}");
+                    }
+                    other => panic!("unexpected inner for {where_sql}: {other:?}"),
+                },
+                other => panic!("unexpected rewrite for {where_sql}: {other:?}"),
+            }
+        }
+        for untouched_sql in [
+            "tool_args.attributes_extra->'note' IS NULL",
+            "arrayExists(attributes_extra -> attributes_extra->'note' IS NULL, tags)",
+        ] {
+            let mut seen_neg = [false; 3];
+            let expr = parse_where(untouched_sql);
+            let rw = rewrite_span_meta_maps_in_expr(
+                &expr,
+                &["attributes", "attributes", "attributes_extra"],
+                &mut seen_neg,
+            );
+            assert_eq!(seen_neg, [false, false, false], "untouched_sql={untouched_sql}");
+            assert_eq!(rw, expr, "untouched_sql={untouched_sql}");
         }
     }
 
