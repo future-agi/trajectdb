@@ -11033,6 +11033,53 @@ fn restore_from_tape_during_running_query_case2_delete_offload_restore_earlier_t
 }
 
 #[test]
+fn restore_from_tape_during_running_query_case2_resend_b_after_offload() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_restore_running_query_c2_resend_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let tape1 = dir.join("1.ttape");
+    let tape2 = dir.join("2.ttape");
+
+    let db = TrajectDb::open(restore_running_query_config(&dir)).unwrap();
+    ingest_named_spans(&db, &["a", "b", "c"], 1);
+    assert_eq!(db.inner.read().unwrap().columnar.segments.len(), 1);
+
+    db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape1)))
+        .unwrap();
+    let query_hold = db.inner.read().unwrap().columnar.segments.clone();
+    db.query("DELETE FROM spans WHERE name = 'b'").unwrap();
+    assert_eq!(count(&db), 2);
+
+    db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", sql_path(&tape2)))
+        .unwrap();
+    assert_eq!(count(&db), 0);
+
+    // Resend `b` with the exact same trace_id and span_id after OFFLOAD.
+    db.ingest_span(span(2, 1, "b")).unwrap();
+    assert_eq!(count(&db), 1);
+
+    db.query(&format!("RESTORE FROM TAPE '{}'", sql_path(&tape1)))
+        .unwrap();
+    assert_eq!(
+        count(&db),
+        3,
+        "count must be 3 (deduplicated) while running query still holds old handle"
+    );
+
+    drop(query_hold);
+    assert_eq!(count(&db), 3, "count must remain 3 after running query ends");
+    drop(db);
+
+    let reopened = TrajectDb::open(restore_running_query_config(&dir)).unwrap();
+    assert_eq!(count(&reopened), 3, "count must remain 3 after reopening");
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 // Waiting erasures on object-store-primary mount (Tests 2 through 10)
 // ============================================================================
 

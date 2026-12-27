@@ -24828,6 +24828,11 @@ impl TrajectDb {
                 }
             }
         }
+        // Remove stale `.tdv`/`.tdv.staged` sidecars left by a retired segment handle still
+        // held by a running query before checking restored files for span overlap.
+        for (_, full) in &restored_tseg_paths {
+            db.columnar.remove_stale_tdv_sidecars(full)?;
+        }
         // Outside a cluster log entry, decide span overlap once for the entire tape after
         // flushing and before mounting the first segment so a stop mid-restore never leaves a
         // duplicate segment mounted without `lww_unreconciled` on disk.

@@ -8763,6 +8763,9 @@ impl ColumnarStore {
                 max_mmap_segments > 0 && idx.saturating_add(max_mmap_segments) >= total_local;
             let seg =
                 ColumnarSegment::open_footer_only_with_options(&p, key_ring.clone(), allow_mmap)?;
+            if !read_only {
+                seg.drop_guard.clear_retired();
+            }
             next_segment_id = next_segment_id.max(seg.zonemap.segment_id + 1);
             flushed_lsn = flushed_lsn.max(seg.zonemap.max_lsn);
             if let Some(ref cat) = lazy_catalog
@@ -13942,8 +13945,9 @@ impl ColumnarStore {
         SwapRemoteSegmentsOutcome::Swapped { mounted_new }
     }
 
-    /// Re-attach a `.tseg` segment restored from cold storage or `.ttape` archive into active queryable storage!
-    pub fn register_restored_segment(&mut self, path: &Path) -> Result<u64> {
+    /// Remove stale `.tdv` and `.tdv.staged` sidecars beside `path` when `path` is not already
+    /// mounted or pending-cold in this store.
+    pub(crate) fn remove_stale_tdv_sidecars(&self, path: &Path) -> Result<()> {
         let is_known_file = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -13957,6 +13961,12 @@ impl ColumnarStore {
             remove_file_ignoring_not_found(&tdv_path_for_segment(path))?;
             remove_file_ignoring_not_found(&staged_tdv_path_for_segment(path))?;
         }
+        Ok(())
+    }
+
+    /// Re-attach a `.tseg` segment restored from cold storage or `.ttape` archive into active queryable storage!
+    pub fn register_restored_segment(&mut self, path: &Path) -> Result<u64> {
+        self.remove_stale_tdv_sidecars(path)?;
         let allow_mmap = self.prepare_mmap_slot();
         let mut seg = ColumnarSegment::open_footer_only_with_options(
             path,
