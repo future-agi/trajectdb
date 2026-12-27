@@ -9065,3 +9065,478 @@ fn waiting_erasure_osp_compacted_and_detached_flush_skips_wal_record() {
     assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'c'"), 1);
     drop(reopened);
 }
+
+/// Non-primary cold-store attach (both startup with `--object-store` without
+/// `--object-store-primary` and runtime `attach_cold_object_store`) under an ambiguous
+/// manifest commit error (mode 1: manifest written, write returns error, next readback fails
+/// once) must preserve uploaded bucket objects and clean up only local staging files, so the
+/// subsequent `--object-store-primary` start recovers cleanly with `a` = 0 and `b` = 5.
+#[test]
+fn cold_attach_mode1_preserves_uploaded_file_and_recovers_on_primary_start() {
+    use trajectdb::storage::fst_index::tidx_key_for_segment_key;
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let base_ns = ((now.saturating_sub(2 * hour_ns)) / hour_ns) * hour_ns + 1_000_000;
+
+    for (label, use_runtime_attach) in [
+        ("open_cold_store", false),
+        ("attach_cold_object_store", true),
+    ] {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = format!("cold-attach-lost-answer/test4-{label}");
+        let writer_dir = TempDir::new(&format!("ca-t4-w-{label}"));
+        let reader_dir = TempDir::new(&format!("ca-t4-r-{label}"));
+
+        // 1. One file holds 5 spans of `a` and 5 spans of `b`.
+        let old_key = {
+            let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+            let mut spans = make_user_spans(1, 5, base_ns, "a");
+            spans.extend(make_user_spans(2, 5, base_ns + 10_000, "b"));
+            writer.ingest_spans(spans).expect("ingest a + b");
+            writer.flush().expect("flush initial segment");
+            let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, &prefix);
+            let segs = catalog
+                .load_latest()
+                .unwrap()
+                .unwrap()
+                .all_segments(mem.as_ref())
+                .unwrap();
+            assert_eq!(segs.len(), 1);
+            segs[0].object_key.clone()
+        };
+
+        // 2. Detached open records the waiting erasure of `a`.
+        let mut dcfg = DbConfig::new(writer_dir.path());
+        dcfg.auto_sketch_embeddings = false;
+        dcfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(dcfg).expect("open detached");
+        detached
+            .apply_replicated_wal_entries(vec![WalEntry {
+                lsn: 50,
+                record_type: WalRecordType::GdprPurgeUser,
+                payload: encode_waiting_gdpr_user_payload(base_ns + 50_000, "a"),
+            }])
+            .expect("record waiting erasure note");
+        assert!(
+            writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists()
+        );
+
+        // 3. First attach/start WITHOUT `--object-store-primary` under mode 1 (manifest written,
+        //    write returns error, next readback fails once): returns Err, deletes NOTHING in the
+        //    bucket, removes local temp staging files, and preserves the uploaded file with `b`.
+        hook_store.deleted_keys.lock().unwrap().clear();
+        hook_store
+            .ambiguous_manifest_cas_mode
+            .store(1, Ordering::Release);
+        let first_err = if use_runtime_attach {
+            let err = detached
+                .attach_cold_object_store(Arc::clone(&store))
+                .expect_err("mode 1 attach_cold_object_store must return an error");
+            drop(detached);
+            err
+        } else {
+            drop(detached);
+            let mut cold_cfg = DbConfig::new(writer_dir.path());
+            cold_cfg.cold_store = Some(Arc::clone(&store));
+            cold_cfg.object_store_primary = false;
+            cold_cfg.auto_sketch_embeddings = false;
+            cold_cfg.auto_tenant_compaction.enabled = false;
+            TrajectDb::open(cold_cfg)
+                .err()
+                .expect("mode 1 cold-store start must return an error")
+        };
+
+        assert!(
+            matches!(first_err, DbError::Io(_) | DbError::Storage(_)),
+            "{label}: expected Io/Storage error on mode 1, got {first_err:?}"
+        );
+        assert!(
+            hook_store.deleted_keys.lock().unwrap().is_empty(),
+            "{label}: mode 1 manifest commit error must delete nothing in bucket: {:?}",
+            hook_store.deleted_keys.lock().unwrap()
+        );
+        assert!(
+            writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "{label}: waiting erasure ledger must remain after mode 1 error"
+        );
+        let stray_local_tseg: Vec<_> = std::fs::read_dir(writer_dir.path().join("segments"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tseg"))
+            .collect();
+        assert!(
+            stray_local_tseg.is_empty(),
+            "{label}: local staging .tseg files must be removed on mode 1 error: {stray_local_tseg:?}"
+        );
+
+        let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, &prefix);
+        let m2 = catalog
+            .load_latest()
+            .unwrap()
+            .expect("v2 manifest must have landed in bucket");
+        assert_eq!(m2.epoch, 2, "{label}: mode 1 write must have landed at epoch 2");
+        let m2_segs = m2.all_segments(mem.as_ref()).unwrap();
+        assert_eq!(m2_segs.len(), 1);
+        let new_key = &m2_segs[0].object_key;
+        assert_ne!(new_key, &old_key);
+        assert!(
+            mem.exists(new_key).unwrap(),
+            "{label}: listed replacement '{new_key}' must remain in bucket"
+        );
+        assert!(
+            mem.exists(&tidx_key_for_segment_key(new_key)).unwrap(),
+            "{label}: listed replacement .tidx must remain in bucket"
+        );
+
+        // 4. Second start WITH `--object-store-primary`: recovers with `a` = 0, `b` = 5,
+        //    no NotFound error, old retired file deleted, and ledger removed.
+        let mut primary_cfg =
+            DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+        primary_cfg.cold_store = Some(Arc::clone(&store));
+        primary_cfg.object_store_primary = true;
+        primary_cfg.object_store_prefix = prefix.clone();
+        primary_cfg.auto_sketch_embeddings = false;
+        primary_cfg.auto_tenant_compaction.enabled = false;
+
+        let reopened = TrajectDb::open(primary_cfg.clone())
+            .expect("second start with --object-store-primary must succeed");
+        assert!(
+            !writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "{label}: waiting erasure ledger must be removed after primary recovery"
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"),
+            0,
+            "{label}: user a must have 0 spans"
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"),
+            5,
+            "{label}: user b must have 5 spans"
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+            5,
+            "{label}: total spans must be 5"
+        );
+        assert!(
+            !mem.exists(&old_key).unwrap(),
+            "{label}: retired old file '{old_key}' must be deleted"
+        );
+        assert!(
+            !mem.exists(&tidx_key_for_segment_key(&old_key)).unwrap(),
+            "{label}: retired old .tidx must be deleted"
+        );
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"),
+            0
+        );
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"),
+            5
+        );
+        drop(reader);
+        drop(reopened);
+
+        let third = TrajectDb::open(primary_cfg).expect("third start must stay clean");
+        assert_eq!(
+            count_rows(&third, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"),
+            0
+        );
+        assert_eq!(
+            count_rows(&third, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"),
+            5
+        );
+        drop(third);
+    }
+}
+
+/// Non-primary cold-store attach (both startup with `--object-store` without
+/// `--object-store-primary` and runtime `attach_cold_object_store`) when a concurrent
+/// `compact_once` replaces the segment before the manifest CAS write must see `ListChanged`
+/// (`require_listed = true`), delete its own unreferenced uploads, and return an error without
+/// double-counting `b`; the subsequent `--object-store-primary` start finishes with `a` = 0 and
+/// `b` = 5.
+#[test]
+fn cold_attach_compactor_before_list_write_cleans_upload_and_recovers_on_primary_start() {
+    use trajectdb::storage::fst_index::tidx_key_for_segment_key;
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let base_ns = ((now.saturating_sub(2 * hour_ns)) / hour_ns) * hour_ns + 1_000_000;
+
+    for (label, use_runtime_attach) in [
+        ("open_cold_store", false),
+        ("attach_cold_object_store", true),
+    ] {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = format!("cold-attach-lost-answer/test5-{label}");
+        let writer_dir = TempDir::new(&format!("ca-t5-w-{label}"));
+        let reader_dir = TempDir::new(&format!("ca-t5-r-{label}"));
+        let comp_dir = TempDir::new(&format!("ca-t5-c-{label}"));
+
+        // 1. Seed two files in the same hour totaling 5 spans of `a` and 5 spans of `b`.
+        let old_keys = {
+            let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+            let mut batch1 = make_user_spans(1, 3, base_ns, "a");
+            batch1.extend(make_user_spans(2, 3, base_ns + 10_000, "b"));
+            writer.ingest_spans(batch1).expect("ingest batch 1");
+            writer.flush().expect("flush batch 1");
+
+            let mut batch2 = make_user_spans(3, 2, base_ns + 20_000, "a");
+            batch2.extend(make_user_spans(4, 2, base_ns + 30_000, "b"));
+            writer.ingest_spans(batch2).expect("ingest batch 2");
+            writer.flush().expect("flush batch 2");
+
+            let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, &prefix);
+            let segs = catalog
+                .load_latest()
+                .unwrap()
+                .unwrap()
+                .all_segments(mem.as_ref())
+                .unwrap();
+            assert_eq!(segs.len(), 2);
+            segs.into_iter().map(|s| s.object_key).collect::<Vec<_>>()
+        };
+
+        // 2. Detached open records the waiting erasure of `a`.
+        let mut dcfg = DbConfig::new(writer_dir.path());
+        dcfg.auto_sketch_embeddings = false;
+        dcfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(dcfg).expect("open detached");
+        detached
+            .apply_replicated_wal_entries(vec![WalEntry {
+                lsn: 50,
+                record_type: WalRecordType::GdprPurgeUser,
+                payload: encode_waiting_gdpr_user_payload(base_ns + 50_000, "a"),
+            }])
+            .expect("record waiting erasure note");
+        assert!(
+            writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists()
+        );
+
+        // 3. Hook runs `compact_once` before the first manifest CAS write.
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        {
+            let fired = Arc::clone(&hook_fired);
+            let mem_ref = Arc::clone(&mem);
+            let pfx = prefix.clone();
+            let cdir = comp_dir.path().to_path_buf();
+            *hook_store.on_before_manifest_cas.lock().unwrap() = Some(Arc::new(move |_| {
+                if !fired.swap(true, Ordering::AcqRel) {
+                    let raw: Arc<dyn ObjectStore> = Arc::clone(&mem_ref) as Arc<dyn ObjectStore>;
+                    let comp = StatelessCompactor::new("comp-ca-t5", raw, &pfx, &cdir, None)
+                        .expect("compactor");
+                    let rep = comp
+                        .compact_once(8, 250_000)
+                        .expect("compact_once before list write");
+                    assert!(rep.committed, "compactor merge must commit");
+                }
+            }));
+        }
+        hook_store.deleted_keys.lock().unwrap().clear();
+
+        // 4. First attach/start WITHOUT `--object-store-primary`: must detect ListChanged,
+        //    delete its own unreferenced uploads, and return an error.
+        let first_err = if use_runtime_attach {
+            let err = detached
+                .attach_cold_object_store(Arc::clone(&store))
+                .expect_err("list-changed attach_cold_object_store must return an error");
+            drop(detached);
+            err
+        } else {
+            drop(detached);
+            let mut cold_cfg = DbConfig::new(writer_dir.path());
+            cold_cfg.cold_store = Some(Arc::clone(&store));
+            cold_cfg.object_store_primary = false;
+            cold_cfg.auto_sketch_embeddings = false;
+            cold_cfg.auto_tenant_compaction.enabled = false;
+            TrajectDb::open(cold_cfg)
+                .err()
+                .expect("list-changed cold-store start must return an error")
+        };
+        *hook_store.on_before_manifest_cas.lock().unwrap() = None;
+
+        assert!(
+            hook_fired.load(Ordering::Acquire),
+            "{label}: compact_once hook must have fired"
+        );
+        assert!(
+            matches!(first_err, DbError::Storage(_)),
+            "{label}: expected Storage error on list change, got {first_err:?}"
+        );
+        assert!(
+            writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "{label}: waiting erasure ledger must remain after list-changed error"
+        );
+        let stray_local_tseg: Vec<_> = std::fs::read_dir(writer_dir.path().join("segments"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tseg"))
+            .collect();
+        assert!(
+            stray_local_tseg.is_empty(),
+            "{label}: local staging .tseg files must be removed on list change: {stray_local_tseg:?}"
+        );
+
+        let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, &prefix);
+        let m3 = catalog
+            .load_latest()
+            .unwrap()
+            .expect("compactor manifest v3 must exist");
+        assert_eq!(
+            m3.epoch, 3,
+            "{label}: failed cold attach must not commit a fourth manifest epoch"
+        );
+        let m3_segs = m3.all_segments(mem.as_ref()).unwrap();
+        assert_eq!(m3_segs.len(), 1);
+        let merged_key = m3_segs[0].object_key.clone();
+
+        // Confirm the failed attempt deleted its own uploaded `.tseg` and `.tidx` on ListChanged
+        // and left no orphaned uploads under `{prefix}/segments/`.
+        let seg_prefix = format!("{prefix}/segments/");
+        let deleted_snapshot = hook_store.deleted_keys.lock().unwrap().clone();
+        let deleted_attempt_tsegs: Vec<&String> = deleted_snapshot
+            .iter()
+            .filter(|k| {
+                k.starts_with(&seg_prefix)
+                    && k.ends_with(".tseg")
+                    && !old_keys.contains(k)
+                    && *k != &merged_key
+            })
+            .collect();
+        assert_eq!(
+            deleted_attempt_tsegs.len(),
+            1,
+            "{label}: expected exactly one unreferenced upload .tseg deleted on ListChanged, deleted={deleted_snapshot:?}"
+        );
+        let deleted_tseg = deleted_attempt_tsegs[0];
+        let deleted_tidx = tidx_key_for_segment_key(deleted_tseg);
+        assert!(
+            deleted_snapshot.contains(&deleted_tidx),
+            "{label}: expected matching upload .tidx '{deleted_tidx}' deleted on ListChanged, deleted={deleted_snapshot:?}"
+        );
+        assert!(!mem.exists(deleted_tseg).unwrap());
+        assert!(!mem.exists(&deleted_tidx).unwrap());
+        let remaining_tsegs: Vec<String> = mem
+            .list(&seg_prefix)
+            .unwrap()
+            .into_iter()
+            .filter(|k| k.ends_with(".tseg"))
+            .collect();
+        assert_eq!(
+            remaining_tsegs.len(),
+            3,
+            "{label}: only old_keys (2) + merged_key (1) should remain under {seg_prefix}: {remaining_tsegs:?}"
+        );
+
+        // 5. Second start WITH `--object-store-primary`: cleans the compacted segment with
+        //    `a` = 0 and `b` = 5 (each once, no double count), and deletes old/merged files.
+        let mut primary_cfg =
+            DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+        primary_cfg.cold_store = Some(Arc::clone(&store));
+        primary_cfg.object_store_primary = true;
+        primary_cfg.object_store_prefix = prefix.clone();
+        primary_cfg.auto_sketch_embeddings = false;
+        primary_cfg.auto_tenant_compaction.enabled = false;
+
+        let reopened = TrajectDb::open(primary_cfg.clone())
+            .expect("second start with --object-store-primary must succeed");
+        assert!(
+            !writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists()
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"),
+            0,
+            "{label}: user a must have 0 spans"
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"),
+            5,
+            "{label}: user b must have 5 spans"
+        );
+        assert_eq!(
+            count_rows(
+                &reopened,
+                "SELECT COUNT(DISTINCT span_id) FROM spans WHERE user_id = 'b'"
+            ),
+            5,
+            "{label}: user b must have 5 distinct spans"
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+            5,
+            "{label}: total spans must be 5"
+        );
+        assert!(
+            !mem.exists(&merged_key).unwrap(),
+            "{label}: unpurged merged file '{merged_key}' must be deleted"
+        );
+        for old_k in &old_keys {
+            assert!(
+                !mem.exists(old_k).unwrap(),
+                "{label}: retired old file '{old_k}' must be deleted"
+            );
+            assert!(
+                !mem.exists(&tidx_key_for_segment_key(old_k)).unwrap(),
+                "{label}: retired old .tidx for '{old_k}' must be deleted"
+            );
+        }
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"),
+            0
+        );
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"),
+            5
+        );
+        drop(reader);
+        drop(reopened);
+
+        let third = TrajectDb::open(primary_cfg).expect("third start must stay clean");
+        assert_eq!(
+            count_rows(&third, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"),
+            0
+        );
+        assert_eq!(
+            count_rows(&third, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"),
+            5
+        );
+        drop(third);
+    }
+}

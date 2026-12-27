@@ -10066,7 +10066,9 @@ impl ColumnarStore {
                         });
 
                     if let Some(prefix) = prefix_opt {
-                        use crate::storage::compactor::{ManifestCatalog, ManifestSegmentEntry};
+                        use crate::storage::compactor::{
+                            ManifestCatalog, ManifestSegmentEntry, ReplaceSegmentsCasOutcome,
+                        };
                         let catalog = ManifestCatalog::new(store.clone(), &prefix)
                             .with_key_ring(self.key_ring.clone());
                         let latest_opt = catalog.load_latest()?;
@@ -10136,23 +10138,35 @@ impl ColumnarStore {
                                     added_cat_inputs.push(segment_to_catalog_input(new_seg, &new_rkey));
                                     uploaded_meta = Some((new_rkey, tidx_rkey));
                                 }
-                                if let Err(e) = catalog.replace_segments_cas_with_catalog_v3(
+                                match catalog.replace_segments_cas_with_catalog_v3(
                                     self.remote_manifest_writer_id.as_deref(),
                                     std::slice::from_ref(&rkey),
                                     &added_entries,
                                     &added_cat_inputs,
                                     self.flushed_lsn.max(seg.zonemap.max_lsn),
                                     16,
-                                    false,
+                                    true,
                                 ) {
-                                    for k in &uploaded_keys {
-                                        let _ = store.delete(k);
+                                    Ok(ReplaceSegmentsCasOutcome::Committed(_)) => {}
+                                    Ok(ReplaceSegmentsCasOutcome::ListChanged) => {
+                                        for k in &uploaded_keys {
+                                            let _ = store.delete(k);
+                                        }
+                                        if let Some(ref p) = created_local {
+                                            let _ = fs::remove_file(p);
+                                            let _ = fs::remove_file(tidx_path_for_segment(p));
+                                        }
+                                        return Err(DbError::Storage(format!(
+                                            "object-store manifest changed while replacing segment '{rkey}' under prefix '{prefix}'; restart with --object-store-primary to load the latest manifest"
+                                        )));
                                     }
-                                    if let Some(ref p) = created_local {
-                                        let _ = fs::remove_file(p);
-                                        let _ = fs::remove_file(tidx_path_for_segment(p));
+                                    Err(e) => {
+                                        if let Some(ref p) = created_local {
+                                            let _ = fs::remove_file(p);
+                                            let _ = fs::remove_file(tidx_path_for_segment(p));
+                                        }
+                                        return Err(e);
                                     }
-                                    return Err(e);
                                 }
                                 if let (Some(seg_arc), Some((new_rkey, tidx_rkey))) =
                                     (replacement.as_mut(), uploaded_meta)
