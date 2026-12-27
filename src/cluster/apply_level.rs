@@ -1093,7 +1093,7 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// First level at which `APPLY RETENTION` chooses, logs, and removes or soft-deletes expired span
 /// segments by exact file path rather than numeric `segment_id`, replaces or retires
 /// branch-pinned and `.tdv`-marked shared-manifest segments in Phase 3 through the shared
-/// object-store manifest only when every due living row and every locally hidden row is also due
+/// object-store manifest only when every due living row and every locally hidden row is also due, or erased in the purge ledger
 /// with hidden rows included (including `.tdv`-marked shared-manifest files with no due living row
 /// and `.tdv`-marked or pinned zero-live shared-manifest files of any age whose hidden rows all
 /// pass the due-or-erased test — where a hidden row passes via the purge ledger at or above the
