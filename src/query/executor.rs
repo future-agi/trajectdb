@@ -33018,7 +33018,7 @@ fn is_temporal_cast_target(target_type: &str) -> bool {
         || low.starts_with("timestamptz(")
 }
 
-fn expr_contains_volatile_function(expr: &Expr) -> bool {
+pub(crate) fn expr_contains_volatile_function(expr: &Expr) -> bool {
     match expr {
         Expr::Function { name, args } => {
             is_volatile_function_name(name)
@@ -102656,7 +102656,7 @@ fn extract_const_interval_args(expr: &Expr) -> Option<(i64, String)> {
 /// `TODAY()`, `YESTERDAY()`) with a single fixed `query_now_ns` literal per query so relative
 /// time bounds (`start_ns >= now() - INTERVAL 6 HOUR`) fold into exact literals before zonemap
 /// segment pruning, row-group pruning, and vectorized SIMD prefiltering.
-fn fold_query_clock_consts(expr: Expr, query_now_ns: i64) -> Expr {
+pub(crate) fn fold_query_clock_consts(expr: Expr, query_now_ns: i64) -> Expr {
     const DAY_NS: i64 = 86_400_000_000_000;
     match expr {
         Expr::Function { name, args } => {
