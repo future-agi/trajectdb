@@ -261,6 +261,57 @@ type Position = (usize, usize);
 type Ranked = Vec<(Position, Option<f64>, Option<f64>)>;
 /// One filtered row's leg values: BM25 score and vector distance, each if present.
 type RowLegs = Option<(Option<f64>, Option<f64>)>;
+/// LWW ordering key for one stored span copy.
+type SpanRank = (
+    u64,
+    bool,
+    (u8, crate::storage::columnar_seg::SegmentWriteOrderKey),
+    usize,
+);
+
+/// Per-scope query memory guard for multi-part span assembly; disabled inside replicated entries
+/// (`skip_eval_budget_active()`) so replicas with different flush or merge boundaries never
+/// diverge on memory limits.
+struct PartListBudget<'a> {
+    qctx: &'a QueryExecutionContext,
+    bytes: usize,
+    active: bool,
+}
+
+impl<'a> PartListBudget<'a> {
+    fn new(qctx: &'a QueryExecutionContext, active: bool) -> Self {
+        Self {
+            qctx,
+            bytes: 0,
+            active,
+        }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<()> {
+        if self.active && bytes > 0 {
+            self.qctx.reserve_memory(bytes)?;
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: usize) {
+        if self.active && bytes > 0 {
+            let sub = bytes.min(self.bytes);
+            self.qctx.release_memory(sub);
+            self.bytes -= sub;
+        }
+    }
+}
+
+impl Drop for PartListBudget<'_> {
+    fn drop(&mut self) {
+        if self.active && self.bytes > 0 {
+            self.qctx.release_memory(self.bytes);
+            self.bytes = 0;
+        }
+    }
+}
 
 pub(super) fn plan(stmt: &SelectStmt) -> Option<HybridOrderSpec> {
     let spec = crate::query::planner::extract_hybrid_order_spec(stmt)?;
@@ -324,6 +375,10 @@ pub(super) struct Snapshot {
     eval_lsm_snap: Option<crate::storage::eval_lsm::EvalLsmLinkedSnapshot>,
     ivf: Option<Arc<IvfVectorIndex>>,
     write_order: bool,
+    /// Newest-first physical positions for each live multi-part span assembled during `query`.
+    parts: Vec<Vec<Position>>,
+    /// Contiguous ranges in `parts` batched by the newest part's row group (or 256 if in memory).
+    part_batches: Vec<std::ops::Range<usize>>,
 }
 
 #[derive(Clone)]
@@ -956,7 +1011,110 @@ impl Snapshot {
             eval_lsm_snap,
             ivf,
             write_order: guard.columnar.write_order(),
+            parts: Vec::new(),
+            part_batches: Vec::new(),
         })
+    }
+
+    /// Join a newest-first list of part positions with [`SpanLwwMerger`], ranking each part by its
+    /// position in the list (`(list.len() - k) as u128`, never `segment_id`).
+    fn join_positions(
+        &self,
+        list: &[Position],
+        mut read_seg: impl FnMut(Position) -> Result<Span>,
+    ) -> Result<Span> {
+        let len = list.len();
+        let mut iter = list.iter().enumerate();
+        let (first_k, &first_pos) = iter
+            .next()
+            .ok_or_else(|| DbError::Corruption("empty span part list".into()))?;
+        let first = if first_pos.0 == self.segments.len() {
+            (*self.mem[first_pos.1]).clone()
+        } else {
+            read_seg(first_pos)?
+        };
+        let mut merger = crate::model::span::SpanLwwMerger::new(
+            span_lww_version(&first),
+            span_is_lww_deleted(&first),
+            (len - first_k) as u128,
+            first,
+        );
+        for (k, &pos) in iter {
+            let sp = if pos.0 == self.segments.len() {
+                (*self.mem[pos.1]).clone()
+            } else {
+                read_seg(pos)?
+            };
+            merger.push(
+                span_lww_version(&sp),
+                span_is_lww_deleted(&sp),
+                (len - k) as u128,
+                sp,
+            );
+        }
+        let (_, _, _, merged) = merger.finalize();
+        Ok(merged)
+    }
+
+    /// Group `self.parts` (already sorted by newest part position `list[0]`) into contiguous
+    /// batches: all lists whose newest part lies in one row group, or 256 if newest part is in
+    /// memory.
+    fn build_part_batches(&self) -> Result<Vec<std::ops::Range<usize>>> {
+        const MEM_PART_BATCH: usize = 256;
+        let mut batches = Vec::new();
+        let mut i = 0usize;
+        while i < self.parts.len() {
+            let seg_num = self.parts[i][0].0;
+            let mut seg_end = i + 1;
+            while seg_end < self.parts.len() && self.parts[seg_end][0].0 == seg_num {
+                seg_end += 1;
+            }
+            if seg_num == self.segments.len() {
+                while i < seg_end {
+                    let j = (i + MEM_PART_BATCH).min(seg_end);
+                    batches.push(i..j);
+                    i = j;
+                }
+                continue;
+            }
+            let seg = &self.segments[seg_num];
+            if !seg.has_row_groups() {
+                batches.push(i..seg_end);
+                i = seg_end;
+                continue;
+            }
+            let dir = seg.read_row_group_dir()?;
+            let mut rg_cur = 0usize;
+            while i < seg_end {
+                let row = self.parts[i][0].1;
+                while rg_cur < dir.len() {
+                    let end = (dir[rg_cur].start_row as usize)
+                        .saturating_add(dir[rg_cur].row_count as usize);
+                    if end <= row {
+                        rg_cur += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(meta) = dir.get(rg_cur) {
+                    let rg_start = meta.start_row as usize;
+                    let rg_end = rg_start.saturating_add(meta.row_count as usize);
+                    if row >= rg_start && row < rg_end {
+                        let mut j = i + 1;
+                        while j < seg_end && self.parts[j][0].1 < rg_end {
+                            j += 1;
+                        }
+                        batches.push(i..j);
+                        i = j;
+                        continue;
+                    }
+                }
+                let j = (i + crate::storage::columnar_seg::ROW_GROUP_ROWS).min(seg_end);
+                batches.push(i..j);
+                i = j;
+            }
+        }
+        Ok(batches)
     }
 
     /// The segment iterator skips deleted spans. Track physical positions for
@@ -965,79 +1123,149 @@ impl Snapshot {
         &self,
         hints: Option<&PushdownHints>,
         candidates: Option<&HashSet<Id>>,
+        skip_singles: bool,
         qctx: &QueryExecutionContext,
         mut f: impl FnMut(Position, Span) -> Result<()>,
     ) -> Result<usize> {
         let mut scanned = 0;
-        for (seg_num, seg) in self.segments.iter().enumerate() {
-            qctx.check()?;
-            // trust a legacy segment's zone map only after its whole-file CRC.
-            seg.verify_legacy_crc_before_prune()?;
-            if hints.is_some_and(|h| !segment_may_match(&seg.zonemap, h, true)) {
-                continue;
-            }
-            scanned += 1;
-            if let Some(ids) = candidates {
-                // Fully covered IVF search: verify only matching identities.
-                // Keep the row buffer bounded even if many rows share a trace.
-                use crate::storage::columnar_seg::ColMask;
-                let bytes = (seg.zonemap.row_count as usize).saturating_mul(24);
-                qctx.reserve_memory(bytes)?;
-                let cols =
-                    seg.read_projected_columns(ColMask(ColMask::TRACE_ID | ColMask::SPAN_ID))?;
-                let traces = cols
-                    .trace_ids
-                    .as_deref()
-                    .ok_or_else(|| DbError::Corruption("missing trace ids".into()))?;
-                let spans = cols
-                    .span_ids
-                    .as_deref()
-                    .ok_or_else(|| DbError::Corruption("missing span ids".into()))?;
-                let mut matching =
-                    traces
-                        .iter()
-                        .zip(spans)
-                        .enumerate()
-                        .filter_map(|(i, (&t, &s))| {
-                            (ids.contains(&(t, s)) && !seg.is_row_deleted(i)).then_some(i as u32)
-                        });
-                loop {
-                    qctx.check()?;
-                    let positions: Vec<_> = matching.by_ref().take(128).collect();
-                    if positions.is_empty() {
-                        break;
-                    }
-                    let rows = seg.read_spans_at_rows(&positions)?;
-                    if rows.len() != positions.len() {
-                        return Err(DbError::Corruption("IVF candidate count mismatch".into()));
-                    }
-                    for (row, sp) in positions.into_iter().zip(rows) {
-                        f((seg_num, row as usize), sp)?;
-                    }
-                }
-                qctx.release_memory(bytes);
-                continue;
-            }
-            let mut row = 0;
-            seg.for_each_row_group(None, None, |batch| {
+        let has_parts = !self.parts.is_empty();
+        let mut touched_segs = if has_parts {
+            vec![false; self.segments.len()]
+        } else {
+            Vec::new()
+        };
+        if !skip_singles {
+            for (seg_num, seg) in self.segments.iter().enumerate() {
                 qctx.check()?;
-                for sp in batch {
-                    while seg.is_row_deleted(row) {
+                // trust a legacy segment's zone map only after its whole-file CRC.
+                seg.verify_legacy_crc_before_prune()?;
+                if hints.is_some_and(|h| !segment_may_match(&seg.zonemap, h, true)) {
+                    continue;
+                }
+                scanned += 1;
+                if has_parts {
+                    touched_segs[seg_num] = true;
+                }
+                if let Some(ids) = candidates {
+                    // Fully covered IVF search: verify only matching identities.
+                    // Keep the row buffer bounded even if many rows share a trace.
+                    use crate::storage::columnar_seg::ColMask;
+                    let bytes = (seg.zonemap.row_count as usize).saturating_mul(24);
+                    qctx.reserve_memory(bytes)?;
+                    let cols =
+                        seg.read_projected_columns(ColMask(ColMask::TRACE_ID | ColMask::SPAN_ID))?;
+                    let traces = cols
+                        .trace_ids
+                        .as_deref()
+                        .ok_or_else(|| DbError::Corruption("missing trace ids".into()))?;
+                    let spans = cols
+                        .span_ids
+                        .as_deref()
+                        .ok_or_else(|| DbError::Corruption("missing span ids".into()))?;
+                    let mut matching =
+                        traces
+                            .iter()
+                            .zip(spans)
+                            .enumerate()
+                            .filter_map(|(i, (&t, &s))| {
+                                (ids.contains(&(t, s)) && !seg.is_row_deleted(i)).then_some(i as u32)
+                            });
+                    loop {
+                        qctx.check()?;
+                        let positions: Vec<_> = matching.by_ref().take(128).collect();
+                        if positions.is_empty() {
+                            break;
+                        }
+                        let rows = seg.read_spans_at_rows(&positions)?;
+                        if rows.len() != positions.len() {
+                            return Err(DbError::Corruption("IVF candidate count mismatch".into()));
+                        }
+                        for (row, sp) in positions.into_iter().zip(rows) {
+                            f((seg_num, row as usize), sp)?;
+                        }
+                    }
+                    qctx.release_memory(bytes);
+                    continue;
+                }
+                let mut row = 0;
+                seg.for_each_row_group(None, None, |batch| {
+                    qctx.check()?;
+                    for sp in batch {
+                        while seg.is_row_deleted(row) {
+                            row += 1;
+                        }
+                        f((seg_num, row), sp)?;
                         row += 1;
                     }
-                    f((seg_num, row), sp)?;
-                    row += 1;
-                }
-                Ok(true)
-            })?;
+                    Ok(true)
+                })?;
+            }
+            for (i, sp) in self.mem.iter().enumerate() {
+                qctx.check()?;
+                f((self.segments.len(), i), (**sp).clone())?;
+            }
         }
-        for (i, sp) in self.mem.iter().enumerate() {
-            qctx.check()?;
-            f((self.segments.len(), i), (**sp).clone())?;
+        if has_parts {
+            // Join multi-part spans after memory rows. WHERE pushdown hints never skip files
+            // referenced by a multi-part span because predicate fields may live in an older part.
+            let charge_parts = !crate::cluster::apply_level::skip_eval_budget_active();
+            for range in &self.part_batches {
+                qctx.check()?;
+                let mut seg_rows: std::collections::BTreeMap<usize, Vec<usize>> =
+                    std::collections::BTreeMap::new();
+                for list in &self.parts[range.clone()] {
+                    for &(seg_num, row_idx) in list {
+                        if seg_num < self.segments.len() {
+                            if !touched_segs[seg_num] {
+                                touched_segs[seg_num] = true;
+                                scanned += 1;
+                            }
+                            seg_rows.entry(seg_num).or_default().push(row_idx);
+                        }
+                    }
+                }
+                let mut batch_mem = PartListBudget::new(qctx, charge_parts);
+                let mut fetched: HashMap<Position, Span> = HashMap::new();
+                for (seg_num, mut rows) in seg_rows {
+                    qctx.check()?;
+                    rows.sort_unstable();
+                    rows.dedup();
+                    batch_mem.reserve(
+                        rows.len()
+                            .saturating_mul(std::mem::size_of::<(Position, Span)>()),
+                    )?;
+                    let seg = &self.segments[seg_num];
+                    let mut extra_bytes = 0usize;
+                    seg.visit_live_span_rows(&rows, |row_idx, sp| {
+                        extra_bytes = extra_bytes
+                            .saturating_add(sp.output_text.len())
+                            .saturating_add(sp.embedding.as_ref().map_or(0, |e| e.len() * 4));
+                        fetched.insert((seg_num, row_idx), sp);
+                    })?;
+                    batch_mem.reserve(extra_bytes)?;
+                }
+                for i in range.clone() {
+                    qctx.check()?;
+                    let list = &self.parts[i];
+                    let merged = self.join_positions(list, |pos| {
+                        fetched
+                            .remove(&pos)
+                            .ok_or_else(|| DbError::Corruption("missing multi-part span row".into()))
+                    })?;
+                    if candidates
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&(merged.trace_id, merged.span_id)))
+                    {
+                        f((self.segments.len() + 1, i), merged)?;
+                    }
+                }
+                drop(fetched);
+                drop(batch_mem);
+            }
         }
         Ok(scanned)
     }
-    fn rank(&self, pos: Position, sp: &Span) -> (u64, bool, (u8, crate::storage::columnar_seg::SegmentWriteOrderKey), usize) {
+    fn rank(&self, pos: Position, sp: &Span) -> SpanRank {
         (
             span_lww_version(sp),
             span_is_lww_deleted(sp),
@@ -1055,8 +1283,20 @@ impl Snapshot {
         if let Some(seg) = self.segments.get(pos.0) {
             seg.read_span_at(pos.1)?
                 .ok_or_else(|| DbError::Corruption("missing vector winner".into()))
-        } else {
+        } else if pos.0 == self.segments.len() {
             Ok((*self.mem[pos.1]).clone())
+        } else {
+            let list = self
+                .parts
+                .get(pos.1)
+                .ok_or_else(|| DbError::Corruption("missing vector multi-part winner".into()))?;
+            self.join_positions(list, |p| {
+                self.segments
+                    .get(p.0)
+                    .ok_or_else(|| DbError::Corruption("missing multi-part segment".into()))?
+                    .read_span_at(p.1)?
+                    .ok_or_else(|| DbError::Corruption("missing vector winner".into()))
+            })
         }
     }
 
@@ -1111,7 +1351,7 @@ impl Snapshot {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn query(
-        &self,
+        &mut self,
         stmt: &SelectStmt,
         spec: &HybridOrderSpec,
         ctx: &mut EvalContext,
@@ -1120,6 +1360,8 @@ impl Snapshot {
         qctx: &QueryExecutionContext,
         start: Instant,
     ) -> Result<QueryResult> {
+        self.parts.clear();
+        self.part_batches.clear();
         let mut replicated_qctx;
         let qctx = if crate::cluster::apply_level::forwarded_apply_level()
             .is_some_and(|l| l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS)
@@ -1131,6 +1373,11 @@ impl Snapshot {
         } else {
             qctx
         };
+        let join_parts = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS,
+        );
+        let charge_parts = !crate::cluster::apply_level::skip_eval_budget_active();
+        let mut parts_mem = PartListBudget::new(qctx, charge_parts);
         let k = stmt.offset.saturating_add(stmt.limit.unwrap()).max(1);
         let metric = spec.vector_metric.unwrap();
         let qvec = spec.query_vector.as_deref().unwrap();
@@ -1138,37 +1385,125 @@ impl Snapshot {
         if let Some(w) = &stmt.where_clause {
             crate::query::planner::extract_pushdown_hints(w, &mut hints);
         }
-        let mut winners = HashMap::new();
+        let mut winners: HashMap<SpanLwwKey, (SpanRank, Position, bool)> = HashMap::new();
         if self.lww {
-            self.visit(None, None, qctx, |pos, sp| {
+            let mut raw_parts: HashMap<SpanLwwKey, (usize, Vec<(SpanRank, Position)>)> =
+                HashMap::new();
+            self.visit(None, None, false, qctx, |pos, sp| {
                 let key = sp.lww_key();
                 let rank = self.rank(pos, &sp);
-                if let Some(old) = winners.get_mut(&key) {
-                    if rank > *old {
-                        *old = rank;
+                let partial = join_parts && !rank.1 && sp.has_incomplete_partial_mask();
+                if let Some((old_rank, old_pos, old_partial)) = winners.get_mut(&key) {
+                    if rank > *old_rank {
+                        let prev = (*old_rank, *old_pos);
+                        *old_rank = rank;
+                        *old_pos = pos;
+                        *old_partial = partial;
+                        if join_parts {
+                            if partial {
+                                match raw_parts.entry(key) {
+                                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                                        let delta = std::mem::size_of::<(SpanRank, Position)>();
+                                        parts_mem.reserve(delta)?;
+                                        let (charged, list) = e.get_mut();
+                                        *charged = charged.saturating_add(delta);
+                                        list.push((rank, pos));
+                                    }
+                                    std::collections::hash_map::Entry::Vacant(e) => {
+                                        let cost = 128
+                                            + e.key().tenant_scope.len()
+                                            + e.key().raw_span_id.as_ref().map_or(0, String::len)
+                                            + 2 * std::mem::size_of::<(SpanRank, Position)>();
+                                        parts_mem.reserve(cost)?;
+                                        e.insert((cost, vec![prev, (rank, pos)]));
+                                    }
+                                }
+                            } else if let Some((charged, _)) = raw_parts.remove(&key) {
+                                parts_mem.release(charged);
+                            }
+                        }
+                    } else if join_parts && *old_partial {
+                        let best = (*old_rank, *old_pos);
+                        match raw_parts.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                let delta = std::mem::size_of::<(SpanRank, Position)>();
+                                parts_mem.reserve(delta)?;
+                                let (charged, list) = e.get_mut();
+                                *charged = charged.saturating_add(delta);
+                                list.push((rank, pos));
+                            }
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let cost = 128
+                                    + e.key().tenant_scope.len()
+                                    + e.key().raw_span_id.as_ref().map_or(0, String::len)
+                                    + 2 * std::mem::size_of::<(SpanRank, Position)>();
+                                parts_mem.reserve(cost)?;
+                                e.insert((cost, vec![best, (rank, pos)]));
+                            }
+                        }
                     }
                 } else {
                     qctx.reserve_memory(
                         256 + key.tenant_scope.len()
                             + key.raw_span_id.as_ref().map_or(0, String::len),
                     )?;
-                    winners.insert(key, rank);
+                    winners.insert(key, (rank, pos, partial));
                 }
                 Ok(())
             })?;
-            if !self.lww_tombstones.is_empty() && !winners.is_empty() {
-                let tombs = self
-                    .lww_tombstones
-                    .lookup_many(winners.keys(), self.key_ring.as_ref())?;
-                if !tombs.is_empty() {
-                    winners.retain(|k, &mut (ver, _, _, _)| tombs.get(k).is_none_or(|&tv| ver > tv));
+            let tombs = if !self.lww_tombstones.is_empty() && !winners.is_empty() {
+                self.lww_tombstones
+                    .lookup_many(winners.keys(), self.key_ring.as_ref())?
+            } else {
+                HashMap::new()
+            };
+            if !tombs.is_empty() {
+                winners.retain(|k, &mut ((ver, _, _, _), _, _)| {
+                    tombs.get(k).is_none_or(|&tv| ver > tv)
+                });
+            }
+            if !raw_parts.is_empty() {
+                let mut part_lists: Vec<Vec<Position>> = Vec::new();
+                for (key, (charged, mut list)) in raw_parts {
+                    list.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                    let tomb_ver = tombs.get(&key).copied();
+                    let cut = list
+                        .iter()
+                        .position(|(r, _)| r.1 || tomb_ver.is_some_and(|tv| r.0 <= tv))
+                        .unwrap_or(list.len());
+                    list.truncate(cut);
+                    if list.len() <= 1 {
+                        parts_mem.release(charged);
+                        continue;
+                    }
+                    winners.remove(&key);
+                    let positions: Vec<Position> = list.into_iter().map(|(_, p)| p).collect();
+                    let keep_cost = std::mem::size_of::<Vec<Position>>()
+                        + positions.len().saturating_mul(std::mem::size_of::<Position>());
+                    if charged > keep_cost {
+                        parts_mem.release(charged - keep_cost);
+                    } else {
+                        parts_mem.reserve(keep_cost - charged)?;
+                    }
+                    part_lists.push(positions);
                 }
+                part_lists.sort_unstable_by_key(|list| list[0]);
+                self.parts = part_lists;
+                self.part_batches = self.build_part_batches()?;
+                parts_mem.reserve(
+                    self.part_batches
+                        .len()
+                        .saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()),
+                )?;
             }
         }
-        let live = |pos, sp: &Span| {
+        let skip_singles = self.lww && winners.is_empty();
+        let live = |pos: Position, sp: &Span| {
             !self.lww
+                || pos.0 > self.segments.len()
                 || (!span_is_lww_deleted(sp)
-                    && winners.get(&sp.lww_key()) == Some(&self.rank(pos, sp)))
+                    && winners.get(&sp.lww_key()).map(|(r, _, _)| r)
+                        == Some(&self.rank(pos, sp)))
         };
         let row_for = |sp: &Span| {
             let mut row = span_to_row_with_exts(sp, extensions);
@@ -1232,7 +1567,7 @@ impl Snapshot {
         // Corpus statistics are computed before the WHERE restriction, but
         // only over spans visible under the caller's policies.
         if let (Some(p), Some(acc)) = (&parsed, &mut stats) {
-            self.visit(None, None, qctx, |pos, mut sp| {
+            self.visit(None, None, skip_singles, qctx, |pos, mut sp| {
                 if !live(pos, &sp) {
                     return Ok(());
                 }
@@ -1376,7 +1711,7 @@ impl Snapshot {
             && let Some(mut fusion) =
                 RrfWindows::new(k, spec.rrf_k, spec.bm25_weight, spec.vec_weight)
         {
-            let first = self.visit(Some(&hints), None, qctx, |pos, mut sp| {
+            let first = self.visit(Some(&hints), None, skip_singles, qctx, |pos, mut sp| {
                 let id = (sp.trace_id, sp.span_id);
                 if let Some((score, dist)) = eval_row(pos, &mut sp)? {
                     fusion.observe(id, pos, score, dist, qctx)?;
@@ -1398,7 +1733,7 @@ impl Snapshot {
             if fusion.needs_count() {
                 record_width_stats.set(false);
                 fusion.start_count(qctx)?;
-                self.visit(Some(&hints), None, qctx, |pos, mut sp| {
+                self.visit(Some(&hints), None, skip_singles, qctx, |pos, mut sp| {
                     let id = (sp.trace_id, sp.span_id);
                     if let Some((score, dist)) = eval_row(pos, &mut sp)? {
                         fusion.count(id, score, dist, qctx)?;
@@ -1441,7 +1776,7 @@ impl Snapshot {
                 None
             };
             let scanned = loop {
-                let scanned = self.visit(Some(&hints), restrict.as_ref(), qctx, |pos, mut sp| {
+                let scanned = self.visit(Some(&hints), restrict.as_ref(), skip_singles, qctx, |pos, mut sp| {
                     let id = (sp.trace_id, sp.span_id);
                     if restrict.as_ref().is_some_and(|ids| !ids.contains(&id)) {
                         return Ok(());
@@ -1619,6 +1954,9 @@ impl Snapshot {
             extra.hybrid_rrf_scores = Some(Arc::new((key, rrf)));
             extra.hybrid_bm25_scores = Some(Arc::new((column, query.clone(), bm)));
         }
+        self.parts.clear();
+        self.part_batches.clear();
+        drop(parts_mem);
         let fields = super::builtin_wildcard_columns("spans", extensions);
         let (columns, projected) =
             execute_projection_with_source(stmt, &fields, output, ctx, None)?;
@@ -2314,7 +2652,7 @@ mod rrf_window_tests {
         };
         let spec = plan(&stmt).expect("RRF query must plan on vector_topk");
         let qctx = QueryExecutionContext::new(None, 24 * 1024, None);
-        let snap = {
+        let mut snap = {
             let guard = db.inner.read().unwrap();
             Snapshot::capture(&guard, &spec, &qctx).unwrap()
         };
@@ -2437,7 +2775,7 @@ mod rrf_window_tests {
 
         let run_with_budget = |budget: usize| -> (Result<QueryResult>, usize) {
             let qctx = QueryExecutionContext::new(None, budget, None);
-            let snap = {
+            let mut snap = {
                 let guard = db.inner.read().unwrap();
                 Snapshot::capture(&guard, &spec, &qctx).unwrap()
             };
@@ -2766,7 +3104,7 @@ mod rrf_window_tests {
 
         // 1. Without a width report attached: windowed RRF rejects with InvalidArgument naming 4 and 8.
         let qctx_err = QueryExecutionContext::new(None, 32 * 1024, None);
-        let snap_err = {
+        let mut snap_err = {
             let guard = db.inner.read().unwrap();
             Snapshot::capture(&guard, &spec, &qctx_err).unwrap()
         };
@@ -2790,7 +3128,7 @@ mod rrf_window_tests {
         let report = Arc::new(Mutex::new(VectorWidthReport::default()));
         let mut qctx_rep = QueryExecutionContext::new(None, 32 * 1024, None);
         qctx_rep.vector_width_report = Some(Arc::clone(&report));
-        let snap_rep = {
+        let mut snap_rep = {
             let guard = db.inner.read().unwrap();
             Snapshot::capture(&guard, &spec, &qctx_rep).unwrap()
         };
@@ -3008,6 +3346,603 @@ mod rrf_window_tests {
                 "expected InvalidArgument from CAST('n/a' AS Date) at level 3, got: {err:?}"
             );
         });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn parse_span_json(raw: &str) -> Span {
+        let val = crate::codec::json::parse(raw).expect("valid span JSON");
+        Span::from_json(&val).expect("Span::from_json")
+    }
+
+    fn query_string_col(db: &crate::engine::TrajectDb, sql: &str) -> Vec<String> {
+        db.query(sql)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| match &r[0] {
+                JsonValue::String(s) => s.clone(),
+                other => panic!("expected String for `{sql}`, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn span_parts_vector_topk_level_gate_and_delete_parity() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_VECTOR_RANK_READS_ROWS};
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let part1 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","embedding":[1,0,0],"start_ns":1760000000000000000}"#;
+        let part2 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"status":"OK"}"#;
+        let other = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b8","name":"other","embedding":[0,1,0],"start_ns":1760000000000000000}"#;
+        let delete_sql = "DELETE FROM t WHERE name IN (SELECT name FROM spans ORDER BY COSINE_DISTANCE(embedding, [1,0,0]) LIMIT 1)";
+
+        let setup_pair = |tag: &str| {
+            let dir_a = std::env::temp_dir().join(format!(
+                "tdb_span_parts_l3_a_{tag}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let dir_b = std::env::temp_dir().join(format!(
+                "tdb_span_parts_l3_b_{tag}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+            let mut cfg_a = DbConfig::new(&dir_a);
+            cfg_a.enable_query_cache = false;
+            cfg_a.auto_sketch_embeddings = false;
+            let mut cfg_b = DbConfig::new(&dir_b);
+            cfg_b.enable_query_cache = false;
+            cfg_b.auto_sketch_embeddings = false;
+            let db_a = TrajectDb::open(cfg_a).unwrap();
+            let db_b = TrajectDb::open(cfg_b).unwrap();
+            for db in [&db_a, &db_b] {
+                db.query("CREATE TABLE t (name String) ENGINE = MergeTree ORDER BY name")
+                    .unwrap();
+                db.query("INSERT INTO t (name) VALUES ('chat'), ('other')")
+                    .unwrap();
+                db.ingest_spans(vec![parse_span_json(part1)]).unwrap();
+                db.flush().unwrap();
+                db.ingest_spans(vec![parse_span_json(part2), parse_span_json(other)])
+                    .unwrap();
+                db.flush().unwrap();
+            }
+            // Server B merges its two files; Server A keeps parts split across two files.
+            db_b.query("VACUUM").unwrap();
+            (dir_a, db_a, dir_b, db_b)
+        };
+
+        // Direct query outside a replicated entry always joins multi-part spans.
+        {
+            let (dir_a, db_a, dir_b, db_b) = setup_pair("direct");
+            assert_eq!(
+                query_string_col(
+                    &db_a,
+                    "SELECT name FROM spans ORDER BY COSINE_DISTANCE(embedding, [1,0,0]) LIMIT 1"
+                ),
+                vec!["chat"]
+            );
+            assert_eq!(
+                query_string_col(
+                    &db_b,
+                    "SELECT name FROM spans ORDER BY COSINE_DISTANCE(embedding, [1,0,0]) LIMIT 1"
+                ),
+                vec!["chat"]
+            );
+            drop((db_a, db_b));
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+        }
+
+        // Levels 1 and 2 keep legacy single-row behaviour (A keeps `chat`, B keeps `other`).
+        for level in [1u32, 2u32] {
+            let (dir_a, db_a, dir_b, db_b) = setup_pair(&format!("l{level}"));
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 10 + level as u64, || {
+                let _s = ApplyLevelScope::enter(level);
+                db_a.query_as_role_replicated_apply(delete_sql, None).unwrap();
+            });
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 20 + level as u64, || {
+                let _s = ApplyLevelScope::enter(level);
+                db_b.query_as_role_replicated_apply(delete_sql, None).unwrap();
+            });
+            assert_eq!(
+                query_string_col(&db_a, "SELECT name FROM t ORDER BY name ASC"),
+                vec!["chat"],
+                "level {level}: unmerged server A must keep legacy single-row result"
+            );
+            assert_eq!(
+                query_string_col(&db_b, "SELECT name FROM t ORDER BY name ASC"),
+                vec!["other"],
+                "level {level}: merged server B keeps only `other`"
+            );
+            drop((db_a, db_b));
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+        }
+
+        // Level 3 joins multi-part spans: both A and B delete `chat` and keep only `other`.
+        {
+            let (dir_a, db_a, dir_b, db_b) = setup_pair("l3");
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 30, || {
+                let _s = ApplyLevelScope::enter(LEVEL_VECTOR_RANK_READS_ROWS);
+                db_a.query_as_role_replicated_apply(delete_sql, None).unwrap();
+            });
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, || {
+                let _s = ApplyLevelScope::enter(LEVEL_VECTOR_RANK_READS_ROWS);
+                db_b.query_as_role_replicated_apply(delete_sql, None).unwrap();
+            });
+            assert_eq!(
+                query_string_col(&db_a, "SELECT name FROM t ORDER BY name ASC"),
+                vec!["other"],
+                "level 3: unmerged server A must delete `chat` and keep only `other`"
+            );
+            assert_eq!(
+                query_string_col(&db_b, "SELECT name FROM t ORDER BY name ASC"),
+                vec!["other"],
+                "level 3: merged server B must delete `chat` and keep only `other`"
+            );
+            drop((db_a, db_b));
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+        }
+    }
+
+    #[test]
+    fn span_parts_vector_topk_status_override_both_orders_before_and_after_vacuum() {
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let sql = "SELECT name, status FROM spans ORDER BY COSINE_DISTANCE(embedding, [1,0,0]) LIMIT 1";
+        let read_pair = |db: &TrajectDb| -> (String, String) {
+            let res = db.query(sql).unwrap();
+            assert_eq!(res.rows.len(), 1, "expected 1 row, got {:?}", res.rows);
+            (
+                res.rows[0][0].as_str().unwrap().to_string(),
+                res.rows[0][1].as_str().unwrap().to_string(),
+            )
+        };
+
+        // Order A: part 1 has name + embedding + ERROR, part 2 has OK (no versions).
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_span_parts_status_a_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            let p1 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","embedding":[1,0,0],"status":"ERROR","start_ns":1760000000000000000}"#;
+            let p2 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","status":"OK","start_ns":1760000000000000000}"#;
+            db.ingest_spans(vec![parse_span_json(p1)]).unwrap();
+            db.flush().unwrap();
+            db.ingest_spans(vec![parse_span_json(p2)]).unwrap();
+            db.flush().unwrap();
+            assert_eq!(read_pair(&db), ("chat".into(), "OK".into()));
+            db.query("VACUUM").unwrap();
+            assert_eq!(read_pair(&db), ("chat".into(), "OK".into()));
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Order B: status first (part 1 ERROR -> part 2 OK, or part 1 OK), name + embedding later.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_span_parts_status_b_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            let p1 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","status":"OK","start_ns":1760000000000000000}"#;
+            let p2 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","embedding":[1,0,0],"start_ns":1760000000000000000}"#;
+            db.ingest_spans(vec![parse_span_json(p1)]).unwrap();
+            db.flush().unwrap();
+            db.ingest_spans(vec![parse_span_json(p2)]).unwrap();
+            db.flush().unwrap();
+            assert_eq!(read_pair(&db), ("chat".into(), "OK".into()));
+            db.query("VACUUM").unwrap();
+            assert_eq!(read_pair(&db), ("chat".into(), "OK".into()));
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn span_parts_vector_topk_embedding_only_part2_select_and_level3_delete() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_VECTOR_RANK_READS_ROWS};
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let part1 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","start_ns":1760000000000000000}"#;
+        let part2 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"embedding":[1,0,0]}"#;
+        let other = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b8","name":"other","embedding":[0,1,0],"start_ns":1760000000000000000}"#;
+        let select_sql = "SELECT name FROM spans ORDER BY COSINE_DISTANCE(embedding, [1,0,0]) LIMIT 1";
+        let delete_sql = "DELETE FROM t WHERE name IN (SELECT name FROM spans ORDER BY COSINE_DISTANCE(embedding, [1,0,0]) LIMIT 1)";
+
+        let dir_a = std::env::temp_dir().join(format!(
+            "tdb_span_parts_emb2_a_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let dir_b = std::env::temp_dir().join(format!(
+            "tdb_span_parts_emb2_b_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let mut cfg_a = DbConfig::new(&dir_a);
+        cfg_a.enable_query_cache = false;
+        cfg_a.auto_sketch_embeddings = false;
+        let mut cfg_b = DbConfig::new(&dir_b);
+        cfg_b.enable_query_cache = false;
+        cfg_b.auto_sketch_embeddings = false;
+        let db_a = TrajectDb::open(cfg_a).unwrap();
+        let db_b = TrajectDb::open(cfg_b).unwrap();
+
+        for db in [&db_a, &db_b] {
+            db.query("CREATE TABLE t (name String) ENGINE = MergeTree ORDER BY name")
+                .unwrap();
+            db.query("INSERT INTO t (name) VALUES ('chat'), ('other')")
+                .unwrap();
+            db.ingest_spans(vec![parse_span_json(part1)]).unwrap();
+            db.flush().unwrap();
+            db.ingest_spans(vec![parse_span_json(part2), parse_span_json(other)])
+                .unwrap();
+            db.flush().unwrap();
+        }
+        db_b.query("VACUUM").unwrap();
+
+        assert_eq!(query_string_col(&db_a, select_sql), vec!["chat"]);
+        assert_eq!(query_string_col(&db_b, select_sql), vec!["chat"]);
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 40, || {
+            let _s = ApplyLevelScope::enter(LEVEL_VECTOR_RANK_READS_ROWS);
+            db_a.query_as_role_replicated_apply(delete_sql, None).unwrap();
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+            let _s = ApplyLevelScope::enter(LEVEL_VECTOR_RANK_READS_ROWS);
+            db_b.query_as_role_replicated_apply(delete_sql, None).unwrap();
+        });
+        assert_eq!(
+            query_string_col(&db_a, "SELECT name FROM t ORDER BY name ASC"),
+            vec!["other"]
+        );
+        assert_eq!(
+            query_string_col(&db_b, "SELECT name FROM t ORDER BY name ASC"),
+            vec!["other"]
+        );
+
+        drop((db_a, db_b));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn span_parts_vector_topk_where_model_from_part1_no_file_skip() {
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_span_parts_where_model_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let p1 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","embedding":[1,0,0],"start_ns":1760000000000000000}"#;
+        let p2 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","status":"OK","start_ns":1760000000000000000}"#;
+        let other = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b8","name":"other","model":"other-model","embedding":[0,1,0],"start_ns":1760000000000000000}"#;
+
+        db.ingest_spans(vec![parse_span_json(p1)]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![parse_span_json(p2), parse_span_json(other)])
+            .unwrap();
+        db.flush().unwrap();
+
+        let rows = query_string_col(
+            &db,
+            "SELECT name FROM spans WHERE model = 'gpt-4o' ORDER BY COSINE_DISTANCE(embedding, [1,0,0]) LIMIT 5",
+        );
+        assert_eq!(rows, vec!["chat"]);
+
+        // Compound WHERE referencing fields split across file 1 and file 2 must still match.
+        let rows_both = query_string_col(
+            &db,
+            "SELECT name FROM spans WHERE model = 'gpt-4o' AND status = 'OK' ORDER BY COSINE_DISTANCE(embedding, [1,0,0]) LIMIT 5",
+        );
+        assert_eq!(rows_both, vec!["chat"]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_parts_vector_topk_rrf_embedding_part1_text_part2() {
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_span_parts_rrf_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let p1 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","embedding":[1,0,0],"start_ns":1760000000000000000}"#;
+        let p2 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","output_text":"quantum photonics dossier","start_ns":1760000000000000000}"#;
+        let other = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b8","name":"other","embedding":[0,1,0],"output_text":"unrelated note","start_ns":1760000000000000000}"#;
+
+        db.ingest_spans(vec![parse_span_json(p1)]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![parse_span_json(p2), parse_span_json(other)])
+            .unwrap();
+        db.flush().unwrap();
+
+        let sql = "SELECT name, output_text FROM spans ORDER BY RRF(BM25('quantum'), COSINE_DISTANCE(embedding, [1,0,0])) DESC LIMIT 1";
+        let res = db.query(sql).unwrap();
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0][0].as_str(), Some("chat"));
+        assert_eq!(res.rows[0][1].as_str(), Some("quantum photonics dossier"));
+
+        // Also exercise the windowed RRF path (`RrfWindows`) over multi-part spans.
+        let mut distractor_p1 = Vec::with_capacity(120);
+        let mut distractor_p2 = Vec::with_capacity(120);
+        for i in 0..120u64 {
+            let sid_hex = format!("{:016x}", 0x100 + i);
+            let ts = 1_760_000_000_001_000_000u64 + i * 1_000;
+            distractor_p1.push(parse_span_json(&format!(
+                r#"{{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"{sid_hex}","name":"dist_{i:02}","embedding":[0.0,1.0,{:.4}],"start_ns":{ts}}}"#,
+                (i as f32) * 0.01
+            )));
+            distractor_p2.push(parse_span_json(&format!(
+                r#"{{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"{sid_hex}","output_text":"background note {i}","start_ns":{ts}}}"#
+            )));
+        }
+        db.ingest_spans(distractor_p1).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(distractor_p2).unwrap();
+        db.flush().unwrap();
+
+        let stmt = match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let spec = plan(&stmt).expect("RRF must plan on vector_topk");
+        let qctx_win = QueryExecutionContext::new(None, 320 * 1024, None);
+        let mut snap_win = {
+            let guard = db.inner.read().unwrap();
+            Snapshot::capture(&guard, &spec, &qctx_win).unwrap()
+        };
+        assert!(
+            full_legs_may_exceed_budget(snap_win.stored_rows(), &qctx_win),
+            "expected windowed RRF path for multi-part spans"
+        );
+        let mut eval_ctx = EvalContext::default();
+        let res_win = snap_win
+            .query(&stmt, &spec, &mut eval_ctx, &[], &[], &qctx_win, Instant::now())
+            .unwrap();
+        assert_eq!(qctx_win.exec_stats.rrf_window_answers(), 1);
+        assert_eq!(res_win.rows.len(), 1);
+        assert_eq!(res_win.rows[0][0].as_str(), Some("chat"));
+        assert_eq!(res_win.rows[0][1].as_str(), Some("quantum photonics dossier"));
+
+        // Verify parity after VACUUM.
+        db.query("VACUUM").unwrap();
+        let res_after = db.query(sql).unwrap();
+        assert_eq!(res_after.rows.len(), 1);
+        assert_eq!(res_after.rows[0][0].as_str(), Some("chat"));
+        assert_eq!(
+            res_after.rows[0][1].as_str(),
+            Some("quantum photonics dossier")
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_parts_vector_topk_guards_delete_barrier_and_zero_extra_reads() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::storage::columnar_seg::thread_decoded_span_rows;
+
+        // Guard A: _version 1 embedding, _version 2 delete, _version 3 status -> not found
+        // (both with row-level delete and after durable LWW tombstone compaction).
+        for compact_delete in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_span_parts_del_guard_{compact_delete}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg).unwrap();
+
+            let p1 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","embedding":[1,0,0],"start_ns":1760000000000000000,"attributes":{"_version":1}}"#;
+            let p2 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"attributes":{"_version":2,"is_deleted":true}}"#;
+            let p3 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","status":"OK","start_ns":1760000000000000000,"attributes":{"_version":3}}"#;
+
+            db.ingest_spans(vec![parse_span_json(p1)]).unwrap();
+            db.flush().unwrap();
+            db.ingest_spans(vec![parse_span_json(p2)]).unwrap();
+            db.flush().unwrap();
+            if compact_delete {
+                db.query("VACUUM").unwrap();
+            }
+            db.ingest_spans(vec![parse_span_json(p3)]).unwrap();
+            db.flush().unwrap();
+
+            let res = db
+                .query("SELECT name FROM spans ORDER BY COSINE_DISTANCE(embedding, [1,0,0]) LIMIT 5")
+                .unwrap();
+            assert!(
+                res.rows.is_empty(),
+                "compact_delete={compact_delete}: delete at _version 2 must block backfill from _version 1, got {:?}",
+                res.rows
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Guard B: 1,000 JSON spans (all carrying partial masks) in file 1, plus 1 sent twice in
+        // full (complete span without incomplete partial mask) in file 2 -> zero extra rows read.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_span_parts_zero_extra_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg).unwrap();
+
+            let tid = TraceId([0x11; 16]);
+            let tid_hex = tid.to_hex();
+            let mut batch1 = Vec::with_capacity(1_000);
+            for i in 0..1_000u64 {
+                let sid_hex = format!("{:016x}", i + 1);
+                let raw = format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"sp_{i:04}","embedding":[1.0,{:.6},0.0],"start_ns":{}}}"#,
+                    (i as f32) * 0.001,
+                    1_760_000_000_000_000_000u64 + i * 1_000
+                );
+                batch1.push(parse_span_json(&raw));
+            }
+            assert!(batch1[0].has_incomplete_partial_mask());
+            db.ingest_spans(batch1).unwrap();
+            db.flush().unwrap();
+
+            // Send span #1 a second time in full (no incomplete partial mask).
+            let full_copy = Span {
+                trace_id: tid,
+                span_id: SpanId::from_hex("0000000000000001").unwrap(),
+                name: "sp_0000_full".into(),
+                embedding: Some(vec![1.0, 0.0, 0.0]),
+                start_ns: 1_760_000_000_000_000_000,
+                end_ns: 1_760_000_000_000_000_500,
+                ..Span::default()
+            };
+            assert!(!full_copy.has_incomplete_partial_mask());
+            db.ingest_spans(vec![full_copy]).unwrap();
+            db.flush().unwrap();
+
+            let sql = "SELECT name FROM spans ORDER BY COSINE_DISTANCE(embedding, [1,0,0]) LIMIT 5";
+            let d0 = thread_decoded_span_rows();
+            let res_direct = db.query(sql).unwrap();
+            let decoded_l3 = thread_decoded_span_rows() - d0;
+
+            let d1 = thread_decoded_span_rows();
+            let res_l1 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 99, || {
+                let _s = ApplyLevelScope::enter(1);
+                db.query_as_role_replicated_apply(sql, None).unwrap()
+            });
+            let decoded_l1 = thread_decoded_span_rows() - d1;
+
+            assert_eq!(res_direct.rows[0][0].as_str(), Some("sp_0000_full"));
+            assert_eq!(res_l1.rows[0][0].as_str(), Some("sp_0000_full"));
+            assert_eq!(
+                decoded_l3, decoded_l1,
+                "1,000 JSON spans with 1 resent in full must read zero extra rows (l3={decoded_l3}, l1={decoded_l1})"
+            );
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn span_parts_vector_topk_memory_charged_only_outside_entries_and_mem_batches() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_VECTOR_RANK_READS_ROWS};
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_span_parts_mem_budget_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.span_memtable_flush_rows = 10_000;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let tid_hex = TraceId([0x22; 16]).to_hex();
+        // 300 two-part spans: part 1 flushed to disk, part 2 kept in memory (exercises > 256
+        // in-memory batching as well as multi-part list memory charging).
+        let mut p1s = Vec::with_capacity(300);
+        let mut p2s = Vec::with_capacity(300);
+        for i in 0..300u64 {
+            let sid_hex = format!("{:016x}", i + 1);
+            let ts = 1_760_000_000_000_000_000u64 + i * 1_000;
+            p1s.push(parse_span_json(&format!(
+                r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"part_{i:03}","embedding":[1.0,{:.6},0.0],"start_ns":{ts}}}"#,
+                (i as f32) * 0.01
+            )));
+            p2s.push(parse_span_json(&format!(
+                r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","status":"OK","start_ns":{ts}}}"#
+            )));
+        }
+        db.ingest_spans(p1s).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(p2s).unwrap();
+
+        let sql = "SELECT name, status FROM spans ORDER BY COSINE_DISTANCE(embedding, [1,0,0]) LIMIT 3";
+        let stmt = match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let spec = plan(&stmt).expect("vector top-k must plan");
+
+        // Ample budget: all 300 multi-part spans join cleanly across the 256-item memory batches.
+        let direct_res = db.query(sql).unwrap();
+        assert_eq!(direct_res.rows.len(), 3);
+        assert_eq!(direct_res.rows[0][0].as_str(), Some("part_000"));
+        assert_eq!(direct_res.rows[0][1].as_str(), Some("OK"));
+
+        // Find a tight budget that covers `winners` + top-k heap (which replicated apply charges)
+        // but is too small for the multi-part lists + batch span buffer charged outside entries.
+        let run_snap = |budget: usize| -> (Result<QueryResult>, usize) {
+            let qctx = QueryExecutionContext::new(None, budget, None);
+            let mut snap = {
+                let guard = db.inner.read().unwrap();
+                Snapshot::capture(&guard, &spec, &qctx).unwrap()
+            };
+            let mut eval_ctx = EvalContext::default();
+            let res = snap.query(&stmt, &spec, &mut eval_ctx, &[], &[], &qctx, Instant::now());
+            let used = qctx.used_bytes.load(AtomicOrdering::Relaxed);
+            (res, used)
+        };
+
+        let (apply_ok, apply_used) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+                let _s = ApplyLevelScope::enter(LEVEL_VECTOR_RANK_READS_ROWS);
+                run_snap(4 * 1024 * 1024)
+            });
+        assert_eq!(apply_ok.unwrap().rows[0][0].as_str(), Some("part_000"));
+
+        // Budget slightly above `apply_used` succeeds inside replicated apply (multi-part lists are
+        // not charged) and hits ResourceExhausted outside replicated apply.
+        let tight_budget = apply_used + 4 * 1024;
+        let (direct_tight, _) = run_snap(tight_budget);
+        assert!(
+            matches!(direct_tight, Err(DbError::ResourceExhausted(_))),
+            "outside replicated entries, multi-part lists must enforce query memory budget (tight={tight_budget}, apply_used={apply_used}), got {direct_tight:?}"
+        );
+        let (apply_tight, _) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 78, || {
+                let _s = ApplyLevelScope::enter(LEVEL_VECTOR_RANK_READS_ROWS);
+                run_snap(tight_budget)
+            });
+        let qr = apply_tight.expect("inside replicated entries, multi-part lists must not be charged");
+        assert_eq!(qr.rows[0][0].as_str(), Some("part_000"));
+        assert_eq!(qr.rows[0][1].as_str(), Some("OK"));
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

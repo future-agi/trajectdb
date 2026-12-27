@@ -978,10 +978,12 @@ pub const LEVEL_POSITION_NEEDLE_DEPTH: u32 = 3;
 
 /// First level at which Multi-Raft apply skips local IVF vector indexes when evaluating
 /// vector-ordered `spans` queries (reading stored rows directly so every replica computes the
-/// same row order regardless of local index state or flush boundaries) and disables the
-/// `max_query_ms` query time limit for every SQL statement in a replicated entry so node-local
-/// clock speed cannot halt followers. Below this level (levels 1 and 2), replicated apply keeps
-/// the v1.13.2 index lookup and query time limit behaviour.
+/// same row order regardless of local index state or flush boundaries), joins multi-part spans
+/// in vector-ordered and hybrid `RRF` `spans` queries (matching direct reads outside replicated
+/// entries), and disables the `max_query_ms` query time limit for every SQL statement in a
+/// replicated entry so node-local clock speed cannot halt followers. Below this level (levels 1
+/// and 2), replicated apply keeps the v1.13.2 index lookup, single-row newest-copy span ranking,
+/// and query time limit behaviour.
 pub const LEVEL_VECTOR_RANK_READS_ROWS: u32 = 3;
 
 /// First level at which Multi-Raft apply refuses `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY`
