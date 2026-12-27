@@ -62975,6 +62975,10 @@ impl RollupBackfillRunner {
                                     .map(Span::lww_key)
                                     .collect();
                                 let tombs = tomb_snap.lookup_many(keys.iter(), tomb_kr.as_ref())?;
+                                let track_hidden = fills.iter().any(|f| {
+                                    self.rollup_engine.is_fill_current(f)
+                                        && self.rollup_engine.needs_lost_fill_check(f)
+                                });
                                 let mut kept = Vec::with_capacity(batch.len());
                                 let mut hidden_live = Vec::new();
                                 for sp in batch.iter() {
@@ -62984,7 +62988,7 @@ impl RollupBackfillRunner {
                                             .is_some_and(|&t| t >= span_lww_version(sp));
                                     if !hidden {
                                         kept.push(sp.clone());
-                                    } else if !sp.is_lww_deleted() {
+                                    } else if track_hidden && !sp.is_lww_deleted() {
                                         hidden_live.push(sp.clone());
                                     }
                                 }

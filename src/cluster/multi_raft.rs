@@ -37339,10 +37339,47 @@ mod tests {
             let e1 = RaftLogEntry {
                 index: 11,
                 term: 1,
-                command: MultiRaftCmd::from_spans(1, &[s_v1]).to_log_bytes(level),
+                command: MultiRaftCmd::from_spans(1, std::slice::from_ref(&s_v1))
+                    .to_log_bytes(level),
             };
             assert!(group.apply_single_entry(&e1, true)?.apply_error.is_none());
+
+            if matches!(case, Case::MissingBlobPreCreateDeleteSkipsLoad) {
+                // Delete S via IngestSpanBatch (records an LWW delete mark without leaving a
+                // delete row in memory or segments), then resend live v1 via plain HTTP write so
+                // the flushed pinned snapshot holds only live v1 hidden by the mark and the new
+                // view has no record for S.
+                let s_pre_del = make_rollup_fill_test_span(99, 2, 0.0, true);
+                let e_pre_del = RaftLogEntry {
+                    index: 12,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[s_pre_del]).to_log_bytes(level),
+                };
+                assert!(group.apply_single_entry(&e_pre_del, true)?.apply_error.is_none());
+                let e_resend = make_plain_span_http_entry(13, &s_v1, level);
+                let out_resend = group.apply_single_entry(&e_resend, true)?;
+                assert!(out_resend.apply_error.is_none());
+                assert_eq!(out_resend.http_response.as_ref().map(|(s, _)| *s), Some(201));
+            }
             db.flush()?;
+
+            if matches!(case, Case::MissingBlobPreCreateDeleteSkipsLoad) {
+                let inner = db.inner.read().unwrap();
+                assert!(
+                    inner.span_memtable.is_empty(),
+                    "{label}: delete row must not sit in memory"
+                );
+                assert_eq!(
+                    inner.columnar.total_rows(),
+                    1,
+                    "{label}: pinned snapshot must hold the flushed live v1 row"
+                );
+                drop(inner);
+                assert!(
+                    db.query("SELECT span_id FROM spans")?.rows.is_empty(),
+                    "{label}: live v1 row must be hidden by the LWW delete mark"
+                );
+            }
 
             let mh = db.inner.read().unwrap().merkle.read_handle();
             assert_eq!(
@@ -37350,16 +37387,6 @@ mod tests {
                 Some(long_val.as_bytes()),
                 "{label}: long_note must be interned as a FastCDC blob"
             );
-
-            if matches!(case, Case::MissingBlobPreCreateDeleteSkipsLoad) {
-                // Pre-CREATE plain-write delete records an LWW tombstone mark while leaving the
-                // flushed segment row intact and giving the new view no record for S.
-                let s_pre_del = make_rollup_fill_test_span(99, 2, 0.0, true);
-                let e_pre = make_plain_span_http_entry(12, &s_pre_del, level);
-                let out_pre = group.apply_single_entry(&e_pre, true)?;
-                assert!(out_pre.apply_error.is_none());
-                assert_eq!(out_pre.http_response.as_ref().map(|(s, _)| *s), Some(201));
-            }
 
             let (fill_paused, fill_resume) = db.pause_next_rollup_create();
             let sql = match case {
@@ -37378,7 +37405,7 @@ mod tests {
                 }
             };
             let create_idx = if matches!(case, Case::MissingBlobPreCreateDeleteSkipsLoad) {
-                13
+                14
             } else {
                 12
             };
@@ -37478,6 +37505,129 @@ mod tests {
             drop(mh);
             drop(group);
             drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_rollup_max_groups_evicted_lost_fill_row_matches_across_replicas() -> Result<()> {
+        const MINUTE_NS: u64 = 60 * 1_000_000_000;
+        let span_in_minute = |idx: u64, minute: u64, ver: i64, cost: f64, deleted: bool| -> Span {
+            let mut sp = make_rollup_fill_test_span(idx, ver, cost, deleted);
+            sp.start_ns += minute * MINUTE_NS;
+            sp.end_ns = sp.start_ns + 50_000_000;
+            sp
+        };
+
+        for (level, live_update) in [
+            (crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL, false),
+            (crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL, true),
+            (2u32, false),
+            (2u32, true),
+        ] {
+            let dir = temp_dir(&format!(
+                "rollup_max_groups_evict_l{level}_live_{live_update}"
+            ));
+            let (db_a, group_a) = open_rollup_fill_replica(&dir.join("a"), level)?;
+            let (db_b, group_b) = open_rollup_fill_replica(&dir.join("b"), level)?;
+
+            // Span S in minute 1 (flushed first so fill scans it before later buckets evict it).
+            let s_v1 = span_in_minute(99, 0, 1, 20.0, false);
+            let e1 = RaftLogEntry {
+                index: 11,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[s_v1]).to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e1, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&e1, false)?.apply_error.is_none());
+            db_a.flush()?;
+            db_b.flush()?;
+
+            // Other spans in minutes 2, 3, and 4 so MAX_GROUPS 2 evicts minutes 1 and 2 on both
+            // replicas regardless of whether S is skipped during the fill.
+            let others = [
+                span_in_minute(2, 1, 1, 5.0, false),
+                span_in_minute(3, 2, 1, 6.0, false),
+                span_in_minute(4, 3, 1, 7.0, false),
+            ];
+            let e2 = RaftLogEntry {
+                index: 12,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &others).to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e2, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&e2, false)?.apply_error.is_none());
+            db_a.flush()?;
+            db_b.flush()?;
+
+            let (cut_released, resume) = db_b.pause_next_rollup_create();
+            let e3 = RaftLogEntry {
+                index: 13,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "CREATE ROLLUP VIEW r_max BUCKET 60s METRICS MAX(cost_usd) MAX_GROUPS 2"
+                        .into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e3, true)?.apply_error.is_none());
+            db_a.wait_for_pending_rollup_backfills();
+            assert!(group_b.apply_single_entry(&e3, false)?.apply_error.is_none());
+            cut_released
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("replica b background fill paused");
+
+            // Update or delete S in minute 1 after replica A finished and while replica B is held.
+            let s_v2 = if live_update {
+                span_in_minute(99, 0, 2, 50.0, false)
+            } else {
+                span_in_minute(99, 0, 2, 0.0, true)
+            };
+            let e4 = RaftLogEntry {
+                index: 14,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[s_v2]).to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e4, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&e4, false)?.apply_error.is_none());
+
+            resume.send(()).unwrap();
+            db_b.wait_for_pending_rollup_backfills();
+
+            let qa = db_a.query("SELECT * FROM rollup('r_max')")?;
+            let qb = db_b.query("SELECT * FROM rollup('r_max')")?;
+            assert_eq!(
+                qa.columns, qb.columns,
+                "level={level} live_update={live_update}: columns must match"
+            );
+            assert_eq!(
+                qa.rows, qb.rows,
+                "level={level} live_update={live_update}: both replicas must answer identically"
+            );
+            assert_eq!(
+                qa.rows.len(),
+                2,
+                "level={level} live_update={live_update}: expected 2 retained buckets"
+            );
+            let max_col = qa
+                .columns
+                .iter()
+                .position(|c| c == "max_cost_usd")
+                .expect("max_cost_usd column present");
+            let vals: Vec<Option<f64>> = qa.rows.iter().map(|r| r[max_col].as_f64()).collect();
+            assert_eq!(
+                vals,
+                vec![Some(6.0), Some(7.0)],
+                "level={level} live_update={live_update}: retained buckets must be minutes 3 and 4"
+            );
+
+            drop(group_a);
+            drop(group_b);
+            drop(db_a);
+            drop(db_b);
             let _ = fs::remove_dir_all(&dir);
         }
         Ok(())

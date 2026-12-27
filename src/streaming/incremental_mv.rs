@@ -1900,6 +1900,8 @@ pub const ROLLUP_RECORD_SPILL_THRESHOLD: usize = 65_536;
 /// records do not fit moves them to a run instead.
 const MAX_INLINE_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
+type PrefetchedSeenRecords = (u64, Result<HashMap<Vec<u8>, RollupSeenRecord>>);
+
 fn is_trackable(span: &Span) -> bool {
     span.trace_id != TraceId::ZERO || span.span_id != SpanId::ZERO
 }
@@ -1971,12 +1973,24 @@ struct ViewMutableState {
     /// Never persisted; prevents advancing `fed_lsn` until the next open.
     live_during_fill: bool,
     /// Set on a filling or rebuilding view when the owning cluster shard is at apply level >=
-    /// `LEVEL_ROLLUP_FILL_REFUSAL`. Never persisted; causes lost live fill rows that would have
-    /// contributed to a non-retractable metric to mark `stale_non_retractable`.
+    /// `LEVEL_ROLLUP_FILL_REFUSAL`. Never persisted; tracks lost live fill rows that would have
+    /// contributed to a non-retractable metric so `finish_backfill` can mark
+    /// `stale_non_retractable` if the highest affected bucket is still retained.
     refuse_lost_fill_rows: bool,
+    /// Highest bucket start (`bucket_start_ns`) of a lost fill row that passed `WHERE` and gave a
+    /// non-retractable metric a value (and, while `fill_misses_spans` is set, of a live retraction
+    /// of a non-retractable metric). Never persisted; evaluated against `retained_from_bucket_ns`
+    /// and cleared in `finish_backfill`, and retained across `finish_backfill_needing_rebuild`.
+    max_lost_fill_bucket_ns: Option<u64>,
 }
 
 impl ViewMutableState {
+    fn raise_max_lost_fill_bucket(&mut self, bucket_start_ns: u64) {
+        self.max_lost_fill_bucket_ns = Some(
+            self.max_lost_fill_bucket_ns
+                .map_or(bucket_start_ns, |cur| cur.max(bucket_start_ns)),
+        );
+    }
     fn insert_seen(&mut self, lk: Vec<u8>, rec: RollupSeenRecord) {
         let new_bytes = rec.approx_bytes();
         if let Some(prev) = self.seen.get(&lk) {
@@ -2294,12 +2308,6 @@ impl CompiledRollupView {
         )
     }
 
-    fn is_in_evicted_bucket(&self, st: &ViewMutableState, span: &Span) -> bool {
-        let bucket_start_ns = (span.start_ns / self.def.time_bucket_ns) * self.def.time_bucket_ns;
-        st.retained_from_bucket_ns
-            .is_some_and(|rf| bucket_start_ns < rf)
-    }
-
     fn gives_non_retractable_value(
         &self,
         span: &Span,
@@ -2322,9 +2330,10 @@ impl CompiledRollupView {
         })
     }
 
-    /// If a stored live fill row loses to the view's record, passes `WHERE`, is in no evicted
-    /// bucket, and gives a non-retractable metric a value (or depended on a missing attribute blob
-    /// without another `WHERE` filter rejecting the row), mark `stale_non_retractable`.
+    /// If a stored live fill row loses to the view's record, passes `WHERE`, and gives a
+    /// non-retractable metric a value (or depended on a missing attribute blob without another
+    /// `WHERE` filter rejecting the row), raise `max_lost_fill_bucket_ns` to its bucket start so
+    /// `finish_backfill` can decide against the final `retained_from_bucket_ns`.
     fn note_lost_fill_row_locked(
         &self,
         st: &mut ViewMutableState,
@@ -2332,15 +2341,12 @@ impl CompiledRollupView {
         missing: Option<&std::collections::HashSet<String>>,
     ) {
         if !st.refuse_lost_fill_rows
-            || st.stale_non_retractable
+            || (st.stale_non_retractable && !st.fill_misses_spans)
             || !self.has_non_retractable_metric()
         {
             return;
         }
         if !self.loses_to_seen_record_locked(st, span) {
-            return;
-        }
-        if self.is_in_evicted_bucket(st, span) {
             return;
         }
         for f in &self.filters {
@@ -2352,7 +2358,9 @@ impl CompiledRollupView {
             }
         }
         if self.gives_non_retractable_value(span, missing) {
-            st.stale_non_retractable = true;
+            let bucket_start_ns =
+                (span.start_ns / self.def.time_bucket_ns) * self.def.time_bucket_ns;
+            st.raise_max_lost_fill_bucket(bucket_start_ns);
         }
     }
 
@@ -2559,6 +2567,14 @@ impl CompiledRollupView {
                     for (acc, &c) in entry.metrics.iter_mut().zip(prev.contribs.iter()) {
                         if !acc.retract_contrib(c) {
                             st.stale_non_retractable = true;
+                            if st.fill_misses_spans {
+                                st.max_lost_fill_bucket_ns = Some(
+                                    st.max_lost_fill_bucket_ns.map_or(
+                                        prev.bucket_start_ns,
+                                        |cur| cur.max(prev.bucket_start_ns),
+                                    ),
+                                );
+                            }
                         }
                     }
                     let all_zero = entry.metrics.iter().all(|m| match m {
@@ -2883,6 +2899,27 @@ impl CompiledRollupView {
         }
     }
 
+    fn apply_prefetched_records_locked<'a>(
+        &self,
+        st: &mut ViewMutableState,
+        prefetched: Option<PrefetchedSeenRecords>,
+        spans: impl Iterator<Item = &'a Span>,
+        kr: Option<&KeyRing>,
+    ) {
+        match prefetched {
+            Some((epoch, read)) if epoch == st.seen.epoch() => match read {
+                Ok(found) => {
+                    st.seen.promote(found);
+                    st.recompute_hot_seen_bytes();
+                }
+                Err(e) => self.mark_records_unreadable(st, &e),
+            },
+            // No runs were read, or a save moved records between runs and memory while they
+            // were read: resolve against the current runs.
+            _ => self.resolve_records_locked(st, spans, kr),
+        }
+    }
+
     /// Ingest `spans`, reading the run records they need before taking the state write lock.
     /// Returns whether the view's hot records crossed a multiple of
     /// [`ROLLUP_RECORD_SPILL_THRESHOLD`], so the caller should save early.
@@ -2932,18 +2969,7 @@ impl CompiledRollupView {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let hot_before = st.seen.hot_len();
         let hot_bytes_before = st.hot_seen_bytes;
-        match prefetched {
-            Some((epoch, read)) if epoch == st.seen.epoch() => match read {
-                Ok(found) => {
-                    st.seen.promote(found);
-                    st.recompute_hot_seen_bytes();
-                }
-                Err(e) => self.mark_records_unreadable(&mut st, &e),
-            },
-            // No runs were read, or a save moved records between runs and memory while they
-            // were read: resolve against the current runs.
-            _ => self.resolve_records_locked(&mut st, spans.iter().copied(), kr),
-        }
+        self.apply_prefetched_records_locked(&mut st, prefetched, spans.iter().copied(), kr);
         if !from_fill && st.backfilling && !spans.is_empty() {
             st.live_during_fill = true;
             st.fed_lsn = 0;
@@ -3769,15 +3795,14 @@ impl IncrementalRollupEngine {
     /// delete mark.
     pub(crate) fn needs_lost_fill_check(&self, fill: &RollupBackfill) -> bool {
         fill.view.has_non_retractable_metric()
-            && fill
-                .view
-                .state
-                .read()
-                .is_ok_and(|st| st.refuse_lost_fill_rows && !st.stale_non_retractable)
+            && fill.view.state.read().is_ok_and(|st| {
+                st.refuse_lost_fill_rows && (!st.stale_non_retractable || st.fill_misses_spans)
+            })
     }
 
-    /// Load per-span records for the tenant-filtered `indices` into `hidden` and return the subset
-    /// of indices that lose to an existing view record and are not in an evicted bucket.
+    /// Load per-span records for the tenant-filtered `indices` into `hidden` (reading record runs
+    /// before taking the view's write lock) and return the subset of indices that lose to an
+    /// existing view record.
     pub(crate) fn lost_hidden_fill_row_indices(
         &self,
         fill: &RollupBackfill,
@@ -3788,30 +3813,55 @@ impl IncrementalRollupEngine {
             return Ok(Vec::new());
         }
         let kr = self.record_key_ring();
+        let prefetched = {
+            let st = fill
+                .view
+                .state
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !st.refuse_lost_fill_rows || (st.stale_non_retractable && !st.fill_misses_spans) {
+                return Ok(Vec::new());
+            }
+            if st.seen.has_runs() && !st.records_unreadable {
+                let keys = indices
+                    .iter()
+                    .map(|&i| &hidden[i])
+                    .filter(|s| is_trackable(s))
+                    .map(encode_rollup_lww_key);
+                let lookup = st.seen.lookup(keys);
+                let epoch = st.seen.epoch();
+                drop(st);
+                Some((epoch, lookup.read::<RollupSeenRecord>(kr.as_ref())))
+            } else {
+                None
+            }
+        };
         let mut st = fill
             .view
             .state
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if !st.refuse_lost_fill_rows || st.stale_non_retractable {
+        if !st.refuse_lost_fill_rows || (st.stale_non_retractable && !st.fill_misses_spans) {
             return Ok(Vec::new());
         }
-        fill.view
-            .resolve_records_locked(&mut st, indices.iter().map(|&i| &hidden[i]), kr.as_ref());
+        fill.view.apply_prefetched_records_locked(
+            &mut st,
+            prefetched,
+            indices.iter().map(|&i| &hidden[i]),
+            kr.as_ref(),
+        );
         let mut lost = Vec::new();
         for &i in indices {
-            let sp = &hidden[i];
-            if fill.view.loses_to_seen_record_locked(&st, sp)
-                && !fill.view.is_in_evicted_bucket(&st, sp)
-            {
+            if fill.view.loses_to_seen_record_locked(&st, &hidden[i]) {
                 lost.push(i);
             }
         }
         Ok(lost)
     }
 
-    /// Evaluate hydrated hidden live rows that lost to a record in `fill`, passing any missing
-    /// attribute blob keys per row index, and set `stale_non_retractable` when applicable.
+    /// Evaluate hydrated hidden live rows that lost to a record in `fill` (reading record runs
+    /// before taking the view's write lock), passing any missing attribute blob keys per row index,
+    /// and raise `max_lost_fill_bucket_ns` for every matching row.
     pub(crate) fn apply_lost_hidden_fill_rows(
         &self,
         fill: &RollupBackfill,
@@ -3823,22 +3873,46 @@ impl IncrementalRollupEngine {
             return Ok(());
         }
         let kr = self.record_key_ring();
+        let prefetched = {
+            let st = fill
+                .view
+                .state
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !st.refuse_lost_fill_rows || (st.stale_non_retractable && !st.fill_misses_spans) {
+                return Ok(());
+            }
+            if st.seen.has_runs() && !st.records_unreadable {
+                let keys = indices
+                    .iter()
+                    .map(|&i| &hidden[i])
+                    .filter(|s| is_trackable(s))
+                    .map(encode_rollup_lww_key);
+                let lookup = st.seen.lookup(keys);
+                let epoch = st.seen.epoch();
+                drop(st);
+                Some((epoch, lookup.read::<RollupSeenRecord>(kr.as_ref())))
+            } else {
+                None
+            }
+        };
         let mut st = fill
             .view
             .state
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if !st.refuse_lost_fill_rows || st.stale_non_retractable {
+        if !st.refuse_lost_fill_rows || (st.stale_non_retractable && !st.fill_misses_spans) {
             return Ok(());
         }
-        fill.view
-            .resolve_records_locked(&mut st, indices.iter().map(|&i| &hidden[i]), kr.as_ref());
+        fill.view.apply_prefetched_records_locked(
+            &mut st,
+            prefetched,
+            indices.iter().map(|&i| &hidden[i]),
+            kr.as_ref(),
+        );
         for &i in indices {
             fill.view
                 .note_lost_fill_row_locked(&mut st, &hidden[i], missing_by_row.get(&i));
-            if st.stale_non_retractable {
-                break;
-            }
         }
         Ok(())
     }
@@ -3877,6 +3951,13 @@ impl IncrementalRollupEngine {
                 .state
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if let Some(max_bucket_ns) = st.max_lost_fill_bucket_ns.take()
+                && st
+                    .retained_from_bucket_ns
+                    .is_none_or(|rf| max_bucket_ns >= rf)
+            {
+                st.stale_non_retractable = true;
+            }
             st.backfilling = false;
             st.needs_rebuild = false;
             st.fill_durable = false;
@@ -4010,6 +4091,9 @@ impl IncrementalRollupEngine {
             st.needs_rebuild = true;
             st.fill_durable = false;
             st.refuse_lost_fill_rows = false;
+            if !st.fill_misses_spans {
+                st.max_lost_fill_bucket_ns = None;
+            }
         }
         if let Ok(mut marks) = self.rebuild_marks.lock() {
             marks.insert(key);
@@ -7414,6 +7498,268 @@ mod record_store_tests {
                 eng.query_rollup("v_evict", "", None, &[]).is_ok(),
                 "lost fill row in evicted bucket must still answer"
             );
+        }
+    }
+
+    #[test]
+    fn lost_fill_row_stale_decision_waits_for_finish_backfill() {
+        let max_evict_def = |name: &str| RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: 2,
+            created_ns: 0,
+        };
+
+        // Case 1: lost fill row in bucket 1 arrives while nothing is evicted yet, then buckets
+        // 2, 3, and 4 evict bucket 1 before finish_backfill -> must answer.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng.begin_backfill(max_evict_def("v_evict_after")).unwrap();
+            feed(&eng, &[span(S, 1, "m1", 0.0, 2, true)]);
+            assert!(eng.retained_from_bucket_ns("v_evict_after", "").unwrap().is_none());
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(S, 1, "m1", 20.0, 1, false),
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            assert!(
+                eng.query_rollup("v_evict_after", "", None, &[]).is_ok(),
+                "bucket 1 evicted before finish_backfill must still answer"
+            );
+        }
+
+        // Case 2: two lost fill rows (bucket 1 evicted, bucket 4 retained) in the same batch:
+        // check must not stop at the first row and must raise the highest lost bucket to 4.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng.begin_backfill(max_evict_def("v_multi_lost")).unwrap();
+            feed(
+                &eng,
+                &[
+                    span(10, 1, "m1", 0.0, 2, true),
+                    span(11, 4, "m1", 0.0, 2, true),
+                ],
+            );
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(10, 1, "m1", 20.0, 1, false),
+                    span(11, 4, "m1", 30.0, 1, false),
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            let err = eng
+                .query_rollup("v_multi_lost", "", None, &[])
+                .expect_err("second lost row in retained bucket 4 must refuse");
+            assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        }
+
+        // Case 3: finish_backfill_needing_rebuild does NOT decide stale_non_retractable because
+        // detached cold spans were missed; it keeps max_lost_fill_bucket_ns, and while
+        // fill_misses_spans is set the live retraction path (2561) also raises it.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng.begin_backfill(max_evict_def("v_need_reb_keep")).unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            // Live retraction in bucket 1 sets stale_non_retractable and raises
+            // max_lost_fill_bucket_ns because fill_misses_spans is set.
+            feed(&eng, &[span(20, 1, "m1", 12.0, 1, false)]);
+            feed(&eng, &[span(20, 1, "m1", 0.0, 2, true)]);
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+            }
+            // A lost fill row in a higher bucket (bucket 4) still raises max_lost_fill_bucket_ns
+            // while fill_misses_spans is set, even though stale_non_retractable was already set.
+            feed(&eng, &[span(S, 4, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(&fill, &[span(S, 4, "m1", 20.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.fill_misses_spans);
+                assert!(!st.refuse_lost_fill_rows);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 4 * SEC));
+            }
+            // Even after finish_backfill_needing_rebuild, while fill_misses_spans remains set,
+            // a live retraction in bucket 6 raises max_lost_fill_bucket_ns too.
+            feed(&eng, &[span(21, 6, "m1", 15.0, 1, false)]);
+            feed(&eng, &[span(21, 6, "m1", 0.0, 2, true)]);
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 6 * SEC));
+            }
+        }
+
+        // Case 4: finish_backfill_needing_rebuild without a live retraction leaves
+        // stale_non_retractable false and preserves max_lost_fill_bucket_ns.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_need_reb_no_decide"))
+                .unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            feed(&eng, &[span(S, 4, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(S, 4, "m1", 20.0, 1, false),
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            let st = fill.view.state.read().unwrap();
+            assert!(
+                !st.stale_non_retractable,
+                "finish_backfill_needing_rebuild must not decide stale_non_retractable"
+            );
+            assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 4 * SEC));
+            assert!(!st.refuse_lost_fill_rows);
+        }
+
+        // Case 5: hidden-row checks prefetch spilled record runs outside the write lock and
+        // inspect every row without stopping at the first lost row.
+        {
+            let dir = TempDir::new("hidden_prefetch_runs");
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_hidden_prefetch"))
+                .unwrap();
+            feed(
+                &eng,
+                &[
+                    span(10, 1, "m1", 0.0, 2, true),
+                    span(11, 4, "m1", 0.0, 2, true),
+                ],
+            );
+            let spill_runs = || {
+                let runs_dir = rollup_record_runs_dir(&dir.snapshot());
+                std::fs::create_dir_all(&runs_dir).unwrap();
+                let plan = {
+                    let mut st = fill.view.state.write().unwrap();
+                    st.seen.begin_spill(None, false).unwrap()
+                };
+                let done = plan.write(&runs_dir, "rv1", None, None).unwrap();
+                let mut st = fill.view.state.write().unwrap();
+                st.seen.finish_spill(done);
+                st.recompute_hot_seen_bytes();
+                assert!(st.seen.has_runs() && st.seen.hot_len() == 0);
+            };
+            // Spill before both calls so both hidden-row check functions read from on-disk runs
+            // via the lock-free prefetch path.
+            spill_runs();
+            let hidden = vec![
+                span(10, 1, "m1", 20.0, 1, false),
+                span(11, 4, "m1", 30.0, 1, false),
+            ];
+            let lost = eng
+                .lost_hidden_fill_row_indices(&fill, &hidden, &[0, 1])
+                .unwrap();
+            assert_eq!(lost, vec![0, 1]);
+            spill_runs();
+            eng.apply_lost_hidden_fill_rows(&fill, &hidden, &lost, &HashMap::new())
+                .unwrap();
+            assert_eq!(
+                fill.view.state.read().unwrap().max_lost_fill_bucket_ns,
+                Some(BASE_NS + 4 * SEC)
+            );
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            let err = eng
+                .query_rollup("v_hidden_prefetch", "", None, &[])
+                .expect_err("second hidden lost row in retained bucket 4 must refuse");
+            assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn begin_rebuilds_lost_fill_row_matches_apply_level_3_and_2() {
+        let max_def = || RollupViewDef {
+            name: "v_reb_max".into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: 100,
+            created_ns: 0,
+        };
+
+        for (level, live_update) in [
+            (crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL, false),
+            (crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL, true),
+            (2u32, false),
+            (2u32, true),
+        ] {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(level));
+            let initial = eng.begin_backfill(max_def()).unwrap();
+            eng.finish_backfill(&initial).unwrap();
+
+            assert!(eng.mark_needs_rebuild("", "v_reb_max"));
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            let expect_refuse = level >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL;
+            assert_eq!(
+                eng.needs_lost_fill_check(&fills[0]),
+                expect_refuse,
+                "level={level} live_update={live_update}: begin_rebuilds must set refuse_lost_fill_rows according to apply level"
+            );
+
+            let live_v2 = if live_update {
+                span(S, 5, "m1", 20.0, 2, false)
+            } else {
+                span(S, 5, "m1", 0.0, 2, true)
+            };
+            feed(&eng, &[live_v2]);
+            eng.backfill_batch(&fills[0], &[span(S, 5, "m1", 10.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+
+            let res = eng.query_rollup("v_reb_max", "", None, &[]);
+            if expect_refuse {
+                let err = res.expect_err("level 3 rebuild must refuse on lost fill row");
+                assert!(
+                    err.to_string().contains("non-retractable"),
+                    "level={level} live_update={live_update}: unexpected error: {err}"
+                );
+            } else {
+                assert!(
+                    res.is_ok(),
+                    "level 2 rebuild must still answer, got: {res:?}"
+                );
+            }
         }
     }
 
