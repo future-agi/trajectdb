@@ -5039,11 +5039,16 @@ fn split_dict_create_during_real_shard_addition() {
         .expect("expected rebalance warnings array");
     assert!(
         warnings.iter().filter_map(|v| v.as_str()).any(|w| {
+            let committed_before_restart = match (w.find("COMMITTED"), w.find("restart")) {
+                (Some(c), Some(r)) => c < r,
+                _ => false,
+            };
             w.contains("dictionary 'acc_rebal'")
-                && w.contains("put accounts on --broadcast-dimension-tables and restart every coordinator first, then TRUNCATE and load it again after COMMITTED")
+                && w.contains("wait for COMMITTED; then take the rows from their source or from one of the old shards, add accounts to --broadcast-dimension-tables, restart every coordinator, TRUNCATE and load accounts again, then reload the dictionary")
+                && committed_before_restart
                 && !w.contains("could not be compared")
         }),
-        "expected unlisted rebalance advice during real shard addition: {warnings:?}"
+        "expected unlisted rebalance advice with COMMITTED before restart during real shard addition: {warnings:?}"
     );
 
     // (b) CREATE DICTIONARY IF NOT EXISTS while shard 2 is really being added: all ring shards
@@ -5066,10 +5071,12 @@ fn split_dict_create_during_real_shard_addition() {
     assert!(
         warnings2.iter().filter_map(|v| v.as_str()).any(|w| {
             w.contains("dictionary 'existing_d'")
-                && w.contains("COMMITTED")
+                && w.contains("the dictionary exists on every shard of the ring; a shard is being added, reload the dictionary after COMMITTED")
+                && !w.contains("TRUNCATE")
+                && !w.contains("restart")
                 && !w.contains("could not be compared")
         }),
-        "expected rebalance warning for IF NOT EXISTS during real shard addition: {warnings2:?}"
+        "expected IF NOT EXISTS rebalance warning without TRUNCATE during real shard addition: {warnings2:?}"
     );
 
     // Release gate and confirm the real rebalance commits cleanly.
@@ -5087,5 +5094,168 @@ fn split_dict_create_during_real_shard_addition() {
     );
 
     drop(p0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn builtin_alias_names_allowed_for_ddl_cte_and_dict_describe() {
+    // Part A: CREATE TABLE calls, CREATE VIEW media, CREATE MATERIALIZED VIEW streams return 200,
+    // and a role with GRANT SELECT ON spans only can run `WITH calls AS (SELECT * FROM spans)`.
+    {
+        let dir = make_temp_dir("builtin_alias_ddl_cte");
+        let admin_key = "alias_admin_key";
+        let reader_key = "alias_span_reader_key";
+        let keys_file = dir.join("keys.txt");
+        std::fs::write(&keys_file, format!("admin:{admin_key}\n")).unwrap();
+        let (_s0, addr) = spawn_keyed_shard(&dir, "s0", &keys_file);
+        let admin = format!("Bearer {admin_key}");
+        let reader = format!("Bearer {reader_key}");
+
+        let post_as = |auth: &str, sql: &str| -> (u16, String) {
+            let body = format!(
+                r#"{{"query":{}}}"#,
+                json::JsonValue::String(sql.into()).to_canonical_string()
+            );
+            request_with_key(&addr, "POST", "/api/v1/query", auth, &body)
+        };
+
+        let (st, body) = post_as(&admin, "CREATE TABLE calls (id INT, agent TEXT)");
+        assert_eq!(st, 200, "CREATE TABLE calls must return 200: {body}");
+
+        let (st, body) = post_as(&admin, "CREATE VIEW media AS SELECT id, agent FROM calls");
+        assert_eq!(st, 200, "CREATE VIEW media must return 200: {body}");
+
+        let (st, body) = post_as(
+            &admin,
+            "CREATE MATERIALIZED VIEW streams ENGINE = AggregatingMergeTree() ORDER BY model AS \
+             SELECT model, countState() AS c FROM spans GROUP BY model",
+        );
+        assert_eq!(
+            st, 200,
+            "CREATE MATERIALIZED VIEW streams must return 200: {body}"
+        );
+
+        let (st, body) = request_with_key(
+            &addr,
+            "POST",
+            "/api/v1/spans",
+            &admin,
+            r#"{"trace_id":"t-cte-1","span_id":"s-cte-1","name":"op","model":"m1","start_time_ns":1000,"end_time_ns":2000}"#,
+        );
+        assert!(
+            (200..300).contains(&st),
+            "ingest span for CTE role test: {st} {body}"
+        );
+
+        let (st, body) = post_as(
+            &admin,
+            &format!("CREATE ROLE span_only_role API_KEY '{reader_key}'"),
+        );
+        assert_eq!(st, 200, "create span_only_role: {body}");
+        let (st, body) = post_as(&admin, "GRANT SELECT ON spans TO span_only_role");
+        assert_eq!(st, 200, "grant select on spans: {body}");
+
+        let (st, body) = post_as(
+            &reader,
+            "WITH calls AS (SELECT * FROM spans) SELECT count(*) FROM calls",
+        );
+        assert_eq!(
+            st, 200,
+            "role with GRANT SELECT ON spans only must run WITH calls AS (...) CTE: {body}"
+        );
+        let parsed = json::parse(&body).expect("parse CTE count json");
+        let rows = parsed
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .expect("CTE response rows");
+        assert_eq!(rows.len(), 1, "expected 1 count row: {body}");
+        let cnt = match &rows[0] {
+            json::JsonValue::Object(m) => m.values().next().and_then(|v| v.as_u64()),
+            json::JsonValue::Array(a) => a.first().and_then(|v| v.as_u64()),
+            _ => None,
+        };
+        assert_eq!(cnt, Some(1), "expected count(*) == 1: {body}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part B: DESCRIBE TABLE media of a dictionary named `media` shows the dictionary.
+    {
+        let dir = make_temp_dir("builtin_alias_dict_describe");
+        let (_s0, addr) = spawn_shard(&dir, "s0");
+
+        let (st, body) = post_sql(
+            &addr,
+            "CREATE DICTIONARY media (dict_key String, dict_val String DEFAULT '') \
+             PRIMARY KEY dict_key SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)",
+        );
+        assert_eq!(st, 200, "CREATE DICTIONARY media must return 200: {body}");
+
+        let (st, body) = post_sql(&addr, "DESCRIBE TABLE media");
+        assert_eq!(st, 200, "DESCRIBE TABLE media must return 200: {body}");
+        assert!(
+            body.contains("dict_key") && body.contains("dict_val"),
+            "DESCRIBE TABLE media must show dictionary columns (not built-in media_assets): {body}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn split_dict_first_replica_hangs_second_answers_400() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let dir = make_temp_dir("dict_hang_failover_400");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+
+    let hung_probes = Arc::new(AtomicUsize::new(0));
+    let hung_probes_p = Arc::clone(&hung_probes);
+    let hang_proxy = spawn_dict_fault_proxy(a1.clone(), move |_method, path, body| {
+        if path == "/api/v1/query" && body.contains("cityHash64(") {
+            hung_probes_p.fetch_add(1, Ordering::SeqCst);
+            return DictProxyAction::Hang;
+        }
+        DictProxyAction::Pass
+    });
+
+    // Shard 1 lists the hanging proxy FIRST and the healthy replica SECOND.
+    let spec = format!("0=http://{a0},1=http://{}|http://{a1}", hang_proxy.addr);
+    let (_c, coord) = spawn_coord_with_spec(&spec, &[]);
+
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+    );
+    assert_eq!(st, 200, "create accounts: {body}");
+    assert_eq!(post_sql(&a0, "INSERT INTO accounts VALUES ('u1','pro')").0, 200);
+    assert_eq!(post_sql(&a1, "INSERT INTO accounts VALUES ('u2','free')").0, 200);
+
+    let t0 = std::time::Instant::now();
+    let (st, body) = post_sql(
+        &coord,
+        "CREATE DICTIONARY failover_d (user_id String, plan String) PRIMARY KEY user_id \
+         SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+    );
+    let elapsed = t0.elapsed();
+    assert!(
+        hung_probes.load(Ordering::SeqCst) >= 1,
+        "first replica must actually be tried and hang before failing over"
+    );
+    assert_eq!(
+        st, 400,
+        "when first replica hangs and second answers with different rows, coordinator must refuse with 400: {body}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(18),
+        "failover across hanging first replica must complete within the 10s budget, took {elapsed:?}"
+    );
+
+    drop(hang_proxy);
     let _ = std::fs::remove_dir_all(&dir);
 }

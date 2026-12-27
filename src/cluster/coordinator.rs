@@ -8220,7 +8220,6 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                      Issue it directly on each node, one node at a time",
                 );
             }
-            let _cg = state.enter_cache_invalidation_guard();
             broadcast_admin_all_replicas(state, &full_target_path(req), &req.body, &fwd_hdrs)
         }
         ("POST", "/api/v1/admin/flush") | ("POST", "/api/v1/admin/compact") => {
@@ -21467,10 +21466,10 @@ struct SplitDictCheckResult {
 }
 
 /// Table names that carry a built-in virtual meaning and may also exist as physical custom tables.
-/// Uses the unified built-in name list shared with the parser and engine (plus bare virtual
-/// `pg_catalog` tables) so built-in virtual rows are never read as a custom dictionary source.
+/// Uses the parser's built-in name and alias list (plus bare virtual `pg_catalog` tables) so
+/// built-in virtual rows are never read as a custom dictionary source.
 fn has_virtual_table_meaning(table_lower: &str) -> bool {
-    crate::engine::is_builtin_table_name(table_lower)
+    crate::query::parser::is_builtin_table_name_lower(table_lower)
         || crate::query::executor::is_bare_virtual_pg_catalog_table_lower(table_lower)
 }
 
@@ -22337,6 +22336,14 @@ fn split_dictionary_unknown_warning(dict_name: &str, source: &str, err: &str) ->
     )
 }
 
+fn split_dictionary_exists_rebalance_warning(dict_name: &str) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    format!(
+        "dictionary '{clean_dict}': the dictionary exists on every shard of the ring; a shard is \
+         being added, reload the dictionary after COMMITTED"
+    )
+}
+
 fn split_dictionary_rebalance_warning(dict_name: &str, source: &str, is_listed: bool) -> String {
     let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
     let clean_source = format_warning_ident(source);
@@ -22350,8 +22357,9 @@ fn split_dictionary_rebalance_warning(dict_name: &str, source: &str, is_listed: 
     } else {
         format!(
             "dictionary '{clean_dict}' reads table '{clean_source}', which differs on the shard being \
-             added; put {clean_source} on --broadcast-dimension-tables and restart every coordinator \
-             first, then TRUNCATE and load it again after COMMITTED, then reload the dictionary"
+             added; wait for COMMITTED; then take the rows from their source or from one of the old \
+             shards, add {clean_source} to --broadcast-dimension-tables, restart every coordinator, \
+             TRUNCATE and load {clean_source} again, then reload the dictionary"
         )
     }
 }
@@ -22402,9 +22410,7 @@ fn check_direct_split_dictionary(
         match dictionary_exists_on_all_shards(state, &distinct_ring, fwd_hdrs, name, deadline) {
             ProbeBool::Yes => {
                 if adding_new_shard.is_some() {
-                    return Ok(Some(split_dictionary_rebalance_warning(
-                        name, &source, is_listed,
-                    )));
+                    return Ok(Some(split_dictionary_exists_rebalance_warning(name)));
                 }
                 return Ok(None);
             }
@@ -27400,12 +27406,13 @@ fn broadcast_admin_all_replicas_with_snapshot(
     body: &[u8],
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
+    let cg = state.enter_cache_invalidation_guard();
     let MigrationWriteSnapshot {
         write_guard,
         snapshot_ring,
         active_migration_block,
     } = snapshot;
-    let (_held_write_guard, not_sent_to) = if let Some(ref block) = active_migration_block {
+    let (held_write_guard, not_sent_to) = if let Some(ref block) = active_migration_block {
         // Release the write-epoch guard BEFORE probing shard migration histories so a slow or
         // unresponsive replica cannot hold a running rebalance's quiescence drain past 15 s.
         // Keep `snapshot_ring` fixed (never take a second snapshot, so a shard that joins
@@ -27706,6 +27713,8 @@ fn broadcast_admin_all_replicas_with_snapshot(
             }
         }
         if errors.is_empty() {
+            drop(held_write_guard);
+            drop(cg);
             let dict_shards: Vec<(u32, Vec<String>)> = shards
                 .iter()
                 .map(|(sid, _, eps)| (*sid, eps.clone()))
@@ -27981,6 +27990,8 @@ fn broadcast_admin_all_replicas_with_snapshot(
     } else {
         502
     };
+    drop(held_write_guard);
+    drop(cg);
     let warnings = if status == 200 {
         let dict_shards: Vec<(u32, Vec<String>)> = endpoints
             .iter()
@@ -29183,7 +29194,13 @@ fn send_with_safe_failover_budgeted_with_headers_timeout_opts(
     for (ep_idx, ep) in ordered.iter().enumerate() {
         let attempt_timeout = if let Some(dl) = deadline {
             match dl.checked_duration_since(Instant::now()) {
-                Some(rem) if !rem.is_zero() => rem.min(timeout),
+                Some(rem) if !rem.is_zero() => {
+                    let remaining_replicas = (ordered.len() - ep_idx).max(1) as u32;
+                    let slice = (rem / remaining_replicas)
+                        .max(Duration::from_millis(1))
+                        .min(rem);
+                    slice.min(timeout)
+                }
                 _ => {
                     return Err(DbError::Timeout(
                         "dictionary check timed out after 10s".into(),
@@ -65474,9 +65491,29 @@ Connection: close
         assert!(
             reb_warn_unlisted.contains("dictionary 'acc'")
                 && reb_warn_unlisted.contains(
-                    "put accounts on --broadcast-dimension-tables and restart every coordinator first, then TRUNCATE and load it again after COMMITTED"
+                    "wait for COMMITTED; then take the rows from their source or from one of the old shards, add accounts to --broadcast-dimension-tables, restart every coordinator, TRUNCATE and load accounts again, then reload the dictionary"
                 ),
             "unexpected unlisted rebalance warning: {reb_warn_unlisted}"
+        );
+        let committed_pos = reb_warn_unlisted
+            .find("COMMITTED")
+            .expect("unlisted rebalance warning must mention COMMITTED");
+        let restart_pos = reb_warn_unlisted
+            .find("restart")
+            .expect("unlisted rebalance warning must mention restart");
+        assert!(
+            committed_pos < restart_pos,
+            "COMMITTED must appear before restart in unlisted rebalance warning: {reb_warn_unlisted}"
+        );
+        let reb_warn_exists = split_dictionary_exists_rebalance_warning("acc");
+        assert!(
+            reb_warn_exists.contains("dictionary 'acc'")
+                && reb_warn_exists.contains(
+                    "the dictionary exists on every shard of the ring; a shard is being added, reload the dictionary after COMMITTED"
+                )
+                && !reb_warn_exists.contains("TRUNCATE")
+                && !reb_warn_exists.contains("restart"),
+            "unexpected IF NOT EXISTS rebalance warning: {reb_warn_exists}"
         );
         let reb_warn_listed = split_dictionary_rebalance_warning("acc", "accounts", true);
         assert!(

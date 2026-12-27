@@ -72543,7 +72543,45 @@ pub(crate) fn with_own_names(mut policies: Vec<RlsPolicy>) -> Vec<RlsPolicy> {
 }
 
 pub(crate) fn is_builtin_table_name(low: &str) -> bool {
-    crate::query::parser::is_builtin_table_name_lower(low)
+    matches!(
+        low,
+        "spans"
+            | "observations"
+            | "tracer_observation_span"
+            | "traces"
+            | "tracer_trace"
+            | "conversations"
+            | "sessions"
+            | "trace_sessions"
+            | "users"
+            | "end_users"
+            | "scores"
+            | "eval_results"
+            | "annotations"
+            | "tracer_eval_logger"
+            | "model_hub_score"
+            | "datasets"
+            | "experiments"
+            | "dataset_runs"
+            | "checkpoints"
+            | "prompt_cache_stats"
+            | "memories"
+            | "generations"
+            | "rl_signals"
+            | "sensor_frames"
+            | "plans"
+            | "media_assets"
+            | "computer_actions"
+            | "voice_sessions"
+            | "voice_turns"
+            | "media_tracks"
+            | "storage_tiers"
+            | "query_log"
+            | "table_stats"
+            | "attribute_catalog"
+            | "observed_attribute_keys"
+            | "property_definition_catalog"
+    )
 }
 
 pub(crate) fn is_pure_select_stmt(stmt: &crate::query::ast::Statement) -> bool {

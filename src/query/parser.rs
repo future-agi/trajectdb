@@ -63,9 +63,9 @@ pub(crate) fn builtin_table_ref_for_lower(low: &str) -> Option<TableRef> {
     })
 }
 
-/// Unified built-in table name and alias check shared by the parser, engine, executor, and
-/// coordinator. Covers every bare lowercase table name that resolves to a built-in `TableRef`
-/// when no physical custom table of that name exists.
+/// Built-in table name and alias check shared by the parser and coordinator. Covers every bare
+/// lowercase table name that resolves to a built-in `TableRef` when no physical custom table of
+/// that name exists.
 pub(crate) fn is_builtin_table_name_lower(low: &str) -> bool {
     builtin_table_ref_for_lower(low).is_some()
         || matches!(low, "dataset" | "experiment" | "rollout_forest")
