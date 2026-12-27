@@ -9533,6 +9533,353 @@ fn bucket_index_follower_without_store_replicated_delete_user_hides_mounted_and_
 }
 
 #[test]
+fn bucket_index_follower_replicated_delete_user_removes_linked_voice_turn_vectors() {
+    use crate::VoiceSpeaker;
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use crate::storage::tiering::RetentionPolicy;
+
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+
+    let cases = [
+        ("same_dim_with_alice_span", 4usize, false, true),
+        ("same_dim_without_alice_span", 4usize, false, false),
+        ("other_dim_no_ivf_with_alice_span", 8usize, false, true),
+        ("other_dim_no_ivf_without_alice_span", 8usize, false, false),
+        ("other_dim_with_s_vec_ivf_with_alice_span", 8usize, true, true),
+        ("other_dim_with_s_vec_ivf_without_alice_span", 8usize, true, false),
+    ];
+
+    for (label, turn_dim, s_has_own_vec_with_ivf, alice_has_living_span) in cases {
+        let nonce = TraceId::new_random().to_hex();
+        let leader_dir =
+            std::env::temp_dir().join(format!("bucket-idx-foll-vt-ldr-{label}-{nonce}"));
+        let follower_dir =
+            std::env::temp_dir().join(format!("bucket-idx-foll-vt-flw-{label}-{nonce}"));
+        let store_dir =
+            std::env::temp_dir().join(format!("bucket-idx-foll-vt-store-{label}-{nonce}"));
+
+        let open_plain = |d: &std::path::Path, store: Option<&std::path::Path>| {
+            let mut cfg = DbConfig::new(d);
+            cfg.vector_dim = 4;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.cold_store = store.map(|s| {
+                Arc::new(crate::storage::object_store::LocalFsObjectStore::new(s).unwrap())
+                    as Arc<dyn crate::storage::object_store::ObjectStore>
+            });
+            cfg.object_store_primary = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let s_tid = TraceId::new_random();
+        let s_sid = SpanId::new_random();
+        let k_tid = TraceId::new_random();
+        let k_sid = SpanId::new_random();
+        let a_tid = TraceId::new_random();
+        let a_sid = SpanId::new_random();
+
+        let v_s = vec![0.0_f32, 1.0, 0.0, 0.0];
+        let v_k = vec![0.0_f32, 0.0, 1.0, 0.0];
+        let v_a = vec![1.0_f32, 0.0, 0.0, 0.0];
+        let v_vt: Vec<f32> = if turn_dim == 4 {
+            vec![0.0_f32, 0.0, 0.0, 1.0]
+        } else {
+            vec![1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        };
+
+        let leader = open_plain(&leader_dir, None);
+        let follower = open_plain(&follower_dir, Some(&store_dir));
+
+        // 1. Ingest Bob's spans S and K, replicate to follower, flush, and move the segment to
+        //    the mounted bucket store so S lives in a mounted bucket file.
+        leader
+            .ingest_spans(vec![
+                Span {
+                    trace_id: s_tid,
+                    span_id: s_sid,
+                    user_id: "bob".into(),
+                    name: "bob_s".into(),
+                    start_ns: cold_ns,
+                    end_ns: cold_ns + 500,
+                    embedding: s_has_own_vec_with_ivf.then(|| v_s.clone()),
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: k_tid,
+                    span_id: k_sid,
+                    user_id: "bob".into(),
+                    name: "bob_k".into(),
+                    start_ns: cold_ns + 100,
+                    end_ns: cold_ns + 600,
+                    embedding: Some(v_k.clone()),
+                    ..Span::default()
+                },
+            ])
+            .unwrap();
+        let batch1 = leader.wal_entries_since(0, 1_000).unwrap();
+        let mut replicated_lsn = batch1.last().map(|e| e.lsn).unwrap_or(0);
+        follower.apply_replicated_wal_entries(batch1).unwrap();
+        follower.flush().unwrap();
+        follower
+            .set_retention_policy(RetentionPolicy {
+                policy_id: "move_cold".into(),
+                warm_after_secs: None,
+                cold_after_secs: Some(3_600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: vec![],
+                created_ns: now,
+            })
+            .unwrap();
+        follower.apply_retention(None, None, Some(now)).unwrap();
+
+        {
+            let inner = follower.inner.read().unwrap();
+            assert!(
+                !inner.columnar.has_pending_cold(),
+                "{label}: bucket segment must stay mounted"
+            );
+            assert!(
+                inner.columnar.segments.iter().any(|s| s.is_cold_remote())
+                    && inner.columnar.segments.iter().all(|s| s.is_cold_remote()),
+                "{label}: bob's S and K must reside only in a mounted bucket segment"
+            );
+        }
+
+        // 2. Write Alice's voice turn naming Bob's span S, plus an optional living span for Alice,
+        //    and replicate to the follower.
+        leader
+            .put_voice_turn(VoiceTurn {
+                turn_id: format!("alice_turn_{label}"),
+                session_id: format!("sess_alice_{label}"),
+                trace_id: s_tid,
+                span_id: Some(s_sid),
+                user_id: "alice".into(),
+                turn_index: 0,
+                speaker: VoiceSpeaker::User,
+                speech_start_ns: now,
+                speech_end_ns: now + 500,
+                spoken_text: "alice linked voice turn".into(),
+                embedding: Some(v_vt.clone()),
+                ..VoiceTurn::default()
+            })
+            .unwrap();
+        if alice_has_living_span {
+            leader
+                .ingest_spans(vec![Span {
+                    trace_id: a_tid,
+                    span_id: a_sid,
+                    user_id: "alice".into(),
+                    name: "alice_living".into(),
+                    start_ns: now,
+                    end_ns: now + 500,
+                    embedding: Some(v_a.clone()),
+                    ..Span::default()
+                }])
+                .unwrap();
+        }
+        let batch2 = leader.wal_entries_since(replicated_lsn, 1_000).unwrap();
+        replicated_lsn = batch2.last().map(|e| e.lsn).unwrap_or(replicated_lsn);
+        follower.apply_replicated_wal_entries(batch2).unwrap();
+
+        if s_has_own_vec_with_ivf {
+            let mut ivf_items = vec![
+                IvfVectorItem {
+                    trace_id: s_tid,
+                    span_id: s_sid,
+                    tenant_id: String::new(),
+                    vector: v_s.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: k_tid,
+                    span_id: k_sid,
+                    tenant_id: String::new(),
+                    vector: v_k.clone(),
+                },
+            ];
+            if alice_has_living_span {
+                ivf_items.push(IvfVectorItem {
+                    trace_id: a_tid,
+                    span_id: a_sid,
+                    tenant_id: String::new(),
+                    vector: v_a.clone(),
+                });
+            }
+            follower
+                .build_ivf_vector_index(
+                    &ivf_items,
+                    &IvfBuildConfig {
+                        dim: 4,
+                        metric: DistanceMetric::Cosine,
+                        nlist: 1,
+                        store_exact_f32: true,
+                        ..IvfBuildConfig::default()
+                    },
+                )
+                .unwrap();
+        }
+
+        // Confirm pre-erasure search visibility on the follower.
+        let pre_vt = follower.search_vector_raw(&v_vt, 5).unwrap();
+        assert!(
+            pre_vt
+                .iter()
+                .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.99),
+            "{label}: before purge, alice's linked voice turn vector must be searchable: {pre_vt:?}"
+        );
+        if s_has_own_vec_with_ivf {
+            let pre_s = follower.search_vector_raw(&v_s, 5).unwrap();
+            assert!(
+                pre_s
+                    .iter()
+                    .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.99),
+                "{label}: before purge, bob's S must be searchable by its own vector: {pre_s:?}"
+            );
+        }
+
+        // 3. Replicate DELETE USER 'alice' from leader to follower.
+        leader.delete_user_data("alice").unwrap();
+        let purge_entries = leader.wal_entries_since(replicated_lsn, 1_000).unwrap();
+        assert!(
+            !purge_entries.is_empty(),
+            "{label}: leader must emit GdprPurgeUser WAL record"
+        );
+        follower.apply_replicated_wal_entries(purge_entries).unwrap();
+
+        // 4. Verify Alice's voice turn vector finds nothing, Alice's living span (if any) is gone,
+        //    Bob's bucket span K remains in HNSW, and S remains findable by its own vector when it
+        //    has one without adding extra_lsm_ids to IVF exclusions.
+        let post_vt = follower.search_vector_raw(&v_vt, 5).unwrap();
+        if turn_dim == 4 {
+            assert!(
+                post_vt
+                    .iter()
+                    .all(|h| h.span_id != s_sid && h.similarity < 0.5),
+                "{label}: erased alice voice turn vector must find nothing: {post_vt:?}"
+            );
+        } else {
+            assert!(
+                post_vt.is_empty(),
+                "{label}: erased alice other-dim voice turn vector must find nothing: {post_vt:?}"
+            );
+        }
+
+        let post_k = follower.search_vector_raw(&v_k, 5).unwrap();
+        assert!(
+            post_k
+                .iter()
+                .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+            "{label}: bob's mounted bucket span K must remain searchable: {post_k:?}"
+        );
+
+        if s_has_own_vec_with_ivf {
+            let post_s_raw = follower.search_vector_raw(&v_s, 5).unwrap();
+            assert!(
+                post_s_raw
+                    .iter()
+                    .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.99),
+                "{label}: bob's S must stay searchable by its own vector (raw): {post_s_raw:?}"
+            );
+            let (post_s_ivf, _, which) = follower
+                .search_vector_ivf_reporting_index(&v_s, 5, 0, None)
+                .unwrap();
+            assert_eq!(which, "ivf", "{label}: IVF index must answer for S");
+            assert!(
+                post_s_ivf
+                    .iter()
+                    .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.99),
+                "{label}: bob's S must stay searchable by its own vector (ivf): {post_s_ivf:?}"
+            );
+        }
+
+        if alice_has_living_span {
+            let post_a = follower.search_vector_raw(&v_a, 5).unwrap();
+            assert!(
+                post_a.iter().all(|h| h.span_id != a_sid),
+                "{label}: erased alice living span must not be searchable: {post_a:?}"
+            );
+            if s_has_own_vec_with_ivf {
+                let (post_a_ivf, _) = follower.search_vector_ivf(&v_a, 5, 0, None).unwrap();
+                assert!(
+                    post_a_ivf.iter().all(|h| h.span_id != a_sid),
+                    "{label}: erased alice living span must be excluded from IVF: {post_a_ivf:?}"
+                );
+            }
+        }
+
+        {
+            let inner = follower.inner.read().unwrap();
+            let idx = inner.indexes.read().unwrap();
+            assert!(
+                idx.vector.contains(k_tid, k_sid),
+                "{label}: bucket span K must remain in primary HNSW"
+            );
+            assert!(
+                !idx.vector.contains(s_tid, s_sid),
+                "{label}: linked voice turn ID must be removed from primary HNSW"
+            );
+            if turn_dim != 4 {
+                assert!(
+                    idx.vector_partitions
+                        .get(&turn_dim)
+                        .is_none_or(|p| !p.contains(s_tid, s_sid)),
+                    "{label}: linked voice turn ID must be removed from width-{turn_dim} partition"
+                );
+                assert!(
+                    !idx.vector_partition_dims.contains_key(&(s_tid, s_sid)),
+                    "{label}: vector_partition_dims must drop linked voice turn ID"
+                );
+            }
+            if alice_has_living_span {
+                assert!(
+                    !idx.vector.contains(a_tid, a_sid),
+                    "{label}: erased alice living span must be removed from primary HNSW"
+                );
+            }
+            if s_has_own_vec_with_ivf {
+                let ivf = idx.ivf_vector.as_ref().expect("IVF index must stay attached");
+                assert!(
+                    !ivf.is_deleted(s_tid, s_sid),
+                    "{label}: extra_lsm_ids must not be added to IVF exclusions"
+                );
+                assert!(
+                    !ivf.is_deleted(k_tid, k_sid),
+                    "{label}: living K must not be excluded from IVF"
+                );
+            }
+        }
+
+        let alice_sql = follower
+            .query("SELECT span_id FROM spans WHERE user_id = 'alice'")
+            .unwrap();
+        assert!(
+            alice_sql.rows.is_empty(),
+            "{label}: SQL must return zero rows for alice: {:?}",
+            alice_sql.rows
+        );
+        let bob_s_sql = follower
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE span_id = '{}'",
+                s_sid.to_hex()
+            ))
+            .unwrap();
+        assert_eq!(
+            bob_s_sql.rows.len(),
+            1,
+            "{label}: bob's bucket span S must remain queryable in SQL"
+        );
+
+        drop(follower);
+        drop(leader);
+        let _ = fs::remove_dir_all(&leader_dir);
+        let _ = fs::remove_dir_all(&follower_dir);
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+}
+
+#[test]
 fn bucket_index_delete_user_removes_extra_lsm_ids_without_adding_ivf_exclusions() {
     use crate::VoiceSpeaker;
     use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};

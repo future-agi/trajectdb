@@ -33270,6 +33270,7 @@ impl TrajectDb {
         let mut rebuild_after_purge = false;
         let mut replicated_ivf_excluded_ids: HashSet<[u8; 24]> = HashSet::new();
         let mut replicated_ivf_excluded_traces: HashSet<TraceId> = HashSet::new();
+        let mut replicated_extra_lsm_ids: Vec<(TraceId, SpanId)> = Vec::new();
         // Invalidate once before the first role/policy mutation. On any
         // early return a reader must reload effective state, never stale grants.
         let mut auth_dirty = false;
@@ -34093,6 +34094,14 @@ impl TrajectDb {
                         }
                         db.span_memtable.retain_active(|s| !span_target.matches(s));
                         db.columnar.purge_user_during_replay_at_lsn(uid, wal_lsn)?;
+                        if let Some(ref plan) = purge.plan {
+                            replicated_extra_lsm_ids.extend(
+                                db.eval_lsm.secondary_ids_for_purge_keys(
+                                    &plan.tombstones,
+                                    synthetic_multimodal_span_id,
+                                )?,
+                            );
+                        }
                         let had_ext = !ext_tombstones.is_empty();
                         if had_ext {
                             db.eval_lsm.apply_purge(ext_tombstones)?;
@@ -34429,6 +34438,7 @@ impl TrajectDb {
         if rebuild_after_purge
             || !replicated_ivf_excluded_ids.is_empty()
             || !replicated_ivf_excluded_traces.is_empty()
+            || !replicated_extra_lsm_ids.is_empty()
         {
             db.indexer.sync_barrier();
             let preserve_bucket = self.should_preserve_bucket_vectors_on_rebuild(&db, true);
@@ -34436,7 +34446,7 @@ impl TrajectDb {
                 &mut db,
                 &replicated_ivf_excluded_ids,
                 &replicated_ivf_excluded_traces,
-                &[],
+                &replicated_extra_lsm_ids,
                 preserve_bucket,
             )?;
         }
