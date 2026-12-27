@@ -30742,7 +30742,6 @@ struct OuterBindCtx<'a> {
     outer_aliases: &'a [String],
 }
 
-#[allow(dead_code)]
 fn custom_col_type_is_known_non_bool(ct: &CustomColType) -> bool {
     match unwrap_custom_col_type(ct) {
         CustomColType::Int8
@@ -36293,6 +36292,192 @@ fn outer_col_has_column_alias_list(outer: &OuterScopeInfo, outer_k: &str) -> boo
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExistsOuterKeyType {
+    Bool,
+    KnownNonBool,
+    Unknown,
+}
+
+fn rel_is_unshadowed_builtin(
+    db: &TrajectDb,
+    tr: &TableRef,
+    raw: Option<&str>,
+    ctes: &CteMap,
+) -> Option<&'static str> {
+    let canonical = match tr {
+        TableRef::Spans => "spans",
+        TableRef::Scores => "scores",
+        TableRef::Traces => "traces",
+        TableRef::Users => "users",
+        TableRef::Conversations => "conversations",
+        TableRef::Memories => "memories",
+        _ => return None,
+    };
+    let name = raw.filter(|s| !s.is_empty()).unwrap_or(canonical);
+    let low = name.to_ascii_lowercase();
+    if ctes.contains_key(&low)
+        || ctes.contains_key(canonical)
+        || db.mv_catalog().has_mv(name)
+        || db.mv_catalog().has_mv(&low)
+        || db.mv_catalog().has_mv(canonical)
+        || resolve_custom_table_name(db, name).is_some()
+        || resolve_custom_table_name(db, canonical).is_some()
+    {
+        return None;
+    }
+    let has_stored_view = db.inner.read().ok().is_some_and(|g| {
+        g.eval_lsm
+            .get_materialized_view(&low)
+            .ok()
+            .flatten()
+            .is_some()
+            || g.eval_lsm
+                .get_materialized_view(canonical)
+                .ok()
+                .flatten()
+                .is_some()
+    });
+    if has_stored_view {
+        return None;
+    }
+    Some(canonical)
+}
+
+fn classify_builtin_col_for_exists(
+    db: &TrajectDb,
+    tr: &TableRef,
+    raw: Option<&str>,
+    canonical: &str,
+    bare_col: &str,
+    ctes: &CteMap,
+) -> ExistsOuterKeyType {
+    let col_low = bare_col.to_ascii_lowercase();
+    if col_low.starts_with("attributes.") || col_low == "attributes" {
+        return ExistsOuterKeyType::Unknown;
+    }
+    if let Some(ext) = db
+        .builtin_table_extensions(canonical)
+        .into_iter()
+        .find(|e| e.name.eq_ignore_ascii_case(&col_low))
+    {
+        return if matches!(unwrap_custom_col_type(&ext.col_type), CustomColType::Bool) {
+            ExistsOuterKeyType::Bool
+        } else if custom_col_type_is_known_non_bool(&ext.col_type) {
+            ExistsOuterKeyType::KnownNonBool
+        } else {
+            ExistsOuterKeyType::Unknown
+        };
+    }
+    match resolve_table_ref_col_corr_class(db, tr, raw, bare_col, ctes) {
+        Some(CorrColClass::Bool) => ExistsOuterKeyType::Bool,
+        Some(_) => ExistsOuterKeyType::KnownNonBool,
+        None => {
+            if numeric_builtin_column(tr, bare_col) {
+                ExistsOuterKeyType::KnownNonBool
+            } else {
+                ExistsOuterKeyType::Unknown
+            }
+        }
+    }
+}
+
+fn classify_exists_outer_key(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    outer: &OuterScopeInfo,
+    outer_k: &str,
+    ctes: &CteMap,
+) -> ExistsOuterKeyType {
+    if outer_col_has_column_alias_list(outer, outer_k) {
+        return ExistsOuterKeyType::Unknown;
+    }
+    let low = outer_k.to_ascii_lowercase();
+    if let Some((alias_low, bare_col, _)) = outer.col_owner_meta.get(&low)
+        && let Some((_, _, schema)) = outer.custom_rels.get(alias_low.as_str())
+    {
+        let Some(col_def) = schema
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(bare_col))
+        else {
+            return ExistsOuterKeyType::Unknown;
+        };
+        return if matches!(unwrap_custom_col_type(&col_def.col_type), CustomColType::Bool) {
+            ExistsOuterKeyType::Bool
+        } else if custom_col_type_is_known_non_bool(&col_def.col_type) {
+            ExistsOuterKeyType::KnownNonBool
+        } else {
+            ExistsOuterKeyType::Unknown
+        };
+    }
+    if let Some((pfx, _)) = low.split_once('.')
+        && outer.custom_rels.contains_key(pfx)
+    {
+        return ExistsOuterKeyType::Unknown;
+    }
+
+    let default_alias = |tr: &TableRef, raw: Option<&str>| -> Option<String> {
+        raw.filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("__dual__"))
+            .map(|name| implicit_alias(name).to_string())
+            .or_else(|| {
+                let tn = table_ref_name_lower(tr);
+                (!tn.is_empty() && tn != "__dual__" && !tn.starts_with("__subq_")).then_some(tn)
+            })
+    };
+    let mut rels: Vec<(String, &TableRef, Option<&str>)> = Vec::with_capacity(1 + stmt.joins.len());
+    if let Some(al) = stmt
+        .from_alias
+        .clone()
+        .or_else(|| default_alias(&stmt.from, stmt.from_raw_name.as_deref()))
+    {
+        rels.push((
+            al.to_ascii_lowercase(),
+            &stmt.from,
+            stmt.from_raw_name.as_deref(),
+        ));
+    }
+    for jc in &stmt.joins {
+        if let Some(al) = jc
+            .alias
+            .clone()
+            .or_else(|| default_alias(&jc.table, jc.table_raw_name.as_deref()))
+        {
+            rels.push((
+                al.to_ascii_lowercase(),
+                &jc.table,
+                jc.table_raw_name.as_deref(),
+            ));
+        }
+    }
+    if let Some((pfx, bare)) = outer_k.split_once('.') {
+        let pfx_low = pfx.to_ascii_lowercase();
+        let Some((_, tr, raw)) = rels.iter().find(|(al, _, _)| *al == pfx_low) else {
+            return ExistsOuterKeyType::Unknown;
+        };
+        let Some(canonical) = rel_is_unshadowed_builtin(db, tr, *raw, ctes) else {
+            return ExistsOuterKeyType::Unknown;
+        };
+        return classify_builtin_col_for_exists(db, tr, *raw, canonical, bare, ctes);
+    }
+    if let Some((alias_low, bare_col, _)) = outer.col_owner_meta.get(&low) {
+        let Some((_, tr, raw)) = rels.iter().find(|(al, _, _)| al == alias_low) else {
+            return ExistsOuterKeyType::Unknown;
+        };
+        let Some(canonical) = rel_is_unshadowed_builtin(db, tr, *raw, ctes) else {
+            return ExistsOuterKeyType::Unknown;
+        };
+        return classify_builtin_col_for_exists(db, tr, *raw, canonical, bare_col, ctes);
+    }
+    if rels.len() == 1 {
+        let (_, tr, raw) = rels[0];
+        if let Some(canonical) = rel_is_unshadowed_builtin(db, tr, raw, ctes) {
+            return classify_builtin_col_for_exists(db, tr, raw, canonical, outer_k, ctes);
+        }
+    }
+    ExistsOuterKeyType::Unknown
+}
+
 fn build_outer_scope_info(
     db: &TrajectDb,
     stmt: &SelectStmt,
@@ -41293,8 +41478,14 @@ fn decorrelate_where_subqueries(
             if ok && corr_eqs.len() == 1 && corr_neqs.is_empty() {
                 let (ref inner_k_raw, ref outer_k) = corr_eqs[0];
                 let inner_k_bare = inner_k_raw.rsplit('.').next().unwrap_or(inner_k_raw);
-                let outer_k_class = resolve_stmt_col_corr_class(db, stmt, outer_k, ctes);
-                let outer_k_unknown = outer_k_class.is_none();
+                let bool_num_active = crate::cluster::apply_level::bool_number_compare_active();
+                let outer_k_type = if bool_num_active {
+                    classify_exists_outer_key(db, stmt, &outer, outer_k, ctes)
+                } else {
+                    ExistsOuterKeyType::KnownNonBool
+                };
+                let outer_k_unknown =
+                    bool_num_active && outer_k_type == ExistsOuterKeyType::Unknown;
                 let outer_k_nullable = if !negated || outer_k_unknown {
                     true
                 } else {
@@ -41332,10 +41523,7 @@ fn decorrelate_where_subqueries(
                         &inner_schema,
                     );
                     if all_pushed {
-                        if crate::cluster::apply_level::bool_number_compare_active()
-                            && outer_k_class == Some(CorrColClass::Bool)
-                            && !outer_col_has_column_alias_list(&outer, outer_k)
-                        {
+                        if bool_num_active && outer_k_type == ExistsOuterKeyType::Bool {
                             new_conjs.push(Expr::Literal(Literal::Bool(negated)));
                             changed = true;
                             continue;
@@ -41671,8 +41859,7 @@ fn decorrelate_where_subqueries(
                         // Emit rewritten predicate from `matched_int_keys`!
                         if let Some(keys) = matched_int_keys.take() {
                             let eff_negated = if positive_anti_override { false } else { negated };
-                            let guard_bool = outer_k_unknown
-                                && crate::cluster::apply_level::bool_number_compare_active();
+                            let guard_bool = outer_k_unknown;
                             if keys.is_empty() {
                                 new_conjs.push(Expr::Literal(Literal::Bool(eff_negated)));
                             } else if keys.len() <= 50_000 {
@@ -161108,25 +161295,215 @@ mod tests {
     #[test]
     fn exists_key_types() {
         use crate::cluster::apply_level::ApplyLevelScope;
+        use JsonValue::{Bool, Int};
 
         let dir = test_temp_dir("exists_key_types");
         let mut cfg = DbConfig::new(&dir);
         cfg.enable_query_cache = false;
         let db = TrajectDb::open(cfg).unwrap();
 
+        // 1) created_at Int64 with keys 0 and 1
+        db.query("CREATE TABLE o_ts (id Int64, created_at Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO o_ts VALUES (1, 0), (2, 1), (3, 2)")
+            .unwrap();
+        db.query("CREATE TABLE f_ts (created_at Int64) ENGINE = MergeTree ORDER BY created_at")
+            .unwrap();
+        db.query("INSERT INTO f_ts VALUES (0), (1)").unwrap();
+
+        // 2) Bool column added to spans + undeclared span attribute
+        db.query("ALTER TABLE spans ADD COLUMN ok_added Bool DEFAULT true")
+            .unwrap();
+        let mut sp = Span {
+            trace_id: TraceId([0x55; 16]),
+            span_id: SpanId([0x55; 8]),
+            name: "sp_ext".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_001_000,
+            ..Default::default()
+        };
+        sp.attributes.insert("ok_added".into(), Bool(true));
+        sp.attributes.insert("ok".into(), Bool(true));
+        sp.attributes.insert("undeclared_ok".into(), Bool(true));
+        db.ingest_spans(vec![sp]).unwrap();
+
+        // 3) Custom table with Bool, view, CTE, and undeclared extra/Dynamic column
         db.query("CREATE TABLE t_alias (id Int64, ok Bool, n Int64) ENGINE = MergeTree ORDER BY id")
             .unwrap();
         db.query("INSERT INTO t_alias VALUES (1, true, 1)").unwrap();
+        db.query("CREATE VIEW v_alias AS SELECT id, ok, n FROM t_alias")
+            .unwrap();
+        db.query("CREATE TABLE o_undecl (id Int64, ok Dynamic) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO o_undecl VALUES (1, true)").unwrap();
+
+        // 4) Inner table f: MergeTree + ReplacingMergeTree (unmerged & merged)
         db.query("CREATE TABLE f_alias (n Int64) ENGINE = MergeTree ORDER BY n")
             .unwrap();
         db.query("INSERT INTO f_alias VALUES (1)").unwrap();
+        db.query(
+            "CREATE TABLE f_rmt_e (n Int64, v Int64) ENGINE = ReplacingMergeTree(v) ORDER BY n",
+        )
+        .unwrap();
+        db.query("INSERT INTO f_rmt_e VALUES (1, 1), (1, 2)")
+            .unwrap();
 
-        for phase in ["before_flush", "after_flush"] {
+        let run_decorr = |sql: &str| -> String {
+            let mut stmt = match crate::query::parser::parse_query(sql).unwrap() {
+                Statement::Select(s) => s,
+                other => panic!("expected Select, got {other:?}"),
+            };
+            let ctes = CteMap::new();
+            let mut ctx = EvalContext::default();
+            let qctx = QueryExecutionContext::default();
+            let caller = CallerIdentity {
+                role_name: None,
+                is_admin: true,
+                is_superuser: true,
+                tenant_scope: None,
+            };
+            decorrelate_where_subqueries(
+                &db,
+                &mut stmt,
+                &ctes,
+                &mut ctx,
+                Instant::now(),
+                None,
+                "",
+                &qctx,
+                0,
+                &caller,
+            )
+            .unwrap();
+            format!("{:?}", stmt.where_clause)
+        };
+
+        for phase in ["before_flush", "after_flush", "after_optimize"] {
             if phase == "after_flush" {
                 db.flush().unwrap();
+                for t in ["o_ts", "f_ts", "t_alias", "o_undecl", "f_alias", "f_rmt_e"] {
+                    db.custom_tables().flush_table(t).unwrap();
+                }
+            } else if phase == "after_optimize" {
+                db.query("OPTIMIZE TABLE f_rmt_e FINAL").unwrap();
+                db.flush().unwrap();
+                db.custom_tables().flush_table("f_rmt_e").unwrap();
             }
-            for level in [1u32, 2u32] {
+
+            for level in [1u32, 2u32, 3u32] {
                 let _scope = ApplyLevelScope::enter(level);
+                let tag = format!("{phase}_L{level}");
+
+                // created_at (keys 0 and 1):
+                // - after FLUSH of outer table: no IsNull (`IS NULL OR`)
+                // - before FLUSH: has IsNull (as in v1.13.2)
+                // - NO __IS_BOOL in both!
+                let not_ex_sql = "SELECT id FROM o_ts o WHERE NOT EXISTS \
+                                  (SELECT 1 FROM f_ts f WHERE f.created_at = o.created_at)";
+                let rewritten = run_decorr(not_ex_sql);
+                assert!(
+                    !rewritten.contains("__IS_BOOL"),
+                    "{tag}: created_at NOT EXISTS must not emit __IS_BOOL: {rewritten}"
+                );
+                if phase == "before_flush" {
+                    assert!(
+                        rewritten.contains("IsNull"),
+                        "{tag}: created_at NOT EXISTS before flush must keep IsNull (v1.13.2): {rewritten}"
+                    );
+                } else {
+                    assert!(
+                        !rewritten.contains("IsNull"),
+                        "{tag}: created_at NOT EXISTS after flush must omit IsNull: {rewritten}"
+                    );
+                }
+                assert_eq!(
+                    db.query(not_ex_sql).unwrap().rows,
+                    vec![vec![Int(3)]],
+                    "{tag}: created_at NOT EXISTS result"
+                );
+                let ex_sql = "SELECT id FROM o_ts o WHERE EXISTS \
+                              (SELECT 1 FROM f_ts f WHERE f.created_at = o.created_at) ORDER BY id";
+                let ex_rewritten = run_decorr(ex_sql);
+                assert!(
+                    !ex_rewritten.contains("__IS_BOOL"),
+                    "{tag}: created_at EXISTS must not emit __IS_BOOL: {ex_rewritten}"
+                );
+                assert_eq!(
+                    db.query(ex_sql).unwrap().rows,
+                    vec![vec![Int(1)], vec![Int(2)]],
+                    "{tag}: created_at EXISTS result"
+                );
+
+                // Bool column added to spans, undeclared column, view, CTE, f merged and unmerged: count 0!
+                for f_tbl in ["f_alias", "f_rmt_e"] {
+                    for (cname, sql) in [
+                        (
+                            "added_bool_on_spans",
+                            format!(
+                                "SELECT count(*) FROM spans s WHERE EXISTS \
+                                 (SELECT 1 FROM {f_tbl} f WHERE f.n = s.ok_added)"
+                            ),
+                        ),
+                        (
+                            "undeclared_span_attr",
+                            format!(
+                                "SELECT count(*) FROM spans s WHERE EXISTS \
+                                 (SELECT 1 FROM {f_tbl} f WHERE f.n = s.attributes.ok)"
+                            ),
+                        ),
+                        (
+                            "undeclared_span_col",
+                            format!(
+                                "SELECT count(*) FROM spans s WHERE EXISTS \
+                                 (SELECT 1 FROM {f_tbl} f WHERE f.n = s.undeclared_ok)"
+                            ),
+                        ),
+                        (
+                            "undeclared_dynamic_col",
+                            format!(
+                                "SELECT count(*) FROM o_undecl o WHERE EXISTS \
+                                 (SELECT 1 FROM {f_tbl} f WHERE f.n = o.ok)"
+                            ),
+                        ),
+                        (
+                            "view_bool",
+                            format!(
+                                "SELECT count(*) FROM v_alias o WHERE EXISTS \
+                                 (SELECT 1 FROM {f_tbl} f WHERE f.n = o.ok)"
+                            ),
+                        ),
+                        (
+                            "cte_bool",
+                            format!(
+                                "WITH c AS (SELECT id, ok FROM t_alias) \
+                                 SELECT count(*) FROM c o WHERE EXISTS \
+                                 (SELECT 1 FROM {f_tbl} f WHERE f.n = o.ok)"
+                            ),
+                        ),
+                    ] {
+                        assert_eq!(
+                            db.query(&sql).unwrap().rows,
+                            vec![vec![Int(0)]],
+                            "{tag} ({f_tbl}): {cname} must return 0"
+                        );
+                    }
+                }
+
+                // Added Bool column on spans at level 3 emits constant Bool(false) for EXISTS
+                if level == 3 {
+                    let span_rewritten = run_decorr(
+                        "SELECT name FROM spans s WHERE EXISTS \
+                         (SELECT 1 FROM f_alias f WHERE f.n = s.ok_added)",
+                    );
+                    assert!(
+                        span_rewritten.contains("Literal(Bool(false))"),
+                        "{tag}: added Bool column on spans should emit constant false: {span_rewritten}"
+                    );
+                }
+
+                // t (1, true, 1) as o(id, n, ok), f.n = o.ok, f.n = 1, written as SELECT *: one row at levels 1, 2, 3!
                 let res = db
                     .query(
                         "SELECT * FROM t_alias AS o(id, n, ok) \
@@ -161136,7 +161513,7 @@ mod tests {
                 assert_eq!(
                     res.rows.len(),
                     1,
-                    "{phase} L{level}: SELECT * over t_alias AS o(id, n, ok) must return 1 row"
+                    "{tag}: SELECT * over t_alias AS o(id, n, ok) must return 1 row"
                 );
             }
         }
