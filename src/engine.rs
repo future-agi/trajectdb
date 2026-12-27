@@ -27009,6 +27009,8 @@ impl TrajectDb {
         {
             crate::query::executor::check_dml_where_search_predicate(wc)?;
         }
+        let eval_ctx = crate::query::executor::prepare_span_delete(self, where_clause, eval_ctx)?;
+        let eval_ctx = eval_ctx.as_ref();
         self.sync_secondary_indexes();
         let _s3_pub = self
             .s3_publish_lock
@@ -27023,6 +27025,7 @@ impl TrajectDb {
         }
         let is_replicated =
             in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let _suspend_regex_abort = is_replicated.then(crate::query::regex::suspend_abort);
         if db.columnar.has_pending_cold() {
             let msg = "cannot DELETE spans while cold segment(s) are detached; attach cold object store first".to_string();
             // Only an entry at the level that adopts the halt stops apply here; an earlier entry
