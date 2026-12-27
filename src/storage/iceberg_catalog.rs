@@ -6680,6 +6680,20 @@ impl ExternalTableRegistry {
         Ok(out)
     }
 
+    /// Bounded existence check for an external table name (case-insensitive).
+    /// Returns `Ok(None)` when busy after `timeout`, or `Err(DbError::LockPoisoned)`.
+    pub(crate) fn contains_bounded(
+        &self,
+        name: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<bool>> {
+        let key = name.trim().to_ascii_lowercase();
+        match crate::engine::try_read_bounded(&self.tables, timeout)? {
+            crate::engine::TryReadTimed::Guard(guard) => Ok(Some(guard.contains_key(&key))),
+            crate::engine::TryReadTimed::Busy => Ok(None),
+        }
+    }
+
     /// List all registered external tables in deterministic sorted order.
     pub fn list(&self) -> Result<Vec<ExternalTableDef>> {
         let guard = self.tables.read().map_err(|_| {

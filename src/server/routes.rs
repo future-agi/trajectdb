@@ -19780,8 +19780,8 @@ fn build_autocomplete_json(
 
 /// Metadata-only coordinator-to-shard table routing probe (`POST /api/v1/internal/resolve-tables`).
 /// Classifies each requested table name in the active database using the caller's exact
-/// authenticated principal (`"customer"`, `"single_shard"`, or `"not_found"`) without loading rows
-/// or listing unrelated catalog entries.
+/// authenticated principal (`"customer"`, `"denied"`, `"single_shard"`, `"busy"`, or `"not_found"`)
+/// without loading rows or listing unrelated catalog entries.
 fn handle_internal_resolve_tables(
     db: &TrajectDb,
     req: &HttpRequest,

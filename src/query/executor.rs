@@ -24285,6 +24285,19 @@ fn resolve_caller_identity_with_inner(
             "permission denied: unknown role '{role_name}'"
         )));
     };
+    let policies = if role.is_superuser {
+        Vec::new()
+    } else {
+        guard.policies_for_role_effective(role_name)?
+    };
+    Ok(caller_identity_from_role_and_policies(db, &role, &policies))
+}
+
+fn caller_identity_from_role_and_policies(
+    db: &TrajectDb,
+    role: &crate::security::GrantedRole,
+    policies: &[RlsPolicy],
+) -> CallerIdentity {
     let is_admin = role.is_superuser || role.can_admin;
     let mut tenant_scope: Option<String> = None;
     let mut best_priority = usize::MAX;
@@ -24294,7 +24307,7 @@ fn resolve_caller_identity_with_inner(
             .config_snapshot()
             .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        for p in guard.policies_for_role_effective(role_name)? {
+        for p in policies {
             if p.table_name == "spans" || p.table_name == "*" {
                 let col_low = p.filter_column.trim().to_ascii_lowercase();
                 let prio = match col_low.as_str() {
@@ -24314,12 +24327,12 @@ fn resolve_caller_identity_with_inner(
             }
         }
     }
-    Ok(CallerIdentity {
-        role_name: Some(role.definition.role_name),
+    CallerIdentity {
+        role_name: Some(role.definition.role_name.clone()),
         is_admin,
         is_superuser: role.definition.is_superuser,
         tenant_scope,
-    })
+    }
 }
 
 /// Fail-closed RBAC + RLS tenant scope resolver returning all authorized tenant candidates for
@@ -24968,6 +24981,21 @@ pub(crate) fn resolve_lake_tenant_scope_locked(
             "permission denied: unknown role '{role_name}'"
         )));
     };
+    let role_policies = if role.is_superuser {
+        Vec::new()
+    } else {
+        guard.policies_for_role_effective(role_name)?
+    };
+    resolve_lake_tenant_scope_for_role(db, &role, &role_policies, req_clean, target_table)
+}
+
+fn resolve_lake_tenant_scope_for_role(
+    db: &TrajectDb,
+    role: &crate::security::GrantedRole,
+    role_policies: &[RlsPolicy],
+    req_clean: Option<String>,
+    target_table: Option<&str>,
+) -> Result<(Option<String>, bool, Option<HashSet<String>>)> {
     if role.is_superuser {
         return Ok((req_clean, true, None));
     }
@@ -24986,7 +25014,6 @@ pub(crate) fn resolve_lake_tenant_scope_locked(
         }
     }
 
-    let role_policies = guard.policies_for_role_effective(role_name)?;
     let oidc_col = db
         .oidc_verifier()
         .config_snapshot()
@@ -24995,7 +25022,7 @@ pub(crate) fn resolve_lake_tenant_scope_locked(
 
     let mut scoped_tenants: Vec<(usize, String)> = Vec::new();
     let mut other_col_preds: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for p in &role_policies {
+    for p in role_policies {
         let table_matches = p.table_name == "*"
             || p.table_name == "spans"
             || target_table.is_some_and(|t| p.table_name.eq_ignore_ascii_case(t));
@@ -25051,12 +25078,16 @@ pub(crate) fn resolve_lake_tenant_scope_locked(
                 role.role_name, req
             )));
         }
-        return Ok((Some(req.clone()), false, Some(role.definition.allowed_tables)));
+        return Ok((
+            Some(req.clone()),
+            false,
+            Some(role.definition.allowed_tables.clone()),
+        ));
     }
     Ok((
         Some(scoped_tenants[0].1.clone()),
         false,
-        Some(role.definition.allowed_tables),
+        Some(role.definition.allowed_tables.clone()),
     ))
 }
 
@@ -137641,14 +137672,22 @@ pub fn extract_shuffle_table_rows(
     extract_shuffle_table_rows_with_exclude(db, table_name, requested_cols, active_role, None)
 }
 
+/// Maximum time `resolve_table_routing_kinds_for_principal` waits on any lock before returning
+/// `"busy"` so coordinator table-routing probes never stall shard worker threads.
+const RESOLVE_TABLES_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Metadata-only table routing classifier for `POST /api/v1/internal/resolve-tables`.
 /// Mirrors shard table resolution precedence in `execute_select_leaf_inner` without reading any
-/// table or view rows or listing unrelated catalog entries.
+/// table or view rows or listing unrelated catalog entries, and avoids `db.inner` except for
+/// names present in the external lake / SQL external table lists (waiting at most 200 ms on any
+/// lock and answering `"busy"` if contended; a poisoned lock always returns `Err(LockPoisoned)`).
 ///
 /// Each requested entry is classified as:
-/// - `"customer"` — sharded custom table, incremental MV, live view, snapshot MV, or relational table
+/// - `"customer"` — sharded custom table, incremental MV, or view/relational table shadowing an external table
+/// - `"denied"` — customer MV/table shadowing `dataset_runs`, `experiment`, or `generations` that the caller lacks access to
 /// - `"single_shard"` — unshadowed `default`-db built-in reference table (`experiments`,
-///   `dataset_runs`, `experiment`, `generations`) or caller-visible registered external lake table
+///   `dataset_runs`, `experiment`, `generations`) or caller-visible registered external lake/SQL table
+/// - `"busy"` — lock contention exceeded the 200 ms probe bound while checking a lake/external table or auth cache rebuild
 /// - `"not_found"` — absent or not visible to the caller
 pub(crate) fn resolve_table_routing_kinds_for_principal(
     db: &TrajectDb,
@@ -137656,58 +137695,61 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
     active_db: &str,
     tables: &[String],
 ) -> Result<BTreeMap<String, &'static str>> {
+    let lock_deadline = std::time::Instant::now() + RESOLVE_TABLES_LOCK_TIMEOUT;
+    let rem_timeout = || lock_deadline.saturating_duration_since(std::time::Instant::now());
+    let fill_all = |kind: &'static str| -> BTreeMap<String, &'static str> {
+        let mut map = BTreeMap::new();
+        for raw in tables {
+            let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
+            if !trimmed.is_empty() {
+                map.insert(trimmed.to_string(), kind);
+            }
+        }
+        map
+    };
+
     let active_role = if principal.is_superuser {
         None
     } else {
         principal.resolved_role.as_deref()
     };
-    let caller = match resolve_caller_identity(db, active_role) {
-        Ok(id) => id,
-        Err(DbError::PermissionDenied(_)) => {
-            // Unknown role fails closed for every probed table name.
-            let mut denied = BTreeMap::new();
-            for raw in tables {
-                let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
-                if !trimmed.is_empty() {
-                    denied.insert(trimmed.to_string(), "not_found");
-                }
+
+    let (caller, role_opt, policies_opt) = match active_role {
+        None => (
+            CallerIdentity {
+                role_name: None,
+                is_admin: true,
+                is_superuser: true,
+                tenant_scope: None,
+            },
+            None,
+            None,
+        ),
+        Some(role_name) => match db.cached_role_and_policies_bounded(role_name, rem_timeout())? {
+            crate::engine::CachedRoleLookup::Found(role, policies) => {
+                let id = caller_identity_from_role_and_policies(db, &role, &policies);
+                (id, Some(role), Some(policies))
             }
-            return Ok(denied);
-        }
-        Err(e) => return Err(e),
+            crate::engine::CachedRoleLookup::Missing => return Ok(fill_all("not_found")),
+            crate::engine::CachedRoleLookup::Busy => return Ok(fill_all("busy")),
+        },
     };
-    let guard = db
-        .inner
-        .read()
-        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-    let role_opt = match active_role {
-        Some(role_name) => {
-            let Some(role) = guard.get_role_effective(role_name)? else {
-                let mut denied = BTreeMap::new();
-                for raw in tables {
-                    let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
-                    if !trimmed.is_empty() {
-                        denied.insert(trimmed.to_string(), "not_found");
-                    }
-                }
-                return Ok(denied);
-            };
-            Some(role)
-        }
-        None => None,
-    };
+
     let is_admin = caller.is_admin;
     let caller_tenant = caller.tenant_scope.as_deref();
-    let has_span_rls_policy = match (&role_opt, active_role) {
-        (Some(role), Some(role_name)) if !role.is_superuser => {
-            crate::engine::with_own_names(guard.policies_for_role_effective(role_name)?)
+    let has_span_rls_policy = match (&role_opt, &policies_opt) {
+        (Some(role), Some(policies)) if !role.is_superuser => {
+            crate::engine::with_own_names(policies.clone())
                 .iter()
                 .any(|p| p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*")
         }
         _ => false,
     };
 
-    let lake_cat = db.external_lake_catalog()?;
+    let mut lake_cat_opt: Option<Arc<crate::storage::external_lake::ExternalTableCatalog>> = None;
+    let mut lake_cat_loaded = false;
+    let mut inner_guard: Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>> = None;
+    let mut inner_busy = false;
     let mut out = BTreeMap::new();
 
     for raw in tables {
@@ -137733,11 +137775,18 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
         let role_allows_object = role_opt.as_ref().is_none_or(|r| {
             r.allows_table(&eff_low) || (is_default_db && r.allows_table(&bare_low))
         });
+        let unauthorized_shadow_kind = if is_default_db
+            && matches!(bare_low.as_str(), "dataset_runs" | "experiment" | "generations")
+        {
+            "denied"
+        } else {
+            "not_found"
+        };
 
-        // 1. Incremental materialized view or physical custom table (wins even over built-ins like
-        //    `generations`, `dataset_runs`, and `experiment` in `default`).
-        //    If the object exists on disk but the caller is unauthorized, return `"not_found"`
-        //    immediately — NEVER fall through to built-in/lake `"single_shard"` routing.
+        // 1. Incremental materialized view or physical custom table (own short locks, zero `db.inner`).
+        //    Wins even over built-ins (`generations`, `dataset_runs`, `experiment`) in `default`.
+        //    Unauthorized access returns `"denied"` only for those three shadowable built-in
+        //    names and `"not_found"` for every other table so unrelated table existence stays hidden.
         if let Some(mv_def) = db
             .mv_catalog()
             .get_mv(&eff_name)?
@@ -137762,7 +137811,14 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
             } else {
                 true
             };
-            out.insert(key, if authorized { "customer" } else { "not_found" });
+            out.insert(
+                key,
+                if authorized {
+                    "customer"
+                } else {
+                    unauthorized_shadow_kind
+                },
+            );
             continue;
         }
         if let Some((owner_role, tenant_scope)) =
@@ -137786,11 +137842,18 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
             } else {
                 true
             };
-            out.insert(key, if authorized { "customer" } else { "not_found" });
+            out.insert(
+                key,
+                if authorized {
+                    "customer"
+                } else {
+                    unauthorized_shadow_kind
+                },
+            );
             continue;
         }
 
-        // 2. Built-in single-shard reference tables in `default`.
+        // 2. Built-in single-shard reference tables in `default` (zero `db.inner`).
         //    When the caller has a row policy on `spans` or `*`, each shard filters `experiments`
         //    against its local visible spans, so `experiments`/`experiment`/`dataset_runs` must
         //    be read from all shards and deduplicated by `experiment_id` instead of `single_shard`.
@@ -137822,80 +137885,144 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
             continue;
         }
 
-        // 3. Live views, snapshot materialized views, and relational user tables.
-        //    If present on disk but unauthorized, return `"not_found"` immediately without
-        //    falling through to external lake tables.
-        let need_view_owner = role_opt.as_ref().is_some_and(|role| {
-            role_allows_object
-                && !is_admin
-                && !role.allowed_tables.contains(&eff_low)
-                && !(is_default_db && role.allowed_tables.contains(&bare_low))
-        });
-        if let Some(view_owner) = guard
-            .eval_lsm
-            .materialized_view_header_if_exists(&eff_low, need_view_owner)?
-        {
-            let authorized = if let Some(ref role) = role_opt {
-                if !role_allows_object {
-                    false
-                } else if !need_view_owner {
-                    true
-                } else {
-                    view_owner
-                        .as_deref()
-                        .is_some_and(|owner| owner.eq_ignore_ascii_case(&role.role_name))
-                }
-            } else {
-                true
-            };
-            out.insert(key, if authorized { "customer" } else { "not_found" });
-            continue;
-        }
-        if guard.eval_lsm.user_table_exists(&eff_low)? {
-            out.insert(key, if role_allows_object { "customer" } else { "not_found" });
-            continue;
-        }
-
-        // 4. Registered external lake tables and SQL external tables in `default`, strictly scoped
-        //    to the caller's grants and tenant RLS scope.
+        // 3 & 4. Registered external lake tables and SQL external tables in `default`.
+        //        Verify the caller's grant and tenant scope BEFORE taking `db.inner` so an
+        //        ungranted or other-tenant role receives `"not_found"` immediately instead of
+        //        `"busy"` during write-lock contention. Live views, snapshot MVs, and relational
+        //        user tables are checked under `db.inner` ONLY when the caller is authorized to
+        //        see an external lake or SQL external table with that name.
         if is_default_db {
-            if lake_cat.has_table_name_ci(&bare_low)? {
-                let resolved_lake = if !role_allows_object {
-                    false
-                } else {
-                    match resolve_lake_tenant_scope_locked(
-                        db,
-                        &guard,
-                        None,
-                        active_role,
-                        Some(&bare_low),
-                    ) {
-                        Ok((scope_opt, is_super, _)) => {
-                            let caller_tenant = if is_super {
-                                Some(scope_opt.unwrap_or_else(|| "default".to_string()))
-                            } else {
-                                scope_opt
-                            };
-                            caller_tenant.is_some_and(|t| {
-                                lake_cat.resolve_table(&t, is_super, &bare_low).is_ok()
-                            })
-                        }
-                        Err(_) => false,
-                    }
-                };
-                out.insert(key, if resolved_lake { "single_shard" } else { "not_found" });
+            let ext_sql_authorized = role_opt.as_ref().is_none_or(|r| {
+                r.is_superuser
+                    || r.can_admin
+                    || r.allowed_tables.contains("*")
+                    || r.allowed_tables.contains(&bare_low)
+            });
+            if !role_allows_object && !ext_sql_authorized {
+                out.insert(key, "not_found");
                 continue;
             }
-            if db.external_tables().get(bare_clean)?.is_some()
-                || db.external_tables().get(&bare_low)?.is_some()
-            {
-                let authorized = role_opt.as_ref().is_none_or(|r| {
-                    r.is_superuser
-                        || r.can_admin
-                        || r.allowed_tables.contains("*")
-                        || r.allowed_tables.contains(&bare_low)
+            let in_lake = if role_allows_object {
+                let scope_res = match (&role_opt, &policies_opt) {
+                    (Some(role), Some(policies)) => resolve_lake_tenant_scope_for_role(
+                        db,
+                        role,
+                        policies,
+                        None,
+                        Some(&bare_low),
+                    ),
+                    _ => Ok((None, true, None)),
+                };
+                match scope_res {
+                    Ok((scope_opt, is_super, _)) => {
+                        let lake_tenant = if is_super {
+                            Some(scope_opt.unwrap_or_else(|| "default".to_string()))
+                        } else {
+                            scope_opt
+                        };
+                        match lake_tenant {
+                            Some(t) => {
+                                if !lake_cat_loaded {
+                                    lake_cat_opt = db.external_lake_catalog_bounded(rem_timeout())?;
+                                    lake_cat_loaded = true;
+                                }
+                                match lake_cat_opt.as_ref() {
+                                    Some(cat) => match cat.resolve_table_ok_bounded(
+                                        &t,
+                                        is_super,
+                                        &bare_low,
+                                        rem_timeout(),
+                                    )? {
+                                        Some(flag) => flag,
+                                        None => {
+                                            out.insert(key, "busy");
+                                            continue;
+                                        }
+                                    },
+                                    None => {
+                                        out.insert(key, "busy");
+                                        continue;
+                                    }
+                                }
+                            }
+                            None => false,
+                        }
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            let in_ext_sql = if in_lake || !ext_sql_authorized {
+                false
+            } else {
+                match db
+                    .external_tables()
+                    .contains_bounded(bare_clean, rem_timeout())?
+                {
+                    Some(flag) => flag,
+                    None => {
+                        out.insert(key, "busy");
+                        continue;
+                    }
+                }
+            };
+            if in_lake || in_ext_sql {
+                if inner_busy {
+                    out.insert(key, "busy");
+                    continue;
+                }
+                if inner_guard.is_none() {
+                    match crate::engine::try_read_bounded(&db.inner, rem_timeout())? {
+                        crate::engine::TryReadTimed::Guard(g) => {
+                            inner_guard = Some(g);
+                        }
+                        crate::engine::TryReadTimed::Busy => {
+                            inner_busy = true;
+                            out.insert(key, "busy");
+                            continue;
+                        }
+                    }
+                }
+                let guard = inner_guard.as_ref().unwrap();
+                let need_view_owner = role_opt.as_ref().is_some_and(|role| {
+                    role_allows_object
+                        && !is_admin
+                        && !role.allowed_tables.contains(&eff_low)
+                        && !role.allowed_tables.contains(&bare_low)
                 });
-                out.insert(key, if authorized { "single_shard" } else { "not_found" });
+                if let Some(view_owner) = guard
+                    .eval_lsm
+                    .materialized_view_header_if_exists(&eff_low, need_view_owner)?
+                {
+                    let authorized = if let Some(ref role) = role_opt {
+                        if !role_allows_object {
+                            false
+                        } else if !need_view_owner {
+                            true
+                        } else {
+                            view_owner
+                                .as_deref()
+                                .is_some_and(|owner| owner.eq_ignore_ascii_case(&role.role_name))
+                        }
+                    } else {
+                        true
+                    };
+                    out.insert(key, if authorized { "customer" } else { "not_found" });
+                    continue;
+                }
+                if guard.eval_lsm.user_table_exists(&eff_low)? {
+                    out.insert(
+                        key,
+                        if role_allows_object {
+                            "customer"
+                        } else {
+                            "not_found"
+                        },
+                    );
+                    continue;
+                }
+                out.insert(key, "single_shard");
                 continue;
             }
         }
@@ -167969,14 +168096,52 @@ mod tests {
             }
         };
 
+        // Also register lake tables shadowed by a live view (`shadow_view_lake`) and a relational
+        // table (`shadow_rel_lake`) so Step 3 (eval_lsm view/relational lookup) is verified on
+        // names present in the external lake list.
+        db.query_as_role(
+            "CREATE VIEW shadow_view_lake AS SELECT trace_id FROM spans",
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query("CREATE TABLE shadow_rel_lake (id INT, label TEXT)").unwrap();
+        db.external_lake_catalog()
+            .unwrap()
+            .register_table(
+                "tenant_b",
+                "shadow_view_lake",
+                crate::storage::external_lake::ExternalTableFormat::Parquet,
+                &pq_uri,
+                &lake_policy,
+                BTreeMap::new(),
+            )
+            .unwrap();
+        db.external_lake_catalog()
+            .unwrap()
+            .register_table(
+                "tenant_b",
+                "shadow_rel_lake",
+                crate::storage::external_lake::ExternalTableFormat::Parquet,
+                &pq_uri,
+                &lake_policy,
+                BTreeMap::new(),
+            )
+            .unwrap();
+        let mut probe_names = probe_names;
+        probe_names.push("shadow_view_lake".into());
+        probe_names.push("shadow_rel_lake".into());
+
         let admin_p = mk_principal("admin", None, true, Vec::new());
         let admin_res =
             resolve_table_routing_kinds_for_principal(&db, &admin_p, "default", &probe_names)
                 .unwrap();
         assert_eq!(admin_res.get("priv_ct").copied(), Some("customer"));
         assert_eq!(admin_res.get("priv_mv").copied(), Some("customer"));
-        assert_eq!(admin_res.get("priv_view").copied(), Some("customer"));
-        assert_eq!(admin_res.get("priv_rel").copied(), Some("customer"));
+        // Non-lake views and relational tables skip `db.inner` and return `"not_found"`.
+        assert_eq!(admin_res.get("priv_view").copied(), Some("not_found"));
+        assert_eq!(admin_res.get("priv_rel").copied(), Some("not_found"));
+        assert_eq!(admin_res.get("shadow_view_lake").copied(), Some("customer"));
+        assert_eq!(admin_res.get("shadow_rel_lake").copied(), Some("customer"));
         assert_eq!(admin_res.get("ext_sql_tbl").copied(), Some("single_shard"));
         assert_eq!(admin_res.get("generations").copied(), Some("customer"));
         assert_eq!(admin_res.get("shared_shadow_lake").copied(), Some("customer"));
@@ -167987,26 +168152,36 @@ mod tests {
                 .unwrap();
         assert_eq!(a_res.get("priv_ct").copied(), Some("customer"));
         assert_eq!(a_res.get("priv_mv").copied(), Some("customer"));
-        assert_eq!(a_res.get("priv_view").copied(), Some("customer"));
+        assert_eq!(a_res.get("priv_view").copied(), Some("not_found"));
+        // `shadow_view_lake` lake entry belongs to `tenant_b`, so `role_a` (`tenant_a`) skips
+        // `db.inner` without taking the lock and returns `"not_found"` (just like `priv_view`).
+        assert_eq!(a_res.get("shadow_view_lake").copied(), Some("not_found"));
         assert_eq!(a_res.get("generations").copied(), Some("customer"));
 
-        // role_b MUST receive `"not_found"` for every private role_a object and ungranted admin
-        // object, and MUST NOT fall through to `"single_shard"` on `generations` or `shared_shadow_lake`!
+        // role_b MUST receive `"not_found"` for every non-builtin private role_a object and
+        // ungranted admin object, `"denied"` ONLY for shadowed `generations`, and MUST NOT fall
+        // through to `"single_shard"` on `generations`, `shared_shadow_lake`, `shadow_view_lake`,
+        // or `shadow_rel_lake`!
         let role_b_p = mk_principal("role_b", Some("role_b"), false, vec!["tenant_b".into()]);
         let b_res =
             resolve_table_routing_kinds_for_principal(&db, &role_b_p, "default", &probe_names)
                 .unwrap();
         for name in &probe_names {
+            let expected = if name.eq_ignore_ascii_case("generations") {
+                "denied"
+            } else {
+                "not_found"
+            };
             assert_eq!(
                 b_res.get(name).copied(),
-                Some("not_found"),
-                "role_b must receive not_found (not single_shard) for `{name}`: {b_res:?}"
+                Some(expected),
+                "role_b must receive {expected} (not single_shard) for `{name}`: {b_res:?}"
             );
         }
 
         // Also test a wildcard-table other-tenant role (`role_b_wild` with `allowed_tables: ["*"]`):
-        // even with wildcard grants, role_a's owned custom table, MV, live view, and shadowed
-        // `generations`/`shared_shadow_lake` must STILL return `"not_found"`!
+        // even with wildcard grants, role_a's owned non-builtin objects keep `"not_found"`, while
+        // shadowed `generations` returns `"denied"`.
         db.create_role(RoleDef {
             role_name: "role_b_wild".into(),
             is_superuser: false,
@@ -168030,13 +168205,24 @@ mod tests {
         let bw_res =
             resolve_table_routing_kinds_for_principal(&db, &bw_p, "default", &probe_names)
                 .unwrap();
-        for name in ["priv_ct", "priv_mv", "priv_view", "generations", "shared_shadow_lake"] {
+        for name in [
+            "priv_ct",
+            "priv_mv",
+            "priv_view",
+            "shared_shadow_lake",
+            "shadow_view_lake",
+        ] {
             assert_eq!(
                 bw_res.get(name).copied(),
                 Some("not_found"),
                 "wildcard other-tenant role must receive not_found for `{name}`: {bw_res:?}"
             );
         }
+        assert_eq!(
+            bw_res.get("generations").copied(),
+            Some("denied"),
+            "shadowed `generations` must return denied for unauthorized role: {bw_res:?}"
+        );
 
         // Role whose RLS policy is ONLY on `spans` (not `*`, not `dataset_runs`/`experiment`):
         // `resolve_caller_identity` derives `tenant_a` from the `spans` policy at both CREATE and
@@ -168098,8 +168284,8 @@ mod tests {
         );
         assert_eq!(
             a_spans_res.get("generations").copied(),
-            Some("not_found"),
-            "role_a's private `generations` must stay not_found for another role: {a_spans_res:?}"
+            Some("denied"),
+            "role_a's private `generations` must return denied for another role: {a_spans_res:?}"
         );
 
         // Built-in `experiments` / `experiment` / `dataset_runs` MUST NOT return `"single_shard"`
@@ -168221,6 +168407,227 @@ mod tests {
                 "role with policy `ON observations` must not route `{name}` to single_shard: {obs_rls_res:?}"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_table_routing_lock_free_busy_and_poisoned() {
+        use crate::codec::arrow_parquet::write_zstd_parquet_file;
+        use crate::engine::AuthenticatedPrincipal;
+        use crate::security::{RlsPolicy, RoleDef};
+        use crate::storage::external_lake::ExternalAccessPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_resolve_lockfree_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lake_root = dir.join("exports");
+        std::fs::create_dir_all(&lake_root).unwrap();
+        let pq_path = lake_root.join("ext.parquet");
+        write_zstd_parquet_file(
+            &pq_path,
+            &["id".to_string(), "tenant_id".to_string()],
+            &[vec![
+                JsonValue::String("1".into()),
+                JsonValue::String("tenant_a".into()),
+            ]],
+        )
+        .unwrap();
+
+        let cfg = DbConfig::new(&dir)
+            .with_external_access_policy(ExternalAccessPolicy::with_local_root(&lake_root));
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.create_role(RoleDef {
+            role_name: "role_a".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("k_a".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_a".into(),
+            table_name: "*".into(),
+            role_name: "role_a".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_role(RoleDef {
+            role_name: "role_b".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("k_b".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_b".into(),
+            table_name: "*".into(),
+            role_name: "role_b".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_b".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        db.query_as_role(
+            "CREATE TABLE orders (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY id",
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE TABLE dataset_runs (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY id",
+            Some("role_a"),
+        )
+        .unwrap();
+        let pq_uri = crate::storage::iceberg::local_file_uri(&pq_path);
+        db.external_lake_catalog()
+            .unwrap()
+            .register_table(
+                "tenant_a",
+                "lake_tbl",
+                crate::storage::external_lake::ExternalTableFormat::Parquet,
+                &pq_uri,
+                &ExternalAccessPolicy::with_local_root(&lake_root),
+                BTreeMap::new(),
+            )
+            .unwrap();
+
+        let mk_p = |name: &str, tenant: &str| AuthenticatedPrincipal {
+            actor: name.into(),
+            resolved_role: Some(name.into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: false,
+            tenant_scopes: vec![tenant.into()],
+            unscoped_single_tenant: false,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+        db.create_role(RoleDef {
+            role_name: "role_no_grant".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["orders".into()]),
+            api_key: Some("k_ng".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_ng".into(),
+            table_name: "*".into(),
+            role_name: "role_no_grant".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        let role_a_p = mk_p("role_a", "tenant_a");
+        let role_b_p = mk_p("role_b", "tenant_b");
+        let role_ng_p = mk_p("role_no_grant", "tenant_a");
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b_bg = Arc::clone(&barrier);
+        let db_bg = db.clone();
+        let holder = std::thread::spawn(move || {
+            let _w = db_bg.inner.write().unwrap();
+            b_bg.wait();
+            std::thread::sleep(Duration::from_millis(1200));
+        });
+        barrier.wait();
+
+        // Non-admin customer table & shadowed built-in probes MUST complete in milliseconds
+        // without waiting on `db.inner.write()`.
+        let t0 = Instant::now();
+        let cust_names = vec![
+            "orders".to_string(),
+            "Dataset_Runs".to_string(),
+            "experiments".to_string(),
+        ];
+        let res_a = resolve_table_routing_kinds_for_principal(&db, &role_a_p, "default", &cust_names)
+            .unwrap();
+        let res_b = resolve_table_routing_kinds_for_principal(&db, &role_b_p, "default", &cust_names)
+            .unwrap();
+        let fast_elapsed = t0.elapsed();
+        assert!(
+            fast_elapsed < Duration::from_millis(400),
+            "non-admin customer table probe must not block on db.inner, took {fast_elapsed:?}"
+        );
+        assert_eq!(res_a.get("orders").copied(), Some("customer"));
+        assert_eq!(res_a.get("Dataset_Runs").copied(), Some("customer"));
+        assert_eq!(res_b.get("orders").copied(), Some("not_found"));
+        assert_eq!(res_b.get("Dataset_Runs").copied(), Some("denied"));
+
+        // Ungranted role and other-tenant role probing a lake table while `db.inner.write()` is
+        // held MUST return `"not_found"` immediately without touching `db.inner` (never `"busy"`).
+        for (label, p) in [("other_tenant", &role_b_p), ("no_grant", &role_ng_p)] {
+            let t_unauth = Instant::now();
+            let unauth_res = resolve_table_routing_kinds_for_principal(
+                &db,
+                p,
+                "default",
+                &["lake_tbl".to_string()],
+            )
+            .unwrap();
+            let dt = t_unauth.elapsed();
+            assert_eq!(
+                unauth_res.get("lake_tbl").copied(),
+                Some("not_found"),
+                "{label} must get 'not_found' immediately without taking lock: {unauth_res:?}"
+            );
+            assert!(
+                dt < Duration::from_millis(150),
+                "{label} must not wait for bounded lock, took {dt:?}"
+            );
+        }
+
+        // Lake table probe while `db.inner.write()` is held MUST return "busy" after ~200 ms.
+        let t1 = Instant::now();
+        let lake_res = resolve_table_routing_kinds_for_principal(
+            &db,
+            &role_a_p,
+            "default",
+            &["lake_tbl".to_string()],
+        )
+        .unwrap();
+        let lake_elapsed = t1.elapsed();
+        assert_eq!(lake_res.get("lake_tbl").copied(), Some("busy"), "{lake_res:?}");
+        assert!(
+            lake_elapsed < Duration::from_millis(700),
+            "lake probe must return busy in ~200 ms, took {lake_elapsed:?}"
+        );
+
+        holder.join().unwrap();
+
+        // Poisoned `db.inner` MUST return an error (LockPoisoned), NEVER "busy".
+        let db_poison = db.clone();
+        let _ = std::thread::spawn(move || {
+            let _w = db_poison.inner.write().unwrap();
+            panic!("intentional lock poison for routing probe test");
+        })
+        .join();
+        let poison_res = resolve_table_routing_kinds_for_principal(
+            &db,
+            &role_a_p,
+            "default",
+            &["lake_tbl".to_string()],
+        );
+        assert!(
+            matches!(poison_res, Err(DbError::LockPoisoned(_))),
+            "poisoned db.inner must return LockPoisoned error, got {poison_res:?}"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
