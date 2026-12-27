@@ -12448,7 +12448,7 @@ impl ColumnarStore {
     pub(crate) fn has_bucket_segment_id(&self, segment_id: u64) -> bool {
         self.segments
             .iter()
-            .any(|s| s.is_cold_remote() && s.zonemap.segment_id == segment_id)
+            .any(|s| s.zonemap.segment_id == segment_id && s.is_cold_remote())
             || self.pending_cold.iter().any(|(fname, rkey, _)| {
                 infer_seg_id_from_path(Path::new(fname))
                     .or_else(|| {
@@ -12471,8 +12471,8 @@ impl ColumnarStore {
         tier_record: Option<&crate::storage::tiering::SegmentTierRecord>,
     ) -> Option<String> {
         for seg in &self.segments {
-            if seg.is_cold_remote()
-                && seg.zonemap.segment_id == segment_id
+            if seg.zonemap.segment_id == segment_id
+                && seg.is_cold_remote()
                 && !seg.matches_remote_metadata(candidate)
             {
                 let obj = seg
@@ -18578,6 +18578,16 @@ mod tests {
         let mut diff_lsn = own_copy.clone();
         diff_lsn.zonemap.max_lsn += 1;
         assert!(!store_x.segments[0].matches_remote_metadata(&diff_lsn));
+
+        let mut diff_crc = own_copy.clone();
+        let (_, first_crc) = diff_crc
+            .footer
+            .section_crcs
+            .iter_mut()
+            .next()
+            .expect("expected non-empty footer.section_crcs");
+        *first_crc ^= 1;
+        assert!(!store_x.segments[0].matches_remote_metadata(&diff_crc));
 
         // Detached pending_cold: checks length plus tier record row count and start times.
         drop(store_x);
