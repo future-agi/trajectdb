@@ -22593,6 +22593,16 @@ impl ShardRaftGroup {
                     )?;
                     pre_check_apply_level.get_or_insert(edge_level);
                 }
+                // Stamp missing memory IDs and timestamps once on the leader before logging so
+                // every replica (and any log replay) writes the same row without changing apply.
+                if deferred_http_write_precheck_err.is_none()
+                    && method.eq_ignore_ascii_case("POST")
+                    && path == "/api/v1/edge/sync"
+                    && let Some(new_body) =
+                        crate::server::routes::stamp_replicated_edge_sync_memories(&auth_req.body)
+                {
+                    *body_b64 = crate::codec::base64::base64_encode(&new_body);
+                }
                 crate::server::routes::pre_check_replicated_memory_write_sizes(
                     &self.db,
                     method,
@@ -61911,6 +61921,306 @@ mod tests {
         Ok(())
     }
 
+
+    /// Replicated `POST /api/v1/edge/sync` pushes with missing or invalid memory IDs or
+    /// timestamps are stamped once by the shard leader before entering the Raft log, including
+    /// for `"memory_id": null`, `"id": 7`, `"recorded_ns": -1`, and level-2 `content_blob`
+    /// memories without `content`. A push that already supplies `id`, `valid_from_ms`, and
+    /// `ingested_at_ms` is logged verbatim. Applying the logged entry twice produces one row.
+    #[test]
+    fn leader_stamps_missing_edge_sync_memory_id_and_times_before_log() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_EDGE_SYNC_BLOB_RESOLUTION;
+        use crate::codec::base64::{base64_decode, base64_encode};
+
+        let admin_token = "edge-mem-stamp-admin";
+        let (dir, db, group) = elected_leader_with_admin_key("edge_mem_stamp", admin_token);
+        group.runtime.lock().unwrap().active_apply_level = LEVEL_EDGE_SYNC_BLOB_RESOLUTION;
+
+        let logged_entry_and_body = |idx: u64| -> (Vec<u8>, Vec<u8>) {
+            let rt = group.runtime.lock().unwrap();
+            let entry = rt
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == idx)
+                .expect("edge-sync entry in leader log");
+            let (cmd, ..) = MultiRaftCmd::from_log_bytes_with_envelope(&entry.command).unwrap();
+            let MultiRaftCmd::ApplyLocalHttpWrite { body_b64, .. } = cmd else {
+                panic!("expected ApplyLocalHttpWrite, got {cmd:?}");
+            };
+            (entry.command.clone(), base64_decode(&body_b64).unwrap())
+        };
+
+        let assert_stamped_mem = |body: &[u8], expected_id: Option<&str>, expected_vf: Option<u64>, label: &str| {
+            let doc = json::parse(std::str::from_utf8(body).unwrap()).unwrap();
+            let mem = &doc
+                .get("memories")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("{label}: missing memories array"))[0];
+            let mid = mem
+                .get("memory_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("{label}: memory_id must be a string: {mem:?}"));
+            if let Some(exp) = expected_id {
+                assert_eq!(mid, exp, "{label}: memory_id mismatch");
+            } else {
+                assert!(
+                    mid.starts_with("mem_") && mid.len() == 20,
+                    "{label}: expected generated mem_<16hex>, got {mid:?}"
+                );
+            }
+            let vf = mem
+                .get("valid_from_ns")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| panic!("{label}: valid_from_ns must be u64: {mem:?}"));
+            if let Some(exp_vf) = expected_vf {
+                assert_eq!(vf, exp_vf, "{label}: valid_from_ns mismatch");
+            } else {
+                assert!(vf > 0, "{label}: valid_from_ns must be > 0");
+            }
+            let rec = mem
+                .get("recorded_ns")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| panic!("{label}: recorded_ns must be u64: {mem:?}"));
+            assert!(rec > 0, "{label}: recorded_ns must be > 0");
+            (mid.to_string(), vf, rec)
+        };
+
+        // 1. All three missing.
+        let (idx_missing, _, _) = group
+            .propose_cmd_local(
+                admin_http_post(
+                    admin_token,
+                    "/api/v1/edge/sync",
+                    r#"{"mode":"push","memories":[{"user_id":"u1","content":"likes tea"}]}"#,
+                ),
+                None,
+            )?
+            .unwrap();
+        let (cmd_missing, body_missing) = logged_entry_and_body(idx_missing);
+        let (stamped_id, stamped_vf, stamped_rec) =
+            assert_stamped_mem(&body_missing, None, None, "all missing");
+
+        // 2. "memory_id": null.
+        let (idx_null, _, _) = group
+            .propose_cmd_local(
+                admin_http_post(
+                    admin_token,
+                    "/api/v1/edge/sync",
+                    r#"{"mode":"push","memories":[{"memory_id":null,"user_id":"u1","content":"null id"}]}"#,
+                ),
+                None,
+            )?
+            .unwrap();
+        let (_, body_null) = logged_entry_and_body(idx_null);
+        assert_stamped_mem(&body_null, None, None, "memory_id null");
+
+        // 3. "id": 7 (non-string alias).
+        let (idx_int_id, _, _) = group
+            .propose_cmd_local(
+                admin_http_post(
+                    admin_token,
+                    "/api/v1/edge/sync",
+                    r#"{"mode":"push","memories":[{"id":7,"user_id":"u1","content":"int id"}]}"#,
+                ),
+                None,
+            )?
+            .unwrap();
+        let (_, body_int_id) = logged_entry_and_body(idx_int_id);
+        assert_stamped_mem(&body_int_id, None, None, "id 7");
+
+        // 4. "recorded_ns": -1 (fails as_u64) while memory_id and valid_from_ns are valid.
+        let (idx_neg_rec, _, _) = group
+            .propose_cmd_local(
+                admin_http_post(
+                    admin_token,
+                    "/api/v1/edge/sync",
+                    r#"{"mode":"push","memories":[{"memory_id":"m_keep_id","valid_from_ns":123456,"recorded_ns":-1,"user_id":"u1","content":"neg recorded"}]}"#,
+                ),
+                None,
+            )?
+            .unwrap();
+        let (_, body_neg_rec) = logged_entry_and_body(idx_neg_rec);
+        assert_stamped_mem(
+            &body_neg_rec,
+            Some("m_keep_id"),
+            Some(123456),
+            "recorded_ns -1",
+        );
+
+        // 5. Level 2: content_blob without content must still receive all three stamped fields.
+        let blob_bytes = b"edge memory text via content_blob";
+        let blob_hex = crate::model::ids::Hash256(crate::crypto::blake3::hash(blob_bytes)).to_hex();
+        let blob_push = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{blob_hex}","data_b64":"{}"}}],"memories":[{{"user_id":"u_blob","content_blob":"{blob_hex}"}}]}}"#,
+            base64_encode(blob_bytes)
+        );
+        let (idx_blob, _, _) = group
+            .propose_cmd_local(
+                admin_http_post(admin_token, "/api/v1/edge/sync", &blob_push),
+                None,
+            )?
+            .unwrap();
+        let (cmd_blob, body_blob) = logged_entry_and_body(idx_blob);
+        let (blob_mid, blob_vf, blob_rec) =
+            assert_stamped_mem(&body_blob, None, None, "level-2 content_blob without content");
+
+        // 6. With id, valid_from_ms, and ingested_at_ms all present, the logged body is untouched
+        //    byte-for-byte (intentionally non-canonical spacing proves no rewrite occurred).
+        let unchanged_raw = r#"{ "mode": "push", "memories": [ { "id": "m_alias", "valid_from_ms": 1700000001000, "ingested_at_ms": 1700000002000, "user_id": "u_alias", "content": "untouched" } ] }"#;
+        let (idx_unchanged, _, _) = group
+            .propose_cmd_local(
+                admin_http_post(admin_token, "/api/v1/edge/sync", unchanged_raw),
+                None,
+            )?
+            .unwrap();
+        let (_, body_unchanged) = logged_entry_and_body(idx_unchanged);
+        assert_eq!(
+            body_unchanged,
+            unchanged_raw.as_bytes(),
+            "logged body must stay byte-for-byte unchanged when id, valid_from_ms, and ingested_at_ms are set"
+        );
+
+        // 7. Applying the stamped logged entry twice (as after a crash/replay) yields one row
+        //    with the exact leader-stamped ID and timestamps (and level-2 blob entry resolves too).
+        let apply_dir = temp_dir("edge_mem_stamp_replay");
+        let apply_db = Arc::new(TrajectDb::open(DbConfig::new(apply_dir.join("db")))?);
+        let mut apply_cfg = ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            apply_dir.join("raft"),
+            apply_db,
+        );
+        apply_cfg.apply_level_max_override = Some(LEVEL_EDGE_SYNC_BLOB_RESOLUTION);
+        let apply_group = ShardRaftGroup::open(apply_cfg)?;
+
+        for replay_idx in [1u64, 2u64] {
+            let out = apply_group.apply_single_entry(
+                &RaftLogEntry {
+                    index: replay_idx,
+                    term: 1,
+                    command: cmd_missing.clone(),
+                },
+                false,
+            )?;
+            assert!(out.apply_error.is_none(), "replay {replay_idx}: {:?}", out.apply_error);
+            assert_eq!(
+                out.http_response.map(|(s, _)| s),
+                Some(200),
+                "replay {replay_idx} must return 200"
+            );
+        }
+        let rows = apply_group
+            .db
+            .query("SELECT memory_id, valid_from_ns, recorded_ns, content FROM memories WHERE user_id = 'u1'")?
+            .rows;
+        assert_eq!(rows.len(), 1, "applying the stamped entry twice must leave exactly one row");
+        assert_eq!(rows[0][0].as_str(), Some(stamped_id.as_str()));
+        assert_eq!(rows[0][1].as_u64(), Some(stamped_vf));
+        assert_eq!(rows[0][2].as_u64(), Some(stamped_rec));
+        assert_eq!(rows[0][3].as_str(), Some("likes tea"));
+
+        // Verify the level-2 content_blob logged entry applies cleanly with the stamped fields.
+        let blob_out = apply_group.apply_single_entry(
+            &RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: cmd_blob,
+            },
+            false,
+        )?;
+        assert!(blob_out.apply_error.is_none(), "blob apply: {:?}", blob_out.apply_error);
+        assert_eq!(blob_out.http_response.map(|(s, _)| s), Some(200));
+        let blob_rows = apply_group
+            .db
+            .query("SELECT memory_id, valid_from_ns, recorded_ns, content FROM memories WHERE user_id = 'u_blob'")?
+            .rows;
+        assert_eq!(blob_rows.len(), 1);
+        assert_eq!(blob_rows[0][0].as_str(), Some(blob_mid.as_str()));
+        assert_eq!(blob_rows[0][1].as_u64(), Some(blob_vf));
+        assert_eq!(blob_rows[0][2].as_u64(), Some(blob_rec));
+        assert_eq!(blob_rows[0][3].as_str(), Some("edge memory text via content_blob"));
+
+        drop(apply_group);
+        let _ = fs::remove_dir_all(&apply_dir);
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// An already-logged `POST /api/v1/edge/sync` entry whose memory omits `memory_id`,
+    /// `valid_from_ns`, and `recorded_ns` (such as an entry logged by an earlier leader) still
+    /// applies with HTTP 200 and stores one row at both apply levels 1 and 2.
+    #[test]
+    fn apply_edge_sync_memory_entry_without_values_succeeds_at_levels_1_and_2() -> Result<()> {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, LEVEL_EDGE_SYNC_BLOB_RESOLUTION};
+        use crate::codec::base64::base64_encode;
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+        let raw_body = br#"{"mode":"push","memories":[{"user_id":"u_legacy","content":"likes tea"}]}"#;
+        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/edge/sync".into(),
+            query: String::new(),
+            body_b64: base64_encode(raw_body),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin),
+        };
+
+        for level in [APPLY_LEVEL_MIN, LEVEL_EDGE_SYNC_BLOB_RESOLUTION] {
+            let dir = temp_dir(&format!("edge_mem_legacy_l{level}"));
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db,
+            );
+            cfg.apply_level_max_override = Some(level);
+            let group = ShardRaftGroup::open(cfg)?;
+
+            let out = group.apply_single_entry(
+                &RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes(level),
+                },
+                false,
+            )?;
+            assert!(out.apply_error.is_none(), "level {level}: {:?}", out.apply_error);
+            assert_eq!(
+                out.http_response.map(|(s, _)| s),
+                Some(200),
+                "level {level}: expected 200"
+            );
+            let rows = group
+                .db
+                .query("SELECT memory_id, content FROM memories WHERE user_id = 'u_legacy'")?
+                .rows;
+            assert_eq!(rows.len(), 1, "level {level}: expected exactly one row");
+            assert_eq!(rows[0][1].as_str(), Some("likes tea"));
+
+            drop(group);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
 
     #[test]
     fn tra312_multiraft_leader_allocates_unapplied_versions_and_enforces_auth_first() {

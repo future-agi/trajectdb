@@ -10580,3 +10580,344 @@ fn test_three_server_edge_sync_span_without_time_stores_equal_times() {
     drop(dbs);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Three real Multi-Raft servers:
+/// 1. Pushing a memory without `memory_id`, `valid_from_ns`, or `recorded_ns` through
+///    `POST /api/v1/edge/sync` stamps all three once on the leader so all three replicas store
+///    the exact same `memory_id`, `valid_from_ns`, and `recorded_ns`.
+/// 2. Superseding that memory via `POST /api/v1/memories` closes the old memory on all three
+///    servers; after stopping the leader, recall on every surviving replica returns only
+///    `"likes coffee"` active.
+/// 3. Repeating the same push twice without an `Idempotency-Key` stores two distinct memories
+///    (identical across all three replicas), while repeating it twice with one `Idempotency-Key`
+///    stores a single memory (identical across all three replicas).
+#[test]
+fn test_multiraft_edge_sync_memory_without_id_converges_and_supersedes_across_three_servers() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_shard_with_router("edge_mem_without_id_three_servers");
+
+    let propose_edge = |body: &[u8], headers: BTreeMap<String, String>| {
+        let receipt = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/edge/sync".into(),
+                String::new(),
+                body,
+                headers,
+                None,
+                Duration::from_secs(10),
+            )
+            .expect("propose /api/v1/edge/sync");
+        assert_eq!(receipt.http_status, Some(200), "edge sync status: {receipt:?}");
+        wait_all_replicas_applied(&nodes, receipt.index, Duration::from_secs(5));
+        receipt
+    };
+
+    let fetch_user_memories = |db: &TrajectDb, user_id: &str| -> Vec<(String, u64, u64, String)> {
+        let sql = format!(
+            "SELECT memory_id, valid_from_ns, recorded_ns, content FROM memories              WHERE user_id = '{user_id}' ORDER BY memory_id"
+        );
+        let rows = db.query(&sql).expect("query memories").rows;
+        rows.into_iter()
+            .map(|r| {
+                (
+                    r[0].as_str().expect("memory_id str").to_string(),
+                    r[1].as_u64().expect("valid_from_ns u64"),
+                    r[2].as_u64().expect("recorded_ns u64"),
+                    r[3].as_str().expect("content str").to_string(),
+                )
+            })
+            .collect()
+    };
+
+    // Step 1: push a memory without ID or timestamps to the leader.
+    let tea_push = br#"{"mode":"push","memories":[{"user_id":"u1","content":"likes tea"}]}"#;
+    propose_edge(tea_push, BTreeMap::new());
+
+    let per_replica_step1: Vec<Vec<(String, u64, u64, String)>> = dbs
+        .iter()
+        .map(|db| fetch_user_memories(db, "u1"))
+        .collect();
+    for (i, rows) in per_replica_step1.iter().enumerate() {
+        assert_eq!(rows.len(), 1, "replica {i} must have exactly 1 memory for u1");
+        assert!(
+            rows[0].0.starts_with("mem_"),
+            "replica {i} expected generated mem_ ID, got {:?}",
+            rows[0].0
+        );
+        assert!(rows[0].1 > 0 && rows[0].2 > 0, "replica {i} timestamps must be > 0");
+        assert_eq!(rows[0].3, "likes tea");
+    }
+    assert_eq!(
+        per_replica_step1[0], per_replica_step1[1],
+        "replica 0 and replica 1 must agree on memory_id and timestamps"
+    );
+    assert_eq!(
+        per_replica_step1[0], per_replica_step1[2],
+        "replica 0 and replica 2 must agree on memory_id and timestamps"
+    );
+    let leader_idx = nodes
+        .iter()
+        .position(|n| n.shard_status(0).unwrap().role == RaftRole::Leader)
+        .expect("active leader");
+    let tea_id = per_replica_step1[leader_idx][0].0.clone();
+    let tea_valid_from = per_replica_step1[leader_idx][0].1;
+
+    // Step 1 twice without Idempotency-Key -> two distinct memories, equal on every replica.
+    let dup_push = br#"{"mode":"push","memories":[{"user_id":"u_dup","content":"likes tea"}]}"#;
+    propose_edge(dup_push, BTreeMap::new());
+    propose_edge(dup_push, BTreeMap::new());
+    let dup_rows: Vec<Vec<(String, u64, u64, String)>> = dbs
+        .iter()
+        .map(|db| fetch_user_memories(db, "u_dup"))
+        .collect();
+    assert_eq!(dup_rows[0].len(), 2, "two unkeyed pushes must produce 2 memories");
+    assert_ne!(dup_rows[0][0].0, dup_rows[0][1].0, "unkeyed pushes must have distinct IDs");
+    assert_eq!(dup_rows[0], dup_rows[1]);
+    assert_eq!(dup_rows[0], dup_rows[2]);
+
+    // Step 1 twice with one Idempotency-Key -> one memory, equal on every replica.
+    let idem_push = br#"{"mode":"push","memories":[{"user_id":"u_idem","content":"likes tea"}]}"#;
+    let mut idem_hdrs = BTreeMap::new();
+    idem_hdrs.insert("idempotency-key".to_string(), "edge-mem-no-id-idem-1".to_string());
+    let r1 = propose_edge(idem_push, idem_hdrs.clone());
+    assert!(!r1.idempotency_replayed);
+    let r2 = propose_edge(idem_push, idem_hdrs);
+    assert!(r2.idempotency_replayed, "second keyed push must replay leader receipt");
+    let idem_rows: Vec<Vec<(String, u64, u64, String)>> = dbs
+        .iter()
+        .map(|db| fetch_user_memories(db, "u_idem"))
+        .collect();
+    assert_eq!(idem_rows[0].len(), 1, "two pushes with one Idempotency-Key must store 1 memory");
+    assert_eq!(idem_rows[0], idem_rows[1]);
+    assert_eq!(idem_rows[0], idem_rows[2]);
+
+    // Step 3: supersede the tea memory via POST /api/v1/memories using the leader's ID.
+    let coffee_body = format!(
+        r#"{{"memory_id":"mem_likes_coffee","user_id":"u1","content":"likes coffee","valid_from_ns":{},"recorded_ns":{},"supersedes":"{tea_id}"}}"#,
+        tea_valid_from.saturating_add(1_000_000),
+        tea_valid_from.saturating_add(1_000_000),
+    );
+    let coffee_receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/memories".into(),
+            String::new(),
+            coffee_body.as_bytes(),
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("propose /api/v1/memories supersede");
+    assert_eq!(
+        coffee_receipt.http_status,
+        Some(201),
+        "supersede memory status: {coffee_receipt:?}"
+    );
+    wait_all_replicas_applied(&nodes, coffee_receipt.index, Duration::from_secs(5));
+
+    // Step 4: stop the leader and verify recall on every surviving replica returns only
+    // "likes coffee" active (and never resurrects "likes tea").
+    nodes[leader_idx].stop();
+    for (i, db) in dbs.iter().enumerate() {
+        let active = db
+            .recall_memories("likes", Some("u1"), None, 10)
+            .expect("recall u1");
+        let active_contents: Vec<&str> = active.iter().map(|(_, m)| m.content.as_str()).collect();
+        assert_eq!(
+            active_contents,
+            vec!["likes coffee"],
+            "replica {i} (leader_idx={leader_idx}) must leave only 'likes coffee' active, got {active_contents:?}"
+        );
+    }
+
+    for (i, n) in nodes.iter().enumerate() {
+        if i != leader_idx {
+            n.stop();
+        }
+    }
+    drop(nodes);
+    drop(router);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Three real Multi-Raft servers behind a coordinator: sending an `/api/v1/edge/sync` push with
+/// an `Idempotency-Key`, a multi-chunk blob recipe, and a memory referencing `content_blob`
+/// without `memory_id`/`valid_from_ns`/`recorded_ns`/`content` twice produces exactly one memory
+/// with the resolved blob content and identical `memory_id`, `valid_from_ns`, and `recorded_ns`
+/// on every replica.
+#[test]
+fn test_multiraft_coordinator_edge_sync_keyed_blob_memory_without_id_idempotent() {
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::codec::base64::base64_encode;
+    use trajectdb::server::http::spawn_server;
+
+    let dir = make_temp_dir("coord_edge_mem_blob_idem");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg = MultiRaftNodeConfig::new(
+            node_id,
+            "127.0.0.1:0",
+            dir.join(format!("node_{node_id}")),
+        );
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(
+                dir.join(format!("db_n{}_s0", node.node_id())),
+            ))
+            .expect("open db"),
+        );
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn shard http");
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            node.node_id(),
+            node.addr().to_string(),
+            peers,
+            dir.join(format!("node_{}/shard_0", node.node_id())),
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        node.add_shard_with_config(scfg).expect("add shard 0");
+        dbs.push(db);
+        servers.push(srv);
+    }
+
+    let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let settle_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let statuses: Vec<ShardGroupStatus> = nodes
+            .iter()
+            .map(|n| n.shard_status(0).expect("status"))
+            .collect();
+        let lc = statuses
+            .iter()
+            .find(|s| s.role == RaftRole::Leader)
+            .map(|s| s.commit_index);
+        if let Some(lc) = lc
+            && lc > 0
+            && statuses
+                .iter()
+                .all(|s| s.apply_level == APPLY_LEVEL_MAX && s.last_applied >= lc)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_dl,
+            "shard 0 did not settle at apply level {APPLY_LEVEL_MAX}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let replicas: Vec<ShardReplicaEndpoint> = nodes
+        .iter()
+        .zip(servers.iter())
+        .map(|(n, srv)| {
+            ShardReplicaEndpoint::new(
+                n.node_id(),
+                0,
+                format!("http://{}", srv.addr),
+                n.addr().to_string(),
+            )
+        })
+        .collect();
+    let http_addrs: Vec<String> = servers.iter().map(|s| format!("http://{}", s.addr)).collect();
+    let mut rep_map = HashMap::new();
+    rep_map.insert(0u32, replicas);
+    let router = Arc::new(ShardLeaderRouter::with_replicas(rep_map, None, "localhost"));
+    let _ = router.discover_leader(0);
+
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, http_addrs);
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router.clone());
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coordinator");
+
+    let part1 = b"edge memory part one; ";
+    let part2 = b"edge memory part two";
+    let mut full_bytes = Vec::with_capacity(part1.len() + part2.len());
+    full_bytes.extend_from_slice(part1);
+    full_bytes.extend_from_slice(part2);
+    let h1 = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(part1)).to_hex();
+    let h2 = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(part2)).to_hex();
+    let blob_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&full_bytes)).to_hex();
+    let push_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{h1}","data_b64":"{}"}},{{"hash":"{h2}","data_b64":"{}"}}],"blobs":[{{"hash":"{blob_hex}","chunk_hashes":["{h1}","{h2}"]}}],"memories":[{{"user_id":"u_coord_blob","content_blob":"{blob_hex}"}}]}}"#,
+        base64_encode(part1),
+        base64_encode(part2),
+    );
+    let hdrs = [("Idempotency-Key", "coord-edge-blob-mem-no-id-key-1")];
+
+    let (st1, resp1) = coord_http_request(
+        &coord.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        &hdrs,
+        push_body.as_bytes(),
+    );
+    assert_eq!(st1, 200, "first coordinator push failed: {resp1}");
+
+    let (st2, resp2) = coord_http_request(
+        &coord.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        &hdrs,
+        push_body.as_bytes(),
+    );
+    assert_eq!(st2, 200, "second coordinator push failed: {resp2}");
+
+    let max_commit = nodes
+        .iter()
+        .map(|n| n.shard_status(0).unwrap().commit_index)
+        .max()
+        .unwrap();
+    wait_all_replicas_applied(&nodes, max_commit, Duration::from_secs(5));
+
+    let mut per_replica: Vec<Vec<(String, u64, u64, String)>> = Vec::new();
+    for (i, db) in dbs.iter().enumerate() {
+        let rows = db
+            .query(
+                "SELECT memory_id, valid_from_ns, recorded_ns, content FROM memories                  WHERE user_id = 'u_coord_blob' ORDER BY memory_id",
+            )
+            .expect("query u_coord_blob memories")
+            .rows;
+        assert_eq!(
+            rows.len(),
+            1,
+            "replica {i}: retried keyed push with blob + ID-less memory must store exactly 1 memory"
+        );
+        let mid = rows[0][0].as_str().expect("memory_id").to_string();
+        let vf = rows[0][1].as_u64().expect("valid_from_ns");
+        let rec = rows[0][2].as_u64().expect("recorded_ns");
+        let content = rows[0][3].as_str().expect("content").to_string();
+        assert!(mid.starts_with("mem_"), "replica {i}: unexpected memory_id {mid:?}");
+        assert!(vf > 0 && rec > 0, "replica {i}: timestamps must be > 0");
+        assert_eq!(content, "edge memory part one; edge memory part two");
+        per_replica.push(vec![(mid, vf, rec, content)]);
+    }
+    assert_eq!(per_replica[0], per_replica[1], "replica 0 and 1 must match");
+    assert_eq!(per_replica[0], per_replica[2], "replica 0 and 2 must match");
+
+    drop(coord);
+    drop(servers);
+    for n in &nodes {
+        n.stop();
+    }
+    drop(nodes);
+    drop(router);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}

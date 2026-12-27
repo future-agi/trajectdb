@@ -3297,6 +3297,60 @@ pub(crate) fn stamp_replicated_image_owner(
     Ok((Some(val.to_canonical_string().into_bytes()), owned))
 }
 
+/// Leader side of a replicated `POST /api/v1/edge/sync` push. Fills in missing or invalid
+/// `memory_id`, `valid_from_ns`, and `recorded_ns` on each pushed memory object once before the
+/// entry is logged so every replica stores the same ID and timestamps (including on log replay).
+/// Inspects each memory through [`normalize_edge_sync_memory_json`] so alternate field names
+/// (`id`, `valid_from_ms`, `ingested_at_ms`) are honored without rewriting the body. Checks only
+/// those three fields so memories carrying `content_blob` without `content` are stamped too.
+/// Returns `None` when the request is not a push or no memory is missing any of the three fields.
+pub(crate) fn stamp_replicated_edge_sync_memories(body: &[u8]) -> Option<Vec<u8>> {
+    if body.len() > MAX_EDGE_SYNC_BODY_BYTES {
+        return None;
+    }
+    let mut val = std::str::from_utf8(body).ok().and_then(|s| json::parse(s).ok())?;
+    if val.get("mode").and_then(|v| v.as_str()) != Some("push") {
+        return None;
+    }
+    let JsonValue::Object(ref mut root) = val else {
+        return None;
+    };
+    let Some(JsonValue::Array(memories)) = root.get_mut("memories") else {
+        return None;
+    };
+    let mut changed = false;
+    for item in memories.iter_mut() {
+        let norm = normalize_edge_sync_memory_json(item);
+        let JsonValue::Object(map) = item else {
+            continue;
+        };
+        let need_id = norm.get("memory_id").and_then(|v| v.as_str()).is_none();
+        let need_valid_from = norm.get("valid_from_ns").and_then(|v| v.as_u64()).is_none();
+        let need_recorded = norm.get("recorded_ns").and_then(|v| v.as_u64()).is_none();
+        if need_id {
+            map.insert(
+                "memory_id".into(),
+                JsonValue::String(format!("mem_{}", SpanId::new_random().to_hex())),
+            );
+            changed = true;
+        }
+        if need_valid_from || need_recorded {
+            let now = JsonValue::Int(crate::model::ids::now_unix_nanos() as i64);
+            if need_valid_from {
+                map.insert("valid_from_ns".into(), now.clone());
+            }
+            if need_recorded {
+                map.insert("recorded_ns".into(), now);
+            }
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some(val.to_canonical_string().into_bytes())
+}
+
 /// Owner of a raw image upload from its optional `user_id`, `trace_id`, `span_id`, `timestamp_ns`,
 /// and `attributes` fields plus the caller's active `media_assets` row-level security predicates.
 /// `None` when neither a user, a trace, nor stamped policy attributes are present: the image is
