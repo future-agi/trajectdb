@@ -4069,3 +4069,288 @@ fn test_wan_edge_sync_seven_tenantless_14mib_spans_first_push_all_arrive() {
     drop(us_db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn count_query(db: &trajectdb::TrajectDb, sql: &str) -> i64 {
+    let v = db.query(sql).unwrap().rows[0][0].clone();
+    v.as_i64()
+        .or_else(|| v.as_u64().map(|u| u as i64))
+        .expect("count query should return an integer")
+}
+
+/// Erasures for a tenant whose spelling has uppercase letters preserve that spelling in the WAN
+/// tombstone across DELETE USER, PURGE TRACE, and DELETE FROM spans (including non-hex span IDs).
+#[test]
+fn test_wan_erasure_preserves_mixed_case_tenant_scope() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::{ATTR_RAW_SPAN_ID, SpanId, TraceId};
+    use trajectdb::{DbConfig, Span, TrajectDb};
+
+    let dir = make_temp_dir("wan_erasure_tenant_case");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh: _eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    // 1a. tenant_id = Global-SaaS with DELETE USER.
+    let mut attrs_user = BTreeMap::new();
+    attrs_user.insert(
+        "tenant_id".to_string(),
+        JsonValue::String("Global-SaaS".into()),
+    );
+    let sp_user = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "chat_user".into(),
+        user_id: "alice".into(),
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        attributes: attrs_user,
+        ..Span::default()
+    };
+    us_db.ingest_spans(vec![sp_user]).unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    assert_eq!(
+        count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'alice'"),
+        1
+    );
+    us_db.query("DELETE USER 'alice'").unwrap();
+    assert_eq!(
+        count_query(&us_db, "SELECT count() FROM spans WHERE user_id = 'alice'"),
+        0
+    );
+    us_mesh.sync_peer(&eu).unwrap();
+    let after_delete_user =
+        count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'alice'");
+
+    // 1b. org_id = Global-SaaS with PURGE TRACE.
+    let tid_org = TraceId::new_random();
+    let mut attrs_org = BTreeMap::new();
+    attrs_org.insert(
+        "org_id".to_string(),
+        JsonValue::String("Global-SaaS".into()),
+    );
+    let sp_org = Span {
+        trace_id: tid_org,
+        span_id: SpanId::new_random(),
+        name: "chat_org".into(),
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        attributes: attrs_org,
+        ..Span::default()
+    };
+    us_db.ingest_spans(vec![sp_org]).unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    assert_eq!(
+        count_query(&eu_db, "SELECT count() FROM spans WHERE name = 'chat_org'"),
+        1
+    );
+    us_db
+        .query(&format!("PURGE TRACE '{}'", tid_org.to_hex()))
+        .unwrap();
+    assert_eq!(
+        count_query(&us_db, "SELECT count() FROM spans WHERE name = 'chat_org'"),
+        0
+    );
+    us_mesh.sync_peer(&eu).unwrap();
+    let after_purge_trace =
+        count_query(&eu_db, "SELECT count() FROM spans WHERE name = 'chat_org'");
+
+    // 1c. project_id = Global-SaaS and non-hex span ID 'call-1' with DELETE FROM spans.
+    let (sid_call, raw_sid) = SpanId::parse_lossless("call-1");
+    assert_eq!(raw_sid.as_deref(), Some("call-1"));
+    let mut attrs_proj = BTreeMap::new();
+    attrs_proj.insert(
+        "project_id".to_string(),
+        JsonValue::String("Global-SaaS".into()),
+    );
+    attrs_proj.insert(
+        ATTR_RAW_SPAN_ID.to_string(),
+        JsonValue::String("call-1".into()),
+    );
+    let sp_proj = Span {
+        trace_id: TraceId::new_random(),
+        span_id: sid_call,
+        name: "chat".into(),
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        attributes: attrs_proj,
+        ..Span::default()
+    };
+    us_db.ingest_spans(vec![sp_proj]).unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    assert_eq!(
+        count_query(&eu_db, "SELECT count() FROM spans WHERE name = 'chat'"),
+        1
+    );
+    us_db
+        .query("DELETE FROM spans WHERE name = 'chat'")
+        .unwrap();
+    assert_eq!(
+        count_query(&us_db, "SELECT count() FROM spans WHERE name = 'chat'"),
+        0
+    );
+    us_mesh.sync_peer(&eu).unwrap();
+    let after_delete_spans = count_query(&eu_db, "SELECT count() FROM spans WHERE name = 'chat'");
+
+    us_db.detach_wan_mesh();
+    eu_db.detach_wan_mesh();
+    drop(_eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        (after_delete_user, after_purge_trace, after_delete_spans),
+        (0, 0, 0),
+        "region B must have 0 rows after erasing Global-SaaS via DELETE USER, PURGE TRACE, and DELETE FROM spans"
+    );
+}
+
+/// With the same trace_id and span_id stored under Global-SaaS (alice) and global-saas (bob),
+/// erasing alice in region A removes only alice in region B and keeps bob intact.
+#[test]
+fn test_wan_erasure_mixed_case_vs_lowercase_tenant_isolation() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::{DbConfig, Span, TrajectDb};
+
+    let dir = make_temp_dir("wan_erasure_case_isolation");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh: _eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let make = |tenant: &str, user: &str, name: &str| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("tenant_id".to_string(), JsonValue::String(tenant.into()));
+        Span {
+            trace_id: tid,
+            span_id: sid,
+            name: name.into(),
+            user_id: user.into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_000_001_000_000,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+
+    us_db
+        .ingest_spans(vec![
+            make("Global-SaaS", "alice", "chat_alice"),
+            make("global-saas", "bob", "chat_bob"),
+        ])
+        .unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    assert_eq!(
+        count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'alice'"),
+        1
+    );
+    assert_eq!(
+        count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'bob'"),
+        1
+    );
+
+    us_db.query("DELETE USER 'alice'").unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    let alice_in_b = count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'alice'");
+    let bob_in_b = count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'bob'");
+
+    us_db.detach_wan_mesh();
+    eu_db.detach_wan_mesh();
+    drop(_eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        (alice_in_b, bob_in_b),
+        (0, 1),
+        "in region B only bob's global-saas row must remain after DELETE USER 'alice'"
+    );
+}
+
+/// Control: erasing a lowercase global-saas span in region A (before it syncs) must not delete an
+/// already-replicated Global-SaaS span sharing the same trace_id and span_id in region B.
+#[test]
+fn test_wan_erasure_lowercase_span_delete_does_not_match_mixed_case() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::{DbConfig, Span, TrajectDb};
+
+    let dir = make_temp_dir("wan_erasure_case_control");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh: _eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let make = |tenant: &str, user: &str, name: &str| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("tenant_id".to_string(), JsonValue::String(tenant.into()));
+        Span {
+            trace_id: tid,
+            span_id: sid,
+            name: name.into(),
+            user_id: user.into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_000_001_000_000,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+
+    us_db
+        .ingest_spans(vec![make("Global-SaaS", "alice", "chat_alice")])
+        .unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    assert_eq!(
+        count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'alice'"),
+        1
+    );
+
+    us_db
+        .ingest_spans(vec![make("global-saas", "bob", "chat_bob")])
+        .unwrap();
+    us_db.query("DELETE USER 'bob'").unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    let alice_in_b = count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'alice'");
+    let bob_in_b = count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'bob'");
+
+    us_db.detach_wan_mesh();
+    eu_db.detach_wan_mesh();
+    drop(_eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        (alice_in_b, bob_in_b),
+        (1, 0),
+        "alice's Global-SaaS row must stay in region B when global-saas bob is erased"
+    );
+}

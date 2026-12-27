@@ -3260,7 +3260,8 @@ pub(crate) struct WanSpanDeleteTarget {
     pub(crate) tenant_id: String,
     pub(crate) lww_key: SpanLwwKey,
     /// Compact payload-free tombstone preserved when the erased span carried a scoped identity
-    /// (`rls_tenant_scope` or `raw_span_id`). Unscoped spans travel as `WanRecordOp::SpanDelete`.
+    /// (`rls_tenant_scope` or `raw_span_id`) or a tenant spelling that differs from the
+    /// lower-case `tenant_id`. Lower-case unscoped spans travel as `WanRecordOp::SpanDelete`.
     pub(crate) scoped_tombstone: Option<Span>,
 }
 
@@ -3354,33 +3355,36 @@ impl WanSpanDeleteTarget {
     fn build_std_target(span: &Span, tenant_id: String) -> Option<Self> {
         let tenant_id = validate_tenant_id(&tenant_id).ok()?;
         let lww_key = span.lww_key();
-        let scoped_tombstone =
-            if span.rls_tenant_scope().is_some() || span.raw_span_id().is_some() {
-                let mut attrs = BTreeMap::new();
-                attrs.insert("tenant_id".into(), JsonValue::String(tenant_id.clone()));
-                for k in [
-                    ATTR_RAW_TRACE_ID,
-                    ATTR_RAW_SPAN_ID,
-                    ATTR_RAW_PARENT_SPAN_ID,
-                    ATTR_RLS_TENANT_SCOPE,
-                ] {
-                    if let Some(v) = span.attributes.get(k) {
-                        attrs.insert(k.to_string(), v.clone());
-                    }
+        let tenant_scope = span.tenant_scope();
+        let scoped_tombstone = if span.rls_tenant_scope().is_some()
+            || span.raw_span_id().is_some()
+            || tenant_scope != tenant_id
+        {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("tenant_id".into(), JsonValue::String(tenant_scope));
+            for k in [
+                ATTR_RAW_TRACE_ID,
+                ATTR_RAW_SPAN_ID,
+                ATTR_RAW_PARENT_SPAN_ID,
+                ATTR_RLS_TENANT_SCOPE,
+            ] {
+                if let Some(v) = span.attributes.get(k) {
+                    attrs.insert(k.to_string(), v.clone());
                 }
-                attrs.insert("is_deleted".into(), JsonValue::Bool(true));
-                Some(Span {
-                    trace_id: span.trace_id,
-                    span_id: span.span_id,
-                    parent_span_id: span.parent_span_id,
-                    start_ns: span.start_ns,
-                    end_ns: span.end_ns,
-                    attributes: attrs,
-                    ..Span::default()
-                })
-            } else {
-                None
-            };
+            }
+            attrs.insert("is_deleted".into(), JsonValue::Bool(true));
+            Some(Span {
+                trace_id: span.trace_id,
+                span_id: span.span_id,
+                parent_span_id: span.parent_span_id,
+                start_ns: span.start_ns,
+                end_ns: span.end_ns,
+                attributes: attrs,
+                ..Span::default()
+            })
+        } else {
+            None
+        };
         Some(Self {
             trace_id: span.trace_id,
             span_id: span.span_id,
@@ -15718,6 +15722,106 @@ mod tests {
         assert!(stream2.has_peers());
 
         drop(stream2);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_erasure_preserves_mixed_case_tenant_tombstone_and_keeps_lowercase_span_delete() {
+        let dir = tra85_dir("erasure_tenant_case");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir)).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let mesh = wan_mesh_for(&db, &us, &eu, WanStreamConfig::new(us.clone()));
+
+        let mut sp_mixed = tra85_span(1, false);
+        sp_mixed.user_id = "alice".into();
+        sp_mixed.name = "chat_mixed".into();
+        sp_mixed
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("Tra85-Tenant".into()));
+
+        let mut sp_lower = tra85_span(1, false);
+        sp_lower.user_id = "bob".into();
+        sp_lower.name = "chat_lower".into();
+        sp_lower
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("tra85-tenant".into()));
+
+        db.ingest_spans(vec![sp_mixed.clone(), sp_lower.clone()])
+            .unwrap();
+        db.delete_user_data("alice").unwrap();
+        db.delete_user_data("bob").unwrap();
+
+        assert_eq!(
+            mesh.stream().enqueue_batches_for_peer(&eu, true).unwrap(),
+            1
+        );
+        let recs = queued_records(mesh.stream(), &eu);
+        assert_eq!(
+            recs.len(),
+            2,
+            "expected one tombstone record per erased span"
+        );
+
+        let mixed_rec = recs
+            .iter()
+            .find(|r| match &r.op {
+                WanRecordOp::SpanUpsert { span } => {
+                    span.trace_id == sp_mixed.trace_id && span.span_id == sp_mixed.span_id
+                }
+                WanRecordOp::SpanDelete { trace_id, span_id } => {
+                    *trace_id == sp_mixed.trace_id && *span_id == sp_mixed.span_id
+                }
+                _ => false,
+            })
+            .expect("queued record for Tra85-Tenant erasure");
+        assert_eq!(mixed_rec.tenant_id, "tra85-tenant");
+        assert!(mixed_rec.stamp.is_deleted);
+        match &mixed_rec.op {
+            WanRecordOp::SpanUpsert { span } => {
+                assert!(span.is_lww_deleted(), "tombstone must carry is_deleted");
+                assert_eq!(
+                    span.attributes.get("tenant_id"),
+                    Some(&JsonValue::String("Tra85-Tenant".into())),
+                    "tombstone must preserve original tenant spelling"
+                );
+                assert!(
+                    span.user_id.is_empty() && span.name.is_empty(),
+                    "tombstone must remain payload-free"
+                );
+            }
+            other => panic!(
+                "expected deleted SpanUpsert for mixed-case tenant Tra85-Tenant, got {other:?}"
+            ),
+        }
+
+        let lower_rec = recs
+            .iter()
+            .find(|r| match &r.op {
+                WanRecordOp::SpanUpsert { span } => {
+                    span.trace_id == sp_lower.trace_id && span.span_id == sp_lower.span_id
+                }
+                WanRecordOp::SpanDelete { trace_id, span_id } => {
+                    *trace_id == sp_lower.trace_id && *span_id == sp_lower.span_id
+                }
+                _ => false,
+            })
+            .expect("queued record for tra85-tenant erasure");
+        assert_eq!(lower_rec.tenant_id, "tra85-tenant");
+        assert!(lower_rec.stamp.is_deleted);
+        assert!(
+            matches!(
+                lower_rec.op,
+                WanRecordOp::SpanDelete { trace_id, span_id }
+                    if trace_id == sp_lower.trace_id && span_id == sp_lower.span_id
+            ),
+            "lowercase unscoped tenant must still emit SpanDelete, got {:?}",
+            lower_rec.op
+        );
+
+        db.detach_wan_mesh();
+        drop(mesh);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
