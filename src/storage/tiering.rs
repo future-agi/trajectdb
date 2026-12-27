@@ -2458,7 +2458,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
     dst_dir: impl AsRef<Path>,
     segments_only: bool,
     key_ring: Option<&crate::crypto::aead::KeyRing>,
-    check_segment: impl Fn(&str, &[u8]) -> Result<()>,
+    check_segment: impl FnMut(&str, &[u8]) -> Result<()>,
 ) -> (Result<TapeArchiveReport>, bool, usize) {
     let (res, any_chunk, written, _) = restore_tape_archive_checked_with_keyring_and_merge(
         tape_path,
@@ -2468,7 +2468,6 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
         key_ring,
         false,
         check_segment,
-        |_| {},
     );
     (res, any_chunk, written)
 }
@@ -2514,26 +2513,21 @@ struct RestorePreflightVisitor<'a> {
     base: &'a Path,
     segments_only: bool,
     allow_chunk_merge: bool,
-    on_segment: &'a mut dyn FnMut(&Path),
     first_policy_err: Option<DbError>,
+    segment_checks: Vec<(usize, String)>,
     actions: Vec<PlannedRestoreAction>,
     active_compare: Option<LivePrefixCompare>,
     compare_buf: Vec<u8>,
 }
 
 impl<'a> RestorePreflightVisitor<'a> {
-    fn new(
-        base: &'a Path,
-        segments_only: bool,
-        allow_chunk_merge: bool,
-        on_segment: &'a mut dyn FnMut(&Path),
-    ) -> Self {
+    fn new(base: &'a Path, segments_only: bool, allow_chunk_merge: bool) -> Self {
         Self {
             base,
             segments_only,
             allow_chunk_merge,
-            on_segment,
             first_policy_err: None,
+            segment_checks: Vec::new(),
             actions: Vec::new(),
             active_compare: None,
             compare_buf: vec![0u8; TTAPE_IO_BUF_BYTES],
@@ -2575,9 +2569,8 @@ impl TapeEntryVisitor for RestorePreflightVisitor<'_> {
         if is_chunk_file && norm_lower.starts_with("chunks/") && !norm_rel.starts_with("chunks/") {
             norm_rel = format!("chunks/{}", &norm_rel["chunks/".len()..]);
         }
-        if is_segment {
-            let full = self.base.join(&norm_rel);
-            (self.on_segment)(&full);
+        if is_segment && !self.segments_only {
+            self.segment_checks.push((idx, norm_rel.clone()));
         }
         if self.segments_only {
             if is_chunk_file {
@@ -2741,8 +2734,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
     merge_chunks_dir: Option<&Path>,
     key_ring: Option<&crate::crypto::aead::KeyRing>,
     legacy_max_entry_256mib: bool,
-    check_segment: impl Fn(&str, &[u8]) -> Result<()>,
-    mut on_segment: impl FnMut(&Path),
+    mut check_segment: impl FnMut(&str, &[u8]) -> Result<()>,
 ) -> TapeRestoreMergeOutcome {
     let tape_path_ref = tape_path.as_ref();
     let mut tape_file = match File::open(tape_path_ref) {
@@ -2761,12 +2753,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
     // Pass 1 (streaming verify + pre-flight): verify full-tape CRC32C, every entry's CRC32C,
     // LZ4 payloads, and BLAKE3-256 hashes while checking append-only prefix compatibility for
     // live `chunks/` files without buffering whole multi-hundred-MiB entries in RAM.
-    let mut visitor = RestorePreflightVisitor::new(
-        base,
-        segments_only,
-        merge_chunks_dir.is_some(),
-        &mut on_segment,
-    );
+    let mut visitor = RestorePreflightVisitor::new(base, segments_only, merge_chunks_dir.is_some());
     let (mut report, metas) = match scan_and_verify_tape_entries(
         tape_path_ref,
         &mut tape_file,
@@ -2781,6 +2768,21 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
     };
     if let Some(err) = visitor.first_policy_err {
         return (Err(err), false, 0, false);
+    }
+    for (meta_idx, norm_rel) in visitor.segment_checks {
+        let raw = match read_entry_payload_vec(
+            &mut tape_file,
+            header.version,
+            header.payload_end,
+            &metas[meta_idx],
+            !legacy_max_entry_256mib,
+        ) {
+            Ok(b) => b,
+            Err(e) => return (Err(e), false, 0, false),
+        };
+        if let Err(e) = check_segment(&norm_rel, &raw) {
+            return (Err(e), false, 0, false);
+        }
     }
 
     // Complete deferred Pass 1 semantic checks (guaranteed to run AFTER the entire tape has
@@ -3935,6 +3937,41 @@ pub(crate) mod tests {
                 "unexpected stream_entry_payload error for {file_name}: {stream_err}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_restore_runs_segment_callback_without_segments_only_before_writing() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_check_cb_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tape = dir.join("check_cb.ttape");
+        let dst = dir.join("dst");
+        let entries = vec![
+            ("chunks/pack_00000001.pak".into(), b"chunk-payload-bytes".to_vec()),
+            ("segments/seg_00000001.tseg".into(), vec![7u8; 256]),
+        ];
+        write_tape_archive(&tape, &entries).unwrap();
+
+        let mut seen = Vec::new();
+        let (res, any_chunk, written) = restore_tape_archive_checked_with_keyring(
+            &tape,
+            &dst,
+            false,
+            None,
+            |name, bytes| {
+                seen.push((name.to_string(), bytes.len()));
+                Err(DbError::InvalidArgument("refused before write".into()))
+            },
+        );
+        assert!(matches!(res, Err(DbError::InvalidArgument(_))));
+        assert!(!any_chunk);
+        assert_eq!(written, 0);
+        assert_eq!(seen, vec![("segments/seg_00000001.tseg".to_string(), 256)]);
+        assert!(!dst.join("chunks/pack_00000001.pak").exists());
+        assert!(!dst.join("segments/seg_00000001.tseg").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
