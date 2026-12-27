@@ -2059,6 +2059,11 @@ fn derived_exact_name_rewrite_memory_budget_2k_spans() {
             trace_id: TraceId::new_random(),
             span_id: SpanId::new_random(),
             name: format!("span_{i}"),
+            status: if matched {
+                trajectdb::model::span::SpanStatus::Ok
+            } else {
+                trajectdb::model::span::SpanStatus::Error
+            },
             start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000,
             end_ns: 1_700_000_000_000_001_000 + (i as u64) * 1_000,
             model: if matched { "span_m1" } else { "span_m2" }.into(),
@@ -2069,6 +2074,10 @@ fn derived_exact_name_rewrite_memory_budget_2k_spans() {
                 ("model".to_string(), string(if matched { "attr_m1" } else { "attr_m2" })),
                 ("gen_ai.request.model".to_string(), string(req_m)),
                 ("gen_ai.response.model".to_string(), string(resp_m)),
+                (
+                    "llm.input_messages.0.message.role".to_string(),
+                    string(if matched { "user" } else { "assistant" }),
+                ),
             ]),
             ..Span::default()
         })
@@ -2166,6 +2175,107 @@ fn derived_exact_name_rewrite_memory_budget_2k_spans() {
             vec![string("attr_m1"), Int(10)],
         ],
         "bare attributes.model grouped ORDER BY 2 DESC under 500 KB budget"
+    );
+
+    // Dotted attribute next to built-in column (queries 1 & 2, A 2-level / HAVING, all of C)
+    // and flat array-position key with/without `s.` under the 500 KB budget.
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT s.attributes.gen_ai.request.model, s.model, count() FROM (SELECT attributes, model FROM spans) AS s GROUP BY 1, 2 ORDER BY 1, 2",
+        ),
+        vec![
+            vec![string("req_a"), string("span_m1"), Int(10)],
+            vec![string("req_b"), string("span_m2"), Int(1990)],
+        ],
+        "query 1 (request.model next to s.model) under 500 KB budget"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT s.attributes.status, count() FROM (SELECT attributes, status FROM spans) AS s GROUP BY s.attributes.status, s.status HAVING s.status = 'OK'",
+        ),
+        vec![vec![string("a"), Int(10)]],
+        "query 2 (attributes.status with HAVING s.status = OK) under 500 KB budget"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT s2.attributes.status, s2.status, count() FROM (SELECT attributes, status FROM (SELECT attributes, status FROM spans) AS s1) AS s2 GROUP BY s2.attributes.status, s2.status ORDER BY 1, 2",
+        ),
+        vec![
+            vec![string("a"), string("OK"), Int(10)],
+            vec![string("b"), string("ERROR"), Int(1990)],
+        ],
+        "A with two nested levels under 500 KB budget"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT s.attributes.status, s.status, count() FROM (SELECT attributes, status FROM spans) AS s GROUP BY s.attributes.status, s.status HAVING s.status = 'OK'",
+        ),
+        vec![vec![string("a"), string("OK"), Int(10)]],
+        "A with HAVING s.status = OK under 500 KB budget"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() FROM (SELECT attributes FROM spans) AS s GROUP BY 1, 2 ORDER BY 1",
+        ),
+        vec![
+            vec![string("req_a"), string("resp_a"), Int(10)],
+            vec![string("req_b"), string("resp_b"), Int(1990)],
+        ],
+        "C basic under 500 KB budget"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() FROM (SELECT attributes FROM spans) AS s GROUP BY 1, 2 ORDER BY 2",
+        ),
+        vec![
+            vec![string("req_a"), string("resp_a"), Int(10)],
+            vec![string("req_b"), string("resp_b"), Int(1990)],
+        ],
+        "C ORDER BY 2 under 500 KB budget"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() FROM (SELECT attributes FROM spans) AS s GROUP BY 1, 2 HAVING count() > 0 ORDER BY 1",
+        ),
+        vec![
+            vec![string("req_a"), string("resp_a"), Int(10)],
+            vec![string("req_b"), string("resp_b"), Int(1990)],
+        ],
+        "C HAVING count() > 0 under 500 KB budget"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count(), round(avg(s.duration_ms), 1) FROM (SELECT attributes, duration_ms FROM spans) AS s GROUP BY 1, 2 ORDER BY 1",
+        ),
+        vec![
+            vec![string("req_a"), string("resp_a"), Int(10), Float(0.0)],
+            vec![string("req_b"), string("resp_b"), Int(1990), Float(0.0)],
+        ],
+        "C round(avg(duration_ms), 1) under 500 KB budget"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT count() FROM (SELECT attributes FROM spans) AS s WHERE s.attributes.llm.input_messages.0.message.role = 'user'",
+        ),
+        vec![vec![Int(10)]],
+        "flat array-position key with s. under 500 KB budget"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT count() FROM (SELECT attributes FROM spans) AS s WHERE attributes.llm.input_messages.0.message.role = 'user'",
+        ),
+        vec![vec![Int(10)]],
+        "flat array-position key without s. under 500 KB budget"
     );
 
     // Negative controls: unmerged derived subqueries exceed the 500 KB budget, confirming
@@ -2591,4 +2701,281 @@ fn dotted_attr_tenant_keys_preserve_segment_pruning() {
             );
         }
     });
+}
+
+#[test]
+fn derived_dotted_next_to_column_l3_done_when() {
+    use trajectdb::model::span::SpanStatus;
+    use trajectdb::query::executor::execute_statement_with_ctx;
+    use trajectdb::query::parser::parse_query;
+
+    fn sorted_rows(mut r: Vec<Vec<JsonValue>>) -> Vec<Vec<JsonValue>> {
+        r.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        r
+    }
+
+    let run_counted = |db: &TrajectDb, sql: &str| -> (Vec<String>, Vec<Vec<JsonValue>>, u64) {
+        let qctx = db.default_query_ctx(None);
+        let res = execute_statement_with_ctx(db, parse_query(sql).unwrap(), None, "", &qctx)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        (res.columns, res.rows, qctx.exec_stats.vectorized_span_aggs())
+    };
+
+    for with_dup_n1 in [false, true] {
+        with_uncached_db(|db| {
+            let t1 = TraceId::from_hex("00000000000000000000000000000101").unwrap();
+            let t2 = TraceId::from_hex("00000000000000000000000000000102").unwrap();
+            let t3 = TraceId::from_hex("00000000000000000000000000000103").unwrap();
+            let s1 = SpanId::from_hex("0000000000000101").unwrap();
+            let s2 = SpanId::from_hex("0000000000000102").unwrap();
+            let s3 = SpanId::from_hex("0000000000000103").unwrap();
+            let base_ns: u64 = 1_700_000_000_000_000_000;
+
+            let make_span = |tid: TraceId,
+                             sid: SpanId,
+                             name: &str,
+                             status: SpanStatus,
+                             dur_ms: u64,
+                             attr_status: &str,
+                             region: &str,
+                             req_m: &str,
+                             resp_m: &str,
+                             ts: u64| {
+                Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: name.into(),
+                    status,
+                    start_ns: ts,
+                    end_ns: ts + dur_ms * 1_000_000,
+                    attributes: BTreeMap::from([
+                        ("status".into(), string(attr_status)),
+                        ("region".into(), string(region)),
+                        ("gen_ai.request.model".into(), string(req_m)),
+                        ("gen_ai.response.model".into(), string(resp_m)),
+                    ]),
+                    ..Span::default()
+                }
+            };
+
+            let n1 = make_span(t1, s1, "n1", SpanStatus::Ok, 10, "a", "eu", "q1", "p1", base_ns);
+            db.ingest_span(n1.clone()).unwrap();
+            db.ingest_span(make_span(
+                t2,
+                s2,
+                "n2",
+                SpanStatus::Error,
+                20,
+                "b",
+                "eu",
+                "q1",
+                "p1",
+                base_ns + 1_000_000_000,
+            ))
+            .unwrap();
+            db.ingest_span(make_span(
+                t3,
+                s3,
+                "n3",
+                SpanStatus::Ok,
+                30,
+                "c",
+                "us",
+                "q2",
+                "p2",
+                base_ns + 2_000_000_000,
+            ))
+            .unwrap();
+            if with_dup_n1 {
+                db.ingest_span(n1).unwrap();
+            }
+
+            let expected_a = vec![
+                vec![string("a"), string("OK"), Int(1)],
+                vec![string("b"), string("ERROR"), Int(1)],
+                vec![string("c"), string("OK"), Int(1)],
+            ];
+            let expected_a_swapped = vec![
+                vec![string("ERROR"), string("b"), Int(1)],
+                vec![string("OK"), string("a"), Int(1)],
+                vec![string("OK"), string("c"), Int(1)],
+            ];
+            let expected_b = vec![vec![string("a"), Int(1)], vec![string("c"), Int(1)]];
+            let expected_c = vec![
+                vec![string("q1"), string("p1"), Int(2)],
+                vec![string("q2"), string("p2"), Int(1)],
+            ];
+            let expected_c_avg = vec![
+                vec![string("q1"), string("p1"), Int(2), Float(15.0)],
+                vec![string("q2"), string("p2"), Int(1), Float(30.0)],
+            ];
+
+            for flush in [false, true] {
+                if flush {
+                    db.flush().unwrap();
+                }
+
+                for use_sp in [false, true] {
+                    let src = if use_sp { "spans AS sp" } else { "spans" };
+                    let expect_vec = !use_sp && !with_dup_n1;
+                    let tag = format!("flushed={flush}, sp={use_sp}, dup_n1={with_dup_n1}");
+
+                    // A: s.attributes.status, s.status, count() (normal, bare status, ORDER BY 3, 2 levels, 3 levels)
+                    for (label, sql) in [
+                        (
+                            "A basic",
+                            format!("SELECT s.attributes.status, s.status, count() FROM (SELECT attributes, status FROM {src}) AS s GROUP BY s.attributes.status, s.status"),
+                        ),
+                        (
+                            "A bare status",
+                            format!("SELECT s.attributes.status, status, count() FROM (SELECT attributes, status FROM {src}) AS s GROUP BY s.attributes.status, status"),
+                        ),
+                        (
+                            "A ORDER BY 3",
+                            format!("SELECT s.attributes.status, s.status, count() FROM (SELECT attributes, status FROM {src}) AS s GROUP BY s.attributes.status, s.status ORDER BY 3"),
+                        ),
+                        (
+                            "A two levels",
+                            format!("SELECT s2.attributes.status, s2.status, count() FROM (SELECT attributes, status FROM (SELECT attributes, status FROM {src}) AS s1) AS s2 GROUP BY s2.attributes.status, s2.status"),
+                        ),
+                        (
+                            "A three levels",
+                            format!("SELECT s3.attributes.status, s3.status, count() FROM (SELECT attributes, status FROM (SELECT attributes, status FROM (SELECT attributes, status FROM {src}) AS s1) AS s2) AS s3 GROUP BY s3.attributes.status, s3.status"),
+                        ),
+                    ] {
+                        let (cols, got, vec_aggs) = run_counted(db, &sql);
+                        assert_eq!(cols, vec!["status", "status", "COUNT()"], "{label} cols ({tag})");
+                        assert_eq!(sorted_rows(got), expected_a, "{label} rows ({tag})");
+                        if expect_vec {
+                            assert_eq!(vec_aggs, 1, "{label} must vectorize ({tag})");
+                        }
+                    }
+
+                    // A swapped (normal & bare status)
+                    for (label, sql) in [
+                        (
+                            "A swapped",
+                            format!("SELECT s.status, s.attributes.status, count() FROM (SELECT attributes, status FROM {src}) AS s GROUP BY s.status, s.attributes.status"),
+                        ),
+                        (
+                            "A swapped bare status",
+                            format!("SELECT status, s.attributes.status, count() FROM (SELECT attributes, status FROM {src}) AS s GROUP BY status, s.attributes.status"),
+                        ),
+                    ] {
+                        let (cols, got, vec_aggs) = run_counted(db, &sql);
+                        assert_eq!(cols, vec!["status", "status", "COUNT()"], "{label} cols ({tag})");
+                        assert_eq!(sorted_rows(got), expected_a_swapped, "{label} rows ({tag})");
+                        if expect_vec {
+                            assert_eq!(vec_aggs, 1, "{label} must vectorize ({tag})");
+                        }
+                    }
+
+                    // B: query 2, also with a bare status
+                    for (label, sql) in [
+                        (
+                            "B query 2",
+                            format!("SELECT s.attributes.status, count() FROM (SELECT attributes, status FROM {src}) AS s GROUP BY s.attributes.status, s.status HAVING s.status = 'OK'"),
+                        ),
+                        (
+                            "B bare status",
+                            format!("SELECT s.attributes.status, count() FROM (SELECT attributes, status FROM {src}) AS s GROUP BY s.attributes.status, status HAVING status = 'OK'"),
+                        ),
+                    ] {
+                        let (cols, got, vec_aggs) = run_counted(db, &sql);
+                        assert_eq!(cols, vec!["status", "COUNT()"], "{label} cols ({tag})");
+                        assert_eq!(sorted_rows(got), expected_b, "{label} rows ({tag})");
+                        if expect_vec {
+                            assert_eq!(vec_aggs, 1, "{label} must vectorize ({tag})");
+                        }
+                    }
+
+                    // C: request.model, response.model, count() (basic, ORDER BY 2, HAVING count() > 0, round(avg(duration_ms), 1))
+                    for (label, sql, check_order) in [
+                        (
+                            "C basic",
+                            format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() FROM (SELECT attributes FROM {src}) AS s GROUP BY 1, 2"),
+                            false,
+                        ),
+                        (
+                            "C ORDER BY 2",
+                            format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() FROM (SELECT attributes FROM {src}) AS s GROUP BY 1, 2 ORDER BY 2"),
+                            true,
+                        ),
+                        (
+                            "C HAVING count() > 0",
+                            format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() FROM (SELECT attributes FROM {src}) AS s GROUP BY 1, 2 HAVING count() > 0"),
+                            false,
+                        ),
+                    ] {
+                        let (cols, got, vec_aggs) = run_counted(db, &sql);
+                        assert_eq!(cols, vec!["model", "model", "COUNT()"], "{label} cols ({tag})");
+                        if check_order {
+                            assert_eq!(got, expected_c, "{label} ordered rows ({tag})");
+                        } else {
+                            assert_eq!(sorted_rows(got), expected_c, "{label} rows ({tag})");
+                        }
+                        if expect_vec {
+                            assert_eq!(vec_aggs, 1, "{label} must vectorize ({tag})");
+                        }
+                    }
+                    {
+                        let sql = format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count(), round(avg(s.duration_ms), 1) FROM (SELECT attributes, duration_ms FROM {src}) AS s GROUP BY 1, 2");
+                        let (cols, got, vec_aggs) = run_counted(db, &sql);
+                        assert_eq!(&cols[..3], &["model", "model", "COUNT()"], "C avg cols ({tag})");
+                        assert!(
+                            !cols[3].starts_with('\x1f'),
+                            "C avg col 3 must not leak internal alias ({tag}): {:?}",
+                            cols[3]
+                        );
+                        assert_eq!(sorted_rows(got), expected_c_avg, "C avg rows ({tag})");
+                        if expect_vec {
+                            assert_eq!(vec_aggs, 1, "C avg must vectorize ({tag})");
+                        }
+                    }
+
+                    // As in dev: A with LIMIT 1 BY status (3 rows)
+                    {
+                        let sql = format!("SELECT s.attributes.status, s.status, count() FROM (SELECT attributes, status FROM {src}) AS s GROUP BY s.attributes.status, s.status LIMIT 1 BY status");
+                        let (cols, got, _) = run_counted(db, &sql);
+                        assert_eq!(cols, vec!["status", "status", "COUNT()"], "A LIMIT 1 BY status cols ({tag})");
+                        assert_eq!(got.len(), 3, "A LIMIT 1 BY status must return 3 rows ({tag})");
+                    }
+
+                    // As in dev: s.attributes.status, count() GROUP BY 1 HAVING status = 'a' -> (a, 1)
+                    {
+                        let sql = format!("SELECT s.attributes.status, count() FROM (SELECT attributes, status FROM {src}) AS s GROUP BY 1 HAVING status = 'a'");
+                        let (cols, got, _) = run_counted(db, &sql);
+                        assert_eq!(cols, vec!["status", "COUNT()"], "bare HAVING status = a cols ({tag})");
+                        assert_eq!(got, vec![vec![string("a"), Int(1)]], "bare HAVING status = a rows ({tag})");
+                    }
+                }
+
+                // Step 0 & as in dev: two levels over `traces` (region & A) match innermost LIMIT 100
+                {
+                    let q_tr_reg = "SELECT s.attributes.region, count() FROM (SELECT attributes FROM (SELECT attributes FROM traces) AS t1) AS s GROUP BY 1";
+                    let q_tr_reg_lim = "SELECT s.attributes.region, count() FROM (SELECT attributes FROM (SELECT attributes FROM traces LIMIT 100) AS t1) AS s GROUP BY 1";
+                    let (cols, got, _) = run_counted(db, q_tr_reg);
+                    let (cols_lim, got_lim, _) = run_counted(db, q_tr_reg_lim);
+                    assert_eq!(cols, cols_lim, "traces 2-level region cols (flushed={flush}, dup_n1={with_dup_n1})");
+                    assert_eq!(
+                        sorted_rows(got),
+                        sorted_rows(got_lim),
+                        "traces 2-level region rows must match LIMIT 100 (flushed={flush}, dup_n1={with_dup_n1})"
+                    );
+                }
+                {
+                    let q_tr_a = "SELECT s2.attributes.status, s2.status, count() FROM (SELECT attributes, status FROM (SELECT attributes, status FROM traces) AS t1) AS s2 GROUP BY s2.attributes.status, s2.status";
+                    let q_tr_a_lim = "SELECT s2.attributes.status, s2.status, count() FROM (SELECT attributes, status FROM (SELECT attributes, status FROM traces LIMIT 100) AS t1) AS s2 GROUP BY s2.attributes.status, s2.status";
+                    let (cols, got, _) = run_counted(db, q_tr_a);
+                    let (cols_lim, got_lim, _) = run_counted(db, q_tr_a_lim);
+                    assert_eq!(cols, cols_lim, "traces 2-level A cols (flushed={flush}, dup_n1={with_dup_n1})");
+                    assert_eq!(
+                        sorted_rows(got),
+                        sorted_rows(got_lim),
+                        "traces 2-level A rows must match LIMIT 100 (flushed={flush}, dup_n1={with_dup_n1})"
+                    );
+                }
+            }
+        });
+    }
 }
