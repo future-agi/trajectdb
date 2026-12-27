@@ -3069,8 +3069,10 @@ fn ivf_search_bounds_in_flight_cluster_block_bytes() {
     let dir = TempDirGuard::new("ivf_bounded_fetch_batches");
     let obj_dir = dir.0.join("obj");
     let build_dir = dir.0.join("build");
+    let data_dir = dir.0.join("data");
     fs::create_dir_all(&obj_dir).unwrap();
     fs::create_dir_all(&build_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
 
     // 6,000 x 768-d vectors across 32 clusters => ~18.4 MiB exact TV01 tier.
     let dim = 768usize;
@@ -3133,10 +3135,19 @@ fn ivf_search_bounds_in_flight_cluster_block_bytes() {
         max_call_bytes: max_call_bytes.clone(),
         call_count: call_count.clone(),
     });
+    let mut db_cfg = DbConfig::new(&data_dir);
+    db_cfg.max_query_memory_bytes = 16 * 1024 * 1024;
+    let db = TrajectDb::open(db_cfg).unwrap();
+    db.attach_remote_ivf_vector_index(key, remote_bytes, store.clone())
+        .unwrap();
     let idx = IvfVectorIndex::open_remote(key, remote_bytes, store).unwrap();
 
-    // Case A: high-k + high-nprobe forces probing all clusters and reranking across the exact tier.
-    let (hits, _stats) = idx.search_with_stats(&query, 4_000, 32, None).unwrap();
+    // Case A: high-k + high-nprobe through a TrajectDb with a 16 MiB query memory budget
+    // caps remote batches at half the budget (8 MiB) while probing all clusters and reranking
+    // across the exact tier.
+    max_call_bytes.store(0, Ordering::SeqCst);
+    call_count.store(0, Ordering::SeqCst);
+    let (hits, _stats) = db.search_vector_ivf(&query, 4_000, 32, None).unwrap();
     assert_eq!(hits.len(), 4_000, "high-k search must still return all 4,000 hits");
 
     let peak_single_fetch = max_call_bytes.load(Ordering::SeqCst);
@@ -3148,6 +3159,42 @@ fn ivf_search_bounds_in_flight_cluster_block_bytes() {
         call_count.load(Ordering::SeqCst) >= 2,
         "expected multi-batch streaming across ~18.4 MiB exact tier, got {} call(s)",
         call_count.load(Ordering::SeqCst)
+    );
+
+    // Without a query execution context, remote search uses the 64 MiB batch cap and returns
+    // the exact same hits in the same order.
+    max_call_bytes.store(0, Ordering::SeqCst);
+    call_count.store(0, Ordering::SeqCst);
+    let (unbounded_hits, _unbounded_stats) =
+        idx.search_with_stats(&query, 4_000, 32, None).unwrap();
+    assert_eq!(
+        unbounded_hits.len(),
+        hits.len(),
+        "context-free remote IVF search must return the same hit count"
+    );
+    for (rank, (budgeted, unbounded)) in hits.iter().zip(unbounded_hits.iter()).enumerate() {
+        assert_eq!(
+            (
+                budgeted.trace_id,
+                budgeted.span_id,
+                budgeted.node_id,
+                budgeted.distance.to_bits(),
+                budgeted.similarity.to_bits(),
+            ),
+            (
+                unbounded.trace_id,
+                unbounded.span_id,
+                unbounded.node_id,
+                unbounded.distance.to_bits(),
+                unbounded.similarity.to_bits(),
+            ),
+            "context-free remote IVF search diverged from budgeted search at rank {rank}"
+        );
+    }
+    let unbounded_peak_single_fetch = max_call_bytes.load(Ordering::SeqCst);
+    assert!(
+        unbounded_peak_single_fetch <= 64 * 1024 * 1024,
+        "context-free remote IVF search fetched {unbounded_peak_single_fetch} bytes in a single call (limit <= 64 MiB)"
     );
 
     // Positive control: top-1 exact cosine hit matches brute force.
