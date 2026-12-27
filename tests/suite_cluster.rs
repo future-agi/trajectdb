@@ -153,3 +153,5 @@ mod e2e_derived_attrs_string_limit_by_and_coordinator;
 mod e2e_coordinator_cross_shard_dml_subquery;
 #[path = "e2e_multiraft_export_invalid_filename.rs"]
 mod e2e_multiraft_export_invalid_filename;
+#[path = "e2e_rights_refusal_text_matching.rs"]
+mod e2e_rights_refusal_text_matching;

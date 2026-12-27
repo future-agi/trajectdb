@@ -76,6 +76,26 @@ pub fn is_storage_full_io(e: &io::Error) -> bool {
     )
 }
 
+/// Whether `msg` is a rights-refusal text rather than a client validation message that merely
+/// echoes user input.
+///
+/// After trimming surrounding whitespace, matches case-insensitively when the text either:
+/// - begins with `"permission denied"` (with or without a trailing colon), or
+/// - ends with `"permission denied (os error 13)"` (inaccessible local external directory).
+pub fn is_rights_refusal_text(msg: &str) -> bool {
+    const PREFIX: &str = "permission denied";
+    const OS_ERR_13_SUFFIX: &str = "permission denied (os error 13)";
+    let trimmed = msg.trim();
+    let starts_with_prefix = trimmed
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX));
+    let ends_with_os_err_13 = trimmed.len() >= OS_ERR_13_SUFFIX.len()
+        && trimmed
+            .get(trimmed.len() - OS_ERR_13_SUFFIX.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(OS_ERR_13_SUFFIX));
+    starts_with_prefix || ends_with_os_err_13
+}
+
 impl DbError {
     /// Build a [`DbError::Unavailable`] error.
     #[cfg(feature = "full")]
@@ -735,6 +755,49 @@ mod tests {
             DbError::PermissionDenied("branch limit reached (MAX_BRANCHES = 4096)".into()),
         ] {
             assert!(!err.is_fixed_limit(), "unexpected is_fixed_limit match for {err:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod rights_refusal_text_tests {
+    use super::is_rights_refusal_text;
+
+    #[test]
+    fn is_rights_refusal_text_matches_prefix_and_eacces_suffix() {
+        for msg in [
+            "permission denied: x",
+            "permission denied for role 'a' on table 't'",
+            "Permission denied on dictionary 'd'",
+            "allowed_local_root '/x' is inaccessible: Permission denied (os error 13)",
+            "allowed external directory '/x' is inaccessible: Permission denied (os error 13)",
+            "  PERMISSION DENIED: role 'r' lacks write  \n",
+            "  allowed_local_root '/x' is inaccessible: permission denied (os error 13)  \n",
+            "permission denied",
+        ] {
+            assert!(
+                is_rights_refusal_text(msg),
+                "expected rights refusal match for {msg:?}"
+            );
+        }
+
+        for msg in [
+            "unsupported dateAdd unit 'permission denied'",
+            "unsupported hybrid_pq_signature version 'permission denied'",
+            "unsupported video codec 'permission denied' (expected h264, h265, or av1)",
+            "unsupported trigger threshold operator 'permission denied'",
+            "unsupported trigger condition type 'permission denied'",
+            "MCAP unsupported chunk compression 'permission denied'",
+            "unsupported dateAdd unit 'permission denied (os error 13)'",
+            "",
+            "   ",
+            "\u{00c9}permission denied",
+            "unknown column 'permission denied'",
+        ] {
+            assert!(
+                !is_rights_refusal_text(msg),
+                "expected non-rights refusal for {msg:?}"
+            );
         }
     }
 }

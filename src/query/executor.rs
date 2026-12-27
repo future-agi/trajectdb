@@ -24983,7 +24983,7 @@ fn run_analytics_select(
     qctx: &QueryExecutionContext,
 ) -> Result<QueryResult> {
     execute_select(db, sel, start, active_role, session_id, qctx).map_err(|e| match e {
-        DbError::InvalidArgument(msg) if msg.to_ascii_lowercase().contains("permission denied") => {
+        DbError::InvalidArgument(msg) if crate::error::is_rights_refusal_text(&msg) => {
             DbError::PermissionDenied(msg)
         }
         other => other,

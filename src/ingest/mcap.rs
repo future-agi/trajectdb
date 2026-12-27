@@ -76,9 +76,9 @@ impl McapCompression {
             "" | "none" => Ok(Self::None),
             "lz4" => Ok(Self::Lz4),
             "zstd" => Ok(Self::Zstd),
-            _ => Err(DbError::Codec(
-                "MCAP unsupported chunk compression (expected none, lz4 or zstd)".into(),
-            )),
+            other => Err(DbError::Codec(format!(
+                "MCAP unsupported chunk compression '{other}'"
+            ))),
         }
     }
 }
@@ -2152,14 +2152,14 @@ mod tests {
         assert!(matches!(window_err, DbError::InvalidArgument(_)));
         assert_eq!(window_err.http_status(), 400);
 
-        // Unsupported compression must not echo the file-supplied name (e.g. "permission denied").
+        // Unsupported compression names the invalid value while staying a client 400 (not 403).
         let comp_err = McapCompression::parse("permission denied").unwrap_err();
         let mapped_comp = map_mcap_read_error(comp_err);
         assert!(matches!(
             mapped_comp,
             DbError::InvalidArgument(ref s)
-                if s == "MCAP unsupported chunk compression (expected none, lz4 or zstd)"
+                if s == "MCAP unsupported chunk compression 'permission denied'"
+                    && !crate::error::is_rights_refusal_text(s)
         ));
-        assert!(!mapped_comp.to_string().to_ascii_lowercase().contains("permission denied"));
     }
 }
