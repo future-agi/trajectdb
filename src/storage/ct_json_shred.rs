@@ -281,6 +281,20 @@ pub(super) fn seg_jshred_subcols_for_parent(
     out
 }
 
+pub(super) fn seg_jshred_subcols_for_col(
+    seg: &CtsegMeta,
+    schema: &CustomTableSchema,
+    col: &CustomColDef,
+) -> Vec<(String, u32)> {
+    if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json)
+        || schema.json_fields_col_ids.contains(&col.col_id)
+    {
+        seg_jshred_subcols_for_parent(seg, col.col_id)
+    } else {
+        Vec::new()
+    }
+}
+
 /// Merge a non-null promoted sub-column value back into a reconstructed parent JSON object.
 pub(super) fn merge_jshred_val_into_obj(
     obj: &mut BTreeMap<String, JsonValue>,

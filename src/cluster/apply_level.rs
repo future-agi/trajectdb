@@ -692,6 +692,14 @@ pub const LEVEL_LAKE_READER_V3: u32 = 3;
 /// (levels 1 and 2) or without that header inside a log entry, replicated apply keeps exact
 /// `v1.13.2` commit behavior.
 pub const LEVEL_ICEBERG_STAGED_COMMIT: u32 = 3;
+
+/// First level at which `ALTER TABLE ... MODIFY COLUMN` changing a `JSON` column (including
+/// `Nullable(JSON)`) to a non-`JSON` type records its `col_id` in `json_fields_col_ids` so
+/// readers and filters keep reconstructing shredded sub-columns from historical segments. Below
+/// this level (levels 1 and 2), replicated apply leaves `json_fields_col_ids` unchanged so
+/// mixed-version replicas match `v1.13.2` during rolling upgrades and log replay.
+pub const LEVEL_JSON_TYPE_CHANGE: u32 = 3;
+
 /// First level at which the custom-table `LEFT JOIN` `COUNT(right.col)` fast path uses recursive
 /// `CustomColType::is_nullable()` so `LowCardinality(Nullable(...))` columns skip `NULL` values
 /// identically to plain `Nullable(...)`. Below it (including level 2 clusters running `v1.13.2`),
@@ -4420,5 +4428,25 @@ mod tests {
             });
         }
         assert!(helper_checked_l3.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn json_type_change_gate_uses_level_3() {
+        assert_eq!(LEVEL_JSON_TYPE_CHANGE, 3);
+        assert!(apply_semantics_at_least(LEVEL_JSON_TYPE_CHANGE));
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(apply_semantics_at_least(LEVEL_JSON_TYPE_CHANGE));
+        }
+        for legacy_lvl in [1u32, LEVEL_JSON_TYPE_CHANGE - 1] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+                let _level = ApplyLevelScope::enter(legacy_lvl);
+                assert!(!apply_semantics_at_least(LEVEL_JSON_TYPE_CHANGE));
+            });
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+            let _level = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+            assert!(apply_semantics_at_least(LEVEL_JSON_TYPE_CHANGE));
+        });
     }
 }
