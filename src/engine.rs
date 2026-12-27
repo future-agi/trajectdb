@@ -1228,7 +1228,7 @@ impl AsyncIndexer {
                             if let Ok(mut idx) = indexes.write() {
                                 apply_index_work_items(&mut idx, items);
                                 if let Some(ids) = deferred_remove {
-                                    apply_remove_index_ids(&mut idx, &ids);
+                                    apply_remove_index_ids(&mut idx, &ids, true);
                                 }
                                 if !disable_inmem {
                                     ft_flag.store(
@@ -1250,7 +1250,7 @@ impl AsyncIndexer {
                         }
                         IndexMsg::Remove(ids) => {
                             if let Ok(mut idx) = indexes.write() {
-                                apply_remove_index_ids(&mut idx, &ids);
+                                apply_remove_index_ids(&mut idx, &ids, true);
                                 if !disable_inmem {
                                     ft_flag.store(
                                         idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
@@ -1875,7 +1875,11 @@ fn sketch_input_text(
     Ok(!text.trim().is_empty())
 }
 
-fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)]) -> bool {
+fn apply_remove_index_ids(
+    idx: &mut SecondaryIndexes,
+    ids: &[(TraceId, SpanId)],
+    update_ivf: bool,
+) -> bool {
     let mut removed = false;
     for &(tid, sid) in ids {
         if idx.fulltext.remove_document(tid, sid) {
@@ -1888,7 +1892,8 @@ fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)])
             removed = true;
         }
     }
-    if let Some(ref ivf) = idx.ivf_vector
+    if update_ivf
+        && let Some(ref ivf) = idx.ivf_vector
         && ivf.mark_deleted(ids) > 0
     {
         removed = true;
@@ -18448,7 +18453,7 @@ impl TrajectDb {
         } else if let Ok(mut idx) = db.indexes.write() {
             let had_superseded = !all_superseded_index_ids.is_empty();
             if had_superseded {
-                apply_remove_index_ids(&mut idx, &all_superseded_index_ids);
+                apply_remove_index_ids(&mut idx, &all_superseded_index_ids, true);
             }
             apply_index_work_items(&mut idx, all_work_items);
             if had_superseded && !db.config.disable_inmem_secondary_indexes {
@@ -28273,8 +28278,8 @@ impl TrajectDb {
         };
         let (rebuilt, save_indexes) = match self.rebuild_vacuum_indexes()? {
             maintenance::VacuumIndexOutcome::Replaced => (true, false),
-            maintenance::VacuumIndexOutcome::KeptBucket { compact_dead_ids } => {
-                self.compact_local_ivf_off_lock(&compact_dead_ids, &HashSet::new())?;
+            maintenance::VacuumIndexOutcome::KeptBucket => {
+                self.compact_local_ivf_off_lock(&HashSet::new(), &HashSet::new())?;
                 (true, true)
             }
             maintenance::VacuumIndexOutcome::Deferred => (false, false),
@@ -33454,7 +33459,7 @@ impl TrajectDb {
                                     .ivf_vector
                                     .as_ref()
                                     .is_some_and(|v| v.summary().is_remote);
-                                apply_remove_index_ids(&mut idx, &[(sp.trace_id, sp.span_id)]);
+                                apply_remove_index_ids(&mut idx, &[(sp.trace_id, sp.span_id)], true);
                             }
                             let mut excl = HashSet::with_capacity(1);
                             excl.insert(pack_ivf_id(sp.trace_id, sp.span_id));
@@ -46050,7 +46055,7 @@ impl TrajectDb {
                         db.indexer.enqueue_remove(tomb_ids);
                         need_indexer_sync = true;
                     } else if let Ok(mut idx) = db.indexes.write() {
-                        apply_remove_index_ids(&mut idx, &tomb_ids);
+                        apply_remove_index_ids(&mut idx, &tomb_ids, true);
                         db.indexer.fulltext_full.store(
                             idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
                             Ordering::Relaxed,
@@ -51817,19 +51822,20 @@ fn restore_marked_ivf_delta(
     ivf_delta_tenants.extend(restored.tenants);
 }
 
-/// Clean expired retention `ids` from secondary indexes under the engine write lock while
-/// preserving any surviving living version of those IDs (including in bucket-only cold-remote
-/// segments) and any living higher-version spans above active LWW delete marks.
-///
-/// Always saves secondary index files (`columnar.flushed_lsn`) and `ivf_delta.bin`
-/// (`flushed_lsn.max(wal.last_lsn())`) before returning when writable and non-stateless, even if
-/// `prune_secondary_indexes_for_erasure` fails. Returns `(dead_ids, result)` so the caller can
-/// compact any local `.tivf` off-lock via [`TrajectDb::finish_clean_indexes_after_expiry_off_lock`].
 #[inline]
 pub(super) fn has_bucket_or_pending_cold(db: &DbInner) -> bool {
     db.columnar.has_pending_cold() || db.columnar.segments.iter().any(|s| s.is_cold_remote())
 }
 
+/// Clean expired retention `ids` from secondary indexes under the engine write lock while
+/// preserving any surviving living version of those IDs (including in bucket-only cold-remote
+/// segments) and any living higher-version spans above active LWW delete marks.
+///
+/// Always saves secondary index files at the higher of `columnar.flushed_lsn` and
+/// `idx.persisted_watermark_lsn`, and `ivf_delta.bin` (`flushed_lsn.max(wal.last_lsn())`), before
+/// returning when writable and non-stateless, even if `prune_secondary_indexes_for_erasure` fails.
+/// Returns `(dead_ids, result)` so the caller can compact any local `.tivf` off-lock via
+/// [`TrajectDb::finish_clean_indexes_after_expiry_off_lock`].
 pub(super) fn clean_indexes_after_expiry(
     db: &mut DbInner,
     ids: &HashSet<[u8; 24]>,
@@ -51894,7 +51900,7 @@ fn clean_indexes_after_expiry_split(
 
     let all_id_pairs: Vec<(TraceId, SpanId)> = all_ids.iter().map(ivf_delta::unpack).collect();
     if let Ok(mut idx) = db.indexes.write() {
-        apply_remove_index_ids(&mut idx, &all_id_pairs);
+        apply_remove_index_ids(&mut idx, &all_id_pairs, true);
         idx.dirty = true;
         idx.has_unpersisted_erasure = true;
     }
@@ -51908,7 +51914,7 @@ fn clean_indexes_after_expiry_split(
             deleted_winner_ids.iter().map(ivf_delta::unpack).collect();
         let del_pair_set: HashSet<(TraceId, SpanId)> = del_pairs_vec.iter().copied().collect();
         if let Ok(mut idx) = db.indexes.write() {
-            apply_remove_index_ids(&mut idx, &del_pairs_vec);
+            apply_remove_index_ids(&mut idx, &del_pairs_vec, true);
             let profile = idx.compression_profile;
             let auto_sketch = db.config.auto_sketch_embeddings;
             let SecondaryIndexes {
@@ -53579,7 +53585,7 @@ fn prune_secondary_indexes_for_erasure(
     let auto_sketch = db.config.auto_sketch_embeddings;
     if let Ok(mut idx) = db.indexes.write() {
         if !id_pairs.is_empty() {
-            apply_remove_index_ids(&mut idx, &id_pairs);
+            apply_remove_index_ids(&mut idx, &id_pairs, true);
         }
         if idx.remote_ivf_dim.is_some() {
             idx.remote_excluded_ids.extend(excluded_ids.iter().copied());

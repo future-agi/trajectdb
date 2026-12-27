@@ -260,16 +260,11 @@ enum IvfUpdate {
 
 pub(super) enum VacuumIndexOutcome {
     Replaced,
-    KeptBucket {
-        compact_dead_ids: HashSet<[u8; 24]>,
-    },
+    KeptBucket,
     Deferred,
 }
 
-fn finish_vacuum_bucket_indexes_locked(
-    db: &mut DbInner,
-    compact_dead_ids: HashSet<[u8; 24]>,
-) -> Result<VacuumIndexOutcome> {
+fn finish_vacuum_bucket_indexes_locked(db: &mut DbInner) -> Result<VacuumIndexOutcome> {
     let keys = db.config.resolved_key_ring();
     if db.use_durable_lww_tombstones() {
         db.lww_tombstones.checkpoint(keys.as_ref(), true)?;
@@ -324,7 +319,7 @@ fn finish_vacuum_bucket_indexes_locked(
             indexes.dirty = true;
         }
     }
-    Ok(VacuumIndexOutcome::KeptBucket { compact_dead_ids })
+    Ok(VacuumIndexOutcome::KeptBucket)
 }
 
 impl TrajectDb {
@@ -384,15 +379,9 @@ impl TrajectDb {
                         eprintln!(
                             "[trajectdb] warning: VACUUM skipping leftover HNSW sweep because detached cold segments are not mounted"
                         );
-                        FirstLockPlan::BucketDone(finish_vacuum_bucket_indexes_locked(
-                            &mut db,
-                            HashSet::new(),
-                        )?)
+                        FirstLockPlan::BucketDone(finish_vacuum_bucket_indexes_locked(&mut db)?)
                     } else if hnsw_ids.is_empty() {
-                        FirstLockPlan::BucketDone(finish_vacuum_bucket_indexes_locked(
-                            &mut db,
-                            HashSet::new(),
-                        )?)
+                        FirstLockPlan::BucketDone(finish_vacuum_bucket_indexes_locked(&mut db)?)
                     } else {
                         FirstLockPlan::SweepLeftovers {
                             hnsw_ids,
@@ -495,6 +484,9 @@ impl TrajectDb {
                             }
                         }
 
+                        #[cfg(test)]
+                        self.pause_maintenance("vacuum_leftovers_before_lock");
+
                         let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
                         let still_bucket_preserve = db
                             .indexes
@@ -506,13 +498,13 @@ impl TrajectDb {
                         if !still_bucket_preserve {
                             continue;
                         }
-                        let mut compact_dead_ids = HashSet::new();
                         if !scan_aborted
                             && !missing_ids.is_empty()
                             && !db.columnar.has_pending_cold()
                         {
                             let affected_traces: HashSet<TraceId> =
                                 missing_ids.iter().map(|(tid, _)| *tid).collect();
+                            let mut surviving_voices = Vec::new();
                             match db.eval_lsm.multimodal_records_for_traces(&affected_traces) {
                                 Ok((media, actions, voices, chunks)) => {
                                     for a in &media {
@@ -551,6 +543,7 @@ impl TrajectDb {
                                             ),
                                         ));
                                     }
+                                    surviving_voices = voices;
                                 }
                                 Err(e) => {
                                     eprintln!(
@@ -560,17 +553,113 @@ impl TrajectDb {
                                 }
                             }
                             if !missing_ids.is_empty() {
-                                let leftover_packed: HashSet<[u8; 24]> = missing_ids
-                                    .into_iter()
-                                    .map(|(t, s)| pack_ivf_id(t, s))
-                                    .collect();
-                                let (dead_ids, clean_res) =
-                                    clean_indexes_after_expiry(&mut db, &leftover_packed);
-                                compact_dead_ids = dead_ids;
-                                clean_res?;
+                                db.indexer.sync_barrier();
+                                let active_kr = db.config.resolved_key_ring();
+                                let tomb_snap = db.active_lww_tombstone_snapshot();
+                                let scan_segs = db.columnar.in_write_order_or_id();
+                                let mem_spans = db.span_memtable.snapshot_all();
+                                let lookup = living_rows_for_ids(
+                                    &missing_ids,
+                                    &scan_segs,
+                                    &mem_spans,
+                                    &tomb_snap,
+                                    active_kr.as_ref(),
+                                    true,
+                                );
+                                for (_, sp) in &lookup.living {
+                                    missing_ids.remove(&(sp.trace_id, sp.span_id));
+                                }
+                                if !missing_ids.is_empty() {
+                                    let dead_pairs_vec: Vec<(TraceId, SpanId)> =
+                                        missing_ids.iter().copied().collect();
+                                    let empty_traces: HashSet<TraceId> = HashSet::new();
+                                    let auto_sketch = db.config.auto_sketch_embeddings;
+                                    let mut mm_res = Ok(());
+                                    {
+                                        let mut idx = db
+                                            .indexes
+                                            .write()
+                                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                        let prev_delta_len = idx.ivf_delta.len();
+                                        apply_remove_index_ids(&mut idx, &dead_pairs_vec, false);
+                                        let profile = idx.compression_profile;
+                                        let SecondaryIndexes {
+                                            ref mut fulltext,
+                                            ref mut vector,
+                                            ref mut vector_partitions,
+                                            ref mut vector_partition_dims,
+                                            ..
+                                        } = *idx;
+                                        if let Err(e) =
+                                            reindex_surviving_multimodal_for_pruned_secondary(
+                                                &db.eval_lsm,
+                                                &empty_traces,
+                                                &missing_ids,
+                                                fulltext,
+                                                vector,
+                                                vector_partitions,
+                                                vector_partition_dims,
+                                                profile,
+                                                auto_sketch,
+                                            )
+                                        {
+                                            idx.fulltext_complete = false;
+                                            mm_res = Err(e);
+                                        } else {
+                                            for vt in &surviving_voices {
+                                                let sid = vt.span_id.unwrap_or_else(|| {
+                                                    synthetic_multimodal_span_id(
+                                                        "voice",
+                                                        &vt.turn_id,
+                                                    )
+                                                });
+                                                if missing_ids.contains(&(vt.trace_id, sid)) {
+                                                    let tags = extract_multimodal_tenant_tags(
+                                                        &vt.attributes,
+                                                    );
+                                                    if !tags.is_empty() {
+                                                        idx.multimodal_vector_tenants
+                                                            .insert((vt.trace_id, sid), tags);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let remote_dim = idx.remote_ivf_dim;
+                                        let carried_delta = std::mem::take(&mut idx.ivf_delta);
+                                        let mut carried_tenants =
+                                            std::mem::take(&mut idx.ivf_delta_tenants);
+                                        let kept_delta = super::ivf_delta::retain_with_partitions(
+                                            carried_delta,
+                                            idx.ivf_vector.as_deref(),
+                                            remote_dim,
+                                            &idx.vector,
+                                            &idx.vector_partitions,
+                                            false,
+                                        );
+                                        super::ivf_delta::prune_tenants(
+                                            &mut carried_tenants,
+                                            &kept_delta,
+                                        );
+                                        idx.ivf_delta = kept_delta;
+                                        idx.ivf_delta_tenants = carried_tenants;
+                                        if idx.ivf_delta.len() != prev_delta_len {
+                                            idx.ivf_delta_dirty = true;
+                                        }
+                                        idx.dirty = true;
+                                        db.indexer.fulltext_full.store(
+                                            idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
+                                            Ordering::Relaxed,
+                                        );
+                                        db.indexer.vector_full.store(
+                                            idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                    mm_res?;
+                                }
                             }
                         }
-                        return finish_vacuum_bucket_indexes_locked(&mut db, compact_dead_ids);
+                        return finish_vacuum_bucket_indexes_locked(&mut db);
                     }
                     FirstLockPlan::Rebuild(inputs) => {
                         let RebuildInputs {

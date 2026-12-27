@@ -8397,3 +8397,724 @@ fn retention_plain_cold_v3_above_delete_mark_survives_two_reopens() {
     let _ = fs::remove_dir_all(&store_r2);
 }
 
+#[test]
+fn vacuum_leftovers_keeps_remote_ivf_attached_for_tape_and_unstored_voice() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::multimodal::{VoiceSpeaker, VoiceTurn};
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use crate::storage::tiering::RetentionPolicy;
+
+    let now = crate::model::ids::now_unix_nanos();
+    let tape_ns = now.saturating_sub(4 * 3_600 * 1_000_000_000);
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+    let v_tape = unit_vec_dim8(0);
+    let v_bucket = unit_vec_dim8(1);
+    let v_voice = unit_vec_dim8(2);
+
+    // Part 1: Remote `.tivf`, one span moved to tape, one file only in the bucket, level 3.
+    // VACUUM twice: remote `.tivf` stays attached after both and `search_vector_index` with
+    // `require_ivf = true` answers from IVF.
+    {
+        let nonce = TraceId::new_random().to_hex();
+        let build_dir = std::env::temp_dir().join(format!("vac-rem-tape-build-{nonce}"));
+        let dir = std::env::temp_dir().join(format!("vac-rem-tape-db-{nonce}"));
+        let store_dir = std::env::temp_dir().join(format!("vac-rem-tape-store-{nonce}"));
+        let store = Arc::new(
+            crate::storage::object_store::LocalFsObjectStore::new(&store_dir).unwrap(),
+        );
+
+        let tape_tid = TraceId::new_random();
+        let tape_sid = SpanId::new_random();
+        let bucket_tid = TraceId::new_random();
+        let bucket_sid = SpanId::new_random();
+
+        let remote_bytes = {
+            let src = TrajectDb::open(retention_crash_config(&build_dir)).unwrap();
+            src.build_ivf_vector_index(
+                &[
+                    IvfVectorItem {
+                        trace_id: tape_tid,
+                        span_id: tape_sid,
+                        tenant_id: String::new(),
+                        vector: v_tape.clone(),
+                    },
+                    IvfVectorItem {
+                        trace_id: bucket_tid,
+                        span_id: bucket_sid,
+                        tenant_id: String::new(),
+                        vector: v_bucket.clone(),
+                    },
+                ],
+                &IvfBuildConfig {
+                    dim: 8,
+                    metric: DistanceMetric::Cosine,
+                    nlist: 1,
+                    store_exact_f32: true,
+                    ..IvfBuildConfig::default()
+                },
+            )
+            .unwrap();
+            IvfVectorIndex::publish_file_to_object_store(
+                &build_dir.join("indexes").join("vectors.tivf"),
+                store.as_ref(),
+                "remote/vacuum_tape_leftover.tivf",
+            )
+            .unwrap()
+        };
+
+        let db = TrajectDb::open(plain_cold_tier_config(&dir, &store_dir)).unwrap();
+        let sp_tape = Span {
+            trace_id: tape_tid,
+            span_id: tape_sid,
+            user_id: "u1".into(),
+            name: "tape_span".into(),
+            start_ns: tape_ns,
+            end_ns: tape_ns + 500,
+            embedding: Some(v_tape.clone()),
+            ..Span::default()
+        };
+        let sp_bucket = Span {
+            trace_id: bucket_tid,
+            span_id: bucket_sid,
+            user_id: "u1".into(),
+            name: "bucket_span".into(),
+            start_ns: cold_ns,
+            end_ns: cold_ns + 500,
+            embedding: Some(v_bucket.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sp_tape]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![sp_bucket]).unwrap();
+        db.flush().unwrap();
+
+        db.attach_remote_ivf_vector_index(
+            "remote/vacuum_tape_leftover.tivf",
+            remote_bytes,
+            store.clone(),
+        )
+        .unwrap();
+
+        let tape = dir.join("taped_span.ttape");
+        db.archive_to_tape(&tape, Some(tape_ns + 1_000), true)
+            .unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "cold_bucket_only".into(),
+            warm_after_secs: None,
+            cold_after_secs: Some(3_600),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            rules: vec![],
+            created_ns: now,
+        })
+        .unwrap();
+        db.apply_retention(None, None, Some(now)).unwrap();
+
+        {
+            let inner = db.inner.read().unwrap();
+            assert_eq!(
+                inner.columnar.segments.len(),
+                1,
+                "fixture must have exactly one segment"
+            );
+            assert!(
+                inner.columnar.segments[0].is_cold_remote(),
+                "fixture's single segment must lie only in the bucket"
+            );
+        }
+        assert!(
+            db.search_vector_raw(&v_tape, 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.trace_id == tape_tid && h.span_id == tape_sid),
+            "taped span must still be in HNSW before VACUUM"
+        );
+
+        for pass in 1..=2 {
+            let rep = {
+                let _l3 = ApplyLevelScope::enter(3);
+                db.vacuum().unwrap()
+            };
+            assert_eq!(
+                rep.get("indexes_rebuilt"),
+                Some(&JsonValue::Bool(true)),
+                "tape pass {pass}: VACUUM must report indexes_rebuilt=true"
+            );
+            assert!(
+                db.ivf_vector_summary().unwrap().is_some_and(|s| s.is_remote),
+                "tape pass {pass}: remote .tivf must stay attached after VACUUM"
+            );
+            let out_bucket = db
+                .search_vector_index(&v_bucket, 5, 4, None, true)
+                .unwrap()
+                .expect("tape pass: require_ivf must answer from IVF for bucket span");
+            assert_eq!(out_bucket.index, VectorSearchIndex::Ivf);
+            assert!(
+                out_bucket
+                    .hits
+                    .iter()
+                    .any(|h| h.trace_id == bucket_tid && h.span_id == bucket_sid && h.similarity > 0.99),
+                "tape pass {pass}: IVF must return bucket span (hits={:?})",
+                out_bucket.hits
+            );
+            let out_tape = db
+                .search_vector_index(&v_tape, 5, 4, None, true)
+                .unwrap()
+                .expect("tape pass: require_ivf must answer from IVF for taped span");
+            assert_eq!(out_tape.index, VectorSearchIndex::Ivf);
+            assert!(
+                out_tape
+                    .hits
+                    .iter()
+                    .any(|h| h.trace_id == tape_tid && h.span_id == tape_sid && h.similarity > 0.99),
+                "tape pass {pass}: remote .tivf must keep taped span unmasked (hits={:?})",
+                out_tape.hits
+            );
+            assert!(
+                !db.inner
+                    .read()
+                    .unwrap()
+                    .indexes
+                    .read()
+                    .unwrap()
+                    .contains_span_vector(tape_tid, tape_sid),
+                "tape pass {pass}: taped span leaves HNSW at VACUUM"
+            );
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(&build_dir);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+
+    // Part 2: Remote `.tivf`, voice turn naming an unstored span, one file only in the bucket,
+    // level 3. VACUUM twice: remote `.tivf` stays attached after both, `search_vector_index`
+    // with `require_ivf = true` answers from IVF, and the voice turn is still found by its vector.
+    {
+        let nonce = TraceId::new_random().to_hex();
+        let build_dir = std::env::temp_dir().join(format!("vac-rem-voice-build-{nonce}"));
+        let dir = std::env::temp_dir().join(format!("vac-rem-voice-db-{nonce}"));
+        let store_dir = std::env::temp_dir().join(format!("vac-rem-voice-store-{nonce}"));
+        let store = Arc::new(
+            crate::storage::object_store::LocalFsObjectStore::new(&store_dir).unwrap(),
+        );
+
+        let bucket_tid = TraceId::new_random();
+        let bucket_sid = SpanId::new_random();
+        let voice_tid = TraceId::new_random();
+        let unstored_sid = SpanId::new_random();
+
+        let remote_bytes = {
+            let src = TrajectDb::open(retention_crash_config(&build_dir)).unwrap();
+            src.build_ivf_vector_index(
+                &[IvfVectorItem {
+                    trace_id: bucket_tid,
+                    span_id: bucket_sid,
+                    tenant_id: String::new(),
+                    vector: v_bucket.clone(),
+                }],
+                &IvfBuildConfig {
+                    dim: 8,
+                    metric: DistanceMetric::Cosine,
+                    nlist: 1,
+                    store_exact_f32: true,
+                    ..IvfBuildConfig::default()
+                },
+            )
+            .unwrap();
+            IvfVectorIndex::publish_file_to_object_store(
+                &build_dir.join("indexes").join("vectors.tivf"),
+                store.as_ref(),
+                "remote/vacuum_voice_leftover.tivf",
+            )
+            .unwrap()
+        };
+
+        let db = TrajectDb::open(plain_cold_tier_config(&dir, &store_dir)).unwrap();
+        let sp_bucket = Span {
+            trace_id: bucket_tid,
+            span_id: bucket_sid,
+            user_id: "u1".into(),
+            name: "bucket_span".into(),
+            start_ns: cold_ns,
+            end_ns: cold_ns + 500,
+            embedding: Some(v_bucket.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sp_bucket]).unwrap();
+        db.flush().unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "cold_bucket_only".into(),
+            warm_after_secs: None,
+            cold_after_secs: Some(3_600),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            rules: vec![],
+            created_ns: now,
+        })
+        .unwrap();
+        db.apply_retention(None, None, Some(now)).unwrap();
+
+        {
+            let inner = db.inner.read().unwrap();
+            assert_eq!(
+                inner.columnar.segments.len(),
+                1,
+                "voice fixture must have exactly one segment"
+            );
+            assert!(
+                inner.columnar.segments[0].is_cold_remote(),
+                "voice fixture's single segment must lie only in the bucket"
+            );
+        }
+
+        db.attach_remote_ivf_vector_index(
+            "remote/vacuum_voice_leftover.tivf",
+            remote_bytes,
+            store.clone(),
+        )
+        .unwrap();
+
+        let mut voice_attrs = BTreeMap::new();
+        voice_attrs.insert("tenant_id".into(), JsonValue::String("t_voice".into()));
+        db.put_voice_turn(VoiceTurn {
+            turn_id: "vt_unstored_span".into(),
+            session_id: "sess_unstored".into(),
+            trace_id: voice_tid,
+            span_id: Some(unstored_sid),
+            user_id: "u_voice".into(),
+            turn_index: 0,
+            speaker: VoiceSpeaker::User,
+            speech_start_ns: now,
+            speech_end_ns: now + 500,
+            spoken_text: "unstored voice turn transcript".into(),
+            embedding: Some(v_voice.clone()),
+            attributes: voice_attrs,
+            ..VoiceTurn::default()
+        })
+        .unwrap();
+
+        assert!(
+            db.search_vector_raw(&v_voice, 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.trace_id == voice_tid && h.span_id == unstored_sid && h.similarity > 0.99),
+            "voice turn must be indexed in HNSW before VACUUM"
+        );
+
+        for pass in 1..=2 {
+            let rep = {
+                let _l3 = ApplyLevelScope::enter(3);
+                db.vacuum().unwrap()
+            };
+            assert_eq!(
+                rep.get("indexes_rebuilt"),
+                Some(&JsonValue::Bool(true)),
+                "voice pass {pass}: VACUUM must report indexes_rebuilt=true"
+            );
+            assert!(
+                db.ivf_vector_summary().unwrap().is_some_and(|s| s.is_remote),
+                "voice pass {pass}: remote .tivf must stay attached after VACUUM"
+            );
+            let out_bucket = db
+                .search_vector_index(&v_bucket, 5, 4, None, true)
+                .unwrap()
+                .expect("voice pass: require_ivf must answer from IVF");
+            assert_eq!(out_bucket.index, VectorSearchIndex::Ivf);
+            assert!(
+                out_bucket
+                    .hits
+                    .iter()
+                    .any(|h| h.trace_id == bucket_tid && h.span_id == bucket_sid && h.similarity > 0.99),
+                "voice pass {pass}: IVF must return bucket span (hits={:?})",
+                out_bucket.hits
+            );
+            let voice_hits = db.search_vector_raw(&v_voice, 5).unwrap();
+            assert!(
+                voice_hits
+                    .iter()
+                    .any(|h| h.trace_id == voice_tid && h.span_id == unstored_sid && h.similarity > 0.99),
+                "voice pass {pass}: voice turn naming unstored span must still be found by its vector (hits={voice_hits:?})"
+            );
+            let (tenant_hits, _) = db
+                .search_vector_hnsw_fallback(&v_voice, 5, Some("t_voice"))
+                .unwrap();
+            assert!(
+                tenant_hits
+                    .iter()
+                    .any(|h| h.trace_id == voice_tid && h.span_id == unstored_sid && h.similarity > 0.99),
+                "voice pass {pass}: tenant-filtered vector search must still find voice turn (hits={tenant_hits:?})"
+            );
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(&build_dir);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+}
+
+#[test]
+fn vacuum_leftovers_local_ivf_preserves_taped_span_across_restore_and_reopen() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use crate::storage::tiering::RetentionPolicy;
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("vac-loc-tape-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("vac-loc-tape-store-{nonce}"));
+    let dir_reopen = std::env::temp_dir().join(format!("vac-loc-tape-reopen-{nonce}"));
+    let store_reopen = std::env::temp_dir().join(format!("vac-loc-tape-store-reopen-{nonce}"));
+
+    let now = crate::model::ids::now_unix_nanos();
+    let tape_ns = now.saturating_sub(4 * 3_600 * 1_000_000_000);
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+    let v_tape = unit_vec_dim8(0);
+    let v_bucket = unit_vec_dim8(1);
+
+    let tape_tid = TraceId::new_random();
+    let tape_sid = SpanId::new_random();
+    let bucket_tid = TraceId::new_random();
+    let bucket_sid = SpanId::new_random();
+
+    {
+        let db = TrajectDb::open(plain_cold_tier_config(&dir, &store_dir)).unwrap();
+        let sp_tape = Span {
+            trace_id: tape_tid,
+            span_id: tape_sid,
+            user_id: "u1".into(),
+            name: "tape_span".into(),
+            start_ns: tape_ns,
+            end_ns: tape_ns + 500,
+            embedding: Some(v_tape.clone()),
+            ..Span::default()
+        };
+        let sp_bucket = Span {
+            trace_id: bucket_tid,
+            span_id: bucket_sid,
+            user_id: "u1".into(),
+            name: "bucket_span".into(),
+            start_ns: cold_ns,
+            end_ns: cold_ns + 500,
+            embedding: Some(v_bucket.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sp_tape]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![sp_bucket]).unwrap();
+        db.flush().unwrap();
+
+        db.build_ivf_vector_index(
+            &[
+                IvfVectorItem {
+                    trace_id: tape_tid,
+                    span_id: tape_sid,
+                    tenant_id: String::new(),
+                    vector: v_tape.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: bucket_tid,
+                    span_id: bucket_sid,
+                    tenant_id: String::new(),
+                    vector: v_bucket.clone(),
+                },
+            ],
+            &IvfBuildConfig {
+                dim: 8,
+                metric: DistanceMetric::Cosine,
+                nlist: 1,
+                store_exact_f32: true,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        let tape = dir.join("local_ivf_offload.ttape");
+        db.archive_to_tape(&tape, Some(tape_ns + 1_000), true)
+            .unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "cold_bucket_only".into(),
+            warm_after_secs: None,
+            cold_after_secs: Some(3_600),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            rules: vec![],
+            created_ns: now,
+        })
+        .unwrap();
+        db.apply_retention(None, None, Some(now)).unwrap();
+
+        {
+            let inner = db.inner.read().unwrap();
+            assert_eq!(inner.columnar.segments.len(), 1);
+            assert!(inner.columnar.segments[0].is_cold_remote());
+        }
+        assert!(
+            db.search_vector_raw(&v_tape, 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.trace_id == tape_tid && h.span_id == tape_sid),
+            "taped span must still be in HNSW before VACUUM"
+        );
+
+        let rep = {
+            let _l3 = ApplyLevelScope::enter(3);
+            db.vacuum().unwrap()
+        };
+        assert_eq!(rep.get("indexes_rebuilt"), Some(&JsonValue::Bool(true)));
+        assert!(
+            !db.inner
+                .read()
+                .unwrap()
+                .indexes
+                .read()
+                .unwrap()
+                .contains_span_vector(tape_tid, tape_sid),
+            "taped span leaves HNSW at VACUUM"
+        );
+        assert_eq!(
+            db.ivf_vector_summary().unwrap().map(|s| s.masked_vectors),
+            Some(0),
+            "VACUUM leftovers sweep must not mask local .tivf"
+        );
+
+        db.query(&format!("RESTORE FROM TAPE '{}'", sql_path(&tape)))
+            .unwrap();
+
+        let (hits_live, _) = db.search_vector_ivf(&v_tape, 5, 4, None).unwrap();
+        assert!(
+            hits_live
+                .iter()
+                .any(|h| h.trace_id == tape_tid && h.span_id == tape_sid && h.similarity > 0.99),
+            "live after RESTORE FROM TAPE: search_vector_ivf must find restored span (hits={hits_live:?})"
+        );
+        let out_live = db
+            .search_vector_index(&v_tape, 5, 4, None, true)
+            .unwrap()
+            .expect("local .tivf must stay attached after restore");
+        assert_eq!(out_live.index, VectorSearchIndex::Ivf);
+
+        copy_dir_without_lock(&dir, &dir_reopen);
+        copy_dir_without_lock(&store_dir, &store_reopen);
+    }
+
+    {
+        let reopened =
+            TrajectDb::open(plain_cold_tier_config(&dir_reopen, &store_reopen)).unwrap();
+        let (hits_reopen, _) = reopened.search_vector_ivf(&v_tape, 5, 4, None).unwrap();
+        assert!(
+            hits_reopen
+                .iter()
+                .any(|h| h.trace_id == tape_tid && h.span_id == tape_sid && h.similarity > 0.99),
+            "after reopen: search_vector_ivf must still find restored span (hits={hits_reopen:?})"
+        );
+        let (hits_bucket, _) = reopened.search_vector_ivf(&v_bucket, 5, 4, None).unwrap();
+        assert!(
+            hits_bucket
+                .iter()
+                .any(|h| h.trace_id == bucket_tid && h.span_id == bucket_sid && h.similarity > 0.99),
+            "after reopen: search_vector_ivf must still find bucket span (hits={hits_bucket:?})"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&dir_reopen);
+    let _ = fs::remove_dir_all(&store_reopen);
+}
+
+#[test]
+fn vacuum_leftovers_keeps_span_reingested_between_scan_and_lock() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::storage::tiering::RetentionPolicy;
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("vac-race-reingest-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("vac-race-reingest-store-{nonce}"));
+    let dir_reopen = std::env::temp_dir().join(format!("vac-race-reingest-reopen-{nonce}"));
+    let store_reopen =
+        std::env::temp_dir().join(format!("vac-race-reingest-store-reopen-{nonce}"));
+
+    let now = crate::model::ids::now_unix_nanos();
+    let tape_ns = now.saturating_sub(4 * 3_600 * 1_000_000_000);
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+    let v_race_old = unit_vec_dim8(0);
+    let v_bucket = unit_vec_dim8(1);
+    let v_race_new = unit_vec_dim8(2);
+    let v_gone = unit_vec_dim8(3);
+
+    let race_tid = TraceId::new_random();
+    let race_sid = SpanId::new_random();
+    let gone_tid = TraceId::new_random();
+    let gone_sid = SpanId::new_random();
+    let bucket_tid = TraceId::new_random();
+    let bucket_sid = SpanId::new_random();
+
+    {
+        let db = TrajectDb::open(plain_cold_tier_config(&dir, &store_dir)).unwrap();
+        let sp_race = Span {
+            trace_id: race_tid,
+            span_id: race_sid,
+            user_id: "u1".into(),
+            name: "race_span".into(),
+            output_text: "race_old_token".into(),
+            start_ns: tape_ns,
+            end_ns: tape_ns + 500,
+            embedding: Some(v_race_old.clone()),
+            ..Span::default()
+        };
+        let sp_gone = Span {
+            trace_id: gone_tid,
+            span_id: gone_sid,
+            user_id: "u1".into(),
+            name: "gone_span".into(),
+            output_text: "gone_taped_token".into(),
+            start_ns: tape_ns + 100,
+            end_ns: tape_ns + 600,
+            embedding: Some(v_gone.clone()),
+            ..Span::default()
+        };
+        let sp_bucket = Span {
+            trace_id: bucket_tid,
+            span_id: bucket_sid,
+            user_id: "u1".into(),
+            name: "bucket_span".into(),
+            start_ns: cold_ns,
+            end_ns: cold_ns + 500,
+            embedding: Some(v_bucket.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sp_race, sp_gone]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![sp_bucket]).unwrap();
+        db.flush().unwrap();
+
+        let tape = dir.join("race_offload.ttape");
+        db.archive_to_tape(&tape, Some(tape_ns + 1_000), true)
+            .unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "cold_bucket_only".into(),
+            warm_after_secs: None,
+            cold_after_secs: Some(3_600),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            rules: vec![],
+            created_ns: now,
+        })
+        .unwrap();
+        db.apply_retention(None, None, Some(now)).unwrap();
+
+        {
+            let inner = db.inner.read().unwrap();
+            assert_eq!(inner.columnar.segments.len(), 1);
+            assert!(inner.columnar.segments[0].is_cold_remote());
+        }
+        assert!(
+            db.search_vector_raw(&v_race_old, 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.trace_id == race_tid && h.span_id == race_sid),
+            "swept candidate span must be in HNSW before VACUUM"
+        );
+
+        let (entered, release) = hook(&db, "vacuum_leftovers_before_lock");
+        let worker_db = db.clone();
+        let worker = std::thread::spawn(move || {
+            let _l3 = ApplyLevelScope::enter(3);
+            worker_db.vacuum()
+        });
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("VACUUM must reach vacuum_leftovers_before_lock hook");
+
+        // Re-ingest the exact same (trace_id, span_id) between the off-lock file scan and the
+        // write lock.
+        let sp_race_again = Span {
+            trace_id: race_tid,
+            span_id: race_sid,
+            user_id: "u1".into(),
+            name: "race_span_reingested".into(),
+            output_text: "reingested_between_scan_and_lock_tok".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(v_race_new.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sp_race_again]).unwrap();
+
+        release.send(()).unwrap();
+        let rep = worker.join().unwrap().unwrap();
+        assert_eq!(rep.get("indexes_rebuilt"), Some(&JsonValue::Bool(true)));
+
+        let hits_race = db.search_vector_raw(&v_race_new, 5).unwrap();
+        assert!(
+            hits_race
+                .iter()
+                .any(|h| h.trace_id == race_tid && h.span_id == race_sid && h.similarity > 0.99),
+            "re-ingested span must still be found by vector after VACUUM (hits={hits_race:?})"
+        );
+        let ft_rows = db
+            .query(
+                "SELECT span_id FROM spans WHERE SEARCH_TEXT('reingested_between_scan_and_lock_tok')",
+            )
+            .unwrap()
+            .rows;
+        assert!(
+            ft_rows
+                .iter()
+                .any(|r| r[0].as_str() == Some(race_sid.to_hex().as_str())),
+            "re-ingested span must still be found by full-text search after VACUUM (rows={ft_rows:?})"
+        );
+        let hits_gone = db.search_vector_raw(&v_gone, 5).unwrap();
+        assert!(
+            hits_gone.iter().all(|h| h.span_id != gone_sid),
+            "non-reingested taped span must still be swept from HNSW (hits={hits_gone:?})"
+        );
+
+        copy_dir_without_lock(&dir, &dir_reopen);
+        copy_dir_without_lock(&store_dir, &store_reopen);
+    }
+
+    {
+        let reopened =
+            TrajectDb::open(plain_cold_tier_config(&dir_reopen, &store_reopen)).unwrap();
+        let hits_race = reopened.search_vector_raw(&v_race_new, 5).unwrap();
+        assert!(
+            hits_race
+                .iter()
+                .any(|h| h.trace_id == race_tid && h.span_id == race_sid && h.similarity > 0.99),
+            "after reopen: re-ingested span must still be found by vector (hits={hits_race:?})"
+        );
+        let ft_rows = reopened
+            .query(
+                "SELECT span_id FROM spans WHERE SEARCH_TEXT('reingested_between_scan_and_lock_tok')",
+            )
+            .unwrap()
+            .rows;
+        assert!(
+            ft_rows
+                .iter()
+                .any(|r| r[0].as_str() == Some(race_sid.to_hex().as_str())),
+            "after reopen: re-ingested span must still be found by full-text search (rows={ft_rows:?})"
+        );
+        let hits_gone = reopened.search_vector_raw(&v_gone, 5).unwrap();
+        assert!(
+            hits_gone.iter().all(|h| h.span_id != gone_sid),
+            "after reopen: non-reingested taped span must stay swept (hits={hits_gone:?})"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&dir_reopen);
+    let _ = fs::remove_dir_all(&store_reopen);
+}
