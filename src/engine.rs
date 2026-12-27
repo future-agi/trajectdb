@@ -28903,7 +28903,7 @@ impl TrajectDb {
                 TryReadTimed::Busy => return Ok(None),
             }
         }
-        let roles = db.all_roles_effective()?;
+        let roles = db.all_roles_with_origin_effective()?;
         let policies = db.all_policies_effective()?;
         let fresh = AuthLookupCache::build(
             &db.config.api_keys,
@@ -29514,24 +29514,6 @@ impl TrajectDb {
     ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
         self.authenticate_http_bearer_with_oidc_and_audit(supplied, true)
             .map(|(principal, _)| principal)
-    }
-
-    pub(crate) fn authenticate_http_bearer_with_audit(
-        &self,
-        supplied: Option<&str>,
-        record_success_audit: bool,
-    ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
-        self.authenticate_http_bearer_with_oidc_and_audit(supplied, record_success_audit)
-            .map(|(principal, _)| principal)
-    }
-
-    /// Same as [`Self::authenticate_http_bearer`], also returning the caller's OIDC role/policy
-    /// values captured from the same auth-cache read that ended OIDC sign-in (when applicable).
-    pub(crate) fn authenticate_http_bearer_with_oidc(
-        &self,
-        supplied: Option<&str>,
-    ) -> std::result::Result<(AuthenticatedPrincipal, Option<OidcRoleValues>), HttpAuthFailure> {
-        self.authenticate_http_bearer_with_oidc_and_audit(supplied, true)
     }
 
     pub(crate) fn authenticate_http_bearer_with_oidc_and_audit(

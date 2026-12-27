@@ -9904,35 +9904,32 @@ fn catalog_effect(cmd: &MultiRaftCmd) -> CatalogEffect {
             }
             let method = method.to_ascii_uppercase();
             let path = path.trim_end_matches('/');
-            let is_sql = method == "POST" && (path.is_empty() || path == "/api/v1/query");
-            if !is_sql {
-                if method == "POST" && path == "/api/v1/datasets/promote" {
-                    return CatalogEffect::Reads;
+            if method == "POST" && path == "/api/v1/datasets/promote" {
+                return CatalogEffect::Reads;
+            }
+            let data_only = matches!(
+                path,
+                "/api/v1/robotics/video/ingest"
+                    | "/api/v1/robotics/spatial/ingest"
+                    | "/api/v1/training/per/priorities"
+                    | "/api/v1/compaction/record"
+                    | "/api/v1/datasets"
+                    | "/api/v1/experiments"
+                    | "/api/v1/rl/generations"
+                    | "/api/v1/internal/shard/import"
+                    | "/api/v1/internal/shard/prune_traces"
+            );
+            // The leader checks a route's write grant against the roles and grants in its
+            // catalog before it proposes the request (`pre_authorize_local_http_write`), and
+            // the handler checks it again at apply. Such a route reads the catalog. A route
+            // with a role-wide grant that is not in the list above may also change it.
+            match crate::server::routes::rest_write_route_grant(&method, path) {
+                Some(crate::server::routes::RestWriteGrant::Global) if !data_only => {
+                    CatalogEffect::Changes
                 }
-                let data_only = matches!(
-                    path,
-                    "/api/v1/robotics/video/ingest"
-                        | "/api/v1/robotics/spatial/ingest"
-                        | "/api/v1/training/per/priorities"
-                        | "/api/v1/compaction/record"
-                        | "/api/v1/datasets"
-                        | "/api/v1/experiments"
-                        | "/api/v1/rl/generations"
-                        | "/api/v1/internal/shard/import"
-                        | "/api/v1/internal/shard/prune_traces"
-                );
-                // The leader checks a route's write grant against the roles and grants in its
-                // catalog before it proposes the request (`pre_authorize_local_http_write`), and
-                // the handler checks it again at apply. Such a route reads the catalog. A route
-                // with a role-wide grant that is not in the list above may also change it.
-                return match crate::server::routes::rest_write_route_grant(&method, path) {
-                    Some(crate::server::routes::RestWriteGrant::Global) if !data_only => {
-                        CatalogEffect::Changes
-                    }
-                    Some(_) => CatalogEffect::Reads,
-                    None if data_only => CatalogEffect::None,
-                    None => CatalogEffect::Changes,
-                };
+                Some(_) => CatalogEffect::Reads,
+                None if data_only => CatalogEffect::None,
+                None => CatalogEffect::Changes,
             }
         }
         // With a caller role, the leader checks the role and its write scope on `scores`
@@ -91822,6 +91819,8 @@ mod tests {
                         active_features: BTreeMap::new(),
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
+                        shredded_keys: None,
                     };
                     let req = InstallSnapshotReq {
                         term: 2,
@@ -91850,6 +91849,7 @@ mod tests {
                         mv_catalog_json: None,
                         dictionaries_json: None,
                         lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
                     };
                     let req = InstallSnapshotReq {
                         term: 2,
@@ -92452,6 +92452,8 @@ mod tests {
                         active_features: BTreeMap::new(),
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
+                        shredded_keys: None,
                     };
                     let req = InstallSnapshotReq {
                         term: 2,
@@ -92480,6 +92482,7 @@ mod tests {
                         mv_catalog_json: None,
                         dictionaries_json: None,
                         lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
                     };
                     let req = InstallSnapshotReq {
                         term: 2,
@@ -93287,6 +93290,7 @@ mod tests {
                         mv_catalog_json: None,
                         dictionaries_json: None,
                         lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
                     };
                     let req = InstallSnapshotReq {
                         term: 2,
@@ -106641,6 +106645,7 @@ mod tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
         };
         let single_req = InstallSnapshotReq {
             term: term2,
@@ -145178,24 +145183,37 @@ mod routed_replication_tests {
                     rt.node.leader_id = Some(1);
                 }));
             });
+            let mut chat_input_mismatch = None;
+            let deadline = Instant::now() + Duration::from_secs(2);
             let res = group.propose_cmd_local_within_with_hints_once(
                 cmd,
                 None,
                 None,
                 None,
+                None,
                 &[],
-                Duration::from_secs(2),
-                Instant::now() + Duration::from_secs(2),
+                deadline,
+                deadline,
+                LeaderTrialMode::Disabled,
                 &mut reached_log,
                 false,
+                true,
+                None,
                 &mut apply_level_changed,
+                &mut chat_input_mismatch,
             );
             BEFORE_APPEND_TEST_HOOK.with(|slot| {
                 *slot.borrow_mut() = None;
             });
             assert!(
-                matches!(res, Ok(LocalProposeResult::NotLeader(_))),
-                "{label}: non-leader must return NotLeader right at the pre-check (never 409 Conflict), got {res:?}"
+                matches!(res, Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(_)))),
+                "{label}: non-leader must return NotLeader right at the pre-check (never 409 Conflict), got {}",
+                match &res {
+                    Ok(LocalProposeStep::Done(r)) => format!("Ok(Done({r:?}))"),
+                    Ok(LocalProposeStep::TrialNeeded(_)) => "Ok(TrialNeeded)".into(),
+                    Ok(LocalProposeStep::NeedsPromoteScan(_)) => "Ok(NeedsPromoteScan)".into(),
+                    Err(e) => format!("Err({e:?})"),
+                }
             );
             assert!(
                 !apply_level_changed,
@@ -147767,6 +147785,7 @@ mod routed_replication_tests {
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
 
     fn make_leader_trial_manager(dir: &Path, group: &Arc<ShardRaftGroup>) -> Arc<MultiRaftManager> {
         let mgr = Arc::new(MultiRaftManager::new(1, dir.join("mgr"), "127.0.0.1:0"));

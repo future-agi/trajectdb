@@ -348,19 +348,6 @@ pub fn authenticate_http_request(
     )
 }
 
-pub(crate) fn authenticate_http_request_with_oidc(
-    db: &TrajectDb,
-    req: &HttpRequest,
-) -> std::result::Result<(AuthenticatedPrincipal, Option<crate::engine::OidcRoleValues>), HttpResponse>
-{
-    authenticate_http_request_with_policy_oidc_and_audit(
-        db,
-        req,
-        &crate::server::http::HttpSecurityPolicy::default(),
-        true,
-    )
-}
-
 pub(crate) fn authenticate_http_request_with_oidc_and_audit(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -373,19 +360,6 @@ pub(crate) fn authenticate_http_request_with_oidc_and_audit(
         &crate::server::http::HttpSecurityPolicy::default(),
         record_success_audit,
     )
-}
-
-pub(crate) fn authenticate_http_request_without_success_audit(
-    db: &TrajectDb,
-    req: &HttpRequest,
-) -> std::result::Result<AuthenticatedPrincipal, HttpResponse> {
-    authenticate_http_request_with_policy_oidc_and_audit(
-        db,
-        req,
-        &crate::server::http::HttpSecurityPolicy::default(),
-        false,
-    )
-    .map(|(p, _)| p)
 }
 
 /// Classify the public routes that [`authenticate_http_request_with_policy`] serves as the

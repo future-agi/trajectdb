@@ -4844,6 +4844,7 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
             assert!(apply_semantics_at_least(LEVEL_JSON_TYPE_CHANGE));
         });
+    }
 
     #[test]
     fn role_statement_rules_gate_requires_scoped_level_3() {

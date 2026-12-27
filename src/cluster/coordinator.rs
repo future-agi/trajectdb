@@ -31480,6 +31480,35 @@ fn send_with_safe_failover(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn send_with_safe_failover_with_timeout_opts(
+    state: &CoordinatorState,
+    endpoints: &[String],
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    allow_in_flight_retry: bool,
+    max_resp_bytes: usize,
+    timeout: Duration,
+    record_timeout_failure: bool,
+) -> Result<(u16, Vec<u8>)> {
+    let (status, _hdrs, rbody) = send_with_safe_failover_budgeted_with_headers_timeout_opts(
+        state,
+        endpoints,
+        method,
+        path,
+        body,
+        fwd_hdrs,
+        allow_in_flight_retry,
+        max_resp_bytes,
+        None,
+        timeout,
+        record_timeout_failure,
+    )?;
+    Ok((status, rbody))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn send_with_safe_failover_budgeted(
     state: &CoordinatorState,
     endpoints: &[String],
@@ -31517,6 +31546,35 @@ fn send_with_safe_failover_budgeted_with_headers(
     max_resp_bytes: usize,
     shared_fanin: Option<(&AtomicU64, u64)>,
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
+    send_with_safe_failover_budgeted_with_headers_timeout_opts(
+        state,
+        endpoints,
+        method,
+        path,
+        body,
+        fwd_hdrs,
+        allow_in_flight_retry,
+        max_resp_bytes,
+        shared_fanin,
+        SHARD_RPC_TIMEOUT,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_with_safe_failover_budgeted_with_headers_timeout_opts(
+    state: &CoordinatorState,
+    endpoints: &[String],
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    allow_in_flight_retry: bool,
+    max_resp_bytes: usize,
+    shared_fanin: Option<(&AtomicU64, u64)>,
+    timeout: Duration,
+    record_timeout_failure: bool,
+) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
     let has_idemp_key = fwd_hdrs.iter().any(|(k, v)| {
         let t = v.trim();
         k.eq_ignore_ascii_case("idempotency-key") && !t.is_empty() && t.len() <= 256
@@ -31535,7 +31593,7 @@ fn send_with_safe_failover_budgeted_with_headers(
     let mut overload_retry_used = false;
 
     for (ep_idx, ep) in ordered.iter().enumerate() {
-        match http_call_pooled_with_headers(
+        match http_call_pooled_with_headers_timeout(
             state,
             ep,
             method,
@@ -31546,6 +31604,7 @@ fn send_with_safe_failover_budgeted_with_headers(
             shared_fanin,
             is_read_idempotent || has_idemp_key,
             state.effective_client_tls(),
+            timeout,
         ) {
             Ok((503, resp_hdrs, rbody)) if is_overload_503(&resp_hdrs) => {
                 // The replica is busy and refused the request before running it. It is not
@@ -31594,7 +31653,9 @@ fn send_with_safe_failover_budgeted_with_headers(
                 return Ok((status, resp_hdrs, rbody));
             }
             Err(ShardCallError::ConnectFailed(e)) => {
-                state.health.record_failure(ep, true);
+                if record_timeout_failure || !is_probe_timeout_error(&e) {
+                    state.health.record_failure(ep, true);
+                }
                 last_err = e;
             }
             Err(ShardCallError::PayloadTooLarge(e)) => {
@@ -31604,7 +31665,7 @@ fn send_with_safe_failover_budgeted_with_headers(
                 // Retry a keyed write once at the same endpoint. Only that process
                 // may have its receipt, and even there a restart or eviction loses it.
                 if !is_read_idempotent && has_idemp_key
-                    && let Ok((st, hdrs, rbody)) = http_call_pooled_with_headers(
+                    && let Ok((st, hdrs, rbody)) = http_call_pooled_with_headers_timeout(
                         state,
                         ep,
                         method,
@@ -31615,6 +31676,7 @@ fn send_with_safe_failover_budgeted_with_headers(
                         shared_fanin,
                         true,
                         state.effective_client_tls(),
+                        timeout,
                     ) {
                         state.health.record_success(ep);
                         if primary.is_some_and(|p| p != ep.as_str()) {
@@ -31622,7 +31684,9 @@ fn send_with_safe_failover_budgeted_with_headers(
                         }
                         return Ok((st, hdrs, rbody));
                     }
-                state.health.record_failure(ep, false);
+                if record_timeout_failure || !is_probe_timeout_error(&e) {
+                    state.health.record_failure(ep, false);
+                }
                 last_err = e;
                 if !is_read_idempotent {
                     return Err(last_err);
@@ -59067,7 +59131,7 @@ mod tests {
             .to_vec();
         let outcomes: Vec<SpanBatchOutcome> = vec![(0, false, 2, Ok((409, refusal)))];
 
-        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[]);
+        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[], None);
         assert_eq!(out.len(), 2, "expected primary + dual resend outcomes: {out:?}");
 
         let extract_batch = |reqs: &[String]| -> Vec<JsonValue> {

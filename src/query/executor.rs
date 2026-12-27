@@ -173254,7 +173254,7 @@ mod tests {
                 bind_outer_row_in_select_with_aliases(&d_stmt, &bctx, &d_aliases, None, &mut d_ch);
             assert!(d_ch);
             assert!(
-                try_merge_derived_from_subquery(&mut d_bound),
+                try_merge_derived_from_subquery(&mut d_bound, &mut false),
                 "{phase}: derived table must merge"
             );
             let e_schema = db.custom_tables().describe_table("events").unwrap();

@@ -2705,6 +2705,7 @@ fn derived_dotted_and_lookup_matrix_flushed_and_unflushed() {
             assert_eq!(r_flushed, vec![vec![Null, Int(3)]], "case 107 expected NULL group with count 3");
         });
     });
+}
 
 fn make_attr_span(name: &str, start_ns: u64, attrs: Vec<(&str, JsonValue)>) -> Span {
     let mut attributes = BTreeMap::new();
