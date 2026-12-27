@@ -12,7 +12,7 @@ This bundle provisions a **100% isolated, production-mirrored Kubernetes staging
 3. **Namespace ResourceQuota**: Caps total sandbox CPU/memory/PVCs/pods so replay or soak jobs cannot starve a shared staging cluster.
 4. **Zero Kubernetes API Permissions on Jobs**: Both `trajectdb-sandbox-shadow-diff` and `trajectdb-sandbox-soak` set `automountServiceAccountToken: false` and require zero `Role`/`ClusterRole` bindings.
 5. **Hardened ClickHouse Sandbox Credentials**:
-   - The `sandbox` user (used by `shadow-diff-cronjob.yaml`) is strictly `<readonly>1</readonly>` with `<access_management>0</access_management>`.
+   - The `sandbox` user (used by `shadow-diff-cronjob.yaml`) uses `<readonly>2</readonly>` with `<constraints>` capping `max_memory_usage`, `max_bytes_to_read`, and `max_execution_time` and `<access_management>0</access_management>`.
    - A separate `sandbox_loader` user (`<access_management>0</access_management>`) is used strictly for importing anonymized snapshot data.
    - Both users are restricted to cluster-local private/loopback CIDRs (never `::/0`) and read passwords exclusively from Kubernetes Secret `clickhouse-sandbox-creds` via environment variables (never hardcoded or passed on CLI argv).
 

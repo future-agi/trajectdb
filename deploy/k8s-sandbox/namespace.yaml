@@ -42,7 +42,7 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: trajectdb-sandbox
-    # Allow Prometheus scraping of /metrics on :8081 and :9108 from monitoring namespace.
+    # Allow Prometheus scraping of /metrics on :8081, :9108, and an in-sandbox Pushgateway (:9091) from monitoring namespace.
     - from:
         - namespaceSelector:
             matchLabels:
@@ -52,13 +52,23 @@ spec:
           port: 8081
         - protocol: TCP
           port: 9108
+        - protocol: TCP
+          port: 9091
   egress:
-    # 1. Intra-namespace communication ONLY (clickhouse-sandbox <-> trajectdb-sandbox <-> jobs).
+    # 1. Intra-namespace communication (clickhouse-sandbox <-> trajectdb-sandbox <-> jobs).
     - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: trajectdb-sandbox
-    # 2. Cluster DNS resolution (CoreDNS / kube-dns in kube-system).
+    # 2. Optional Prometheus Pushgateway metrics delivery to the monitoring namespace (:9091).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9091
+    # 3. Cluster DNS resolution (CoreDNS / kube-dns in kube-system).
     - to:
         - namespaceSelector:
             matchLabels:

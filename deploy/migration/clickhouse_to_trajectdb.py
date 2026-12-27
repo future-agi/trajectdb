@@ -31,6 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 LOG = logging.getLogger("clickhouse_to_trajectdb")
@@ -253,7 +254,10 @@ def cutoff_predicate_for_table(
         return ""
     ts_col = (ts_col_override or TABLE_TS_COLUMNS.get(table.strip().lower(), "")).strip()
     if not ts_col:
-        return ""
+        raise ValueError(
+            f"Cannot apply --cutoff-ts to table {table!r}: no default timestamp column is known; "
+            "specify --cutoff-ts-col <column>"
+        )
     validate_sql_ident(ts_col, "cutoff timestamp column")
     ts_lit = escape_sql_literal(effective_cutoff_ts)
     prec = (
@@ -274,7 +278,10 @@ def tdb_cutoff_predicate_for_table(
         return ""
     ts_col = (ts_col_override or TABLE_TS_COLUMNS.get(table.strip().lower(), "")).strip()
     if not ts_col:
-        return ""
+        raise ValueError(
+            f"Cannot apply --cutoff-ts to table {table!r}: no default timestamp column is known; "
+            "specify --cutoff-ts-col <column>"
+        )
     validate_sql_ident(ts_col, "cutoff timestamp column")
     ts_lit = escape_tdb_sql_literal(effective_cutoff_ts)
     return f"{ts_col} <= '{ts_lit}'"
@@ -368,13 +375,23 @@ def load_secret_from_file(path: str, label: str) -> str:
         return fh.read().rstrip("\r\n")
 
 
+ERROR_STATUS_VALUES: Tuple[str, ...] = (
+    "ERROR",
+    "ERR",
+    "STATUS_CODE_ERROR",
+    "FAILED",
+    "FAIL",
+    "2",
+)
+
+
 def normalize_status(raw: Any) -> str:
     if raw is None:
         return "UNSET"
     s = str(raw).strip().upper()
     if s in ("OK", "STATUS_CODE_OK", "1", "SUCCESS"):
         return "OK"
-    if s in ("ERROR", "ERR", "STATUS_CODE_ERROR", "FAILED", "FAIL", "2"):
+    if s in ERROR_STATUS_VALUES:
         return "ERROR"
     return "UNSET"
 
@@ -1280,13 +1297,29 @@ class CheckpointJournal:
                 ).fetchone()
             )
 
-    def is_partition_completed(self, table_name: str, partition_key: str) -> bool:
+    def get_partition_status(self, table_name: str, partition_key: str) -> str:
         with self._lock:
             row = self._conn.execute(
                 "SELECT status FROM partition_state WHERE table_name = ? AND partition_key = ?",
                 (table_name, partition_key),
             ).fetchone()
-            return bool(row and row[0] == "completed")
+            return str(row[0]) if row else ""
+
+    def is_partition_completed(self, table_name: str, partition_key: str) -> bool:
+        return self.get_partition_status(table_name, partition_key) == "completed"
+
+    def reset_partition_checkpoints(self, table_name: str, partition_key: str) -> None:
+        """Clear per-batch checkpoints for one partition before re-reading it from offset 0."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM checkpoints WHERE table_name = ? AND partition_key = ?",
+                (table_name, partition_key),
+            )
+            self._conn.execute(
+                "DELETE FROM deleted_no_trace_ids WHERE table_name = ? AND partition_key = ?",
+                (table_name, partition_key),
+            )
+            self._conn.commit()
 
     def upsert_partition(
         self,
@@ -1570,7 +1603,7 @@ class ClickHouseClient:
         password: str = "",
         max_bytes_per_query: int = DEFAULT_MAX_BYTES_PER_QUERY,
         max_execution_time: int = DEFAULT_MAX_EXECUTION_TIME,
-        timeout_secs: float = 30.0,
+        timeout_secs: Optional[float] = None,
         max_retries: int = 5,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -1579,8 +1612,14 @@ class ClickHouseClient:
         self.password = password
         self.max_bytes_per_query = max(1, int(max_bytes_per_query))
         self.max_execution_time = max(1, int(max_execution_time))
-        self.timeout_secs = max(1.0, float(timeout_secs))
+        if timeout_secs is None:
+            # Default HTTP socket timeout exceeds server max_execution_time so bounded queries finish.
+            self.timeout_secs = max(30.0, float(self.max_execution_time) + 15.0)
+        else:
+            self.timeout_secs = max(0.1, float(timeout_secs))
         self.max_retries = max(1, int(max_retries))
+        self._readonly_lock = threading.Lock()
+        self._omit_readonly_param = False
 
     def _headers(self) -> Dict[str, str]:
         # Credentials go only in X-ClickHouse-User / X-ClickHouse-Key. ClickHouse rejects a request
@@ -1592,6 +1631,23 @@ class ClickHouseClient:
             hdrs["X-ClickHouse-Key"] = self.password
         return hdrs
 
+    def _cancel_query_best_effort(self, query_id: str) -> None:
+        """Best-effort cancel of a timed-out ClickHouse query before retrying."""
+        if not query_id:
+            return
+        try:
+            qid_lit = escape_sql_literal(query_id)
+            cancel_qs = urllib.parse.urlencode({"database": self.database})
+            cancel_url = f"{self.base_url}/?{cancel_qs}"
+            cancel_body = f"KILL QUERY WHERE query_id = '{qid_lit}' SYNC".encode("utf-8")
+            cancel_req = urllib.request.Request(
+                cancel_url, data=cancel_body, headers=self._headers(), method="POST"
+            )
+            with urllib.request.urlopen(cancel_req, timeout=min(5.0, self.timeout_secs)) as resp:
+                resp.read()
+        except Exception:
+            pass
+
     def query_json_each_row(self, sql: str) -> List[Dict[str, Any]]:
         clean_sql = sql.strip().rstrip(";")
         bounded_sql = (
@@ -1601,34 +1657,53 @@ class ClickHouseClient:
             f"date_time_output_format='iso' "
             f"FORMAT JSONEachRow"
         )
-        qs = urllib.parse.urlencode(
-            {
+        body = bounded_sql.encode("utf-8")
+
+        last_err: Optional[Exception] = None
+        retried_without_readonly = False
+        attempt = 0
+        while attempt < self.max_retries:
+            query_id = f"chmig_{uuid.uuid4().hex}"
+            with self._readonly_lock:
+                send_readonly = not self._omit_readonly_param
+            qs_params: Dict[str, str] = {
                 "database": self.database,
-                "readonly": "1",
                 "max_execution_time": str(self.max_execution_time),
                 "max_bytes_to_read": str(self.max_bytes_per_query),
                 "session_timezone": "UTC",
                 "date_time_output_format": "iso",
+                "query_id": query_id,
             }
-        )
-        url = f"{self.base_url}/?{qs}"
-        body = bounded_sql.encode("utf-8")
-
-        last_err: Optional[Exception] = None
-        for attempt in range(self.max_retries):
+            if send_readonly:
+                # Never send readonly=1: it blocks query SETTINGS and fails on readonly=2 users.
+                qs_params["readonly"] = "2"
+            qs = urllib.parse.urlencode(qs_params)
+            url = f"{self.base_url}/?{qs}"
             req = urllib.request.Request(url, data=body, headers=self._headers(), method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
                     raw = resp.read().decode("utf-8", errors="replace")
                 rows: List[Dict[str, Any]] = []
-                for line in raw.splitlines():
-                    line = line.strip()
+                # Split strictly on LF so Unicode line separators (e.g. U+0085 NEL) inside JSON strings stay intact.
+                for line in raw.split("\n"):
+                    line = line.rstrip("\r").strip(" \t")
                     if not line:
                         continue
                     rows.append(json.loads(line))
                 return rows
             except urllib.error.HTTPError as e:
                 err_body = sanitize_error_body(e.read().decode("utf-8", errors="replace"))
+                err_lower = err_body.lower()
+                if (
+                    send_readonly
+                    and not retried_without_readonly
+                    and "readonly" in err_lower
+                    and ("code: 164" in err_lower or "cannot modify" in err_lower or "readonly mode" in err_lower)
+                ):
+                    with self._readonly_lock:
+                        self._omit_readonly_param = True
+                    retried_without_readonly = True
+                    continue
                 last_err = RuntimeError(f"ClickHouse HTTP {e.code}: {err_body}")
                 if e.code in (429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
                     delay = min(10.0, 0.2 * (2 ** attempt))
@@ -1639,12 +1714,21 @@ class ClickHouseClient:
                         except ValueError:
                             pass
                     time.sleep(delay)
+                    attempt += 1
                     continue
                 raise last_err from e
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 last_err = e
+                is_timeout = (
+                    isinstance(e, TimeoutError)
+                    or (isinstance(e, urllib.error.URLError) and isinstance(getattr(e, "reason", None), TimeoutError))
+                    or "timed out" in str(e).lower()
+                )
+                if is_timeout:
+                    self._cancel_query_best_effort(query_id)
                 if attempt + 1 < self.max_retries:
                     time.sleep(min(10.0, 0.2 * (2 ** attempt)))
+                    attempt += 1
                     continue
                 raise RuntimeError(f"ClickHouse connection failed: {e}") from e
         raise RuntimeError(f"ClickHouse query failed: {last_err}")
@@ -1792,6 +1876,7 @@ class ClickHouseClient:
         custom_tiebreak_cols: Sequence[Tuple[str, str]] = (),
         custom_order_col_types: Optional[Mapping[str, str]] = None,
         span_start_time_type: str = "",
+        legacy_id_gt_cursor: str = "",
     ) -> List[Dict[str, Any]]:
         """Fetch the next batch using ClickHouse `FINAL` and drift-free keyset/deterministic pagination.
 
@@ -1882,17 +1967,33 @@ class ClickHouseClient:
                     for name, ch_type in custom_tiebreak_cols
                 )
                 order_clause = "ORDER BY " + ", ".join(order_terms)
-                cursor_vals, tie_skip = _parse_custom_order_cursor(last_id, len(order_cols))
-                if cursor_vals is not None:
-                    predicates.append(
-                        _build_keyset_ge_predicate(
-                            order_cols, cursor_vals, col_types=custom_order_col_types
+                if legacy_id_gt_cursor:
+                    if order_cols[0] != "id":
+                        raise ValueError(
+                            f"Cannot apply legacy id cursor on custom table {table!r} without leading 'id' column"
                         )
-                    )
-                    if tie_skip > 0:
-                        offset_clause = f"OFFSET {int(tie_skip)}"
-                elif batch_offset > 0:
-                    offset_clause = f"OFFSET {int(batch_offset)}"
+                    id_col_type = (custom_order_col_types or {}).get("id", "")
+                    if (
+                        id_col_type
+                        and _CH_INT_TYPE_RE.match(id_col_type.strip())
+                        and INT_STR_RE.match(legacy_id_gt_cursor.strip())
+                    ):
+                        id_lit_expr = str(int(legacy_id_gt_cursor.strip()))
+                    else:
+                        id_lit_expr = f"'{escape_sql_literal(legacy_id_gt_cursor)}'"
+                    predicates.append(f"`id` > {id_lit_expr}")
+                else:
+                    cursor_vals, tie_skip = _parse_custom_order_cursor(last_id, len(order_cols))
+                    if cursor_vals is not None:
+                        predicates.append(
+                            _build_keyset_ge_predicate(
+                                order_cols, cursor_vals, col_types=custom_order_col_types
+                            )
+                        )
+                        if tie_skip > 0:
+                            offset_clause = f"OFFSET {int(tie_skip)}"
+                    elif batch_offset > 0:
+                        offset_clause = f"OFFSET {int(batch_offset)}"
 
         where_clause = f"WHERE {' AND '.join(predicates)}" if predicates else ""
         parts = [f"SELECT * FROM `{table}` FINAL"]
@@ -1905,6 +2006,68 @@ class ClickHouseClient:
             parts.append(offset_clause)
         sql = " ".join(parts)
         return self.query_json_each_row(sql)
+
+    def count_partition_rows(
+        self,
+        table: str,
+        partition_mode: str,
+        partition_key: str,
+        effective_cutoff_ts: str = "",
+        cutoff_ts_col: str = "",
+    ) -> int:
+        """Return exact ClickHouse `SELECT count() ... FINAL` for one partition + cutoff."""
+        validate_sql_ident(table, "table")
+        pk_lit = escape_sql_literal(partition_key)
+        predicates: List[str] = []
+        if partition_mode == "partition_id":
+            predicates.append(f"_partition_id = '{pk_lit}'")
+        elif partition_mode == "date":
+            predicates.append(f"toString(toDate(start_time)) = '{pk_lit}'")
+        cutoff_pred = cutoff_predicate_for_table(table, effective_cutoff_ts, cutoff_ts_col)
+        if cutoff_pred:
+            predicates.append(cutoff_pred)
+        where_clause = f"WHERE {' AND '.join(predicates)}" if predicates else ""
+        rows = self.query_json_each_row(
+            f"SELECT count() AS total_rows FROM `{table}` FINAL {where_clause}".strip()
+        )
+        return to_int(_first_val(rows, "total_rows", "count()", "COUNT(*)"), 0)
+
+    def is_column_unique_in_partition(
+        self,
+        table: str,
+        column: str,
+        partition_mode: str,
+        partition_key: str,
+        effective_cutoff_ts: str = "",
+        cutoff_ts_col: str = "",
+    ) -> bool:
+        """Return True iff `column` is non-NULL and strictly unique across this partition + cutoff."""
+        validate_sql_ident(table, "table")
+        validate_sql_ident(column, "column")
+        pk_lit = escape_sql_literal(partition_key)
+        predicates: List[str] = []
+        if partition_mode == "partition_id":
+            predicates.append(f"_partition_id = '{pk_lit}'")
+        elif partition_mode == "date":
+            predicates.append(f"toString(toDate(start_time)) = '{pk_lit}'")
+        cutoff_pred = cutoff_predicate_for_table(table, effective_cutoff_ts, cutoff_ts_col)
+        if cutoff_pred:
+            predicates.append(cutoff_pred)
+        where_clause = f"WHERE {' AND '.join(predicates)}" if predicates else ""
+        rows = self.query_json_each_row(
+            f"SELECT COUNT(*) AS total_rows, COUNT(`{column}`) AS non_null_rows, "
+            f"COUNT(DISTINCT `{column}`) AS distinct_rows "
+            f"FROM `{table}` FINAL {where_clause}".strip()
+        )
+        if not rows:
+            return False
+        r0 = rows[0]
+        total_rows = to_int(r0.get("total_rows"), -1)
+        non_null_rows = to_int(r0.get("non_null_rows"), -1)
+        distinct_rows = to_int(r0.get("distinct_rows"), -1)
+        if total_rows < 0 or non_null_rows < 0 or distinct_rows < 0:
+            return False
+        return total_rows == non_null_rows == distinct_rows
 
 
 # ClickHouse column kinds that `SELECT *` does not return (so a cursor cannot read them from rows).
@@ -2446,9 +2609,9 @@ def migrate_partition(
     custom_order_col_types: Optional[Mapping[str, str]] = None,
     span_start_time_type: str = "",
     existing_zero_trace_ids: Optional[Set[str]] = None,
-) -> Dict[str, int]:
+) -> Dict[str, Any]:
     kind = table_kind(table)
-    stats = {
+    stats: Dict[str, Any] = {
         "rows_migrated": 0,
         "rows_skipped": 0,
         "batches_completed": 0,
@@ -2461,7 +2624,8 @@ def migrate_partition(
             kind=kind,
             partition_mode=partition_mode,
         )
-    if resume and journal.is_partition_completed(table, partition_key):
+    prev_partition_status = journal.get_partition_status(table, partition_key) if resume else ""
+    if resume and prev_partition_status == "completed":
         LOG.info("Skipping completed partition %s/%s (%d rows)", table, partition_key, total_rows)
         stats["rows_skipped"] = total_rows
         stats["batches_skipped"] = max(1, (total_rows + batch_size - 1) // batch_size)
@@ -2472,347 +2636,458 @@ def migrate_partition(
         and kind in ("scores", "annotations")
         and journal.has_or_mark_unfinished_legacy_partition(table, partition_key)
     )
+    resume_batches = resume
+    if resume and prev_partition_status == "incomplete":
+        LOG.info(
+            "Partition %s/%s was previously marked incomplete; resetting batch checkpoints to re-read from start",
+            table,
+            partition_key,
+        )
+        journal.reset_partition_checkpoints(table, partition_key)
+        resume_batches = False
+
     journal.upsert_partition(table, partition_key, total_rows, "in_progress")
-    batch_offset = 0
-    cursor_ts = ""
-    cursor_id = ""
-    resumed_from_journal = False
-    while True:
-        if resume:
-            existing = journal.get_batch(table, partition_key, batch_offset)
-            if existing and existing[0] == "completed":
-                prev_rows = existing[1]
-                prev_ts = existing[3]
-                prev_id = existing[4]
-                stats["batches_skipped"] += 1
-                stats["rows_skipped"] += prev_rows
-                LOG.debug(
-                    "Skipping completed batch %s/%s offset=%d (%d rows, cursor=(%s, %s))",
-                    table,
-                    partition_key,
-                    batch_offset,
-                    prev_rows,
-                    prev_ts,
-                    prev_id,
+
+    for reread_attempt in range(2):
+        if reread_attempt > 0:
+            journal.reset_partition_checkpoints(table, partition_key)
+            stats = {
+                "rows_migrated": 0,
+                "rows_skipped": 0,
+                "batches_completed": 0,
+                "batches_skipped": 0,
+            }
+            resume_batches = False
+        batch_offset = 0
+        cursor_ts = ""
+        cursor_id = ""
+        resumed_from_journal = False
+        legacy_id_resume_cursor = ""
+        while True:
+            if resume_batches:
+                existing = journal.get_batch(table, partition_key, batch_offset)
+                if existing and existing[0] == "completed":
+                    prev_rows = existing[1]
+                    prev_ts = existing[3]
+                    prev_id = existing[4]
+                    stats["batches_skipped"] += 1
+                    stats["rows_skipped"] += prev_rows
+                    LOG.debug(
+                        "Skipping completed batch %s/%s offset=%d (%d rows, cursor=(%s, %s))",
+                        table,
+                        partition_key,
+                        batch_offset,
+                        prev_rows,
+                        prev_ts,
+                        prev_id,
+                    )
+                    cursor_ts = prev_ts
+                    cursor_id = prev_id
+                    resumed_from_journal = True
+                    batch_offset += prev_rows
+                    # Never break early on `prev_rows < batch_size`: `--batch-size` may have increased
+                    # across resumes! Always probe the next offset/cursor and let an empty fetch end cleanly.
+                    if prev_rows <= 0:
+                        break
+                    continue
+
+            if resumed_from_journal:
+                if kind == "custom" and custom_order_cols and cursor_id:
+                    parsed_vals, _ = _parse_custom_order_cursor(cursor_id, len(custom_order_cols))
+                    if parsed_vals is None:
+                        if custom_order_cols[0] == "id":
+                            if ch.is_column_unique_in_partition(
+                                table=table,
+                                column="id",
+                                partition_mode=partition_mode,
+                                partition_key=partition_key,
+                                effective_cutoff_ts=effective_cutoff_ts,
+                                cutoff_ts_col=cutoff_ts_col,
+                            ):
+                                LOG.info(
+                                    "Resuming legacy v1.13.2 checkpoint for custom table %r partition %r "
+                                    "using `id` > %r once (unique non-NULL id verified), then continuing "
+                                    "with tie-safe composite keyset cursors",
+                                    table,
+                                    partition_key,
+                                    cursor_id,
+                                )
+                                legacy_id_resume_cursor = cursor_id
+                            else:
+                                raise RuntimeError(
+                                    f"Cannot safely --resume legacy checkpoint for custom table {table!r} "
+                                    f"partition {partition_key!r}: cursor {cursor_id!r} is a plain 'id' cursor, "
+                                    "but 'id' values in this partition are not unique and non-NULL. "
+                                    "Empty this partition in the target table first, then restart with a "
+                                    "fresh --checkpoint-db to avoid duplicate rows."
+                                )
+                        else:
+                            raise RuntimeError(
+                                f"Cannot safely --resume custom table {table!r} partition {partition_key!r}: "
+                                f"checkpoint cursor {cursor_id!r} is not a tie-safe JSON keyset cursor "
+                                f"for columns {list(custom_order_cols)!r}. Empty this partition in the "
+                                "target table first, then restart with a fresh --checkpoint-db to avoid "
+                                "duplicate rows."
+                            )
+                _validate_resumed_datetime_cursor(
+                    table=table,
+                    partition_key=partition_key,
+                    kind=kind,
+                    cursor_ts=cursor_ts,
+                    cursor_id=cursor_id,
+                    span_start_time_type=span_start_time_type,
+                    custom_order_cols=custom_order_cols,
+                    custom_order_col_types=custom_order_col_types,
                 )
-                cursor_ts = prev_ts
-                cursor_id = prev_id
-                resumed_from_journal = True
-                batch_offset += prev_rows
-                # Never break early on `prev_rows < batch_size`: `--batch-size` may have increased
-                # across resumes! Always probe the next offset/cursor and let an empty fetch end cleanly.
-                if prev_rows <= 0:
-                    break
-                continue
+                resumed_from_journal = False
 
-        if resumed_from_journal:
-            _validate_resumed_datetime_cursor(
-                table=table,
-                partition_key=partition_key,
-                kind=kind,
-                cursor_ts=cursor_ts,
-                cursor_id=cursor_id,
-                span_start_time_type=span_start_time_type,
-                custom_order_cols=custom_order_cols,
-                custom_order_col_types=custom_order_col_types,
+            fetch_kwargs: Dict[str, Any] = {
+                "table": table,
+                "partition_mode": partition_mode,
+                "partition_key": partition_key,
+                "batch_size": batch_size,
+                "last_ts": cursor_ts,
+                "last_id": cursor_id,
+                "batch_offset": batch_offset,
+                "effective_cutoff_ts": effective_cutoff_ts,
+                "cutoff_ts_col": cutoff_ts_col,
+                "custom_keyset_col": custom_keyset_col,
+                "custom_order_cols": custom_order_cols,
+                "custom_tiebreak_cols": custom_tiebreak_cols,
+                "custom_order_col_types": custom_order_col_types,
+                "span_start_time_type": span_start_time_type,
+            }
+            if legacy_id_resume_cursor:
+                fetch_kwargs["legacy_id_gt_cursor"] = legacy_id_resume_cursor
+            raw_rows = ch.fetch_batch_keyset(**fetch_kwargs)
+            legacy_id_resume_cursor = ""
+            if not raw_rows:
+                break
+
+            next_ts, next_id = _extract_row_cursor(
+                raw_rows[-1],
+                kind,
+                custom_keyset_col,
+                custom_order_cols,
+                raw_rows=raw_rows,
+                prev_cursor_id=cursor_id,
             )
-            resumed_from_journal = False
 
-        raw_rows = ch.fetch_batch_keyset(
-            table=table,
-            partition_mode=partition_mode,
-            partition_key=partition_key,
-            batch_size=batch_size,
-            last_ts=cursor_ts,
-            last_id=cursor_id,
-            batch_offset=batch_offset,
-            effective_cutoff_ts=effective_cutoff_ts,
-            cutoff_ts_col=cutoff_ts_col,
-            custom_keyset_col=custom_keyset_col,
-            custom_order_cols=custom_order_cols,
-            custom_tiebreak_cols=custom_tiebreak_cols,
-            custom_order_col_types=custom_order_col_types,
-            span_start_time_type=span_start_time_type,
-        )
-        if not raw_rows:
-            break
-
-        next_ts, next_id = _extract_row_cursor(
-            raw_rows[-1],
-            kind,
-            custom_keyset_col,
-            custom_order_cols,
-            raw_rows=raw_rows,
-            prev_cursor_id=cursor_id,
-        )
-
-        sent_rows = len(raw_rows)
-        if kind == "spans":
-            mapped = [map_clickhouse_span(r) for r in raw_rows]
-            canonical = json.dumps(mapped, separators=(",", ":"), sort_keys=True).encode("utf-8")
-            sha_hex = hashlib.sha256(canonical).hexdigest()
-            idem_key = f"chmig:{table}:{partition_key}:{batch_offset}:{sha_hex[:24]}"
-            journal.record_batch(
-                table,
-                partition_key,
-                batch_offset,
-                0,
-                "in_progress",
-                sha_hex,
-                idem_key,
-                last_ts=next_ts,
-                last_id=next_id,
-            )
-            try:
-                tdb.ingest_spans_batch(mapped, idempotency_key=idem_key)
-            except Exception as exc:
+            sent_rows = len(raw_rows)
+            if kind == "spans":
+                mapped = [map_clickhouse_span(r) for r in raw_rows]
+                canonical = json.dumps(mapped, separators=(",", ":"), sort_keys=True).encode("utf-8")
+                sha_hex = hashlib.sha256(canonical).hexdigest()
+                idem_key = f"chmig:{table}:{partition_key}:{batch_offset}:{sha_hex[:24]}"
                 journal.record_batch(
                     table,
                     partition_key,
                     batch_offset,
                     0,
-                    "failed",
+                    "in_progress",
                     sha_hex,
                     idem_key,
-                    last_ts=cursor_ts,
-                    last_id=cursor_id,
-                    error_message=str(exc),
+                    last_ts=next_ts,
+                    last_id=next_id,
                 )
-                raise
-            journal.record_batch(
-                table,
-                partition_key,
-                batch_offset,
-                len(mapped),
-                "completed",
-                sha_hex,
-                idem_key,
-                last_ts=next_ts,
-                last_id=next_id,
-            )
-            sent_rows = len(mapped)
-        elif kind in ("scores", "annotations"):
-            has_human = False
-            score_batch: List[Dict[str, Any]] = []
-            zero_trace_ann: List[Tuple[int, Dict[str, Any]]] = []
-            zero_trace_ann_ids: List[str] = []
-            deleted_no_trace_ids: List[str] = []
-            batch_left_out_live = 0
-            left_out_live_ids: List[str] = []
-            live_zero_ids = existing_zero_trace_ids or set()
+                try:
+                    tdb.ingest_spans_batch(mapped, idempotency_key=idem_key)
+                except Exception as exc:
+                    journal.record_batch(
+                        table,
+                        partition_key,
+                        batch_offset,
+                        0,
+                        "failed",
+                        sha_hex,
+                        idem_key,
+                        last_ts=cursor_ts,
+                        last_id=cursor_id,
+                        error_message=str(exc),
+                    )
+                    raise
+                journal.record_batch(
+                    table,
+                    partition_key,
+                    batch_offset,
+                    len(mapped),
+                    "completed",
+                    sha_hex,
+                    idem_key,
+                    last_ts=next_ts,
+                    last_id=next_id,
+                )
+                sent_rows = len(mapped)
+            elif kind in ("scores", "annotations"):
+                has_human = False
+                score_batch: List[Dict[str, Any]] = []
+                zero_trace_ann: List[Tuple[int, Dict[str, Any]]] = []
+                zero_trace_ann_ids: List[str] = []
+                deleted_no_trace_ids: List[str] = []
+                batch_left_out_live = 0
+                left_out_live_ids: List[str] = []
+                live_zero_ids = existing_zero_trace_ids or set()
 
-            for idx, r in enumerate(raw_rows):
-                is_human_row = _is_human_score_row(kind, r)
-                if is_human_row:
-                    has_human = True
-                mapped = map_clickhouse_annotation(r) if is_human_row else map_clickhouse_score(r)
-                is_deleted = bool(mapped.get("is_deleted")) or bool(
-                    mapped.get("_peerdb_is_deleted")
-                )
-                row_id = str(
-                    mapped.get("score_id")
-                    or r.get("score_id")
-                    or r.get("id")
-                    or r.get("annotation_id")
-                    or ""
-                ).strip()
-                if _has_trace_or_session(mapped):
-                    if row_id and row_id in live_zero_ids:
-                        batch_left_out_live += 1
-                        if len(left_out_live_ids) < 20:
-                            left_out_live_ids.append(row_id)
+                for idx, r in enumerate(raw_rows):
+                    is_human_row = _is_human_score_row(kind, r)
+                    if is_human_row:
+                        has_human = True
+                    mapped = map_clickhouse_annotation(r) if is_human_row else map_clickhouse_score(r)
+                    is_deleted = bool(mapped.get("is_deleted")) or bool(
+                        mapped.get("_peerdb_is_deleted")
+                    )
+                    row_id = str(
+                        mapped.get("score_id")
+                        or r.get("score_id")
+                        or r.get("id")
+                        or r.get("annotation_id")
+                        or ""
+                    ).strip()
+                    if _has_trace_or_session(mapped):
+                        if row_id and row_id in live_zero_ids:
+                            batch_left_out_live += 1
+                            if len(left_out_live_ids) < 20:
+                                left_out_live_ids.append(row_id)
+                            continue
+                        score_batch.append(mapped)
                         continue
-                    score_batch.append(mapped)
-                    continue
 
-                if is_deleted:
-                    deleted_no_trace_ids.append(row_id)
-                elif is_human_row or (
-                    str(mapped.get("source") or "").strip().lower()
-                    in ("human", "annotator", "annotation")
-                ):
-                    has_human = True
-                    ann_mapped = mapped if is_human_row else map_clickhouse_annotation(r)
-                    ann_payload = _zero_trace_annotation_payload(ann_mapped)
-                    if "label" not in ann_payload and "score" not in ann_payload:
+                    if is_deleted:
+                        deleted_no_trace_ids.append(row_id)
+                    elif is_human_row or (
+                        str(mapped.get("source") or "").strip().lower()
+                        in ("human", "annotator", "annotation")
+                    ):
+                        has_human = True
+                        ann_mapped = mapped if is_human_row else map_clickhouse_annotation(r)
+                        ann_payload = _zero_trace_annotation_payload(ann_mapped)
+                        if "label" not in ann_payload and "score" not in ann_payload:
+                            batch_left_out_live += 1
+                            if len(left_out_live_ids) < 20:
+                                left_out_live_ids.append(row_id or f"<offset:{batch_offset + idx}>")
+                        else:
+                            zero_trace_ann.append((idx, ann_payload))
+                            if len(zero_trace_ann_ids) < 20:
+                                zero_trace_ann_ids.append(row_id or f"<offset:{batch_offset + idx}>")
+                    else:
                         batch_left_out_live += 1
                         if len(left_out_live_ids) < 20:
                             left_out_live_ids.append(row_id or f"<offset:{batch_offset + idx}>")
-                    else:
-                        zero_trace_ann.append((idx, ann_payload))
-                        if len(zero_trace_ann_ids) < 20:
-                            zero_trace_ann_ids.append(row_id or f"<offset:{batch_offset + idx}>")
-                else:
-                    batch_left_out_live += 1
-                    if len(left_out_live_ids) < 20:
-                        left_out_live_ids.append(row_id or f"<offset:{batch_offset + idx}>")
 
-            if resume and has_human:
-                prev_batch = journal.get_batch_idempotency_key(table, partition_key, batch_offset)
-                unfinished_legacy_offset = (
-                    prev_batch is not None
-                    and prev_batch[0] != "completed"
-                    and prev_batch[1].startswith("chmig:")
-                )
-                if unfinished_legacy_offset or partition_has_unfinished_legacy:
-                    prev_key = prev_batch[1] if prev_batch is not None else "chmig:<earlier-offset>"
-                    raise ValueError(
-                        f"Cannot safely --resume unfinished legacy batch for table {table!r} "
-                        f"partition {partition_key!r} offset={batch_offset}: batch contains human "
-                        f"rows and prior checkpoint state ({prev_key!r}) was written by an "
-                        "earlier migrator that stored human annotations under generated 'ann_' IDs. "
-                        "Reload into an empty target, or delete the legacy 'ann_' rows and re-run "
-                        "the scores and annotations tables with a new --checkpoint-db (rows with "
-                        "an all-zero trace_id cannot be deleted via /api/v1/scores and require "
-                        "reloading into an empty target)."
+                if resume and has_human:
+                    prev_batch = journal.get_batch_idempotency_key(table, partition_key, batch_offset)
+                    unfinished_legacy_offset = (
+                        prev_batch is not None
+                        and prev_batch[0] != "completed"
+                        and prev_batch[1].startswith("chmig:")
+                    )
+                    if unfinished_legacy_offset or partition_has_unfinished_legacy:
+                        prev_key = prev_batch[1] if prev_batch is not None else "chmig:<earlier-offset>"
+                        raise ValueError(
+                            f"Cannot safely --resume unfinished legacy batch for table {table!r} "
+                            f"partition {partition_key!r} offset={batch_offset}: batch contains human "
+                            f"rows and prior checkpoint state ({prev_key!r}) was written by an "
+                            "earlier migrator that stored human annotations under generated 'ann_' IDs. "
+                            "Reload into an empty target, or delete the legacy 'ann_' rows and re-run "
+                            "the scores and annotations tables with a new --checkpoint-db (rows with "
+                            "an all-zero trace_id cannot be deleted via /api/v1/scores and require "
+                            "reloading into an empty target)."
+                        )
+
+                if batch_left_out_live > 0:
+                    LOG.warning(
+                        "Table '%s' partition '%s' offset=%d: left out %d live score/annotation "
+                        "row(s) (missing trace/session, empty value, or conflicting live all-zero "
+                        "trace rating; first %d ID(s): %s)",
+                        table,
+                        partition_key,
+                        batch_offset,
+                        batch_left_out_live,
+                        len(left_out_live_ids),
+                        ", ".join(left_out_live_ids),
+                    )
+                if zero_trace_ann:
+                    LOG.warning(
+                        "Table '%s' partition '%s' offset=%d: sending %d live human rating(s) "
+                        "under all-zero trace_id (first %d ID(s): %s)",
+                        table,
+                        partition_key,
+                        batch_offset,
+                        len(zero_trace_ann),
+                        len(zero_trace_ann_ids),
+                        ", ".join(zero_trace_ann_ids),
                     )
 
-            if batch_left_out_live > 0:
-                LOG.warning(
-                    "Table '%s' partition '%s' offset=%d: left out %d live score/annotation "
-                    "row(s) (missing trace/session, empty value, or conflicting live all-zero "
-                    "trace rating; first %d ID(s): %s)",
+                canonical_payload: Any = (
+                    score_batch
+                    if not zero_trace_ann
+                    else {
+                        "scores": score_batch,
+                        "annotations": [a for _, a in zero_trace_ann],
+                    }
+                )
+                canonical = json.dumps(
+                    canonical_payload, separators=(",", ":"), sort_keys=True
+                ).encode("utf-8")
+                sha_hex = hashlib.sha256(canonical).hexdigest()
+                batch_idem = f"chmig2:{table}:{partition_key}:{batch_offset}:{sha_hex[:24]}"
+                journal.record_batch(
                     table,
                     partition_key,
                     batch_offset,
-                    batch_left_out_live,
-                    len(left_out_live_ids),
-                    ", ".join(left_out_live_ids),
+                    0,
+                    "in_progress",
+                    sha_hex,
+                    batch_idem,
+                    last_ts=next_ts,
+                    last_id=next_id,
                 )
-            if zero_trace_ann:
-                LOG.warning(
-                    "Table '%s' partition '%s' offset=%d: sending %d live human rating(s) "
-                    "under all-zero trace_id (first %d ID(s): %s)",
+                try:
+                    if score_batch:
+                        tdb.put_scores_batch(score_batch, idempotency_key=batch_idem)
+                    for idx, ann in zero_trace_ann:
+                        tdb.post_annotation(ann, idempotency_key=f"{batch_idem}:a{idx}")
+                except Exception as exc:
+                    journal.record_batch(
+                        table,
+                        partition_key,
+                        batch_offset,
+                        0,
+                        "failed",
+                        sha_hex,
+                        batch_idem,
+                        last_ts=cursor_ts,
+                        last_id=cursor_id,
+                        error_message=str(exc),
+                    )
+                    raise
+                journal.record_batch(
                     table,
                     partition_key,
                     batch_offset,
-                    len(zero_trace_ann),
-                    len(zero_trace_ann_ids),
-                    ", ".join(zero_trace_ann_ids),
+                    len(raw_rows),
+                    "completed",
+                    sha_hex,
+                    batch_idem,
+                    last_ts=next_ts,
+                    last_id=next_id,
+                    left_out_live=batch_left_out_live,
+                    left_out_deleted=0,
+                    zero_trace_annotations=len(zero_trace_ann),
+                    deleted_no_trace_ids=deleted_no_trace_ids,
                 )
+                sent_rows = len(score_batch) + len(zero_trace_ann)
+            elif kind == "custom":
+                payload_text = format_jsoneachrow_insert(table, raw_rows)
+                sha_hex = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
+                batch_idem = f"chmig:{table}:{partition_key}:{batch_offset}:{sha_hex[:24]}"
+                journal.record_batch(
+                    table,
+                    partition_key,
+                    batch_offset,
+                    0,
+                    "in_progress",
+                    sha_hex,
+                    batch_idem,
+                    last_ts=next_ts,
+                    last_id=next_id,
+                )
+                try:
+                    tdb.insert_custom_rows_jsoneachrow(
+                        table=table, rows=raw_rows, idempotency_key=batch_idem
+                    )
+                except Exception as exc:
+                    journal.record_batch(
+                        table,
+                        partition_key,
+                        batch_offset,
+                        0,
+                        "failed",
+                        sha_hex,
+                        batch_idem,
+                        last_ts=cursor_ts,
+                        last_id=cursor_id,
+                        error_message=str(exc),
+                    )
+                    raise
+                journal.record_batch(
+                    table,
+                    partition_key,
+                    batch_offset,
+                    len(raw_rows),
+                    "completed",
+                    sha_hex,
+                    batch_idem,
+                    last_ts=next_ts,
+                    last_id=next_id,
+                )
+            else:
+                raise ValueError(f"unsupported table: {table}")
 
-            canonical_payload: Any = (
-                score_batch
-                if not zero_trace_ann
-                else {
-                    "scores": score_batch,
-                    "annotations": [a for _, a in zero_trace_ann],
+            stats["rows_migrated"] += sent_rows
+            stats["batches_completed"] += 1
+            cursor_ts = next_ts
+            cursor_id = next_id
+            batch_offset += len(raw_rows)
+            if len(raw_rows) < batch_size:
+                break
+
+        if kind in ("custom", "scores", "annotations"):
+            expected_final_rows = ch.count_partition_rows(
+                table=table,
+                partition_mode=partition_mode,
+                partition_key=partition_key,
+                effective_cutoff_ts=effective_cutoff_ts,
+                cutoff_ts_col=cutoff_ts_col,
+            )
+            if batch_offset != expected_final_rows:
+                if reread_attempt == 0:
+                    LOG.warning(
+                        "Partition row-count mismatch for %s/%s: migrated %d row(s), "
+                        "ClickHouse FINAL count is %d; re-reading partition from the start once",
+                        table,
+                        partition_key,
+                        batch_offset,
+                        expected_final_rows,
+                    )
+                    continue
+                LOG.warning(
+                    "Partition %s/%s still has a row-count mismatch after re-read "
+                    "(migrated %d row(s), ClickHouse FINAL count is %d); marking partition "
+                    "incomplete. Pause source writes or pass --cutoff-ts, then re-run with --resume.",
+                    table,
+                    partition_key,
+                    batch_offset,
+                    expected_final_rows,
+                )
+                journal.upsert_partition(
+                    table,
+                    partition_key,
+                    max(total_rows, batch_offset, expected_final_rows),
+                    "incomplete",
+                    last_ts=cursor_ts,
+                    last_id=cursor_id,
+                )
+                stats["incomplete_partition"] = {
+                    "table": table,
+                    "partition_key": partition_key,
+                    "migrated_rows": batch_offset,
+                    "expected_final_rows": expected_final_rows,
                 }
-            )
-            canonical = json.dumps(
-                canonical_payload, separators=(",", ":"), sort_keys=True
-            ).encode("utf-8")
-            sha_hex = hashlib.sha256(canonical).hexdigest()
-            batch_idem = f"chmig2:{table}:{partition_key}:{batch_offset}:{sha_hex[:24]}"
-            journal.record_batch(
-                table,
-                partition_key,
-                batch_offset,
-                0,
-                "in_progress",
-                sha_hex,
-                batch_idem,
-                last_ts=next_ts,
-                last_id=next_id,
-            )
-            try:
-                if score_batch:
-                    tdb.put_scores_batch(score_batch, idempotency_key=batch_idem)
-                for idx, ann in zero_trace_ann:
-                    tdb.post_annotation(ann, idempotency_key=f"{batch_idem}:a{idx}")
-            except Exception as exc:
-                journal.record_batch(
-                    table,
-                    partition_key,
-                    batch_offset,
-                    0,
-                    "failed",
-                    sha_hex,
-                    batch_idem,
-                    last_ts=cursor_ts,
-                    last_id=cursor_id,
-                    error_message=str(exc),
-                )
-                raise
-            journal.record_batch(
-                table,
-                partition_key,
-                batch_offset,
-                len(raw_rows),
-                "completed",
-                sha_hex,
-                batch_idem,
-                last_ts=next_ts,
-                last_id=next_id,
-                left_out_live=batch_left_out_live,
-                left_out_deleted=0,
-                zero_trace_annotations=len(zero_trace_ann),
-                deleted_no_trace_ids=deleted_no_trace_ids,
-            )
-            sent_rows = len(score_batch) + len(zero_trace_ann)
-        elif kind == "custom":
-            payload_text = format_jsoneachrow_insert(table, raw_rows)
-            sha_hex = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
-            batch_idem = f"chmig:{table}:{partition_key}:{batch_offset}:{sha_hex[:24]}"
-            journal.record_batch(
-                table,
-                partition_key,
-                batch_offset,
-                0,
-                "in_progress",
-                sha_hex,
-                batch_idem,
-                last_ts=next_ts,
-                last_id=next_id,
-            )
-            try:
-                tdb.insert_custom_rows_jsoneachrow(
-                    table=table, rows=raw_rows, idempotency_key=batch_idem
-                )
-            except Exception as exc:
-                journal.record_batch(
-                    table,
-                    partition_key,
-                    batch_offset,
-                    0,
-                    "failed",
-                    sha_hex,
-                    batch_idem,
-                    last_ts=cursor_ts,
-                    last_id=cursor_id,
-                    error_message=str(exc),
-                )
-                raise
-            journal.record_batch(
-                table,
-                partition_key,
-                batch_offset,
-                len(raw_rows),
-                "completed",
-                sha_hex,
-                batch_idem,
-                last_ts=next_ts,
-                last_id=next_id,
-            )
-        else:
-            raise ValueError(f"unsupported table: {table}")
+                stats["partition_rereads"] = 1
+                return stats
 
-        stats["rows_migrated"] += sent_rows
-        stats["batches_completed"] += 1
-        cursor_ts = next_ts
-        cursor_id = next_id
-        batch_offset += len(raw_rows)
-        if len(raw_rows) < batch_size:
-            break
-
-    journal.upsert_partition(
-        table,
-        partition_key,
-        max(total_rows, batch_offset),
-        "completed",
-        last_ts=cursor_ts,
-        last_id=cursor_id,
-    )
+        journal.upsert_partition(
+            table,
+            partition_key,
+            max(total_rows, batch_offset),
+            "completed",
+            last_ts=cursor_ts,
+            last_id=cursor_id,
+        )
+        if reread_attempt > 0:
+            stats["partition_rereads"] = reread_attempt
+        return stats
     return stats
 
 
@@ -2840,6 +3115,7 @@ def run_migration(
     total_left_out_live = 0
     total_left_out_deleted = 0
     total_zero_trace_annotations = 0
+    total_incomplete_partitions: List[Dict[str, Any]] = []
 
     for table in tables:
         validate_sql_ident(table, "table")
@@ -2857,37 +3133,39 @@ def run_migration(
                     break
         elif kind == "custom":
             col_info = ch.get_table_column_types(table)
-            cols = [name for name, _, _ in col_info]
-            if "id" in cols:
-                custom_keyset_col = "id"
-            else:
-                if not col_info:
-                    # Without the column list no total page order can be built, and a partial
-                    # order lets `OFFSET tie_skip` skip or resend tied rows silently.
-                    raise RuntimeError(
-                        f"Cannot deterministically paginate custom table {table!r}: "
-                        "no 'id' column and system.columns is unavailable"
-                    )
-                # The cursor reads key values back from `SELECT *` rows, so only columns that
-                # `SELECT *` returns (not MATERIALIZED / ALIAS / EPHEMERAL) can be keyset columns.
-                selectable = [
-                    name for name, _, dk in col_info if dk not in _CH_NON_SELECT_STAR_KINDS
-                ]
-                sk_cols = ch.get_table_sorting_key(table)
-                if sk_cols:
-                    custom_order_cols = [c for c in sk_cols if c in selectable]
-                if not custom_order_cols:
-                    custom_order_cols = [c for c in selectable if SQL_IDENT_RE.match(c)]
-                if not custom_order_cols:
-                    raise RuntimeError(
-                        f"Cannot deterministically paginate custom table {table!r}: "
-                        "no 'id' column and no usable sorting-key or identifier columns"
-                    )
-                custom_tiebreak_cols = custom_tiebreak_columns(col_info, custom_order_cols)
-                order_col_set = set(custom_order_cols)
-                custom_order_col_types = {
-                    name: ch_type for name, ch_type, _ in col_info if name in order_col_set
-                }
+            if not col_info:
+                # Without the column list no total page order can be built, and a partial
+                # order lets `OFFSET tie_skip` skip or resend tied rows silently.
+                raise RuntimeError(
+                    f"Cannot deterministically paginate custom table {table!r}: "
+                    "system.columns is unavailable"
+                )
+            # Always use tie-safe composite keyset + total tiebreak ordering for custom tables,
+            # including tables that have a non-unique or nullable `id` column.
+            selectable = [
+                name for name, _, dk in col_info if dk not in _CH_NON_SELECT_STAR_KINDS
+            ]
+            sk_cols = ch.get_table_sorting_key(table)
+            ordered_keys: List[str] = []
+            if "id" in selectable:
+                ordered_keys.append("id")
+            if sk_cols:
+                for c in sk_cols:
+                    if c in selectable and c not in ordered_keys:
+                        ordered_keys.append(c)
+            if not ordered_keys:
+                ordered_keys = [c for c in selectable if SQL_IDENT_RE.match(c)]
+            if not ordered_keys:
+                raise RuntimeError(
+                    f"Cannot deterministically paginate custom table {table!r}: "
+                    "no usable sorting-key or identifier columns"
+                )
+            custom_order_cols = ordered_keys
+            custom_tiebreak_cols = custom_tiebreak_columns(col_info, custom_order_cols)
+            order_col_set = set(custom_order_cols)
+            custom_order_col_types = {
+                name: ch_type for name, ch_type, _ in col_info if name in order_col_set
+            }
         partition_mode, partitions = ch.discover_partitions(
             table,
             effective_cutoff_ts=effective_cutoff_ts,
@@ -2912,6 +3190,7 @@ def run_migration(
         t_rows_skip = 0
         t_batches_done = 0
         t_batches_skip = 0
+        t_incomplete_partitions: List[Dict[str, Any]] = []
 
         existing_zero_trace_ids: Set[str] = set()
         if kind in ("scores", "annotations") and any(
@@ -2946,6 +3225,8 @@ def run_migration(
                 t_rows_skip += st["rows_skipped"]
                 t_batches_done += st["batches_completed"]
                 t_batches_skip += st["batches_skipped"]
+                if st.get("incomplete_partition"):
+                    t_incomplete_partitions.append(st["incomplete_partition"])
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
                 futs = {
@@ -2977,6 +3258,8 @@ def run_migration(
                     t_rows_skip += st["rows_skipped"]
                     t_batches_done += st["batches_completed"]
                     t_batches_skip += st["batches_skipped"]
+                    if st.get("incomplete_partition"):
+                        t_incomplete_partitions.append(st["incomplete_partition"])
 
         if kind in ("scores", "annotations"):
             _resolve_deleted_no_trace_ids_for_table(tdb, journal, table)
@@ -3012,6 +3295,7 @@ def run_migration(
             "left_out_live": t_left_out_live,
             "left_out_deleted": t_left_out_deleted,
             "zero_trace_annotations": t_zero_trace_annotations,
+            "incomplete_partitions": t_incomplete_partitions,
         }
         total_rows_migrated += t_rows_mig
         total_rows_skipped += t_rows_skip
@@ -3021,10 +3305,11 @@ def run_migration(
         total_left_out_live += t_left_out_live
         total_left_out_deleted += t_left_out_deleted
         total_zero_trace_annotations += t_zero_trace_annotations
+        total_incomplete_partitions.extend(t_incomplete_partitions)
 
     report: Dict[str, Any] = {
         "mode": "migrate",
-        "status": "incomplete" if total_left_out_live > 0 else "ok",
+        "status": "incomplete" if (total_left_out_live > 0 or total_incomplete_partitions) else "ok",
         "resume": resume,
         "checkpoint_db": journal.db_path,
         "tables": table_reports,
@@ -3036,6 +3321,7 @@ def run_migration(
         "left_out_live": total_left_out_live,
         "left_out_deleted": total_left_out_deleted,
         "zero_trace_annotations": total_zero_trace_annotations,
+        "incomplete_partitions": total_incomplete_partitions,
         "checkpoint_summary": journal.summary(),
         "elapsed_secs": round(time.monotonic() - started, 4),
     }
@@ -3127,7 +3413,7 @@ def run_shadow_diff(
             _first_val(
                 ch.query_json_each_row(
                     f"SELECT countIf(upperUTF8(toString(status)) IN "
-                    f"('ERROR', 'ERR', 'FAILED', 'STATUS_CODE_ERROR', '2')) AS error_count "
+                    f"({', '.join(repr(v) for v in ERROR_STATUS_VALUES)})) AS error_count "
                     f"FROM `{span_tbl}` FINAL{span_where}"
                 ),
                 "error_count",
@@ -3645,7 +3931,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"ClickHouse SETTINGS max_execution_time safety cap in seconds (default: {DEFAULT_MAX_EXECUTION_TIME})",
     )
     p.add_argument("--max-retries", type=int, default=5, help="Max HTTP retry attempts (default: 5)")
-    p.add_argument("--timeout-secs", type=float, default=30.0, help="HTTP request timeout in seconds")
+    p.add_argument(
+        "--timeout-secs",
+        type=float,
+        default=None,
+        help="HTTP request timeout in seconds (default: max_execution_time + 15s for ClickHouse, 30s for TrajectDB)",
+    )
     p.add_argument(
         "--sample-size",
         type=int,
@@ -3729,7 +4020,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     tdb = TrajectDbClient(
         base_url=args.tdb_url,
         api_key=tdb_api_key,
-        timeout_secs=args.timeout_secs,
+        timeout_secs=30.0 if args.timeout_secs is None else args.timeout_secs,
         max_retries=args.max_retries,
     )
 
@@ -3776,7 +4067,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.output_json:
         with open(args.output_json, "w", encoding="utf-8") as fh:
             fh.write(rendered + "\n")
-    return 2 if report.get("left_out_live", 0) > 0 else 0
+    return 2 if (report.get("status") == "incomplete" or report.get("left_out_live", 0) > 0) else 0
 
 
 if __name__ == "__main__":
