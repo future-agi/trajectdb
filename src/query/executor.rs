@@ -32583,23 +32583,39 @@ fn lookup_attr_map_value<'a>(row: &'a RowMap, key: &str) -> Option<&'a JsonValue
     row.get(&flat_key)
 }
 
+fn lookup_added_attr_map_obj(obj: &BTreeMap<String, JsonValue>, key: &str) -> JsonValue {
+    if let Some(v) = span_attr_value(obj, key) {
+        return v.clone();
+    }
+    if crate::codec::json::path_may_index_array(key) {
+        for (idx, ch) in key.rmatch_indices(['.', '[']) {
+            let head = &key[..idx];
+            if head.is_empty() || (ch == "." && key[idx + 1..].is_empty()) {
+                continue;
+            }
+            if let Some(arr @ JsonValue::Array(_)) = span_attr_value(obj, head) {
+                return resolve_json_nested_path(arr, &key[idx..]).unwrap_or(JsonValue::Null);
+            }
+        }
+    }
+    JsonValue::Null
+}
+
 /// Extract `key` from a single added virtual attribute map cell (`attrs_string`, `attrs_number`,
-/// or `attrs_bool`) using scan semantics (`span_attr_value`): reads `JsonValue::Object` directly
-/// and parses JSON-encoded object text (`String` columns), returning `JsonValue::Null` otherwise.
+/// or `attrs_bool`) using scan semantics (`span_attr_value`), falling back to
+/// `resolve_json_nested_path` on the longest array-holding head when `path_may_index_array(key)`
+/// holds: reads `JsonValue::Object` directly and parses JSON-encoded object text (`String`
+/// columns), returning `JsonValue::Null` otherwise.
 fn lookup_added_attr_map_cell(cell: &JsonValue, key: &str) -> JsonValue {
     match cell {
-        JsonValue::Object(obj) => span_attr_value(obj, key)
-            .cloned()
-            .unwrap_or(JsonValue::Null),
+        JsonValue::Object(obj) => lookup_added_attr_map_obj(obj, key),
         JsonValue::String(s) => {
             let t = s.trim();
             if t.starts_with('{')
                 && t.ends_with('}')
                 && let Ok(JsonValue::Object(obj)) = crate::codec::json::parse(t)
             {
-                span_attr_value(&obj, key)
-                    .cloned()
-                    .unwrap_or(JsonValue::Null)
+                lookup_added_attr_map_obj(&obj, key)
             } else {
                 JsonValue::Null
             }
@@ -77861,8 +77877,21 @@ fn eval_agg_expr(
                     {
                         return Ok(JsonValue::Null);
                     }
-                    let Some(cmp) = compare_sql_pred_exprs(&lv, &rv, left, right, is_eq, ctx)
-                    else {
+                    let first_row = group.first().copied();
+                    let suppress_range_err = !is_eq
+                        && ctx.attr_maps.is_some()
+                        && (expr_reads_attr_map(left, first_row)
+                            || expr_reads_attr_map(right, first_row));
+                    let Some(cmp) = compare_sql_pred_exprs_in_row_inner(
+                        &lv,
+                        &rv,
+                        left,
+                        right,
+                        is_eq,
+                        None,
+                        suppress_range_err,
+                        ctx,
+                    ) else {
                         return Ok(JsonValue::Null);
                     };
                     JsonValue::Bool(match cmp {
@@ -107602,6 +107631,8 @@ pub(crate) fn prepare_span_delete<'a>(
                 let keyed_ref = refs.iter().any(|r| {
                     span_attr_map_key_parts(r, &span_exts)
                         .is_some_and(|(map_seg, _)| map_seg.eq_ignore_ascii_case(&ext.name))
+                        || (col_ref_matches_builtin_ext_name(r, &ext.name)
+                            && !r.eq_ignore_ascii_case(&ext.name))
                 });
                 if direct_ref || keyed_ref {
                     let mut chosen = ext.clone();
@@ -150586,6 +150617,132 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn attr_map_row_path_followups() {
+        // 1. Key containing `__trajectdb_raw_` on an added `attrs_string` column is still selected
+        //    during span DELETE so `IS NULL` keeps the span (while DEFAULTs stay suppressed).
+        {
+            let dir = test_temp_dir("attr_map_followup_raw_key");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                .unwrap();
+            let mut sp = make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "s_raw",
+                SpanKind::Llm,
+                1_700_000_001_000_000_000,
+                1_700_000_001_000_001_000,
+            );
+            let mut m = BTreeMap::new();
+            m.insert(
+                "app__trajectdb_raw_id".to_string(),
+                JsonValue::String("keep".to_string()),
+            );
+            sp.attributes
+                .insert("attrs_string".to_string(), JsonValue::Object(m));
+            db.ingest_span(sp).unwrap();
+            let deleted = db
+                .query("DELETE FROM spans WHERE attrs_string.app__trajectdb_raw_id IS NULL")
+                .unwrap()
+                .rows[0][1]
+                .as_i64()
+                .unwrap();
+            assert_eq!(deleted, 0, "stored app__trajectdb_raw_id must not be deleted by IS NULL");
+            assert_eq!(
+                db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(1)
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. Array-indexed dotted path (`attrs_string.messages.0.message.role`) with flat dotted
+        //    subkey inside array element resolves in both `String` and `JSON` added columns.
+        for col_type in ["String", "JSON"] {
+            let dir = test_temp_dir("attr_map_followup_arr_path");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query(&format!(
+                "ALTER TABLE spans ADD COLUMN attrs_string {col_type}"
+            ))
+            .unwrap();
+            let mut sp = make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "s_arr",
+                SpanKind::Llm,
+                1_700_000_001_000_000_000,
+                1_700_000_001_000_001_000,
+            );
+            let raw_json = r#"{"messages":[{"message.role":"user"}]}"#;
+            let val = if col_type == "String" {
+                JsonValue::String(raw_json.to_string())
+            } else {
+                crate::codec::json::parse(raw_json).unwrap()
+            };
+            sp.attributes.insert("attrs_string".to_string(), val);
+            db.ingest_span(sp).unwrap();
+            let rows = db
+                .query("SELECT attrs_string.messages.0.message.role FROM spans")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                rows,
+                vec![vec![JsonValue::String("user".to_string())]],
+                "attrs_string.messages.0.message.role failed for {col_type} column"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3. Plain range comparison in HAVING must not hide invalid-comparison errors for an
+        //    added JSON column when `attr_maps` is active.
+        {
+            let dir = test_temp_dir("attr_map_followup_having_cmp");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN payload JSON")
+                .unwrap();
+            let mut sp = make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "s_hav",
+                SpanKind::Llm,
+                1_700_000_001_000_000_000,
+                1_700_000_001_000_001_000,
+            );
+            sp.attributes.insert(
+                "payload".to_string(),
+                crate::codec::json::parse(r#"{"attributes":{"count":"n/a"}}"#).unwrap(),
+            );
+            sp.attributes
+                .insert("k".to_string(), JsonValue::String("v".to_string()));
+            sp.input_tokens = 10;
+            db.ingest_span(sp).unwrap();
+            assert!(
+                db.query(
+                    "SELECT payload, count() FROM spans GROUP BY payload, payload.attributes.count HAVING payload.attributes.count >= count()"
+                )
+                .is_err(),
+                "plain HAVING comparison on added JSON column against count() must report invalid-comparison error"
+            );
+            assert!(
+                db.query(
+                    "SELECT payload, attrs_string.k, input_tokens FROM spans GROUP BY payload, attrs_string.k, payload.attributes.count, input_tokens HAVING payload.attributes.count >= input_tokens"
+                )
+                .is_err(),
+                "plain HAVING comparison on added JSON column alongside attrs_string must report invalid-comparison error"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn attr_map_pre_upgrade_attrs_string_delete_matrix() {
