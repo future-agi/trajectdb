@@ -81007,23 +81007,38 @@ mod routed_replication_tests {
         };
         assert_decoded_log_absent(&group, &["marker"]);
 
-        // Must-pass controls at level 1: plain `EXPLAIN CREATE ENCRYPTION KEY k` runs nothing and
+        // Must-pass controls at level 1: plain `EXPLAIN CREATE ENCRYPTION KEY k` runs nothing
+        // (and executes directly on the leader without appending to the Raft log), while
         // `PREPARE p AS SELECT 'CREATE ENCRYPTION KEY k'` only holds a string literal.
-        let (exp_idx, exp_term, _) = group
-            .propose_cmd_local(
+        let mut exp_reached_log = false;
+        let exp_res = group
+            .propose_cmd_local_within(
                 make_http_post(
                     "/api/v1/query",
                     "",
                     make_query_json("EXPLAIN CREATE ENCRYPTION KEY k_explain_only").as_bytes(),
                 ),
                 None,
+                None,
+                None,
+                Duration::from_secs(5),
+                &mut exp_reached_log,
+                false,
             )
-            .expect("plain EXPLAIN CREATE ENCRYPTION KEY must remain allowed at level 1")
-            .expect("leader accepted");
-        let exp_rec = group
-            .wait_for_commit(exp_idx, exp_term, 1, Duration::from_secs(5))
-            .unwrap();
+            .expect("plain EXPLAIN CREATE ENCRYPTION KEY must remain allowed at level 1");
+        assert!(
+            !exp_reached_log,
+            "plain EXPLAIN must answer directly on the leader without reaching the Raft log"
+        );
+        let LocalProposeResult::Replayed(exp_rec) = exp_res else {
+            panic!("plain EXPLAIN must return a direct leader-local receipt, got {exp_res:?}");
+        };
         assert_eq!(exp_rec.http_status, Some(200));
+        assert_eq!(
+            group.status().unwrap().log_len,
+            log_len_before,
+            "plain EXPLAIN must not append anything to the Raft log"
+        );
         assert!(
             db.list_named_encryption_keys().unwrap().is_empty(),
             "plain EXPLAIN must not create any encryption key"
@@ -82017,24 +82032,40 @@ mod routed_replication_tests {
             }
         }
 
-        // Must-pass controls at level 2: plain `EXPLAIN CREATE ENCRYPTION KEY` and `PREPARE` of a
-        // SELECT with a string literal containing key DDL text.
+        // Must-pass controls at level 2: plain `EXPLAIN CREATE ENCRYPTION KEY` (which executes
+        // directly on the leader without appending to the Raft log) and `PREPARE` of a SELECT
+        // with a string literal containing key DDL text.
         let keys_before_explain_l2 = db.list_named_encryption_keys().unwrap().len();
-        let (exp2_idx, exp2_term, _) = group2
-            .propose_cmd_local(
+        let log_before_explain_l2 = group2.status().unwrap().log_len;
+        let mut exp2_reached_log = false;
+        let exp2_res = group2
+            .propose_cmd_local_within(
                 make_l2_post(
                     "/api/v1/query",
                     "",
                     make_l2_query("EXPLAIN CREATE ENCRYPTION KEY k_explain_l2").as_bytes(),
                 ),
                 None,
+                None,
+                None,
+                Duration::from_secs(5),
+                &mut exp2_reached_log,
+                false,
             )
-            .expect("plain EXPLAIN CREATE ENCRYPTION KEY must remain allowed at level 2")
-            .expect("leader accepted");
-        let exp2_rec = group2
-            .wait_for_commit(exp2_idx, exp2_term, 1, Duration::from_secs(5))
-            .unwrap();
+            .expect("plain EXPLAIN CREATE ENCRYPTION KEY must remain allowed at level 2");
+        assert!(
+            !exp2_reached_log,
+            "plain EXPLAIN must answer directly on the leader without reaching the Raft log at level 2"
+        );
+        let LocalProposeResult::Replayed(exp2_rec) = exp2_res else {
+            panic!("plain EXPLAIN must return a direct leader-local receipt at level 2, got {exp2_res:?}");
+        };
         assert_eq!(exp2_rec.http_status, Some(200));
+        assert_eq!(
+            group2.status().unwrap().log_len,
+            log_before_explain_l2,
+            "plain EXPLAIN must not append anything to the Raft log at level 2"
+        );
         assert_eq!(
             db.list_named_encryption_keys().unwrap().len(),
             keys_before_explain_l2,
