@@ -723,6 +723,12 @@ pub const LEVEL_VOICE_SESSION_ALL_MATCH_AUTH: u32 = 3;
 /// folding.
 pub const LEVEL_BOOL_IDENTITY_LITERAL_FOLD: u32 = 3;
 
+/// First level at which Multi-Raft apply compares `Bool` values with numeric constants written in
+/// the statement as `1` and `0` in SQL predicates, `IN` lists/subqueries, and external-lake scans.
+/// Below this level (levels 1 and 2), replicated apply keeps `v1.13.2` comparison and typed join
+/// kernel behavior so mixed-version replicas never diverge.
+pub const LEVEL_BOOL_NUMBER_COMPARE: u32 = 3;
+
 /// First level at which `resolve_branch_view` omits attributes carrying reserved internal FastCDC
 /// blob pointer prefixes (`__tdb_cdc__:` / `__tdb_cdc_json__:`) from branch overlay spans while
 /// leaving base `main` spans untouched. Below it (levels 1 and 2, including on scoped worker pool
@@ -2559,6 +2565,15 @@ pub fn apply_semantics_at_least_forwarded(level: u32) -> bool {
     forwarded_apply_level().is_none_or(|l| l >= level)
 }
 
+/// `true` when `Bool` values compare with written numeric constants as `1` and `0` in SQL
+/// predicates, `IN` lists/subqueries, and external-lake scans. Active for direct statements,
+/// standalone migrations, and Multi-Raft entries at or above [`LEVEL_BOOL_NUMBER_COMPARE`]
+/// (including on `morsel::run_scoped*` pool worker threads).
+#[inline]
+pub(crate) fn bool_number_compare_active() -> bool {
+    apply_semantics_at_least_forwarded(LEVEL_BOOL_NUMBER_COMPARE)
+}
+
 /// `true` outside a Multi-Raft entry. Inside one, `true` only when the entry's level is at least
 /// `level`. Use it for a behaviour that Multi-Raft apply adopts at `level`, while statements run
 /// directly, including migration statements, always use it.
@@ -4340,6 +4355,52 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
             assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
         }
+    }
+
+    #[test]
+    fn bool_number_compare_gate_uses_level_3_and_forwards_to_workers() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let caller_tid = std::thread::current().id();
+        assert_eq!(LEVEL_BOOL_NUMBER_COMPARE, 3);
+        assert!(bool_number_compare_active());
+
+        for legacy_lvl in [1u32, 2u32] {
+            let helper_checked = AtomicBool::new(false);
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!bool_number_compare_active());
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(
+                    !bool_number_compare_active(),
+                    "level {legacy_lvl} must stay inactive on morsel worker threads"
+                );
+                if std::thread::current().id() != caller_tid {
+                    helper_checked.store(true, Ordering::SeqCst);
+                }
+            });
+            assert!(helper_checked.load(Ordering::SeqCst));
+        }
+
+        let helper_checked_l3 = AtomicBool::new(false);
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_BOOL_NUMBER_COMPARE);
+            assert!(bool_number_compare_active());
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(
+                    bool_number_compare_active(),
+                    "level 3 must stay active on morsel worker threads"
+                );
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
     }
 
     #[test]

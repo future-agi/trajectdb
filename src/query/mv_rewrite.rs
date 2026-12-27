@@ -448,7 +448,10 @@ fn match_where_for_mv(
             Expr::Binary { left, op, right }
                 if matches!(op, BinOp::Ge | BinOp::Lt | BinOp::Gt | BinOp::Le) =>
             {
-                let (col_expr, eff_op, lit) = match (left.as_ref(), right.as_ref()) {
+                let (col_expr, eff_op, lit) = match (
+                    crate::query::planner::without_mark(left),
+                    crate::query::planner::without_mark(right),
+                ) {
                     (e, Expr::Literal(l)) => (e, *op, l),
                     (Expr::Literal(l), e) => {
                         let flipped = match *op {
@@ -637,15 +640,21 @@ fn match_agg_for_mv(
     }
 }
 
-fn json_eq_loose(a: &JsonValue, b: &JsonValue) -> bool {
-    if matches!(a, JsonValue::Null) || matches!(b, JsonValue::Null) {
+fn json_eq_loose(actual: &JsonValue, lit: &JsonValue) -> bool {
+    if matches!(actual, JsonValue::Null) || matches!(lit, JsonValue::Null) {
         return false;
     }
-    match (a, b) {
+    if crate::cluster::apply_level::bool_number_compare_active()
+        && matches!(actual, JsonValue::Bool(_))
+        && let Some((a, b)) = crate::codec::json::bool_as_number(actual, lit)
+    {
+        return crate::query::spill::cmp_json_total(&a, &b) == Ordering::Equal;
+    }
+    match (actual, lit) {
         (JsonValue::Int(x), JsonValue::Float(y)) => (*x as f64 - *y).abs() <= f64::EPSILON,
         (JsonValue::Float(x), JsonValue::Int(y)) => (*x - *y as f64).abs() <= f64::EPSILON,
         (JsonValue::String(x), JsonValue::String(y)) => x == y,
-        _ => a == b,
+        _ => actual == lit,
     }
 }
 
@@ -1410,6 +1419,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bool_number_mv_rewrite_loose_eq() {
+        assert!(json_eq_loose(&JsonValue::Bool(true), &JsonValue::Int(1)));
+        assert!(json_eq_loose(&JsonValue::Bool(false), &JsonValue::Int(0)));
+        assert!(json_eq_loose(&JsonValue::Bool(true), &JsonValue::Float(1.0)));
+        assert!(!json_eq_loose(&JsonValue::Bool(true), &JsonValue::Int(0)));
+        assert!(!json_eq_loose(&JsonValue::Bool(true), &JsonValue::Float(f64::NAN)));
+        // One-way only: stored number against Bool literal stays non-coercing.
+        assert!(!json_eq_loose(&JsonValue::Int(1), &JsonValue::Bool(true)));
+        assert!(!json_eq_loose(&JsonValue::Float(1.0), &JsonValue::Bool(true)));
+        // Level 2 keeps pre-level-3 behavior.
+        let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+        assert!(!json_eq_loose(&JsonValue::Bool(true), &JsonValue::Int(1)));
     }
 
     #[test]
