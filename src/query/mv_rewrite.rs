@@ -442,7 +442,10 @@ fn match_where_for_mv(
             Expr::Binary { left, op, right }
                 if matches!(op, BinOp::Ge | BinOp::Lt | BinOp::Gt | BinOp::Le) =>
             {
-                let (col_expr, eff_op, lit) = match (left.as_ref(), right.as_ref()) {
+                let (col_expr, eff_op, lit) = match (
+                    crate::query::planner::without_mark(left),
+                    crate::query::planner::without_mark(right),
+                ) {
                     (e, Expr::Literal(l)) => (e, *op, l),
                     (Expr::Literal(l), e) => {
                         let flipped = match *op {

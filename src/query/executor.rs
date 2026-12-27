@@ -24795,6 +24795,7 @@ fn unwrap_custom_col_type(ty: &CustomColType) -> &CustomColType {
 }
 
 fn extract_ct_literal_json(expr: &Expr) -> Option<JsonValue> {
+    let expr = crate::query::planner::without_mark(expr);
     match expr {
         Expr::Literal(Literal::Int(i)) => Some(JsonValue::Int(*i)),
         Expr::Literal(Literal::Float(f)) if f.is_finite() => Some(JsonValue::Float(*f)),
@@ -30736,53 +30737,12 @@ fn subquery_is_correlated(db: &TrajectDb, sub: &SelectStmt, ctes: &CteMap) -> bo
     false
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BindNumMode {
-    Plain,
-    EqNeq,
-    Wrap,
-}
-
-impl BindNumMode {
-    #[inline]
-    fn into_non_bare(self) -> Self {
-        match self {
-            Self::Plain => Self::Plain,
-            Self::EqNeq | Self::Wrap => Self::Wrap,
-        }
-    }
-}
-
 struct OuterBindCtx<'a> {
-    db: &'a TrajectDb,
-    ctes: &'a CteMap,
     outer_row: &'a RowMap,
     outer_aliases: &'a [String],
 }
 
-fn json_num_is_zero_or_one_or_nonfinite(v: &JsonValue) -> bool {
-    match v {
-        JsonValue::Int(i) => *i == 0 || *i == 1,
-        JsonValue::UInt(u) => *u == 0 || *u == 1,
-        JsonValue::Float(f) => !f.is_finite() || *f == 0.0 || *f == 1.0,
-        _ => false,
-    }
-}
-
-fn bind_outer_val(v: JsonValue, mode: BindNumMode) -> Expr {
-    if mode == BindNumMode::Plain || !crate::cluster::apply_level::bool_number_compare_active() {
-        return json_to_literal_expr(v);
-    }
-    match (&v, mode) {
-        (JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_), BindNumMode::EqNeq)
-            if !json_num_is_zero_or_one_or_nonfinite(&v) =>
-        {
-            json_to_literal_expr(v)
-        }
-        _ => unwritten_number_expr(v),
-    }
-}
-
+#[allow(dead_code)]
 fn custom_col_type_is_known_non_bool(ct: &CustomColType) -> bool {
     match unwrap_custom_col_type(ct) {
         CustomColType::Int8
@@ -30825,423 +30785,115 @@ fn custom_col_type_is_known_non_bool(ct: &CustomColType) -> bool {
     }
 }
 
-fn user_table_col_type_is_known_non_bool(col_type: &str) -> bool {
-    let base = col_type.trim().split('(').next().unwrap_or("").trim();
-    matches!(
-        base.to_ascii_uppercase().as_str(),
-        "INT"
-            | "INTEGER"
-            | "BIGINT"
-            | "SMALLINT"
-            | "TINYINT"
-            | "INT8"
-            | "INT16"
-            | "INT32"
-            | "INT64"
-            | "UINT8"
-            | "UINT16"
-            | "UINT32"
-            | "UINT64"
-            | "FLOAT"
-            | "FLOAT32"
-            | "FLOAT64"
-            | "DOUBLE"
-            | "REAL"
-            | "DECIMAL"
-            | "NUMERIC"
-            | "TEXT"
-            | "VARCHAR"
-            | "CHAR"
-            | "STRING"
-            | "UUID"
-            | "DATE"
-            | "DATE32"
-            | "DATETIME"
-            | "DATETIME64"
-            | "TIMESTAMP"
-    )
-}
-
-enum BindRelCols {
-    Closed(HashMap<String, bool>),
-    Open(HashSet<String>),
-    Unknown,
-}
-
-impl BindRelCols {
-    fn from_table_ref(
-        db: &TrajectDb,
-        tr: &TableRef,
-        raw_name: Option<&str>,
-        ctes: &CteMap,
-        local_ctes: &HashSet<String>,
-    ) -> Self {
-        match tr {
-            TableRef::Spans => {
-                let mut s: HashSet<String> = [
-                    "trace_id",
-                    "span_id",
-                    "parent_span_id",
-                    "name",
-                    "operation_name",
-                    "kind",
-                    "status",
-                    "status_message",
-                    "finish_reason",
-                    "model",
-                    "provider",
-                    "user_id",
-                    "session_id",
-                    "conversation_id",
-                    "agent_name",
-                    "agent_version",
-                    "generation_id",
-                    "rollout_group_id",
-                    "embodiment_id",
-                    "tool_name",
-                    "mcp_method",
-                    "mcp_resource_uri",
-                    "input_text",
-                    "output_text",
-                    "tool_args",
-                    "tool_result",
-                    "experiment_id",
-                    "dataset_item_id",
-                    "start_ns",
-                    "end_ns",
-                    "duration_ns",
-                    "duration_ms",
-                    "cost_usd",
-                    "total_tokens",
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_read_tokens",
-                    "cache_write_tokens",
-                    "context_depth",
-                    "reasoning_tokens",
-                    "step_index",
-                ]
-                .into_iter()
-                .map(str::to_string)
-                .collect();
-                for ext in db.builtin_table_extensions("spans") {
-                    if custom_col_type_is_known_non_bool(&ext.col_type) {
-                        s.insert(ext.name.to_ascii_lowercase());
-                    }
-                }
-                Self::Open(s)
-            }
-            TableRef::Traces => {
-                let mut s: HashSet<String> = [
-                    "trace_id",
-                    "root_span_id",
-                    "name",
-                    "model",
-                    "status",
-                    "user_id",
-                    "session_id",
-                    "conversation_id",
-                    "start_ns",
-                    "end_ns",
-                    "duration_ns",
-                    "span_count",
-                    "duration_ms",
-                    "total_tokens",
-                    "cost_usd",
-                    "error_count",
-                ]
-                .into_iter()
-                .map(str::to_string)
-                .collect();
-                for ext in db.builtin_table_extensions("traces") {
-                    if custom_col_type_is_known_non_bool(&ext.col_type) {
-                        s.insert(ext.name.to_ascii_lowercase());
-                    }
-                }
-                Self::Open(s)
-            }
-            TableRef::Scores => {
-                let mut s: HashSet<String> = [
-                    "score_id",
-                    "trace_id",
-                    "span_id",
-                    "name",
-                    "label",
-                    "comment",
-                    "source",
-                    "experiment_id",
-                    "dataset_item_id",
-                    "score",
-                    "value_num",
-                    "timestamp_ns",
-                    "created_ns",
-                ]
-                .into_iter()
-                .map(str::to_string)
-                .collect();
-                for ext in db.builtin_table_extensions("scores") {
-                    if custom_col_type_is_known_non_bool(&ext.col_type) {
-                        s.insert(ext.name.to_ascii_lowercase());
-                    }
-                }
-                Self::Open(s)
-            }
-            TableRef::Users => Self::Open(
-                [
-                    "user_id",
-                    "trace_count",
-                    "span_count",
-                    "total_tokens",
-                    "total_cost_usd",
-                    "first_seen_ns",
-                    "last_seen_ns",
-                ]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-            ),
-            TableRef::Conversations => Self::Open(
-                [
-                    "conversation_id",
-                    "session_id",
-                    "user_id",
-                    "trace_count",
-                    "span_count",
-                    "total_tokens",
-                    "total_cost_usd",
-                    "first_seen_ns",
-                    "last_seen_ns",
-                ]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-            ),
-            TableRef::Memories => Self::Open(
-                [
-                    "memory_id",
-                    "user_id",
-                    "agent_name",
-                    "tier",
-                    "content",
-                    "trace_id",
-                    "span_id",
-                    "supersedes",
-                    "confidence",
-                    "salience",
-                    "created_ns",
-                    "updated_ns",
-                ]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-            ),
-            TableRef::Subquery(_) => Self::Unknown,
-            _ => {
-                let Some(cand) = (match tr {
-                    TableRef::MaterializedView(n) => Some(raw_name.unwrap_or(n.as_str())),
-                    _ => raw_name,
-                }) else {
-                    return Self::Unknown;
-                };
-                let low = cand.to_ascii_lowercase();
-                if low == "__dual__"
-                    || low.starts_with("system.")
-                    || ctes.contains_key(&low)
-                    || local_ctes.contains(&low)
-                    || db.mv_catalog().has_mv(cand)
-                    || db.mv_catalog().has_mv(&low)
-                {
-                    return Self::Unknown;
-                }
-                if let Some(actual) = resolve_custom_table_name(db, cand)
-                    && let Ok(schema) = db.custom_tables().describe_table(&actual)
-                    && !schema.columns.is_empty()
-                {
-                    let mut map = HashMap::with_capacity(schema.columns.len());
-                    for c in &schema.columns {
-                        map.insert(
-                            c.name.to_ascii_lowercase(),
-                            custom_col_type_is_known_non_bool(&c.col_type),
-                        );
-                    }
-                    return Self::Closed(map);
-                }
-                if let Ok(guard) = db.inner.read()
-                    && let Ok(Some(ut_cols)) = guard.eval_lsm.get_user_table_columns(&low)
-                    && !ut_cols.is_empty()
-                {
-                    let mut map = HashMap::with_capacity(ut_cols.len() + 1);
-                    for c in &ut_cols {
-                        map.insert(
-                            c.name.to_ascii_lowercase(),
-                            user_table_col_type_is_known_non_bool(&c.col_type),
-                        );
-                    }
-                    map.entry("_rowid".to_string()).or_insert(true);
-                    return Self::Closed(map);
-                }
-                Self::Unknown
-            }
-        }
-    }
-
-    fn col_is_known_non_bool(&self, col_low: &str) -> bool {
-        match self {
-            Self::Closed(m) => m.get(col_low).copied().unwrap_or(false),
-            Self::Open(s) => s.contains(col_low),
-            Self::Unknown => false,
-        }
-    }
-
-    fn could_conflict_unqualified(&self, col_low: &str) -> bool {
-        match self {
-            Self::Closed(m) => m.get(col_low).is_some_and(|&non_bool| !non_bool),
-            Self::Open(s) => !s.contains(col_low),
-            Self::Unknown => true,
-        }
-    }
-}
-
-struct BindLevelCols {
-    rels: Vec<(Vec<String>, BindRelCols)>,
-}
-
-impl BindLevelCols {
-    fn from_select(db: &TrajectDb, stmt: &SelectStmt, ctes: &CteMap) -> Self {
-        let local_ctes: HashSet<String> = stmt
-            .ctes
-            .iter()
-            .map(|c| c.name.to_ascii_lowercase())
-            .collect();
-        let make_aliases =
-            |explicit: Option<&str>, tr: &TableRef, raw: Option<&str>| -> Vec<String> {
-                if let Some(al) = explicit {
-                    return vec![al.to_ascii_lowercase()];
-                }
-                let mut out = Vec::new();
-                if let Some(rn) = raw {
-                    let low = implicit_alias(rn).to_ascii_lowercase();
-                    if low != "__dual__" {
-                        out.push(low);
-                    }
-                }
-                let tn = table_ref_name_lower(tr);
-                if !tn.is_empty()
-                    && tn != "__dual__"
-                    && !tn.starts_with("__subq_")
-                    && !out.contains(&tn)
-                {
-                    out.push(tn);
-                }
-                out
-            };
-        let mut rels = Vec::with_capacity(1 + stmt.joins.len());
-        rels.push((
-            make_aliases(
-                stmt.from_alias.as_deref(),
-                &stmt.from,
-                stmt.from_raw_name.as_deref(),
-            ),
-            BindRelCols::from_table_ref(
-                db,
-                &stmt.from,
-                stmt.from_raw_name.as_deref(),
-                ctes,
-                &local_ctes,
-            ),
-        ));
-        for jc in &stmt.joins {
-            rels.push((
-                make_aliases(
-                    jc.alias.as_deref(),
-                    &jc.table,
-                    jc.table_raw_name.as_deref(),
-                ),
-                BindRelCols::from_table_ref(
-                    db,
-                    &jc.table,
-                    jc.table_raw_name.as_deref(),
-                    ctes,
-                    &local_ctes,
-                ),
-            ));
-        }
-        Self { rels }
-    }
-
-    fn is_known_non_bool(&self, col: &str) -> bool {
-        if let Some((pfx, bare)) = col.split_once('.') {
-            let pfx_low = pfx.to_ascii_lowercase();
-            if pfx_low == "attributes" || bare.contains('.') {
-                return false;
-            }
-            let bare_low = bare.to_ascii_lowercase();
-            let mut found = false;
-            for (aliases, cols) in &self.rels {
-                if aliases.iter().any(|a| a == &pfx_low) {
-                    if !cols.col_is_known_non_bool(&bare_low) {
-                        return false;
-                    }
-                    found = true;
-                }
-            }
-            return found;
-        }
-        let col_low = col.to_ascii_lowercase();
-        let mut found = false;
-        for (_, cols) in &self.rels {
-            if cols.col_is_known_non_bool(&col_low) {
-                found = true;
-            } else if cols.could_conflict_unqualified(&col_low) {
-                return false;
-            }
-        }
-        found
-    }
-}
-
-fn expr_could_be_bool(
-    expr: &Expr,
-    level_cols: &BindLevelCols,
-    inner_aliases: &HashSet<String>,
-    inner_cols: Option<&HashSet<String>>,
-) -> bool {
-    match expr {
-        Expr::Column(c) => {
-            if let Some((pfx, _)) = c.split_once('.') {
-                let pfx_low = pfx.to_ascii_lowercase();
-                if pfx_low == "attributes" || !inner_aliases.contains(&pfx_low) {
-                    return true;
-                }
-            } else if let Some(icols) = inner_cols
-                && !icols.contains(&c.to_ascii_lowercase())
-            {
-                return true;
-            }
-            !level_cols.is_known_non_bool(c)
-        }
-        Expr::Literal(lit) => matches!(lit, Literal::Bool(_)),
-        _ => true,
-    }
-}
-
-fn subquery_output_could_be_bool(db: &TrajectDb, sub: &SelectStmt, ctes: &CteMap) -> bool {
-    if !sub.set_ops.is_empty() || sub.projections.len() != 1 {
-        return true;
-    }
-    let SelectItem::Expr { expr, .. } = &sub.projections[0] else {
-        return true;
-    };
-    let sub_aliases = collect_stmt_table_aliases(sub);
-    let sub_cols = resolve_known_inner_cols(db, sub, ctes);
-    let sub_level_cols = BindLevelCols::from_select(db, sub, ctes);
-    expr_could_be_bool(expr, &sub_level_cols, &sub_aliases, sub_cols.as_ref())
-}
-
 fn tuple_fn_args(expr: &Expr) -> Option<&[Expr]> {
     match expr {
         Expr::Function { name, args } if name.eq_ignore_ascii_case("TUPLE") => Some(args.as_slice()),
         _ => None,
+    }
+}
+
+fn expr_cannot_be_bool_by_form(expr: &Expr) -> bool {
+    match crate::query::planner::without_mark(expr) {
+        Expr::Literal(lit) => !matches!(lit, Literal::Bool(_)),
+        Expr::UnaryNeg(_) | Expr::CountDistinct(_) => true,
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+            ..
+        } => true,
+        Expr::Cast { target_type, .. } => numeric_type_name(target_type),
+        Expr::Function { name, .. } => matches!(
+            name.to_ascii_uppercase().as_str(),
+            "COUNT"
+                | "SUM"
+                | "AVG"
+                | "LENGTH"
+                | "LENGTHUTF8"
+                | "LEN"
+                | "OCTET_LENGTH"
+                | "CHAR_LENGTH"
+                | "CHARACTER_LENGTH"
+        ),
+        _ => false,
+    }
+}
+
+fn expr_reads_col_outside_case_or_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) | Expr::JsonExtract { .. } => true,
+        Expr::Case { .. }
+        | Expr::ScalarSubquery(_)
+        | Expr::Exists(_)
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. } => false,
+        Expr::Binary { left, right, .. } => {
+            expr_reads_col_outside_case_or_subquery(left)
+                || expr_reads_col_outside_case_or_subquery(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::Lambda { body: e, .. } => expr_reads_col_outside_case_or_subquery(e),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_reads_col_outside_case_or_subquery(expr)
+                || expr_reads_col_outside_case_or_subquery(low)
+                || expr_reads_col_outside_case_or_subquery(high)
+        }
+        Expr::Function { args, .. } => args.iter().any(expr_reads_col_outside_case_or_subquery),
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_reads_col_outside_case_or_subquery)
+                || partition_by_exprs
+                    .iter()
+                    .any(expr_reads_col_outside_case_or_subquery)
+                || order_by.iter().any(|ob| {
+                    ob.expr
+                        .as_ref()
+                        .is_some_and(expr_reads_col_outside_case_or_subquery)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn mark_bound_operand(expr: Expr, other_can_be_bool: bool, is_eq: bool) -> Expr {
+    if !crate::cluster::apply_level::bool_number_compare_active() || !other_can_be_bool {
+        return expr;
+    }
+    match &expr {
+        Expr::Literal(Literal::Str(_) | Literal::Bool(_) | Literal::Null) => return expr,
+        Expr::Literal(Literal::Int(i)) if is_eq && *i != 0 && *i != 1 => return expr,
+        Expr::Literal(Literal::UInt(u)) if is_eq && *u != 0 && *u != 1 => return expr,
+        Expr::Literal(Literal::Float(f)) if is_eq && f.is_finite() && *f != 0.0 && *f != 1.0 => {
+            return expr;
+        }
+        _ => {}
+    }
+    if expr_reads_col_outside_case_or_subquery(&expr) {
+        return expr;
+    }
+    crate::query::planner::mark(expr)
+}
+
+fn mark_window_agg_val(v: JsonValue) -> Expr {
+    match v {
+        JsonValue::Int(i) => crate::query::planner::mark(Expr::Literal(Literal::Int(i))),
+        JsonValue::UInt(u) => crate::query::planner::mark(Expr::Literal(Literal::UInt(u))),
+        JsonValue::Float(f) => crate::query::planner::mark(Expr::Literal(Literal::Float(f))),
+        JsonValue::Array(arr) => crate::query::planner::mark(Expr::Function {
+            name: "ARRAY".into(),
+            args: arr.into_iter().map(json_to_literal_expr).collect(),
+        }),
+        other => json_to_literal_expr(other),
     }
 }
 
@@ -31250,15 +30902,72 @@ fn bind_outer_row_in_expr(
     bctx: &OuterBindCtx<'_>,
     inner_aliases: &HashSet<String>,
     inner_cols: Option<&HashSet<String>>,
-    level_cols: &BindLevelCols,
-    mode: BindNumMode,
     changed: &mut bool,
 ) -> Expr {
-    let bind_rec = |e: &Expr, m: BindNumMode, ch: &mut bool| {
-        bind_outer_row_in_expr(e, bctx, inner_aliases, inner_cols, level_cols, m, ch)
+    let bind_rec = |e: &Expr, ch: &mut bool| {
+        bind_outer_row_in_expr(e, bctx, inner_aliases, inner_cols, ch)
     };
-    let could_be_bool =
-        |e: &Expr| expr_could_be_bool(e, level_cols, inner_aliases, inner_cols);
+    let bind_cmp_pair = |a: &Expr, b: &Expr, is_eq: bool, ch: &mut bool| -> (Expr, Expr) {
+        if let (Some(l_args), Some(r_args)) = (tuple_fn_args(a), tuple_fn_args(b))
+            && l_args.len() == r_args.len()
+        {
+            let mut new_l_args = Vec::with_capacity(l_args.len());
+            let mut new_r_args = Vec::with_capacity(r_args.len());
+            for (la, ra) in l_args.iter().zip(r_args.iter()) {
+                let mut l_ch = false;
+                let mut r_ch = false;
+                let bl = bind_rec(la, &mut l_ch);
+                let br = bind_rec(ra, &mut r_ch);
+                if l_ch || r_ch {
+                    *ch = true;
+                }
+                let l_can_bool = !expr_cannot_be_bool_by_form(&bl);
+                let r_can_bool = !expr_cannot_be_bool_by_form(&br);
+                let ml = if l_ch {
+                    mark_bound_operand(bl, r_can_bool, is_eq)
+                } else {
+                    bl
+                };
+                let mr = if r_ch {
+                    mark_bound_operand(br, l_can_bool, is_eq)
+                } else {
+                    br
+                };
+                new_l_args.push(ml);
+                new_r_args.push(mr);
+            }
+            return (
+                Expr::Function {
+                    name: "TUPLE".into(),
+                    args: new_l_args,
+                },
+                Expr::Function {
+                    name: "TUPLE".into(),
+                    args: new_r_args,
+                },
+            );
+        }
+        let mut l_ch = false;
+        let mut r_ch = false;
+        let bl = bind_rec(a, &mut l_ch);
+        let br = bind_rec(b, &mut r_ch);
+        if l_ch || r_ch {
+            *ch = true;
+        }
+        let l_can_bool = !expr_cannot_be_bool_by_form(&bl);
+        let r_can_bool = !expr_cannot_be_bool_by_form(&br);
+        let ml = if l_ch {
+            mark_bound_operand(bl, r_can_bool, is_eq)
+        } else {
+            bl
+        };
+        let mr = if r_ch {
+            mark_bound_operand(br, l_can_bool, is_eq)
+        } else {
+            br
+        };
+        (ml, mr)
+    };
     match expr {
         Expr::Column(c) => {
             if let Some((pfx, bare)) = c.split_once('.') {
@@ -31266,7 +30975,7 @@ fn bind_outer_row_in_expr(
                 if pfx_low != "attributes" && !inner_aliases.contains(&pfx_low) {
                     if let Some(v) = bctx.outer_row.get(c) {
                         *changed = true;
-                        return bind_outer_val(v.clone(), mode);
+                        return json_to_literal_expr(v.clone());
                     }
                     if let Some((_, v)) = bctx
                         .outer_row
@@ -31274,7 +30983,7 @@ fn bind_outer_row_in_expr(
                         .find(|(k, _)| k.eq_ignore_ascii_case(c))
                     {
                         *changed = true;
-                        return bind_outer_val(v.clone(), mode);
+                        return json_to_literal_expr(v.clone());
                     }
                     if bctx
                         .outer_aliases
@@ -31283,14 +30992,14 @@ fn bind_outer_row_in_expr(
                     {
                         *changed = true;
                         if let Some(v) = bctx.outer_row.get(bare) {
-                            return bind_outer_val(v.clone(), mode);
+                            return json_to_literal_expr(v.clone());
                         }
                         if let Some((_, v)) = bctx
                             .outer_row
                             .iter()
                             .find(|(k, _)| k.eq_ignore_ascii_case(bare))
                         {
-                            return bind_outer_val(v.clone(), mode);
+                            return json_to_literal_expr(v.clone());
                         }
                         return Expr::Literal(Literal::Null);
                     }
@@ -31300,7 +31009,7 @@ fn bind_outer_row_in_expr(
             {
                 if let Some(v) = bctx.outer_row.get(c) {
                     *changed = true;
-                    return bind_outer_val(v.clone(), mode);
+                    return json_to_literal_expr(v.clone());
                 }
                 if let Some((_, v)) = bctx
                     .outer_row
@@ -31308,122 +31017,72 @@ fn bind_outer_row_in_expr(
                     .find(|(k, _)| k.eq_ignore_ascii_case(c))
                 {
                     *changed = true;
-                    return bind_outer_val(v.clone(), mode);
+                    return json_to_literal_expr(v.clone());
                 }
             }
             expr.clone()
         }
         Expr::Binary { left, op, right } => match op {
             BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let cmp_mode = if matches!(op, BinOp::Eq | BinOp::Neq) {
-                    BindNumMode::EqNeq
-                } else {
-                    BindNumMode::Wrap
-                };
-                if let (Some(l_args), Some(r_args)) = (tuple_fn_args(left), tuple_fn_args(right))
-                    && l_args.len() == r_args.len()
-                {
-                    let new_l = Expr::Function {
-                        name: "TUPLE".into(),
-                        args: l_args
-                            .iter()
-                            .zip(r_args.iter())
-                            .map(|(la, ra)| {
-                                let m = if could_be_bool(ra) {
-                                    cmp_mode
-                                } else {
-                                    BindNumMode::Plain
-                                };
-                                bind_rec(la, m, changed)
-                            })
-                            .collect(),
-                    };
-                    let new_r = Expr::Function {
-                        name: "TUPLE".into(),
-                        args: r_args
-                            .iter()
-                            .zip(l_args.iter())
-                            .map(|(ra, la)| {
-                                let m = if could_be_bool(la) {
-                                    cmp_mode
-                                } else {
-                                    BindNumMode::Plain
-                                };
-                                bind_rec(ra, m, changed)
-                            })
-                            .collect(),
-                    };
-                    return Expr::Binary {
-                        left: Box::new(new_l),
-                        op: *op,
-                        right: Box::new(new_r),
-                    };
-                }
-                let l_mode = if could_be_bool(right) {
-                    cmp_mode
-                } else {
-                    BindNumMode::Plain
-                };
-                let r_mode = if could_be_bool(left) {
-                    cmp_mode
-                } else {
-                    BindNumMode::Plain
-                };
+                let is_eq = matches!(op, BinOp::Eq | BinOp::Neq);
+                let (new_l, new_r) = bind_cmp_pair(left, right, is_eq, changed);
                 Expr::Binary {
-                    left: Box::new(bind_rec(left, l_mode, changed)),
+                    left: Box::new(new_l),
                     op: *op,
-                    right: Box::new(bind_rec(right, r_mode, changed)),
-                }
-            }
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                let m = mode.into_non_bare();
-                Expr::Binary {
-                    left: Box::new(bind_rec(left, m, changed)),
-                    op: *op,
-                    right: Box::new(bind_rec(right, m, changed)),
+                    right: Box::new(new_r),
                 }
             }
             _ => Expr::Binary {
-                left: Box::new(bind_rec(left, BindNumMode::Plain, changed)),
+                left: Box::new(bind_rec(left, changed)),
                 op: *op,
-                right: Box::new(bind_rec(right, BindNumMode::Plain, changed)),
+                right: Box::new(bind_rec(right, changed)),
             },
         },
-        Expr::Not(e) => Expr::Not(Box::new(bind_rec(e, BindNumMode::Plain, changed))),
-        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(bind_rec(e, mode.into_non_bare(), changed))),
+        Expr::Not(e) => Expr::Not(Box::new(bind_rec(e, changed))),
+        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(bind_rec(e, changed))),
         Expr::Cast {
             expr: e,
             target_type,
         } => Expr::Cast {
-            expr: Box::new(bind_rec(e, mode.into_non_bare(), changed)),
+            expr: Box::new(bind_rec(e, changed)),
             target_type: target_type.clone(),
         },
         Expr::IsNull { expr: e, negated } => Expr::IsNull {
-            expr: Box::new(bind_rec(e, BindNumMode::Plain, changed)),
+            expr: Box::new(bind_rec(e, changed)),
             negated: *negated,
         },
-        Expr::CountDistinct(e) => {
-            Expr::CountDistinct(Box::new(bind_rec(e, BindNumMode::Plain, changed)))
-        }
+        Expr::CountDistinct(e) => Expr::CountDistinct(Box::new(bind_rec(e, changed))),
         Expr::InList { expr: e, list } => {
-            let m = if list.iter().any(|l| matches!(l, Literal::Bool(_))) {
-                BindNumMode::EqNeq
+            let mut e_ch = false;
+            let be = bind_rec(e, &mut e_ch);
+            if e_ch {
+                *changed = true;
+            }
+            let rhs_can_bool = list.iter().any(|l| matches!(l, Literal::Bool(_)));
+            let me = if e_ch {
+                mark_bound_operand(be, rhs_can_bool, true)
             } else {
-                BindNumMode::Plain
+                be
             };
             Expr::InList {
-                expr: Box::new(bind_rec(e, m, changed)),
+                expr: Box::new(me),
                 list: list.clone(),
             }
         }
         Expr::NotInList { expr: e, list } => {
-            let m = if list.iter().any(|l| matches!(l, Literal::Bool(_))) {
-                BindNumMode::EqNeq
+            let mut e_ch = false;
+            let be = bind_rec(e, &mut e_ch);
+            if e_ch {
+                *changed = true;
+            }
+            let rhs_can_bool = list.iter().any(|l| matches!(l, Literal::Bool(_)));
+            let me = if e_ch {
+                mark_bound_operand(be, rhs_can_bool, true)
             } else {
-                BindNumMode::Plain
+                be
             };
             Expr::NotInList {
-                expr: Box::new(bind_rec(e, m, changed)),
+                expr: Box::new(me),
                 list: list.clone(),
             }
         }
@@ -31433,20 +31092,38 @@ fn bind_outer_row_in_expr(
             high,
             negated,
         } => {
-            let e_mode = if could_be_bool(low) || could_be_bool(high) {
-                BindNumMode::Wrap
+            let mut e_ch = false;
+            let mut lo_ch = false;
+            let mut hi_ch = false;
+            let be = bind_rec(e, &mut e_ch);
+            let blo = bind_rec(low, &mut lo_ch);
+            let bhi = bind_rec(high, &mut hi_ch);
+            if e_ch || lo_ch || hi_ch {
+                *changed = true;
+            }
+            let bounds_ch = lo_ch || hi_ch;
+            let e_can_bool = !expr_cannot_be_bool_by_form(&be);
+            let bounds_can_bool =
+                !expr_cannot_be_bool_by_form(&blo) || !expr_cannot_be_bool_by_form(&bhi);
+            let me = if e_ch {
+                mark_bound_operand(be, bounds_can_bool, false)
             } else {
-                BindNumMode::Plain
+                be
             };
-            let b_mode = if could_be_bool(e) {
-                BindNumMode::Wrap
+            let mlo = if bounds_ch {
+                mark_bound_operand(blo, e_can_bool, false)
             } else {
-                BindNumMode::Plain
+                blo
+            };
+            let mhi = if bounds_ch {
+                mark_bound_operand(bhi, e_can_bool, false)
+            } else {
+                bhi
             };
             Expr::Between {
-                expr: Box::new(bind_rec(e, e_mode, changed)),
-                low: Box::new(bind_rec(low, b_mode, changed)),
-                high: Box::new(bind_rec(high, b_mode, changed)),
+                expr: Box::new(me),
+                low: Box::new(mlo),
+                high: Box::new(mhi),
                 negated: *negated,
             }
         }
@@ -31454,48 +31131,140 @@ fn bind_outer_row_in_expr(
             let up = name.to_ascii_uppercase();
             let new_args: Vec<Expr> = match up.as_str() {
                 "__IN_EXPR_LIST__" | "__NOT_IN_EXPR_LIST__" if args.len() >= 2 => {
-                    let lhs_bool = could_be_bool(&args[0]);
-                    let any_rhs_bool = args[1..].iter().any(could_be_bool);
-                    let mut out = Vec::with_capacity(args.len());
-                    out.push(bind_rec(
-                        &args[0],
-                        if any_rhs_bool {
-                            BindNumMode::EqNeq
-                        } else {
-                            BindNumMode::Plain
-                        },
-                        changed,
-                    ));
-                    let lhs_tup = tuple_fn_args(&args[0]);
+                    let lhs_tup_len = tuple_fn_args(&args[0]).map(|a| a.len());
+                    let mut lhs_el_ch: Vec<bool> = Vec::new();
+                    let mut lhs_ch = false;
+                    let bound_lhs = if let Some(l_args) = tuple_fn_args(&args[0]) {
+                        let mut out_l = Vec::with_capacity(l_args.len());
+                        for la in l_args {
+                            let mut c = false;
+                            out_l.push(bind_rec(la, &mut c));
+                            if c {
+                                lhs_ch = true;
+                            }
+                            lhs_el_ch.push(c);
+                        }
+                        Expr::Function {
+                            name: "TUPLE".into(),
+                            args: out_l,
+                        }
+                    } else {
+                        bind_rec(&args[0], &mut lhs_ch)
+                    };
+                    if lhs_ch {
+                        *changed = true;
+                    }
+                    let mut bound_rhs: Vec<(Expr, bool, Option<Vec<bool>>)> =
+                        Vec::with_capacity(args.len() - 1);
                     for item in &args[1..] {
-                        if let (Some(l_args), Some(r_args)) = (lhs_tup, tuple_fn_args(item))
-                            && l_args.len() == r_args.len()
+                        if let Some(tlen) = lhs_tup_len
+                            && let Some(r_args) = tuple_fn_args(item)
+                            && r_args.len() == tlen
                         {
-                            out.push(Expr::Function {
-                                name: "TUPLE".into(),
-                                args: r_args
-                                    .iter()
-                                    .zip(l_args.iter())
-                                    .map(|(ra, la)| {
-                                        let m = if could_be_bool(la) {
-                                            BindNumMode::EqNeq
-                                        } else {
-                                            BindNumMode::Plain
-                                        };
-                                        bind_rec(ra, m, changed)
-                                    })
-                                    .collect(),
-                            });
-                        } else {
-                            out.push(bind_rec(
-                                item,
-                                if lhs_bool {
-                                    BindNumMode::EqNeq
-                                } else {
-                                    BindNumMode::Plain
+                            let mut r_ch_vec = Vec::with_capacity(tlen);
+                            let mut any_r = false;
+                            let mut out_r = Vec::with_capacity(tlen);
+                            for ra in r_args {
+                                let mut c = false;
+                                out_r.push(bind_rec(ra, &mut c));
+                                if c {
+                                    any_r = true;
+                                }
+                                r_ch_vec.push(c);
+                            }
+                            if any_r {
+                                *changed = true;
+                            }
+                            bound_rhs.push((
+                                Expr::Function {
+                                    name: "TUPLE".into(),
+                                    args: out_r,
                                 },
-                                changed,
+                                any_r,
+                                Some(r_ch_vec),
                             ));
+                        } else {
+                            let mut r_ch = false;
+                            let br = bind_rec(item, &mut r_ch);
+                            if r_ch {
+                                *changed = true;
+                            }
+                            bound_rhs.push((br, r_ch, None));
+                        }
+                    }
+                    let lhs_can_bool = !expr_cannot_be_bool_by_form(&bound_lhs);
+                    let lhs_el_can_bool: Vec<bool> = tuple_fn_args(&bound_lhs)
+                        .map(|la| la.iter().map(|e| !expr_cannot_be_bool_by_form(e)).collect())
+                        .unwrap_or_default();
+                    let any_rhs_can_bool = bound_rhs
+                        .iter()
+                        .any(|(r, _, _)| !expr_cannot_be_bool_by_form(r));
+                    let marked_lhs = if let Some(tlen) = lhs_tup_len {
+                        let Expr::Function {
+                            name: tname,
+                            args: l_args,
+                        } = bound_lhs
+                        else {
+                            unreachable!()
+                        };
+                        let marked_l: Vec<Expr> = l_args
+                            .into_iter()
+                            .enumerate()
+                            .map(|(j, la)| {
+                                if lhs_el_ch[j] {
+                                    let rhs_j_can_bool = bound_rhs.iter().any(|(r, _, _)| {
+                                        match tuple_fn_args(r) {
+                                            Some(ra) if ra.len() == tlen => {
+                                                !expr_cannot_be_bool_by_form(&ra[j])
+                                            }
+                                            _ => true,
+                                        }
+                                    });
+                                    mark_bound_operand(la, rhs_j_can_bool, true)
+                                } else {
+                                    la
+                                }
+                            })
+                            .collect();
+                        Expr::Function {
+                            name: tname,
+                            args: marked_l,
+                        }
+                    } else if lhs_ch {
+                        mark_bound_operand(bound_lhs, any_rhs_can_bool, true)
+                    } else {
+                        bound_lhs
+                    };
+                    let mut out = Vec::with_capacity(args.len());
+                    out.push(marked_lhs);
+                    for (r_expr, r_ch, r_el_ch) in bound_rhs {
+                        if let Some(el_chs) = r_el_ch {
+                            let Expr::Function {
+                                name: tname,
+                                args: r_args,
+                            } = r_expr
+                            else {
+                                unreachable!()
+                            };
+                            let marked_r: Vec<Expr> = r_args
+                                .into_iter()
+                                .enumerate()
+                                .map(|(j, ra)| {
+                                    if el_chs[j] {
+                                        mark_bound_operand(ra, lhs_el_can_bool[j], true)
+                                    } else {
+                                        ra
+                                    }
+                                })
+                                .collect();
+                            out.push(Expr::Function {
+                                name: tname,
+                                args: marked_r,
+                            });
+                        } else if r_ch {
+                            out.push(mark_bound_operand(r_expr, lhs_can_bool, true));
+                        } else {
+                            out.push(r_expr);
                         }
                     }
                     out
@@ -31503,72 +31272,61 @@ fn bind_outer_row_in_expr(
                 "NULLIF" | "EQUALS" | "NOTEQUALS" | "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM"
                     if args.len() >= 2 =>
                 {
-                    let a0_mode = if could_be_bool(&args[1]) {
-                        BindNumMode::EqNeq
-                    } else {
-                        BindNumMode::Plain
-                    };
-                    let a1_mode = if could_be_bool(&args[0]) {
-                        BindNumMode::EqNeq
-                    } else {
-                        BindNumMode::Plain
-                    };
+                    let (m0, m1) = bind_cmp_pair(&args[0], &args[1], true, changed);
                     let mut out = Vec::with_capacity(args.len());
-                    out.push(bind_rec(&args[0], a0_mode, changed));
-                    out.push(bind_rec(&args[1], a1_mode, changed));
+                    out.push(m0);
+                    out.push(m1);
                     for extra in &args[2..] {
-                        out.push(bind_rec(extra, BindNumMode::Plain, changed));
+                        out.push(bind_rec(extra, changed));
                     }
                     out
                 }
                 "__QUANTIFIED_ANY__" | "__QUANTIFIED_ALL__" if args.len() >= 3 => {
-                    let op_mode = match &args[0] {
+                    let op_is_eq = match &args[0] {
                         Expr::Literal(Literal::Str(op_s)) => match op_s.as_str() {
-                            "=" | "!=" | "<>" => Some(BindNumMode::EqNeq),
-                            "<" | "<=" | ">" | ">=" => Some(BindNumMode::Wrap),
+                            "=" | "!=" | "<>" => Some(true),
+                            "<" | "<=" | ">" | ">=" => Some(false),
                             _ => None,
                         },
                         _ => None,
                     };
                     let mut out = Vec::with_capacity(args.len());
-                    out.push(bind_rec(&args[0], BindNumMode::Plain, changed));
-                    if let Some(om) = op_mode {
-                        let rhs_could_bool = match unwrap_array_elem_exprs(Some(&args[2])) {
-                            Some(elems) => elems.iter().any(could_be_bool),
+                    out.push(bind_rec(&args[0], changed));
+                    if let Some(is_eq) = op_is_eq {
+                        let mut a1_ch = false;
+                        let mut a2_ch = false;
+                        let b1 = bind_rec(&args[1], &mut a1_ch);
+                        let b2 = bind_rec(&args[2], &mut a2_ch);
+                        if a1_ch || a2_ch {
+                            *changed = true;
+                        }
+                        let a1_can_bool = !expr_cannot_be_bool_by_form(&b1);
+                        let a2_can_bool = match unwrap_array_elem_exprs(Some(&b2)) {
+                            Some(elems) => elems.iter().any(|el| !expr_cannot_be_bool_by_form(el)),
                             None => true,
                         };
-                        out.push(bind_rec(
-                            &args[1],
-                            if rhs_could_bool {
-                                om
-                            } else {
-                                BindNumMode::Plain
-                            },
-                            changed,
-                        ));
-                        out.push(bind_rec(
-                            &args[2],
-                            if could_be_bool(&args[1]) {
-                                om
-                            } else {
-                                BindNumMode::Plain
-                            },
-                            changed,
-                        ));
+                        let m1 = if a1_ch {
+                            mark_bound_operand(b1, a2_can_bool, is_eq)
+                        } else {
+                            b1
+                        };
+                        let m2 = if a2_ch {
+                            mark_bound_operand(b2, a1_can_bool, is_eq)
+                        } else {
+                            b2
+                        };
+                        out.push(m1);
+                        out.push(m2);
                     } else {
-                        out.push(bind_rec(&args[1], BindNumMode::Plain, changed));
-                        out.push(bind_rec(&args[2], BindNumMode::Plain, changed));
+                        out.push(bind_rec(&args[1], changed));
+                        out.push(bind_rec(&args[2], changed));
                     }
                     for extra in &args[3..] {
-                        out.push(bind_rec(extra, BindNumMode::Plain, changed));
+                        out.push(bind_rec(extra, changed));
                     }
                     out
                 }
-                "TUPLE" | "ARRAY" => args.iter().map(|a| bind_rec(a, mode, changed)).collect(),
-                _ => args
-                    .iter()
-                    .map(|a| bind_rec(a, BindNumMode::Plain, changed))
-                    .collect(),
+                _ => args.iter().map(|a| bind_rec(a, changed)).collect(),
             };
             Expr::Function {
                 name: name.clone(),
@@ -31580,60 +31338,62 @@ fn bind_outer_row_in_expr(
             branches,
             else_expr,
         } => {
-            let val_mode = mode.into_non_bare();
             if let Some(op_expr) = operand {
-                let op_mode = if branches.iter().any(|(w, _)| could_be_bool(w)) {
-                    BindNumMode::EqNeq
+                let mut op_ch = false;
+                let bop = bind_rec(op_expr, &mut op_ch);
+                if op_ch {
+                    *changed = true;
+                }
+                let mut b_branches: Vec<(Expr, bool, Expr)> = Vec::with_capacity(branches.len());
+                for (w, t) in branches {
+                    let mut w_ch = false;
+                    let bw = bind_rec(w, &mut w_ch);
+                    if w_ch {
+                        *changed = true;
+                    }
+                    let bt = bind_rec(t, changed);
+                    b_branches.push((bw, w_ch, bt));
+                }
+                let op_can_bool = !expr_cannot_be_bool_by_form(&bop);
+                let any_when_can_bool = b_branches
+                    .iter()
+                    .any(|(w, _, _)| !expr_cannot_be_bool_by_form(w));
+                let mop = if op_ch {
+                    mark_bound_operand(bop, any_when_can_bool, true)
                 } else {
-                    BindNumMode::Plain
+                    bop
                 };
-                let when_mode = if could_be_bool(op_expr) {
-                    BindNumMode::EqNeq
-                } else {
-                    BindNumMode::Plain
-                };
+                let m_branches = b_branches
+                    .into_iter()
+                    .map(|(w, w_ch, t)| {
+                        let mw = if w_ch {
+                            mark_bound_operand(w, op_can_bool, true)
+                        } else {
+                            w
+                        };
+                        (mw, t)
+                    })
+                    .collect();
                 Expr::Case {
-                    operand: Some(Box::new(bind_rec(op_expr, op_mode, changed))),
-                    branches: branches
-                        .iter()
-                        .map(|(w, t)| {
-                            (
-                                bind_rec(w, when_mode, changed),
-                                bind_rec(t, val_mode, changed),
-                            )
-                        })
-                        .collect(),
-                    else_expr: else_expr
-                        .as_ref()
-                        .map(|e| Box::new(bind_rec(e, val_mode, changed))),
+                    operand: Some(Box::new(mop)),
+                    branches: m_branches,
+                    else_expr: else_expr.as_ref().map(|e| Box::new(bind_rec(e, changed))),
                 }
             } else {
                 Expr::Case {
                     operand: None,
                     branches: branches
                         .iter()
-                        .map(|(c, v)| {
-                            (
-                                bind_rec(c, BindNumMode::Plain, changed),
-                                bind_rec(v, val_mode, changed),
-                            )
-                        })
+                        .map(|(c, v)| (bind_rec(c, changed), bind_rec(v, changed)))
                         .collect(),
-                    else_expr: else_expr
-                        .as_ref()
-                        .map(|e| Box::new(bind_rec(e, val_mode, changed))),
+                    else_expr: else_expr.as_ref().map(|e| Box::new(bind_rec(e, changed))),
                 }
             }
         }
-        Expr::InSubquery { expr: e, subquery } => {
+        Expr::InSubquery { expr: e, subquery } | Expr::NotInSubquery { expr: e, subquery } => {
+            let negated = matches!(expr, Expr::NotInSubquery { .. });
             let mut merged_inner = inner_aliases.clone();
             merged_inner.extend(collect_stmt_table_aliases(subquery));
-            let lhs_mode = if subquery_output_could_be_bool(bctx.db, subquery, bctx.ctes) {
-                BindNumMode::EqNeq
-            } else {
-                BindNumMode::Plain
-            };
-            let bound_lhs = bind_rec(e, lhs_mode, changed);
             let mut sub_changed = false;
             let bound_sub = bind_outer_row_in_select_with_aliases(
                 subquery,
@@ -31645,34 +31405,65 @@ fn bind_outer_row_in_expr(
             if sub_changed {
                 *changed = true;
             }
-            Expr::InSubquery {
-                expr: Box::new(bound_lhs),
-                subquery: Box::new(bound_sub),
-            }
-        }
-        Expr::NotInSubquery { expr: e, subquery } => {
-            let mut merged_inner = inner_aliases.clone();
-            merged_inner.extend(collect_stmt_table_aliases(subquery));
-            let lhs_mode = if subquery_output_could_be_bool(bctx.db, subquery, bctx.ctes) {
-                BindNumMode::EqNeq
+            let bound_lhs = if let Some(l_args) = tuple_fn_args(e) {
+                let mut out_l = Vec::with_capacity(l_args.len());
+                for (j, la) in l_args.iter().enumerate() {
+                    let mut l_ch = false;
+                    let bl = bind_rec(la, &mut l_ch);
+                    if l_ch {
+                        *changed = true;
+                    }
+                    let proj_can_bool = if bound_sub.set_ops.is_empty()
+                        && bound_sub.projections.len() == l_args.len()
+                    {
+                        match &bound_sub.projections[j] {
+                            SelectItem::Expr { expr: pe, .. } => !expr_cannot_be_bool_by_form(pe),
+                            _ => true,
+                        }
+                    } else {
+                        true
+                    };
+                    out_l.push(if l_ch {
+                        mark_bound_operand(bl, proj_can_bool, true)
+                    } else {
+                        bl
+                    });
+                }
+                Expr::Function {
+                    name: "TUPLE".into(),
+                    args: out_l,
+                }
             } else {
-                BindNumMode::Plain
+                let mut e_ch = false;
+                let be = bind_rec(e, &mut e_ch);
+                if e_ch {
+                    *changed = true;
+                }
+                let sub_can_bool =
+                    if bound_sub.set_ops.is_empty() && bound_sub.projections.len() == 1 {
+                        match &bound_sub.projections[0] {
+                            SelectItem::Expr { expr: pe, .. } => !expr_cannot_be_bool_by_form(pe),
+                            _ => true,
+                        }
+                    } else {
+                        true
+                    };
+                if e_ch {
+                    mark_bound_operand(be, sub_can_bool, true)
+                } else {
+                    be
+                }
             };
-            let bound_lhs = bind_rec(e, lhs_mode, changed);
-            let mut sub_changed = false;
-            let bound_sub = bind_outer_row_in_select_with_aliases(
-                subquery,
-                bctx,
-                &merged_inner,
-                None,
-                &mut sub_changed,
-            );
-            if sub_changed {
-                *changed = true;
-            }
-            Expr::NotInSubquery {
-                expr: Box::new(bound_lhs),
-                subquery: Box::new(bound_sub),
+            if negated {
+                Expr::NotInSubquery {
+                    expr: Box::new(bound_lhs),
+                    subquery: Box::new(bound_sub),
+                }
+            } else {
+                Expr::InSubquery {
+                    expr: Box::new(bound_lhs),
+                    subquery: Box::new(bound_sub),
+                }
             }
         }
         Expr::Exists(subquery) => {
@@ -31705,18 +31496,7 @@ fn bind_outer_row_in_expr(
             if sub_changed {
                 *changed = true;
             }
-            let sub_expr = Expr::ScalarSubquery(Box::new(bound_sub));
-            if sub_changed
-                && mode != BindNumMode::Plain
-                && crate::cluster::apply_level::bool_number_compare_active()
-            {
-                Expr::Function {
-                    name: "IDENTITY".into(),
-                    args: vec![sub_expr],
-                }
-            } else {
-                sub_expr
-            }
+            Expr::ScalarSubquery(Box::new(bound_sub))
         }
         other => other.clone(),
     }
@@ -31729,78 +31509,29 @@ fn bind_outer_row_in_select_with_aliases(
     inner_cols: Option<&HashSet<String>>,
     changed: &mut bool,
 ) -> SelectStmt {
-    let level_cols = BindLevelCols::from_select(bctx.db, sub, bctx.ctes);
     let mut bound = sub.clone();
     for p in &mut bound.projections {
         if let SelectItem::Expr { expr, .. } = p {
-            *expr = bind_outer_row_in_expr(
-                expr,
-                bctx,
-                inner_aliases,
-                inner_cols,
-                &level_cols,
-                BindNumMode::Plain,
-                changed,
-            );
+            *expr = bind_outer_row_in_expr(expr, bctx, inner_aliases, inner_cols, changed);
         }
     }
     if let Some(ref mut w) = bound.where_clause {
-        *w = bind_outer_row_in_expr(
-            w,
-            bctx,
-            inner_aliases,
-            inner_cols,
-            &level_cols,
-            BindNumMode::Plain,
-            changed,
-        );
+        *w = bind_outer_row_in_expr(w, bctx, inner_aliases, inner_cols, changed);
     }
     for j in &mut bound.joins {
         if let Some(ref mut on_e) = j.on {
-            *on_e = bind_outer_row_in_expr(
-                on_e,
-                bctx,
-                inner_aliases,
-                inner_cols,
-                &level_cols,
-                BindNumMode::Plain,
-                changed,
-            );
+            *on_e = bind_outer_row_in_expr(on_e, bctx, inner_aliases, inner_cols, changed);
         }
     }
     for ge in &mut bound.group_by_exprs {
-        *ge = bind_outer_row_in_expr(
-            ge,
-            bctx,
-            inner_aliases,
-            inner_cols,
-            &level_cols,
-            BindNumMode::Plain,
-            changed,
-        );
+        *ge = bind_outer_row_in_expr(ge, bctx, inner_aliases, inner_cols, changed);
     }
     if let Some(ref mut h) = bound.having {
-        *h = bind_outer_row_in_expr(
-            h,
-            bctx,
-            inner_aliases,
-            inner_cols,
-            &level_cols,
-            BindNumMode::Plain,
-            changed,
-        );
+        *h = bind_outer_row_in_expr(h, bctx, inner_aliases, inner_cols, changed);
     }
     for ob in &mut bound.order_by {
         if let Some(ref mut e) = ob.expr {
-            *e = bind_outer_row_in_expr(
-                e,
-                bctx,
-                inner_aliases,
-                inner_cols,
-                &level_cols,
-                BindNumMode::Plain,
-                changed,
-            );
+            *e = bind_outer_row_in_expr(e, bctx, inner_aliases, inner_cols, changed);
         }
     }
     for (_, right) in &mut bound.set_ops {
@@ -31845,8 +31576,6 @@ fn eval_correlated_subquery_rows(
     let inner_aliases = collect_stmt_table_aliases(subquery);
     let inner_cols = resolve_known_inner_cols(db, subquery, ctes);
     let bctx = OuterBindCtx {
-        db,
-        ctes,
         outer_row,
         outer_aliases,
     };
@@ -36146,9 +35875,20 @@ fn substitute_precomputed_subqueries_in_expr(
             substitute_precomputed_subqueries_in_expr(low, ctx, changed);
             substitute_precomputed_subqueries_in_expr(high, ctx, changed);
         }
-        Expr::Function { args, .. } => {
-            for a in args {
+        Expr::Function { name, args } => {
+            for a in args.iter_mut() {
                 substitute_precomputed_subqueries_in_expr(a, ctx, changed);
+            }
+            if name.eq_ignore_ascii_case(crate::query::planner::UNWRITTEN_VALUE_FN)
+                && args.len() == 1
+                && matches!(
+                    args[0],
+                    Expr::Literal(Literal::Str(_) | Literal::Bool(_) | Literal::Null)
+                )
+            {
+                let inner = std::mem::replace(&mut args[0], Expr::Literal(Literal::Null));
+                *expr = inner;
+                *changed = true;
             }
         }
         Expr::Case {
@@ -37536,6 +37276,7 @@ fn match_corr_scalar_cmp(expr: &Expr) -> Option<(Expr, BinOp, f64, &SelectStmt)>
         return None;
     }
     fn extract_scaled_sub(e: &Expr) -> Option<(f64, &SelectStmt)> {
+        let e = crate::query::planner::without_mark(e);
         if let Expr::ScalarSubquery(sub) = e {
             return Some((1.0, sub.as_ref()));
         }
@@ -40822,7 +40563,10 @@ fn decorrelate_where_subqueries(
                     ])),
                     _ => {
                         let cop = VjCmpOp::from_binop(*op)?;
-                        match (left.as_ref(), right.as_ref()) {
+                        match (
+                            crate::query::planner::without_mark(left),
+                            crate::query::planner::without_mark(right),
+                        ) {
                             (Expr::Column(lc), Expr::Literal(lit)) => {
                                 let (_, cn, kind, is_ts) = resolve_col(lc)?;
                                 Some(VjBoolExpr::CmpColLit {
@@ -54238,7 +53982,7 @@ fn replace_agg_subexprs_with_cached(expr: &Expr, row: &RowMap) -> Expr {
             let key = format!("__wagg_{expr:?}");
             if let Some(v) = row.get(&key) {
                 return if crate::cluster::apply_level::bool_number_compare_active() {
-                    unwritten_number_expr(v.clone())
+                    mark_window_agg_val(v.clone())
                 } else {
                     json_to_literal_expr(v.clone())
                 };
@@ -56308,6 +56052,8 @@ fn compare_sql_pred_exprs_in_row(
         }
         return Some(SqlPredCmp::Ordered(ord));
     }
+    let left = crate::query::planner::without_mark(left);
+    let right = crate::query::planner::without_mark(right);
     let lt_ty = match row {
         Some(r) => expr_effective_temporal_type(left, r, ctx),
         None => expr_temporal_type(left, ctx),
@@ -57069,6 +56815,7 @@ fn in_subquery_matches(
             return true;
         }
     }
+    let lhs = crate::query::planner::without_mark(lhs);
     let Some(index) = ctx
         .extras
         .as_ref()
@@ -57516,6 +57263,8 @@ fn eval_literal_list(
     if matches!(value, JsonValue::Null) {
         return JsonValue::Null;
     }
+    let lhs_raw = lhs;
+    let lhs = crate::query::planner::without_mark(lhs);
     let is_tid = ctx.normalize_otel_trace_id && expr_is_trace_id_col(lhs);
     let lhs_scale = ctx.comparison_sources.operand_scale(lhs);
     let lhs_already_ns = lhs_scale == OperandScale::AlreadyUnixNs;
@@ -57596,7 +57345,7 @@ fn eval_literal_list(
             (JsonValue::String(_), Literal::Str(_)) => {
                 trace_id_json_eq(value, &ast_literal_to_json(item))
             }
-            _ => val_eq_sql(value, &ast_literal_to_json(item), lhs, &rhs_lit_expr, ctx),
+            _ => val_eq_sql(value, &ast_literal_to_json(item), lhs_raw, &rhs_lit_expr, ctx),
         };
         if hit {
             return JsonValue::Bool(!negated);
@@ -57615,21 +57364,12 @@ pub(crate) fn outside_attribute_range(
     sources: &ComparisonSources,
 ) -> bool {
     let active = crate::cluster::apply_level::bool_number_compare_active();
-    let (bound, unwritten) = if active {
-        match bound {
-            Expr::Function { name, args }
-                if name.eq_ignore_ascii_case("IDENTITY") && args.len() == 1 =>
-            {
-                (&args[0], true)
-            }
-            _ => (bound, false),
-        }
-    } else {
-        (bound, false)
-    };
-    if !matches!(bound, Expr::Literal(Literal::Int(_) | Literal::Float(_)))
+    let unmarked = crate::query::planner::without_mark(bound);
+    let marked = !std::ptr::eq(unmarked, bound);
+    let effective_bound = if active { unmarked } else { bound };
+    if !matches!(effective_bound, Expr::Literal(Literal::Int(_) | Literal::Float(_)))
         || matches!(value, JsonValue::Int(_) | JsonValue::Float(_))
-        || (!unwritten && active && matches!(value, JsonValue::Bool(_)))
+        || (!marked && active && matches!(value, JsonValue::Bool(_)))
     {
         return false;
     }
@@ -62383,7 +62123,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     _ => eval_expr(&args[1], row, ctx),
                 }
             }
-            "TONULLABLE" | "ASSUMENOTNULL" | "IDENTITY" => args
+            "TONULLABLE" | "ASSUMENOTNULL" | "IDENTITY" | "UNWRITTEN_VALUE" => args
                 .first()
                 .map(|a| eval_expr(a, row, ctx))
                 .unwrap_or(JsonValue::Null),
@@ -72097,7 +71837,7 @@ fn infer_sort_expr_type_with_aliases(
                     }
                     acc
                 }
-                "NULLIF" | "TONULLABLE" | "ASSUMENOTNULL" | "IDENTITY" => {
+                "NULLIF" | "TONULLABLE" | "ASSUMENOTNULL" | "IDENTITY" | "UNWRITTEN_VALUE" => {
                     args.first().and_then(|a| {
                         infer_sort_expr_type_with_aliases(
                             a,
@@ -74633,28 +74373,6 @@ fn json_to_literal_expr(v: JsonValue) -> Expr {
                 args,
             }
         }
-    }
-}
-
-fn unwritten_number_expr(v: JsonValue) -> Expr {
-    match v {
-        JsonValue::Int(i) => Expr::Function {
-            name: "IDENTITY".into(),
-            args: vec![Expr::Literal(Literal::Int(i))],
-        },
-        JsonValue::UInt(u) => Expr::Function {
-            name: "IDENTITY".into(),
-            args: vec![Expr::Literal(Literal::UInt(u))],
-        },
-        JsonValue::Float(f) => Expr::Function {
-            name: "IDENTITY".into(),
-            args: vec![Expr::Literal(Literal::Float(f))],
-        },
-        JsonValue::Array(arr) => Expr::Function {
-            name: "ARRAY".into(),
-            args: arr.into_iter().map(unwritten_number_expr).collect(),
-        },
-        other => json_to_literal_expr(other),
     }
 }
 
@@ -95125,8 +94843,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                 let Expr::Column(c) = inner.as_ref() else {
                     return None;
                 };
-                let (Expr::Literal(lo_l), Expr::Literal(hi_l)) = (low.as_ref(), high.as_ref())
-                else {
+                let (Expr::Literal(lo_l), Expr::Literal(hi_l)) = (
+                    crate::query::planner::without_mark(low),
+                    crate::query::planner::without_mark(high),
+                ) else {
                     return None;
                 };
                 let (ri, cn, kind) = resolve_qual_col(c)?;
@@ -95269,7 +94989,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                 }
                 _ => {
                     let cop = VjCmpOp::from_binop(*op)?;
-                    match (left.as_ref(), right.as_ref()) {
+                    match (
+                        crate::query::planner::without_mark(left),
+                        crate::query::planner::without_mark(right),
+                    ) {
                         (Expr::Column(lc), Expr::Literal(lit)) => {
                             let (ri, cn, kind) = resolve_qual_col(lc)?;
                             let is_ts = vj_col_is_temporal(ctx_extras, lc, &cn);
@@ -101319,7 +101042,10 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                             }
                             Some(vlit)
                         };
-                    match (left.as_ref(), right.as_ref()) {
+                    match (
+                        crate::query::planner::without_mark(left),
+                        crate::query::planner::without_mark(right),
+                    ) {
                         (Expr::Column(c), Expr::Literal(lit)) => {
                             let (ri, cn, kind) = resolve_col(c)?;
                             let vlit = normalize_lit_for_col(lit, ri, &cn, kind)?;
@@ -103299,7 +103025,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
         false
     };
     let extract_int_lit = |e: &Expr| -> Option<i64> {
-        match e {
+        match crate::query::planner::without_mark(e) {
             Expr::Literal(Literal::Int(v)) => Some(*v),
             Expr::UnaryNeg(inner_e) => match inner_e.as_ref() {
                 Expr::Literal(Literal::Int(v)) => v.checked_neg(),
@@ -104633,6 +104359,7 @@ enum VecPred {
         key: String,
         op: crate::query::simd::SimdCmpOp,
         val: AttrProbe,
+        written: bool,
     },
 }
 
@@ -105162,10 +104889,19 @@ fn fold_const_vec_casts_and_dt(expr: Expr) -> Expr {
         Expr::Function { name, args } if name.eq_ignore_ascii_case("TOTYPENAME") => {
             Expr::Function { name, args }
         }
-        Expr::Function { name, args } => Expr::Function {
-            name,
-            args: args.into_iter().map(fold_const_vec_casts_and_dt).collect(),
-        },
+        Expr::Function { name, args } => {
+            let args: Vec<Expr> = args.into_iter().map(fold_const_vec_casts_and_dt).collect();
+            if name.eq_ignore_ascii_case(crate::query::planner::UNWRITTEN_VALUE_FN)
+                && args.len() == 1
+                && matches!(
+                    args[0],
+                    Expr::Literal(Literal::Str(_) | Literal::Bool(_) | Literal::Null)
+                )
+            {
+                return args.into_iter().next().unwrap();
+            }
+            Expr::Function { name, args }
+        }
         Expr::Case {
             operand,
             branches,
@@ -105205,6 +104941,7 @@ fn fold_const_vec_casts_and_dt(expr: Expr) -> Expr {
 
 #[inline]
 fn unwrap_vec_pred_lit(expr: &Expr) -> Option<Literal> {
+    let expr = crate::query::planner::without_mark(expr);
     match expr {
         Expr::Literal(l) => Some(l.clone()),
         Expr::Cast { .. } | Expr::Function { .. } | Expr::Binary { .. }
@@ -105301,11 +105038,13 @@ fn attr_num_pred(
     key: String,
     op: crate::query::simd::SimdCmpOp,
     lit: &Literal,
+    written: bool,
 ) -> Option<VecPred> {
     Some(VecPred::AttrNumCmp {
         key,
         op,
         val: AttrProbe::from_literal(lit)?,
+        written,
     })
 }
 
@@ -106726,14 +106465,24 @@ fn compile_vec_pred(
                 }
             }
             let cmp = binop_to_simd_cmp(*op)?;
-            let (col_expr, lit_owned, effective_cmp) = match (
+            let (col_expr, lit_owned, effective_cmp, lit_written) = match (
                 left.as_ref(),
                 unwrap_vec_pred_lit(right),
                 unwrap_vec_pred_lit(left),
                 right.as_ref(),
             ) {
-                (lhs, Some(l), _, _) => (lhs, l, cmp),
-                (_, _, Some(l), rhs) => (rhs, l, flip_simd_cmp(cmp)),
+                (lhs, Some(l), _, _) => (
+                    lhs,
+                    l,
+                    cmp,
+                    !crate::query::planner::is_unwritten_mark(right),
+                ),
+                (_, _, Some(l), rhs) => (
+                    rhs,
+                    l,
+                    flip_simd_cmp(cmp),
+                    !crate::query::planner::is_unwritten_mark(left),
+                ),
                 _ => return None,
             };
             let lit = &lit_owned;
@@ -106783,13 +106532,16 @@ fn compile_vec_pred(
                                         | crate::query::simd::SimdCmpOp::Neq
                                 ) =>
                         {
+                            if !lit_written {
+                                return None;
+                            }
                             Some(VecPred::AttrBoolCmp {
                                 key: clean,
                                 eq: matches!(effective_cmp, crate::query::simd::SimdCmpOp::Eq),
                                 val: *i != 0,
                             })
                         }
-                        _ => attr_num_pred(clean, effective_cmp, lit),
+                        _ => attr_num_pred(clean, effective_cmp, lit, lit_written),
                     }
                 }
                 Expr::Column(c) => {
@@ -106915,7 +106667,7 @@ fn compile_vec_pred(
                                 }),
                                 _ => None,
                             },
-                            _ => attr_num_pred(cl, effective_cmp, lit),
+                            _ => attr_num_pred(cl, effective_cmp, lit, lit_written),
                         }
                     } else {
                         None
@@ -106972,13 +106724,16 @@ fn compile_vec_pred(
                                         | crate::query::simd::SimdCmpOp::Neq
                                 ) =>
                         {
+                            if !lit_written {
+                                return None;
+                            }
                             Some(VecPred::AttrBoolCmp {
                                 key: clean,
                                 eq: matches!(effective_cmp, crate::query::simd::SimdCmpOp::Eq),
                                 val: *i != 0,
                             })
                         }
-                        _ => attr_num_pred(clean, effective_cmp, lit),
+                        _ => attr_num_pred(clean, effective_cmp, lit, lit_written),
                     }
                 }
                 _ => None,
@@ -107653,14 +107408,15 @@ fn attr_probe_matches(
     value: &JsonValue,
     op: crate::query::simd::SimdCmpOp,
     probe: AttrProbe,
+    written: bool,
 ) -> bool {
     use crate::query::simd::SimdCmpOp;
     use crate::query::spill::cmp_json_total;
     let ord = match (value, probe) {
         (JsonValue::String(text), _) => return attr_text_matches_number(text, op, probe),
         (JsonValue::Bool(b), _) => {
-            if crate::cluster::apply_level::bool_number_compare_active() {
-                return attr_probe_matches(&JsonValue::Int(i64::from(*b)), op, probe);
+            if written && crate::cluster::apply_level::bool_number_compare_active() {
+                return attr_probe_matches(&JsonValue::Int(i64::from(*b)), op, probe, written);
             }
             return matches!(op, SimdCmpOp::Neq);
         }
@@ -107714,7 +107470,7 @@ fn attr_text_matches_number(
         };
     }
     match parse_comparison_number(text) {
-        Some(number) => attr_probe_matches(&number, op, probe),
+        Some(number) => attr_probe_matches(&number, op, probe, false),
         None => matches!(op, SimdCmpOp::Neq),
     }
 }
@@ -108379,17 +108135,24 @@ fn eval_vec_pred_bitmask(
             }
             mask
         }
-        VecPred::AttrNumCmp { key, op, val } => {
+        VecPred::AttrNumCmp {
+            key,
+            op,
+            val,
+            written,
+        } => {
             use crate::storage::attr_store::DecodedAttrColRepr as Repr;
             let mut mask = vec![0u64; words];
             if let Some(col) = shredded.get(key) {
                 match (&col.repr, *val) {
                     (Repr::Bools { row_ids, vals }, _)
-                        if crate::cluster::apply_level::bool_number_compare_active() =>
+                        if *written && crate::cluster::apply_level::bool_number_compare_active() =>
                     {
                         for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
                             let idx = rid as usize;
-                            if idx < n && attr_probe_matches(&JsonValue::Bool(v), *op, *val) {
+                            if idx < n
+                                && attr_probe_matches(&JsonValue::Bool(v), *op, *val, *written)
+                            {
                                 mask[idx / 64] |= 1u64 << (idx & 63);
                             }
                         }
@@ -108412,7 +108175,9 @@ fn eval_vec_pred_bitmask(
                         col.eval_num_cmp_mask(*op, i as f64, n, &mut mask);
                     }
                     _ => {
-                        eval_attr_value_mask(col, n, &mut mask, |v| attr_probe_matches(v, *op, *val));
+                        eval_attr_value_mask(col, n, &mut mask, |v| {
+                            attr_probe_matches(v, *op, *val, *written)
+                        });
                     }
                 }
             }
@@ -108661,8 +108426,13 @@ where
             Some(v) if !matches!(v, JsonValue::Null) => regex.is_match(&format_cell(v)) ^ *negated,
             _ => false,
         },
-        VecPred::AttrNumCmp { key, op, val } => match resolve_attr(key).as_deref() {
-            Some(value) => attr_probe_matches(value, *op, *val),
+        VecPred::AttrNumCmp {
+            key,
+            op,
+            val,
+            written,
+        } => match resolve_attr(key).as_deref() {
+            Some(value) => attr_probe_matches(value, *op, *val, *written),
             None => false,
         },
     }
@@ -128726,6 +128496,9 @@ fn collect_vm_column_refs(
         }
         Expr::Function { name, args, .. } => {
             let up = name.to_ascii_uppercase();
+            if up == crate::query::planner::UNWRITTEN_VALUE_FN && args.len() == 1 {
+                return collect_vm_column_refs(&args[0], out, has_div, has_float_literal);
+            }
             if !matches!(up.as_str(), "ABS" | "ROUND" | "COALESCE" | "IFNULL" | "NVL") {
                 return false;
             }
@@ -134420,9 +134193,100 @@ fn take_external_filter(
     } else {
         let pushed = expr_to_external_predicate(&expr, table_alias);
         if pushed.is_none() {
-            *predicate = Some(expr);
+            *predicate = Some(guard_marked_external_filter(expr, table_alias));
         }
         pushed
+    }
+}
+
+fn guard_marked_external_filter(expr: Expr, table_alias: Option<&str>) -> Expr {
+    let wrap_bool_guard = |col_raw: String, inner: Expr| Expr::Case {
+        operand: None,
+        branches: vec![(
+            Expr::Function {
+                name: "__IS_BOOL".into(),
+                args: vec![Expr::Column(col_raw)],
+            },
+            Expr::Literal(Literal::Null),
+        )],
+        else_expr: Some(Box::new(inner)),
+    };
+    match expr {
+        Expr::Binary {
+            left,
+            op: op @ (BinOp::And | BinOp::Or),
+            right,
+        } => Expr::Binary {
+            left: Box::new(guard_marked_external_filter(*left, table_alias)),
+            op,
+            right: Box::new(guard_marked_external_filter(*right, table_alias)),
+        },
+        Expr::Not(inner) => Expr::Not(Box::new(guard_marked_external_filter(*inner, table_alias))),
+        Expr::Binary { left, op, right }
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Neq | BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le
+            ) =>
+        {
+            let has_mark = crate::query::planner::is_unwritten_mark(&left)
+                || crate::query::planner::is_unwritten_mark(&right);
+            let guarded_col = if has_mark {
+                match (
+                    crate::query::planner::without_mark(&left),
+                    crate::query::planner::without_mark(&right),
+                ) {
+                    (Expr::Column(c), Expr::Literal(l)) | (Expr::Literal(l), Expr::Column(c))
+                        if !matches!(l, Literal::Null)
+                            && strip_external_col_alias(c, table_alias).is_some() =>
+                    {
+                        Some(c.clone())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let rebuilt = Expr::Binary { left, op, right };
+            match guarded_col {
+                Some(col_raw) => wrap_bool_guard(col_raw, rebuilt),
+                None => rebuilt,
+            }
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            negated,
+        } => {
+            let has_mark = crate::query::planner::is_unwritten_mark(&low)
+                || crate::query::planner::is_unwritten_mark(&high);
+            let guarded_col = if has_mark
+                && let Expr::Column(c) = inner.as_ref()
+                && matches!(
+                    (
+                        crate::query::planner::without_mark(&low),
+                        crate::query::planner::without_mark(&high),
+                    ),
+                    (Expr::Literal(_), Expr::Literal(_))
+                )
+                && strip_external_col_alias(c, table_alias).is_some()
+            {
+                Some(c.clone())
+            } else {
+                None
+            };
+            let rebuilt = Expr::Between {
+                expr: inner,
+                low,
+                high,
+                negated,
+            };
+            match guarded_col {
+                Some(col_raw) => wrap_bool_guard(col_raw, rebuilt),
+                None => rebuilt,
+            }
+        }
+        other => other,
     }
 }
 
@@ -153317,8 +153181,8 @@ mod tests {
                     SimdCmpOp::Ge,
                 ] {
                     assert_eq!(
-                        attr_probe_matches(&jv, op, AttrProbe::SmallInt(target)),
-                        attr_probe_matches(&jv, op, AttrProbe::Number(target as f64)),
+                        attr_probe_matches(&jv, op, AttrProbe::SmallInt(target), true),
+                        attr_probe_matches(&jv, op, AttrProbe::Number(target as f64), true),
                         "val={val:?} target={target} op={op:?}"
                     );
                 }
@@ -161026,13 +160890,10 @@ mod tests {
         // Bullet 5a: e.start_ns > s.start_ns still carries min_start_ns at level 3 (and nested).
         {
             let _l3 = ApplyLevelScope::enter(3);
-            let empty_ctes = CteMap::new();
             let mut outer_row = RowMap::new();
             outer_row.insert("start_ns".into(), Int(1_700_000_000_000_000_100));
             let outer_aliases = vec!["s".to_string()];
             let bctx = OuterBindCtx {
-                db: &db,
-                ctes: &empty_ctes,
                 outer_row: &outer_row,
                 outer_aliases: &outer_aliases,
             };
@@ -161224,20 +161085,18 @@ mod tests {
                     );
                 }
 
-                // 3) ok = true vs identity(0): levels 1 and 2 delete (v1.13.2).
-                if matches!(level_opt, Some(1 | 2)) {
-                    db.query("DELETE FROM spans WHERE attributes.ok > identity(0)")
-                        .unwrap();
-                    let ok_cnt = db
-                        .query("SELECT count(*) FROM spans WHERE name = 's_ok'")
-                        .unwrap()
-                        .rows;
-                    assert_eq!(
-                        ok_cnt,
-                        vec![vec![Int(0)]],
-                        "{phase} {tag}: attributes.ok > identity(0)"
-                    );
-                }
+                // 3) ok = true vs identity(0): levels 1, 2, 3 and direct all delete (v1.13.2).
+                db.query("DELETE FROM spans WHERE attributes.ok > identity(0)")
+                    .unwrap();
+                let ok_cnt = db
+                    .query("SELECT count(*) FROM spans WHERE name = 's_ok'")
+                    .unwrap()
+                    .rows;
+                assert_eq!(
+                    ok_cnt,
+                    vec![vec![Int(0)]],
+                    "{phase} {tag}: attributes.ok > identity(0)"
+                );
 
                 drop(_scope);
                 drop(db);
@@ -161280,6 +161139,817 @@ mod tests {
                     "{phase} L{level}: SELECT * over t_alias AS o(id, n, ok) must return 1 row"
                 );
             }
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outer_operand_marked_once() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use JsonValue::{Bool, Float, Int};
+        use arrow_array::{BooleanArray, Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+
+        let dir = test_temp_dir("outer_operand_marked_once");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.external_access_policy = Some(
+            crate::storage::external_lake::ExternalAccessPolicy::with_local_root(&dir),
+        );
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE TABLE o_m (id Int64, n Int64, x Float64, s String, ok Bool, k Int64, t0 Int64) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO o_m VALUES \
+             (1, 5, 0.06, '1', true, 1, 1700000000000000000), \
+             (2, 1, 0.06, '1', true, 1, 1700000000000000000)",
+        )
+        .unwrap();
+
+        db.query("CREATE TABLE f_m (id Int64, ok Bool, x Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO f_m VALUES (1, true, 5)").unwrap();
+
+        db.query("CREATE TABLE g_m (id Int64, n Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO g_m VALUES (1, 1), (2, 1)").unwrap();
+
+        // Write a Parquet file with a Bool column `ok` for Case 13.
+        let pq_path = dir.join("case13_bool.parquet");
+        {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("ok", DataType::Boolean, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![1i64, 2i64])),
+                    Arc::new(BooleanArray::from(vec![true, false])),
+                ],
+            )
+            .unwrap();
+            let file = std::fs::File::create(&pq_path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let pq_uri = pq_path.to_string_lossy().replace('\'', "''");
+
+        let make_span = |version_end_ns: u64| {
+            let mut sp = Span {
+                trace_id: TraceId([0x41; 16]),
+                span_id: SpanId([0x41; 8]),
+                name: "s_mark".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: version_end_ns,
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("score".into(), JsonValue::String("n/a".into()));
+            sp.attributes.insert("ok".into(), Bool(true));
+            sp.attributes.insert("price".into(), Float(0.07));
+            sp
+        };
+        // Initial ingest (memtable phase)
+        db.ingest_spans(vec![make_span(1_700_000_000_000_001_000)])
+            .unwrap();
+
+        db.create_role(crate::security::RoleDef {
+            role_name: "mark_reader".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: std::collections::HashSet::from([
+                "o_m".to_string(),
+                "f_m".to_string(),
+                "g_m".to_string(),
+                "spans".to_string(),
+            ]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+
+        let run_q = |sql: &str, role: Option<&str>| -> Vec<Vec<JsonValue>> {
+            match role {
+                Some(r) => db.query_as_role(sql, Some(r)).unwrap().rows,
+                None => db.query(sql).unwrap().rows,
+            }
+        };
+
+        for phase in ["before_flush", "after_flush_lww_dedup", "after_compaction"] {
+            if phase == "after_flush_lww_dedup" {
+                for t in ["o_m", "f_m", "g_m"] {
+                    db.custom_tables().flush_table(t).unwrap();
+                }
+                db.flush().unwrap();
+                // Second version of the same span key in a second flushed segment activates read-time LWW dedup.
+                db.ingest_spans(vec![make_span(1_700_000_000_000_002_000)])
+                    .unwrap();
+                db.flush().unwrap();
+            } else if phase == "after_compaction" {
+                db.compact().unwrap();
+            }
+
+            // Case 13 at levels 1, 2, 3 and direct.
+            for lvl_opt in [Some(1u32), Some(2u32), Some(3u32), None] {
+                let _sc = lvl_opt.map(ApplyLevelScope::enter);
+                let tag = format!("{phase}_c13_{lvl_opt:?}");
+                assert_eq!(
+                    db.query(&format!(
+                        "SELECT count(*) FROM o_m o WHERE EXISTS \
+                         (SELECT 1 FROM parquet('{pq_uri}') l WHERE l.ok > o.n)"
+                    ))
+                    .unwrap()
+                    .rows,
+                    vec![vec![Int(0)]],
+                    "{tag}: parquet l.ok > o.n"
+                );
+                assert_eq!(
+                    db.query(&format!(
+                        "SELECT count(*) FROM o_m o WHERE EXISTS \
+                         (SELECT 1 FROM parquet('{pq_uri}') l WHERE l.ok = o.n)"
+                    ))
+                    .unwrap()
+                    .rows,
+                    vec![vec![Int(0)]],
+                    "{tag}: parquet l.ok = o.n"
+                );
+            }
+
+            for level in [1u32, 2u32, 3u32] {
+                let _sc = ApplyLevelScope::enter(level);
+                for role in [None, Some("mark_reader")] {
+                    let tag = format!("{phase}_L{level}_role={role:?}");
+
+                    // Case 2: folded arithmetic/negation/cast/BETWEEN on outer value (no 22P02, no wrong match, price found).
+                    for (name, sql, exp) in [
+                        (
+                            "score > o.n - 1",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 5 AND EXISTS \
+                             (SELECT 1 FROM spans s WHERE s.attributes.score > o.n - 1)",
+                            0i64,
+                        ),
+                        (
+                            "score > -o.n",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 5 AND EXISTS \
+                             (SELECT 1 FROM spans s WHERE s.attributes.score > -o.n)",
+                            0i64,
+                        ),
+                        (
+                            "score > o.n * 2",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 5 AND EXISTS \
+                             (SELECT 1 FROM spans s WHERE s.attributes.score > o.n * 2)",
+                            0i64,
+                        ),
+                        (
+                            "score > CAST(o.n AS Float64)",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 5 AND EXISTS \
+                             (SELECT 1 FROM spans s WHERE s.attributes.score > CAST(o.n AS Float64))",
+                            0i64,
+                        ),
+                        (
+                            "score BETWEEN o.n - 1 AND o.n + 1",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 5 AND EXISTS \
+                             (SELECT 1 FROM spans s WHERE s.attributes.score BETWEEN o.n - 1 AND o.n + 1)",
+                            0i64,
+                        ),
+                        (
+                            "ok > o.n - 1",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 5 AND EXISTS \
+                             (SELECT 1 FROM spans s WHERE s.attributes.ok > o.n - 1)",
+                            0i64,
+                        ),
+                        (
+                            "price <= o.x + 0.01",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 5 AND EXISTS \
+                             (SELECT 1 FROM spans s WHERE s.attributes.price <= o.x + 0.01)",
+                            1i64,
+                        ),
+                        // Case 3: Bool column against outer number/CAST/IN/tuple/scalar subquery
+                        (
+                            "f.ok = o.n",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 1 AND EXISTS \
+                             (SELECT 1 FROM f_m f WHERE f.ok = o.n)",
+                            0i64,
+                        ),
+                        (
+                            "f.ok = CAST(o.s AS Int64)",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 1 AND EXISTS \
+                             (SELECT 1 FROM f_m f WHERE f.ok = CAST(o.s AS Int64))",
+                            0i64,
+                        ),
+                        (
+                            "f.ok = CAST(o.ok AS Int64)",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 1 AND EXISTS \
+                             (SELECT 1 FROM f_m f WHERE f.ok = CAST(o.ok AS Int64))",
+                            0i64,
+                        ),
+                        (
+                            "f.ok != o.n",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 1 AND EXISTS \
+                             (SELECT 1 FROM f_m f WHERE f.ok != o.n)",
+                            1i64,
+                        ),
+                        (
+                            "f.ok IN (o.n, 7)",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 1 AND EXISTS \
+                             (SELECT 1 FROM f_m f WHERE f.ok IN (o.n, 7))",
+                            0i64,
+                        ),
+                        (
+                            "(f.ok, f.x) = (o.n, 5)",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 1 AND EXISTS \
+                             (SELECT 1 FROM f_m f WHERE (f.ok, f.x) = (o.n, 5))",
+                            0i64,
+                        ),
+                        (
+                            "f.ok = (SELECT max(g.n) ...)",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 1 AND EXISTS \
+                             (SELECT 1 FROM f_m f WHERE f.ok = (SELECT max(g.n) FROM g_m g WHERE g.id = o.id))",
+                            0i64,
+                        ),
+                        // Last four: NOT BETWEEN, mirror, INTERVAL, CASE
+                        (
+                            "attributes.ok NOT BETWEEN o.n AND 0.5",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 5 AND EXISTS \
+                             (SELECT 1 FROM spans s WHERE s.attributes.ok NOT BETWEEN o.n AND 0.5)",
+                            0i64,
+                        ),
+                        (
+                            "attributes.ok NOT BETWEEN 0.5 AND o.n",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 5 AND EXISTS \
+                             (SELECT 1 FROM spans s WHERE s.attributes.ok NOT BETWEEN 0.5 AND o.n)",
+                            0i64,
+                        ),
+                        (
+                            "f.ok < o.t0 + INTERVAL 1 DAY",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 1 AND EXISTS \
+                             (SELECT 1 FROM f_m f WHERE f.ok < o.t0 + INTERVAL 1 DAY)",
+                            0i64,
+                        ),
+                        (
+                            "f.ok = CASE WHEN o.k = 2 THEN f.id ELSE o.n END",
+                            "SELECT count(*) FROM o_m o WHERE o.n = 1 AND EXISTS \
+                             (SELECT 1 FROM f_m f WHERE f.ok = CASE WHEN o.k = 2 THEN f.id ELSE o.n END)",
+                            0i64,
+                        ),
+                    ] {
+                        assert_eq!(
+                            run_q(sql, role),
+                            vec![vec![Int(exp)]],
+                            "{tag}: {name}"
+                        );
+                    }
+                }
+            }
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outer_numbers_keep_scans() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use JsonValue::{Bool, Float, Int};
+
+        let dir = test_temp_dir("outer_numbers_keep_scans");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let hour_ns: u64 = 3_600_000_000_000;
+        let base_hr: u64 = 1_700_002_800_000_000_000; // exact hour multiple (1700002800 % 3600 == 0)
+        assert_eq!(base_hr % hour_ns, 0);
+
+        // Create hourly incremental MV on spans BEFORE ingest so whole-hour windows can rewrite via MV.
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_hourly_spans ENGINE = AggregatingMergeTree() ORDER BY hr \
+             AS SELECT toStartOfHour(start_ns) AS hr, countState() AS cnt \
+             FROM spans GROUP BY toStartOfHour(start_ns)",
+        )
+        .unwrap();
+
+        let make_span = |sid: u8, start_ns: u64, dur_ns: u64, cost: f64, score: JsonValue| {
+            let mut sp = Span {
+                trace_id: TraceId([sid; 16]),
+                span_id: SpanId([sid; 8]),
+                name: format!("sp_{sid}"),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns,
+                end_ns: start_ns + dur_ns,
+                cost_usd: cost,
+                ..Default::default()
+            };
+            sp.attributes.insert("score".into(), score);
+            sp
+        };
+        db.ingest_spans(vec![
+            make_span(1, base_hr + 1_000_000, 200_000_000, 0.50, Float(10.0)),
+            make_span(2, base_hr + hour_ns + 1_000_000, 50_000_000, 0.10, Bool(true)),
+        ])
+        .unwrap();
+
+        db.query(
+            "CREATE TABLE windows (id Int64, t0 Int64, t1 Int64, lat Float64, min_cost Float64) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(&format!(
+            "INSERT INTO windows VALUES \
+             (1, {base_hr}, {}, 100.0, 0.25), \
+             (2, {}, {}, 10.0, 0.05)",
+            base_hr + hour_ns,
+            base_hr + hour_ns,
+            base_hr + 2 * hour_ns
+        ))
+        .unwrap();
+
+        db.query(
+            "CREATE TABLE thresholds (name String, threshold Float64) ENGINE = MergeTree ORDER BY name",
+        )
+        .unwrap();
+        db.query("INSERT INTO thresholds VALUES ('a', 5.0), ('b', 0.5)")
+            .unwrap();
+
+        for phase in ["before_flush", "after_flush"] {
+            if phase == "after_flush" {
+                db.flush().unwrap();
+                db.custom_tables().flush_table("windows").unwrap();
+                db.custom_tables().flush_table("thresholds").unwrap();
+            }
+            for lvl_opt in [Some(3u32), None] {
+                let _sc = lvl_opt.map(ApplyLevelScope::enter);
+                let tag = format!("{phase}_{lvl_opt:?}");
+
+                // 1) Hints for start_time, latency_ms and cost are set after binding.
+                let mut outer_row = RowMap::new();
+                outer_row.insert("t0".into(), Int(base_hr as i64));
+                outer_row.insert("t1".into(), Int((base_hr + hour_ns) as i64));
+                outer_row.insert("lat".into(), Float(100.0));
+                outer_row.insert("min_cost".into(), Float(0.25));
+                let outer_aliases = vec!["w".to_string()];
+                let bctx = OuterBindCtx {
+                    outer_row: &outer_row,
+                    outer_aliases: &outer_aliases,
+                };
+                let inner_hint_stmt = match crate::query::parser::parse_query(
+                    "SELECT count(*) FROM spans \
+                     WHERE start_time >= w.t0 AND start_time < w.t1 \
+                     AND latency_ms > w.lat AND cost > w.min_cost",
+                )
+                .unwrap()
+                {
+                    Statement::Select(s) => s,
+                    other => panic!("expected Select, got {other:?}"),
+                };
+                let inner_aliases = collect_stmt_table_aliases(&inner_hint_stmt);
+                let mut ch = false;
+                let bound = bind_outer_row_in_select_with_aliases(
+                    &inner_hint_stmt,
+                    &bctx,
+                    &inner_aliases,
+                    None,
+                    &mut ch,
+                );
+                assert!(ch, "{tag}: expected outer binding");
+                let mut hints = crate::query::planner::PushdownHints::default();
+                crate::query::planner::extract_pushdown_hints(
+                    bound.where_clause.as_ref().unwrap(),
+                    &mut hints,
+                );
+                assert_eq!(hints.min_start_ns, Some(base_hr), "{tag}: min_start_ns hint");
+                assert_eq!(
+                    hints.max_start_ns,
+                    Some(base_hr + hour_ns - 1),
+                    "{tag}: max_start_ns hint"
+                );
+                assert!(hints.min_duration_ns.is_some(), "{tag}: latency_ms hint");
+                assert!(hints.min_cost_usd.is_some(), "{tag}: cost hint");
+
+                // 2) Case 5: vectorized_span_aggs() grows once per outer row (start_time + latency_ms).
+                let qctx5 = QueryExecutionContext::default();
+                let before_aggs = qctx5.exec_stats.vectorized_span_aggs();
+                let stmt5 = crate::query::parser::parse_query(
+                    "SELECT w.id, (SELECT count(*) FROM spans WHERE start_time >= w.t0 AND start_time < w.t1 AND latency_ms > w.lat) \
+                     FROM windows w ORDER BY w.id",
+                )
+                .unwrap();
+                let res5 = execute_statement_with_ctx(&db, stmt5, None, "", &qctx5).unwrap();
+                assert_eq!(
+                    res5.rows,
+                    vec![vec![Int(1), Int(1)], vec![Int(2), Int(1)]],
+                    "{tag}: case 5 rows"
+                );
+                assert_eq!(
+                    qctx5.exec_stats.vectorized_span_aggs() - before_aggs,
+                    2,
+                    "{tag}: case 5 vectorized_span_aggs must grow once per outer row"
+                );
+
+                // 3) Hourly MV answers whole-hour windows on bound inner statement.
+                let mv_stmt = match crate::query::parser::parse_query(
+                    "SELECT count(*) FROM spans WHERE start_ns >= w.t0 AND start_ns < w.t1",
+                )
+                .unwrap()
+                {
+                    Statement::Select(s) => s,
+                    other => panic!("expected Select, got {other:?}"),
+                };
+                let mv_aliases = collect_stmt_table_aliases(&mv_stmt);
+                let mut mv_ch = false;
+                let mv_bound = bind_outer_row_in_select_with_aliases(
+                    &mv_stmt,
+                    &bctx,
+                    &mv_aliases,
+                    None,
+                    &mut mv_ch,
+                );
+                assert!(mv_ch);
+                let mv_hit = crate::query::mv_rewrite::try_transparent_mv_rewrite(
+                    &db,
+                    &mv_bound,
+                    2,
+                    1,
+                    None,
+                    true,
+                    false,
+                    Instant::now(),
+                )
+                .unwrap();
+                assert!(
+                    mv_hit.is_some(),
+                    "{tag}: hourly MV must answer whole-hour window with bound outer bounds"
+                );
+                assert_eq!(mv_hit.unwrap().rows, vec![vec![Int(1)]], "{tag}: hourly MV count");
+
+                // 4) Case 6: AttrNumCmp compiles with written=false, vectorized_span_aggs grows per row, Bool does not match.
+                let mut t_row = RowMap::new();
+                t_row.insert("threshold".into(), Float(0.5));
+                let t_aliases = vec!["t".to_string()];
+                let t_bctx = OuterBindCtx {
+                    outer_row: &t_row,
+                    outer_aliases: &t_aliases,
+                };
+                let attr_stmt = match crate::query::parser::parse_query(
+                    "SELECT count(*) FROM spans WHERE attributes.score > t.threshold",
+                )
+                .unwrap()
+                {
+                    Statement::Select(s) => s,
+                    other => panic!("expected Select, got {other:?}"),
+                };
+                let a_aliases = collect_stmt_table_aliases(&attr_stmt);
+                let mut a_ch = false;
+                let a_bound = bind_outer_row_in_select_with_aliases(
+                    &attr_stmt,
+                    &t_bctx,
+                    &a_aliases,
+                    None,
+                    &mut a_ch,
+                );
+                assert!(a_ch);
+                let mut needed_attrs = Vec::new();
+                let compiled = compile_vec_pred(
+                    a_bound.where_clause.as_ref().unwrap(),
+                    &mut needed_attrs,
+                    None,
+                );
+                assert!(
+                    matches!(compiled, Some(VecPred::AttrNumCmp { written: false, .. })),
+                    "{tag}: expected AttrNumCmp with written=false"
+                );
+
+                let qctx6 = QueryExecutionContext::default();
+                let before6 = qctx6.exec_stats.vectorized_span_aggs();
+                let stmt6 = crate::query::parser::parse_query(
+                    "SELECT t.name, (SELECT count(*) FROM spans WHERE attributes.score > t.threshold) \
+                     FROM thresholds t ORDER BY t.name",
+                )
+                .unwrap();
+                let res6 = execute_statement_with_ctx(&db, stmt6, None, "", &qctx6).unwrap();
+                assert_eq!(
+                    res6.rows,
+                    vec![
+                        vec![JsonValue::String("a".into()), Int(1)],
+                        vec![JsonValue::String("b".into()), Int(1)],
+                    ],
+                    "{tag}: case 6 Bool must not match attributes.score > t.threshold"
+                );
+                assert_eq!(
+                    qctx6.exec_stats.vectorized_span_aggs() - before6,
+                    2,
+                    "{tag}: case 6 vectorized_span_aggs must grow once per outer row"
+                );
+            }
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outer_numbers_reach_custom_tables() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use JsonValue::Int;
+
+        let dir = test_temp_dir("outer_numbers_reach_ct");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // Customer tables colliding with built-in names (`end_users`, `tracer_trace`)
+        db.query("CREATE TABLE end_users (id Int64, credits Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO end_users VALUES (1, 100), (2, 10)")
+            .unwrap();
+
+        db.query("CREATE TABLE tracer_trace (id Int64, status Bool) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO tracer_trace VALUES (1, true)")
+            .unwrap();
+
+        db.query(
+            "CREATE TABLE events (id Int64, ts Int64, kind String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO events VALUES (1, 100, 'x'), (2, 50, 'x'), (3, 200, 'y')")
+            .unwrap();
+        db.query("CREATE VIEW v_events AS SELECT ts FROM events WHERE kind = 'x'")
+            .unwrap();
+
+        db.query("CREATE TABLE ct_json (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(r#"INSERT INTO ct_json VALUES (1, '{"v": 100}'), (2, '{"v": 10}')"#)
+            .unwrap();
+
+        db.query("CREATE TABLE o_ct (id Int64, c Int64, n Int64, t0 Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO o_ct VALUES (1, 50, 1, 60)").unwrap();
+
+        for phase in ["before_flush", "after_flush"] {
+            if phase == "after_flush" {
+                db.flush().unwrap();
+                for t in ["end_users", "tracer_trace", "events", "ct_json", "o_ct"] {
+                    db.custom_tables().flush_table(t).unwrap();
+                }
+            }
+            let _l3 = ApplyLevelScope::enter(3);
+
+            let mut outer_row = RowMap::new();
+            outer_row.insert("c".into(), Int(50));
+            outer_row.insert("t0".into(), Int(60));
+            let outer_aliases = vec!["o".to_string()];
+            let bctx = OuterBindCtx {
+                outer_row: &outer_row,
+                outer_aliases: &outer_aliases,
+            };
+
+            // 1) credits pushed down on customer table `end_users`
+            let u_stmt = match crate::query::parser::parse_query(
+                "SELECT count(*) FROM end_users u WHERE u.credits > o.c",
+            )
+            .unwrap()
+            {
+                Statement::Select(s) => s,
+                other => panic!("expected Select, got {other:?}"),
+            };
+            let u_aliases = collect_stmt_table_aliases(&u_stmt);
+            let mut u_ch = false;
+            let u_bound =
+                bind_outer_row_in_select_with_aliases(&u_stmt, &bctx, &u_aliases, None, &mut u_ch);
+            assert!(u_ch);
+            let u_schema = db.custom_tables().describe_table("end_users").unwrap();
+            let (u_preds, u_all_pushed) = extract_custom_ct_predicates(
+                u_bound.where_clause.as_ref(),
+                u_bound.from_alias.as_deref(),
+                &u_schema,
+            );
+            assert!(
+                u_all_pushed && !u_preds.is_empty(),
+                "{phase}: end_users.credits > o.c must be fully pushed"
+            );
+            assert_eq!(
+                db.query(
+                    "SELECT (SELECT count(*) FROM end_users u WHERE u.credits > o.c) FROM o_ct o"
+                )
+                .unwrap()
+                .rows,
+                vec![vec![Int(1)]],
+                "{phase}: end_users.credits query result"
+            );
+
+            // 2) tracer_trace.status Bool: no row
+            assert_eq!(
+                db.query(
+                    "SELECT count(*) FROM o_ct o WHERE EXISTS \
+                     (SELECT 1 FROM tracer_trace f WHERE f.status = o.n)"
+                )
+                .unwrap()
+                .rows,
+                vec![vec![Int(0)]],
+                "{phase}: tracer_trace.status Bool must match no row"
+            );
+
+            // 3) derived table ts pushed into `events`, plus CTE and view
+            let d_stmt = match crate::query::parser::parse_query(
+                "SELECT count(*) FROM (SELECT ts FROM events WHERE kind = 'x') e WHERE e.ts > o.t0",
+            )
+            .unwrap()
+            {
+                Statement::Select(s) => s,
+                other => panic!("expected Select, got {other:?}"),
+            };
+            let d_aliases = collect_stmt_table_aliases(&d_stmt);
+            let mut d_ch = false;
+            let mut d_bound =
+                bind_outer_row_in_select_with_aliases(&d_stmt, &bctx, &d_aliases, None, &mut d_ch);
+            assert!(d_ch);
+            assert!(
+                try_merge_derived_from_subquery(&mut d_bound),
+                "{phase}: derived table must merge"
+            );
+            let e_schema = db.custom_tables().describe_table("events").unwrap();
+            let (e_preds, e_all_pushed) = extract_custom_ct_predicates(
+                d_bound.where_clause.as_ref(),
+                d_bound.from_alias.as_deref(),
+                &e_schema,
+            );
+            assert!(
+                e_all_pushed && e_preds.len() >= 2,
+                "{phase}: derived ts > o.t0 must push into events (preds={e_preds:?})"
+            );
+            assert_eq!(
+                db.query(
+                    "SELECT (SELECT count(*) FROM (SELECT ts FROM events WHERE kind = 'x') e WHERE e.ts > o.t0) FROM o_ct o"
+                )
+                .unwrap()
+                .rows,
+                vec![vec![Int(1)]],
+                "{phase}: derived events result"
+            );
+            assert_eq!(
+                db.query(
+                    "SELECT (WITH e AS (SELECT ts FROM events WHERE kind = 'x') SELECT count(*) FROM e WHERE e.ts > o.t0) FROM o_ct o"
+                )
+                .unwrap()
+                .rows,
+                vec![vec![Int(1)]],
+                "{phase}: CTE events result"
+            );
+            assert_eq!(
+                db.query(
+                    "SELECT (SELECT count(*) FROM v_events e WHERE e.ts > o.t0) FROM o_ct o"
+                )
+                .unwrap()
+                .rows,
+                vec![vec![Int(1)]],
+                "{phase}: view events result"
+            );
+
+            // 4) JSON path pushed after rewrite_where_json_subcols (after flush when subcolumns exist)
+            if phase == "after_flush" {
+                let j_stmt = match crate::query::parser::parse_query(
+                    "SELECT count(*) FROM ct_json WHERE payload.v > o.c",
+                )
+                .unwrap()
+                {
+                    Statement::Select(s) => s,
+                    other => panic!("expected Select, got {other:?}"),
+                };
+                let j_aliases = collect_stmt_table_aliases(&j_stmt);
+                let mut j_ch = false;
+                let j_bound = bind_outer_row_in_select_with_aliases(
+                    &j_stmt,
+                    &bctx,
+                    &j_aliases,
+                    None,
+                    &mut j_ch,
+                );
+                assert!(j_ch);
+                let j_schema = db.custom_tables().describe_table("ct_json").unwrap();
+                let jshred = JshredResolver::new(
+                    db.custom_tables(),
+                    "ct_json",
+                    &j_schema,
+                    j_bound.from_alias.as_deref(),
+                    j_bound.from_raw_name.as_deref(),
+                );
+                let mut overlay_schema = j_schema.clone();
+                let rw_where = rewrite_where_json_subcols(
+                    j_bound.where_clause.as_ref().unwrap(),
+                    &jshred,
+                    &mut overlay_schema,
+                );
+                let (j_preds, j_all_pushed) = extract_custom_ct_predicates(
+                    Some(&rw_where),
+                    j_bound.from_alias.as_deref(),
+                    &overlay_schema,
+                );
+                assert!(
+                    j_all_pushed && !j_preds.is_empty(),
+                    "{phase}: JSON path payload.v > o.c must push after rewrite_where_json_subcols"
+                );
+            }
+            assert_eq!(
+                db.query(
+                    "SELECT (SELECT count(*) FROM ct_json WHERE payload.v > o.c) FROM o_ct o"
+                )
+                .unwrap()
+                .rows,
+                vec![vec![Int(1)]],
+                "{phase}: ct_json payload.v > o.c result"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn having_count_stays_plain() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use JsonValue::Int;
+
+        let dir = test_temp_dir("having_count_stays_plain");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE TABLE h_outer (id Int64, n Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO h_outer VALUES (1, 1), (2, 2)")
+            .unwrap();
+        db.query("CREATE TABLE h_inner (id Int64, grp Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO h_inner VALUES (1, 10), (2, 10), (3, 10), (4, 20)")
+            .unwrap();
+
+        for phase in ["before_flush", "after_flush"] {
+            if phase == "after_flush" {
+                db.flush().unwrap();
+                db.custom_tables().flush_table("h_outer").unwrap();
+                db.custom_tables().flush_table("h_inner").unwrap();
+            }
+            let _l3 = ApplyLevelScope::enter(3);
+
+            for n_val in [1i64, 5i64] {
+                let mut outer_row = RowMap::new();
+                outer_row.insert("n".into(), Int(n_val));
+                let outer_aliases = vec!["o".to_string()];
+                let bctx = OuterBindCtx {
+                    outer_row: &outer_row,
+                    outer_aliases: &outer_aliases,
+                };
+                let stmt = match crate::query::parser::parse_query(
+                    "SELECT grp FROM h_inner GROUP BY grp HAVING count(*) > o.n",
+                )
+                .unwrap()
+                {
+                    Statement::Select(s) => s,
+                    other => panic!("expected Select, got {other:?}"),
+                };
+                let aliases = collect_stmt_table_aliases(&stmt);
+                let mut ch = false;
+                let bound =
+                    bind_outer_row_in_select_with_aliases(&stmt, &bctx, &aliases, None, &mut ch);
+                assert!(ch);
+                match bound.having.as_ref() {
+                    Some(Expr::Binary {
+                        op: BinOp::Gt,
+                        right,
+                        ..
+                    }) => {
+                        assert!(
+                            matches!(right.as_ref(), Expr::Literal(Literal::Int(v)) if *v == n_val),
+                            "{phase} n={n_val}: HAVING count(*) > o.n must hold a plain literal, got {right:?}"
+                        );
+                    }
+                    other => panic!("{phase} n={n_val}: unexpected HAVING {other:?}"),
+                }
+            }
+
+            assert_eq!(
+                db.query(
+                    "SELECT o.id FROM h_outer o                      WHERE EXISTS (SELECT 1 FROM h_inner GROUP BY grp HAVING count(*) > o.n)                      ORDER BY o.id"
+                )
+                .unwrap()
+                .rows,
+                vec![vec![Int(1)], vec![Int(2)]],
+                "{phase}: correlated HAVING count(*) > o.n end-to-end"
+            );
         }
 
         drop(db);

@@ -861,6 +861,12 @@ impl<'a> Compiler<'a> {
 
     fn compile_function(&mut self, name: &str, args: &[Expr], depth: usize) -> Option<CompiledVal> {
         match name.to_ascii_uppercase().as_str() {
+            "UNWRITTEN_VALUE" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                self.compile(&args[0], depth)
+            }
             "ABS" => {
                 if args.len() != 1 {
                     return None;
