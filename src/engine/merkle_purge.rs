@@ -520,8 +520,16 @@ impl DbInner {
         if !staged.is_empty() {
             self.merkle.invalidate_visibility();
         }
+        let apply_stamp = super::current_tape_apply_stamp();
         for (record, hash) in staged {
             self.tier_manager.tape_hashes.insert(record.segment_id, hash);
+            if let Some(stamp) = apply_stamp {
+                self.tier_manager
+                    .tape_apply_steps
+                    .insert(record.segment_id, stamp);
+            } else {
+                self.tier_manager.tape_apply_steps.remove(&record.segment_id);
+            }
             self.tier_manager.records.insert(record.segment_id, record);
         }
     }
