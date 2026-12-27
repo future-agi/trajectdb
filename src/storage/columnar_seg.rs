@@ -7765,8 +7765,10 @@ pub(crate) enum LwwTombstoneMergePolicy {
     /// dedup enabled whenever any live row matches an active mark (or a mark lookup fails).
     KeepMatchedAndLeaveUnreconciled,
     /// Multi-Raft shard at apply level >= `LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`: keep matched
-    /// live rows on disk so replicated `DELETE` statements evaluate identical stored rows across
-    /// replicas, leave read-time LWW dedup enabled, and log affected span IDs.
+    /// live rows (`best_ver <= tv`) on disk so replicated `DELETE` statements evaluate identical
+    /// stored rows across replicas, leave read-time LWW dedup enabled, log affected `(trace_id,
+    /// span_id)` pairs, and still apply marks below a higher live partial version as backfill
+    /// barriers.
     KeepAndPreserveDedup,
 }
 
@@ -7787,12 +7789,12 @@ pub(crate) fn log_kept_lww_tombstone_rows(
     let extra = total_kept.saturating_sub(sample_ids.len());
     if extra > 0 {
         eprintln!(
-            "[trajectdb] compaction ({caller}): retained {total_kept} late span(s) at or below active LWW delete marks and kept read-time LWW dedup enabled (sample: [{}], +{extra} more); run DELETE FROM spans WHERE span_id = '...' through the Coordinator, then OPTIMIZE TABLE spans FINAL on each server",
+            "[trajectdb] compaction ({caller}): retained {total_kept} late span(s) at or below active LWW delete marks and kept read-time LWW dedup enabled (sample: [{}], +{extra} more); run DELETE FROM spans WHERE trace_id = '...' AND span_id = '...' through the Coordinator, then OPTIMIZE TABLE spans FINAL on each server",
             sample_ids.join(", ")
         );
     } else {
         eprintln!(
-            "[trajectdb] compaction ({caller}): retained {total_kept} late span(s) at or below active LWW delete marks and kept read-time LWW dedup enabled ({}); run DELETE FROM spans WHERE span_id = '...' through the Coordinator, then OPTIMIZE TABLE spans FINAL on each server",
+            "[trajectdb] compaction ({caller}): retained {total_kept} late span(s) at or below active LWW delete marks and kept read-time LWW dedup enabled ({}); run DELETE FROM spans WHERE trace_id = '...' AND span_id = '...' through the Coordinator, then OPTIMIZE TABLE spans FINAL on each server",
             sample_ids.join(", ")
         );
     }
@@ -7875,7 +7877,7 @@ fn reconcile_lww_tombstone_marks<T>(
                     LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled => {
                         if merger.best_ver() <= tv {
                             state.kept_marked_rows = true;
-                        } else if merger.needs_older_backfill() {
+                        } else {
                             merger.push_tracking_refs(
                                 tv,
                                 true,
@@ -7890,15 +7892,21 @@ fn reconcile_lww_tombstone_marks<T>(
                             state.kept_marked_rows = true;
                             state.kept_late_count = state.kept_late_count.saturating_add(1);
                             if state.kept_late_sample.len() < LWW_TOMBSTONE_LOG_SAMPLE_LIMIT {
-                                let sid = k
-                                    .raw_span_id
-                                    .clone()
-                                    .unwrap_or_else(|| k.span_id.to_hex());
+                                let best = merger.best_span();
                                 state.kept_late_sample.push(format!(
-                                    "span_id={sid} (trace_id={})",
-                                    k.trace_id.to_hex()
+                                    "trace_id={}, span_id={}",
+                                    best.display_trace_id(),
+                                    best.display_span_id(),
                                 ));
                             }
+                        } else {
+                            merger.push_tracking_refs(
+                                tv,
+                                true,
+                                u128::MAX,
+                                Span::default(),
+                                superseded_refs,
+                            );
                         }
                     }
                 }
@@ -10521,11 +10529,13 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
     ) -> Result<HotCompactionReport> {
+        let allow_empty_reconcile = self.write_order();
         Ok(self
             .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
                 target_rows,
                 watermark_barriers,
                 true,
+                allow_empty_reconcile,
                 None,
                 None,
             )?
@@ -10537,6 +10547,7 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
         lww_read_dedup_needed: bool,
+        allow_empty_reconcile: bool,
         lww_tombstones: Option<(
             &crate::engine::LwwTombstoneSnapshot,
             Option<&KeyRing>,
@@ -10547,6 +10558,7 @@ impl ColumnarStore {
             target_rows,
             watermark_barriers,
             lww_read_dedup_needed,
+            allow_empty_reconcile,
             None,
             lww_tombstones,
         )
@@ -10588,6 +10600,7 @@ impl ColumnarStore {
                     16_384,
                     vec![idx],
                     true,
+                    false,
                     shutdown_cancel,
                     None,
                 )?;
@@ -10603,6 +10616,7 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
         lww_read_dedup_needed: bool,
+        allow_empty_reconcile: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
         lww_tombstones: Option<(
             &crate::engine::LwwTombstoneSnapshot,
@@ -10648,6 +10662,7 @@ impl ColumnarStore {
                 target_rows,
                 hot_indices,
                 false,
+                allow_empty_reconcile,
                 shutdown_cancel,
                 lww_tombstones,
             );
@@ -10712,6 +10727,7 @@ impl ColumnarStore {
                 target_rows,
                 subset,
                 force_retain,
+                false,
                 shutdown_cancel,
                 None,
             )?;
@@ -10775,6 +10791,7 @@ impl ColumnarStore {
                 target_rows,
                 subset,
                 multi_bucket || watermark_barriers.iter().any(|&w| w > 0),
+                false,
                 shutdown_cancel,
                 None,
             )?;
@@ -10796,6 +10813,7 @@ impl ColumnarStore {
         target_rows: usize,
         mut hot_indices: Vec<usize>,
         force_retain_tombstones: bool,
+        allow_empty_reconcile: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
         lww_tombstones: Option<(
             &crate::engine::LwwTombstoneSnapshot,
@@ -10818,7 +10836,8 @@ impl ColumnarStore {
         let target_rows = target_rows.clamp(16_384, 524_288);
         let dedicated_thresh = (target_rows / 8).clamp(8_192, 32_768);
         if hot_indices.is_empty() {
-            let fully_reconciled = !force_retain_tombstones
+            let fully_reconciled = allow_empty_reconcile
+                && !force_retain_tombstones
                 && self.segments.is_empty()
                 && self.pending_cold.is_empty();
             return Ok(TenantPartitionedCompactionOutput {
@@ -15178,6 +15197,108 @@ mod tests {
         assert!(fail_state.lookup_failed);
         assert_eq!(fail_state.dropped_by_mark, 0);
         assert!(!fail_rows[0].1.best_deleted());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_lww_tombstone_marks_keep_and_preserve_dedup_barrier_and_display_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_reconcile_lww_keep_dedup_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sp_late = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"trace-custom-alpha","span_id":"step-1","name":"gone","output_text":"old_out","_version":1}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sp_v1_full = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"trace-custom-beta","span_id":"step-2","name":"deleted_name","output_text":"deleted_out","_version":1}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sp_v3_partial = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"trace-custom-beta","span_id":"step-2","status":"OK","_version":3}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(sp_v3_partial.has_incomplete_partial_mask());
+
+        let mut tomb_store =
+            crate::engine::LwwTombstoneStore::open(Some(dir.clone()), None, true).unwrap();
+        tomb_store
+            .record_tombstone(&sp_late.lww_key(), 2, 1, None)
+            .unwrap();
+        tomb_store
+            .record_tombstone(&sp_v1_full.lww_key(), 2, 2, None)
+            .unwrap();
+        tomb_store.checkpoint(None, false).unwrap();
+        let snap = tomb_store.snapshot();
+
+        // 1. Late row (v1 <= mark v2) is kept, counted, and logged using SELECT display IDs (not hex).
+        let mut late_rows = vec![(
+            sp_late.lww_key(),
+            SpanLwwMerger::new(1, false, 0, sp_late.clone()),
+        )];
+        let mut refs = Vec::new();
+        let mut late_state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut late_rows,
+            "unit_keep_dedup_late",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::KeepAndPreserveDedup,
+            &mut refs,
+            &mut late_state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(late_state.kept_marked_rows);
+        assert_eq!(late_state.kept_late_count, 1);
+        assert_eq!(
+            late_state.kept_late_sample,
+            vec!["trace_id=trace-custom-alpha, span_id=step-1".to_string()]
+        );
+        assert!(!late_rows[0].1.best_deleted());
+
+        // 2. Living partial row (v3 > mark v2) with older v1 copy in the same merger:
+        //    mark v2 is pushed as a barrier so deleted v1 name/output_text do NOT backfill v3,
+        //    and kept_late_count stays 0.
+        let mut merger = SpanLwwMerger::new(1, false, 0, sp_v1_full.clone());
+        merger.push(3, false, 1, sp_v3_partial.clone());
+        let mut partial_rows = vec![(sp_v3_partial.lww_key(), merger)];
+        let mut partial_state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut partial_rows,
+            "unit_keep_dedup_partial",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::KeepAndPreserveDedup,
+            &mut refs,
+            &mut partial_state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!partial_state.kept_marked_rows);
+        assert_eq!(partial_state.kept_late_count, 0);
+        let (_, del, _, finalized) = partial_rows.pop().unwrap().1.finalize();
+        assert!(!del);
+        assert_eq!(finalized.name, "");
+        assert_eq!(finalized.output_text, "");
+        assert_eq!(finalized.status, SpanStatus::Ok);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -82,7 +82,7 @@ The state is recorded by two marker files in the data directory:
 1. **Zonemap prefilter:** the segment's attribute trigram bloom is checked for the LWW key names. A "no" settles it (no LWW rows). The bloom also indexes attribute values and is missing on segments with interned attribute blobs, so it can only say "maybe".
 2. **Shredded-key check:** for a "maybe", the key-level directory of the segment's shredded attributes is checked for an LWW key. When the directory cannot answer, a cached read of the shredded LWW key columns decides. A read error counts as "may hold". A mounted cold segment is not read (no object-store I/O at open): if it passes the prefilter, it counts as "may hold".
 
-Dedup is switched off only by a compaction pass that provably reconciled the whole store: every segment merged in one pass, both memtables empty, and no cold segment (pending or mounted). A full merge removes copies at or below a delete mark (except on a WAN-replicated region store, which keeps matched rows and leaves dedup on); a higher `_version` brings a span back.
+Dedup is switched off only by a compaction pass that provably reconciled the whole store: every segment merged in one pass, both memtables empty, and no cold segment (pending or mounted). A full merge removes copies at or below a delete mark (except on a WAN-replicated region store or a Multi-Raft shard at apply level 3 and above, which keep matched rows and leave dedup on); a higher `_version` brings a span back.
 
 !!! note "Stores with cold (object-store) segments"
     - **Cold store configured:** the open mounts the cold segments listed in the MANIFEST. `lww_reconciled` does not describe them, so (when `lww_unreconciled` is absent) the open re-derives the flag. A mounted cold segment that passes the zonemap prefilter switches dedup on. The cost of that check grows with the number of cold segments, but it does no object-store I/O.
@@ -131,11 +131,11 @@ Set the client's (and any proxy's) request timeout above the duration of that st
 - merges are paused (`SYSTEM STOP MERGES`);
 - one tenant scope's rows land in more than one project group of the pass;
 - reading an active LWW delete mark fails during the pass (logged as a warning; rows are kept), or the store belongs to a WAN-replicated region (mesh attached or WAN state in the data directory) and a live row matches an active delete mark;
-- on a Multi-Raft shard (apply level 3 and above), the full merge retains one or more late span copies at or below an active LWW delete mark (the merge logs the affected `span_id` values and keeps those rows on disk so replicated `DELETE` statements evaluate the same stored rows on every replica).
+- on a Multi-Raft shard (apply level 3 and above), the full merge retains one or more late span copies at or below an active LWW delete mark (the merge logs the affected `(trace_id, span_id)` pairs and keeps those rows on disk so replicated `DELETE` statements evaluate the same stored rows on every replica).
 
 In the first two cases the statement skips the full rewrite and runs only the ordinary compaction, which still merges small segments. With an incremental Iceberg schedule, FINAL rewrites the files on each side of the watermark separately, leaves files that cross it unchanged, and no ordinary compaction follows. While merges are paused, the statement merges nothing at all: the full rewrite is skipped and the ordinary compaction does nothing either. In the last three cases the full pass has already rewritten every local hot segment, so no ordinary compaction follows; dedup stays on and reads stay correct.
 
-On a Multi-Raft shard, even one late copy keeps read-time dedup on—and therefore keeps reads slower—until you run `DELETE FROM spans WHERE span_id = '...'` through the Coordinator and then run `OPTIMIZE TABLE spans FINAL` on each server, one node at a time.
+On a Multi-Raft shard, even one late copy keeps read-time dedup on—and therefore keeps reads slower—until you run `DELETE FROM spans WHERE trace_id = '...' AND span_id = '...'` through the Coordinator and then run `OPTIMIZE TABLE spans FINAL` on each server, one node at a time.
 
 #### Offline alternative
 

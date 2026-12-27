@@ -14628,10 +14628,25 @@ impl TrajectDb {
         ))
     }
 
+    /// Whether a tenant-partitioned full merge on an empty store (no local or cold segments) may
+    /// switch `lww_read_dedup_needed` off: allowed for standalone single servers and for
+    /// Multi-Raft shards at apply level [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`] or above; leaves
+    /// read-time dedup on at Multi-Raft levels 1 and 2 to preserve `v1.13.2` behaviour.
+    #[inline]
+    pub(crate) fn allow_empty_store_lww_reconcile(&self, db: &DbInner) -> bool {
+        if db.columnar.write_order() {
+            return true;
+        }
+        let level = crate::cluster::apply_level::forwarded_apply_level()
+            .unwrap_or_else(|| self.raft_shard_effective_apply_level());
+        level >= crate::cluster::apply_level::LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP
+    }
+
     /// When a Multi-Raft shard adopts [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`], durably re-enable
-    /// read-time LWW dedup if any active LWW delete marks exist. Called before persisting the new
-    /// apply level so a replica that cleared the flag at level 2 stops surfacing late rows once
-    /// level 3 takes effect (including across crashes, cached queries, or concurrent merges).
+    /// read-time LWW dedup if any active LWW delete marks exist and invalidate cached reads.
+    /// Callers invoke this before persisting level 3 (covering an intervening crash) and again
+    /// once the active apply level is 3 (covering any level-2 compaction that ran in between, and
+    /// bumping `data_generation` so an in-flight level-2 merge cannot clear dedup on commit).
     pub(crate) fn ensure_lww_dedup_enabled_if_active_tombstones(&self) -> Result<()> {
         let (_flush_write_guard, db) = self.lock_for_lww_clear_decision()?;
         if db.has_active_lww_tombstones() || !db.lww_tombstones.is_empty() {
@@ -38526,6 +38541,7 @@ impl TrajectDb {
         let lww_dedup = db.lww_read_dedup_needed.load(Ordering::Acquire);
         let (segs_compacted, fully_reconciled, kept_lww_tombstone_rows, superseded_refs) =
             if no_pinned_before {
+                let allow_empty_reconcile = self.allow_empty_store_lww_reconcile(&db);
                 let lww_tombstones = self.full_merge_lww_tombstones(&db, lww_dedup);
                 let out = db
                     .columnar
@@ -38533,6 +38549,7 @@ impl TrajectDb {
                         target_rows,
                         &barriers,
                         lww_dedup,
+                        allow_empty_reconcile,
                         lww_tombstones
                             .as_ref()
                             .map(|(snap, kr, policy)| (snap, kr.as_ref(), *policy)),
@@ -38675,6 +38692,7 @@ impl TrajectDb {
             .map(|s| s.zonemap.segment_id)
             .collect();
         let barriers = self.active_iceberg_watermark_barriers();
+        let allow_empty_reconcile = self.allow_empty_store_lww_reconcile(&db);
         let lww_tombstones = self.full_merge_lww_tombstones(&db, lww_dedup);
         let out = db
             .columnar
@@ -38682,6 +38700,7 @@ impl TrajectDb {
                 LWW_FULL_RECONCILE_TARGET_ROWS,
                 &barriers,
                 lww_dedup,
+                allow_empty_reconcile,
                 Some(&self.shutdown_cancel),
                 lww_tombstones
                     .as_ref()
